@@ -152,7 +152,7 @@ When the commit under test has `scripts/ci_impact.py` (Project 1, #817), the cra
    warm-pool/target-sim  peerloop with --features sim /
 ```
 
-- **Pool.** `pool.py` keeps `--size` (default 3) leases serving. A lease is admitted only after its warm-up: the full fast lane on `main`'s tip. Lease lengths are staggered (330, 285, 240 ... minutes) so replacements never fall due together.
+- **Pool.** `pool.py` keeps `--size` (default 3) leases serving. A lease is admitted only after its warm-up: the full fast lane on `main`'s tip. Lease lengths are staggered (330, 285, 240 ... minutes) so replacements never fall due together. A serving worker is identified from the run-scoped `lease-identity-<label>` artifact, matched to the unique device redeemed under a live `WARM_POOL_CI_GROUP` join key (default `ci`); a join-key holder chooses its own device name, so names are never trusted for identity. Release cancels the lease workflow run and relies on its teardown to end the ephemeral device membership; the pool does not forget devices by name.
 - **Handover.** 35 minutes before a lease's deadline it turns *retiring*: it keeps serving, a replacement is requested, and the old lease is released once the replacement serves (or 8 minutes before its deadline). The replacement warms itself by building, which takes about 8 minutes on a 4-core runner while the old lease is still serving, so the pool never serves a cold job. See "Handover options" below for why a rebuild beats copying the target dir.
 - **Dispatch.** One job per runner, a FIFO queue when all are busy, and no shared target dirs. A job goes to the free runner that last built the same branch (commit affinity), else the least recently used. A newer push to a branch supersedes its queued job (the old commit gets an `error` status that says so). A commit already judged is not judged again (a branch cut from `main`'s tip, a fast-forward).
 - **Prewarm.** When `main` moves, every idle `ready` runner whose target dirs were not yet built at `main`'s new tip runs `runner.sh prewarm`: it checks out the tip and builds every test set with the job's own planner (`--all`), commands and `fast-test` profile (`fast_lane_exec.py --build-only`), runs no tests and posts no status. Runners prewarm in parallel, one prewarm per runner, once per tip of `main` (a second try only when a `main` job cut the first one short). A real job **preempts** a prewarm instead of waiting for it: the job's entry point SIGTERMs the prewarm's process group, takes the job lock as soon as those processes have exited (SIGKILL after 10 s), clears any git lock file a killed checkout left, and starts. Cargo keeps every unit it finished, so a preempted prewarm still leaves the target dir warmer. Dispatch prefers a runner already built at `main`'s tip and not prewarming (after branch affinity). The prewarm reads `main` from the branch poll and adds no network calls; only when that poll has not succeeded for 60 s does it run its own `git ls-remote` of `main`, at most once per 60 s. A prewarm never requests a lease and never counts toward the provisioning failures or the breaker; a runner that dies during one is found by the health probe like any idle runner. Events: `prewarm_started`, `prewarm_done` (with per-set build seconds), `prewarm_preempted`, `prewarm_busy`, `prewarm_failed`, `prewarm_reattach`. `WARM_POOL_PREWARM=0` turns it off.
@@ -174,24 +174,27 @@ python3 /root/warm-pool/app/scripts/warm-pool/pool.py undrain   # resume (also r
 systemctl stop tunlion-warm-pool             # stop the manager; leases are KEPT and re-adopted on start
 ```
 
-`/root/warm-pool/pool.env` must set `WARM_POOL_HOST_NAME`, the primary device name the leases send back to (they join as `ci-worker-<host>-N`; `run` refuses to start without it). Tunables go there too (`WARM_POOL_SIZE`, `WARM_POOL_MAX_LEASES`, `WARM_POOL_MAX_PER_DAY`, `WARM_POOL_LEASE_REF`). Job logs are in `/root/warm-pool/logs/<job>.log`, verdict timings in `/root/warm-pool/jobs.jsonl`. The unit caps the manager at 20% of a CPU and 400 MB.
+`/root/warm-pool/pool.env` must set `WARM_POOL_HOST_NAME`, the primary device name the leases send back to (they join as `ci-worker-<host>-N`; `run` refuses to start without it). For the current dovm deployment the non-secret values are `WARM_POOL_HOST_NAME=dovm` and `WARM_POOL_LEASE_REF=ci/lease-on-build-1`. Tunables go there too (`WARM_POOL_SIZE`, `WARM_POOL_MAX_LEASES`, `WARM_POOL_MAX_PER_DAY`, `WARM_POOL_LEASE_REF`, `WARM_POOL_CI_GROUP`). At startup the pool records the SHA-256 of its own `pool.py` in state and emits `pool_started`; `pool.py status` prints whether that running copy matches `main` or reports `unknown` when either hash is unavailable. Job logs are in `/root/warm-pool/logs/<job>.log`, verdict timings in `/root/warm-pool/jobs.jsonl`. The unit caps the manager at 20% of a CPU and 400 MB.
 
 #### Upgrading a running pool to the host-named leases
 
-`run` exits at startup unless `WARM_POOL_HOST_NAME` is set, and every new lease is labelled `ci-worker-<host>-<n>`. Use the name the leases already use, so release recognises them. Exact steps on the owner box:
+`run` exits at startup unless `WARM_POOL_HOST_NAME` is set, and every new lease is labelled `ci-worker-<host>-<n>`. Exact steps on the owner box:
 
 1. Read the live label prefix. `python3 /root/warm-pool/app/scripts/warm-pool/pool.py status` lists labels as `ci-worker-<host>-<n>`; `<host>` is the value to set. If the pool is empty, use the primary device name the leases join as.
 2. Put it in the environment file, appending only when absent:
    `grep -Eq '^WARM_POOL_HOST_NAME=.+' /root/warm-pool/pool.env || echo 'WARM_POOL_HOST_NAME=<host>' >> /root/warm-pool/pool.env`
    (a bare or empty assignment does not count: `run` refuses an empty value, so test for a non-empty one)
-3. Install the new manager code: `scripts/warm-pool/install.sh`
-4. Restart the manager: `systemctl restart tunlion-warm-pool`
-5. Verify: `systemctl is-active tunlion-warm-pool` says `active`, and
+3. For dovm, also append the lease workflow ref when absent:
+   `grep -Eq '^WARM_POOL_LEASE_REF=.+' /root/warm-pool/pool.env || echo 'WARM_POOL_LEASE_REF=ci/lease-on-build-1' >> /root/warm-pool/pool.env`
+4. Install the new manager code: `scripts/warm-pool/install.sh`
+5. Restart the manager: `systemctl restart tunlion-warm-pool`
+6. Verify: `systemctl is-active tunlion-warm-pool` says `active`,
    `journalctl -u tunlion-warm-pool -n 20 --no-pager` has no
-   `run needs the primary device name`. The next lease requested is labelled
-   `ci-worker-<host>-<n>`.
+   `run needs the primary device name`, and `pool.py status` reports the
+   running copy matching `main` after the installed code is on `main`. The
+   next lease requested is labelled `ci-worker-<host>-<n>`.
 
-Do not choose a different short name while leases named with the old prefix are still up: release skips name-based cleanup for a label it does not recognise, so those workers stay until their own deadline instead of being forgotten on release.
+Changing the host value changes only new lease labels. Existing leases keep the full device key already recorded for them, and release does not use device names.
 
 `scripts/warm-pool/bench.py KIND RUNS` measures push-to-verdict from outside: it commits one line through the GitHub contents API on a throwaway `bench/` branch (`[skip ci]`, so no final-boss runs start), polls the commit's `fast-lane` status and deletes the branch.
 
