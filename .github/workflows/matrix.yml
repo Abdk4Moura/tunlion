@@ -55,7 +55,7 @@ jobs:
       - name: Build the CLI (static, as the release does)
         working-directory: cli
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q musl-tools tmux
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" musl-tools tmux
           rustup target add x86_64-unknown-linux-musl
           cargo build --release --target x86_64-unknown-linux-musl
           cp ../target/x86_64-unknown-linux-musl/release/tunlion "$RUNNER_TEMP/tunlion"
@@ -75,7 +75,7 @@ jobs:
           cp -r dist "$RUNNER_TEMP/dist-prod"
           rm -rf dist
           VITE_TUNLION_API= npm run build
-          npx playwright install --with-deps chromium
+          bash "$GITHUB_WORKSPACE/scripts/ci-playwright.sh" chromium
 
       - uses: actions/setup-python@v5
         with:

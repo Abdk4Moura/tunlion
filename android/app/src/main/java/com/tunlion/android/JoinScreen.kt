@@ -65,6 +65,8 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
     onJoinInvitation: (ByteArray, String) -> Unit, onReceiveFile: (String) -> Unit,
     /** A code or key join as one of the owner's devices is waiting on the owner's approval. */
     waitingForApproval: Boolean = false, approval: CoreJoinApproval? = null, onWaitingDone: () -> Unit = {},
+    /** Whether this phone is reachable now: the owner's approval reaches it only then. */
+    available: Boolean = true, onMakeAvailable: () -> Unit = {},
     /** Capture tests start the field with text and a choice; the app never does. */
     initialText: String = "", initialJoinAs: JoinAs? = null,
     /**
@@ -73,7 +75,7 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
      */
     connectTail: (@Composable (pickFile: () -> Unit) -> Unit)? = null) {
     val tl = LocalTl.current
-    if (waitingForApproval) { WaitingForApproval(approval, onWaitingDone); return }
+    if (waitingForApproval) { WaitingForApproval(approval, available, busy, onMakeAvailable, onWaitingDone); return }
     val context = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -544,7 +546,8 @@ private fun JoinAsCard(title: String, sub: String, on: Boolean, enabled: Boolean
  * for word. When the ask ends any other way than approved, the line says so and it stays temporary.
  */
 @Composable
-internal fun WaitingForApproval(approval: CoreJoinApproval?, onDone: () -> Unit) {
+internal fun WaitingForApproval(approval: CoreJoinApproval?, available: Boolean = true, busy: Boolean = false,
+    onMakeAvailable: () -> Unit = {}, onDone: () -> Unit) {
     val tl = LocalTl.current
     val waiting = approval == null || approval.state == CoreApprovalState.WAITING
     Column(Modifier.fillMaxWidth().panel().testTag("join-waiting")) {
@@ -578,11 +581,13 @@ internal fun WaitingForApproval(approval: CoreJoinApproval?, onDone: () -> Unit)
         }
         if (waiting) {
             HorizontalDivider(color = tl.rule)
-            Text(JoinStrings.WAITING_NOTE, style = TlType.small, color = tl.sub,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp))
+            // The approval travels to this phone only while it is available: say so, and offer it.
+            Text(if (available) JoinStrings.WAITING_NOTE else JoinStrings.WAITING_OFF, style = TlType.small,
+                color = if (available) tl.sub else tl.warnText, modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp))
         }
     }
-    PrimaryButton(JoinStrings.DONE, onClick = onDone)
+    if (waiting && !available) PrimaryButton(JoinStrings.MAKE_AVAILABLE, busy, onClick = onMakeAvailable)
+    if (waiting && !available) SecondaryButton(JoinStrings.DONE, onClick = onDone) else PrimaryButton(JoinStrings.DONE, onClick = onDone)
 }
 
 /**

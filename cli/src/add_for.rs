@@ -277,6 +277,15 @@ pub(crate) async fn add_for_cmd(
     };
     let preview = filament_peerloop::invitation::preview_request(&request, identity::now_secs())?;
     crate::enrollment_review::show(preview.relationship, &preview.capabilities);
+    // Your own device is enrolled with owner proof when it joins. Say now,
+    // before the code, when that proof is on another device.
+    if kind == "device" && !caps.json {
+        if let Some(crate::own_device::OwnerKeyAt::Elsewhere(holders)) =
+            crate::own_device::owner_key_at(&crate::settings::config_dir())
+        {
+            ui::say(&crate::own_device::needs_owner_device_line(&holders));
+        }
+    }
     let owner_key = crate::identity_flow::ensure_user_key(caps.json)?;
     let minted = filament_peerloop::invitation::mint_armed(
         &crate::devices_store::store(),

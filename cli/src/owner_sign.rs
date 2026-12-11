@@ -142,7 +142,7 @@ pub(crate) fn challenge(
 pub(crate) fn queue(objects: &[Object], self_dev: DeviceKey) -> Result<(usize, usize, bool)> {
     let config_dir = crate::settings::config_dir();
     let mut entries = load_pending_entries(&config_dir)?;
-    let mut added = 0;
+    let mut added: usize = 0;
     for o in objects {
         let e = build_pending_entry(o, self_dev, Some(crate::display_name()))?;
         if entries.iter().any(|x| x.kind == e.kind && x.body_cbor_hex == e.body_cbor_hex) {
@@ -151,6 +151,11 @@ pub(crate) fn queue(objects: &[Object], self_dev: DeviceKey) -> Result<(usize, u
         entries.push(e);
         added += 1;
     }
+    // One enrolment per device: a second one for a device already queued is
+    // merged here (the shorter limit is kept), not queued beside it.
+    let before = entries.len();
+    let (entries, _) = crate::pending_view::coalesce(entries);
+    added = added.saturating_sub(before - entries.len());
     let plan = build_batch_plan(&entries, &self_dev)?;
     save_pending_entries(&config_dir, &entries)?;
     Ok((added, entries.len(), plan.needs_review))

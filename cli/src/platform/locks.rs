@@ -203,7 +203,13 @@ pub fn instance_lock_holder(path: &Path) -> LockHolder {
         // transient, a free lock is absent from every read. A held lock is
         // never invented, so one sighting is enough.
         let mut found = LockHolder::Free;
-        for _ in 0..LOCKS_FREE_CONFIRM_READS {
+        for attempt in 0..LOCKS_FREE_CONFIRM_READS {
+            if attempt > 0 {
+                // Misses come in bursts (a burst of other processes taking and
+                // dropping locks), so back-to-back reads miss together; reads a
+                // moment apart do not (see LOCKS_FREE_CONFIRM_READS).
+                std::thread::sleep(LOCKS_FREE_CONFIRM_GAP);
+            }
             let Ok(locks) = read_proc_file(Path::new("/proc/locks")) else {
                 return LockHolder::Unknown;
             };
@@ -221,10 +227,21 @@ pub fn instance_lock_holder(path: &Path) -> LockHolder {
     }
 }
 
-/// How many whole reads of /proc/locks must agree before a lock counts as
-/// free (see `instance_lock_holder`).
+/// How many whole reads of /proc/locks must agree, spaced `LOCKS_FREE_CONFIRM_GAP`
+/// apart, before a lock counts as free (see `instance_lock_holder`). One read()
+/// returns about a page of the list, so a pass over a long list is several
+/// reads, and a lock released between two of them skips one record. The misses
+/// are not independent: they come in bursts while other processes take and drop
+/// locks, so reads made back to back fail together. Measured with the real
+/// churn test on a loaded build box (about 160 locks): 3 reads back to back
+/// called a held lock free in about 1 run in 4 (3 of 12), 8 back to back in
+/// 3 of 20 runs, 8 spaced 2 ms apart in 0 of 90. A free lock pays about 14 ms.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const LOCKS_FREE_CONFIRM_READS: usize = 3;
+const LOCKS_FREE_CONFIRM_READS: usize = 8;
+
+/// The pause between confirming reads of /proc/locks.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const LOCKS_FREE_CONFIRM_GAP: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// The whole of a /proc file, read with a buffer large enough that a seq_file
 /// fills a page per read() instead of the 32-byte probe `read_to_string`

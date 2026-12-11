@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use filament_peerloop::access_store::{device_id, is_owner_enrolled, now_utc_secs, PersistentAccessStore};
 use serde_json::Value;
-use tunlion_objects::{DeviceKey, Object};
+use tunlion_objects::{AskPayload, DeviceKey, Object};
 use tunlion_owner_proof::OwnerVerifier;
 
 use crate::cli_def::OwnerAuthArgs;
@@ -81,7 +81,15 @@ pub(crate) struct Candidate {
     /// When its access ends (the record's `principalExpires`), if bounded:
     /// its Enrol ends then too, never later.
     pub(crate) access_end: Option<u64>,
+    /// When it was last seen (unix seconds; 0 when never).
+    pub(crate) last_seen: u64,
+    /// Its certificate was revoked: it is never offered nor asked about.
+    pub(crate) revoked: bool,
 }
+
+/// How long a device may have been away and still be asked "is this yours?"
+/// at `pending confirm`. One away longer is asked when it is back.
+pub(crate) const ASK_IF_SEEN_WITHIN: u64 = 7 * 86_400;
 
 /// Whether `pending` offers the own-device Enrols in this run: only to a
 /// person at the prompt, never under `--json` or `--yes`, where a script
@@ -104,11 +112,13 @@ pub(crate) fn is_own(c: &Candidate, me: &DeviceKey) -> bool {
 
 /// The devices to ask "is this yours?" about: certified by this owner, with
 /// no invited kind recorded, not ephemeral, not this device, not enrolled,
-/// never offered, access not ended. Pure.
+/// never offered, access not ended, not revoked, and seen within
+/// [`ASK_IF_SEEN_WITHIN`]. Pure.
 pub(crate) fn to_ask<'a>(cands: &'a [Candidate], me: &DeviceKey, offered: &BTreeSet<String>, now: u64) -> Vec<&'a Candidate> {
     cands
         .iter()
-        .filter(|c| c.own_cert && c.unmarked && !c.ephemeral && c.key != *me && !c.enrolled)
+        .filter(|c| c.own_cert && c.unmarked && !c.ephemeral && c.key != *me && !c.enrolled && !c.revoked)
+        .filter(|c| c.last_seen > 0 && now.saturating_sub(c.last_seen) <= ASK_IF_SEEN_WITHIN)
         .filter(|c| c.access_end.is_none_or(|end| end > now) && !offered.contains(&device_id(&c.key)))
         .collect()
 }
@@ -124,7 +134,7 @@ pub(crate) fn to_offer<'a>(
     let mut seen = BTreeSet::new();
     cands
         .iter()
-        .filter(|c| is_own(c, me) && !c.enrolled && c.access_end.is_none_or(|end| end > now))
+        .filter(|c| is_own(c, me) && !c.enrolled && !c.revoked && c.access_end.is_none_or(|end| end > now))
         .filter(|c| !offered.contains(&device_id(&c.key)))
         .filter(|c| seen.insert(c.key))
         .collect()
@@ -136,6 +146,11 @@ fn candidates(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<Candidate> {
     let Some(owner) = crate::load_owner_key().map(|k| k.public_key_bytes()) else {
         return Vec::new();
     };
+    candidates_for(ps, me, owner)
+}
+
+/// The device records here, `own_cert` meaning certified by `owner`.
+fn candidates_for(ps: &PersistentAccessStore, me: &DeviceKey, owner: [u8; 32]) -> Vec<Candidate> {
     let records: Vec<Value> = std::fs::read_to_string(crate::devices_store::devices_path())
         .ok()
         .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
@@ -154,6 +169,8 @@ fn candidates(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<Candidate> {
                 ephemeral: filament_peerloop::recv::store::record_is_ephemeral(r),
                 enrolled: is_owner_enrolled(ps.store(), Some(me), ps.local_state(), &cert.device_pub, now),
                 access_end: r["principalExpires"].as_u64().filter(|e| *e > 0),
+                last_seen: r["lastSeen"].as_u64().unwrap_or(0),
+                revoked: r["certRevoked"].as_bool().unwrap_or(false),
                 name,
             })
         })
@@ -173,10 +190,13 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
     let now = now_utc_secs();
     // A device with no invited kind on record is someone's only if the owner
     // says so, here, at the prompt; a no is remembered (offered once).
-    let asked: Vec<(String, DeviceKey)> =
-        to_ask(&cands, &me, &offered, now).iter().map(|c| (c.name.clone(), c.key)).collect();
-    for (name, key) in asked {
-        if confirm_yes_no(&format!("  Is {name} one of your own devices? [y/N]: "), false)? {
+    let asked: Vec<(String, DeviceKey, u64)> =
+        to_ask(&cands, &me, &offered, now).iter().map(|c| (c.name.clone(), c.key, c.last_seen)).collect();
+    if !asked.is_empty() {
+        ui::say(ASK_INTRO);
+    }
+    for (name, key, seen) in asked {
+        if confirm_yes_no(&ask_question(&name, seen, now), false)? {
             crate::devices_store::store().devices_mark_invited_as(&name, "device")?;
             if let Some(c) = cands.iter_mut().find(|c| c.key == key) {
                 c.recorded_own = true;
@@ -195,6 +215,21 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
     let keys: Vec<DeviceKey> = offer.iter().map(|c| c.key).collect();
     mark_offered(config_dir, &keys)?;
     Ok(offer.iter().map(|c| c.name.clone()).collect())
+}
+
+/// The line above the "is this yours?" questions. Pure.
+pub(crate) const ASK_INTRO: &str =
+    "  These devices joined with your certificate before whose they are was recorded. Say yes for each one that is yours, and it is enrolled in your mesh after you confirm.";
+
+/// The question for one such device, with when it was last seen. Pure.
+pub(crate) fn ask_question(name: &str, last_seen: u64, now: u64) -> String {
+    let name = crate::access_target::shown(name);
+    let seen = if now.saturating_sub(last_seen) < 300 {
+        "online now".to_string()
+    } else {
+        format!("last seen {}", crate::pending_view::ago_words(last_seen, now))
+    };
+    format!("  Is {name} ({seen}) one of your own devices? [y/N]: ")
 }
 
 /// Ask this device's person whether it joins as one of `owner_name`'s
@@ -242,11 +277,15 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     };
     let object = enrol_for(joined);
     // One touch: a key at hand here (Touch ID, this device's owner-device
-    // key). The phrase is never at hand: it is not asked for here.
-    let at_hand = offered_touchid_key(&config_dir, &ps, Some(&me), &OwnerVerifier::tunlion()).is_some()
-        || offered_owner_device_key(&config_dir, &ps, Some(&me)).is_some();
-    let signed = if at_hand {
-        enrol_screen(name, &device_id(&dev), EnrolFrom::Invited);
+    // key), or the owner's phone, asked with the number on this screen (the
+    // person at this prompt reads it). The phrase is never at hand: it is
+    // not asked for here.
+    let touchid = offered_touchid_key(&config_dir, &ps, Some(&me), &OwnerVerifier::tunlion()).is_some();
+    let owner_key = offered_owner_device_key(&config_dir, &ps, Some(&me)).is_some();
+    let phone = crate::phone_ask::phone_can_receive(&config_dir)
+        && crate::phone_ask::core(&config_dir).offered(&AskPayload::Object(Box::new(object.clone())));
+    let signed = if proof_at_hand(touchid, owner_key, phone) {
+        enrol_screen(name, &dev, EnrolFrom::Invited);
         let auth = OwnerAuthArgs::default();
         owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await
     } else {
@@ -255,12 +294,179 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     mark_offered(&config_dir, &[dev])?;
     match signed {
         Ok(_) => ui::say(&format!("{} {name} is enrolled", ui::paint(ui::Tone::Ok, "ok"))),
-        Err(e) => {
-            owner_sign::queue(std::slice::from_ref(&object), me)?;
-            ui::say(&format!("  {}", queued_line(name, &format!("{e:#}"))));
-        }
+        Err(e) => match after_no_proof(&e) {
+            // The ask's own last line ("Declined on ...", "Cancelled ...")
+            // is already on screen.
+            AfterNoProof::Declined(_) => ui::say(&format!("  {}", declined_line(name))),
+            AfterNoProof::Queue => {
+                owner_sign::queue(std::slice::from_ref(&object), me)?;
+                // Nothing here could sign it: say where the owner key is.
+                match (proof_at_hand(touchid, owner_key, phone), owner_key_at(&config_dir)) {
+                    (false, Some(OwnerKeyAt::Elsewhere(hs))) => {
+                        for line in joined_without_key_lines(name, &hs) {
+                            ui::say(&line);
+                        }
+                    }
+                    _ => ui::say(&format!("  {}", queued_line(name, &why_not_signed(&e)))),
+                }
+            }
+        },
     }
     Ok(())
+}
+
+/// Where owner proof can come from, seen from this device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerKeyAt {
+    /// A live owner key or Touch ID key is held here.
+    Here,
+    /// None here; the devices that hold one, by this device's names (may be
+    /// empty when the store names none).
+    Elsewhere(Vec<String>),
+}
+
+/// Where owner proof is, from this device's store. None without a store.
+pub(crate) fn owner_key_at(config_dir: &Path) -> Option<OwnerKeyAt> {
+    if !PersistentAccessStore::exists(config_dir) {
+        return None;
+    }
+    let me = crate::overlay::overlay_pubkey_bytes().ok()?;
+    let ps = open_initialized_store(config_dir, OwnerVerifier::tunlion()).ok()?;
+    let here = offered_touchid_key(config_dir, &ps, Some(&me), &OwnerVerifier::tunlion()).is_some()
+        || offered_owner_device_key(config_dir, &ps, Some(&me)).is_some();
+    if here {
+        return Some(OwnerKeyAt::Here);
+    }
+    let creds = crate::owner_proof::collect_credentials(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
+    Some(OwnerKeyAt::Elsewhere(crate::owner_proof::owner_key_holders(&creds, crate::access_target::label)))
+}
+
+/// The line `add --for device` prints before the invitation when this
+/// device holds no owner key: the enrolment the join needs is signed on the
+/// device that holds one. Pure.
+pub(crate) fn needs_owner_device_line(holders: &[String]) -> String {
+    match holders {
+        [] => "  This device holds no owner key: once the new device joins, it still needs enrolling in your mesh from a device that holds one, and this screen names the command.".to_string(),
+        hs => format!(
+            "  Your owner key is on {}, not here. Once the new device joins, this screen names the command to run there to make it one of your devices.",
+            crate::owner_proof::and_list(hs)
+        ),
+    }
+}
+
+/// The lines after an own device joined here with no owner key at hand:
+/// where to enrol it without the phrase, and that it also waits here. Pure.
+pub(crate) fn joined_without_key_lines(name: &str, holders: &[String]) -> Vec<String> {
+    let name = crate::access_target::shown(name);
+    match holders {
+        [] => vec![format!("  {}", queued_line(&name, "no owner key is at hand on this device"))],
+        hs => vec![
+            format!(
+                "  {name} joined. Making it one of your devices needs your owner key, which is on {}: run this there:  tunlion enrol {name}",
+                crate::owner_proof::and_list(hs)
+            ),
+            "  It also waits here for  tunlion pending confirm, which on this device takes your recovery phrase.".to_string(),
+        ],
+    }
+}
+
+/// The owner's own devices this device knows that are not enrolled in its
+/// view of the mesh: certified by the same owner, joined as an own device or
+/// with no kind recorded (never a person's), not a runner, not revoked,
+/// access not ended, not this device. By name. Pure.
+pub(crate) fn unenrolled_own<'a>(cands: &'a [Candidate], me: &DeviceKey, now: u64) -> Vec<&'a Candidate> {
+    let mut seen = BTreeSet::new();
+    cands
+        .iter()
+        .filter(|c| c.own_cert && (c.recorded_own || c.unmarked) && !c.ephemeral && !c.revoked && c.key != *me)
+        .filter(|c| !c.enrolled && c.access_end.is_none_or(|end| end > now))
+        .filter(|c| seen.insert(c.key))
+        .collect()
+}
+
+/// [`unenrolled_own`] on this device, by its records and store. Works on a
+/// device that does not hold the fleet key: "same owner" is the owner this
+/// device's own certificate names.
+pub(crate) fn unenrolled_own_here(config_dir: &Path) -> Vec<String> {
+    if !PersistentAccessStore::exists(config_dir) {
+        return Vec::new();
+    }
+    let (Ok(me), Ok(ps)) =
+        (crate::overlay::overlay_pubkey_bytes(), open_initialized_store(config_dir, OwnerVerifier::tunlion()))
+    else {
+        return Vec::new();
+    };
+    let Some(owner) = crate::device_view::same_owner_key() else { return Vec::new() };
+    let cands = candidates_for(&ps, &me, owner);
+    unenrolled_own(&cands, &me, now_utc_secs()).into_iter().map(|c| c.name.clone()).collect()
+}
+
+/// The lines `pending` prints when nothing is queued here but own devices
+/// are not enrolled: their enrolments wait where they were added, and how to
+/// enrol them with the owner key. Empty when there is nothing to say. Pure.
+pub(crate) fn nothing_queued_lines(unenrolled: &[String], key: &OwnerKeyAt) -> Vec<String> {
+    if unenrolled.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<String> = unenrolled.iter().map(|n| crate::access_target::shown(n)).collect();
+    let (are, they, were, them) = if names.len() == 1 { ("is", "it", "was", "it") } else { ("are", "they", "were", "them") };
+    let mut out = vec![format!(
+        "Nothing is queued on this device. {} {are} your {} but not in your mesh yet; a change queued where {they} {were} added waits on that device.",
+        crate::owner_proof::and_list(&names),
+        if names.len() == 1 { "device" } else { "devices" },
+    )];
+    out.push(match key {
+        OwnerKeyAt::Here => format!("  To enrol {them} here with your owner key:"),
+        OwnerKeyAt::Elsewhere(hs) if !hs.is_empty() => {
+            format!("  Your owner key is on {}; to enrol {them}, run there:", crate::owner_proof::and_list(hs))
+        }
+        OwnerKeyAt::Elsewhere(_) => format!("  To enrol {them}, run on a device that holds your owner key:"),
+    });
+    out.extend(names.iter().map(|n| format!("    tunlion enrol {n}")));
+    out
+}
+
+/// Whether the add signs the `Enrol` at once: some owner proof is at hand
+/// here, a key on this device or a phone that can be asked. Pure.
+pub(crate) fn proof_at_hand(touchid: bool, owner_key: bool, phone: bool) -> bool {
+    touchid || owner_key || phone
+}
+
+/// What follows an `Enrol` the add could not sign.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AfterNoProof {
+    /// The phone declined (or the wrong number was picked): final for this
+    /// action, so nothing is queued (no weaker way after a decline, C11).
+    Declined(String),
+    /// Cancelled, expired, interrupted, or no proof here: it waits in the
+    /// pending queue.
+    Queue,
+}
+
+/// Pure: sort the error the signing ended with.
+pub(crate) fn after_no_proof(e: &anyhow::Error) -> AfterNoProof {
+    match e.downcast_ref::<crate::exit_codes::Reported>() {
+        Some(crate::exit_codes::Reported(crate::exit_codes::ExitKind::Denied, Some(line)))
+            if line != crate::phone_ask::CANCELLED_LINE =>
+        {
+            AfterNoProof::Declined(line.clone())
+        }
+        _ => AfterNoProof::Queue,
+    }
+}
+
+/// The reason a queued line gives: the error's own words, or for a reported
+/// cancel, a plain one. Pure.
+fn why_not_signed(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<crate::exit_codes::Reported>() {
+        Some(crate::exit_codes::Reported(_, Some(_))) => "nothing was signed".to_string(),
+        _ => format!("{e:#}"),
+    }
+}
+
+/// The line after a phone declined an own device's enrolment. Pure.
+pub(crate) fn declined_line(name: &str) -> String {
+    format!("{name} joined, but it is not enrolled in your mesh, and nothing was queued. To enrol it later:  tunlion enrol {name}")
 }
 
 /// The line after an add whose `Enrol` waits in the pending queue. Pure.
@@ -284,6 +490,8 @@ mod tests {
             ephemeral: false,
             enrolled: false,
             access_end: None,
+            last_seen: 1_000,
+            revoked: false,
         }
     }
 
@@ -339,6 +547,89 @@ mod tests {
     }
 
     #[test]
+    fn a_revoked_or_long_offline_device_is_not_asked_about() {
+        let me = [9u8; 32];
+        let now = 1_000 + 30 * 86_400;
+        let unmarked = |seed| Candidate { recorded_own: false, unmarked: true, last_seen: now - 3600, ..cand(seed) };
+        let cands = vec![
+            unmarked(1),
+            Candidate { revoked: true, ..unmarked(2) },
+            Candidate { last_seen: now - 8 * 86_400, ..unmarked(3) },
+            Candidate { last_seen: 0, ..unmarked(4) },
+            Candidate { last_seen: now - 6 * 86_400, ..unmarked(5) },
+        ];
+        assert_eq!(names(to_ask(&cands, &me, &BTreeSet::new(), now)), ["d1", "d5"]);
+        assert!(to_offer(&[Candidate { revoked: true, ..cand(6) }], &me, &BTreeSet::new(), now).is_empty());
+    }
+
+    #[test]
+    fn golden_the_question_says_when_the_device_was_seen() {
+        let now = 1_000_000;
+        assert_eq!(ask_question("build-1", now - 10, now), "  Is build-1 (online now) one of your own devices? [y/N]: ");
+        assert_eq!(
+            ask_question("colab-a100", now - 2 * 86_400 - 60, now),
+            "  Is colab-a100 (last seen 2 days ago) one of your own devices? [y/N]: "
+        );
+        assert_eq!(ask_question("pop-os", now - 3 * 3600, now), "  Is pop-os (last seen 3 hours ago) one of your own devices? [y/N]: ");
+    }
+
+    #[test]
+    fn golden_add_says_the_enrolment_needs_the_owner_device() {
+        assert_eq!(
+            needs_owner_device_line(&["macs-macbook-pro".into()]),
+            "  Your owner key is on macs-macbook-pro, not here. Once the new device joins, this screen names the command to run there to make it one of your devices."
+        );
+        assert_eq!(
+            joined_without_key_lines("pixel", &["macs-macbook-pro".into()]),
+            [
+                "  pixel joined. Making it one of your devices needs your owner key, which is on macs-macbook-pro: run this there:  tunlion enrol pixel",
+                "  It also waits here for  tunlion pending confirm, which on this device takes your recovery phrase.",
+            ]
+        );
+        assert!(needs_owner_device_line(&[]).starts_with("  This device holds no owner key"));
+    }
+
+    #[test]
+    fn golden_nothing_queued_here_says_where_and_how() {
+        let names = vec!["pixel".to_string(), "build-1".to_string()];
+        assert_eq!(
+            nothing_queued_lines(&names, &OwnerKeyAt::Here),
+            [
+                "Nothing is queued on this device. pixel and build-1 are your devices but not in your mesh yet; a change queued where they were added waits on that device.",
+                "  To enrol them here with your owner key:",
+                "    tunlion enrol pixel",
+                "    tunlion enrol build-1",
+            ]
+        );
+        assert_eq!(
+            nothing_queued_lines(&names[..1], &OwnerKeyAt::Elsewhere(vec!["macs-macbook-pro".into()])),
+            [
+                "Nothing is queued on this device. pixel is your device but not in your mesh yet; a change queued where it was added waits on that device.",
+                "  Your owner key is on macs-macbook-pro; to enrol it, run there:",
+                "    tunlion enrol pixel",
+            ]
+        );
+        assert!(nothing_queued_lines(&[], &OwnerKeyAt::Here).is_empty());
+    }
+
+    #[test]
+    fn unenrolled_own_devices_leave_out_people_runners_and_the_revoked() {
+        let me = [9u8; 32];
+        let cands = vec![
+            cand(1),
+            Candidate { recorded_own: false, unmarked: true, ..cand(2) },
+            Candidate { recorded_own: false, unmarked: false, ..cand(3) },
+            Candidate { ephemeral: true, ..cand(4) },
+            Candidate { revoked: true, ..cand(5) },
+            Candidate { enrolled: true, ..cand(6) },
+            Candidate { own_cert: false, ..cand(7) },
+            Candidate { access_end: Some(50), ..cand(8) },
+            Candidate { key: me, ..cand(10) },
+        ];
+        assert_eq!(names(unenrolled_own(&cands, &me, 100)), ["d1", "d2"]);
+    }
+
+    #[test]
     fn a_device_is_offered_once() {
         let me = [9u8; 32];
         let cands = vec![cand(1), cand(2)];
@@ -353,6 +644,32 @@ mod tests {
         let me = [9u8; 32];
         let cands = vec![cand(1), Candidate { name: "again".into(), ..cand(1) }];
         assert_eq!(names(to_offer(&cands, &me, &BTreeSet::new(), 100)), ["d1"]);
+    }
+
+    #[test]
+    fn the_phone_counts_as_proof_at_hand() {
+        assert!(proof_at_hand(false, false, true), "a phone that can be asked signs at the add");
+        assert!(proof_at_hand(true, false, false));
+        assert!(proof_at_hand(false, true, false));
+        assert!(!proof_at_hand(false, false, false), "nothing here: it queues");
+    }
+
+    #[test]
+    fn a_phone_decline_is_final_and_a_cancel_queues() {
+        use crate::exit_codes::{ExitKind, Reported};
+        let declined = anyhow::Error::new(Reported(ExitKind::Denied, Some("Declined on Pixel. Nothing was signed.".into())));
+        assert_eq!(after_no_proof(&declined), AfterNoProof::Declined("Declined on Pixel. Nothing was signed.".into()));
+        // #1127's rule: a withdraw from outside ends the run, nothing signed.
+        // It is final here too: nothing is queued behind it.
+        let withdrawn = anyhow::Error::new(Reported(ExitKind::Denied, Some("Withdrawn. Nothing was signed.".into())));
+        assert_eq!(after_no_proof(&withdrawn), AfterNoProof::Declined("Withdrawn. Nothing was signed.".into()));
+        let cancelled = anyhow::Error::new(Reported(ExitKind::Denied, Some(crate::phone_ask::CANCELLED_LINE.into())));
+        assert_eq!(after_no_proof(&cancelled), AfterNoProof::Queue);
+        assert_eq!(after_no_proof(&anyhow::anyhow!("no owner key is at hand on this device")), AfterNoProof::Queue);
+        assert_eq!(
+            declined_line("pixel"),
+            "pixel joined, but it is not enrolled in your mesh, and nothing was queued. To enrol it later:  tunlion enrol pixel"
+        );
     }
 
     #[test]

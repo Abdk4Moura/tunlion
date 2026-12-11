@@ -52,7 +52,7 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 #[cfg(unix)]
-                ref store_lane,
+                ref priority_lane,
                 #[cfg(unix)]
                 ref read_lane,
                 #[cfg(unix)]
@@ -67,6 +67,12 @@ impl RecvLoop<'_> {
                 ref mut read_losses,
                 #[cfg(unix)]
                 ref mut lane_watch,
+                #[cfg(unix)]
+                ref priority_watch,
+                #[cfg(unix)]
+                ref store_lane,
+                #[cfg(unix)]
+                ref store_watch,
                 ..
             },
             mesh: MeshState {
@@ -179,7 +185,7 @@ impl RecvLoop<'_> {
                         }
                     }
                     let cache = access_cache.clone();
-                    store_lane.write(move || {
+                    priority_lane.write("access sync", move || {
                         if config_dir.as_os_str().is_empty()
                             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
                         {
@@ -316,7 +322,7 @@ impl RecvLoop<'_> {
                         if let Some(self_key) = host.device_pubkey_bytes() {
                             let now = crate::access_store::now_utc_secs();
                             let is_eph = access_cache
-                                .with_store(&config_dir, |ps| {
+                                .with_store_within(&config_dir, crate::access_store::DECISION_WAIT, |ps| {
                                     Ok(crate::authkey_access::is_self_ephemeral_key_joined(
                                         ps.store(),
                                         &self_key,
@@ -486,6 +492,14 @@ impl RecvLoop<'_> {
                             &read_losses,
                             held.len(),
                         ),
+                        // The priority lane (identity proofs, access
+                        // changes, rosters): a job that has not come back
+                        // holds every link's proof and every cut.
+                        "priority_lane": priority_watch.health(priority_lane.running_for()),
+                        // The store lane (access gossip, LAN, fleet index,
+                        // auth-key and history writes): the job running now,
+                        // by name, and whether it is stuck.
+                        "store_lane": store_watch.health(store_lane.running_for()),
                         // Every daemon flag, so `up` over this daemon can
                         // tell whether the flags it was given are already in
                         // effect.
@@ -627,11 +641,15 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 ref read_lane,
+                ref priority_lane,
                 ref mut read_seqs,
                 ref mut held,
                 ref mut ctl_reads,
                 ref mut read_losses,
                 ref mut lane_watch,
+                ref mut priority_watch,
+                ref store_lane,
+                ref mut store_watch,
                 ..
             },
             ..
@@ -665,6 +683,24 @@ impl RecvLoop<'_> {
         // A read-lane job that has not come back stalls all of the above: say
         // so (once, and again when it is over). Only said, never acted on.
         if let Some(line) = lane_watch.observe(read_lane.running_for(), held.len()) {
+            log.critical(&line);
+        }
+        // So does a priority-lane job: links' identity proofs and the
+        // owner's cuts wait behind it.
+        if let Some(line) = priority_watch.observe(
+            "priority",
+            "identity proofs, access changes and rosters",
+            priority_lane.running_for(),
+        ) {
+            log.critical(&line);
+        }
+        // And a store-lane job: every write queued behind it waits (access
+        // gossip, LAN learning, fleet indexing, auth-key admissions).
+        if let Some(line) = store_watch.observe(
+            "store",
+            "access gossip, LAN, fleet-index and auth-key writes",
+            store_lane.running_for(),
+        ) {
             log.critical(&line);
         }
     }
