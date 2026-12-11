@@ -139,7 +139,7 @@ impl RecvLoop<'_> {
                 ..
             },
             reads: StoreReads {
-                ref store_lane,
+                ref priority_lane,
                 ..
             },
             ..
@@ -158,7 +158,8 @@ impl RecvLoop<'_> {
         // The check is on the loop and writes nothing. The
         // provisional identity record (a tmp write, an fsync and
         // a rename) is a durable
-        // write: off the loop, in order (StoreLane). The link is
+        // write: off the loop, in order, on the priority lane, so it never
+        // waits behind the store lane's gossip and LAN work. The link is
         // marked proven, and a held ChannelReady released, only
         // when the write is done (the store-lane stretch).
         // A link-bound (0x03) proof signs this link's DTLS fingerprints.
@@ -182,7 +183,7 @@ impl RecvLoop<'_> {
             let (identity, pid) = (ports.identity.clone(), pid.clone());
             // A link-bound proof holds only on these fingerprints.
             let proven_fps = if v["binding_type"].as_u64() == Some(0x03) { fps.clone() } else { None };
-            store_lane.write(move || {
+            priority_lane.write("identity proof", move || {
                 let record = identity.record_exposed_identity(&pid, &cert);
                 StoreDone::IdentityExposed { pid, nonce, cert, record, fps: proven_fps }
             });
@@ -437,7 +438,7 @@ impl RecvLoop<'_> {
                 Some(device_pub) => {
                     if cert_renewing.insert(device_pub) {
                         let (identity, pid) = (ports.identity.clone(), pid.clone());
-                        store_lane.write(move || StoreDone::CertRenewed {
+                        store_lane.write("cert renewal", move || StoreDone::CertRenewed {
                             outcome: identity.renew_device_cert(&device_pub),
                             pid,
                             device_pub,
@@ -465,7 +466,7 @@ impl RecvLoop<'_> {
         // certificate record (a durable write): off the loop, in
         // order (StoreLane). Nothing on the loop waits for it.
         let (identity, v) = (ports.identity.clone(), v.clone());
-        store_lane.write(move || {
+        store_lane.write("cert adopt", move || {
             identity.adopt_renewed_cert(&v);
             StoreDone::CertAdopted
         });

@@ -139,6 +139,16 @@ pub(super) struct Revocation {
 pub(super) struct StoreReads {
     pub(super) store_lane: StoreLane,
     pub(super) recv_lane: StoreLane,
+    /// The writes that decide who a link is and whether it may stay:
+    /// identity proofs (`identity-expose`), the owner's access changes
+    /// (`AccessSync`: cuts and freezes) and rosters (a removal revokes). A
+    /// link is usable by its key only once its proof is applied, and a cut
+    /// must reach a link proven after it, so none of these waits behind the
+    /// access-gossip and LAN work the store lane carries (a backlog there
+    /// held key-joined links keyless for five minutes after a reconnect).
+    /// In order among themselves: a cut queued after a proof is applied
+    /// after it, and closes that link.
+    pub(super) priority_lane: StoreLane,
     pub(super) read_lane: StoreLane,
     pub(super) scan_in_flight: held_reads::ReadSlot<(bool, Vec<Req>)>,
     /// The warm-hold tick's read in flight, and the read back and waiting
@@ -151,6 +161,11 @@ pub(super) struct StoreReads {
     pub(super) ctl_reads: held_reads::ReadBatch<Req>,
     pub(super) read_losses: held_reads::ReadLosses,
     pub(super) lane_watch: held_reads::LaneWatch,
+    /// Watches the priority lane's running job (reports only).
+    pub(super) priority_watch: held_reads::WriteLaneWatch,
+    /// Watches the store lane's running job (reports only): a job that does
+    /// not come back names itself, with what waits behind it.
+    pub(super) store_watch: held_reads::WriteLaneWatch,
     pub(super) access_cache: crate::access_store::SharedAccessStore,
     pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
     pub(super) safety_probe_rate: HashMap<String, (Instant, u32)>,

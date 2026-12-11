@@ -2823,8 +2823,90 @@ pub struct AccessLock {
     _file: File,
 }
 
+/// How long a DECISION waits for the access store (its in-process cache and
+/// the cross-process `access.lock`). Decisions run on async threads, the
+/// daemon's event loop among them; a lock held by another process (a CLI
+/// command, a stopped process) must not hold that thread. Past this the
+/// decision fails closed (refused). Writes and gossip off the loop keep
+/// waiting for the lock as before.
+///
+/// Three seconds: another process opening the store holds the lock while it
+/// verifies every object (0.6 s for 5k objects on a fast box, a few times
+/// that on a small VPS), and a decision should outwait that rather than
+/// refuse; well under the loop watchdog (20 s) and a link's silence bound.
+pub const DECISION_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+thread_local! {
+    /// The deadline the access-store locks taken on this thread must be
+    /// acquired by (`SharedAccessStore::with_store_within`); `None` waits.
+    static LOCK_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets this thread's lock deadline for its lifetime, then restores the one
+/// before it.
+struct DeadlineScope(Option<std::time::Instant>);
+
+impl DeadlineScope {
+    fn set(deadline: std::time::Instant) -> Self {
+        // An enclosing, earlier deadline still holds.
+        let before = LOCK_DEADLINE.with(|d| d.get());
+        let next = before.map_or(deadline, |b| b.min(deadline));
+        LOCK_DEADLINE.with(|d| d.set(Some(next)));
+        DeadlineScope(before)
+    }
+}
+
+impl Drop for DeadlineScope {
+    fn drop(&mut self) {
+        LOCK_DEADLINE.with(|d| d.set(self.0));
+    }
+}
+
+/// The error a lock not acquired by its deadline gives.
+fn busy_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "the access store is busy: its lock is held elsewhere (another tunlion process?)",
+    )
+}
+
+/// Whether `e` is a lock not acquired by its deadline: the store is busy, not
+/// unreadable. A caller never takes it for a corrupt store.
+pub fn is_busy(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<io::Error>().is_some_and(|io| io.kind() == io::ErrorKind::WouldBlock))
+}
+
+/// Poll `try_once` until it succeeds or `deadline` passes, sleeping a little
+/// longer each time (2 ms up to 25 ms).
+fn poll_until<T>(deadline: std::time::Instant, mut try_once: impl FnMut() -> io::Result<Option<T>>) -> io::Result<T> {
+    let mut nap = std::time::Duration::from_millis(2);
+    loop {
+        if let Some(v) = try_once()? {
+            return Ok(v);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(busy_error());
+        }
+        std::thread::sleep(nap.min(deadline - now));
+        nap = (nap * 2).min(std::time::Duration::from_millis(25));
+    }
+}
+
 impl AccessLock {
+    /// Take the store's lock. On a thread with a lock deadline
+    /// (`SharedAccessStore::with_store_within`) it is tried until then and
+    /// fails as busy ([`is_busy`]); otherwise it waits.
     pub fn acquire(path: &Path) -> io::Result<Self> {
+        match LOCK_DEADLINE.with(|d| d.get()) {
+            Some(deadline) => poll_until(deadline, || Self::acquire_mode(path, false)),
+            None => Self::acquire_mode(path, true).map(|l| l.expect("a blocking lock is taken")),
+        }
+    }
+
+    /// `wait`: block until the lock is free. Otherwise `Ok(None)` when another
+    /// holder has it.
+    fn acquire_mode(path: &Path, wait: bool) -> io::Result<Option<Self>> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -2841,23 +2923,31 @@ impl AccessLock {
         {
             use std::os::unix::io::AsRawFd;
             let fd = file.as_raw_fd();
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            let op = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
+            let rc = unsafe { libc::flock(fd, op) };
             if rc != 0 {
-                return Err(io::Error::last_os_error());
+                let e = io::Error::last_os_error();
+                if !wait && e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                    return Ok(None);
+                }
+                return Err(e);
             }
         }
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Foundation::HANDLE;
-            use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+            use windows_sys::Win32::Storage::FileSystem::{
+                LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            };
             use windows_sys::Win32::System::IO::OVERLAPPED;
             let handle = file.as_raw_handle() as HANDLE;
             let mut overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+            let flags = if wait { LOCKFILE_EXCLUSIVE_LOCK } else { LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY };
             let ok = unsafe {
                 LockFileEx(
                     handle,
-                    LOCKFILE_EXCLUSIVE_LOCK,
+                    flags,
                     0,
                     u32::MAX,
                     u32::MAX,
@@ -2865,10 +2955,17 @@ impl AccessLock {
                 )
             };
             if ok == 0 {
-                return Err(io::Error::last_os_error());
+                let e = io::Error::last_os_error();
+                // ERROR_LOCK_VIOLATION: another handle holds it.
+                if !wait && e.raw_os_error() == Some(33) {
+                    return Ok(None);
+                }
+                return Err(e);
             }
         }
-        Ok(AccessLock { _file: file })
+        #[cfg(not(any(unix, windows)))]
+        let _ = wait;
+        Ok(Some(AccessLock { _file: file }))
     }
 }
 
@@ -3193,10 +3290,40 @@ impl SharedAccessStore {
         config_dir: &Path,
         f: impl FnOnce(&mut PersistentAccessStore) -> Result<R>,
     ) -> Result<R> {
-        let mut guard = self
+        let guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::with_guard(guard, config_dir, f)
+    }
+
+    /// [`with_store`](Self::with_store), giving up as busy ([`is_busy`]) when
+    /// the store is not free within `wait`: this cache's lock (another thread
+    /// holds it, maybe waiting for the file lock) and the file lock
+    /// (`access.lock`, another process). For a caller on an async thread,
+    /// which must not be held: decisions (`DECISION_WAIT`), and every caller
+    /// on the daemon's event loop. A busy store keeps its cached state.
+    pub fn with_store_within<R>(
+        &self,
+        config_dir: &Path,
+        wait: std::time::Duration,
+        f: impl FnOnce(&mut PersistentAccessStore) -> Result<R>,
+    ) -> Result<R> {
+        let _scope = DeadlineScope::set(std::time::Instant::now() + wait);
+        let deadline = LOCK_DEADLINE.with(|d| d.get()).expect("set above");
+        let guard = poll_until(deadline, || match self.inner.try_lock() {
+            Ok(g) => Ok(Some(g)),
+            Err(std::sync::TryLockError::Poisoned(p)) => Ok(Some(p.into_inner())),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+        })?;
+        Self::with_guard(guard, config_dir, f)
+    }
+
+    fn with_guard<R>(
+        mut guard: std::sync::MutexGuard<'_, Option<(PathBuf, PersistentAccessStore)>>,
+        config_dir: &Path,
+        f: impl FnOnce(&mut PersistentAccessStore) -> Result<R>,
+    ) -> Result<R> {
         let needs_open = !matches!(&*guard, Some((dir, _)) if dir == config_dir);
         if needs_open {
             match PersistentAccessStore::open(config_dir) {
@@ -3211,7 +3338,10 @@ impl SharedAccessStore {
             unreachable!("store initialized above");
         };
         if let Err(e) = ps.reload_incremental() {
-            *guard = None;
+            // Busy is not unreadable: what is cached stays.
+            if !is_busy(&e) {
+                *guard = None;
+            }
             return Err(e);
         }
         match f(ps) {
@@ -3316,14 +3446,27 @@ impl PersistentAccessStore {
         let log_gen_path = dir.join(LOG_GEN_FILE);
         let local_path = dir.join(LOCAL_FILE);
 
-        let _lock = AccessLock::acquire(&lock_path)
-            .with_context(|| format!("lock {}", lock_path.display()))?;
-        let local_state = read_local_state(&local_path)?;
+        // READ under the lock, VERIFY after it. The lock makes the read a
+        // consistent snapshot (local state, log generation, the log itself,
+        // its torn tail truncated); checking every object's signature is
+        // pure work over that snapshot and needs no lock. Held through the
+        // check, it kept every other process's access decision waiting for
+        // as long as this one verified the whole log (0.6 s for 5k objects
+        // on a fast box, a few times that on a small VPS), for every command
+        // that opened the store. A change another process makes after the
+        // snapshot is read by the next reload, as for any open store: the
+        // offset, generation and inode recorded here are the snapshot's.
+        let (local_state, loaded_log_gen, raws, loaded_log_offset, last_truncated_bytes, loaded_log_ino) = {
+            let _lock = AccessLock::acquire(&lock_path)
+                .with_context(|| format!("lock {}", lock_path.display()))?;
+            let local_state = read_local_state(&local_path)?;
+            let loaded_log_gen = read_log_gen(&log_gen_path)?;
+            let (raws, loaded_log_offset, last_truncated_bytes) =
+                read_object_log_from(&objects_path, 0, true)?;
+            let loaded_log_ino = file_ino(&objects_path);
+            (local_state, loaded_log_gen, raws, loaded_log_offset, last_truncated_bytes, loaded_log_ino)
+        };
         let root = local_state.root_hash()?.unwrap_or([0u8; 32]);
-        let loaded_log_gen = read_log_gen(&log_gen_path)?;
-        let (raws, loaded_log_offset, last_truncated_bytes) =
-            read_object_log_from(&objects_path, 0, true)?;
-        let loaded_log_ino = file_ino(&objects_path);
         let mut store = Store::new(root);
         if let Err((idx, reason)) = load_own_log(&mut store, &raws, verifier.as_ref()) {
             bail!(
@@ -3375,8 +3518,28 @@ impl PersistentAccessStore {
                 }
             }
         }
-        ps.note_redeem_sights_in(&held, true)?;
+        // Stamping writes local state, so it is done under the lock again,
+        // against the store as it is NOW (another process may have stamped
+        // some of them, or written local state, since the snapshot): only
+        // when a sight is missing, which is almost never.
+        if ps.sights_missing(&held) {
+            let _lock = AccessLock::acquire(&ps.lock_path)
+                .with_context(|| format!("lock {}", ps.lock_path.display()))?;
+            ps.refresh_unlocked()?;
+            ps.note_redeem_sights_in(&held, true)?;
+        }
         Ok(ps)
+    }
+
+    /// Whether any of these held redemptions has no first-sight stamp. Pure.
+    fn sights_missing(&self, hashes: &[Hash]) -> bool {
+        hashes.iter().any(|h| match self.store.get(h).map(|s| &s.object) {
+            Some(Object::Redeem { key_id, device, .. }) => !self
+                .local_state
+                .redeem_sight
+                .contains_key(&format!("{}/{}", key_id_str(key_id), device_id(device))),
+            _ => false,
+        })
     }
 
     /// Reload any changes persisted by sibling processes while holding the store lock.
@@ -8792,5 +8955,124 @@ mod tests {
         assert_eq!(ps.local_state().last_heard, 7);
         assert!(ps.local_state().never.contains("shell"));
         assert!(ps.local_state().held_heads.is_empty());
+    }
+
+    /// Opening a store checks every object's signature WITHOUT holding
+    /// `access.lock`: another process's decision is never kept waiting for a
+    /// whole-log verification. Every signature check here finds the lock free
+    /// (taken and let go on a fresh descriptor), and the store still opens
+    /// with every object.
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_store_verifies_its_objects_without_holding_the_lock() {
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct LockProbe {
+            lock: PathBuf,
+            checks: Arc<AtomicUsize>,
+            held: Arc<AtomicBool>,
+            inner: OwnerVerifier,
+        }
+        impl Verifier for LockProbe {
+            fn verify(&self, key: &PublicKey, message: &[u8], signature: &[u8]) -> bool {
+                self.checks.fetch_add(1, Ordering::Relaxed);
+                let f = File::open(&self.lock).expect("the lock file");
+                if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+                } else {
+                    self.held.store(true, Ordering::Relaxed);
+                }
+                self.inner.verify(key, message, signature)
+            }
+        }
+
+        let dir = TempDir::new("open-unlocked");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, a_dev) = gen_ed25519();
+        {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            ps.insert_signed(&sign_phrase(
+                &phrase,
+                Object::Genesis {
+                    cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+                },
+            ))
+            .unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+            for _ in 0..20 {
+                let (_, d) = gen_ed25519();
+                ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+            }
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None })).unwrap();
+        }
+        let checks = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(AtomicBool::new(false));
+        let probe = LockProbe {
+            lock: dir.0.join(ACCESS_DIR).join(LOCK_FILE),
+            checks: checks.clone(),
+            held: held.clone(),
+            inner: OwnerVerifier::tunlion(),
+        };
+        let ps = PersistentAccessStore::open_with_verifier(&dir.0, Arc::new(probe)).expect("opens");
+        assert!(checks.load(Ordering::Relaxed) >= 23, "every object was checked: {}", checks.load(Ordering::Relaxed));
+        assert!(!held.load(Ordering::Relaxed), "a signature was checked while the lock was held");
+        assert_eq!(ps.store().len(), 23);
+    }
+
+    /// A lock held elsewhere makes a bounded wait give up as busy, within its
+    /// bound, and keeps what is cached; once the lock is free the same call
+    /// reads the store. An unbounded wait is untouched (it is not run here: it
+    /// would wait for the lock).
+    #[test]
+    fn a_held_lock_makes_a_bounded_wait_busy_and_keeps_the_cache() {
+        let dir = TempDir::new("busy-lock");
+        let cache = SharedAccessStore::new();
+        cache.with_store(&dir.0, |_| Ok(())).expect("an empty store opens");
+        let held = AccessLock::acquire(&dir.0.join(ACCESS_DIR).join(LOCK_FILE)).expect("held elsewhere");
+        let at = std::time::Instant::now();
+        let r = cache.with_store_within(&dir.0, std::time::Duration::from_millis(200), |_| Ok(()));
+        let took = at.elapsed();
+        let e = r.expect_err("busy while the lock is held");
+        assert!(is_busy(&e), "{e:#}");
+        assert!(took >= std::time::Duration::from_millis(200) && took < std::time::Duration::from_secs(2), "{took:?}");
+        assert!(cache.inner.lock().unwrap().is_some(), "a busy store keeps what is cached");
+        // The deadline ends with the call: a later unbounded lock on this
+        // thread waits as before (here it is free).
+        drop(held);
+        assert!(LOCK_DEADLINE.with(|d| d.get()).is_none());
+        cache.with_store_within(&dir.0, std::time::Duration::from_millis(200), |_| Ok(())).expect("free again");
+    }
+
+    /// The cache's own lock counts too: a thread holding it (waiting on the
+    /// file lock, say) makes a bounded wait busy rather than hold the caller.
+    #[test]
+    fn a_held_cache_lock_makes_a_bounded_wait_busy() {
+        let dir = TempDir::new("busy-cache");
+        let cache = SharedAccessStore::new();
+        cache.with_store(&dir.0, |_| Ok(())).expect("an empty store opens");
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let other = cache.clone();
+        let dir2 = dir.0.clone();
+        let t = std::thread::spawn(move || {
+            other
+                .with_store(&dir2, |_| {
+                    held_tx.send(()).unwrap();
+                    let _ = go_rx.recv();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        held_rx.recv().unwrap();
+        let e = cache
+            .with_store_within(&dir.0, std::time::Duration::from_millis(100), |_| Ok(()))
+            .expect_err("busy while another thread holds the cache");
+        assert!(is_busy(&e), "{e:#}");
+        go_tx.send(()).unwrap();
+        t.join().unwrap();
+        cache.with_store_within(&dir.0, std::time::Duration::from_millis(100), |_| Ok(())).expect("free again");
     }
 }

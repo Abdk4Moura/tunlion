@@ -36,7 +36,7 @@ jobs:
       # cc-rs needs x86_64-linux-musl-gcc for the C deps; the release
       # workflow installs the same package.
       - name: musl toolchain
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" musl-tools
 
       - uses: actions/cache@v4
         with:

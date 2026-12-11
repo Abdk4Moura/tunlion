@@ -47,7 +47,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       # The popover's text stack (Slint through fontique) links fontconfig.
       - name: fontconfig headers
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" libfontconfig1-dev
       - name: No path dependency leaves desktop/, one shared file, serde only, Slint only in the popover
         run: python3 desktop/scripts/check-deps.py
       - name: Unit tests (common, tray model and icon, popover rules and placement)
@@ -141,8 +141,7 @@ jobs:
       - name: Linux build and measuring tools
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libfontconfig1-dev libxkbcommon-x11-0 patchelf rpm xvfb dbus-x11 xdotool
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" libwebkit2gtk-4.1-dev librsvg2-dev libfontconfig1-dev libxkbcommon-x11-0 patchelf rpm xvfb dbus-x11 xdotool
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |

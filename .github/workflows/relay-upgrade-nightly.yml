@@ -63,8 +63,7 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
       - name: Install coturn
         run: |
-          sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq coturn
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" coturn
           sudo systemctl stop coturn >/dev/null 2>&1 || true
       - name: Build tunlion (release, test-hooks)
         working-directory: cli
