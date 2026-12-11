@@ -107,13 +107,58 @@ mod imp {
         try_exec_at(&crate::ctl::control_sock_path(), peer, opts, interrupted).await
     }
 
+    /// How long `exec` asks again while the daemon says a live link is still
+    /// proving its key (`WARM_MISS_PROVING`): a link re-made after a network
+    /// change proves within seconds, and a key-joined device has no other
+    /// way to be reached. Bounded; then it is an ordinary miss.
+    pub(crate) const PROVING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+    const PROVING_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
     /// `try_exec` against an explicit socket path, so tests can drive a fake
-    /// daemon with no process-global config or TTY.
+    /// daemon with no process-global config or TTY. While the daemon says a
+    /// link is still proving its key, the request is asked again, for at most
+    /// `PROVING_WAIT`: the daemon sent nothing to the peer on such a miss, so
+    /// asking again cannot run the command twice.
     pub(crate) async fn try_exec_at(
         path: &Path,
         peer: &str,
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
+    ) -> WarmExec {
+        try_exec_at_within(path, peer, opts, interrupted, PROVING_WAIT).await
+    }
+
+    pub(crate) async fn try_exec_at_within(
+        path: &Path,
+        peer: &str,
+        opts: &ExecOpts,
+        interrupted: &mut Interrupted,
+        proving_wait: std::time::Duration,
+    ) -> WarmExec {
+        let deadline = tokio::time::Instant::now() + proving_wait;
+        loop {
+            let mut proving = false;
+            let r = try_exec_once(path, peer, opts, interrupted, &mut proving).await;
+            if !proving {
+                return r;
+            }
+            if tokio::time::Instant::now() + PROVING_RETRY > deadline {
+                crate::ui::debug(&format!("exec: a link to '{peer}' is still proving its key; giving up the warm path"));
+                return WarmExec::NoPath;
+            }
+            crate::ui::debug(&format!("exec: a link to '{peer}' is still proving its key; asking again"));
+            tokio::time::sleep(PROVING_RETRY).await;
+        }
+    }
+
+    /// One warm request. `proving` is set when the daemon missed because a
+    /// live link is still proving its key (the result is then `NoPath`).
+    async fn try_exec_once(
+        path: &Path,
+        peer: &str,
+        opts: &ExecOpts,
+        interrupted: &mut Interrupted,
+        proving: &mut bool,
     ) -> WarmExec {
         if crate::ctl::reuse_disabled() || !supports_warm_exec_at(path).await {
             return WarmExec::NoPath;
@@ -189,6 +234,7 @@ mod imp {
         }
         let err = v["err"].as_str().unwrap_or("rejected").to_string();
         if err.starts_with("no warm path") {
+            *proving = err == filament_peerloop::conn::WARM_MISS_PROVING;
             return WarmExec::NoPath;
         }
         if let Some(frame) = err.strip_prefix("refused-frame: ") {
@@ -449,6 +495,97 @@ mod tests {
             WarmExec::NoPath => panic!("a failed after-open reply became a cold fallback"),
             WarmExec::Done(Ok(code)) => panic!("unexpected exit {code}"),
         }
+    }
+
+    /// A fake daemon that answers the probe, then misses `proving` exec
+    /// requests with "still proving", then answers `last`; returns how many
+    /// exec requests it saw.
+    #[cfg(unix)]
+    async fn proving_daemon(path: std::path::PathBuf, proving: usize, last: serde_json::Value) -> (tokio::task::JoinHandle<usize>, std::path::PathBuf) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let mut execs = 0usize;
+            loop {
+                let Ok(Ok((mut s, _))) = tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await else {
+                    return execs;
+                };
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while s.read(&mut byte).await.unwrap_or(0) == 1 && byte[0] != b'\n' {
+                    buf.push(byte[0]);
+                }
+                let v: serde_json::Value = serde_json::from_slice(&buf).unwrap_or_default();
+                let reply = if v["op"].as_str() == Some("exec-cap") {
+                    serde_json::json!({ "ok": true })
+                } else {
+                    execs += 1;
+                    if execs <= proving {
+                        serde_json::json!({ "ok": false, "err": filament_peerloop::conn::WARM_MISS_PROVING })
+                    } else {
+                        last.clone()
+                    }
+                };
+                let _ = s.write_all(format!("{reply}\n").as_bytes()).await;
+                let _ = s.flush().await;
+            }
+        });
+        (server, path)
+    }
+
+    #[cfg(unix)]
+    fn short_sock(tag: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from("/tmp").join(format!(
+            "fw-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("control.sock")
+    }
+
+    #[cfg(unix)]
+    fn true_opts() -> crate::exec_send::ExecOpts {
+        crate::exec_send::ExecOpts { argv: vec!["true".to_string()], tty: false, cwd: None, env: Vec::new(), ask: None }
+    }
+
+    /// A link re-made after a network change is live before its key is
+    /// proven: the daemon misses with "still proving", and exec asks again
+    /// until the link is placed, instead of failing at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_proving_miss_is_asked_again_until_the_link_is_placed() {
+        let _cfg = crate::tests::scratch_config_dir("a_proving_miss_is_asked_again_until_the");
+        let last = serde_json::json!({ "ok": false, "err": "failed: the warm link could not carry the exec open" });
+        let (server, path) = proving_daemon(short_sock("prove"), 2, last).await;
+        let mut never: crate::exec_send::Interrupted =
+            Box::pin(std::future::pending::<(crate::platform::TreeSignal, i32)>());
+        let result = super::imp::try_exec_at(&path, "box", &true_opts(), &mut never).await;
+        let execs = server.await.unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(execs, 3, "two proving misses, then the request that was placed");
+        assert!(matches!(result, WarmExec::Done(Err(_))), "the third answer is the one returned");
+    }
+
+    /// The wait is bounded: a link that never proves is an ordinary miss
+    /// (cold fallback) once the bound passes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_that_never_proves_is_a_miss_within_the_bound() {
+        let _cfg = crate::tests::scratch_config_dir("a_link_that_never_proves_is_a_miss_with");
+        let (server, path) = proving_daemon(short_sock("never"), usize::MAX, serde_json::Value::Null).await;
+        let mut never: crate::exec_send::Interrupted =
+            Box::pin(std::future::pending::<(crate::platform::TreeSignal, i32)>());
+        let at = std::time::Instant::now();
+        let result =
+            super::imp::try_exec_at_within(&path, "box", &true_opts(), &mut never, std::time::Duration::from_millis(800)).await;
+        let took = at.elapsed();
+        let execs = server.await.unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(matches!(result, WarmExec::NoPath), "a miss after the bound");
+        assert!(execs >= 2, "asked again within the bound ({execs})");
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 
     #[test]

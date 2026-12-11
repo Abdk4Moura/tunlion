@@ -80,7 +80,14 @@ pub async fn handle_warm_exec(
     };
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         crate::daemon_ctl::log_warm_miss(conn, &peer);
-        req.reject("no warm path: no live link to that peer").await;
+        // A link that may be this peer is still proving its key: say so, and
+        // the client asks again shortly instead of giving up (nothing was
+        // sent, so asking again is safe).
+        if crate::conn::proof_in_flight(conn, filament_transport::clock::Instant::now()) {
+            req.reject(crate::conn::WARM_MISS_PROVING).await;
+        } else {
+            req.reject("no warm path: no live link to that peer").await;
+        }
         return;
     };
     conn.log.debug(&format!(
