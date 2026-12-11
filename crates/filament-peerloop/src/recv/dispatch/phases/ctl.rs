@@ -52,7 +52,7 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 #[cfg(unix)]
-                ref store_lane,
+                ref priority_lane,
                 #[cfg(unix)]
                 ref read_lane,
                 #[cfg(unix)]
@@ -67,6 +67,8 @@ impl RecvLoop<'_> {
                 ref mut read_losses,
                 #[cfg(unix)]
                 ref mut lane_watch,
+                #[cfg(unix)]
+                ref priority_watch,
                 ..
             },
             mesh: MeshState {
@@ -179,7 +181,7 @@ impl RecvLoop<'_> {
                         }
                     }
                     let cache = access_cache.clone();
-                    store_lane.write(move || {
+                    priority_lane.write(move || {
                         if config_dir.as_os_str().is_empty()
                             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
                         {
@@ -208,6 +210,12 @@ impl RecvLoop<'_> {
                                 now,
                             );
                             let held = crate::access_store::held_hashes_from_store(ps.store());
+                            cache.set_mesh_members(Some(crate::access_store::mesh_members(
+                                ps.store(),
+                                self_key.as_ref(),
+                                ps.local_state(),
+                                now,
+                            )));
                             let live: Vec<(String, [u8; 32])> = connected
                                 .iter()
                                 .filter(|(_, k)| !newly_cut_devices.contains(k))
@@ -310,7 +318,7 @@ impl RecvLoop<'_> {
                         if let Some(self_key) = host.device_pubkey_bytes() {
                             let now = crate::access_store::now_utc_secs();
                             let is_eph = access_cache
-                                .with_store(&config_dir, |ps| {
+                                .with_store_within(&config_dir, crate::access_store::DECISION_WAIT, |ps| {
                                     Ok(crate::authkey_access::is_self_ephemeral_key_joined(
                                         ps.store(),
                                         &self_key,
@@ -480,6 +488,10 @@ impl RecvLoop<'_> {
                             &read_losses,
                             held.len(),
                         ),
+                        // The priority lane (identity proofs, access
+                        // changes, rosters): a job that has not come back
+                        // holds every link's proof and every cut.
+                        "priority_lane": priority_watch.health(priority_lane.running_for()),
                         // Every daemon flag, so `up` over this daemon can
                         // tell whether the flags it was given are already in
                         // effect.
@@ -621,11 +633,13 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 ref read_lane,
+                ref priority_lane,
                 ref mut read_seqs,
                 ref mut held,
                 ref mut ctl_reads,
                 ref mut read_losses,
                 ref mut lane_watch,
+                ref mut priority_watch,
                 ..
             },
             ..
@@ -659,6 +673,15 @@ impl RecvLoop<'_> {
         // A read-lane job that has not come back stalls all of the above: say
         // so (once, and again when it is over). Only said, never acted on.
         if let Some(line) = lane_watch.observe(read_lane.running_for(), held.len()) {
+            log.critical(&line);
+        }
+        // So does a priority-lane job: links' identity proofs and the
+        // owner's cuts wait behind it.
+        if let Some(line) = priority_watch.observe(
+            "priority",
+            "identity proofs, access changes and rosters",
+            priority_lane.running_for(),
+        ) {
             log.critical(&line);
         }
     }

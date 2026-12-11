@@ -16,7 +16,7 @@
 
 use crate::bridge;
 use crate::window_model as wm;
-use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
+use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, JoinRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -106,6 +106,8 @@ pub struct State {
     /// This device's own asks (`requests --json` owner_asks), and whether a
     /// phone can be asked here.
     asks_mine: Vec<bridge::owner_ask::OwnerAskRow>,
+    /// Devices asking to be one of yours (`requests --json` join_asks).
+    joins: Vec<bridge::join_ask::JoinAsk>,
     phone_ok: bool,
     /// Where the asking row shows ("lock:NAME", "lock:" for this device,
     /// "key").
@@ -189,6 +191,10 @@ enum ProofFor {
     Lock(Option<String>),
     /// A join key: its argv, and whether any number of devices may use it.
     Key { argv: Vec<String>, group: String, many: bool },
+    /// Approving a join ask (a device that joined with a key and asks to be
+    /// one of yours): its id, how a sentence names it, and the one stdin line
+    /// (id and typed number) the run reads. The number lives only here.
+    Join { id: String, label: String, answer: String },
 }
 
 impl ProofFor {
@@ -196,6 +202,7 @@ impl ProofFor {
         match self {
             ProofFor::Lock(d) => format!("lock:{}", d.as_deref().unwrap_or_default()),
             ProofFor::Key { .. } => "key".into(),
+            ProofFor::Join { id, .. } => format!("join:{id}"),
         }
     }
 }
@@ -208,6 +215,15 @@ struct Proof {
 }
 
 impl State {
+    /// The Fleet page belongs to the primary device only: when this device
+    /// is not (or is no longer) the primary, its own page shows instead of
+    /// an empty list.
+    fn leave_fleet_page(&mut self) {
+        if self.sel == "fleet" && !self.fleet.here {
+            self.sel = "this".into();
+        }
+    }
+
     fn new(me: String, now: u64) -> State {
         State {
             me,
@@ -238,6 +254,7 @@ impl State {
             proof: None,
             last_proof: None,
             asks_mine: vec![],
+            joins: vec![],
             phone_ok: false,
             phone_for: String::new(),
             phone_ask: None,
@@ -286,6 +303,20 @@ impl State {
 
     fn is_device(&self) -> bool {
         !matches!(self.sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
+    }
+
+    /// The device or group on show is gone from the list (removed or revoked
+    /// elsewhere): go to this device's page, not a blank one.
+    fn leave_gone_page(&mut self) {
+        let gone = if self.is_group() {
+            !wm::key_groups(&self.devices).iter().any(|g| g.key == self.sel)
+        } else {
+            self.is_device() && !self.devices.iter().any(|d| d.name == self.sel)
+        };
+        if gone {
+            self.sel = "this".into();
+            self.pinned = None;
+        }
     }
 
     /// A group of join-key members is shown (`group:...`).
@@ -573,7 +604,13 @@ fn render_asks(ui: &AppWindow, s: &State) {
     ui.set_grants_live(s.grants.is_some());
     ui.set_requests_failed(s.requests_failed);
     let waiting = s.rows.iter().filter(|r| r.done.is_none()).count() + s.signed.iter().filter(|r| r.done.is_none() && r.req.card_here()).count();
-    ui.set_waiting(waiting as i32 + i32::from(s.preview.as_ref().is_some_and(|p| p.get("offer_live").is_some())));
+    ui.set_waiting((waiting + s.joins.len()) as i32 + i32::from(s.preview.as_ref().is_some_and(|p| p.get("offer_live").is_some())));
+    sync(ui.get_joins(), s.joins.iter().map(|j| JoinRow { id: j.id.clone().into(), title: j.title.clone().into(), detail: j.detail.clone().into() }).collect(), |m| ui.set_joins(m));
+    ui.set_join_busy(match s.proof.as_ref().map(|p| &p.what) {
+        Some(ProofFor::Join { id, .. }) => id.clone().into(),
+        _ => "".into(),
+    });
+    ui.set_join_approve_label(if s.phone_ok { "Ask your phone".to_string() } else { format!("Approve with {}", wm::proof_word()) }.into());
     sync_model(&s.asks, card_rows(s));
     let ending = s.report.as_ref().map(|r| r.ending_soon.as_slice()).unwrap_or_default();
     sync(
@@ -750,7 +787,7 @@ fn render_device(ui: &AppWindow, s: &State) {
         (2, ux::cant_yet(ux::Verb::Shell { as_root: false }, &d.shown()), String::new())
     } else {
         // A name with hidden characters is never printed as a command.
-        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tl shell {}", d.name) })
+        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tunlion shell {}", d.name) })
     };
     ui.set_why_kind(kind);
     ui.set_why(why.into());
@@ -1011,6 +1048,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
             s.ended.retain(|n, _| !holding.contains(n));
             s.read_failed = None;
             s.read_at = s.now;
+            s.leave_gone_page();
         }
         None => s.read_failed = Some(format!("tunlion did not answer in {} s.", READ.as_secs())),
     }
@@ -1021,6 +1059,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     match r.requests {
         Some(raw) => {
             s.asks_mine = bridge::owner_ask::rows(&raw);
+            s.joins = bridge::join_ask::rows(&raw);
             s.phone_ok = bridge::owner_ask::phone_offered(&raw);
             let signed = wm::signed_requests(&raw);
             let now = s.now;
@@ -1061,6 +1100,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     if let Some(owner) = r.owner {
         let here = s.here.clone();
         s.fleet = wm::fleet(owner.as_ref(), r.pending.as_ref(), r.keys.as_ref(), &here);
+        s.leave_fleet_page();
     }
     if let Some((n, v)) = r.view {
         s.view = v.map(|v| (n, v));
@@ -1124,13 +1164,13 @@ impl Ctx {
     fn say(&self, kind: i32, text: impl Into<String>) {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_status(kind);
-            ui.set_status_text(text.into().into());
+            ui.set_status_text(tunlion_desktop_common::plain_keys(&text.into()).into());
         }
     }
 
     fn toast(&self, text: impl Into<String>, action: &str, ok: bool) {
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_toast(text.into().into());
+            ui.set_toast(tunlion_desktop_common::plain_keys(&text.into()).into());
             ui.set_toast_action(action.into());
             ui.set_toast_ok(ok);
             ui.set_toast_count("".into());
@@ -1734,6 +1774,7 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
     let argv = match &what {
         ProofFor::Lock(d) => bridge::lockdown::off_argv(d.as_deref()),
         ProofFor::Key { argv, .. } => argv.clone(),
+        ProofFor::Join { id, .. } => bridge::join_ask::approve_argv(id).unwrap_or_default(),
     };
     let run = match bridge::owner_ask::ProofRun::start(&argv) {
         Ok(r) => r,
@@ -1742,6 +1783,9 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
             return;
         }
     };
+    if let ProofFor::Join { answer, .. } = &what {
+        run.send_line(answer);
+    }
     // Touch ID chosen over the phone: the person's own choice goes to the run
     // on its stdin, so it withdraws its ask and goes on to Touch ID itself.
     // (A withdraw sent over the wire, `requests deny`, ends the run.)
@@ -1834,7 +1878,21 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 bridge::lockdown::Off::NeedsTerminal => lockdown_off_in_terminal(c, device.as_deref()),
                 bridge::lockdown::Off::Cancelled => c.say(3, format!("Not approved. Lockdown is still on on {name}.")),
                 bridge::lockdown::Off::Refused(why) => c.say(2, format!("Lockdown is still on on {name}: {why}")),
-                bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tl devices.")),
+                bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tunlion devices.")),
+            }
+        }
+        ProofFor::Join { label, id, .. } => {
+            c.st.borrow_mut().phone_for.clear();
+            match bridge::join_ask::outcome(code, &said) {
+                bridge::join_ask::Outcome::Done => {
+                    c.say(1, format!("{label} is one of your devices now."));
+                    c.load(false, false, false);
+                }
+                _ if asked && code == Some(130) => {}
+                bridge::join_ask::Outcome::NeedsTerminal => {
+                    c.say(2, format!("Approving needs your phone or {} on this device. Or in a terminal: tunlion requests approve {id}", wm::proof_word()));
+                }
+                bridge::join_ask::Outcome::Said(why) => c.say(2, wm::said_line(&why)),
             }
         }
         ProofFor::Key { group, many, .. } => {
@@ -1875,6 +1933,13 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
 fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
     match what {
         ProofFor::Lock(d) => lockdown_off_in_terminal(c, d.as_deref()),
+        ProofFor::Join { id, .. } => {
+            let tl = common::which_cli::command_exe().display().to_string();
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &["requests", "approve", id.as_str()], "", common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            if !spawn_first(&cmds) {
+                c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
+            }
+        }
         ProofFor::Key { argv, group, .. } => {
             let tl = common::which_cli::command_exe().display().to_string();
             let args: Vec<&str> = argv.iter().map(String::as_str).filter(|a| *a != "--json").collect();
@@ -2004,7 +2069,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             let chosen = common::prefs().terminal;
             let cmds = wm::terminal_commands(os_key(), &tl, &name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
             if spawn_first(&cmds) {
-                c.say(3, format!("Opened a terminal with tl shell {name}."));
+                c.say(3, format!("Opened a terminal with tunlion shell {name}."));
             } else {
                 // The owner's answer: when no terminal starts, say so and
                 // offer Settings; a pointer to the web shell comes later.
@@ -2123,6 +2188,41 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
+        ui.on_join_approve(move |id, typed| {
+            let id = id.to_string();
+            let Some(answer) = bridge::join_ask::answer_line(&id, &typed) else {
+                c.say(2, "Type the two-digit number the device shows.");
+                return;
+            };
+            let label = {
+                let s = c.st.borrow();
+                if s.proof.is_some() {
+                    drop(s);
+                    c.say(3, "Another approval is open. Finish or cancel it first.");
+                    return;
+                }
+                match s.joins.iter().find(|j| j.id == id) {
+                    Some(j) => j.label.clone(),
+                    None => return,
+                }
+            };
+            start_proof(&c, ProofFor::Join { id, label, answer }, false);
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_join_decline(move |id| {
+            let Some(argv) = bridge::join_ask::decline_argv(&id) else { return };
+            let label = c.st.borrow().joins.iter().find(|j| j.id == id.as_str()).map(|j| j.label.clone()).unwrap_or_default();
+            c.run(argv, move |c, r| match r {
+                Some((0, _)) => c.say(1, format!("Declined. {label} stays temporary.")),
+                Some((_, said)) => c.say(2, wm::said_line(&said)),
+                None => c.say(2, "Couldn't confirm the decline; check the Requests page."),
+            });
+        });
+    }
+    {
+        let c = c.clone();
         ui.on_make_key(move || make_key(&c));
     }
     {
@@ -2146,6 +2246,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     }
                     start_proof(&c, w, false);
                 }
+                Some(w @ ProofFor::Join { .. }) => start_proof(&c, w, false),
                 None => {}
             }
         });
@@ -2265,7 +2366,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 match r {
                 Some((0, _)) => c.say(1, format!("Lockdown is on. No remote shell, command or folder reaches {here}.")),
                 Some((_, said)) => c.say(2, format!("Lockdown is still off: {}", wm::said_line(&said))),
-                None => c.say(2, "Couldn't confirm lockdown; check tl set lockdown."),
+                None => c.say(2, "Couldn't confirm lockdown; check tunlion set lockdown."),
                 }
             });
         });
@@ -2920,7 +3021,11 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/this", false),
     ("A/pinned", false),
     ("A/stopped", false),
+    ("C/first", false),
     ("A/readfail", false),
+    ("A/fleetfail", false),
+    ("A/settingsfail", false),
+    ("A/activityfail", false),
     ("A/settings", false),
     ("A/adv", false),
     ("A/closed", false),
@@ -2938,6 +3043,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("B/answered", false),
     ("B/ending", false),
     ("B/empty", false),
+    ("B/joinask", false),
     ("B/loading", false),
     ("B/error", false),
     ("A/ask", true),
@@ -3036,6 +3142,23 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             requests["access_requests"] = Value::Array(vec![]);
         }
         "stopped" => status["running"] = Value::Bool(false),
+        // A device that joined with a key and asks to be one of yours.
+        "joinask" => {
+            requests["join_asks"] = serde_json::json!([
+                {"id": "3e97ca7c4cf3", "device": "jane-laptop", "key": "81eb37bf", "title": "Make device key 81eb 37bf, named \"jane-laptop\", one of your devices",
+                 "detail": ["Device key 81eb37bf. It joined with a join key for ci and is temporary now.", "As one of your devices it reaches what your devices reach, until you remove it."], "expires_at": now + 3000}
+            ]);
+            requests["asks"] = Value::Array(vec![]);
+            requests["access_requests"] = Value::Array(vec![]);
+            requests["ending_soon"] = Value::Array(vec![]);
+        }
+        // First run: no device but this one, nothing waiting, nothing sent.
+        "first" => {
+            devices["data"]["devices"] = Value::Array(vec![]);
+            requests["asks"] = Value::Array(vec![]);
+            requests["access_requests"] = Value::Array(vec![]);
+            requests["ending_soon"] = Value::Array(vec![]);
+        }
         "files" => pv["offer_live"] = pv["offer"].clone(),
         "joined" => {
             if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut) {
@@ -3100,7 +3223,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         generation,
         Read {
             me: None,
-            devices: (key != "readfail").then(|| devices.clone()),
+            devices: (!matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail")).then(|| devices.clone()),
             requests: (key != "error").then(|| requests.clone()),
             status: Some(status),
             settings: Some(settings),
@@ -3117,7 +3240,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         if matches!(key, "samend" | "ended") {
             s.ended.insert(if key == "ended" { "kim" } else { "sam" }.into(), now);
         }
-        if key == "readfail" {
+        if matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail") {
             s.devices = wm::devices(&devices);
             s.read_at = now - 33 * 60;
         }
@@ -3209,9 +3332,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             c.st.borrow_mut().pinned = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
             c.st.borrow_mut().focus = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
         }
-        "settings" | "adv" => sel(&c, "settings", false),
-        "fleet" => sel(&c, "fleet", false),
-        "activity" => sel(&c, "activity", false),
+        "settings" | "adv" | "settingsfail" => sel(&c, "settings", false),
+        "fleet" | "fleetfail" => sel(&c, "fleet", false),
+        "activity" | "activityfail" => sel(&c, "activity", false),
         "notif" | "answered" => c.st.borrow_mut().focus = Some(key_of("7f3a9c1e04ab0000000000000000000000000000000000000000000000000000")),
         "person" | "choosing" => c.st.borrow_mut().focus = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901")),
         "override" => c.st.borrow_mut().focus = Some(key_of("e91c0f53a2b40000000000000000000000000000000000000000000000000000")),
@@ -3419,6 +3542,23 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
 mod tests {
     use super::*;
 
+    /// A device page whose device is gone from the list falls back to this
+    /// device's page; one still there stays.
+    #[test]
+    fn a_page_for_a_device_that_is_gone_goes_to_this_device() {
+        let mut s = State::new("laptop".into(), 1000);
+        s.devices = wm::devices(&serde_json::json!({"data": {"devices": [{"name": "studio", "tier": "MESH", "online": true, "mesh": "studio.lion", "caps": []}]}}));
+        s.sel = "studio".into();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "studio");
+        s.devices.clear();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "this");
+        s.sel = "settings".into();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "settings", "a page that is not a device stays");
+    }
+
     #[test]
     fn a_read_that_ends_after_a_newer_one_was_applied_is_dropped() {
         let mut s = State::new("me".into(), 0);
@@ -3484,6 +3624,16 @@ mod tests {
         assert_eq!(signed_lengths(&signed("x", "me")).iter().map(|(v, _)| v.clone()).collect::<Vec<_>>(), ["1h", "today", "7d", "30d"]);
         let asked = wm::Signed { wants: Some("3d".into()), ..signed("y", "me") };
         assert_eq!(signed_lengths(&asked)[0], ("3d".to_string(), "3 days".to_string()));
+    }
+
+    #[test]
+    fn the_fleet_page_is_left_when_this_device_is_not_the_primary() {
+        let mut s = State::new("me".into(), 10_000);
+        s.sel = "fleet".into();
+        s.fleet = wm::fleet(Some(&serde_json::json!({"credentials": []})), None, None, "This Mac");
+        assert!(!s.fleet.here);
+        s.leave_fleet_page();
+        assert_eq!(s.sel, "this");
     }
 
     fn rid(id: &str) -> String {

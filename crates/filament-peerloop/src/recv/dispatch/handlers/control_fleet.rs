@@ -271,6 +271,25 @@ impl RecvLoop<'_> {
             &pid,
             ports.identity.fleet_rv().as_deref(),
         );
+        // Asked only for another owner's hello on a fleet-shaped link: the key
+        // that hello proved on THIS link, when its certificate VERIFIES as
+        // another owner's (signed by the user key it names, which is not
+        // ours), and this device's access mesh counts that key. Read from the
+        // snapshot published off the loop: never the store or its file lock
+        // here. A hello of this owner never reaches this; an unverifiable
+        // certificate is not "another owner" and is handled as before.
+        let vouched_key: Option<[u8; 32]> = if sibling_link && cross_owner {
+            owner.as_ref().and_then(|mine| {
+                let now_s = identity::now_secs();
+                hello_cbs
+                    .iter()
+                    .find_map(|cb| fleet::other_owner_hello(&v, cb, mine, now_s).ok())
+                    .filter(|peer| access_cache.mesh_vouches_now(peer))
+            })
+        } else {
+            None
+        };
+        let mesh_vouched = vouched_key.is_some();
         match (cb, owner) {
             (Some(cb), Some(owner)) => {
                 let now_s = identity::now_secs();
@@ -774,11 +793,34 @@ impl RecvLoop<'_> {
                             ok.device_pub,
                         );
                     }
+                    // Another owner's device that this device's access mesh
+                    // counts (a key member, or the mesh's own devices seen
+                    // from a key member): the mesh vouches for the link, not
+                    // the fleet. Nothing is admitted; the link stays.
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner, mesh_vouched)
+                        == crate::recv::fleet::RejectedHello::KeepForMesh =>
+                    {
+                        // The key the hello proved on this link goes on the
+                        // link (no fleet standing), so the cut and lapse
+                        // sweeps end the link when its membership ends.
+                        if let Some(proved) = vouched_key {
+                            conn.note_announced_key(&pid, proved);
+                            log.say_folded(&format!(
+                                "a device of another owner ({}) is connected through your mesh: it stays connected as a member of the mesh, not as one of your devices",
+                                &hex::encode(proved)[..16]
+                            ));
+                        }
+                        fleet_hello_note(
+                            log.as_ref(),
+                            fleet_trace.as_deref(),
+                            &format!("fhello-verdict {fhello_ctx} outcome=kept-for-mesh why={:?}", e.to_string()),
+                        );
+                    }
                     // A paired link carries its own, pairwise, authority: a
                     // hello that is not this owner's (a device of another
                     // owner, paired by code, answers every nonce) admits
                     // nothing and ends nothing there.
-                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner)
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner, mesh_vouched)
                         == crate::recv::fleet::RejectedHello::Ignore =>
                     {
                         log.debug(&format!("fleet-hello from {pid} ignored on a paired link: {e}"));
@@ -791,7 +833,7 @@ impl RecvLoop<'_> {
                             ),
                         );
                     }
-                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner)
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner, mesh_vouched)
                         == crate::recv::fleet::RejectedHello::Unadmit =>
                     {
                         log.debug(&format!("fleet-hello from {pid} failed on a paired link; its fleet standing ends: {e}"));
@@ -1232,8 +1274,29 @@ impl RecvLoop<'_> {
                                     // a route grant on the advertiser,
                                     // from this device, containing the
                                     // prefix.
+                                    // Every prefix in ONE wait for the
+                                    // store. A busy store is no answer:
+                                    // the routes installed stay as they
+                                    // are, and the next announce decides
+                                    // (an empty restatement here would
+                                    // withdraw them, an exit route
+                                    // included).
+                                    let grants = match crate::access_gate::routes_via(
+                                        host.as_ref(),
+                                        conn.access_cache(),
+                                        idev,
+                                        &advertised,
+                                    ) {
+                                        Ok(g) => g,
+                                        Err(crate::access_gate::StoreBusy) => {
+                                            log.debug(&format!(
+                                                "  routes via {who} kept as they are: the access store is busy"
+                                            ));
+                                            return Ok(Step::NextPass);
+                                        }
+                                    };
                                     let granted = |cidr: &str| {
-                                        crate::access_gate::route_via(host.as_ref(), conn.access_cache(), idev, cidr)
+                                        advertised.iter().zip(&grants).any(|(c, g)| *g && c == cidr)
                                     };
                                     let RouteAcceptance {
                                         accepted: ok,
@@ -1374,18 +1437,19 @@ impl RecvLoop<'_> {
         let RecvLoop {
             ref mut ports,
             reads: StoreReads {
-                ref store_lane,
+                ref priority_lane,
                 ..
             },
             ..
         } = *self;
         // A newer roster is stored (a tmp write, an fsync and a
-        // rename) before it counts: off the loop, in order
-        // (StoreLane). What it means for the loop is applied when
+        // rename) before it counts: off the loop, in order, on the
+        // priority lane (a roster that drops a device revokes it, so it
+        // never waits behind gossip or LAN work on the store lane). What it means for the loop is applied when
         // the write is done. The certificate it is checked
         // against is read there too.
         let (identity, v, now) = (ports.identity.clone(), v.clone(), identity::now_secs());
-        store_lane.write(move || StoreDone::RosterStored {
+        priority_lane.write(move || StoreDone::RosterStored {
             epoch: v["epoch"].as_u64().unwrap_or(0),
             // No certificate here: nothing to check it against,
             // and nothing is stored (as before).

@@ -663,3 +663,121 @@ fn the_loop_drops_an_overflowed_peer_and_watches_the_lane() {
     assert!(text.contains("lane_watch.observe(read_lane.running_for(), held.len())"));
     assert!(text.contains("\"read_lane\": held_reads::lane_health("));
 }
+
+/// A link to a key-joined device is usable by its key only once its
+/// identity proof is applied. The proof is recorded on the priority lane: a
+/// store-lane job that does not come back (a backlog of access gossip after
+/// a reconnect, 2026-12-10) does not hold it, and the proof is applied on
+/// the next pass while that job is still running.
+#[tokio::test]
+async fn an_identity_proof_is_not_held_behind_a_stuck_store_lane_job() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let store_lane = StoreLane::start(tx.clone());
+    let priority_lane = StoreLane::start(tx);
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    store_lane.run(async move {
+        let _ = wait.await;
+        StoreDone::CertAdopted
+    });
+    priority_lane.write(|| StoreDone::Departed { pid: "p".into(), name: None });
+    let _ = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("the priority lane woke the loop");
+    assert!(store_lane.running_for().is_some(), "the store lane job is still running");
+    let done = priority_lane.take_done();
+    assert!(matches!(done.as_slice(), [StoreDone::Departed { .. }]), "the proof came back while the store lane is held");
+    assert!(store_lane.take_done().is_empty());
+    let _ = go.send(());
+}
+
+fn proof_cert(device: [u8; 32]) -> identity::DeviceCert {
+    identity::DeviceCert { device_pub: device, user_pub: [7u8; 32], expires: u64::MAX, issued: 0, sig: [0u8; 64] }
+}
+
+/// A cut that lands after a proof, while the store lane is stuck, still
+/// reaches the link the proof made: the two come back from the priority
+/// lane in the order they were queued, and the cut's sweep closes the link
+/// that is now proven as the cut device (it named no key before the proof).
+#[tokio::test]
+async fn a_cut_after_a_proof_closes_the_proven_link_while_the_store_lane_is_stuck() {
+    use filament_cap::capability::{BindingStrength, IdentityState, PrincipalKind};
+    let device = [0x42u8; 32];
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let store_lane = StoreLane::start(tx.clone());
+    let priority_lane = StoreLane::start(tx);
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    store_lane.run(async move {
+        let _ = wait.await;
+        StoreDone::CertAdopted
+    });
+    let record = crate::recv::identity::ExposeRecord { principal_kind: PrincipalKind::Delegated { caps: Vec::new() }, deadline: 0, recognized: false };
+    let rec = record.clone();
+    priority_lane.write(move || StoreDone::IdentityExposed {
+        pid: "lease".into(),
+        nonce: None,
+        cert: proof_cert(device),
+        record: rec,
+        fps: None,
+    });
+    // The cut (here, the roster write that removes the device) is queued
+    // after the proof.
+    priority_lane.write(|| StoreDone::RosterStored { epoch: 2, result: Ok(true) });
+    let mut done = Vec::new();
+    while done.len() < 2 {
+        let _ = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("the priority lane woke the loop");
+        done.extend(priority_lane.take_done());
+    }
+    assert!(store_lane.running_for().is_some(), "the store lane job is still running");
+    assert!(matches!(done[0], StoreDone::IdentityExposed { .. }), "the proof first");
+    assert!(matches!(done[1], StoreDone::RosterStored { .. }), "then the cut");
+
+    let host: Arc<dyn crate::host::HostServices> = Arc::new(crate::host::NoHost);
+    let mut link = crate::shell_gate::link_fixture::link(host, None, None);
+    link.identity_binding = BindingStrength::None;
+    link.identity_state = IdentityState::Pending;
+    link.verified_name = None;
+    let mut links: HashMap<String, crate::conn::Link> = HashMap::new();
+    links.insert("lease".into(), link);
+    assert!(phases::cut_links(links.iter(), &[device]).is_empty(), "before its proof the link names no key");
+    crate::recv::identity::mark_link_proven(links.get_mut("lease").unwrap(), &proof_cert(device), &record);
+    assert_eq!(phases::cut_links(links.iter(), &[device]), vec!["lease".to_string()], "the cut's sweep closes it");
+    assert!(phases::cut_links(links.iter(), &[[0x43u8; 32]]).is_empty(), "another device's cut does not");
+    let _ = go.send(());
+}
+
+/// A priority-lane job past the stuck bound is named once, with what waits
+/// behind it, and again when it is over; the status entry says `stuck`.
+#[test]
+fn a_stuck_priority_lane_job_is_reported_once_and_when_it_ends() {
+    let mut w = held_reads::WriteLaneWatch::default();
+    let young = Some(("write", Duration::from_secs(1)));
+    let old = Some(("write", held_reads::LANE_STUCK + Duration::from_secs(1)));
+    assert_eq!(w.observe("priority", "proofs", young), None);
+    assert_eq!(w.health(young)["state"], "ok");
+    let line = w.observe("priority", "proofs", old).expect("reported");
+    assert!(line.contains("write job on the priority lane") && line.contains("proofs wait behind it"), "{line}");
+    assert_eq!(w.observe("priority", "proofs", old), None, "once");
+    assert_eq!(w.health(old)["state"], "stuck");
+    assert_eq!(w.health(old)["job"], "write");
+    let over = w.observe("priority", "proofs", None).expect("said when over");
+    assert!(over.contains("is over"), "{over}");
+    assert_eq!(w.health(None)["state"], "ok");
+}
+
+/// The handler records a verified `identity-expose` on the priority lane,
+/// never on the store lane; the owner's access changes and rosters go there
+/// too; the store-lane phase applies what the priority lane finished, and the
+/// lane is watched and reported.
+#[test]
+fn proofs_cuts_and_rosters_are_written_on_the_priority_lane() {
+    let text = super::source::production();
+    let at = text.find("async fn on_identity_expose(").expect("the identity-expose handler");
+    let end = text[at..].find("Ok(Step::Proceed)\n    }").expect("its end");
+    let body = &text[at..at + end];
+    assert!(body.contains("priority_lane.write(move || {"), "{body}");
+    assert!(!body.contains("store_lane"), "the proof queued behind the store lane: {body}");
+    let sync = text.find("matches!(&req.kind, ReqKind::AccessSync)").expect("the access-sync request");
+    assert!(text[sync..sync + 1200].contains("priority_lane.write(move || {"), "access changes behind the store lane");
+    assert!(text.contains("priority_lane.write(move || StoreDone::RosterStored {"), "rosters behind the store lane");
+    assert!(text.contains(".chain(priority_lane.take_done())"), "the priority lane is never drained");
+    assert!(text.contains("priority_watch.observe("), "the priority lane is not watched");
+    assert!(text.contains("\"priority_lane\": priority_watch.health("), "the priority lane is not reported");
+}

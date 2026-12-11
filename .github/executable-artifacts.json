@@ -397,6 +397,17 @@
       ]
     },
     {
+      "path": "cli/tests/access-lock-hold-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/access-lock-hold-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/ephemeral-runner-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/ephemeral-runner-gates.sh",
@@ -604,6 +615,7 @@
       "path": "cli/tests/lib/fixture.sh",
       "disposition": "support",
       "invoked_by": [
+        "cli/tests/access-lock-hold-gates.sh",
         "cli/tests/ephemeral-runner-gates.sh",
         "cli/tests/expiry-race-gates.sh",
         "cli/tests/fleet-automesh-gates.sh",
@@ -1486,9 +1498,42 @@
       "invoked_by": []
     },
     {
+      "path": "cli/tests/queue-asks-phone.sh",
+      "disposition": "operational",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion TL_CORE_TEST_BIN=target/debug/deps/tunlion_core-HASH bash cli/tests/queue-asks-phone.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
+    },
+    {
+      "path": "cli/tests/lib/pty_steps.py",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/queue-asks-phone.sh"
+      ]
+    },
+    {
       "path": "cli/tests/join-key-phone-gates.sh",
       "disposition": "operational",
       "entrypoint": "TUNLION_BIN=target/release/tunlion TUNLION_CORE_KEY_BIN=target/release/join-key TL_CORE_TEST_BIN=target/debug/deps/tunlion_core-HASH bash cli/tests/join-key-phone-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
+    },
+    {
+      "path": "cli/tests/cross-owner-mesh-gates.sh",
+      "disposition": "operational",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/cross-owner-mesh-gates.sh",
       "matrix": [
         {
           "platform": "linux",
