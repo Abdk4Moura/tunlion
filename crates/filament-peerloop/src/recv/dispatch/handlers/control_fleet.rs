@@ -1019,6 +1019,7 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 ref access_cache,
+                ref priority_lane,
                 ..
             },
             ..
@@ -1116,121 +1117,6 @@ impl RecvLoop<'_> {
                                 // presence chose for itself.
                                 let l3_name = crate::mesh::l3_peer_name(anchor.as_deref(), &ann.pubkey);
                                 let who = anchor.clone().unwrap_or_else(|| l3_name.clone());
-                                // Pinned-certificate and provisional-identity
-                                // steps exist only for a link that proved a
-                                // petname; an unproved link's announce key is
-                                // self-certifying and selects no record.
-                                if let Some(who) = anchor.as_deref() {
-                                    // Verify-order fix: overlay key vs pinned cert check happens HERE at overlay establishment,
-                                    // not at expose time. Possession-proven key already committed at expose time (provisional).
-                                    // On mismatch, tear down with named error, never overwrite anchor.
-                                    // Durable trust is written ONLY after this check passes.
-                                    {
-                                        let p = ports.store.devices_path();
-                                        if let Ok(raw) = std::fs::read_to_string(&p) {
-                                            if let Ok(arr) =
-                                                serde_json::from_str::<Vec<Value>>(&raw)
-                                            {
-                                                if let Err(e) = identity::check_overlay_against_pinned_cert(&arr, &who, &ann.pubkey) {
-                                                    log.say(&log.paint(Tone::Warn, &format!("  {}", e)));
-                                                    // Tear down: do not add peer, do not overwrite anchor, clear provisional
-                                                    ports.identity.clear_provisional_identity(&who);
-                                                    return Ok(Step::NextPass);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    // Promote provisional identity to durable if present and matches overlay key
-                                    if let Some(prov_cert) =
-                                        ports.identity.load_provisional_identity(&who)
-                                    {
-                                        if let Err(e) = identity::provisional_promote_ok(
-                                            &prov_cert,
-                                            &ann.pubkey,
-                                        ) {
-                                            log.say(&log.paint(
-                                                Tone::Warn,
-                                                &format!(
-                                                    "  {} for device {} - clearing provisional, no anchor written",
-                                                    e, who
-                                                ),
-                                            ));
-                                            ports.identity.clear_provisional_identity(&who);
-                                            // Do not add peer, no durable write
-                                            return Ok(Step::NextPass);
-                                        }
-                                        // Check takeover guard and scope-aware anchor before promoting
-                                        {
-                                            // For promote, use Device-scope as fixed convention for pair
-                                            let scope =
-                                                filament_id::IntroScope::Device.to_byte();
-                                            match ports.store.promote_provisional_identity(
-                                                &who, &prov_cert, scope,
-                                            ) {
-                                                Ok(_) => {
-                                                    // Write durable anchor only after overlay assertion passes
-                                                    ports
-                                                        .identity
-                                                        .clear_provisional_identity(&who);
-                                                }
-                                                Err(e) => {
-                                                    log.say(&log.paint(
-                                                        Tone::Warn,
-                                                        &format!(
-                                                            "  takeover guard at overlay establishment: {}",
-                                                            e
-                                                        ),
-                                                    ));
-                                                    ports
-                                                        .identity
-                                                        .clear_provisional_identity(&who);
-                                                    return Ok(Step::NextPass);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                let v4 = ann.addr_v4();
-                                if !crate::recv::fleet::route_ok(
-                                    &conn,
-                                    &pid,
-                                    ann.relay_datagrams,
-                                ) {
-                                    log.debug(&format!(
-                                        "  L3 route for {who} withheld: relayed link and peer does not advertise relay datagrams"
-                                    ));
-                                    l3.set_peer_subnets(&pid, &t, &[]).await;
-                                    return Ok(Step::NextPass);
-                                }
-                                l3.add_peer(
-                                    &pid,
-                                    &l3_name,
-                                    ip.into(),
-                                    Some(v4.into()),
-                                    Some(ann.pubkey),
-                                    t.clone(),
-                                )
-                                .await;
-                                if record_verified_announce_if(l3_verified, &pid, &ann, &cb, true) {
-                                    conn.note_announced_key(&pid, ann.pubkey);
-                                }
-                                log.say_folded(&format!(
-                                    "  {} L3 peer {l3_name} ({ip} / {v4})",
-                                    log.paint(Tone::Ok, log.glyph_ok())
-                                ));
-                                // Only under a name the link proved.
-                                if let Some(record) = crate::petname::overlay_record_name(
-                                    conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
-                                ) {
-                                    let store = ports.store.clone();
-                                    tokio::spawn(async move {
-                                        let _ = crate::sim_rt::run_blocking(move || {
-                                            store.devices_touch(&record, Some(ip), Some(v4));
-                                        })
-                                        .await;
-                                    });
-                                }
-
                                 // Subnet routes, after the peer is on
                                 // the overlay. Three conditions, in
                                 // increasing cost: the advertisement
@@ -1239,111 +1125,65 @@ impl RecvLoop<'_> {
                                 // cannot be resurrected), this machine
                                 // must ACCEPT routes from this device,
                                 // and the owner must have GRANTED each
-                                // prefix by name.
+                                // prefix by name. NO EMPTY-SET SHORTCUT:
+                                // an announce carrying no routes is a
+                                // WITHDRAWAL, and set_peer_subnets is a
+                                // full restatement.
+                                //
+                                // Everything past this point that touches
+                                // disk (the pinned-cert read, the
+                                // provisional promotion write, the access
+                                // store grant wait) runs on the priority
+                                // store lane, never here: inline, the
+                                // promotion's locked backup+fsync write
+                                // parked this loop for 1.2-12 s under load
+                                // (the l3-announce loop-budget overruns).
+                                // The route installs when the lane hands
+                                // the check back, for the same transport
+                                // generation and sequence (store_done.rs).
                                 let advertised = ann.verify_routes(&cb);
-                                // NO EMPTY-SET SHORTCUT. An announce
-                                // carrying no routes is not "nothing
-                                // to do", it is a WITHDRAWAL, and
-                                // set_peer_subnets is a full
-                                // restatement of what this peer
-                                // carries. Skipping the block left a
-                                // withdrawn route installed forever:
-                                // the operator cleared
-                                // advertise-routes, the peer stopped
-                                // advertising, and the receiver kept
-                                // routing through it. For an exit
-                                // node that is not a stale entry, it
-                                // is a default route pointing into a
-                                // tunnel nobody is carrying, which
-                                // is indistinguishable from the
-                                // machine losing the internet.
-                                {
-                                    let accept = host
-                                        .settings_get_str_for(
-                                            "accept-routes",
-                                            Some(&who),
-                                        )
-                                        .map(|v| v == "on" || v == "true")
-                                        .unwrap_or(false);
-                                    // The advertiser's authenticated
-                                    // device key: a route grant on it
-                                    // from this device must contain
-                                    // each prefix.
-                                    let idev = conn.authenticated_device_key(&pid);
-                                    // Only the access engine decides:
-                                    // a route grant on the advertiser,
-                                    // from this device, containing the
-                                    // prefix.
-                                    // Every prefix in ONE wait for the
-                                    // store. A busy store is no answer:
-                                    // the routes installed stay as they
-                                    // are, and the next announce decides
-                                    // (an empty restatement here would
-                                    // withdraw them, an exit route
-                                    // included).
-                                    let grants = match crate::access_gate::routes_via(
-                                        host.as_ref(),
-                                        conn.access_cache(),
+                                let idev = conn.authenticated_device_key(&pid);
+                                let Some(link) = conn.link(&pid) else {
+                                    return Ok(Step::NextPass);
+                                };
+                                let transport_id = link.transport_id;
+                                let store = ports.store.clone();
+                                let identity = ports.identity.clone();
+                                let host = host.clone();
+                                let access_cache = access_cache.clone();
+                                let (pid2, ann2, t2, cb2, who2, l3_name2, anchor2) = (
+                                    pid.clone(),
+                                    ann.clone(),
+                                    t.clone(),
+                                    cb.clone(),
+                                    who.clone(),
+                                    l3_name.clone(),
+                                    anchor.clone(),
+                                );
+                                priority_lane.write("l3-announce check", move || {
+                                    let outcome = announce_store_check(
+                                        &store,
+                                        &identity,
+                                        &host,
+                                        &access_cache,
+                                        anchor2.as_deref(),
+                                        &who2,
+                                        &ann2.pubkey,
                                         idev,
                                         &advertised,
-                                    ) {
-                                        Ok(g) => g,
-                                        Err(crate::access_gate::StoreBusy) => {
-                                            log.debug(&format!(
-                                                "  routes via {who} kept as they are: the access store is busy"
-                                            ));
-                                            return Ok(Step::NextPass);
-                                        }
-                                    };
-                                    let granted = |cidr: &str| {
-                                        advertised.iter().zip(&grants).any(|(c, g)| *g && c == cidr)
-                                    };
-                                    let RouteAcceptance {
-                                        accepted: ok,
-                                        declined,
-                                    } = accept_advertised(
-                                        &advertised,
-                                        RoutePolicy {
-                                            accept_routes: accept,
-                                            granted: &granted,
-                                        },
                                     );
-                                    if declined > 0 {
-                                        // Say so rather than silently
-                                        // dropping: an advertisement
-                                        // that vanishes without a word
-                                        // is indistinguishable from one
-                                        // that was never sent.
-                                        log.debug(&format!(
-                                            "  {declined} of {} route(s) from {who} not installed (accept-routes={accept}, or not granted)",
-                                            advertised.len()
-                                        ));
-                                    }
-                                    // ALWAYS restate, including the
-                                    // empty case. set_peer_subnets is
-                                    // a full restatement of what this
-                                    // peer carries, so an empty list
-                                    // is how a WITHDRAWAL is applied.
-                                    // Skipping it left a withdrawn
-                                    // route installed forever: the
-                                    // operator ran
-                                    // `set advertise-routes ''`, the
-                                    // peer stopped advertising, and
-                                    // the receiver kept routing
-                                    // through it. With an exit node
-                                    // that is not a stale route, it
-                                    // is a machine with a default
-                                    // route pointing into a tunnel
-                                    // nobody is carrying.
-                                    l3.set_peer_subnets(&pid, &t, &ok).await;
-                                    if !ok.is_empty() {
-                                        log.say(&format!(
-                                            "  {} routes via {who}: {}",
-                                            log.paint(Tone::Ok, log.glyph_ok()),
-                                            ok.join(", ")
-                                        ));
-                                    }
-                                }
+                                    StoreDone::L3AnnounceChecked(L3AnnounceChecked {
+                                        pid: pid2,
+                                        transport_id,
+                                        transport: t2,
+                                        ann: ann2,
+                                        ip,
+                                        cb: cb2,
+                                        who: who2,
+                                        l3_name: l3_name2,
+                                        outcome,
+                                    })
+                                });
                             }
                             Err(e) => log.debug(&log.paint(
                                 Tone::Warn,
@@ -1463,6 +1303,93 @@ impl RecvLoop<'_> {
     }
 }
 
+/// The store side of one verified `l3-announce`, run on the priority store
+/// lane (a blocking thread), never on the event loop: the pinned-cert
+/// check, the provisional promotion write, and the route-grant decision.
+/// Inline, the promotion's locked devices.json backup+fsync write parked
+/// the loop for 1.2-12 s under load. Pure apart from the store calls.
+#[cfg(feature = "mesh")]
+pub(in crate::recv::dispatch) fn announce_store_check(
+    store: &Arc<dyn crate::recv::ports::RecvStore>,
+    identity: &Arc<dyn crate::recv::ports::RecvIdentity>,
+    host: &Arc<dyn crate::host::HostServices>,
+    access_cache: &crate::access_store::SharedAccessStore,
+    anchor: Option<&str>,
+    who: &str,
+    pubkey: &[u8; 32],
+    idev: Option<[u8; 32]>,
+    advertised: &[String],
+) -> L3AnnounceOutcome {
+    // Pinned-certificate and provisional-identity steps exist only for a
+    // link that proved a petname; an unproved link's announce key is
+    // self-certifying and selects no record.
+    if let Some(who) = anchor {
+        // Verify-order fix: overlay key vs pinned cert check happens HERE
+        // at overlay establishment, not at expose time. Possession-proven
+        // key already committed at expose time (provisional). On mismatch,
+        // tear down with named error, never overwrite anchor. Durable
+        // trust is written ONLY after this check passes.
+        let p = store.devices_path();
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
+                if let Err(e) = identity::check_overlay_against_pinned_cert(&arr, who, pubkey) {
+                    identity.clear_provisional_identity(who);
+                    return L3AnnounceOutcome::RefuseMismatch(e.to_string());
+                }
+            }
+        }
+        // Promote provisional identity to durable if present and matches
+        // overlay key.
+        if let Some(prov_cert) = identity.load_provisional_identity(who) {
+            if let Err(e) = identity::provisional_promote_ok(&prov_cert, pubkey) {
+                identity.clear_provisional_identity(who);
+                return L3AnnounceOutcome::RefusePromote {
+                    who: who.to_string(),
+                    message: e.to_string(),
+                };
+            }
+            // For promote, use Device-scope as fixed convention for pair.
+            let scope = filament_id::IntroScope::Device.to_byte();
+            match store.promote_provisional_identity(who, &prov_cert, scope) {
+                Ok(_) => {
+                    identity.clear_provisional_identity(who);
+                }
+                Err(e) => {
+                    identity.clear_provisional_identity(who);
+                    return L3AnnounceOutcome::RefuseTakeover { message: e.to_string() };
+                }
+            }
+        }
+    }
+    let accept = host
+        .settings_get_str_for("accept-routes", Some(who))
+        .map(|v| v == "on" || v == "true")
+        .unwrap_or(false);
+    // Every prefix in ONE wait for the store. A busy store is no answer:
+    // the routes installed stay as they are, and the next announce decides.
+    let grants = match crate::access_gate::routes_via(host.as_ref(), access_cache, idev, advertised) {
+        Ok(g) => g,
+        Err(crate::access_gate::StoreBusy) => return L3AnnounceOutcome::Busy,
+    };
+    let granted = |cidr: &str| advertised.iter().zip(&grants).any(|(c, g)| *g && c == cidr);
+    let RouteAcceptance {
+        accepted,
+        declined,
+    } = accept_advertised(
+        advertised,
+        RoutePolicy {
+            accept_routes: accept,
+            granted: &granted,
+        },
+    );
+    L3AnnounceOutcome::Proceed {
+        accepted,
+        declined,
+        accept,
+        advertised_len: advertised.len(),
+    }
+}
+
 /// The name whose device record, pinned certificate and provisional
 /// identity an overlay announce on this link may touch: the petname the link
 /// PROVED, and nothing for a link that proved none. Pure.
@@ -1472,7 +1399,7 @@ pub(crate) fn anchor_name(link: Option<&crate::conn::Link>) -> Option<String> {
 }
 
 #[cfg(feature = "mesh")]
-fn record_verified_announce_if(
+pub(in crate::recv::dispatch) fn record_verified_announce_if(
     l3_verified: &mut HashMap<String, [u8; 32]>,
     pid: &str,
     ann: &Announce,
@@ -1488,7 +1415,14 @@ fn record_verified_announce_if(
 
 #[cfg(all(test, feature = "mesh"))]
 mod tests {
-    use super::record_verified_announce_if;
+    use super::*;
+    use filament_id::DeviceCert;
+    use crate::recv::ports::{RecvIdentity, RecvStore};
+
+    fn fail() -> ! {
+        panic!("this test capability was not expected to be called")
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A key-joined runner that calls itself after a paired device: its
     /// presence name selects no record (no pinned-certificate refusal, no
@@ -1514,8 +1448,8 @@ mod tests {
     fn record_steps_on_the_announce_path_run_only_under_a_proved_name() {
         let src = include_str!("control_fleet.rs").replace("\r\n", "\n");
         let src = &src[..src.find("#[cfg(all(test, feature = \"mesh\"))]\nmod tests").unwrap()];
-        let at = src.find("let anchor = anchor_name(conn.link(&pid));").expect("the anchor");
-        let gate = src[at..].find("if let Some(who) = anchor.as_deref() {").expect("the gate") + at;
+        let helper = src.find("fn announce_store_check(").expect("the off-loop check");
+        let gate = src[helper..].find("if let Some(who) = anchor {").expect("the gate") + helper;
         for step in [
             concat!("check_overlay_", "against_pinned_cert("),
             concat!("load_provisional_", "identity("),
