@@ -319,8 +319,10 @@ impl RecvLoop<'_> {
         let (woke, from_ready, ready_view) = self.wait().await?;
         // The verdict is produced before answering requests, even if the
         // control socket is busy and no application messages arrive.
-        for pid in self.conn.observe_heartbeats() {
-            self.log.debug(&format!("heartbeat: link {pid} became suspect"));
+        for intent in self.conn.observe_heartbeats() {
+            if self.conn.heartbeat_redial_is_current(&intent) {
+                self.log.debug(&format!("heartbeat: link {} became suspect", intent.pid()));
+            }
         }
         let ev = match woke {
             Woke::Ctl(req) => {

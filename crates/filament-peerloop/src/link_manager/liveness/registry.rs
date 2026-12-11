@@ -6,6 +6,20 @@ use super::{LinkLiveness, Liveness, Transition};
 
 type Generation = (u64, Option<SourceId>);
 
+/// A recovery request is scoped to the transport generation that lost ACKs.
+/// Check it again before starting delayed work, including any fallback.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RedialIntent {
+    pid: String,
+    generation: Generation,
+}
+
+impl RedialIntent {
+    pub(crate) fn pid(&self) -> &str {
+        &self.pid
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Registry {
     links: BTreeMap<String, (Generation, LinkLiveness)>,
@@ -26,7 +40,7 @@ impl Registry {
         transport: &dyn Transport,
         verified: bool,
         now_ms: u64,
-    ) -> Transition {
+    ) -> Option<RedialIntent> {
         let current = (transport_id, transport.source_id());
         let (generation, state) = self.links.entry(pid.to_owned()).or_default();
         if *generation != current {
@@ -35,7 +49,7 @@ impl Registry {
         }
         if transport.is_dead() || !transport.is_alive() {
             state.transport_closed();
-            return Transition::None;
+            return None;
         }
         state.transport_ready(now_ms);
         if transport.heartbeat_ready() {
@@ -61,7 +75,26 @@ impl Registry {
                 }
             }
         }
-        edge
+        (edge == Transition::Redial).then(|| RedialIntent {
+            pid: pid.to_owned(),
+            generation: current,
+        })
+    }
+
+    pub(crate) fn redial_is_current(
+        &self,
+        intent: &RedialIntent,
+        transport_id: u64,
+        transport: &dyn Transport,
+    ) -> bool {
+        intent.generation == (transport_id, transport.source_id())
+            && self
+                .links
+                .get(intent.pid())
+                .is_some_and(|(generation, state)| {
+                    *generation == intent.generation
+                        && matches!(state.verdict(), Liveness::Suspect | Liveness::Down)
+                })
     }
 
     pub(crate) fn verdict(
@@ -124,21 +157,43 @@ mod tests {
             incoming: Mutex::new(None),
         };
         let mut registry = Registry::default();
-        registry.observe("p", 1, &carrier, true, 0);
+        assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
         let old_nonce = carrier.sent.lock().unwrap().unwrap();
         let ack = HeartbeatAck {
             nonce: old_nonce,
             received_ms: 20,
         };
         *carrier.incoming.lock().unwrap() = Some(ack);
-        registry.observe("p", 1, &carrier, true, 100);
+        assert!(registry.observe("p", 1, &carrier, true, 100).is_none());
         assert_eq!(
             registry.verdict("p", 1, &carrier),
             Liveness::Up { rtt_ms: 20 }
         );
         assert_eq!(registry.verdict("p", 2, &carrier), Liveness::Proving);
         *carrier.incoming.lock().unwrap() = Some(ack);
-        registry.observe("p", 2, &carrier, true, 101);
+        assert!(registry.observe("p", 2, &carrier, true, 101).is_none());
         assert_eq!(registry.verdict("p", 2, &carrier), Liveness::Proving);
+    }
+
+    #[test]
+    fn queued_redial_cannot_target_a_replacement_or_retired_generation() {
+        let carrier = Carrier {
+            sent: Mutex::new(None),
+            incoming: Mutex::new(None),
+        };
+        let mut registry = Registry::default();
+        assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
+        *carrier.incoming.lock().unwrap() = Some(HeartbeatAck {
+            nonce: carrier.sent.lock().unwrap().unwrap(),
+            received_ms: 20,
+        });
+        assert!(registry.observe("p", 1, &carrier, true, 20).is_none());
+        let intent = registry
+            .observe("p", 1, &carrier, true, 6000)
+            .expect("first miss edge");
+        assert!(registry.redial_is_current(&intent, 1, &carrier));
+        assert!(!registry.redial_is_current(&intent, 2, &carrier));
+        registry.retain(|_, _| false);
+        assert!(!registry.redial_is_current(&intent, 1, &carrier));
     }
 }
