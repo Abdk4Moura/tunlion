@@ -556,6 +556,34 @@ async fn a_link_known_only_by_its_announced_key_is_reached_by_its_key_name() {
     }
 }
 
+/// A live daemon link, re-made seconds ago and not yet proven, is a proof in
+/// flight: a warm request by key that misses is told so (the client asks
+/// again). Once its key is proven, or once it has been unproven for
+/// `PROOF_IN_FLIGHT`, it is not.
+#[tokio::test]
+async fn a_fresh_unproven_daemon_link_is_a_proof_in_flight() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "lease-link";
+    let mut link = direct_link(pid, "ci-runner", "ci-runner", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = true;
+    link.identity_device_pub = None;
+    link.identity_state = filament_cap::capability::IdentityState::Pending;
+    link.identity_binding = filament_cap::capability::BindingStrength::None;
+    let now = Instant::now();
+    link.established_at = Some(now);
+    conn.links.insert(pid.to_string(), link);
+    assert!(crate::conn::proof_in_flight(&conn, now), "fresh and unproven: in flight");
+    assert!(
+        !crate::conn::proof_in_flight(&conn, now + crate::conn::PROOF_IN_FLIGHT + Duration::from_secs(1)),
+        "unproven for longer than the bound: not in flight"
+    );
+    conn.note_announced_key(pid, [0x5a; 32]);
+    assert!(!crate::conn::proof_in_flight(&conn, now), "its key is known: nothing in flight");
+}
+
 /// Re-adopting an EXISTING link over LAN starts its identity over. A link
 /// that had proven a device key, or held sibling or owner standing, keeps
 /// none of it when the LAN binding no longer resolves, and a LAN pair is

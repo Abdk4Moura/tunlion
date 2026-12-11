@@ -528,7 +528,7 @@ impl RecvLoop<'_> {
         let host_for_sign = host.clone();
         let log_for_lane = log.clone();
         let cache = access_cache.clone();
-        store_lane.write(move || {
+        store_lane.write("access tick", move || {
             match cache.with_store(&config_dir, |ps| {
                 let raw_now = crate::access_store::now_utc_secs();
                 // One clock: stamps are judged, and records signed, on this
@@ -750,7 +750,7 @@ impl RecvLoop<'_> {
                 if let Some(svc) = conn.lan.as_ref() {
                     *lan_round_planning = Some(Instant::now());
                     let plan = lan_dial_plan(host.clone(), ports.store.clone(), l3.clone(), svc.store.clone(), None, ports.identity.fleet_rv());
-                    store_lane.run(async move {
+                    store_lane.run("lan dial plan", async move {
                         StoreDone::LanDialPlanned { beacon: None, offline, plan: plan.await }
                     });
                 }

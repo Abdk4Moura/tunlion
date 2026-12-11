@@ -1351,6 +1351,7 @@ async fn recv_run(
     // reported (log, `cap-status`), never replaced.
     let lane_watch = held_reads::LaneWatch::default();
     let priority_watch = held_reads::WriteLaneWatch::default();
+    let store_watch = held_reads::WriteLaneWatch::default();
     // How long an offer may wait for its sender to prove itself before we decide
     // anyway. Bounded on purpose: waiting forever for a hello that never comes
     // would turn a clean decline into the 45s timeout it replaced.
@@ -1668,6 +1669,7 @@ async fn recv_run(
             read_losses,
             lane_watch,
             priority_watch,
+            store_watch,
             access_cache,
             gossip_rate,
             safety_probe_rate,
