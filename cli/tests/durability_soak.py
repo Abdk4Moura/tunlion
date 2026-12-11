@@ -837,18 +837,25 @@ class Run:
         # first"), so the soak failed at setup and covered nothing.
         self.access_fixture()
 
+        # Both grants must be in force before the soak relies on them.
+        # Read them as JSON: human `grants` lines go to stderr (ui::say),
+        # so scraping stdout sees nothing however healthy the store is.
+        for label, cfg, peer in (("a", self.cfg_a, "soak-b"), ("b", self.cfg_b, "soak-a")):
+            out = self.run_cli(cfg, label, ["grants", "--json"], timeout=30).stdout
+            try:
+                rows = json.loads(out)["grants"]
+            except Exception:
+                raise Failure(f"{label}'s store holds no readable grants for {peer}:\n{out}")
+            if not any("shell" in str(r.get("summary", "")) for r in rows):
+                raise Failure(f"{label}'s store holds no shell grant for {peer}:\n{out}")
+        self.note("both directions granted shell")
+
         self.daemon_a = Daemon(self, "a", self.cfg_a, self.dir / "drop-a")
         self.daemon_b = Daemon(self, "b", self.cfg_b, self.dir / "drop-b")
         self.daemons = [self.daemon_a, self.daemon_b]
         self.daemon_a.start()
         self.daemon_b.start()
 
-        # Both grants must be in force before the soak relies on them.
-        for label, cfg, peer in (("a", self.cfg_a, "soak-b"), ("b", self.cfg_b, "soak-a")):
-            out = self.run_cli(cfg, label, ["grants"], timeout=30).stdout
-            if "shell" not in out:
-                raise Failure(f"{label}'s store holds no shell grant for {peer}:\n{out}")
-        self.note("both directions granted shell")
         self.wait_warm_links()
 
     def wait_warm_links(self, start_from: dict[str, int] | None = None) -> None:
