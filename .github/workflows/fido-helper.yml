@@ -9,17 +9,8 @@
 name: Security key helper
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "cli/fido-helper/**"
-      - "lab/roaming-keys/**"
-      - "cli/src/roaming.rs"
-      - "cli/src/platform/fido.rs"
-      - "cli/src/fido_digest.rs"
-      - "cli/build.rs"
-      - ".github/workflows/cli-release.yml"
-      - ".github/workflows/fido-helper.yml"
+  schedule:
+    - cron: '31 */2 * * *'
   pull_request:
     paths:
       - "cli/fido-helper/**"

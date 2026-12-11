@@ -29,7 +29,9 @@ on:
       - "scripts/macos-utun-helper-*.sh"
       - ".github/workflows/macos-utun-helper.yml"
   push:
-    branches: ["main", "ci/macos-utun-helper*"]
+    branches: ["ci/macos-utun-helper*"]
+  schedule:
+    - cron: '43 */2 * * *'
   workflow_dispatch:
 
 permissions:

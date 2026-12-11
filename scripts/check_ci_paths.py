@@ -311,6 +311,16 @@ def self_test() -> int:
     broken = copy.deepcopy(real)
     _on(broken["turn-stream.yml"]).pop("push", None)
     expect(any("never runs on main" in e for e in check(broken)), "a path-filtered workflow with no main trigger is reported")
+    broken = copy.deepcopy(real)
+    _on(broken["turn-stream.yml"]).pop("push", None)
+    _on(broken["turn-stream.yml"])["schedule"] = [{"cron": "23 */2 * * *"}]
+    expect(not any("never runs on main" in e for e in check(broken)), "a schedule alone satisfies the runs-on-main rule")
+    # Dedupe intact: two ready runs of one PR render the same group (the
+    # draft discriminator is the only variable part), so a newer ready push
+    # still cancels the older ready run.
+    grp = str(broken["gates-core.yml"]["concurrency"]["group"])
+    expect("pull_request.draft" in grp and grp.count("pull_request.draft") == 1,
+           "the gates-core group separates only on draft, so ready runs dedupe against each other")
 
     for f in fails:
         print(f"FAIL: {f}")
