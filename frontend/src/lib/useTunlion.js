@@ -498,7 +498,12 @@ export function useTunlion() {
         sendSignal: (data) => sigRef.current.signal(id, data),
         loadKex: channelKexApi,
         onStatus: (status) => updatePeer(id, { status }),
-        onRefused: (refusal) => updatePeer(id, { status: 'refused', refusal }),
+        onRefused: (refusal, kind) => {
+          updatePeer(id, { status: 'refused', refusal })
+          if (kind === 'transport' && pakePeerRef.current === id) {
+            failPairingRef.current?.({ kind: 'transport' }, 'transport')
+          }
+        },
         onTransfer: (t) => {
           upsertTransfer(t)
           // Receive with code: typing the code was the consent, as on the CLI
@@ -1366,7 +1371,7 @@ export function useTunlion() {
     if (pairTimerRef.current) clearTimeout(pairTimerRef.current)
     pairTimerRef.current = setTimeout(() => {
       pairTimerRef.current = null
-      failPairingRef.current?.('the other device did not finish pairing. Nothing was stored. Check the code and ask for a fresh one if it was already used.', 'timeout')
+      failPairingRef.current?.({ kind: 'timed-out' }, 'timeout')
     }, 40000)
     return pakeRef.current
   }, [])
@@ -1437,7 +1442,7 @@ export function useTunlion() {
         failPairing(UNREACHED, 'no-signalling')
         return
       }
-      failPairing('the other device did not finish pairing. Nothing was stored. Check the code and ask for a fresh one if it was already used.', 'timeout')
+      failPairing({ kind: 'timed-out' }, 'timeout')
     }, ms)
   }, [failPairing])
 

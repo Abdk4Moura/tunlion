@@ -9,6 +9,8 @@ export function codeFeedback(ps) {
   if (ps === 'connected') return { tone: 'ok', text: 'Code accepted. Waiting for the file.' }
   if (ps === 'temporary') return { tone: 'ok', text: 'Code accepted. This code gives temporary access, shown below.' }
   if (ps === 'received') return { tone: 'ok', text: 'Received. Save the file from the list below.' }
+  if (ps.kind === 'transport') return { tone: 'bad', text: "Couldn't establish a secure connection to the other device. Nothing was kept. Ask for a new code.", action: 'Enter another code' }
+  if (ps.kind === 'timed-out') return { tone: 'bad', text: "The other device didn't finish pairing. Nothing was kept. Ask for a new code.", action: 'Enter another code' }
   const s = String(ps)
   if (/key confirmation failed/i.test(s)) return { tone: 'bad', text: "That code didn't match. Check the words and try again.", action: 'Try again' }
   if (/did not work|expired|already used/i.test(s)) return { tone: 'bad', text: "That code didn't work. It may be mistyped, already used (codes work once), or expired. Ask for a new one.", action: 'Enter another code' }
