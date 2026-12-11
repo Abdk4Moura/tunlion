@@ -906,6 +906,59 @@ async fn warm_hold_tick_keeps_a_live_direct_link_named_by_petname() {
     assert!(conn.warm_hold.auto.contains("x"), "the device is warm-held by petname");
 }
 
+/// A held relay link whose peer stopped sending: our own keepalive writes
+/// keep it open, but nothing has come back for longer than warm-hold allows.
+/// The tick no longer skips it as live; it dials the device's sid again. A
+/// relay link whose peer was heard just now is still skipped.
+#[tokio::test]
+async fn warm_hold_redials_a_held_link_whose_peer_went_silent() {
+    let host = Arc::new(TestHost {
+        devices: vec![("x".to_string(), "s3cret".to_string())],
+        ..Default::default()
+    });
+    let channel = host.channel_of("s3cret");
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+    let log = Arc::new(crate::host::VecLog::new());
+    conn.log = log.clone() as Arc<dyn LogSink>;
+    let mut link = direct_link("sid-1", "x", "user@x", FakeQuic::relay_heard(1_000));
+    link.direct = false;
+    link.peer_daemon = true;
+    link.verified_name = Some("x".into());
+    conn.links.insert("sid-1".into(), link);
+    conn.roster.insert(
+        "sid-1".into(),
+        json!({ "id": "sid-1", "name": "user@x", "uid": "uid-x", "channel": channel }),
+    );
+
+    conn.warm_hold_tick(true).await;
+    let lines = log.take();
+    assert!(
+        lines.iter().any(|(_, l)| l.contains("warm-hold: skip 'x'")),
+        "a relay link heard just now is the held link: {lines:?}"
+    );
+
+    conn.links.get_mut("sid-1").unwrap().transport = Some(FakeQuic::relay_writes_only());
+    conn.warm_hold_tick(true).await;
+    let lines = log.take();
+    assert!(
+        !lines.iter().any(|(_, l)| l.contains("warm-hold: skip 'x'")),
+        "a link whose peer went silent was still skipped as live: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|(_, l)| l.contains("warm-hold: will establish 'x' via sid-1")),
+        "the silent device was not dialled again: {lines:?}"
+    );
+}
+
+#[test]
+fn a_peer_is_silent_only_where_the_transport_tracks_it() {
+    use crate::link_manager::{peer_gone_silent, WARM_PEER_SILENT_MS};
+    assert!(!peer_gone_silent(None), "direct QUIC has its own idle verdict");
+    assert!(!peer_gone_silent(Some(5_000)));
+    assert!(peer_gone_silent(Some(WARM_PEER_SILENT_MS)));
+    assert!(peer_gone_silent(Some(u64::MAX)));
+}
+
 /// A live, certificate-admitted fleet sibling with no device record (no
 /// pair secret, so the auto tier never holds it): the shape gate T2b reads.
 fn cert_only_sibling(pid: &str, name: &str, t: Arc<dyn Transport>) -> Link {
