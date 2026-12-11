@@ -29,7 +29,7 @@ on:
 # and a pull request cancels its own earlier run, but the hourly run is its own
 # group and is never cancelled.
 concurrency:
-  group: test-${{ github.ref }}-${{ github.event_name }}
+  group: test-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
