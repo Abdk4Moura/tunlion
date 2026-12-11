@@ -94,6 +94,23 @@ New endpoints must negotiate support; legacy peers must not be severed or
 put into a tight redial loop for not speaking the protocol. Without a fresh
 ACK, display reachability unknown/not confirmed, not inferred online.
 
+Carrier integration constraints:
+
+* The current native and browser key exchange both refuse a second ordinary
+  DataChannel. Negotiate the sidecar over the keyed primary channel before
+  creating it. Bind sidecar frames to the primary channel's authenticated
+  generation, with a separate framing/cryptographic domain, rather than
+  relying on the channel label or capability advertised by signaling.
+* The direct transport's `recv_datagram` serves the L3 pump. Move incoming
+  datagrams behind one primary demultiplexer; do not race a second receiver
+  against L3 or start a reader per reused QUIC stream. Keep raw IP packets
+  and heartbeat frames distinct and do not let an unconsumed L3 queue block
+  a heartbeat. The standalone point-to-point TUN mode owns a separate
+  connection and does not share the mesh reader.
+* Stamp ACK arrival at the carrier. RTT uses the arrival time; current
+  reachability evaluates freshness using manager dispatch time. A queued
+  ACK must not move the manager's clock backwards.
+
 ### What the bounds mean
 
 No protocol can distinguish a dead peer from a healthy peer whose traffic
