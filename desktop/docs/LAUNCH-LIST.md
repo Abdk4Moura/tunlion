@@ -2,7 +2,7 @@
 
 Release Friday 11 December 2026, Show HN Tuesday 15 December. This is the working
 inventory for the desktop app. Items are ranked launch-blocking, launch-week, later.
-Status is as of main 8c79db9c (updated 10 December). Each item gets its own branch and PR.
+Status is as of main 25fc3de7 (updated 11 December). Each item gets its own branch and PR.
 
 Source notes: the window has Requests, Activity, Devices, Fleet and Settings
 (desktop/popover/ui/window.slint). The curated Settings rows are name, drop-dir,
@@ -23,7 +23,10 @@ at the time of writing, so items drawn from them are marked "to confirm".
 3. Join key wording (#1079 merged): DONE. The desktop already runs `join-key create` and
    `join-keys`, and a scan of desktop/ finds no "auth key" or em dash.
 4. Join as: "One of my devices" or "Temporary" chosen at join, and owner approval of
-   a key join (#1155, once merged). Security surface.
+   a key join (#1155, #1170 merged). The CLI half is merged (#1172, join asks in
+   `requests --json`). The window card is #1174 and the tray notification is #1198,
+   both open in the merge queue; #1178 cleans names in prompts. The joiner side has
+   no desktop flow to change yet. Security surface.
 5. Pending owner changes as sentences with device names, never hex keys or Unix
    timestamps (#1153 rules). Applies to Fleet and Devices.
 6. Settings parity: every `set` key reachable, everyday first, network and routing
@@ -31,10 +34,15 @@ at the time of writing, so items drawn from them are marked "to confirm".
    dashboard" escape hatch anywhere. Audit the registry against Advanced and list
    what is missing.
 7. Empty, error and offline states for each view (Requests, Activity, Devices, Fleet,
-   Settings, popover) and first run. Audit, then fix.
+   Settings, popover) and first run. DONE: the audit found every view worded; fixes
+   merged are the gone-device page (#1168, open) and the Fleet page left when this
+   device is not the primary (#1192, merged 25fc3de7); read-failure render states
+   for Fleet, Settings and Activity merged (#1187, d171e0e9).
 8. Keyboard path for every view with a visible focus ring; screen reader labels and
-   reading order (see Accessibility).
-9. Weight gates: limits raised in #1127 (installed 53.1 Linux, 53.3 Windows, 39.8 macOS).
+   reading order (see Accessibility). DONE: the page shortcuts have a test (#1191,
+   merged 58793a5e); the walk script (#1161) covers the rest by hand.
+9. Weight gates: limits raised in #1127, then in #1176 (installed 53.5 Linux, 53.7
+   Windows, 40.2 macOS; ae64fc3c).
    Keep them green per OS (weight-budget.json). Raise caps to fit a launch
    feature and note the delta in the PR (owner rule: trim after launch).
 
@@ -45,10 +53,15 @@ at the time of writing, so items drawn from them are marked "to confirm".
     review order and names per view.
 11. Windows: exact steps for the cancel-mid-transfer smoke, tray behaviour
     (left click, right click, quit with a daemon attached), the installer.
-12. Light and dark headless captures for every view, kept under desktop/docs/ui.
+12. Light and dark headless captures for every view. `desktop/scripts/render-all.sh`
+    renders every window state in both themes and checks them (#1194, open); CI
+    already does the same on every desktop change.
 13. Raw key and timestamp scan: a test that fails when a 64-hex string or a Unix
-    time reaches a drawn string.
-14. Em dash and jargon scan over desktop strings (extend the scan in #1076).
+    time reaches a drawn string. Source scan merged (#1177, 407c4614); the drawn-word
+    scan over every render state is #1197 (open).
+14. Em dash and jargon scan over desktop strings (extend the scan in #1076). The em
+    dash scan is in #1177 (merged) and #1197 (open); no jargon scan exists beyond
+    the review of each PR.
 
 ## Later
 

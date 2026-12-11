@@ -209,6 +209,132 @@ pub mod join_key {
 /// `requests --json` carries this device's own asks (`owner_asks`): the
 /// number to match, the phones, the state, and the core's words for it. The
 /// window shows those words and composes none.
+/// A device that joined with a join key and asks to be one of this owner's
+/// devices (`requests --json` `join_asks`). The number it shows is never in
+/// the report: the person reads it there and types it here.
+pub mod join_ask {
+    use serde_json::Value;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct JoinAsk {
+        /// The ask's first 12 hex digits.
+        pub id: String,
+        /// The CLI's title: key first, then the name this device has for it.
+        pub title: String,
+        /// The CLI's sentences, joined.
+        pub detail: String,
+        /// How a sentence names it afterwards: its name, else its key.
+        pub label: String,
+    }
+
+    /// From `requests --json` (absent when there are none). Pure.
+    pub fn rows(report: &Value) -> Vec<JoinAsk> {
+        report["join_asks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let id = r["id"].as_str().filter(|i| is_id(i))?.to_string();
+                let key = r["key"].as_str().unwrap_or_default();
+                let key = if key.len() == 8 { format!("{} {}", &key[..4], &key[4..]) } else { key.to_string() };
+                Some(JoinAsk {
+                    id,
+                    title: r["title"].as_str()?.to_string(),
+                    detail: r["detail"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+                    label: r["device"].as_str().filter(|d| !d.is_empty()).map(str::to_string).unwrap_or_else(|| format!("The device with key {key}")),
+                })
+            })
+            .collect()
+    }
+
+    /// An ask id as the CLI prints it: 12 to 64 hex digits.
+    pub fn is_id(id: &str) -> bool {
+        (12..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_hexdigit())
+    }
+
+    /// `requests approve <id> --json`: it reads `answer_line` on stdin.
+    pub fn approve_argv(id: &str) -> Option<Vec<String>> {
+        is_id(id).then(|| vec!["requests".into(), "approve".into(), id.into(), "--json".into()])
+    }
+
+    /// `requests deny <id>`: this device's signed decline.
+    pub fn decline_argv(id: &str) -> Option<Vec<String>> {
+        is_id(id).then(|| vec!["requests".into(), "deny".into(), "--".into(), id.into()])
+    }
+
+    /// The one stdin line the CLI reads: the ask's id and the typed number
+    /// (10 to 99). `None` for anything else. Pure.
+    pub fn answer_line(id: &str, typed: &str) -> Option<String> {
+        let n: u8 = typed.trim().parse().ok().filter(|n| (10..=99).contains(n))?;
+        is_id(id).then(|| format!("{id} {n}\n"))
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Outcome {
+        Done,
+        /// The CLI's own words: a wrong number, a declined or closed ask, a
+        /// refusal.
+        Said(String),
+        /// No phone and no Touch ID here: only a terminal can approve.
+        NeedsTerminal,
+    }
+
+    /// What the approval run ended with. Pure.
+    pub fn outcome(code: Option<i32>, said: &str) -> Outcome {
+        let v: Option<Value> = said.lines().rev().find_map(|l| serde_json::from_str(l.trim()).ok());
+        if code == Some(0) && v.as_ref().is_some_and(|v| v["ok"].as_bool() == Some(true)) {
+            return Outcome::Done;
+        }
+        let msg = v
+            .as_ref()
+            .and_then(|v| v["error"]["message"].as_str().or_else(|| v["error"].as_str()))
+            .map(str::to_string)
+            .unwrap_or_else(|| said.trim().lines().last().unwrap_or_default().to_string());
+        if msg.contains("owner proof required") || msg.contains("needs a person") {
+            return Outcome::NeedsTerminal;
+        }
+        Outcome::Said(msg)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn rows_come_from_the_report_without_a_number() {
+            let r = json!({"join_asks": [{"id": "abababababab", "device": null, "key": "81eb37bf", "title": "Make device key 81eb 37bf one of your devices", "detail": ["Device key 81eb37bf.", "It reaches what yours reach."], "expires_at": 9}, {"id": "zz"}]});
+            let got = rows(&r);
+            assert_eq!(got.len(), 1, "a row with no good id is skipped");
+            assert_eq!(got[0].label, "The device with key 81eb 37bf");
+            assert_eq!(got[0].detail, "Device key 81eb37bf. It reaches what yours reach.");
+            assert!(rows(&json!({})).is_empty());
+        }
+
+        #[test]
+        fn the_answer_is_one_line_of_id_and_a_two_digit_number() {
+            assert_eq!(answer_line("abababababab", " 42 ").as_deref(), Some("abababababab 42\n"));
+            for no in ["", "9", "100", "4 2", "ab", "-42"] {
+                assert_eq!(answer_line("abababababab", no), None, "{no:?}");
+            }
+            assert_eq!(answer_line("--force", "42"), None, "an id is hex, never a flag");
+            assert_eq!(approve_argv("abababababab").unwrap(), ["requests", "approve", "abababababab", "--json"]);
+            assert_eq!(decline_argv("abababababab").unwrap(), ["requests", "deny", "--", "abababababab"]);
+            assert!(approve_argv("-x").is_none() && decline_argv("-x").is_none());
+        }
+
+        #[test]
+        fn the_outcome_is_the_clis_words_or_a_terminal() {
+            assert_eq!(outcome(Some(0), r#"{"ok":true,"action":"join-approve","id":"ab"}"#), Outcome::Done);
+            let wrong = r#"{"error":{"code":"denied","exit":4,"message":"That isn't the number on that device. Nothing was signed, and it stays temporary."},"ok":false}"#;
+            assert_eq!(outcome(Some(4), wrong), Outcome::Said("That isn't the number on that device. Nothing was signed, and it stays temporary.".into()));
+            let none = r#"{"error":{"code":"usage","exit":2,"message":"owner proof required in non-interactive mode: pipe the phrase"},"ok":false}"#;
+            assert_eq!(outcome(Some(2), none), Outcome::NeedsTerminal);
+            assert_eq!(outcome(Some(1), "boom"), Outcome::Said("boom".into()));
+        }
+    }
+}
+
 pub mod owner_ask {
     use super::*;
 
@@ -387,6 +513,14 @@ pub mod owner_ask {
         /// Its exit and everything it said, once it ended.
         pub fn done(&self) -> Option<(Option<i32>, String)> {
             self.rx.try_recv().ok()
+        }
+
+        /// One line on the run's stdin (a join approval's `<id> <number>`).
+        pub fn send_line(&self, line: &str) {
+            use std::io::Write;
+            if let Some(w) = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                let _ = w.write_all(line.as_bytes()).and_then(|_| w.flush());
+            }
         }
 
         /// The person chose the next proof (Touch ID or Windows Hello) over
