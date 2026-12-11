@@ -3153,7 +3153,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         // A device that joined with a key and asks to be one of yours.
         "joinask" => {
             requests["join_asks"] = serde_json::json!([
-                {"id": "3e97ca7c4cf3", "device": "jane-laptop", "key": "81eb37bf", "title": "Make device key 81eb 37bf, named \"jane-laptop\", one of your devices",
+                {"id": "3e97ca7c4cf3", "device": "jane-laptop", "key": "81eb37bf", "title": "Make \"jane-laptop\" one of your devices",
                  "detail": ["A device joined with a join key for ci and is temporary now. It shows the key 81eb37bf.", "As one of your devices it reaches what your devices reach, until you remove it."], "expires_at": now + 3000}
             ]);
             requests["asks"] = Value::Array(vec![]);

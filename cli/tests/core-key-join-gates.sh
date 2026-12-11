@@ -183,7 +183,7 @@ for _ in $(seq 1 45); do
   sleep 1
 done
 echo "## owner requests: $REQS"
-if grep -qF -- "$ASK_ID  Make device key" <<<"$REQS" \
+if grep -qF -- "$ASK_ID  Make " <<<"$REQS" \
    && grep -qF -- "joined with a join key for ci and is temporary now. It shows the key $ASK_DEV." <<<"$REQS" \
    && grep -qF -- "shows $ASK_DEV and the number $ASK_NUM" <<<"$REQS"; then
   ok "K7: the owner sees the ask: which device (its short key), its number, and what it becomes"
@@ -196,7 +196,7 @@ OUT8=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID"
 rc8=$?
 REQS8=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
 echo "## approve without a terminal rc=$rc8: $OUT8"
-if [ "$rc8" != 0 ] && grep -qF "needs a person" <<<"$OUT8" && grep -qF -- "$ASK_ID  Make device key" <<<"$REQS8"; then
+if [ "$rc8" != 0 ] && grep -qF "needs a person" <<<"$OUT8" && grep -qF -- "$ASK_ID  Make " <<<"$REQS8"; then
   ok "K8: no approval without a person at a terminal; nothing signed, still temporary"
 else
   bad "K8: an approval without a person was not refused"
@@ -223,7 +223,7 @@ assert "number" not in r, r
 import re
 shown = json.dumps([v for k, v in r.items() if k not in ("expires_at", "id", "key")])
 assert not re.search(r"(?<![0-9A-Za-z])" + re.escape(os.environ["ASK_NUM"]) + r"(?![0-9A-Za-z])", shown), r
-assert r["title"].startswith("Make device key ") and r["title"].endswith("one of your devices"), r
+assert r["title"].startswith("Make ") and r["title"].endswith(" one of your devices") and not re.search("[0-9a-f]{4} [0-9a-f]{4}", r["title"]), r
 print("ok")
 PY
 )
@@ -246,7 +246,7 @@ if [ "$ROWOK" = ok ] && [ "$rcS" != 0 ] && grep -qF "served one" <<<"$SERVED_OUT
    && [ "$rcST" != 0 ] && grep -qF "served one" <<<"$SERVED_TTY" \
    && [ "$rcF" != 0 ] && grep -qF "do not apply" <<<"$FLAG_OUT" \
    && [ "$rcB" != 0 ] && grep -qF "<id> <number>" <<<"$BAD_OUT" \
-   && [ "$rcN" != 0 ] && ! grep -qF "join-approve" <<<"$NOPROOF_OUT" && grep -qF -- "$ASK_ID  Make device key" <<<"$REQS8B"; then
+   && [ "$rcN" != 0 ] && ! grep -qF "join-approve" <<<"$NOPROOF_OUT" && grep -qF -- "$ASK_ID  Make " <<<"$REQS8B"; then
   ok "K8b: --json lists the ask with no number; a served session (approve, decline, json), a flag that does not apply, a bad line and a missing proof each sign nothing and leave it open"
 else
   echo "## rows: $ROWOK $JROW"

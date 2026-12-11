@@ -78,11 +78,6 @@ pub fn short(key: &DeviceKey) -> String {
     device_id(key)[..8].to_string()
 }
 
-/// [`short`] in two groups of four, as sentences show it: "81eb 37bf".
-pub fn short_spaced(key: &DeviceKey) -> String {
-    let k = short(key);
-    format!("{} {}", &k[..4], &k[4..])
-}
 
 /// Where one join ask stands, in one device's view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

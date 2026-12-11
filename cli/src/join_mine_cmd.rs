@@ -32,19 +32,18 @@ fn name_of(dev: &DeviceKey) -> String {
 }
 
 /// The title every surface shows for a join ask, and the Touch ID prompt: the
-/// key first, because it cannot be forged, then the name this device has for
-/// it between quotes ("named" is a label, not part of the name). The name is
+/// name this device has for it between quotes, else "the new device". Never
+/// key digits; the key the device shows is in the detail line. The name is
 /// cleaned of quotes and invisible characters so it cannot add words.
 pub(crate) fn prompt_title(dev: &DeviceKey) -> String {
     title_from(dev, crate::access_target::petname_of(dev).as_deref())
 }
 
 /// [`prompt_title`] from the name already looked up. Pure.
-pub(crate) fn title_from(dev: &DeviceKey, name: Option<&str>) -> String {
-    let key = join_mine::short_spaced(dev);
+pub(crate) fn title_from(_dev: &DeviceKey, name: Option<&str>) -> String {
     match name.map(crate::access_target::prompt_name).filter(|n| !n.is_empty()) {
-        Some(n) => format!("Make device key {key}, named \"{n}\", one of your devices"),
-        None => format!("Make device key {key} one of your devices"),
+        Some(n) => format!("Make \"{n}\" one of your devices"),
+        None => "Make the new device one of your devices".to_string(),
     }
 }
 
@@ -350,15 +349,14 @@ mod tests {
         assert_eq!(t("work-mac\" (key 1a2b3c4d), re-adding \"work-mac"), "work-mac' (key 1a2b3c4d), re-adding 'work-mac");
         assert_eq!(t("wor\u{200b}k\u{feff}-mac\u{2060}"), "work-mac");
         assert_eq!(t("a\u{201c}b\u{201d}"), "a'b'");
-        // The key comes first and is the device's own, whatever the name says.
+        // The title names it in words, never key digits; the name cannot add words.
         let title = title_from(&dev, None);
-        assert!(title.starts_with("Make device key "), "{title}");
-        assert!(!title.contains('"'), "no name on record: {title}");
+        assert_eq!(title, "Make the new device one of your devices");
         let named = title_from(&dev, Some("work-mac\" (key 1a2b3c4d), re-adding \"work-mac"));
         assert_eq!(named.matches('"').count(), 2, "only the label's own quotes: {named}");
-        assert!(named.starts_with("Make device key ") && named.ends_with(", one of your devices"), "{named}");
+        assert!(named.starts_with("Make \"work-mac' ") && named.ends_with("\" one of your devices"), "{named}");
         let k = join_mine::short(&dev);
-        assert!(title.contains(&format!("{} {}", &k[..4], &k[4..])), "{title}");
+        assert!(!title.contains(&k[..4]), "{title}");
         // The detail names it in words, then the key the device shows.
         let a = OpenAsk { ask: [0xab; 32], device: dev, groups: vec!["ci".into()], made_at: 100, expires_at: 3700, number: 42 };
         let detail = row_of(&a, None).detail;
@@ -373,7 +371,7 @@ mod tests {
         assert_eq!(row.id, "abababababab");
         let text = serde_json::to_string(&row).unwrap();
         assert!(!text.contains("42"), "{text}");
-        assert!(row.title.starts_with("Make device key ") && row.title.ends_with("one of your devices"), "{}", row.title);
+        assert_eq!(row.title, "Make the new device one of your devices");
     }
 
     #[test]

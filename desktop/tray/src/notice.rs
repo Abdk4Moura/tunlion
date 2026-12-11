@@ -353,7 +353,7 @@ mod tests {
             id: id.into(),
             device: None,
             key: "81eb37bf".into(),
-            title: "Make device key 81eb 37bf one of your devices".into(),
+            title: "Make the new device one of your devices".into(),
             detail: vec![],
             expires_at: 9,
         }
@@ -368,7 +368,7 @@ mod tests {
         let n = up.show.expect("announced");
         assert_eq!(n.key, "join-aaaaaaaaaaaa");
         assert_eq!(n.title, "A device wants to be one of yours.");
-        assert!(n.body.starts_with("Make device key 81eb 37bf one of your devices"), "{}", n.body);
+        assert!(n.body.starts_with("Make the new device one of your devices"), "{}", n.body);
         assert!(n.accept.is_none() && !n.decline, "answered in the window, where the number is typed");
         let again = t.observe(Some(&r), 101);
         assert!(again.show.is_none() && again.withdraw.is_empty(), "once, and kept while it is open");
