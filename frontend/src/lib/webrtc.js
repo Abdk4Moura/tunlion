@@ -835,7 +835,9 @@ export class PeerLink {
     this.channel = channel
     if (typeof keys.sealHeartbeat === 'function' && typeof keys.openHeartbeat === 'function') {
       this._heartbeat = new HeartbeatLane(keys, (nonce, receivedMs) => this.onHeartbeatAck?.(nonce, receivedMs))
-      if (this.polite) this._control({ type: HEARTBEAT_CAPABILITY })
+      // The capability is sent from noteProof(), not here: a temporary
+      // link's host refuses any control outside its session vocabulary,
+      // and at keyed time this link may yet become one.
     }
     rlog.debug('link keyed', this.id.slice(-6))
     linkdiag.record('action', { what: 'keyed' }, this._diagMeta())
@@ -1466,6 +1468,18 @@ export class PeerLink {
     try {
       if (this.channel) this.channel.send(this._keys.sealControl(encodeControl(obj)))
     } catch {}
+  }
+
+  // A peer proof just verified this link (the hook's proof-ok). Mark it
+  // and, on a device link, offer the heartbeat lane: the polite side asks
+  // once, here, where the link is known not to be a temporary one (its
+  // host would refuse the control). Temporary links never call this.
+  noteProof() {
+    this._verified = true
+    if (this.polite && !this.temporaryMode && !this._heartbeatCapabilitySent) {
+      this._heartbeatCapabilitySent = true
+      this._control({ type: HEARTBEAT_CAPABILITY })
+    }
   }
   _track(t) {
     this.transfers.set(t.id, t)
