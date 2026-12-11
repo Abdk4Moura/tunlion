@@ -28,12 +28,6 @@ use std::time::Duration;
 /// relay/DataChannel -> peer-originated `heard_ms`; anything else -> idle.
 pub(super) const DIGEST_ABSENT_IDLE_GRACE: Duration = Duration::from_secs(30);
 
-/// "Moving enough to call the peer present" for digest retirement, in ms, for a
-/// relay/DataChannel transport that does not track peer-originated traffic.
-/// Direct QUIC does NOT use this clock (its liveness is transport-bounded); see
-/// `Conn::digest_link_active`.
-pub(super) const DIGEST_ACTIVE_MS: u64 = 3_000;
-
 /// Which signaling surface owns a link, and therefore which digest may judge
 /// its absence. A channel-introduced link is room-independent: only
 /// `channel_peers` speaks about it. A room-sourced link is the converse.
@@ -542,42 +536,17 @@ impl Conn {
         false
     }
 
-    /// Is the PEER demonstrably active on this link right now?
-    ///
-    /// Three transport shapes, deliberately:
-    ///
-    /// * **Direct QUIC** has no peer-originated `heard_ms`. Its `idle_ms` is
-    ///   stamped by our own writes too, so a quiet shell and a busy transfer are
-    ///   indistinguishable by bytes. Use the transport's own liveness instead:
-    ///   `is_alive()` (and not `is_dead()`) is the QUIC 7 s keepalive / 21 s
-    ///   idle verdict. An alive link is kept for as long as it is alive; a
-    ///   closed/dead one retires at once (see `digest_absent_retirable_at`).
-    /// * **Relay/DataChannel** keepalives are OUR writes and stamp `idle_ms`, so
-    ///   a link to a wiped or SIGSTOPped peer can read busy forever. Its
-    ///   `heard_ms` is peer-only; the shared `link_manager::relay_peer_live`
-    ///   rule bounds it, and silence still reaches the grace and retires.
-    /// * **Untracked** transports fall back to idle for compatibility.
-    ///
-    /// This is intentionally not `link_flowing` (which backs supersede/peer-left
+    /// Is the PEER demonstrably active on this link right now? The manager
+    /// verdict only: identity proven and heartbeat answering. This is
+    /// intentionally not `link_flowing` (which backs supersede/peer-left
     /// and must keep its byte-movement meaning).
     pub(super) fn digest_link_active(&self, pid: &str) -> bool {
-        let Some(l) = self.links.get(pid) else {
-            return false;
-        };
-        let Some(t) = l.transport.as_ref() else {
-            return false;
-        };
-        if t.is_dead() || !t.is_alive() {
-            return false;
-        }
-        if l.direct {
-            // Transport-bounded: no 30 s idle cutoff for a live direct link.
-            return true;
-        }
-        if let Some(peer_live) = crate::link_manager::relay_peer_live(t.heard_ms()) {
-            return peer_live;
-        }
-        t.idle_ms() < DIGEST_ACTIVE_MS
+        // The one verdict: a link is active for roster purposes only while
+        // its identity is proven and its heartbeat is answering.
+        matches!(
+            self.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        )
     }
 
     /// The sid is present again in a digest: nothing is deferred for it. The
