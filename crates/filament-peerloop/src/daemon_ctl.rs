@@ -542,15 +542,29 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
         // Diagnostics: inbound opens whose sid was in this end's half (a link
         // whose two ends did not take opposite sid roles). Accepted, counted.
         let our_half_sid_opens = crate::l2::our_half_sid_opens();
-        req.reply(&json!({
-            "ok": true,
-            "links": links,
-            "refused": refused,
-            "sibling_lockdown": sibling_lockdown,
-            "our_half_sid_opens": our_half_sid_opens,
-        }))
+        req.reply(&list_warm_reply(links, refused, sibling_lockdown, our_half_sid_opens))
         .await;
     });
+}
+
+/// The `list-warm` reply envelope (view model v1, docs/design-view-model.md):
+/// one daemon-published snapshot every surface renders. `v` versions the
+/// schema additively; each link entry carries its verdict `state` (only
+/// `up` links are listed) and `rtt_ms` from that same verdict.
+pub fn list_warm_reply(
+    links: Vec<Value>,
+    refused: Value,
+    sibling_lockdown: std::collections::HashMap<String, bool>,
+    our_half_sid_opens: u64,
+) -> Value {
+    json!({
+        "ok": true,
+        "v": 1,
+        "links": links,
+        "refused": refused,
+        "sibling_lockdown": sibling_lockdown,
+        "our_half_sid_opens": our_half_sid_opens,
+    })
 }
 
 /// The name `list-warm` lists a link under: the petname a link PROVED,

@@ -4363,6 +4363,7 @@ dependencies = [
 name = "tunlion-simulator"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tunlion-access",
  "tunlion-objects",
  "tunlion-owner-proof",

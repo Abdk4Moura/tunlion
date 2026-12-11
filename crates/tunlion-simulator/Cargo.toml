@@ -8,6 +8,7 @@ publish = false
 filament-proto = { package = "tunlion-proto", path = "../filament-proto" }
 
 [dev-dependencies]
+serde_json = "1.0.150"
 tunlion-peerloop = { path = "../filament-peerloop" }
 tunlion-access = { path = "../tunlion-access" }
 tunlion-objects = { path = "../tunlion-objects" }
