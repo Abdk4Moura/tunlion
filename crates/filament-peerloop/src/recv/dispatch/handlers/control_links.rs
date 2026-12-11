@@ -38,7 +38,7 @@ impl RecvLoop<'_> {
                     }
                 }
                 let (host, v, pid) = (host.clone(), v.clone(), pid.clone());
-                store_lane.write(move || {
+                store_lane.write("lan-hello learn", move || {
                     // Rechecked when the write runs: a record revoked since
                     // the hello arrived is not stored to.
                     let paired = !host.device_record_revoked(&name)
@@ -243,7 +243,7 @@ impl RecvLoop<'_> {
             return;
         }
         let cache = self.reads.access_cache.clone();
-        self.reads.store_lane.write(move || {
+        self.reads.store_lane.write("own-bundle ask", move || {
             let rootless = cache
                 .with_store(&config_dir, |ps| Ok(crate::own_enrol::is_rootless(ps)))
                 .unwrap_or(false);
@@ -274,7 +274,7 @@ impl RecvLoop<'_> {
         let self_key = self.host.device_pubkey_bytes();
         let cache = self.reads.access_cache.clone();
         let log = self.log.clone();
-        self.reads.store_lane.write(move || {
+        self.reads.store_lane.write("own-bundle answer", move || {
             let reply = cache.with_store(&config_dir, |ps| {
                 let now = crate::access_store::now_utc_secs();
                 Ok(crate::own_enrol::bundle_for(ps, self_key.as_ref(), &peer_key, &v, now))
@@ -324,7 +324,7 @@ impl RecvLoop<'_> {
         }
         let cache = self.reads.access_cache.clone();
         let log = self.log.clone();
-        self.reads.store_lane.write(move || {
+        self.reads.store_lane.write("own-bundle adopt", move || {
             // Read who this device is under the identity lock, the lock a new
             // owner key is created under, and adopt while holding it: a key
             // made after the bundle arrived is seen, and none can appear
@@ -410,7 +410,7 @@ impl RecvLoop<'_> {
         let connected = self.connected_device_peers();
         let log = self.log.clone();
         let cache = self.reads.access_cache.clone();
-        self.reads.store_lane.write(move || {
+        self.reads.store_lane.write("access gossip apply", move || {
             let res = cache.with_store(&config_dir, |ps| {
                 let now = crate::access_store::now_utc_secs();
                 if let Some(ref candidate_raw) = rate_exempt_candidate {
@@ -564,7 +564,7 @@ impl RecvLoop<'_> {
         let transport = self.conn.transport_of(&pid);
         let cache = self.reads.access_cache.clone();
         let admitter = self.reads.authkey_admitter.clone();
-        self.reads.store_lane.write(move || {
+        self.reads.store_lane.write("auth-key hello", move || {
             let now = crate::access_store::now_utc_secs();
             let reply = match cache.with_store(&config_dir, |ps| {
                 let mut state = admitter
@@ -609,7 +609,7 @@ impl RecvLoop<'_> {
         let connected = self.connected_device_peers();
         let cache = self.reads.access_cache.clone();
         let admitter = self.reads.authkey_admitter.clone();
-        self.reads.store_lane.write(move || {
+        self.reads.store_lane.write("auth-key proof", move || {
             let now = crate::access_store::now_utc_secs();
             let mut gossip_messages = Vec::new();
             let mut newly_cut_devices = Vec::new();
@@ -716,7 +716,7 @@ impl RecvLoop<'_> {
         let log = self.log.clone();
         let connected = self.connected_device_peers();
         let cache = self.reads.access_cache.clone();
-        self.reads.store_lane.write(move || {
+        self.reads.store_lane.write("auth-key depart", move || {
             let raw_now = crate::access_store::now_utc_secs();
             let mut gossip_messages = Vec::new();
             let mut newly_cut_devices = Vec::new();
@@ -911,7 +911,7 @@ pub(in crate::recv::dispatch) fn queue_gossip_hello_with(
     let self_key = host.device_pubkey_bytes();
     let pid = pid.to_string();
     let cache = access_cache.clone();
-    store_lane.write(move || {
+    store_lane.write("access gossip hello", move || {
         let messages = cache
             .with_store(&config_dir, |ps| {
                 Ok(crate::access_store::build_gossip_fingerprints(
@@ -949,7 +949,7 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
     let host = host.clone();
     let cache = access_cache.clone();
     let log = log.clone();
-    store_lane.write(move || {
+    store_lane.write("access history record", move || {
         let messages = match cache.with_store(&config_dir, |ps| {
             let now = crate::access_store::now_utc_secs();
             let mut sign_err: Option<String> = None;

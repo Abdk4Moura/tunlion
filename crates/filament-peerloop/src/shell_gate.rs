@@ -78,6 +78,21 @@ impl TerminalSessionScope {
             .is_some_and(|v| !v.allowed)
     }
 
+    /// Asked on a blocking thread (the store wait must not hold an async
+    /// worker): `Some(why)` when the engine no longer allows this terminal's
+    /// device a shell, in the engine's words; `None` while it does, and when
+    /// the store is busy or the check cannot run (no answer).
+    pub async fn withdrawn_off_thread(&self, host: std::sync::Arc<dyn HostServices>) -> Option<String> {
+        let me = self.clone();
+        crate::sim_rt::run_blocking(move || {
+            let v = access_gate::decide_for_recheck(host.as_ref(), &me.cache, me.device, &access_gate::use_ask(Verb::Shell))?;
+            (!v.allowed).then(|| Refusal::from_verdict(v, "shell", me.name.clone()).reason)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Why a withdrawn terminal closes, in the engine's words.
     pub fn withdrawn_reason(&self, host: &dyn HostServices) -> String {
         let v = self.verdict(host);
@@ -384,6 +399,36 @@ mod tests {
         assert_eq!(busy, Err(crate::access_gate::StoreBusy), "busy is no answer, not none granted");
         assert!(took < crate::access_store::DECISION_WAIT + std::time::Duration::from_secs(2), "one bound for all eight: {took:?}");
         drop(held);
+    }
+
+    /// A recheck on a busy store waits on a blocking thread, not on the
+    /// runtime's: on a single-threaded runtime another task keeps running
+    /// through the whole wait, and the recheck has no answer (the terminal
+    /// stays). Once the store is free a revoke is seen.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_recheck_on_a_busy_store_does_not_hold_the_runtime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let rig = Rig::new();
+        let grant = rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let host = rig.host();
+        let (conn, _far) = conn_with(host.clone(), link(host.clone(), Some(rig.peer), None)).await;
+        let scope = TerminalSessionScope::capture(&conn, PID);
+        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
+        let t = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                t.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let held = hold_lock(&rig);
+        assert_eq!(scope.withdrawn_off_thread(host.clone()).await, None, "busy: no answer");
+        let n = ticks.load(Ordering::Relaxed);
+        assert!(n >= 20, "the runtime kept running through the wait ({n} ticks)");
+        drop(held);
+        rig.mesh.owner(Object::Revoke { grant });
+        assert!(scope.withdrawn_off_thread(host.clone()).await.is_some_and(|why| why.contains("not granted")));
+        ticker.abort();
     }
 
     #[tokio::test]

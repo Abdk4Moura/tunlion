@@ -3446,14 +3446,27 @@ impl PersistentAccessStore {
         let log_gen_path = dir.join(LOG_GEN_FILE);
         let local_path = dir.join(LOCAL_FILE);
 
-        let _lock = AccessLock::acquire(&lock_path)
-            .with_context(|| format!("lock {}", lock_path.display()))?;
-        let local_state = read_local_state(&local_path)?;
+        // READ under the lock, VERIFY after it. The lock makes the read a
+        // consistent snapshot (local state, log generation, the log itself,
+        // its torn tail truncated); checking every object's signature is
+        // pure work over that snapshot and needs no lock. Held through the
+        // check, it kept every other process's access decision waiting for
+        // as long as this one verified the whole log (0.6 s for 5k objects
+        // on a fast box, a few times that on a small VPS), for every command
+        // that opened the store. A change another process makes after the
+        // snapshot is read by the next reload, as for any open store: the
+        // offset, generation and inode recorded here are the snapshot's.
+        let (local_state, loaded_log_gen, raws, loaded_log_offset, last_truncated_bytes, loaded_log_ino) = {
+            let _lock = AccessLock::acquire(&lock_path)
+                .with_context(|| format!("lock {}", lock_path.display()))?;
+            let local_state = read_local_state(&local_path)?;
+            let loaded_log_gen = read_log_gen(&log_gen_path)?;
+            let (raws, loaded_log_offset, last_truncated_bytes) =
+                read_object_log_from(&objects_path, 0, true)?;
+            let loaded_log_ino = file_ino(&objects_path);
+            (local_state, loaded_log_gen, raws, loaded_log_offset, last_truncated_bytes, loaded_log_ino)
+        };
         let root = local_state.root_hash()?.unwrap_or([0u8; 32]);
-        let loaded_log_gen = read_log_gen(&log_gen_path)?;
-        let (raws, loaded_log_offset, last_truncated_bytes) =
-            read_object_log_from(&objects_path, 0, true)?;
-        let loaded_log_ino = file_ino(&objects_path);
         let mut store = Store::new(root);
         if let Err((idx, reason)) = load_own_log(&mut store, &raws, verifier.as_ref()) {
             bail!(
@@ -3505,8 +3518,28 @@ impl PersistentAccessStore {
                 }
             }
         }
-        ps.note_redeem_sights_in(&held, true)?;
+        // Stamping writes local state, so it is done under the lock again,
+        // against the store as it is NOW (another process may have stamped
+        // some of them, or written local state, since the snapshot): only
+        // when a sight is missing, which is almost never.
+        if ps.sights_missing(&held) {
+            let _lock = AccessLock::acquire(&ps.lock_path)
+                .with_context(|| format!("lock {}", ps.lock_path.display()))?;
+            ps.refresh_unlocked()?;
+            ps.note_redeem_sights_in(&held, true)?;
+        }
         Ok(ps)
+    }
+
+    /// Whether any of these held redemptions has no first-sight stamp. Pure.
+    fn sights_missing(&self, hashes: &[Hash]) -> bool {
+        hashes.iter().any(|h| match self.store.get(h).map(|s| &s.object) {
+            Some(Object::Redeem { key_id, device, .. }) => !self
+                .local_state
+                .redeem_sight
+                .contains_key(&format!("{}/{}", key_id_str(key_id), device_id(device))),
+            _ => false,
+        })
     }
 
     /// Reload any changes persisted by sibling processes while holding the store lock.
@@ -8922,6 +8955,71 @@ mod tests {
         assert_eq!(ps.local_state().last_heard, 7);
         assert!(ps.local_state().never.contains("shell"));
         assert!(ps.local_state().held_heads.is_empty());
+    }
+
+    /// Opening a store checks every object's signature WITHOUT holding
+    /// `access.lock`: another process's decision is never kept waiting for a
+    /// whole-log verification. Every signature check here finds the lock free
+    /// (taken and let go on a fresh descriptor), and the store still opens
+    /// with every object.
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_store_verifies_its_objects_without_holding_the_lock() {
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct LockProbe {
+            lock: PathBuf,
+            checks: Arc<AtomicUsize>,
+            held: Arc<AtomicBool>,
+            inner: OwnerVerifier,
+        }
+        impl Verifier for LockProbe {
+            fn verify(&self, key: &PublicKey, message: &[u8], signature: &[u8]) -> bool {
+                self.checks.fetch_add(1, Ordering::Relaxed);
+                let f = File::open(&self.lock).expect("the lock file");
+                if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+                } else {
+                    self.held.store(true, Ordering::Relaxed);
+                }
+                self.inner.verify(key, message, signature)
+            }
+        }
+
+        let dir = TempDir::new("open-unlocked");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, a_dev) = gen_ed25519();
+        {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            ps.insert_signed(&sign_phrase(
+                &phrase,
+                Object::Genesis {
+                    cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+                },
+            ))
+            .unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+            for _ in 0..20 {
+                let (_, d) = gen_ed25519();
+                ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+            }
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None })).unwrap();
+        }
+        let checks = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(AtomicBool::new(false));
+        let probe = LockProbe {
+            lock: dir.0.join(ACCESS_DIR).join(LOCK_FILE),
+            checks: checks.clone(),
+            held: held.clone(),
+            inner: OwnerVerifier::tunlion(),
+        };
+        let ps = PersistentAccessStore::open_with_verifier(&dir.0, Arc::new(probe)).expect("opens");
+        assert!(checks.load(Ordering::Relaxed) >= 23, "every object was checked: {}", checks.load(Ordering::Relaxed));
+        assert!(!held.load(Ordering::Relaxed), "a signature was checked while the lock was held");
+        assert_eq!(ps.store().len(), 23);
     }
 
     /// A lock held elsewhere makes a bounded wait give up as busy, within its

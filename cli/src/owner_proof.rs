@@ -701,7 +701,7 @@ pub(crate) fn keys_added_by(store: &Store, target: &PublicKey) -> Vec<AddedKey> 
 }
 
 /// "a", "a and b", "a, b and c". Pure.
-fn and_list(xs: &[String]) -> String {
+pub(crate) fn and_list(xs: &[String]) -> String {
     match xs {
         [] => String::new(),
         [one] => one.clone(),
@@ -1172,6 +1172,13 @@ pub(crate) fn owner_device_question(hardware_declined: bool) -> (&'static str, b
     }
 }
 
+/// Whether the owner key held here signs without its own question: only
+/// when the person already confirmed this change, and no hardware prompt was
+/// declined on the way (then the question returns, defaulting to No). Pure.
+pub(crate) fn owner_key_signs_unasked(confirmed: bool, hardware_declined: bool) -> bool {
+    confirmed && !hardware_declined
+}
+
 type OwnerSigned = (Signed, Option<(String, u32)>);
 
 /// A key added whose holder is not this device cannot sign its own
@@ -1497,7 +1504,74 @@ pub(crate) fn sign_with_owner_auth(
         allow_rank1,
         allow_touchid,
         verifier,
+        false,
     )
+}
+
+/// [`sign_with_owner_auth`] after the person already said yes to this exact
+/// change at the prompt (`pending confirm`'s screen): a key held here signs
+/// without asking a second time (Touch ID still asks for the touch). After a
+/// hardware prompt that did not sign, the owner key's question comes back,
+/// defaulting to No.
+pub(crate) fn sign_with_owner_auth_confirmed(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    object: Object,
+    auth: &OwnerAuthArgs,
+    allow_rank1: bool,
+    allow_touchid: bool,
+    verifier: &OwnerVerifier,
+) -> Result<(Signed, Option<(String, u32)>)> {
+    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+    sign_with_owner_auth_for(
+        config_dir,
+        ps,
+        self_dev.as_ref(),
+        object,
+        auth,
+        allow_rank1,
+        allow_touchid,
+        verifier,
+        true,
+    )
+}
+
+/// The line before the phrase prompt when this device holds no owner key:
+/// why the phrase is asked for, where the owner keys are, and how to stop
+/// needing it here. `holders` names the devices holding owner keys. Pure.
+pub(crate) fn no_owner_key_here_line(holders: &[String]) -> String {
+    let mut line = "  This device holds no owner key, so confirming here takes your recovery phrase.".to_string();
+    match holders {
+        [] => {}
+        [one] => line.push_str(&format!(" Your owner keys are on {one}.")),
+        many => line.push_str(&format!(" Your owner keys are on {}.", and_list(many))),
+    }
+    line.push_str(
+        "\n  To confirm here without the phrase from now on, give this device an owner key once:  tunlion owner add-device",
+    );
+    line
+}
+
+/// Whether the line before the phrase prompt is shown: a routine change
+/// (not a key's own add or removal) rank 1 may sign, no key at hand here,
+/// and some other device holding one. Pure.
+pub(crate) fn no_key_line_shown(object: &Object, allow_rank1: bool, key_here: bool, holders: &[String]) -> bool {
+    let routine = !matches!(object, Object::CredAdd { .. } | Object::CredRm { .. });
+    routine && allow_rank1 && !key_here && !holders.is_empty()
+}
+
+/// The devices holding a live owner key or passkey, by the names this device
+/// gave them. Pure apart from `name`.
+pub(crate) fn owner_key_holders(creds: &[CredentialSummary], name: impl Fn(&DeviceKey) -> String) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in creds.iter().filter(|c| c.live && c.kind != CredKind::Phrase) {
+        let Some(dk) = c.held_on.as_deref().and_then(parse_device_id) else { continue };
+        let n = name(&dk);
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
 }
 
 /// [`sign_with_owner_auth`] for a given device identity (`None`: this
@@ -1514,6 +1588,7 @@ fn sign_with_owner_auth_for(
     allow_rank1: bool,
     allow_touchid: bool,
     verifier: &OwnerVerifier,
+    confirmed: bool,
 ) -> Result<(Signed, Option<(String, u32)>)> {
     if let Some(ref assertion_path) = auth.assertion_file {
         let raw = std::fs::read_to_string(assertion_path)
@@ -1621,7 +1696,7 @@ fn sign_with_owner_auth_for(
                         &object,
                         verifier,
                         touchid.is_some(),
-                        || confirm_yes_no("  Confirm with Touch ID? [Y/n]: ", true),
+                        || if confirmed { Ok(true) } else { confirm_yes_no("  Confirm with Touch ID? [Y/n]: ", true) },
                         sign_object_named,
                     )? {
                         return Ok((signed, None));
@@ -1637,9 +1712,11 @@ fn sign_with_owner_auth_for(
                 }
                 PromptedSigner::OwnerDevice => {
                     let Some(kp) = owner_device.as_ref() else { continue };
-                    let (question, default_yes) = owner_device_question(hardware_declined);
-                    if !confirm_yes_no(question, default_yes)? {
-                        continue;
+                    if !owner_key_signs_unasked(confirmed, hardware_declined) {
+                        let (question, default_yes) = owner_device_question(hardware_declined);
+                        if !confirm_yes_no(question, default_yes)? {
+                            continue;
+                        }
                     }
                     let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
                     let signed = Signed::sign(object.clone(), PublicKey::ed25519(pub_bytes), |m| {
@@ -1649,6 +1726,15 @@ fn sign_with_owner_auth_for(
                 }
                 PromptedSigner::Phrase => break,
             }
+        }
+        // A routine change with no key here, while another device holds
+        // one: say why the phrase is asked for here and where the keys are.
+        // With the phrase as the only owner proof there is nothing to add,
+        // and the prompt keeps its own clean first row. Adding or removing a
+        // key is itself the place keys come from.
+        let holders = owner_key_holders(&creds, crate::access_target::label);
+        if no_key_line_shown(&object, allow_rank1, touchid.is_some() || !roaming.is_empty() || owner_device.is_some(), &holders) {
+            ui::say(&no_owner_key_here_line(&holders));
         }
         let words = Zeroizing::new(
             crate::prompt_secret("  Enter 12-word recovery phrase: ")?,
@@ -4192,7 +4278,7 @@ pub(crate) async fn owner_cmd(
                                                 "  verified device ({}/{target_count}): {peer_name}",
                                                 verified.len() + 1,
                                             ));
-                                            ui::say(&format!("    device key: {dev_hex}"));
+                                            ui::say(&format!("    device {}", crate::pending_view::fingerprint_long(&dev_pub)));
                                         }
                                         let _ = sio.emit("signal", json!({
                                             "to": from,
@@ -4272,13 +4358,13 @@ pub(crate) async fn owner_cmd(
                 ui::say(&format!(
                     "Ready to enrol {} device(s) (mesh {}):",
                     to_sign.len(),
-                    hash_id(&root)
+                    &hash_id(&root)[..12]
                 ));
                 for j in &to_sign {
-                    ui::say(&format!("  * {}  {}", j.name, device_id(&j.device_pub)));
+                    ui::say(&format!("  * {}  ({})", j.name, crate::pending_view::fingerprint_long(&j.device_pub)));
                 }
                 if !confirm_yes_no(
-                    "  Compare the device name(s) and full key fingerprint(s) above. Enrol? [y/N]: ",
+                    "  Compare each name and key with the joining device's screen. Enrol? [y/N]: ",
                     false,
                 )? {
                     let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
@@ -4492,7 +4578,7 @@ pub(crate) async fn owner_cmd(
                         delivered.len()
                     ));
                     for j in &delivered {
-                        ui::say(&format!("  enrolled: {} ({})", j.name, device_id(&j.device_pub)));
+                        ui::say(&format!("  enrolled: {} ({})", j.name, crate::pending_view::fingerprint(&j.device_pub)));
                     }
                 }
                 if !undelivered.is_empty() {
@@ -4502,7 +4588,7 @@ pub(crate) async fn owner_cmd(
                         undelivered.len()
                     ));
                     for j in &undelivered {
-                        ui::say(&format!("  {} ({})", j.name, device_id(&j.device_pub)));
+                        ui::say(&format!("  {} ({})", j.name, crate::pending_view::fingerprint(&j.device_pub)));
                     }
                     ui::say("  Each is already enrolled in your mesh. If one did not join, run `tunlion join <code>`");
                     ui::say("  on it again with `tunlion owner accept-join` running here (its code stays reserved");
@@ -4514,7 +4600,7 @@ pub(crate) async fn owner_cmd(
                         awaiting.len()
                     ));
                     for j in &awaiting {
-                        ui::say(&format!("  queued:   {} ({})", j.name, device_id(&j.device_pub)));
+                        ui::say(&format!("  queued:   {} ({})", j.name, crate::pending_view::fingerprint(&j.device_pub)));
                     }
                     ui::say("  Confirm with `tunlion pending confirm` (passkey or typed phrase), then run");
                     ui::say("  `tunlion join <code>` again on each device with this command running here.");
@@ -4559,10 +4645,10 @@ pub(crate) async fn join_mesh_cmd(
     let dev_hex = device_id(&self_dev);
 
     if !json_output {
-        ui::say(&format!("Joining mesh {mesh_id}"));
+        ui::say(&format!("Joining mesh {}", &mesh_id[..12]));
         ui::say(&format!("  device name: {joiner_name}"));
-        ui::say(&format!("  device key:  {dev_hex}"));
-        ui::say("  Compare this device name and full key fingerprint on the primary device before confirming.");
+        ui::say(&format!("  device:      {}", crate::pending_view::fingerprint_long(&self_dev)));
+        ui::say("  Compare this name and key with what the primary device shows before it confirms.");
     }
 
     let transport_context = crate::transport_context::for_root(&config_dir)?;
@@ -4831,11 +4917,74 @@ pub(crate) async fn join_mesh_cmd(
         }));
     } else {
         ui::say(&format!(
-            "{} Joined mesh {mesh_id} as {joiner_name} ({dev_hex})",
+            "{} Joined mesh {} as {joiner_name} ({})",
             ui::paint(ui::Tone::Ok, "ok"),
+            &mesh_id[..12],
+            crate::pending_view::fingerprint(&self_dev),
         ));
     }
     Ok(())
+}
+
+/// Who queued a pending item, as a person reads it: `from dovm`, or for an
+/// item another device queued, `from build-1, as it names itself`. Pure.
+pub(crate) fn queued_from(it: &BatchItem, queuer: Option<&str>, self_dev: &DeviceKey) -> String {
+    let who = queuer
+        .map(crate::access_target::shown)
+        .unwrap_or_else(|| format!("a device with no name ({})", crate::pending_view::fingerprint(&it.queued_by)));
+    if it.queued_by != *self_dev { format!("from {who}, as it names itself") } else { format!("from {who}") }
+}
+
+/// The lines a person reads for pending items: one sentence each, then who
+/// queued it and when. Pure apart from `names`.
+pub(crate) fn pending_lines(
+    items: &[BatchItem],
+    queuers: &[Option<String>],
+    notes: &[Option<String>],
+    self_dev: &DeviceKey,
+    names: &crate::pending_view::Names,
+    now: u64,
+    tz: &chrono::FixedOffset,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        out.push(format!("  * {}", crate::pending_view::sentence(&it.object, names, now, tz)));
+        let from = queued_from(it, queuers.get(i).cloned().flatten().as_deref(), self_dev);
+        match notes.get(i).cloned().flatten() {
+            Some(n) => out.push(format!("      {from}; {n}")),
+            None => out.push(format!("      {from}")),
+        }
+    }
+    out
+}
+
+/// The names this device gave the devices in `items`.
+fn pending_names(items: &[BatchItem]) -> crate::pending_view::Names {
+    crate::pending_view::Names::for_objects(items.iter().map(|i| &i.object), crate::access_target::petname_of)
+}
+
+/// [`pending_lines`] with this device's names, clock and time zone.
+fn pending_lines_here(
+    items: &[BatchItem],
+    queuers: &[Option<String>],
+    notes: &[Option<String>],
+    self_dev: &DeviceKey,
+) -> Vec<String> {
+    let names = pending_names(items);
+    pending_lines(items, queuers, notes, self_dev, &names, now_utc_secs(), &crate::pending_view::local_tz())
+}
+
+/// What `pending` says when nothing is queued here: the own devices not yet
+/// enrolled, where their enrolment waits, and how to enrol them with the
+/// owner key. Empty when every own device is enrolled.
+fn nothing_queued_here(config_dir: &Path) -> Vec<String> {
+    let unenrolled = crate::own_device::unenrolled_own_here(config_dir);
+    if unenrolled.is_empty() {
+        return Vec::new();
+    }
+    let key = crate::own_device::owner_key_at(config_dir)
+        .unwrap_or(crate::own_device::OwnerKeyAt::Elsewhere(Vec::new()));
+    crate::own_device::nothing_queued_lines(&unenrolled, &key)
 }
 
 /// Queue one owner-proof object for `tunlion pending confirm` to sign.
@@ -4844,6 +4993,9 @@ pub(crate) fn queue_pending(config_dir: &Path, obj: &Object, json_output: bool) 
     let entry = build_pending_entry(obj, qb, Some(crate::display_name()))?;
     let mut entries = load_pending_entries(config_dir)?;
     entries.push(entry.clone());
+    // One enrolment per device: a second one for the same device is merged
+    // into the first here, at the source, rather than shown twice later.
+    let (entries, _) = crate::pending_view::coalesce(entries);
     let plan = build_batch_plan(&entries, &qb)?;
     save_pending_entries(config_dir, &entries)?;
     let summary = describe_object(obj);
@@ -4857,7 +5009,9 @@ pub(crate) fn queue_pending(config_dir: &Path, obj: &Object, json_output: bool) 
             "needs_review": plan.needs_review,
         }));
     } else {
-        ui::say(&format!("{} Queued: {} ({} pending)", ui::paint(ui::Tone::Ok, "ok"), summary, entries.len()));
+        let names = crate::pending_view::Names::for_objects([obj], crate::access_target::petname_of);
+        let said = crate::pending_view::sentence(obj, &names, now_utc_secs(), &crate::pending_view::local_tz());
+        ui::say(&format!("{} Queued: {} ({} pending)", ui::paint(ui::Tone::Ok, "ok"), said, entries.len()));
     }
     Ok(())
 }
@@ -4958,6 +5112,22 @@ pub(crate) async fn pending_cmd(
         Ok(_) => {}
         Err(e) => ui::debug(&format!("pending prune: {e:#}")),
     }
+    // The same device queued for enrolment twice (an add, then an `enrol`,
+    // with different limits) is kept once, and the person is told which.
+    if let Ok(entries) = load_pending_entries(&config_dir) {
+        let (kept, merged) = crate::pending_view::coalesce(entries);
+        if !merged.is_empty() {
+            save_pending_entries(&config_dir, &kept)?;
+            if !json_output {
+                let objects: Vec<Object> = kept.iter().filter_map(|e| decode_pending_entry(e).ok()).map(|i| i.object).collect();
+                let names = crate::pending_view::Names::for_objects(objects.iter(), crate::access_target::petname_of);
+                let (now, tz) = (now_utc_secs(), crate::pending_view::local_tz());
+                for m in &merged {
+                    ui::say(&crate::pending_view::merged_line(m, &names, now, &tz));
+                }
+            }
+        }
+    }
     match action.unwrap_or(PendingAction::List) {
         PendingAction::List => {
             let entries = load_pending_entries(&config_dir)?;
@@ -4985,23 +5155,18 @@ pub(crate) async fn pending_cmd(
                     })).collect::<Vec<_>>(),
                 }));
             } else if items.is_empty() {
-                ui::say("No pending changes.");
+                let lines = nothing_queued_here(&config_dir);
+                if lines.is_empty() {
+                    ui::say("No pending changes.");
+                }
+                for line in lines {
+                    ui::say(&line);
+                }
             } else {
                 ui::say(&format!("Pending changes ({}):", items.len()));
-                for ((it, name), note) in items.iter().zip(&notes) {
-                    let who = name
-                        .as_deref()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| device_id(&it.queued_by)[..8].to_string());
-                    let decl = if it.queued_by != self_dev {
-                        " (self-declared)"
-                    } else {
-                        ""
-                    };
-                    ui::say(&format!("  * {:<48} from {who}{decl}", describe_object(&it.object)));
-                    if let Some(n) = note {
-                        ui::say(&format!("      ({n})"));
-                    }
+                let queuers: Vec<Option<String>> = items.iter().map(|(_, n)| n.clone()).collect();
+                for line in pending_lines_here(&raw_items, &queuers, &notes, &self_dev) {
+                    ui::say(&line);
                 }
                 if needs_review {
                     ui::say("  Default action on confirm: Review (another device queued changes).");
@@ -5013,6 +5178,11 @@ pub(crate) async fn pending_cmd(
         PendingAction::Confirm { auth, review } => {
             let entries = load_pending_entries(&config_dir)?;
             if entries.is_empty() {
+                if !json_output {
+                    for line in nothing_queued_here(&config_dir) {
+                        ui::say(&line);
+                    }
+                }
                 bail_usage!("no pending changes to confirm");
             }
             let self_dev = crate::overlay::overlay_pubkey_bytes()?;
@@ -5043,20 +5213,8 @@ pub(crate) async fn pending_cmd(
 
             if !yes && interactive {
                 ui::say(&format!("Pending changes ({}):", plan.items.len()));
-                for ((it, qname), note) in plan.items.iter().zip(&plan.queuers).zip(&plan.notes) {
-                    let who = qname
-                        .as_deref()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| device_id(&it.queued_by)[..8].to_string());
-                    let decl = if it.queued_by != self_dev {
-                        " (self-declared)"
-                    } else {
-                        ""
-                    };
-                    ui::say(&format!("  * {:<48} from {who}{decl}", describe_object(&it.object)));
-                    if let Some(n) = note {
-                        ui::say(&format!("      ({n})"));
-                    }
+                for line in pending_lines_here(&plan.items, &plan.queuers, &plan.notes, &self_dev) {
+                    ui::say(&line);
                 }
                 let do_review = if review || plan.needs_review {
                     // Design section 4 / A11: when any item came from another device,
@@ -5066,21 +5224,15 @@ pub(crate) async fn pending_cmd(
                     false
                 };
                 if do_review {
+                    let names = pending_names(&plan.items);
+                    let (now, tz) = (now_utc_secs(), crate::pending_view::local_tz());
                     for (idx, (it, qname)) in plan.items.iter().zip(&plan.queuers).enumerate() {
-                        let who = qname
-                            .as_deref()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| device_id(&it.queued_by)[..8].to_string());
-                        let decl = if it.queued_by != self_dev {
-                            " (self-declared)"
-                        } else {
-                            ""
-                        };
                         ui::say(&format!(
-                            "  [{}/{}] {} (from {who}{decl})",
+                            "  [{}/{}] {} ({})",
                             idx + 1,
                             plan.items.len(),
-                            describe_object(&it.object)
+                            crate::pending_view::sentence(&it.object, &names, now, &tz),
+                            queued_from(it, qname.as_deref(), &self_dev),
                         ));
                     }
                     if !confirm_yes_no("  Sign and apply this batch? [y/N]: ", false)? {
@@ -5095,7 +5247,11 @@ pub(crate) async fn pending_cmd(
                 collect_credentials(ps.store(), Some(&self_dev), ps.local_state(), now_utc_secs());
             let touchid_ok =
                 pending_confirm_allows_touchid(&plan.items, &creds_now, interactive, yes);
-            let (signed, counter_upd) = sign_with_owner_auth(
+            // The person said yes to this batch above, so a key held here
+            // signs it without a second question.
+            type SignFn = fn(&Path, &PersistentAccessStore, Object, &OwnerAuthArgs, bool, bool, &OwnerVerifier) -> Result<OwnerSigned>;
+            let sign: SignFn = if interactive && !yes { sign_with_owner_auth_confirmed } else { sign_with_owner_auth };
+            let (signed, counter_upd) = sign(
                 &config_dir,
                 &ps,
                 plan.batch_object.clone(),
@@ -6213,6 +6369,115 @@ mod tests {
         assert_eq!(format_last_heard_ago(1000, 1000 + 3 * 86_400), "3d ago");
     }
 
+    /// Golden: the screen the owner saw on 2026-12-10, after the fix. No raw
+    /// key, no Unix time, one line per device.
+    #[test]
+    fn golden_pending_screen_reads_as_sentences() {
+        use crate::pending_view::{Names, coalesce, utc};
+        let now: u64 = 1_796_925_600; // Thu 10 Dec 2026 18:00 UTC
+        let dovm = [0xa8; 32];
+        let other = [0x17; 32];
+        let pixel = [0x81; 32];
+        let build = [0xc4; 32];
+        let mut entries = Vec::new();
+        for (dev, until, at) in [
+            (pixel, None, now - 3 * 3600),
+            (build, Some(now + 29 * 86_400), now - 3 * 3600),
+            (pixel, Some(now + 30 * 86_400), now - 2 * 3600),
+        ] {
+            let mut e = build_pending_entry(&Object::Enrol { device: dev, until }, dovm, Some("dovm".into())).unwrap();
+            e.queued_at = Some(at);
+            entries.push(e);
+        }
+        let mut grant = build_pending_entry(&Object::Freeze { device: build }, other, Some("pop-os".into())).unwrap();
+        grant.queued_at = Some(now - 60);
+        entries.push(grant);
+        let (entries, merged) = coalesce(entries);
+        assert_eq!(merged.len(), 1, "pixel was queued twice");
+        let items: Vec<BatchItem> = entries.iter().map(|e| decode_pending_entry(e).unwrap()).collect();
+        let queuers: Vec<Option<String>> = entries.iter().map(|e| e.queued_by_name.clone()).collect();
+        let notes: Vec<Option<String>> = entries.iter().map(|e| pending_note(e, now)).collect();
+        let names = Names::for_objects(items.iter().map(|i| &i.object), |dk: &DeviceKey| {
+            [(pixel, "pixel"), (build, "build-1")].iter().find(|(k, _)| k == dk).map(|(_, n)| n.to_string())
+        });
+        let got = pending_lines(&items, &queuers, &notes, &dovm, &names, now, &utc());
+        let want = [
+            "  * Make build-1 one of your devices, for 29 days, until Fri 8 Jan 2027 18:00",
+            "      from dovm; queued 3h ago",
+            "  * Make pixel one of your devices, for 30 days, until Sat 9 Jan 2027 18:00",
+            "      from dovm; queued 2h ago",
+            "  * Freeze build-1: its sessions close everywhere",
+            "      from pop-os, as it names itself; queued 1m ago",
+        ];
+        assert_eq!(got, want);
+        let hex = regex_free_hex_run(&got.join("\n"));
+        assert!(hex < 16, "a long hex run reached the screen: {got:?}");
+    }
+
+    /// The longest run of hex digits in `s`.
+    fn regex_free_hex_run(s: &str) -> usize {
+        let (mut best, mut run) = (0, 0);
+        for c in s.chars() {
+            if c.is_ascii_hexdigit() { run += 1; best = best.max(run) } else { run = 0 }
+        }
+        best
+    }
+
+    #[test]
+    fn golden_no_owner_key_here_says_why_and_how_to_stop_it() {
+        assert_eq!(
+            no_owner_key_here_line(&["macs-macbook-pro".into()]),
+            "  This device holds no owner key, so confirming here takes your recovery phrase. Your owner keys are on macs-macbook-pro.\n  To confirm here without the phrase from now on, give this device an owner key once:  tunlion owner add-device"
+        );
+        assert!(no_owner_key_here_line(&[]).starts_with("  This device holds no owner key, so confirming here takes your recovery phrase.\n"));
+    }
+
+    #[test]
+    fn the_no_key_line_shows_only_when_a_key_is_elsewhere() {
+        let enrol = Object::Enrol { device: [1; 32], until: None };
+        let mac = vec!["macs-macbook-pro".to_string()];
+        assert!(no_key_line_shown(&enrol, true, false, &mac));
+        assert!(!no_key_line_shown(&enrol, true, false, &[]), "phrase only: the prompt keeps its clean first row");
+        assert!(!no_key_line_shown(&enrol, true, true, &mac), "a key here signs");
+        assert!(!no_key_line_shown(&enrol, false, false, &mac), "a phrase-only change");
+        let add = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519([2; 32]), label: "k".into(), held_on: None },
+        };
+        assert!(!no_key_line_shown(&add, true, false, &mac), "adding a key is where keys come from");
+    }
+
+    #[test]
+    fn a_confirmed_batch_signs_with_the_key_here_without_asking_again() {
+        assert!(owner_key_signs_unasked(true, false), "confirmed on the screen: no second question");
+        assert!(!owner_key_signs_unasked(true, true), "after a declined touch the question returns");
+        assert!(!owner_key_signs_unasked(false, false), "elsewhere the key's own question stays");
+    }
+
+    #[test]
+    fn owner_key_holders_name_each_device_once_and_skip_the_phrase() {
+        let mac = [0x17; 32];
+        let c = |kind: CredKind, held: Option<DeviceKey>, live: bool| CredentialSummary {
+            kind,
+            rank: 1,
+            label: "k".into(),
+            key: PublicKey::ed25519([1; 32]),
+            key_hex: String::new(),
+            alg: "ed25519",
+            held_on: held.as_ref().map(device_id),
+            live,
+            removed: false,
+            state: "live",
+        };
+        let creds = vec![
+            c(CredKind::Phrase, None, true),
+            c(CredKind::Device, Some(mac), true),
+            c(CredKind::Passkey, Some(mac), true),
+            c(CredKind::Device, Some([0x22; 32]), false),
+        ];
+        let got = owner_key_holders(&creds, |dk| if *dk == mac { "macs-macbook-pro".into() } else { "other".into() });
+        assert_eq!(got, ["macs-macbook-pro"]);
+    }
+
     #[test]
     fn a_queued_enrolment_is_done_only_when_one_as_wide_is_in_force() {
         assert!(enrol_covered(Some(100), &[None], true), "no end covers any end");
@@ -6580,7 +6845,7 @@ mod tests {
             let mut signed_anything = false;
             let e = add_remote_owner_device_key(&mut ps, "desk", dev2, &pk_hex, &auth, |ps, obj| {
                 signed_anything = true;
-                sign_with_owner_auth_for(&dir.0, ps, Some(&dev), obj, &auth, false, false, &verifier)
+                sign_with_owner_auth_for(&dir.0, ps, Some(&dev), obj, &auth, false, false, &verifier, false)
             })
             .unwrap_err();
             assert!(e.to_string().contains("counts only if the recovery phrase approves its addition"), "{e}");
@@ -6893,7 +7158,7 @@ mod tests {
         let auth = OwnerAuthArgs { owner_device: true, ..OwnerAuthArgs::default() };
         let obj = || Object::Enrol { device: [9; 32], until: None };
         let sign = |ps: &PersistentAccessStore, self_dev: Option<&DeviceKey>| {
-            sign_with_owner_auth_for(&dir.0, ps, self_dev, obj(), &auth, true, true, &OwnerVerifier::tunlion())
+            sign_with_owner_auth_for(&dir.0, ps, self_dev, obj(), &auth, true, true, &OwnerVerifier::tunlion(), false)
         };
         // An unrecorded key file is not used.
         let (pkcs8, _) = new_owner_device_key().unwrap();
@@ -7044,6 +7309,7 @@ mod tests {
             true,
             true,
             &OwnerVerifier::tunlion(),
+            false,
         )
         .unwrap_err();
         assert!(format!("{e:#}").contains("owner proof required in non-interactive mode"), "{e}");
