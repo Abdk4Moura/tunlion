@@ -20,7 +20,7 @@
 #   H0  premise: the owner reaches the box (exec runs) before the hold
 #   H1  the runner's event loop never stalls during the hold
 #   H2  every exec during the hold is REFUSED, and none waits for the lock:
-#       each ends, refused, within 15 s
+#       each ends, refused, within 5 s (the decision bound is 1 s)
 #   H3  the runner's link to the owner does not die during the hold
 #   H4  POSITIVE once the lock is free, an exec runs again
 
@@ -115,13 +115,13 @@ if printf '%s\n' "$DURING" | grep -q "event loop stalled"; then
 else
   ok "gateH1: the box's event loop kept running through the hold"
 fi
-SLOW=$(awk -F'ms=' '$2 > 15000' "$WORK/probe.log" | wc -l)
+SLOW=$(awk -F'ms=' '$2 > 5000' "$WORK/probe.log" | wc -l)
 RAN=$(grep -c '^rc=0 ' "$WORK/probe.log")
 N=$(wc -l <"$WORK/probe.log")
 if [ "$N" -ge 3 ] && [ "$SLOW" = 0 ] && [ "$RAN" = 0 ]; then
-  ok "gateH2: every exec during the hold was refused within 15 s ($N probes)"
+  ok "gateH2: every exec during the hold was refused within 5 s ($N probes)"
 else
-  bad "gateH2: of $N execs during the hold, $RAN ran and $SLOW took over 15 s (they must be refused, fast)"
+  bad "gateH2: of $N execs during the hold, $RAN ran and $SLOW took over 5 s (they must be refused, fast)"
 fi
 if printf '%s\n' "$DURING" | grep -q "died, dropping so it can re-connect"; then
   printf '%s\n' "$DURING" | grep "died, dropping"
