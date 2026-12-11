@@ -213,10 +213,10 @@ on:
       - 'cli/tests/lockdown-remote-gates.sh'
       - 'cli/tests/fleet-automesh-gates.sh'
       - 'cli/tests/sibling-shell-refusal-gates.sh'
-  # One full run an hour on main that no later push cancels (offset from
+  # One full run every two hours on main that no later push cancels (offset from
   # test.yml so the two do not queue their heavy jobs together).
   schedule:
-    - cron: "47 * * * *"
+    - cron: "47 */2 * * *"
   workflow_dispatch: {}
 
 concurrency:

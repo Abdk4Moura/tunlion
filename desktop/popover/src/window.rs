@@ -773,7 +773,7 @@ fn render_device(ui: &AppWindow, s: &State) {
         (2, ux::cant_yet(ux::Verb::Shell { as_root: false }, &d.shown()), String::new())
     } else {
         // A name with hidden characters is never printed as a command.
-        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tl shell {}", d.name) })
+        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tunlion shell {}", d.name) })
     };
     ui.set_why_kind(kind);
     ui.set_why(why.into());
@@ -1859,7 +1859,7 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 bridge::lockdown::Off::NeedsTerminal => lockdown_off_in_terminal(c, device.as_deref()),
                 bridge::lockdown::Off::Cancelled => c.say(3, format!("Not approved. Lockdown is still on on {name}.")),
                 bridge::lockdown::Off::Refused(why) => c.say(2, format!("Lockdown is still on on {name}: {why}")),
-                bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tl devices.")),
+                bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tunlion devices.")),
             }
         }
         ProofFor::Key { group, many, .. } => {
@@ -2029,7 +2029,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             let chosen = common::prefs().terminal;
             let cmds = wm::terminal_commands(os_key(), &tl, &name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
             if spawn_first(&cmds) {
-                c.say(3, format!("Opened a terminal with tl shell {name}."));
+                c.say(3, format!("Opened a terminal with tunlion shell {name}."));
             } else {
                 // The owner's answer: when no terminal starts, say so and
                 // offer Settings; a pointer to the web shell comes later.
@@ -2290,7 +2290,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 match r {
                 Some((0, _)) => c.say(1, format!("Lockdown is on. No remote shell, command or folder reaches {here}.")),
                 Some((_, said)) => c.say(2, format!("Lockdown is still off: {}", wm::said_line(&said))),
-                None => c.say(2, "Couldn't confirm lockdown; check tl set lockdown."),
+                None => c.say(2, "Couldn't confirm lockdown; check tunlion set lockdown."),
                 }
             });
         });
