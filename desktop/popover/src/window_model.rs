@@ -1088,6 +1088,15 @@ impl Fleet {
 /// Groups are the join keys' groups (a key names the groups its devices
 /// join); the rules ("Who can do what") arrive with #964, and until then
 /// that line is left out.
+/// A pending change in words: the CLI's `sentence` (names, no whole key),
+/// or, from an older tunlion, its `summary` with any whole key made short.
+fn change_words(item: &Value) -> String {
+    match item["sentence"].as_str().filter(|s| !s.is_empty()) {
+        Some(s) => safe_text(s),
+        None => tunlion_desktop_common::plain_keys(item["summary"].as_str().unwrap_or("a change")),
+    }
+}
+
 pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value>, here: &str) -> Fleet {
     let creds = owner.and_then(|o| o["credentials"].as_array()).map(Vec::as_slice).unwrap_or_default();
     let live = |c: &&Value| c["live"].as_bool() == Some(true);
@@ -1108,7 +1117,7 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
     let mut lines = vec![("Owner keys".to_string(), String::new(), owner_line)];
     let items = pending.and_then(|p| p["items"].as_array()).map(Vec::as_slice).unwrap_or_default();
     let first = items.first().map(|i| {
-        format!("{} · from {}", tunlion_desktop_common::plain_keys(i["summary"].as_str().unwrap_or("a change")), safe_text(i["queued_by_name"].as_str().unwrap_or("another device")))
+        format!("{} · from {}", change_words(i), safe_text(i["queued_by_name"].as_str().unwrap_or("another device")))
     });
     lines.push((
         "Waiting for your OK".into(),
@@ -2073,6 +2082,15 @@ mod tests {
         assert!(signed_requests_report(&report).is_empty());
         let v: Value = serde_json::from_str(raw).unwrap();
         assert!(crate::bridge::join_ask::rows(&v).is_empty() && crate::bridge::owner_ask::rows(&v).is_empty());
+    }
+
+    #[test]
+    fn a_waiting_change_reads_as_the_clis_sentence() {
+        let owner = json!({"credentials": [{"kind": "device", "label": "macbook", "here": true, "live": true}]});
+        let key = "81eb37bf".repeat(8);
+        let pending = json!({"ok": true, "count": 1, "items": [{"summary": format!("enrol {key} (until revoked)"), "sentence": "Make pixel one of your devices.", "queued_by_name": "studio"}]});
+        let f = fleet(Some(&owner), Some(&pending), None, "This Mac");
+        assert_eq!(f.lines[1].2, "Make pixel one of your devices. · from studio");
     }
 
     #[test]
