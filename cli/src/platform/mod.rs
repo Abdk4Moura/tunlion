@@ -10,6 +10,7 @@ pub(crate) use hosts_grant::remove_old_hosts_grant;
 mod install_source;
 pub(crate) mod names_facts;
 mod locks;
+pub(crate) use locks::assert_no_instance_lock_at_exit;
 mod process;
 mod service;
 #[cfg(target_os = "macos")]
