@@ -413,18 +413,25 @@ mod tests {
         let host = rig.host();
         let (conn, _far) = conn_with(host.clone(), link(host.clone(), Some(rig.peer), None)).await;
         let scope = TerminalSessionScope::capture(&conn, PID);
+        const TICK: std::time::Duration = std::time::Duration::from_millis(50);
         let ticks = std::sync::Arc::new(AtomicUsize::new(0));
         let t = ticks.clone();
         let ticker = tokio::spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tokio::time::sleep(TICK).await;
                 t.fetch_add(1, Ordering::Relaxed);
             }
         });
         let held = hold_lock(&rig);
         assert_eq!(scope.withdrawn_off_thread(host.clone()).await, None, "busy: no answer");
+        // The busy recheck waits the whole DECISION_WAIT. Had it held the
+        // only runtime thread, the ticker would not have run at all; running
+        // through the wait, it ticks about DECISION_WAIT / TICK times. Half
+        // of that leaves room for a loaded box and still needs the runtime
+        // free for most of the wait.
         let n = ticks.load(Ordering::Relaxed);
-        assert!(n >= 20, "the runtime kept running through the wait ({n} ticks)");
+        let whole = (crate::access_store::DECISION_WAIT.as_millis() / TICK.as_millis()) as usize;
+        assert!(n >= whole / 2, "the runtime kept running through the wait ({n} ticks, at least {} expected)", whole / 2);
         drop(held);
         rig.mesh.owner(Object::Revoke { grant });
         assert!(scope.withdrawn_off_thread(host.clone()).await.is_some_and(|why| why.contains("not granted")));
