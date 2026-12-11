@@ -528,7 +528,13 @@ pub fn interfaces() -> Vec<Interface> {
 
 /// On-link IPv4 routes per interface index (Linux `/proc/net/route`): the
 /// `10.8.0.2/32 dev wg0` kind that makes a /32 tunnel sweepable.
+///
+/// Android: an app's SELinux domain may never read `/proc/net/route` (each try
+/// is an audit denial in the log, every LAN tick), so it is not read there.
 pub fn routes(ifs: &[Interface]) -> Vec<(u32, Ipv4Addr, u8)> {
+    if cfg!(target_os = "android") {
+        return Vec::new();
+    }
     let Ok(s) = std::fs::read_to_string("/proc/net/route") else { return Vec::new() };
     let mut out = Vec::new();
     for line in s.lines().skip(1) {
@@ -547,7 +553,13 @@ pub fn routes(ifs: &[Interface]) -> Vec<(u32, Ipv4Addr, u8)> {
 }
 
 /// Neighbor-table hints (Linux `/proc/net/arp`), complete entries only.
+///
+/// Android: never read, for the same reason as [`routes`] (`/proc/net/arp` is
+/// denied to apps).
 pub fn neighbors() -> Vec<IpAddr> {
+    if cfg!(target_os = "android") {
+        return Vec::new();
+    }
     let Ok(s) = std::fs::read_to_string("/proc/net/arp") else { return Vec::new() };
     s.lines()
         .skip(1)
