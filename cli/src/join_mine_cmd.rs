@@ -70,7 +70,7 @@ pub(crate) fn list_lines() -> Vec<String> {
         for a in join_mine::open_asks(ps.store(), &engine, now) {
             let a = shown_ask(&a);
             out.push(format!("  {}  {}", short_id(&a.ask), prompt_title(&a.device)));
-            for line in words::detail(&a) {
+            for line in words::detail(&a, &name_of(&a.device)) {
                 out.push(format!("      {line}"));
             }
             out.push(format!("      {}", ui::paint(ui::Tone::Dim, &words::caution(&a))));
@@ -118,7 +118,10 @@ fn row_of(a: &OpenAsk, name: Option<&str>) -> crate::api_types::JoinAskRow {
         device: name.map(crate::access_target::prompt_name),
         key: join_mine::short(&a.device),
         title: title_from(&a.device, name),
-        detail: words::detail(a),
+        detail: words::detail(
+            a,
+            &name.map(|n| format!("\"{}\"", crate::access_target::prompt_name(n))).unwrap_or_else(|| "a device".into()),
+        ),
         expires_at: a.expires_at,
     }
 }
@@ -173,7 +176,7 @@ pub(crate) async fn approve(ask: Hash) -> Result<()> {
     let name = name_of(&dev);
     ui::say(&prompt_title(&dev));
     if let Some(a) = &shown {
-        for line in words::detail(a) {
+        for line in words::detail(a, &name) {
             ui::say(&format!("  {line}"));
         }
         ui::say(&format!("  {}", words::caution(a)));
@@ -356,10 +359,11 @@ mod tests {
         assert!(named.starts_with("Make device key ") && named.ends_with(", one of your devices"), "{named}");
         let k = join_mine::short(&dev);
         assert!(title.contains(&format!("{} {}", &k[..4], &k[4..])), "{title}");
-        // The detail groups the key the same way.
+        // The detail names it in words, then the key the device shows.
         let a = OpenAsk { ask: [0xab; 32], device: dev, groups: vec!["ci".into()], made_at: 100, expires_at: 3700, number: 42 };
-        let detail = words::detail(&a);
-        assert!(detail[0].starts_with(&format!("Device key {} {}. ", &k[..4], &k[4..])), "{detail:?}");
+        let detail = row_of(&a, None).detail;
+        assert!(detail[0].starts_with("A device joined with a join key for ci") && detail[0].ends_with(&format!("It shows the key {k}.")), "{detail:?}");
+        assert!(row_of(&a, Some("lab")).detail[0].starts_with("\"lab\" joined"), "{detail:?}");
     }
 
     #[test]

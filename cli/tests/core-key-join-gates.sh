@@ -184,7 +184,7 @@ for _ in $(seq 1 45); do
 done
 echo "## owner requests: $REQS"
 if grep -qF -- "$ASK_ID  Make device key" <<<"$REQS" \
-   && grep -qF -- "Device key ${ASK_DEV:0:4} ${ASK_DEV:4:4}. It joined with a join key for ci and is temporary now." <<<"$REQS" \
+   && grep -qF -- "joined with a join key for ci and is temporary now. It shows the key $ASK_DEV." <<<"$REQS" \
    && grep -qF -- "shows $ASK_DEV and the number $ASK_NUM" <<<"$REQS"; then
   ok "K7: the owner sees the ask: which device (its short key), its number, and what it becomes"
 else
