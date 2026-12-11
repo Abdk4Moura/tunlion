@@ -1186,6 +1186,92 @@ mod tests {
         assert_eq!(warm_decide("mac", Some("ch"), &[], &[], 0), WarmDecision::Absent);
     }
 
+    /// Every production `drop_link` call names its `DropReason` on the
+    /// same line, and every reason in the closed set is used: a new
+    /// teardown path cannot appear without saying why it may drop.
+    #[test]
+    fn every_drop_link_names_its_reason() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        fn production_text(text: &str) -> &str {
+            // Cut at the LAST cfg(test) module: earlier ones may be submodule
+            // declarations with production code below them.
+            let mut cut = text.len();
+            let mut from = 0;
+            while let Some(rel) = text[from..].find("#[cfg(") {
+                let at = from + rel;
+                if let Some(end) = text[at..].find(")]") {
+                    let gate = &text[at..at + end];
+                    let rest = text[at + end + 2..].trim_start();
+                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
+                        cut = at;
+                    }
+                }
+                from = at + 1;
+            }
+            &text[..cut]
+        }
+        let root = std::path::PathBuf::from("src");
+        assert!(root.join("conn.rs").is_file(), "run from the crate directory (cargo test does)");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        let mut sites = 0usize;
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for path in &files {
+            let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else { continue };
+            for raw in production_text(&text).lines() {
+                let line = raw.trim();
+                if line.starts_with("//") || !line.contains(".drop_link(") {
+                    continue;
+                }
+                if line.contains("fn drop_link(") {
+                    continue;
+                }
+                sites += 1;
+                assert!(
+                    line.contains("DropReason::"),
+                    "{}: drop_link without a DropReason: {line}",
+                    path.display()
+                );
+                if let Some(at) = line.find("DropReason::") {
+                    let name: String = line[at + "DropReason::".len()..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    used.insert(name);
+                }
+            }
+        }
+        assert!(sites > 0, "the scan found no drop_link sites (vacuous)");
+        for variant in [
+            "Refused",
+            "OwnerCut",
+            "VerdictDown",
+            "ReplacementProven",
+            "Replaced",
+            "StuckLadder",
+            "WedgedLink",
+            "StallTeardown",
+            "PeerGone",
+            "TestRepro",
+        ] {
+            assert!(used.contains(variant), "DropReason::{variant} is in the set but no caller uses it");
+        }
+    }
+
     #[test]
     fn upgrade_verify_window() {
         const IDLE: u64 = 2_000;

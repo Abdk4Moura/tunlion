@@ -343,7 +343,7 @@ impl RecvLoop<'_> {
                         fleet_pending.remove(&pid);
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
                         // Drop first: its close releases a sync task parked in a write.
-                        conn.drop_link(&pid);
+                        conn.drop_link(&pid, crate::conn::DropReason::Refused);
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
                     Ok(ok)
@@ -412,7 +412,7 @@ impl RecvLoop<'_> {
                         fleet_pending.remove(&pid);
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
                         // Drop first: its close releases a sync task parked in a write.
-                        conn.drop_link(&pid);
+                        conn.drop_link(&pid, crate::conn::DropReason::Refused);
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
                     // Frozen or removed in the access store: refused BEFORE any
@@ -489,7 +489,7 @@ impl RecvLoop<'_> {
                                 l3v,
                             );
                             // Drop first: its close releases a sync task parked in a write.
-                            conn.drop_link(&dup);
+                            conn.drop_link(&dup, crate::conn::DropReason::Refused);
                             sync_tasks.cancel_sync_for_pid(&dup, log.as_ref()).await;
                         }
                         if dropped_self {
@@ -869,7 +869,7 @@ impl RecvLoop<'_> {
                         fleet_pending.remove(&pid);
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
                         // Drop first: its close releases a sync task parked in a write.
-                        conn.drop_link(&pid);
+                        conn.drop_link(&pid, crate::conn::DropReason::Refused);
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
                 }
