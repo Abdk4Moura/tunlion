@@ -53,3 +53,40 @@ fn no_long_hex_key_in_the_ui_files() {
         assert!(run < 40, "{} has a run of {run} hex digits", p.display());
     }
 }
+
+/// A Text with no colour is drawn in the toolkit's default, near black:
+/// unreadable on the dark panel, and fine in light, so a light render hides
+/// it. Every Text in the window's .slint files names its colour.
+#[test]
+fn every_text_names_its_colour() {
+    let mut all = vec![];
+    for r in roots() {
+        files(&r, &["slint"], &mut all);
+    }
+    let mut bad = vec![];
+    for p in all {
+        let s = std::fs::read_to_string(&p).unwrap();
+        let b = s.as_bytes();
+        let mut from = 0;
+        while let Some(i) = s[from..].find("Text {") {
+            let at = from + i;
+            from = at + 6;
+            // Whole words only: TextInput, SectionText and the like are other things.
+            if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'-' || b[at - 1] == b'_') {
+                continue;
+            }
+            let mut depth = 1;
+            let mut j = from;
+            while depth > 0 && j < b.len() {
+                depth += i32::from(b[j] == b'{') - i32::from(b[j] == b'}');
+                j += 1;
+            }
+            // Only the Text's own properties, not its children's.
+            let own: String = s[from..j].lines().filter(|l| l.trim_start().starts_with("color:")).collect();
+            if own.is_empty() {
+                bad.push(format!("{}:{}", p.display(), s[..at].matches('\n').count() + 1));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "a Text with no colour: {bad:?}");
+}

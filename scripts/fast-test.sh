@@ -42,7 +42,7 @@ if [ "${1:-}" = "--setup" ]; then
     esac
   done
   if command -v apt-get >/dev/null 2>&1; then
-    sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
+    bash "$(dirname "$0")/ci-apt.sh" mold clang
   fi
   mkdir -p "${HOME}/.cargo/bin"
   if ! command -v cargo-nextest >/dev/null 2>&1; then

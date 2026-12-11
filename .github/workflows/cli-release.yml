@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libudev-dev pkg-config
+      - run: bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" libdbus-1-dev libudev-dev pkg-config
       - name: Build
         run: (cd cli/fido-helper && cargo build --release --locked)
       - uses: actions/upload-artifact@v4
@@ -70,7 +70,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: musl toolchain
         if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" musl-tools
       - run: rustup target add ${{ matrix.target }}
       - name: Build the Touch ID helper (macOS)
         if: contains(matrix.target, 'apple-darwin')
