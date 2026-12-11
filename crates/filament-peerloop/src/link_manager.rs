@@ -19,6 +19,8 @@
 // socket it serves.
 #![cfg_attr(not(unix), allow(dead_code))]
 
+pub mod liveness;
+
 /// A non-direct (relay/WebRTC) link has no QUIC keepalive, so an idle one may be
 /// silently NAT/relay-evicted while `is_alive()`/`is_dead()` still lag (the read
 /// loop hasn't seen the EOF yet). Container/DERP paths evict ~10s; reusing such a
