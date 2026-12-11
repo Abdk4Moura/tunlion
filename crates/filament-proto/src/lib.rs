@@ -6,6 +6,7 @@
 
 use serde_json::{json, Value};
 
+pub mod link_flap;
 pub mod link_liveness;
 
 // ---- control-message builders (the file-transfer wire vocabulary) -----------
