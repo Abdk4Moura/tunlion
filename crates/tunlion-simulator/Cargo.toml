@@ -1,0 +1,14 @@
+[package]
+name = "tunlion-simulator"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+filament-proto = { package = "tunlion-proto", path = "../filament-proto" }
+
+[dev-dependencies]
+tunlion-peerloop = { path = "../filament-peerloop" }
+tunlion-access = { path = "../tunlion-access" }
+tunlion-objects = { path = "../tunlion-objects" }
+tunlion-owner-proof = { path = "../tunlion-owner-proof" }

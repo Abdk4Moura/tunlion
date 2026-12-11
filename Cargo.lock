@@ -4360,6 +4360,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunlion-simulator"
+version = "0.1.0"
+dependencies = [
+ "tunlion-access",
+ "tunlion-objects",
+ "tunlion-owner-proof",
+ "tunlion-peerloop",
+ "tunlion-proto",
+]
+
+[[package]]
 name = "tunlion-transfer"
 version = "0.1.0"
 

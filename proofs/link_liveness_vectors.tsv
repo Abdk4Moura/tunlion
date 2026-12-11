@@ -1,0 +1,18 @@
+# v1 case	time_s	event	arg	state	rtt_ms	redial
+proof-and-ack	0	probe	-	proving	-	0
+proof-and-ack	1	ack	0	proving	-	0
+proof-and-ack	2	prove	-	up	1000	0
+proof-and-ack	2	probe	-	up	1000	0
+proof-and-ack	3	ack	2	up	1000	0
+proof-and-ack	4	close	-	down	-	0
+proof-and-ack	4	ack	2	down	-	0
+silent-link	0	prove	-	proving	-	0
+silent-link	0	probe	-	proving	-	0
+silent-link	1	ack	0	up	1000	0
+silent-link	2	probe	-	up	1000	0
+silent-link	3	ack	x2	up	1000	0
+silent-link	4	probe	-	up	1000	0
+silent-link	6	probe	-	suspect	-	1
+silent-link	8	probe	-	suspect	-	0
+silent-link	9	tick	-	down	-	1
+silent-link	9	ack	6	down	-	0
