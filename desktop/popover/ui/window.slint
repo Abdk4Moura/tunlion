@@ -236,18 +236,23 @@ component PageHead inherits VerticalLayout {
 component Cmd inherits Rectangle {
     in property <string> text;
     height: 18px;
-    width: t.preferred-width + 2 * Space.s4 + 4px;
+    // A device with a very long name must not widen the whole page: the
+    // command stops at 420 px and elides.
+    width: min(t.preferred-width + 2 * Space.s4 + 4px, 420px);
     border-radius: Radius.small;
     background: Theme.soft;
     accessible-role: AccessibleRole.text;
     accessible-label: text;
     t := Text {
         text: root.text;
+        width: parent.width - 2 * Space.s4;
+        x: Space.s4;
         font-family: Words.mono;
         font-size: TypeSize.small;
         color: Theme.ink;
         horizontal-alignment: center;
         vertical-alignment: center;
+        overflow: elide;
         accessible-role: none;
     }
 }
@@ -311,6 +316,7 @@ component PlainLine inherits Rectangle {
             font-weight: 600;
             color: Theme.ink;
             vertical-alignment: center;
+            overflow: elide;
             accessible-role: none;
         }
         Text {
