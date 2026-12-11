@@ -228,4 +228,63 @@ mod tests {
             "seed {seed}"
         );
     }
+
+    #[test]
+    fn one_sided_hard_close_is_not_a_silence_verdict_on_the_peer() {
+        // One direction's transport closes hard while the far end still
+        // holds its generation open. The closed side is Down at once and
+        // stays Down when its late teardown repeats; the open side learns
+        // only from its own ACK deadlines: one redial edge at Suspect, Down
+        // at 9 s from its last acknowledged challenge, no repeated intent.
+        let seed = 26_600;
+        let a_side = Link {
+            local: 1,
+            peer: 2,
+            generation: 1,
+        };
+        let b_side = Link {
+            local: 2,
+            peer: 1,
+            generation: 1,
+        };
+        let mut d = Driver::new(seed);
+        for link in [a_side, b_side] {
+            d.ready(link, 0);
+            d.identity(link, 0);
+        }
+        let (probes, _) = d.tick(0);
+        for probe in probes {
+            d.ack_arrived(probe, 1, 1);
+        }
+        d.tick(1);
+        assert!(
+            matches!(d.verdict(a_side), Some(Liveness::Up { .. })),
+            "seed {seed}"
+        );
+        assert!(
+            matches!(d.verdict(b_side), Some(Liveness::Up { .. })),
+            "seed {seed}"
+        );
+
+        d.close(a_side);
+        assert_eq!(d.verdict(a_side), Some(Liveness::Down), "seed {seed}");
+        assert!(
+            matches!(d.verdict(b_side), Some(Liveness::Up { .. })),
+            "seed {seed}"
+        );
+
+        let mut redials = Vec::new();
+        for now in (100..=12_000).step_by(100) {
+            let (_, intents) = d.tick(now);
+            redials.extend(intents);
+            if now == 6_000 {
+                assert_eq!(d.verdict(b_side), Some(Liveness::Suspect), "seed {seed}");
+            }
+        }
+        assert_eq!(redials, [b_side], "seed {seed}");
+        assert_eq!(d.verdict(b_side), Some(Liveness::Down), "seed {seed}");
+        d.close(a_side);
+        assert_eq!(d.verdict(a_side), Some(Liveness::Down), "seed {seed}");
+        assert_eq!(d.verdict(b_side), Some(Liveness::Down), "seed {seed}");
+    }
 }
