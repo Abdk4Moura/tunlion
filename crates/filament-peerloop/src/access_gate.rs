@@ -836,9 +836,8 @@ pub fn routes_via(
 /// Ask the store this device holds. No store, no device key, a store that
 /// cannot be read, or no trusted time: refused.
 ///
-/// The store is waited for at most `DECISION_WAIT`: a lock held elsewhere
-/// (another process) never holds the calling thread, which may be the
-/// daemon's event loop. A busy store refuses, as an unreadable one does.
+/// Decisions read the lane-published snapshot; a cold handle opens the
+/// store once and publishes. An unreadable store refuses.
 pub fn decide_for(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
@@ -848,11 +847,9 @@ pub fn decide_for(
     decide_or_busy(host, cache, peer, ask).unwrap_or(Verdict::refused(Reason::NoChain))
 }
 
-/// A RECHECK of something already admitted: `None` when the store is busy,
-/// so the caller keeps its last answer and asks again on its next recheck. A
-/// lock held for a moment must not end a live session; a cut written under
-/// that lock is seen by the first recheck after it is released. Every other
-/// answer, a refusal included, is `decide_for`'s.
+/// A RECHECK of something already admitted, against the published
+/// snapshot: a cut is seen by the rechecks after the lane publishes it.
+/// Every answer, a refusal included, is `decide_for`'s.
 pub fn decide_for_recheck(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
@@ -862,7 +859,8 @@ pub fn decide_for_recheck(
     decide_or_busy(host, cache, peer, ask).ok()
 }
 
-/// `Err(Busy)` only when the store was not free within `DECISION_WAIT`.
+/// `Err(Busy)` only on the cold path (no snapshot published yet) when the
+/// store was not free within `DECISION_WAIT`.
 fn decide_or_busy(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
@@ -882,7 +880,9 @@ fn decide_or_busy(
     // Only a Route ask needs this host's addresses; enumerate them live.
     let own = if matches!(ask, Ask::Route(_)) { OwnAddrs::live() } else { OwnAddrs::default() };
     // Snapshot first: the lane-published revision needs no lock at all.
-    // The bounded wait below is only the cold path before first publish.
+    // No snapshot (or a stale one) means this handle has not published
+    // yet: open and reload here, which publishes for the next caller. In
+    // the daemon that cold path is unreachable after startup.
     if let Some(snap) = cache.decision_snapshot(&dir) {
         return Ok(decide_in_at(&snap.store, &snap.local, &self_key, &peer, ask, now, &own));
     }
