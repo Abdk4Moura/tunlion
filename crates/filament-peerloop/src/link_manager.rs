@@ -252,6 +252,26 @@ pub fn peer_present(alive: bool, direct: bool, heard_ms: Option<u64>, idle_ms: u
         }
 }
 
+/// How long a link's peer may stay silent (on a transport that tracks it)
+/// before warm-hold stops treating the link as the device's held link and
+/// dials it again. Both ends send a keepalive every 5 s, and `devices` already
+/// calls the device offline after [`WARM_RELAY_STALE_MS`]; this is longer so
+/// a brief stall does not churn a link that recovers.
+pub const WARM_PEER_SILENT_MS: u64 = 20_000;
+
+/// Has the peer on a link gone silent for warm-hold? Only where the transport
+/// tracks peer-originated traffic (`heard_ms`); a transport that does not
+/// (direct QUIC) has its own idle verdict. Pure.
+///
+/// A relay link whose far end stopped sending stays open while our own
+/// keepalive writes succeed, and the WebRTC connection under it can stay
+/// connected. Warm-hold kept skipping such a link as "live" for as long as it
+/// stayed open (minutes), while `devices` showed the device offline, so the
+/// device was never dialled again until something else replaced the link.
+pub fn peer_gone_silent(heard_ms: Option<u64>) -> bool {
+    heard_ms.is_some_and(|h| h >= WARM_PEER_SILENT_MS)
+}
+
 /// Peer-originated liveness for a relay/DataChannel link. `heard_ms` is stamped
 /// only by the PEER (see `Transport::heard_ms`); our own relay keepalive writes
 /// stamp `idle_ms` but not this. `Some(true)` means the peer was heard inside
