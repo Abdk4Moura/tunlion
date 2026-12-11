@@ -81,7 +81,10 @@ curl -fsS --max-time 5 http://127.0.0.1:9766/token.txt >/dev/null || die "probe 
 mkdir -p "$WORK/www" && cp "$WORK/token.txt" "$WORK/www/token.txt"
 ( cd "$WORK/www" && nohup python3 -m http.server 8766 --bind "$V4" >"$EV/http-v4.log" 2>&1 </dev/null & )
 # The owner is explicit-only by default: share the port, as a person would.
-T expose 8766 --to 127.0.0.1:9766 >>"$EV/peer.log" 2>&1 || die "expose 8766"
+# `expose` requires its audience: name the Mac device (it enrols by that
+# name from the invitation below; publishing to a not-yet-enrolled name is
+# accepted and binds once the name joins).
+T expose 8766 --to 127.0.0.1:9766 --peer "$MAC_NAME" >>"$EV/peer.log" 2>&1 || die "expose 8766"
 
 T add --for device --name "$MAC_NAME" --expires 2h --out "$INV/mac.key" --yes >>"$EV/peer.log" 2>&1 || die "add --for device"
 printf '%s\n' "$V4" > "$INV/peer-v4.txt"; printf '%s\n' "$V6" > "$INV/peer-v6.txt"
