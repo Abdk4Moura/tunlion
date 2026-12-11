@@ -14,5 +14,5 @@ silent-link	3	ack	x2	up	1000	0
 silent-link	4	probe	-	up	1000	0
 silent-link	6	probe	-	suspect	-	1
 silent-link	8	probe	-	suspect	-	0
-silent-link	9	tick	-	down	-	0
+silent-link	9	tick	-	down	-	1
 silent-link	9	ack	6	down	-	0

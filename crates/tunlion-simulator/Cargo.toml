@@ -6,3 +6,9 @@ publish = false
 
 [dependencies]
 filament-proto = { package = "tunlion-proto", path = "../filament-proto" }
+
+[dev-dependencies]
+tunlion-peerloop = { path = "../filament-peerloop" }
+tunlion-access = { path = "../tunlion-access" }
+tunlion-objects = { path = "../tunlion-objects" }
+tunlion-owner-proof = { path = "../tunlion-owner-proof" }

@@ -221,7 +221,9 @@ mod tests {
                 Event::Ack(probe) => d.ack_arrived(probe, now, now),
             }
         }
-        assert_eq!(redials, [cut], "seed {seed}");
+        // Two edges: entering Suspect (build a candidate) and entering Down
+        // (the incumbent may be retired), per the production advance().
+        assert_eq!(redials, [cut, cut], "seed {seed}");
         assert_eq!(d.verdict(cut), Some(Liveness::Down), "seed {seed}");
         assert!(
             matches!(d.verdict(held), Some(Liveness::Up { .. })),
@@ -234,8 +236,8 @@ mod tests {
         // One direction's transport closes hard while the far end still
         // holds its generation open. The closed side is Down at once and
         // stays Down when its late teardown repeats; the open side learns
-        // only from its own ACK deadlines: one redial edge at Suspect, Down
-        // at 9 s from its last acknowledged challenge, no repeated intent.
+        // only from its own ACK deadlines: a redial edge entering Suspect
+        // and again entering Down, and no intent while merely Suspect.
         let seed = 26_600;
         let a_side = Link {
             local: 1,
@@ -281,7 +283,7 @@ mod tests {
                 assert_eq!(d.verdict(b_side), Some(Liveness::Suspect), "seed {seed}");
             }
         }
-        assert_eq!(redials, [b_side], "seed {seed}");
+        assert_eq!(redials, [b_side, b_side], "seed {seed}");
         assert_eq!(d.verdict(b_side), Some(Liveness::Down), "seed {seed}");
         d.close(a_side);
         assert_eq!(d.verdict(a_side), Some(Liveness::Down), "seed {seed}");

@@ -4363,6 +4363,10 @@ dependencies = [
 name = "tunlion-simulator"
 version = "0.1.0"
 dependencies = [
+ "tunlion-access",
+ "tunlion-objects",
+ "tunlion-owner-proof",
+ "tunlion-peerloop",
  "tunlion-proto",
 ]
 
