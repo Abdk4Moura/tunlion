@@ -1157,6 +1157,20 @@ impl Conn {
             discard_built(built);
             return;
         }
+        // A proven, answering incumbent is never replaced by an unproven
+        // build: the candidate is discarded instead. (Retiring it is the
+        // Down path in heartbeat.rs, once a replacement has answered.)
+        if matches!(
+            self.link_liveness(&built.peer_id),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ) {
+            self.log.debug(&format!(
+                "tunlion: ESTABLISH-REFUSED peer={} caller={}: the incumbent link is up",
+                built.peer_id, built.caller
+            ));
+            discard_state(state, built.peer);
+            return;
+        }
         let live = self.has_live_transport(&built.peer_id);
         let newer = self
             .links

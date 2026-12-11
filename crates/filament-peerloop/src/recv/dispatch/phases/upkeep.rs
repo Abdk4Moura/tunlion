@@ -41,7 +41,15 @@ impl RecvLoop<'_> {
             let dead: Vec<String> = conn
                 .links
                 .iter()
-                .filter(|(_, l)| l.transport.as_ref().is_some_and(|t| !t.is_alive()))
+                // The manager verdict only: Down covers a closed transport
+                // and a heartbeat-silent one alike; an open transport the
+                // verdict still holds Up is never reaped here.
+                .filter(|(pid, _)| {
+                    matches!(
+                        conn.link_liveness(pid),
+                        crate::link_manager::liveness::Liveness::Down
+                    )
+                })
                 .map(|(pid, _)| pid.clone())
                 .collect();
             for pid in dead {
