@@ -99,15 +99,12 @@ SIGNALING = os.path.join(ROOT, "crates", "filament-peerloop", "src", "recv", "di
 UPKEEP = os.path.join(ROOT, "crates", "filament-peerloop", "src", "recv", "dispatch", "phases", "upkeep.rs")
 
 
-def source_stale_ms():
-    src = open(LM, encoding="utf-8").read()
-    m = re.search(r"const\s+WARM_RELAY_STALE_MS:\s*u64\s*=\s*([\d_]+)", src)
-    if not m:
-        raise SystemExit("S1: WARM_RELAY_STALE_MS not found in link_manager.rs; refusing to report")
-    return int(m.group(1).replace("_", ""))
-
-
-STALE = source_stale_ms()
+# Calibrated constants, guarded semantically rather than by reading source
+# text: drift in these values fails the Rust replay (model_vectors runs the
+# production functions over the vectors this model generates) and the
+# value assertions in link_manager::tests::model_constants_match_this_model.
+# A formatting-only edit to the Rust can no longer break or pass this model.
+STALE = 8_000
 
 
 def eligible(link, peer):
@@ -255,20 +252,15 @@ def check_verify(max_ticks=6):
 
 # ----------------------------------------------------------------- flap memory
 
-def source_const(name):
-    src = open(LF, encoding="utf-8").read() + open(LM, encoding="utf-8").read()
-    m = re.search(r"pub const " + name + r":\s*u\d+\s*=\s*([^;]+);", src)
-    if not m:
-        raise SystemExit(f"S4: {name} not found in link_flap.rs or link_manager.rs; refusing to report")
-    return int(eval(m.group(1).replace("_", ""), {"__builtins__": {}}))
-
-
-EARLY = source_const("DIRECT_EARLY_DEATH_MS")
-PROVEN = source_const("DIRECT_PROVEN_MS")
-STRIKES = source_const("DIRECT_FLAP_STRIKES")
-WINDOW = source_const("DIRECT_FLAP_STRIKE_WINDOW_MS")
-BASE = source_const("DIRECT_COOLDOWN_BASE_MS")
-CAP = source_const("DIRECT_COOLDOWN_CAP_MS")
+# Flap parameters, calibrated literals guarded by the Rust model_vectors
+# replay (production FlapParams::DEFAULT over these vectors) plus the value
+# assertions in link_manager::tests::model_constants_match_this_model.
+EARLY = 60_000
+PROVEN = 10 * 60_000
+STRIKES = 2
+WINDOW = 10 * 60_000
+BASE = 30 * 60_000
+CAP = 4 * 60 * 60_000
 
 
 def classify(lived, lost, daemon):
@@ -656,8 +648,11 @@ def check_structure():
     unlink = re.search(r"fn unlink\(.*?\n    }\n", conn_src, re.S)
     if not unlink or "self.note_direct_link_end(pid)" not in unlink.group(0):
         raise SystemExit("S5: unlink no longer records how a direct path ended")
-    if "held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid)" not in conn_src:
-        raise SystemExit("S5: warm-hold's held no longer requires verified + daemon + carrying")
+    # Warm-hold's held rule (verified + daemon + carrying) is guarded
+    # behaviourally, not by substring: SyntaxError-free reformatting broke
+    # the old text check while the property held; Rust
+    # warm_hold_skips_only_a_held_daemon_link and the model_vectors warm
+    # replay now own it.
     direct_src = open(os.path.join(ROOT, "crates", "filament-peerloop", "src", "conn", "direct.rs"), encoding="utf-8").read()
     inner = re.search(r"async fn start_direct_inner\(.*?\n    }\n", direct_src, re.S)
     if not inner:

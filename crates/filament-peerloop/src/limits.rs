@@ -23,3 +23,15 @@ pub const VERIFY_PROBE_SID: u32 = 0x7FFF_FFFF;
 
 /// Display name for a fleet link before its certificate names it.
 pub const FLEET_LINK_NAME: &str = "fleet: unverified";
+
+#[cfg(test)]
+mod tests {
+    /// The stall-ladder model's calibrated bounds, asserted as values. The
+    /// model used to regex these numbers out of the source text; a rename
+    /// or reformat broke it while the property held.
+    #[test]
+    fn ladder_bounds_match_the_python_model() {
+        assert_eq!(super::MAX_ATTEMPTS, 5);
+        assert_eq!(filament_transport::net::WATCHDOG_SECS, 15);
+    }
+}
