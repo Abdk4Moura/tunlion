@@ -932,38 +932,102 @@ async fn a_peer_without_the_exchange_is_refused_with_the_sentence() {
 
 /// The gate's guarantee rests on one fact of the source: a channel is written
 /// only by the key exchange (its two messages) and by `write_raw`, which only
-/// a write gate calls. Every file under `net/` is scanned, so a new module
-/// (the heartbeat sidecar escaped this once) cannot add a writer unseen: any
-/// `write_raw` call must sit in a gate call on the same line, and the raw
-/// `write_data_channel` primitive stays in `write_raw` and the exchange only.
+/// a write gate calls. The crate's sources are discovered by walking `src/`
+/// at test time, so a new module (the heartbeat sidecar escaped a named-file
+/// list once) cannot add a writer unseen: any `write_raw` call must sit in a
+/// gate call on the same line, and the raw `write_data_channel` primitive
+/// stays in `write_raw` and the exchange only. No other crate in the
+/// workspace may reference either primitive.
 #[test]
 fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
-    let files: [(&str, &str); 2] = [
-        ("net.rs", include_str!("../net.rs")),
-        ("net/dc_heartbeat.rs", include_str!("../net/dc_heartbeat.rs")),
-    ];
-    let mut writes: Vec<&str> = Vec::new();
-    for (name, src) in files {
-        for line in src.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !matches!(name, "target" | ".git" | "node_modules") {
+                    walk(&path, out);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    // Production text of one file: everything before its trailing
+    // `#[cfg(test)] mod ...`, so test strings cannot trip (or hide) a writer.
+    fn production_text(text: &str) -> &str {
+        let mut from = 0;
+        while let Some(rel) = text[from..].find("#[cfg(test)]") {
+            let at = from + rel;
+            let rest = text[at + "#[cfg(test)]".len()..].trim_start_matches([' ', '\t']);
+            let rest = rest.strip_prefix('\n').unwrap_or(rest).trim_start();
+            if rest.starts_with("mod ") || rest.starts_with("mod\t") {
+                return &text[..at];
+            }
+            from = at + 1;
+        }
+        text
+    }
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let transport_src = std::fs::canonicalize(manifest.join("src"))
+        .unwrap_or_else(|_| manifest.join("src"));
+    let mut files = Vec::new();
+    walk(&transport_src, &mut files);
+    assert!(
+        !files.is_empty(),
+        "discovery found no transport sources under {}",
+        transport_src.display()
+    );
+    let mut writes: Vec<String> = Vec::new();
+    for path in &files {
+        let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if base == "tests.rs" || path.components().any(|c| c.as_os_str() == "tests") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        for line in production_text(&text).lines().map(str::trim).filter(|l| !l.starts_with("//")) {
             if line.contains("write_data_channel(") {
-                writes.push(line);
+                writes.push(line.to_string());
             }
             if line.contains("write_raw(") && !line.starts_with("async fn write_raw(") {
                 assert!(
                     line.contains("gate") && line.contains("|m|"),
-                    "{name}: raw write outside a write gate: {line}"
+                    "{}: raw write outside a write gate: {line}",
+                    path.display()
                 );
             }
         }
     }
     assert_eq!(
-        writes,
+        writes.iter().map(String::as_str).collect::<Vec<_>>(),
         [
             "raw.write_data_channel(&message, false).await?;",
             "raw.write_data_channel(&Bytes::from(offer), false).await.map_err(|_| KexFailure::Closed)?;",
             "raw.write_data_channel(&Bytes::from(answer), false).await.map_err(|_| KexFailure::Closed)?;",
-        ]
+        ],
+        "the raw channel primitive escaped write_raw and the key exchange"
     );
+    // No other crate references either primitive (comment lines excluded; the
+    // terminal `ui::write_raw` and secret-write's own helper are different
+    // functions and do not match these needles).
+    let root =
+        std::fs::canonicalize(manifest.join("../..")).unwrap_or_else(|_| manifest.join("../.."));
+    let mut all = Vec::new();
+    walk(&root, &mut all);
+    for path in &all {
+        if path.starts_with(&transport_src) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        for line in text.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
+            assert!(
+                !line.contains("write_data_channel(") && !line.contains("write_raw(&"),
+                "{}: transport channel primitive referenced outside filament-transport: {line}",
+                path.display()
+            );
+        }
+    }
 }
 
 /// One data channel per connection, keyed once. A second channel, or keying a
