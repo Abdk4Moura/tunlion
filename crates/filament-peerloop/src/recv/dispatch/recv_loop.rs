@@ -163,6 +163,9 @@ pub(super) struct StoreReads {
     pub(super) lane_watch: held_reads::LaneWatch,
     /// Watches the priority lane's running job (reports only).
     pub(super) priority_watch: held_reads::WriteLaneWatch,
+    /// Watches the store lane's running job (reports only): a job that does
+    /// not come back names itself, with what waits behind it.
+    pub(super) store_watch: held_reads::WriteLaneWatch,
     pub(super) access_cache: crate::access_store::SharedAccessStore,
     pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
     pub(super) safety_probe_rate: HashMap<String, (Instant, u32)>,

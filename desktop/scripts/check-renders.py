@@ -14,6 +14,8 @@ For every DIR/*.png whose name starts with light or dark (or has -light or
   around the sidebar (not under a sheet's scrim: `sheet-` renders);
 - the panel is the theme's surface (white in light, near black in dark);
 - it has text: enough pixels far from the surface colour;
+- the dark window: no pixel in the panel is much darker than the panel (text
+  left in the default near black);
 - the window: the page's title text reaches the WCAG AA contrast of 4.5:1
   against the panel (relative luminance), so dimmed or faded text fails.
 """
@@ -114,6 +116,14 @@ def check(path, theme, window=False, sheet=False):
             inner = px(rows, w - 40, h - 30)
             if not near(inner, surf):
                 errs.append(f"panel at {w - 40},{h - 30} is {inner}, expected the {theme} surface {surf}")
+            if theme == "dark":
+                # Text with no colour of its own is drawn near black: fine
+                # on the light panel, unreadable on the dark one. Nothing in
+                # a dark panel is darker than the panel but such text.
+                ls = luminance(surf)
+                dim = sum(1 for y in range(30, h - 30, 2) for x in range(490, w - 40, 2) if px(rows, x, y)[3] == 255 and luminance(px(rows, x, y)) < ls * 0.5)
+                if dim > 40:
+                    errs.append(f"{dim} sampled pixels in the panel are darker than the dark surface: text with no colour of its own?")
             x0, y0, x1, y1 = TITLE
             best = max(contrast(px(rows, x, y), surf) for y in range(y0, y1, 2) for x in range(x0, x1, 2) if px(rows, x, y)[3] == 255)
             if best < AA:

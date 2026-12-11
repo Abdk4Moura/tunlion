@@ -75,7 +75,7 @@ jobs:
           cp -r dist "$RUNNER_TEMP/dist-prod"
           rm -rf dist
           VITE_TUNLION_API= npm run build
-          npx playwright install --with-deps chromium
+          bash "$GITHUB_WORKSPACE/scripts/ci-playwright.sh" chromium
 
       - uses: actions/setup-python@v5
         with:
