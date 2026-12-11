@@ -774,6 +774,10 @@ export default function WebTerminal({ link, peerName, route, relation, relayExpl
         const cur = linkRef.current
         if (t && cur) cur.resizePty(t.cols || 80, t.rows || 24)
       }
+      // Seed from durable link state: an ack/close can land before this
+      // binding existed, in which case the callbacks above arrived too late.
+      if (l.ptyClosed) l.onPtyClose(l.ptyRefusal)
+      else if (l.ptyReady) l.onPtyReady()
       // open (or reattach to) the shell once the channel is up, carrying our
       // stable session id so the CLI can rebind a surviving PTY (issue #4). On a
       // link swap the SAME session id makes this a reattach, not a fresh shell, so
@@ -794,6 +798,9 @@ export default function WebTerminal({ link, peerName, route, relation, relayExpl
         // Already attached on this link, or an open is in flight: a local
         // repaint/rebind must not consume another server stream slot.
         if (ptyReadyLinkRef.current === l || ptyOpenLinkRef.current === l) return true
+        // A remotely closed/refused PTY is terminal for this binding; only an
+        // explicit new openPty call (which resets the state) may replace it.
+        if (l.ptyClosed) return true
         const cols = term.cols || 80
         const rows = term.rows || 24
         // A reattach says how much it already has (resume_from); the first
