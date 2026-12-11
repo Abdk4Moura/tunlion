@@ -27,7 +27,13 @@ on:
   push:
     branches: [main]
   # Run the ratchet on demand for any ref, e.g. a diagnostic branch.
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      validation:
+        description: Temporary ratchet validation case
+        required: true
+        type: choice
+        options: [failed-shard, missing-log, hosted]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -250,6 +256,10 @@ jobs:
           fi
           echo "no daemon loop iteration over budget"
 
+      - name: Remove one shard log for validation
+        if: ${{ inputs.validation == 'missing-log' }}
+        run: rm "$RUNNER_TEMP/parallel-logs/gates-core-1.log"
+
       - name: Preserve the parallel shard logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -264,7 +274,7 @@ jobs:
     name: deterministic core ratchet
     # Keep the verdict off the owner's Mac. Use the same build-1 light pool
     # as classification when enabled, and hosted Ubuntu for forks or fallback.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && contains(fromJSON(vars.CLASSIFY_RUNS_ON || '[]'), 'build-1') && fromJSON('["self-hosted","build-1"]') || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.validation != 'hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && contains(fromJSON(vars.CLASSIFY_RUNS_ON || '[]'), 'build-1') && fromJSON('["self-hosted","build-1"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -550,6 +560,12 @@ jobs:
           echo "$out"
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
           [ "$got" -eq 7 ] || { echo "::error::direct-flap-gates passed $got of 7"; exit 1; }
+
+      - name: Force direct-flap failure for validation
+        if: ${{ inputs.validation == 'failed-shard' }}
+        run: |
+          echo '::error::validation forced direct-flap to fail after its gate completed'
+          exit 1
 
       - name: Loop budget verdict
         if: ${{ !cancelled() }}
