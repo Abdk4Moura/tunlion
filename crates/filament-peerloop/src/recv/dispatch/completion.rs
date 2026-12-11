@@ -119,7 +119,7 @@ pub(super) async fn sweep_completed_streams(
         let (host, log, report, delivery) =
             (cx.host.clone(), cx.log.clone(), cx.report.clone(), cx.delivery.clone());
         let (dir, daemon) = (cx.dir.to_path_buf(), cx.daemon);
-        lane.run(async move {
+        lane.run("completion sweep", async move {
             let placed = crate::recv::files::finalize_incoming(
                 &host,
                 log.as_ref(),
@@ -191,7 +191,7 @@ pub(super) fn start_completion(
         delivery: cx.delivery.clone(),
     };
     let pid = pid.to_string();
-    lane.run(async move {
+    lane.run("receive completion", async move {
         let outcome = run_completion(job).await;
         StoreDone::RecvCompleted { pid, sid, ack_sid, id, sender, outcome }
     });
