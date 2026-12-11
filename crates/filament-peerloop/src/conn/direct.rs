@@ -2476,25 +2476,11 @@ impl Conn {
                 }
             },
             None => {
-                let source = if peer_present {
-                    "presence"
-                } else {
-                    "absent-roster"
-                };
-                match net::polite_role_legacy(
-                    &self.my_uid,
-                    None,
-                    &self.my_id,
-                    pid,
-                    source,
-                    peer_present,
-                ) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        eprintln!("worker role election failed for peer {pid}: {error}");
-                        return;
-                    }
-                }
+                // No shared ordering inputs yet (see builds.rs): secondary
+                // workers are an optimization on a working primary link, so
+                // skip them rather than elect from sid alone.
+                eprintln!("worker role election deferred for peer {pid}: peer uid unavailable");
+                return;
             }
         };
         let count = k - 1;

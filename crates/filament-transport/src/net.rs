@@ -1373,24 +1373,6 @@ pub fn ensure_ascii_session_id(id: &str) -> Result<()> {
     if id.is_ascii() { Ok(()) } else { bail!("session ID must be ASCII") }
 }
 
-/// Phase-1 compatibility path. It remains knowingly non-antisymmetric until
-/// phase 2 removes old-client skew; every use is attributed for measurement.
-pub fn polite_role_legacy(my_uid: &str, peer_uid: Option<&str>, my_id: &str, peer_id: &str, source: &str, peer_present: bool) -> Result<bool> {
-    ensure_ascii_uid(my_uid)?;
-    if let Some(peer_uid) = peer_uid {
-        ensure_ascii_uid(peer_uid)?;
-    }
-    ensure_ascii_session_id(my_id)?;
-    ensure_ascii_session_id(peer_id)?;
-    // Debug builds only: at the default verbosity this printed one line per
-    // decision into a user's `receive` (five of them before a failure message).
-    let _ = (source, peer_present);
-    dlog!("polite-role: legacy path source={source} peer_present={peer_present} uid_available={} my_id={my_id:?} peer_id={peer_id:?}", peer_uid.is_some());
-    Ok(match peer_uid {
-        Some(p) if p != my_uid => my_uid > p,
-        _ => my_id > peer_id,
-    })
-}
 
 
 #[cfg(feature = "sim")]

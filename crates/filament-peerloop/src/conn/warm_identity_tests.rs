@@ -123,7 +123,7 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
     let attempt = t.attempt_id();
     Link {
         peer: None,
-        info: json!({ "id": pid, "name": display }),
+        info: json!({ "id": pid, "name": display, "uid": format!("uid-{pid}") }),
         name: petname.to_string(),
         uid: None,
         transport: Some(t),
@@ -2120,7 +2120,7 @@ async fn a_stale_retry_is_ignored() {
 #[test]
 fn only_an_explicit_false_disables_direct() {
     assert!(Conn::direct_disabled_by_peer(
-        &json!({ "direct": false })
+        &json!({ "direct": false, "uid": "uid-browser" })
     ));
     // CLI peers (and older clients) carry no field: direct-first stays.
     assert!(!Conn::direct_disabled_by_peer(&json!({})));
@@ -2267,7 +2267,7 @@ async fn a_transport_hint_binds_nothing_without_its_own_pending() {
     );
     let pid = "sid-no-direct-attempt";
     assert!(
-        conn.accept_transport_hint(pid, &json!({ "direct": false }))
+        conn.accept_transport_hint(pid, &json!({ "direct": false, "uid": "uid-browser" }))
             .await
     );
     assert_eq!(
@@ -2291,7 +2291,7 @@ async fn a_hint_fills_an_empty_binding_and_never_overwrites_one() {
     let (mut conn, _far, _rx) = test_conn().await;
     conn.direct_ok = true;
     let pid = "sid-existing-link";
-    let hint = json!({ "direct": false });
+    let hint = json!({ "direct": false, "uid": "uid-browser" });
     assert!(conn.accept_transport_hint(pid, &hint).await);
     assert!(conn.links.contains_key(pid));
 
@@ -2432,7 +2432,7 @@ async fn a_hint_still_builds_the_relay_responder() {
     conn.relay_only = true;
     let pid = "sid-relay-browser";
     assert!(
-        conn.accept_transport_hint(pid, &json!({ "direct": false }))
+        conn.accept_transport_hint(pid, &json!({ "direct": false, "uid": "uid-browser" }))
             .await
     );
     assert!(conn.direct_pending.is_empty());
@@ -3337,7 +3337,7 @@ fn prepared_plan(conn: &mut Conn, pid: &str, binding: Option<(&str, &str)>) -> B
         conn.note_binding(pid, (name.to_string(), secret.to_string()));
     }
     conn.prepare_build(
-        json!({ "id": pid, "name": "peer" }),
+        json!({ "id": pid, "name": "peer", "uid": "uid-peer" }),
         None,
         std::panic::Location::caller(),
         Replace::StuckAttempt,
@@ -4019,7 +4019,7 @@ async fn a_failed_build_is_retried_with_backoff() {
     let pid = "sid-fail";
     let plan = conn
         .prepare_build(
-            json!({ "id": pid, "name": "peer" }),
+            json!({ "id": pid, "name": "peer", "uid": "uid-peer" }),
             None,
             std::panic::Location::caller(),
             Replace::NeverLive,
@@ -4046,7 +4046,7 @@ async fn failed_builds_exhaust_after_three_attempts() {
     let pid = "sid-exhaust";
     let mut plan = conn
         .prepare_build(
-            json!({ "id": pid, "name": "peer" }),
+            json!({ "id": pid, "name": "peer", "uid": "uid-peer" }),
             None,
             std::panic::Location::caller(),
             Replace::NeverLive,
@@ -4110,7 +4110,7 @@ async fn a_terminal_failure_keeps_a_newer_direct_link() {
     let pid = "sid-fail-race";
     let mut plan = conn
         .prepare_build(
-            json!({ "id": pid, "name": "peer" }),
+            json!({ "id": pid, "name": "peer", "uid": "uid-peer" }),
             None,
             std::panic::Location::caller(),
             Replace::NeverLive,
@@ -4199,7 +4199,7 @@ async fn a_newer_direct_link_survives_a_released_candidate() {
         generation: 42,
         source,
         peer,
-        info: json!({ "id": pid, "name": "peer" }),
+        info: json!({ "id": pid, "name": "peer", "uid": "uid-peer" }),
         name: "peer".to_string(),
         uid: None,
         carried_secret: None,
@@ -4431,7 +4431,7 @@ async fn a_buffered_offer_is_replayed_once_when_its_link_installs() {
                 generation,
                 source,
                 peer,
-                info: json!({ "id": pid, "name": "peer" }),
+                info: json!({ "id": pid, "name": "peer", "uid": "uid-peer" }),
                 name: "peer".to_string(),
                 uid: None,
                 carried_secret: None,
@@ -4507,7 +4507,7 @@ async fn install_candidate_offers(
             generation,
             source,
             peer,
-            info: json!({ "id": pid, "name": "peer" }),
+            info: json!({ "id": pid, "name": "peer", "uid": "uid-peer" }),
             name: "peer".to_string(),
             uid,
             carried_secret: None,
@@ -4682,7 +4682,7 @@ async fn a_build_stages_only_sdp_and_cancel_keeps_other_frames() {
     let other = "sid-stage-deferred";
     let plan = conn
         .prepare_build(
-            json!({ "id": other, "name": "peer" }),
+            json!({ "id": other, "name": "peer", "uid": "uid-peer" }),
             None,
             std::panic::Location::caller(),
             Replace::NeverLive,
@@ -6134,6 +6134,7 @@ async fn a_full_drain_still_re_establishes_a_relay_committed_peer() {
     }
     let pid = "sid-relay";
     conn.resil.relay_committed.insert(pid.into());
+    conn.roster.insert(pid.into(), json!({ "id": pid, "name": "peer", "uid": "uid-peer" }));
     conn.start_direct(pid, "peer", "pair-secret").await;
     assert!(
         conn.links.contains_key(pid),
