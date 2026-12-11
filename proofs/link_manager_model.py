@@ -91,6 +91,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LM = os.path.join(ROOT, "crates", "filament-peerloop", "src", "link_manager.rs")
+LF = os.path.join(ROOT, "crates", "filament-proto", "src", "link_flap.rs")
 DC = os.path.join(ROOT, "cli", "src", "daemon_ctl.rs")
 CONN = os.path.join(ROOT, "crates", "filament-peerloop", "src", "conn.rs")
 FLEET_LINK = os.path.join(ROOT, "crates", "filament-peerloop", "src", "recv", "dispatch", "fleet_link.rs")
@@ -255,10 +256,10 @@ def check_verify(max_ticks=6):
 # ----------------------------------------------------------------- flap memory
 
 def source_const(name):
-    src = open(LM, encoding="utf-8").read()
+    src = open(LF, encoding="utf-8").read() + open(LM, encoding="utf-8").read()
     m = re.search(r"pub const " + name + r":\s*u\d+\s*=\s*([^;]+);", src)
     if not m:
-        raise SystemExit(f"S4: {name} not found in link_manager.rs; refusing to report")
+        raise SystemExit(f"S4: {name} not found in link_flap.rs or link_manager.rs; refusing to report")
     return int(eval(m.group(1).replace("_", ""), {"__builtins__": {}}))
 
 
