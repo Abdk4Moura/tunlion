@@ -79,3 +79,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
+
+// uxdebug: the owner phone build (applicationId only; the Mac re-signs the APK
+// with the uxdebug key, which never leaves the Mac). The mockup at dovm:5717
+// regenerates from open Android PRs built this way.
+if (providers.gradleProperty("uxdebug").isPresent) android.defaultConfig.applicationId = "com.tunlion.android.uxdebug"

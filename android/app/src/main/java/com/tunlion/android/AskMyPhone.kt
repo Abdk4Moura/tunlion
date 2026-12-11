@@ -5,14 +5,16 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalView
@@ -211,16 +213,17 @@ internal fun AskCard(core: TunlionCore, card: CoreOwnerAskCard, onChanged: () ->
         Text(card.question, style = TlType.body, color = tl.ink, modifier = Modifier.padding(top = 8.dp))
         Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             card.choices.forEach { n ->
-                OutlinedButton(onClick = { answer(n, true) }, enabled = !busy, shape = Radii.control,
-                    border = BorderStroke(1.dp, tl.rule),
-                    modifier = Modifier.weight(1f).heightIn(min = 56.dp).dropObscured().testTag("ask-number-$n")
-                        .semantics { contentDescription = n.toString() }) {
-                    Text(n.toString(), color = tl.ink, fontFamily = FontFamily.Monospace, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+                Box(Modifier.weight(1f).heightIn(min = 56.dp).clip(Radii.control).background(tl.surf, Radii.control)
+                    .border(1.dp, tl.rule, Radii.control)
+                    .clickable(enabled = !busy, role = androidx.compose.ui.semantics.Role.Button) { answer(n, true) }
+                    .dropObscured().testTag("ask-number-$n").semantics { contentDescription = n.toString() },
+                    contentAlignment = Alignment.Center) {
+                    Text(n.toString(), color = tl.ink, fontFamily = TlMono, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
-        TextButton(onClick = { answer(0, false) }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp).dropObscured().testTag("ask-decline")) {
-            Text(AskStrings.DECLINE, color = tl.ink, fontWeight = FontWeight.SemiBold)
+        QuietLink(AskStrings.DECLINE, Modifier.heightIn(min = 48.dp).dropObscured().testTag("ask-decline").alpha(if (busy) 0.5f else 1f)) {
+            if (!busy) answer(0, false)
         }
         line?.let {
             Text(it, style = TlType.body, color = tl.sub, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -243,15 +246,12 @@ internal fun FloodRow(core: TunlionCore, flood: CoreOwnerAskFlood, onChanged: ()
     Column(Modifier.fillMaxWidth().panel(Radii.card).padding(horizontal = 18.dp, vertical = 14.dp).testTag("ask-flood"),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(flood.line, style = TlType.body, color = tl.ink)
-        OutlinedButton(onClick = {
-            if (busy) return@OutlinedButton
+        SecondaryButton(flood.freezeLabel, enabled = !busy, destructive = true) {
+            if (busy) return@SecondaryButton
             busy = true
             scope.launch {
                 try { line = core.ownerFreezeDevice(flood.askerKey) } finally { busy = false; onChanged() }
             }
-        }, enabled = !busy, shape = Radii.control, border = BorderStroke(1.dp, tl.bad.copy(alpha = 0.6f)),
-            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
-            Text(flood.freezeLabel, color = tl.bad, fontWeight = FontWeight.SemiBold)
         }
         line?.let { Text(it, style = TlType.body, color = tl.sub, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     }

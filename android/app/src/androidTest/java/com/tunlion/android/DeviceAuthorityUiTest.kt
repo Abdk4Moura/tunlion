@@ -297,7 +297,7 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithTag("policy-SEND").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Send files to this device").assertExists()
         compose.onNodeWithText("Send a file").assertDoesNotExist()
-        compose.onNodeWithText("Availability unknown").assertExists()
+        compose.onNodeWithText("Not reached yet").assertExists()
         compose.onNodeWithText("Try sending a file").performScrollTo().performClick()
         compose.onNodeWithText("Try sending to Stored laptop").assertExists()
         compose.onNodeWithText("Remote permission is unknown, not granted. The receiver will decide whether to accept this attempt.").assertExists()
@@ -325,8 +325,8 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText("UNKNOWN").performScrollTo().assertExists()
         compose.onNodeWithText("UNAVAILABLE").performScrollTo().assertExists()
         // The removal actions are wired to the core now: both are offered.
-        compose.onNodeWithText("Cut this device off").performScrollTo().assertIsEnabled()
-        compose.onNodeWithText("Forget this device").performScrollTo().assertIsEnabled()
+        compose.onNodeWithText("Cut this device off…").performScrollTo().assertIsEnabled()
+        compose.onNodeWithText("Forget this device…").performScrollTo().assertIsEnabled()
     }
 
     @Test fun pendingChipIsItsOwnStateAndNeverRenderedAsAvailable() {
@@ -369,7 +369,7 @@ class DeviceAuthorityUiTest {
         open(core)
         compose.onNodeWithText("Stored laptop").performScrollTo().performClick()
         compose.onNodeWithText("Details").performScrollTo().performClick()
-        compose.onNodeWithText("Forget this device").performScrollTo().performClick()
+        compose.onNodeWithText("Forget this device…").performScrollTo().performClick()
         // Nothing is called before the person confirms.
         assertNull("Forget must not run before confirmation", core.forgotten)
         compose.onNodeWithText("Forget Stored laptop?").assertExists()
@@ -391,7 +391,7 @@ class DeviceAuthorityUiTest {
         open(core)
         compose.onNodeWithText("Rented phone").performScrollTo().performClick()
         compose.onNodeWithText("Details").performScrollTo().performClick()
-        compose.onNodeWithText("Cut this device off").performScrollTo().performClick()
+        compose.onNodeWithText("Cut this device off…").performScrollTo().performClick()
         assertNull(core.forgotten)
         compose.onNodeWithText("Cut off Rented phone?").assertExists()
         compose.onNodeWithText("This phone keeps the record and marks the device revoked. The device is refused when it next checks in. An active session is not ended by this call.").assertExists()

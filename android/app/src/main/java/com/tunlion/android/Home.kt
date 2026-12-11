@@ -2,7 +2,10 @@ package com.tunlion.android
 
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.clip
@@ -58,7 +61,7 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
     val tl = LocalTl.current
     val view = LocalView.current
     val on = status.engineRunning
-    val online = status.devices.count { it.online == true }
+    val online = status.devices.count { it.link is LinkState.Online }
     val total = status.devices.size
     val moving = phase == EnginePhase.STARTING || phase == EnginePhase.STOPPING
     val word = when (phase) {
@@ -85,11 +88,8 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
                 }, style = TlType.small, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
-        Switch(on, { next -> tick(view, strong = next); onChange(next) }, enabled = !busy,
-            colors = SwitchDefaults.colors(
-                checkedTrackColor = tl.ink, checkedThumbColor = tl.inv,
-                uncheckedTrackColor = tl.soft, uncheckedThumbColor = tl.sub, uncheckedBorderColor = tl.rule),
-            modifier = Modifier.semantics { contentDescription = "Make this phone available" })
+        TlSwitch(on, { next -> tick(view, strong = next); onChange(next) }, enabled = !busy,
+            spoken = "Make this phone available")
     }
 }
 
@@ -120,13 +120,14 @@ internal fun DeviceCard(device: CoreDevice, index: Int = 0, onClick: () -> Unit)
         DeviceGlyph(device)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(device.name, style = TlType.body.copy(fontSize = 16.sp, fontWeight = FontWeight.Medium),
-                color = if (device.online == true) tl.ink else tl.sub)
+                color = if (device.link is LinkState.Online) tl.ink else tl.sub)
             deviceNote(device)?.let { Text(it, style = TlType.small, color = tl.sub) }
         }
-        if (device.online == true && device.route == "relayed") {
-            Text("relay", style = TlType.label.copy(letterSpacing = 0.3.sp), color = tl.warnText,
-                modifier = Modifier.border(1.dp, tl.warn.copy(alpha = 0.5f), Radii.badge).padding(horizontal = 5.dp, vertical = 1.dp))
-        }
+        // The state word at the right, in the core's own words: the route only
+        // when the core named one, never a badge the word already says.
+        Text(linkText(device.link), style = TlType.small, color = tl.sub, maxLines = 1,
+            modifier = Modifier.padding(start = Sp.s8))
+        Icon(Icons.Outlined.ChevronRight, null, tint = tl.sub, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -143,7 +144,10 @@ internal fun deviceNote(device: CoreDevice): String? {
 
 /** A row read aloud: name, state, and the note (G4: a label that makes sense alone). */
 internal fun deviceSpoken(device: CoreDevice): String = listOfNotNull(device.name,
-    when (device.online) { true -> if (device.route == "relayed") "online, through a relay" else "online"; false -> "offline"; null -> "state unknown" },
+    when (val link = device.link) {
+        is LinkState.Online -> if (routeWordForStatus(link.route) == "relayed") "online, through a relay" else linkSpoken(link)
+        else -> linkSpoken(link)
+    },
     deviceNote(device)).joinToString(", ")
 
 /** A group of rows under a section label, no box around them. */
@@ -167,17 +171,17 @@ internal fun DeviceGroup(label: String, devices: List<CoreDevice>, start: Int = 
 internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Unit) {
     val tl = LocalTl.current
     // The 2 s poll hands a new list each time; split it only when it changed.
-    val quiet = remember(devices) { devices.filter { it.relationship == CoreRelationship.TEMPORARY || it.online == false } }
+    val quiet = remember(devices) { devices.filter { it.relationship == CoreRelationship.TEMPORARY || it.link is LinkState.Offline } }
     val shown = remember(devices, quiet) { devices - quiet.toSet() }
     val yours = remember(shown) { shown.filter { it.relationship == CoreRelationship.FLEET || it.relationship == CoreRelationship.UNKNOWN } }
     val shared = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED } }
     var open by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s20)) {
-        if (yours.isNotEmpty()) DeviceGroup("Yours", yours, 0, onOpen)
-        if (shared.isNotEmpty()) DeviceGroup("Shared with you", shared, yours.size, onOpen)
+        if (yours.isNotEmpty()) DeviceGroup("Your devices", yours, 0, onOpen)
+        if (shared.isNotEmpty()) DeviceGroup("Paired", shared, yours.size, onOpen)
         if (quiet.isNotEmpty()) {
             val temporary = quiet.count { it.relationship == CoreRelationship.TEMPORARY }
-            val offline = quiet.size - temporary
+            val offline = quiet.count { it.link is LinkState.Offline && it.relationship != CoreRelationship.TEMPORARY }
             val line = listOfNotNull(
                 if (temporary > 0) "+$temporary temporary" else null,
                 if (offline > 0) "$offline offline" else null).joinToString(" · ")
@@ -202,27 +206,36 @@ internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Uni
 }
 
 /** One entry of the Actions sheet. */
-internal data class HomeAction(val label: String, val icon: ImageVector, val run: () -> Unit)
+internal data class HomeAction(val label: String, val icon: ImageVector, val sub: String? = null, val run: () -> Unit)
 
 /**
  * The main menu on the phone: the CLI's first-screen entries, in its order and
- * words, only those this phone can do. One scrolling list.
+ * words, only those this phone can do. One scrolling list on the app's own
+ * sheet: an icon, the entry's words and one quiet line saying what it does.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ActionsSheet(actions: List<HomeAction>, onDismiss: () -> Unit) {
     val tl = LocalTl.current
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = tl.surf,
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-        dragHandle = { BottomSheetDefaults.DragHandle(color = tl.rule) }) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = Sp.s16)) {
-            SectionLabel("Actions", Modifier.padding(horizontal = Sp.s24, vertical = Sp.s8))
-            actions.forEach { action ->
-                Row(Modifier.fillMaxWidth().clickable { action.run() }.padding(horizontal = Sp.s24, vertical = Sp.s16),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s16)) {
-                    Icon(action.icon, null, tint = tl.sub, modifier = Modifier.size(22.dp))
-                    Text(action.label, style = TlType.body.copy(fontWeight = FontWeight.Medium), color = tl.ink)
+    TlSheet(onDismiss) {
+        Column(Modifier.fillMaxWidth().padding(bottom = Sp.s16)) {
+            Row(Modifier.fillMaxWidth().padding(start = Sp.s24, end = Sp.s8, top = Sp.s8),
+                verticalAlignment = Alignment.CenterVertically) {
+                SectionLabel("Actions", Modifier.weight(1f))
+                BarButton(Icons.Outlined.Close, "Close actions") { onDismiss() }
+            }
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                actions.forEach { action ->
+                    Row(Modifier.fillMaxWidth().clickable { action.run() }.padding(horizontal = Sp.s24, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s16)) {
+                        Box(Modifier.size(40.dp).background(tl.soft, Radii.control), contentAlignment = Alignment.Center) {
+                            Icon(action.icon, null, tint = tl.ink, modifier = Modifier.size(21.dp))
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(action.label, style = TlType.body.copy(fontWeight = FontWeight.Medium), color = tl.ink)
+                            action.sub?.let { Text(it, style = TlType.small, color = tl.sub) }
+                        }
+                        Icon(Icons.Outlined.ChevronRight, null, tint = tl.sub, modifier = Modifier.size(18.dp))
+                    }
                 }
             }
         }
@@ -248,6 +261,14 @@ internal fun NoDevices(onConnect: () -> Unit = {}) {
 
 internal val SendIcon: ImageVector get() = Icons.Outlined.Send
 
+/** What this device is to this phone, in one word, or null when the core does not say. */
+internal fun relationshipWord(relationship: CoreRelationship): String? = when (relationship) {
+    CoreRelationship.FLEET -> "your device"
+    CoreRelationship.PAIRED -> "paired"
+    CoreRelationship.TEMPORARY -> "temporary"
+    CoreRelationship.UNKNOWN -> null
+}
+
 /** The device page's header: the Home row grown into the page title. */
 @Composable
 internal fun DeviceHeader(device: CoreDevice) {
@@ -259,8 +280,8 @@ internal fun DeviceHeader(device: CoreDevice) {
             Text(device.name, style = TlType.display, color = tl.ink,
                 modifier = Modifier.semantics { heading() })
             Text(listOfNotNull(
-                when (device.online) { true -> "online"; false -> "offline"; null -> "not reached yet" },
-                if (device.online == true) when (device.route) { "relayed" -> "via relay"; "lan" -> "local"; null -> null; else -> device.route } else null,
+                linkText(device.link),
+                relationshipWord(device.relationship),
                 deviceNote(device)).joinToString(" · "), style = TlType.body, color = tl.sub)
         }
     }
