@@ -222,9 +222,16 @@ pub fn instance_lock_holder(path: &Path) -> LockHolder {
 }
 
 /// How many whole reads of /proc/locks must agree before a lock counts as
-/// free (see `instance_lock_holder`).
+/// free (see `instance_lock_holder`). One read() returns about a page of the
+/// list, so a pass over a long list is several reads, and a lock released
+/// between two of them skips one record. Measured with 8 processes taking and
+/// dropping locks and about 330 locks on the box: a held lock was missing from
+/// about 1 whole pass in 25, so 3 agreeing reads still called it free about 1
+/// time in 16,000 calls (5 failures in 150 runs of the 400-call churn test);
+/// 8 reads make that about 1 in 10^11. A free lock pays 8 reads of about
+/// 10 KB, which is microseconds.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const LOCKS_FREE_CONFIRM_READS: usize = 3;
+const LOCKS_FREE_CONFIRM_READS: usize = 8;
 
 /// The whole of a /proc file, read with a buffer large enough that a seq_file
 /// fills a page per read() instead of the 32-byte probe `read_to_string`
