@@ -75,20 +75,20 @@ runs:
       run: |
         npm ci --no-audit --no-fund
         VITE_TUNLION_API= npm run build
-        npx playwright install --with-deps chromium
+        bash "$GITHUB_WORKSPACE/scripts/ci-playwright.sh" chromium
 
     # The mount arm mounts a real FUSE filesystem and unmounts it in its trap.
     # (mold+clang moved to the build job with the build.)
     - name: Install FUSE
       shell: bash
-      run: sudo apt-get update -qq && sudo apt-get install -y -qq fuse3
+      run: bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" fuse3
 
     # The lan gate's tunnel topology is WireGuard (it falls back to ipip and
     # says so when wg is missing).
     - name: Install WireGuard tools
       if: inputs.shard == 'lan-discovery' || inputs.shard == 'lan-pairing'
       shell: bash
-      run: command -v wg || sudo apt-get install -y -qq wireguard-tools
+      run: command -v wg >/dev/null || bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" wireguard-tools
 
     # The whoami arm proves its claim ON THE WIRE, and core-receive-relay-nat
     # captures coturn relay packets with tcpdump.
@@ -96,7 +96,7 @@ runs:
       if: inputs.shard == 'lan-discovery' || inputs.shard == 'lan-pairing' || inputs.shard == 'core-web'
       shell: bash
       run: |
-        command -v tcpdump || sudo apt-get install -y -qq tcpdump
+        command -v tcpdump >/dev/null || bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" tcpdump
         sudo setcap cap_net_raw,cap_net_admin+eip "$(command -v tcpdump)"
 
     - name: Run gates

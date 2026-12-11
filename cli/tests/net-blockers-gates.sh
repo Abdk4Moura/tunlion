@@ -395,10 +395,22 @@ fi
 
 # ------------------------------------------------------------------ forward
 say "F1-F4: a forward to a peer that dies closes its clients"
-env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" forward bravo:39777 --lport 39802 >"$WORK/fwd.log" 2>&1 &
-FIX_PIDS+=($!)
-for _ in $(seq 1 24); do grep -qsE 'ready|listening on' "$WORK/fwd.log" && break; sleep 0.5; done
-code=$(timeout 20 curl -s -o /dev/null -w '%{http_code}' -m 15 http://127.0.0.1:39802/ 2>/dev/null)
+# The local port sits in the kernel's ephemeral range, so any outgoing connection
+# of this job can hold it when the forward binds ("local port N is already in
+# use", then every curl below gets 000 and F1 to F4 fail together). The forward
+# says so itself, so a refused port is retried on another one.
+FPORT=39802
+for _try in 1 2 3; do
+  env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" forward bravo:39777 --lport "$FPORT" >"$WORK/fwd.log" 2>&1 &
+  FWD_PID=$!
+  FIX_PIDS+=($FWD_PID)
+  for _ in $(seq 1 24); do grep -qsE 'ready|listening on|already in use' "$WORK/fwd.log" && break; sleep 0.5; done
+  grep -qs 'already in use' "$WORK/fwd.log" || break
+  echo "## F1 local port $FPORT was taken; retrying on $((FPORT + 10))"
+  kill "$FWD_PID" 2>/dev/null
+  FPORT=$((FPORT + 10))
+done
+code=$(timeout 20 curl -s -o /dev/null -w '%{http_code}' -m 15 "http://127.0.0.1:$FPORT/" 2>/dev/null)
 echo "## F1 curl via the forward: $code"
 if [ "$code" = "200" ]; then
   ok "F1: the forward carries HTTP while the peer is up"
@@ -411,7 +423,7 @@ sleep 1
 curl_close() {  # prints "rc=N secs=S"
   local t0 t1 rc
   t0=$(date +%s.%N)
-  curl -s -o /dev/null -m 40 http://127.0.0.1:39802/ >/dev/null 2>&1
+  curl -s -o /dev/null -m 40 "http://127.0.0.1:$FPORT/" >/dev/null 2>&1
   rc=$?
   t1=$(date +%s.%N)
   echo "rc=$rc secs=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.1f", b-a}')"

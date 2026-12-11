@@ -332,7 +332,7 @@ pub struct SyncRecheck {
 impl SyncRecheck {
     /// The reason the sync ends now, or `None` while it may go on (including
     /// while the recheck interval runs).
-    pub fn ended(&mut self) -> Option<String> {
+    pub async fn ended(&mut self) -> Option<String> {
         if !self.tick.due() {
             return None;
         }
@@ -344,7 +344,7 @@ impl SyncRecheck {
             let v = crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown);
             return Some(crate::refusal::Refusal::from_verdict(v, self.access.what, None).reason);
         }
-        self.access.withdrawn(self.host.as_ref(), self.device_pub)
+        self.access.withdrawn_off_thread(self.host.clone(), self.device_pub).await
     }
 }
 
@@ -938,7 +938,11 @@ pub mod serving {
 
         loop {
             let record = next_json(&mut cfg.stream, &mut recs, max_record_bytes, cancel).await?;
-            if let Some(reason) = cfg.recheck.as_mut().and_then(|r| r.ended()) {
+            let ended = match cfg.recheck.as_mut() {
+                Some(r) => r.ended().await,
+                None => None,
+            };
+            if let Some(reason) = ended {
                 bail!("{reason}");
             }
             match record["type"].as_str() {

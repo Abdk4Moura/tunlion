@@ -103,8 +103,7 @@ jobs:
       - name: Linux build tools
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libfontconfig1-dev patchelf rpm
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" libwebkit2gtk-4.1-dev librsvg2-dev libfontconfig1-dev patchelf rpm
       - name: Build the Touch ID helper (macOS)
         if: contains(matrix.triple, 'apple-darwin')
         shell: bash

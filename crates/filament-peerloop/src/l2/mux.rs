@@ -1075,10 +1075,21 @@ pub struct StreamRecheck {
 }
 
 impl StreamRecheck {
-    /// The close reason when the engine no longer allows this stream.
+    /// The close reason when the engine no longer allows this stream. A busy
+    /// store is no answer: the stream stays, and the next recheck asks again
+    /// (`decide_for_recheck`).
     pub fn withdrawn(&self, host: &dyn HostServices, idev: Option<[u8; 32]>) -> Option<String> {
-        let v = crate::access_gate::decide_for(host, &self.cache, idev, &self.ask);
+        let v = crate::access_gate::decide_for_recheck(host, &self.cache, idev, &self.ask)?;
         (!v.allowed).then(|| crate::refusal::Refusal::from_verdict(v, self.what, None).reason)
+    }
+
+    /// [`withdrawn`](Self::withdrawn), asked on a blocking thread: a recheck
+    /// waits for the access store (up to `DECISION_WAIT` while another
+    /// process holds it), and that wait must not hold an async worker. A
+    /// recheck that cannot run is no answer, like a busy store.
+    pub async fn withdrawn_off_thread(&self, host: Arc<dyn HostServices>, idev: Option<[u8; 32]>) -> Option<String> {
+        let me = self.clone();
+        crate::sim_rt::run_blocking(move || me.withdrawn(host.as_ref(), idev)).await.ok().flatten()
     }
 }
 
@@ -1261,7 +1272,11 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
                 // it, the same way the pty and exec loops recheck their
                 // TerminalSessionScope. The session check keeps its reason
                 // precedence: forget/revoke/expiry above.
-                if let Some(reason) = recheck.as_ref().and_then(|r| r.withdrawn(mux.host.as_ref(), idev)) {
+                let withdrawn = match recheck.as_ref() {
+                    Some(r) => r.withdrawn_off_thread(mux.host.clone(), idev).await,
+                    None => None,
+                };
+                if let Some(reason) = withdrawn {
                     hooks::critical("l2: the peer's access for this stream was withdrawn, closing it");
                     revoked_reason = Some(reason);
                     if let Some(r) = reader.take() { r.abort(); }
