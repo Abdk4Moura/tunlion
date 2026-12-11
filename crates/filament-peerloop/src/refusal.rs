@@ -157,6 +157,10 @@ pub enum Code {
     /// The acceptor is in lockdown: it refuses everything but files, whatever
     /// this device holds. Only someone at that device turns it off.
     Lockdown,
+    /// The acceptor could not read its access store in time (another process
+    /// held it): no answer about access at all. Asking again shortly is the
+    /// remedy; nothing is wrong with this device's standing there.
+    Busy,
 }
 
 /// What the acceptor knows about the invitation that ended, so the initiator
@@ -260,6 +264,7 @@ impl Code {
             Code::Expired => "expired",
             Code::MembershipEnded => "membership-ended",
             Code::Lockdown => "lockdown",
+            Code::Busy => "busy",
         }
     }
 
@@ -276,6 +281,7 @@ impl Code {
             "expired" => Code::Expired,
             "membership-ended" => Code::MembershipEnded,
             "lockdown" => Code::Lockdown,
+            "busy" => Code::Busy,
             _ => return None,
         })
     }
@@ -330,7 +336,9 @@ pub struct Refusal {
 /// refusing device. Lockdown files nothing: no card, no request (requests
 /// spec 2.6); nothing granted would count while it lasts. Pure.
 pub fn files_a_request(reason: Option<tunlion_access::Reason>) -> bool {
-    reason != Some(tunlion_access::Reason::Lockdown)
+    // Neither lockdown nor a busy store is a want of access: nothing to ask
+    // the owner for.
+    !matches!(reason, Some(tunlion_access::Reason::Lockdown | tunlion_access::Reason::Busy))
 }
 
 pub fn askable(code: Code) -> bool {
@@ -403,6 +411,7 @@ impl Refusal {
             ),
             Code::MembershipEnded => MEMBERSHIP_ENDED_REASON.to_string(),
             Code::Lockdown => crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown).text("access"),
+            Code::Busy => crate::access_gate::Verdict::refused(tunlion_access::Reason::Busy).text("access"),
         };
         Refusal {
             code,
@@ -466,7 +475,7 @@ impl Refusal {
             Code::Expired => format!("{EXPIRED_PREFIX}: {}", v.text(what)),
             Code::MembershipEnded => format!("{}: {}", r.reason, v.text(what)),
             Code::NotGranted | Code::Revoked if what == "shell" => format!("{}: {}", r.reason, v.text(what)),
-            Code::NotGranted | Code::Revoked | Code::Lockdown => v.text(what),
+            Code::NotGranted | Code::Revoked | Code::Lockdown | Code::Busy => v.text(what),
             _ => r.reason,
         };
         r
@@ -503,12 +512,13 @@ pub fn code_for_engine_reason(reason: tunlion_access::Reason) -> Code {
         Reason::Cascade => Code::Expired,
         Reason::Never => Code::Revoked,
         Reason::Lockdown => Code::Lockdown,
+        Reason::Busy => Code::Busy,
         _ => Code::NotGranted,
     }
 }
 
 /// Every engine refusal reason, for reading one back from its sentence.
-const ENGINE_REFUSALS: [tunlion_access::Reason; 10] = [
+const ENGINE_REFUSALS: [tunlion_access::Reason; 11] = [
     tunlion_access::Reason::NoGrant,
     tunlion_access::Reason::Freeze,
     tunlion_access::Reason::Never,
@@ -519,6 +529,7 @@ const ENGINE_REFUSALS: [tunlion_access::Reason; 10] = [
     tunlion_access::Reason::Expose,
     tunlion_access::Reason::OwnerShell,
     tunlion_access::Reason::Lockdown,
+    tunlion_access::Reason::Busy,
 ];
 
 /// Recover the code from a reason string alone (older peers, and paths whose
@@ -618,7 +629,7 @@ pub fn from_frame(v: &Value, reason_key: &str) -> (Option<Code>, Option<String>)
 mod tests {
     use super::*;
 
-    const ALL: [Code; 11] = [
+    const ALL: [Code; 12] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -630,6 +641,7 @@ mod tests {
         Code::Expired,
         Code::MembershipEnded,
         Code::Lockdown,
+        Code::Busy,
     ];
 
     #[test]

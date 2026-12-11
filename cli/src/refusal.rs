@@ -366,6 +366,9 @@ pub(crate) fn remedy_for(
         // Nothing granted anywhere lifts a lockdown, and no request reaches a
         // card: only someone at that device turns it off. Files still work.
         Code::Lockdown => (lockdown_text(peer), None),
+        // Not an answer about access: '{peer}' could not read its access
+        // store in time. Nothing to grant or fix; ask again.
+        Code::Busy => (format!("'{peer}' is busy, try again in a moment."), None),
     }
 }
 
@@ -562,7 +565,7 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 11] = [
+    const ALL: [Code; 12] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -574,6 +577,7 @@ mod tests {
         Code::Expired,
         Code::MembershipEnded,
         Code::Lockdown,
+        Code::Busy,
     ];
 
     /// An ended membership (a key member that left, expired or lapsed; an

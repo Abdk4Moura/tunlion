@@ -51,6 +51,7 @@ impl Verdict {
             Reason::Never => "switched off on this device",
             Reason::OwnerShell => "this is a primary device, and it opens a shell only to a device granted one on it",
             Reason::Lockdown => "this device is in lockdown",
+            Reason::Busy => "this device is busy, try again in a moment",
         };
         format!("{what} refused: {why}")
     }
@@ -832,14 +833,15 @@ pub fn routes_via(
 ///
 /// The store is waited for at most `DECISION_WAIT`: a lock held elsewhere
 /// (another process) never holds the calling thread, which may be the
-/// daemon's event loop. A busy store refuses, as an unreadable one does.
+/// daemon's event loop. A busy store refuses with its own reason (`Busy`),
+/// never as an unknown device.
 pub fn decide_for(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
     peer: Option<DeviceKey>,
     ask: &Ask,
 ) -> Verdict {
-    decide_or_busy(host, cache, peer, ask).unwrap_or(Verdict::refused(Reason::NoChain))
+    decide_or_busy(host, cache, peer, ask).unwrap_or(Verdict::refused(Reason::Busy))
 }
 
 /// A RECHECK of something already admitted: `None` when the store is busy,
@@ -866,6 +868,12 @@ fn decide_or_busy(
     let Some(peer) = peer else { return Ok(Verdict::refused(Reason::NoChain)) };
     if locally_refused(host, &peer) {
         return Ok(Verdict::refused(Reason::Freeze));
+    }
+    // Lockdown is this device's own setting, not the store's: refused before
+    // the store is read (as the engine would, after a freeze), so the
+    // refusal says lockdown whether or not the store is free.
+    if lockdown() && *ask != Ask::Use(Verb::Files) {
+        return Ok(Verdict::refused(Reason::Lockdown));
     }
     let Some(self_key) = host.device_pubkey_bytes() else { return Ok(Verdict::refused(Reason::NoChain)) };
     let dir = host.config_dir();

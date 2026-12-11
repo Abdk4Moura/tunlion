@@ -2830,11 +2830,12 @@ pub struct AccessLock {
 /// decision fails closed (refused). Writes and gossip off the loop keep
 /// waiting for the lock as before.
 ///
-/// Three seconds: another process opening the store holds the lock while it
-/// verifies every object (0.6 s for 5k objects on a fast box, a few times
-/// that on a small VPS), and a decision should outwait that rather than
-/// refuse; well under the loop watchdog (20 s) and a link's silence bound.
-pub const DECISION_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// One second. Every holder of the lock now holds it only to read or append
+/// (opening a store verifies after letting go of it: the worst wait another
+/// taker saw while stores were opened back to back fell from 549 ms to
+/// 0.09 ms on dovm's 5k-object store), so a decision that waits this long
+/// is waiting on something wrong, and refusing it is right.
+pub const DECISION_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 thread_local! {
     /// The deadline the access-store locks taken on this thread must be
@@ -9074,5 +9075,70 @@ mod tests {
         go_tx.send(()).unwrap();
         t.join().unwrap();
         cache.with_store_within(&dir.0, std::time::Duration::from_millis(100), |_| Ok(())).expect("free again");
+    }
+
+    /// A writer that appends a cut while a store is being opened (after its
+    /// snapshot, during its unlocked verification): the opened store does not
+    /// hold it yet, and its next reload does. The open's offset, generation
+    /// and inode are the snapshot's, so nothing written after it is skipped.
+    #[test]
+    fn a_cut_appended_during_an_open_is_seen_by_the_next_reload() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct AppendOnce {
+            dir: PathBuf,
+            cut: Signed,
+            done: Arc<AtomicBool>,
+            inner: OwnerVerifier,
+        }
+        impl Verifier for AppendOnce {
+            fn verify(&self, key: &PublicKey, message: &[u8], signature: &[u8]) -> bool {
+                if !self.done.swap(true, Ordering::Relaxed) {
+                    // Another process writes now: it takes the lock, which
+                    // the open no longer holds.
+                    PersistentAccessStore::open(&self.dir).unwrap().insert_signed(&self.cut).unwrap();
+                }
+                self.inner.verify(key, message, signature)
+            }
+        }
+
+        let dir = TempDir::new("open-then-cut");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, peer) = gen_ed25519();
+        {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            ps.insert_signed(&sign_phrase(
+                &phrase,
+                Object::Genesis {
+                    cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+                },
+            ))
+            .unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: me, until: None })).unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: peer, until: None })).unwrap();
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let probe = AppendOnce {
+            dir: dir.0.clone(),
+            cut: sign_phrase(&phrase, Object::Freeze { device: peer }),
+            done: done.clone(),
+            inner: OwnerVerifier::tunlion(),
+        };
+        let now = now_utc_secs();
+        let mut ps = PersistentAccessStore::open_with_verifier(&dir.0, Arc::new(probe)).expect("opens");
+        assert!(done.load(Ordering::Relaxed), "the writer ran during the open");
+        assert!(
+            !all_cut_devices(ps.store(), Some(&me), ps.local_state(), now).contains(&peer),
+            "the snapshot predates the cut"
+        );
+        ps.reload_incremental().unwrap();
+        assert!(
+            all_cut_devices(ps.store(), Some(&me), ps.local_state(), now).contains(&peer),
+            "the next reload sees the cut written during the open"
+        );
     }
 }
