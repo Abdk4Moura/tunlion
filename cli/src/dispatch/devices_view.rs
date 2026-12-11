@@ -202,16 +202,18 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
         if by_name.contains_key(n.as_str()) {
             continue;
         }
-        let label_of = |d: &DeviceKey| labels.get(d).cloned().unwrap_or_else(|| short_key(d));
-        if let Some(d) = enrolled.iter().find(|d| label_of(d) == n) {
-            let kn = filament_peerloop::petname::key_name(d);
-            row["key"] = json!(hex::encode(d));
-            row["keyName"] = json!(kn);
+        if let Some(d) = enrolled
+            .iter()
+            .find(|d| DeviceRef::resolve(d, &labels).label == n)
+        {
+            let device = DeviceRef::resolve(d, &labels);
+            row["key"] = json!(device.key_hex());
+            row["keyName"] = json!(device.key_name);
             row["membership"] = json!({ "by": "owner" });
-            row["mesh"] = json!(crate::l3::device_host(&kn, mesh_name.as_deref()));
-            row["address"] = json!(filament_overlay::addr_from_pubkey(d).to_string());
-            row["route"] = json!(crate::warm_route_kind(warm, &kn));
-            row["lockdown"] = json!(crate::sibling_lockdown(warm, &kn));
+            row["mesh"] = json!(crate::l3::device_host(&device.key_name, mesh_name.as_deref()));
+            row["address"] = json!(filament_overlay::addr_from_pubkey(&device.key).to_string());
+            row["route"] = json!(crate::warm_route_kind(warm, &device.key_name));
+            row["lockdown"] = json!(crate::sibling_lockdown(warm, &device.key_name));
         }
     }
     arr.extend(key_member_rows(&records, warm, &labels));
@@ -266,11 +268,15 @@ fn key_member_rows(
     members
         .iter()
         .map(|m| {
-            let label = labels.get(&m.device).cloned().unwrap_or_else(|| short_key(&m.device));
-            let name = filament_peerloop::petname::key_name(&m.device);
-            let online = key_member_online(&name, warm.is_some(), &here, &silent);
-            let mut row = key_member_row(m, &name, online, crate::warm_device_route(warm, &name));
-            row["name"] = json!(label);
+            let device = DeviceRef::resolve(&m.device, labels);
+            let online = key_member_online(&device.key_name, warm.is_some(), &here, &silent);
+            let mut row = key_member_row(
+                m,
+                &device.key_name,
+                online,
+                crate::warm_device_route(warm, &device.key_name),
+            );
+            row["name"] = json!(device.label);
             row
         })
         .collect()
@@ -298,6 +304,48 @@ fn name_by_link(warm: Option<&Value>, device: &DeviceKey) -> Option<String> {
 pub(crate) fn short_key(device: &DeviceKey) -> String {
     let h = hex::encode(device);
     format!("key {} {}", &h[..4], &h[4..8])
+}
+
+/// One device as every surface names it: the verified label a person reads,
+/// the short key form, the full key, and the key name that addresses it.
+/// Resolved in one place so no surface formats a raw key itself or falls
+/// back to a key name as a display label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeviceRef {
+    pub key: DeviceKey,
+    pub key_name: String,
+    pub label: String,
+}
+
+impl DeviceRef {
+    pub fn resolve(
+        key: &DeviceKey,
+        labels: &std::collections::HashMap<DeviceKey, String>,
+    ) -> Self {
+        Self {
+            key: *key,
+            key_name: filament_peerloop::petname::key_name(key),
+            label: labels.get(key).cloned().unwrap_or_else(|| short_key(key)),
+        }
+    }
+
+    pub fn key_hex(&self) -> String {
+        hex::encode(self.key)
+    }
+
+    pub fn short_key(&self) -> String {
+        short_key(&self.key)
+    }
+
+    /// The JSON form: `key` is the only field carrying the full key.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "label": self.label,
+            "shortKey": self.short_key(),
+            "key": self.key_hex(),
+            "keyName": self.key_name,
+        })
+    }
 }
 
 /// The name a key member says it has, as it may be shown: the label rule
@@ -673,5 +721,36 @@ mod key_member_label_tests {
         // A name the link proved (its certificate's) comes first.
         let proved = json!({"links": [{"name": "lab", "key": hex::encode(a), "said": "other"}]});
         assert_eq!(name_by_link(Some(&proved), &a).as_deref(), Some("lab"));
+    }
+
+    /// The resolver is the one place a display label is chosen: a resolved
+    /// label, else the short key form, never the key name itself. The JSON
+    /// form carries the full key only in its `key` field.
+    #[test]
+    fn device_ref_resolves_one_label_and_never_a_key_name() {
+        let a = key([1, 2, 3, 4]);
+        let bare = DeviceRef::resolve(&a, &std::collections::HashMap::new());
+        assert_eq!(bare.label, short_key(&a));
+        assert_ne!(bare.label, bare.key_name);
+        assert_eq!(bare.key_name, filament_peerloop::petname::key_name(&a));
+
+        let mut labels = std::collections::HashMap::new();
+        labels.insert(a, "runner".to_string());
+        let named = DeviceRef::resolve(&a, &labels);
+        assert_eq!(named.label, "runner");
+        assert_eq!(named.short_key(), short_key(&a));
+
+        let json = named.to_json();
+        assert_eq!(json["label"], "runner");
+        assert_eq!(json["shortKey"], short_key(&a));
+        assert_eq!(json["key"], hex::encode(a));
+        assert_eq!(json["keyName"], filament_peerloop::petname::key_name(&a));
+        for field in ["label", "shortKey"] {
+            let text = json[field].as_str().expect("string field");
+            assert!(
+                !filament_peerloop::petname::is_key_name(text),
+                "{field} must never be a key name: {text}"
+            );
+        }
     }
 }

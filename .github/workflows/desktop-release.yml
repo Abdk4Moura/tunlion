@@ -201,8 +201,10 @@ jobs:
         run: |
           set -euo pipefail
           notes=$(sed -n '/^## Install/,$p' desktop/README.md)
+          pre_flag=""
+          [ "$(bash scripts/release-channel.sh "$TAG")" = prerelease ] && pre_flag=--prerelease
           gh release create "$TAG" dist/* --title "tunlion desktop ${TAG#desktop-v}" --notes "$notes" \
-            $( [[ "${TAG#desktop-v}" == *-* ]] && echo --prerelease ) || gh release upload "$TAG" dist/* --clobber
+            $pre_flag || gh release upload "$TAG" dist/* --clobber
       - name: Point the updater at this release
         run: |
           set -euo pipefail
