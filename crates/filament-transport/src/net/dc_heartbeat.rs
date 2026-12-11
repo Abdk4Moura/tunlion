@@ -9,6 +9,24 @@ use webrtc::peer_connection::RTCPeerConnection;
 
 use crate::heartbeat::{Frame, HeartbeatAck, LEN};
 
+/// Serialize writes on the heartbeat channel, exactly as the application
+/// channel's `WriteGate` does for its own: one `write_data_channel` at a
+/// time, gate held across the awaited write. The single writer task already
+/// serializes sends; the gate makes that a stated invariant every raw write
+/// passes through, so no writer can ever bypass it.
+struct Gate(tokio::sync::Mutex<()>);
+
+impl Gate {
+    async fn send<W, F>(&self, packet: bytes::Bytes, write: W) -> Result<()>
+    where
+        W: FnOnce(bytes::Bytes) -> F,
+        F: std::future::Future<Output = Result<()>>,
+    {
+        let _held = self.0.lock().await;
+        write(packet).await
+    }
+}
+
 pub(super) const LABEL: &str = "tunlion-heartbeat-v1";
 pub(super) const CAPABILITY: &str = "heartbeat-lane-v1";
 const PACKET_LEN: usize = LEN + HeartbeatKeys::TAG_LEN;
@@ -79,6 +97,7 @@ impl Sidecar {
                 }
                 let keys = self.keys.clone();
                 let acks = self.ack_tx.clone();
+                let gate = Arc::new(Gate(tokio::sync::Mutex::new(())));
                 // Neither task retains the sidecar or the parent peer connection.
                 // Closing the DataChannel ends the reader and cancels the writer.
                 tokio::spawn(async move {
@@ -112,7 +131,7 @@ impl Sidecar {
                                 continue;
                             }
                             let packet = keys.seal(&frame.encode());
-                            let send = super::write_raw(&raw, packet.into());
+                            let send = gate.send(packet.into(), |m| super::write_raw(&raw, m));
                             if matches!(
                                 tokio::time::timeout(std::time::Duration::from_millis(300), send)
                                     .await,
