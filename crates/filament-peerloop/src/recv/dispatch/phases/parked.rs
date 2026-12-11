@@ -117,7 +117,7 @@ impl RecvLoop<'_> {
                 // caller's retry -- we send a RETRYABLE reason -- establishes
                 // a fresh link instead of parking on the same corpse.
                 // Drop first: its close releases a sync task parked in a write.
-                conn.drop_link(&p.pid);
+                conn.drop_link(&p.pid, crate::conn::DropReason::WedgedLink);
                 sync_tasks.cancel_sync_for_pid(&p.pid, log.as_ref()).await;
             }
             for (p, reason) in stale {
