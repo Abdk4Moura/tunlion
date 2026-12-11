@@ -249,22 +249,20 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
                     // confirmation check failing, which also proves the codes
                     // differ. Everything else is a protocol failure.
                     let refusal = cer.take_refusal();
+                    let mut refusal_delivered = refusal.is_none();
                     if let Some(refusal) = &refusal {
                         if pair_write(&mut link.send, refusal).await.is_ok() {
                             // Deliver before anything closes: finish queues
                             // FIN after the frame (a plain drop would RESET
-                            // and can discard it), and a bounded wait for
-                            // the peer's close proves it consumed the frame.
-                            // Without this the peer can read a bare
-                            // connection-lost instead of the refusal when
-                            // both sides abort at once. The bound keeps a
-                            // peer that never closes from hanging us.
+                            // and can discard it), and stopped() resolves
+                            // only when the peer's transport has acked all
+                            // stream data. No timer is involved: a live
+                            // peer acks on receipt however slow its reader
+                            // is, and a dead peer resolves stopped() with
+                            // an error instead of hanging us.
                             let _ = link.send.finish();
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(1),
-                                link.conn.closed(),
-                            )
-                            .await;
+                            refusal_delivered =
+                                matches!(link.send.stopped().await, Ok(None));
                         }
                     }
                     let kind = if kind == "pake-refused" {
@@ -274,7 +272,15 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
                     } else {
                         CeremonyFailureKind::Protocol
                     };
-                    return Err(CeremonyFailure::new(kind, anyhow!("pairing REFUSED: {why}")));
+                    let note = if refusal.is_some() && !refusal_delivered {
+                        "; the other device may not have seen it"
+                    } else {
+                        ""
+                    };
+                    return Err(CeremonyFailure::new(
+                        kind,
+                        anyhow!("pairing REFUSED: {why}{note}"),
+                    ));
                 }
                 PakeInbound::Ignored => return Err(CeremonyFailure::protocol("pairing REFUSED: unexpected non-PAKE frame")),
                 PakeInbound::Reply(reply) => pair_write(&mut link.send, &reply).await.map_err(CeremonyFailure::transport)?,

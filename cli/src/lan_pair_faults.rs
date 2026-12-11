@@ -1206,6 +1206,10 @@ async fn a_wrong_code_host_is_a_refusal_via_its_refusal_frame() {
         } else {
             let mut recv = host.recv;
             Some(tokio::spawn(async move {
+                // Delayed reader: the refusal must survive a peer that
+                // reads 3 s late (transport ack, not a timed wait, is what
+                // lets the refuser close safely before this read).
+                tokio::time::sleep(Duration::from_secs(3)).await;
                 let mut seen = false;
                 for _ in 0..4 {
                     match tokio::time::timeout(Duration::from_secs(5), pair_read(&mut recv)).await {
