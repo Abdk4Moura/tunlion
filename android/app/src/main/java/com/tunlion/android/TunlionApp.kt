@@ -412,12 +412,12 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     }, topBar = {
         Column {
         Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars)
-            .padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            .padding(horizontal = if (destination == Screen.HOME) 8.dp else 16.dp, vertical = if (destination == Screen.HOME) 0.dp else 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
             if (destination == Screen.HOME) {
-                TunlionMark(Modifier.size(25.dp))
-                Spacer(Modifier.width(9.dp))
-                Text("tunlion", fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
-                    letterSpacing = (-.5).sp, modifier = Modifier.weight(1f))
+                // No bar on Home: it opens on this phone's own card, with the menu a small control
+                // in the corner. The mark stays on Welcome, the launcher and About.
+                Spacer(Modifier.weight(1f))
                 BarButton(Icons.Outlined.Menu, "Actions") { showActions = true }
             } else {
                 BarButton(Icons.Outlined.ArrowBack, "Back", enabled = !busy) {
@@ -440,7 +440,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 }, style = TlType.heading, color = LocalTl.current.ink)
             }
         }
-        HorizontalDivider(color = LocalTl.current.rule)
+        if (destination != Screen.HOME) HorizontalDivider(color = LocalTl.current.rule)
         }
     }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
@@ -452,7 +452,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 notice = "Cancelled."
             }
                 Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(pageScroll)
-                    .padding(horizontal = 16.dp).padding(top = 16.dp, bottom = 32.dp).navigationBarsPadding()
+                    .padding(horizontal = 16.dp).padding(top = if (destination == Screen.HOME) 0.dp else 16.dp, bottom = 32.dp).navigationBarsPadding()
                     .padding(bottom = if (destination == Screen.HOME) 120.dp else 0.dp),
                     verticalArrangement = Arrangement.spacedBy(if (destination == Screen.HOME) 16.dp else 24.dp)) {
                     when (destination) {
@@ -1206,18 +1206,3 @@ private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transpar
     uncheckedBorderColor = MaterialTheme.colorScheme.outline,
 )
 
-@Composable private fun TunlionMark(modifier: Modifier) {
-    val ink = MaterialTheme.colorScheme.onBackground
-    val accent = MaterialTheme.colorScheme.primary
-    Canvas(modifier) {
-        val factor = size.minDimension / 80f
-        val arch = Path().apply {
-            moveTo(12f, 74f); lineTo(12f, 24f); quadraticTo(12f, 10f, 26f, 10f)
-            lineTo(54f, 10f); quadraticTo(68f, 10f, 68f, 24f); lineTo(68f, 74f)
-        }
-        withTransform({ scale(factor, factor, pivot = androidx.compose.ui.geometry.Offset.Zero) }) {
-            drawPath(arch, ink, style = Stroke(width = 10f))
-            drawRect(accent, androidx.compose.ui.geometry.Offset(33f, 46f), androidx.compose.ui.geometry.Size(14f, 28f))
-        }
-    }
-}
