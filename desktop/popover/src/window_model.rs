@@ -668,7 +668,7 @@ pub fn key_error(said: &str, group: &str) -> String {
     if l.contains("cancel") {
         "Not made: the prompt was cancelled. Nothing was created.".into()
     } else if l.contains("only with touch id") {
-        format!("Touch ID isn't set up for your owner key here, so the key is made at a terminal:  tl join-key create --group {}", sh_quote(group))
+        format!("Touch ID isn't set up for your owner key here, so the key is made at a terminal: tunlion join-key create --group {}", sh_quote(group))
     } else {
         format!("No join key was made: {}", said_line(said))
     }
@@ -1108,7 +1108,7 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
     let mut lines = vec![("Owner keys".to_string(), String::new(), owner_line)];
     let items = pending.and_then(|p| p["items"].as_array()).map(Vec::as_slice).unwrap_or_default();
     let first = items.first().map(|i| {
-        format!("{} · from {}", i["summary"].as_str().unwrap_or("a change"), i["queued_by_name"].as_str().unwrap_or("another device"))
+        format!("{} · from {}", tunlion_desktop_common::plain_keys(i["summary"].as_str().unwrap_or("a change")), safe_text(i["queued_by_name"].as_str().unwrap_or("another device")))
     });
     lines.push((
         "Waiting for your OK".into(),
@@ -1284,16 +1284,16 @@ pub fn unset_args(key: &str, device: &str) -> Vec<String> {
 
 /// "Copy command" for a curated row: what a terminal would run.
 pub fn set_command(key: &str, value: &str) -> String {
-    format!("tl set {key} {}", if value.contains(' ') || value.is_empty() { format!("'{value}'") } else { value.to_string() })
+    format!("tunlion set {key} {}", if value.contains(' ') || value.is_empty() { format!("'{value}'") } else { value.to_string() })
 }
 
 /// The device menu's commands: one per verb (every window action is one
 /// CLI command, design section 1).
 pub fn device_commands(name: &str, person: bool) -> Vec<String> {
     if person {
-        return vec![format!("tl send <file> --to {name}")];
+        return vec![format!("tunlion send <file> --to {name}")];
     }
-    vec![format!("tl shell {name}"), format!("tl send <file> --to {name}"), format!("tl mount {name}"), format!("tl reach {name} --json")]
+    vec![format!("tunlion shell {name}"), format!("tunlion send <file> --to {name}"), format!("tunlion mount {name}"), format!("tunlion reach {name} --json")]
 }
 
 /// What the CLI said about a change, as one line: its last lines, without
@@ -1485,8 +1485,8 @@ pub fn lockdown_off_commands(os: &str, tl: &str, device: Option<&str>, chosen: O
 /// The CLI command a terminal runs for "Turn lockdown off…", as printed.
 pub fn lockdown_off_line(device: Option<&str>) -> String {
     match device {
-        Some(d) => format!("tl set lockdown off --device {}", sh_quote(d)),
-        None => "tl set lockdown off".into(),
+        Some(d) => format!("tunlion set lockdown off --device {}", sh_quote(d)),
+        None => "tunlion set lockdown off".into(),
     }
 }
 
@@ -1882,7 +1882,7 @@ mod tests {
         let win = lockdown_off_commands("windows", r"C:\tl\tunlion.exe", Some("dvps"), None, None);
         assert_eq!(win[0], (r"C:\tl\tunlion.exe".to_string(), ["set", "lockdown", "off", "--device", "dvps"].map(String::from).to_vec()));
         assert!(lockdown_off_commands("macos", "tl", Some("-x"), None, None).is_empty(), "never an option for a name");
-        assert_eq!(lockdown_off_line(Some("my box")), "tl set lockdown off --device 'my box'");
+        assert_eq!(lockdown_off_line(Some("my box")), "tunlion set lockdown off --device 'my box'");
     }
 
     #[test]
@@ -2041,6 +2041,16 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_change_never_shows_a_whole_key() {
+        let owner = json!({"credentials": [{"kind": "device", "label": "macbook", "here": true, "live": true}]});
+        let key = "81eb37bf".repeat(8);
+        let pending = json!({"ok": true, "count": 1, "items": [{"summary": format!("enrol {key} (until revoked)"), "queued_by_name": "studio"}]});
+        let f = fleet(Some(&owner), Some(&pending), None, "This Mac");
+        assert_eq!(f.lines[1].2, "enrol key 81eb 37bf (until revoked) · from studio");
+        assert!(!f.lines[1].2.contains(&key));
+    }
+
+    #[test]
     fn fleet_is_absent_without_a_live_owner_key_here() {
         let owner = json!({"credentials": [
             {"kind": "device", "label": "macbook", "here": true, "live": true},
@@ -2094,7 +2104,7 @@ mod tests {
         assert_eq!(relay_word("never"), "Never use the relay");
         assert_eq!(home_short("/Users/you/Downloads", Some("/Users/you")), "~/Downloads");
         assert_eq!(home_short("/Users/youth/x", Some("/Users/you")), "/Users/youth/x");
-        assert_eq!(set_command("drop-dir", "/a b"), "tl set drop-dir '/a b'");
+        assert_eq!(set_command("drop-dir", "/a b"), "tunlion set drop-dir '/a b'");
     }
 
     #[test]
@@ -2194,8 +2204,8 @@ mod tests {
 
     #[test]
     fn the_device_menu_copies_one_command_per_verb() {
-        assert_eq!(device_commands("studio", false), ["tl shell studio", "tl send <file> --to studio", "tl mount studio", "tl reach studio --json"]);
-        assert_eq!(device_commands("jane-thinkpad", true), ["tl send <file> --to jane-thinkpad"]);
+        assert_eq!(device_commands("studio", false), ["tunlion shell studio", "tunlion send <file> --to studio", "tunlion mount studio", "tunlion reach studio --json"]);
+        assert_eq!(device_commands("jane-thinkpad", true), ["tunlion send <file> --to jane-thinkpad"]);
         assert_eq!(ask_verb("mount"), "open folders");
         assert_eq!(ask_verb("transfer"), "send files");
     }

@@ -41,7 +41,7 @@ pub fn parse(v: &Value) -> Option<Vec<Grant>> {
             .filter_map(|g| {
                 Some(Grant {
                     name: g["name"].as_str()?.to_string(),
-                    summary: g["summary"].as_str().unwrap_or_default().to_string(),
+                    summary: crate::plain_keys(g["summary"].as_str().unwrap_or_default()),
                     state: g["state"].as_str().unwrap_or_default().to_string(),
                     counts: g["counts"].as_bool().unwrap_or(false),
                     until: match g.get("until") {
