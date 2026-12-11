@@ -171,7 +171,7 @@ fn an_announce_carrying_our_own_key_is_dropped_before_routing() {
             sites += 1;
         }
     }
-    assert_eq!(sites, 2, "both announce verification sites are covered");
+    assert_eq!(sites, 3, "every announce verification site is covered (handler, replay, rebind)");
 }
 
 #[test]

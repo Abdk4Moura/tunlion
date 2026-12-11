@@ -165,7 +165,9 @@ impl LinkLiveness {
     }
 
     /// Process due deadlines even on a silent link. The returned intent is
-    /// an edge, not a level. It does not close the incumbent transport.
+    /// an edge, not a level: it fires entering Suspect (build a candidate
+    /// alongside) and again entering Down (the incumbent may be retired).
+    /// This state machine itself never closes a transport.
     pub fn advance(&mut self, now_ms: u64) -> Transition {
         let before = self.verdict;
         self.verdict = match (&self.transport, self.verified, self.last_ack) {
@@ -180,9 +182,10 @@ impl LinkLiveness {
             }
             _ => Liveness::Proving,
         };
-        if matches!(before, Liveness::Up { .. })
-            && matches!(self.verdict, Liveness::Suspect | Liveness::Down)
-        {
+        let entered_suspect = matches!(before, Liveness::Up { .. })
+            && matches!(self.verdict, Liveness::Suspect | Liveness::Down);
+        let entered_down = before == Liveness::Suspect && self.verdict == Liveness::Down;
+        if entered_suspect || entered_down {
             Transition::Redial
         } else {
             Transition::None
@@ -259,7 +262,7 @@ mod tests {
             assert_eq!(link.advance(now), want);
         }
         assert_eq!(link.verdict(), Liveness::Suspect);
-        assert_eq!(link.advance(DOWN_MS), Transition::None);
+        assert_eq!(link.advance(DOWN_MS), Transition::Redial);
         assert_eq!(link.verdict(), Liveness::Down);
         assert!(
             link.try_probe(6, 10_000),

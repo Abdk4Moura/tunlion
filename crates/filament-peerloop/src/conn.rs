@@ -1381,12 +1381,22 @@ fn with_link_observations<R>(
             identity_known: l.trusted || l.identity_binding == BindingStrength::Proven,
             lan_device_name: lan_device_name.as_deref(),
             has_transport: l.transport.is_some(),
-            alive: l
-                .transport
-                .as_ref()
-                .is_some_and(|t| t.is_alive() && !t.is_dead()),
+            // Placement reads the manager verdict: Up only. An Up link's
+            // last ACK is younger than the suspect bound, inside the
+            // relay stale window, so its observed idle is 0.
+            alive: matches!(
+                conn.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            ),
             direct: l.direct,
-            idle_ms: l.transport.as_ref().map_or(u64::MAX, |t| t.idle_ms()),
+            idle_ms: if matches!(
+                conn.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            ) {
+                0
+            } else {
+                l.transport.as_ref().map_or(u64::MAX, |t| t.idle_ms())
+            },
             age_ms: l.established_at.map(|t| t.elapsed().as_millis() as u64),
             peer_daemon: l.peer_daemon,
             device_key: crate::access_gate::peer_device_key(l),
@@ -2625,8 +2635,20 @@ impl Conn {
                         pid: pid.as_str(),
                         petname: link_petname(l),
                         name: &l.name,
-                        live: self.has_live_transport(pid),
-                        held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid),
+                        live: self.has_live_transport(pid)
+                            && !matches!(
+                                self.link_liveness(pid),
+                                crate::link_manager::liveness::Liveness::Suspect
+                                    | crate::link_manager::liveness::Liveness::Down
+                            ),
+                        held: l.verified_name.is_some()
+                            && l.peer_daemon
+                            && self.link_carries(pid)
+                            && !matches!(
+                                self.link_liveness(pid),
+                                crate::link_manager::liveness::Liveness::Suspect
+                                    | crate::link_manager::liveness::Liveness::Down
+                            ),
                     })
                     .collect();
                 // Only sids presence still vouches for and the ladder has not

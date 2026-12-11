@@ -851,7 +851,17 @@ export class PeerLink {
         }
         const redial = state.advance(!!this._verified, now)
         const verdict = state.verdict()
-        if (verdict !== this._linkLiveness) rlog.debug('heartbeat state', this.id.slice(-6), verdict)
+        if (verdict !== this._linkLiveness) {
+          rlog.debug('heartbeat state', this.id.slice(-6), verdict)
+          // The verdict is the status: up is ready, suspect is away
+          // (warn, not dead), down is failed, still proving connects.
+          this.onStatus(
+            verdict === 'up' ? 'ready'
+            : verdict === 'suspect' ? 'away'
+            : verdict === 'down' ? 'failed'
+            : 'connecting',
+          )
+        }
         this._linkLiveness = verdict
         this._heartbeatRtt = state.rttMs()
         if (redial) this.onHeartbeatSuspect?.()
@@ -861,7 +871,7 @@ export class PeerLink {
     rlog.debug('link keyed', this.id.slice(-6))
     linkdiag.record('action', { what: 'keyed' }, this._diagMeta())
     clearTimeout(this._watchdog) // established, watchdog stands down (#8)
-    this.onStatus('ready')
+    if (!this._heartbeatState) this.onStatus('ready')
     this.onChannelOpen() // the hook re-offers any paused sends to this peer
     // C30 ph3: tell this peer our truth every ~10s, transfers we hold,
     // whether we verified them, whether our tab is hidden. One-sided
@@ -1120,12 +1130,12 @@ export class PeerLink {
         return
       case CTRL.BACK:
         this._awayUntil = 0
-        this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
+        if (!this._heartbeatState) this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
         return
       default:
         if (this._awayUntil) {
           this._awayUntil = 0 // any real traffic means they're back
-          this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
+          if (!this._heartbeatState) this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
         }
     }
     switch (msg.type) {

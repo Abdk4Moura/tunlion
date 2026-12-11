@@ -21,6 +21,9 @@ struct FakeQuic {
     /// True for the fixture where `is_alive` is false but the transport has
     /// not reported `is_dead` yet (a QUIC close before the flag latches).
     closed_not_dead: bool,
+    /// The last heartbeat nonce this end sent; the next `take_heartbeat_ack`
+    /// answers it, as a live peer's echo would.
+    beat_nonce: std::sync::Mutex<Option<u64>>,
 }
 impl FakeQuic {
     fn with(
@@ -37,6 +40,7 @@ impl FakeQuic {
             heard,
             dead_flag,
             closed_not_dead,
+            beat_nonce: std::sync::Mutex::new(None),
         })
     }
     fn live() -> Arc<Self> {
@@ -110,6 +114,20 @@ impl Transport for FakeQuic {
     fn force_close(&self) {
         self.closes.fetch_add(1, Ordering::Relaxed);
         self.alive.store(false, Ordering::Relaxed);
+    }
+    fn heartbeat_ready(&self) -> bool {
+        true
+    }
+    fn send_heartbeat(&self, nonce: u64) -> Result<()> {
+        *self.beat_nonce.lock().unwrap() = Some(nonce);
+        Ok(())
+    }
+    fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
+        let nonce = self.beat_nonce.lock().unwrap().take()?;
+        Some(filament_transport::heartbeat::HeartbeatAck {
+            nonce,
+            received_ms: filament_transport::clock::now_ms(),
+        })
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -402,6 +420,8 @@ async fn warm_reuse_rides_only_the_link_whose_far_end_is_the_daemon() {
         "sid-shell".into(),
         direct_link("sid-shell", "studio", "someone@studio", FakeQuic::flowing()),
     );
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
 
     // Neither far end has said what it is: nothing is placed, but the device
     // is linked.
@@ -457,6 +477,8 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
     let (mut conn, _far, _rx) = test_conn_with_host(host).await;
     let pid = "lan-live";
     conn.links.insert(pid.to_string(), lan_link(pid));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
 
     assert!(
         warm_link_for(&conn, "boxb").is_some(),
@@ -548,6 +570,8 @@ async fn a_link_known_only_by_its_announced_key_is_reached_by_its_key_name() {
     assert!(warm_link_for(&conn, &kn).is_none(), "no key proved yet: not reachable by any key name");
     assert_eq!(conn.link_peer_name(pid), None);
     conn.note_announced_key(pid, key);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert_eq!(warm_link_for(&conn, &kn).map(|(p, _)| p).as_deref(), Some(pid));
     assert_eq!(warm_link_for(&conn, &hex::encode(key)).map(|(p, _)| p).as_deref(), Some(pid));
     assert_eq!(conn.link_peer_name(pid).as_deref(), Some(kn.as_str()), "the reach-pong keys it by its key name");
@@ -1626,6 +1650,8 @@ async fn digest_absence_defers_a_flowing_live_link() {
         "sid-old".into(),
         direct_link("sid-old", "x", "user@x", t.clone()),
     );
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     let t0 = Instant::now();
     assert!(!conn.digest_absent_retirable_at("sid-old", t0));
     assert!(!conn.digest_absent_retirable_at(
@@ -1730,6 +1756,8 @@ async fn digest_absence_keeps_an_idle_alive_direct_link_past_the_grace() {
         "sid-idle".into(),
         direct_link("sid-idle", "x", "user@x", t.clone()),
     );
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     let t0 = Instant::now();
     assert!(!conn.digest_absent_retirable_at("sid-idle", t0));
     assert!(!conn.digest_absent_retirable_at(
@@ -1776,6 +1804,8 @@ async fn digest_relay_busy_is_bounded_by_heard_not_idle() {
         "sid-relay".into(),
         relay_link("sid-relay", "x", "user@x", FakeQuic::relay_heard(2_000)),
     );
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     let t0 = Instant::now();
     assert!(!conn.digest_absent_retirable_at("sid-relay", t0));
     assert!(!conn.digest_absent_retirable_at(
@@ -2452,6 +2482,7 @@ struct Rec {
     alive: AtomicBool,
     source: Option<net::SourceId>,
     attempt: net::AttemptId,
+    beat_nonce: std::sync::Mutex<Option<u64>>,
 }
 impl Rec {
     fn new(name: &'static str, log: &Arc<std::sync::Mutex<Vec<String>>>) -> Arc<Self> {
@@ -2461,6 +2492,7 @@ impl Rec {
             alive: AtomicBool::new(true),
             source: Some(net::SourceId::next()),
             attempt: net::AttemptId::next(),
+            beat_nonce: std::sync::Mutex::new(None),
         })
     }
     fn without_source(
@@ -2474,6 +2506,7 @@ impl Rec {
             alive: AtomicBool::new(true),
             source: None,
             attempt,
+            beat_nonce: std::sync::Mutex::new(None),
         })
     }
     fn with_attempt(
@@ -2487,6 +2520,7 @@ impl Rec {
             alive: AtomicBool::new(true),
             source: Some(net::SourceId::next()),
             attempt,
+            beat_nonce: std::sync::Mutex::new(None),
         })
     }
 }
@@ -2509,6 +2543,20 @@ impl Transport for Rec {
     }
     fn is_dead(&self) -> bool {
         !self.alive.load(Ordering::Relaxed)
+    }
+    fn heartbeat_ready(&self) -> bool {
+        true
+    }
+    fn send_heartbeat(&self, nonce: u64) -> Result<()> {
+        *self.beat_nonce.lock().unwrap() = Some(nonce);
+        Ok(())
+    }
+    fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
+        let nonce = self.beat_nonce.lock().unwrap().take()?;
+        Some(filament_transport::heartbeat::HeartbeatAck {
+            nonce,
+            received_ms: filament_transport::clock::now_ms(),
+        })
     }
     fn force_close(&self) {
         self.alive.store(false, Ordering::Relaxed);
@@ -9616,6 +9664,8 @@ async fn warm_exec_rides_a_verified_daemon_webrtc_link_and_refuses_other_links()
     let (mut conn, _far, _rx) = test_conn().await;
     conn.links.insert("sid-daemon".into(), verified_sibling("sid-daemon"));
     conn.note_peer_caps("sid-daemon", &daemon_caps);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert!(!conn.link("sid-daemon").unwrap().direct, "fixture: a WebRTC link");
     assert_eq!(
         warm_link_for(&conn, "mac").map(|(pid, _)| pid).as_deref(),
@@ -9681,6 +9731,8 @@ async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
 
     // The hello verified on the WebRTC binding: placed.
     admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     let before = conn.transport_epoch(pid);
     assert_eq!(warm_link_for(&conn, "mac").map(|(p, _)| p).as_deref(), Some(pid));
 
@@ -9702,5 +9754,7 @@ async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
 
     // The hello verifies on the new transport: placed again.
     admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert_eq!(warm_link_for(&conn, "mac").map(|(p, _)| p).as_deref(), Some(pid));
 }
