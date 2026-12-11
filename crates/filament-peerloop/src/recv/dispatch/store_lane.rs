@@ -239,10 +239,12 @@ impl StoreLane {
         r.map(|(label, at)| (label, Instant::now().saturating_duration_since(at)))
     }
 
-    pub(super) fn write(&self, job: impl FnOnce() -> StoreDone + Send + 'static) {
+    /// Queue a write. `label` names it where a stuck job is reported (the
+    /// lane watch, `cap-status`), so a blocked lane says what blocks it.
+    pub(super) fn write(&self, label: &'static str, job: impl FnOnce() -> StoreDone + Send + 'static) {
         let _ = self
             .jobs
-            .send(("write", Box::pin(async move { crate::sim_rt::run_blocking(job).await.ok() })));
+            .send((label, Box::pin(async move { crate::sim_rt::run_blocking(job).await.ok() })));
     }
 
     /// Queue a read that something waits for: `lost` is what comes back when
@@ -264,10 +266,11 @@ impl StoreLane {
 
     /// Queue an async job. It runs as its own task, so a panic in it is
     /// contained (the job yields nothing) and the lane goes on.
-    pub(super) fn run(&self, job: impl std::future::Future<Output = StoreDone> + Send + 'static) {
+    /// `label` names the job, as for [`write`](Self::write).
+    pub(super) fn run(&self, label: &'static str, job: impl std::future::Future<Output = StoreDone> + Send + 'static) {
         let _ = self
             .jobs
-            .send(("job", Box::pin(async move { tokio::spawn(job).await.ok() })));
+            .send((label, Box::pin(async move { tokio::spawn(job).await.ok() })));
     }
 
     pub(super) fn take_done(&self) -> Vec<StoreDone> {

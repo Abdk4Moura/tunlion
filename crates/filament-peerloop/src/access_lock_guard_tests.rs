@@ -87,3 +87,13 @@ fn the_unbounded_helpers_are_called_only_off_the_async_threads() {
     listed.sort();
     assert_eq!(found, listed, "a new caller of an unbounded access-store helper: place it off the async threads and list it");
 }
+
+/// A live session's recheck (l2, mount, sync, terminal) waits for the store
+/// on a blocking thread: the synchronous `withdrawn` is called only from its
+/// off-thread wrapper, never from a session loop.
+#[test]
+fn live_rechecks_wait_for_the_store_off_the_async_threads() {
+    let found = count_in_sources(&[concat!(".with", "drawn(")]);
+    // l2/mux.rs: `me.withdrawn(` inside `withdrawn_off_thread`.
+    assert_eq!(found, vec![("l2/mux.rs".to_string(), 1)], "a recheck calls the synchronous withdrawn: use withdrawn_off_thread");
+}

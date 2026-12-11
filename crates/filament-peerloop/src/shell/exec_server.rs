@@ -718,10 +718,13 @@ pub async fn serve_exec(
                 // re-check every serving loop shares.
                 let cut = host.live_session_cut(authz.idev.as_ref());
                 // The engine no longer allows this terminal's device a shell.
-                let grant_gone = authz
-                    .terminal_scope
-                    .as_ref()
-                    .is_some_and(|scope| scope.withdrawn(host.as_ref()));
+                // Asked off the async threads (the store wait is bounded,
+                // but must not hold a worker).
+                let withdrawn = match authz.terminal_scope.as_ref() {
+                    Some(scope) => scope.withdrawn_off_thread(host.clone()).await,
+                    None => None,
+                };
+                let grant_gone = withdrawn.is_some();
                 // A lapsed deadline (cert expiry, absolute stop, offline
                 // budget) ends it too; unresolvable identity is no opinion.
                 let lapsed = matches!(host.peer_liveness_alive(authz.idev.as_ref()), Some(false));
@@ -733,11 +736,7 @@ pub async fn serve_exec(
                     // schedule; a narrowed ceiling or a lapsed certificate
                     // keeps the revoked reason (#881 review).
                     let reason = live_close_reason(cut.as_ref().map(|c| c.reason.clone()), grant_gone, || {
-                        authz
-                            .terminal_scope
-                            .as_ref()
-                            .map(|scope| scope.withdrawn_reason(host.as_ref()))
-                            .unwrap_or_else(|| crate::refusal::REVOKED_REASON.to_string())
+                        withdrawn.clone().unwrap_or_else(|| crate::refusal::REVOKED_REASON.to_string())
                     });
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired) {
                         log.critical("exec: peer access expired, closing live session");

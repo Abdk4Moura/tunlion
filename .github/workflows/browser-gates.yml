@@ -98,7 +98,7 @@ jobs:
 
       - name: Playwright for the gate
         working-directory: cli/tests
-        run: npm ci --no-audit --no-fund && npx playwright install --with-deps chromium
+        run: npm ci --no-audit --no-fund && bash "$GITHUB_WORKSPACE/scripts/ci-playwright.sh" chromium
 
       # Temporary access E1: a code entered before the page's signalling is
       # ready is claimed once it is, and reaches the Accept review. The whole
@@ -174,7 +174,7 @@ jobs:
         working-directory: frontend
         # WebKit is Safari's engine. It is not a physical iPad; the webshell
         # gate states that boundary and uses an iPad touch viewport/UA.
-        run: npx playwright install --with-deps chromium webkit
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-playwright.sh" chromium webkit
 
       # pake-ux drives the real backend, so it needs the Python side present.
       # Versions match capability-ci.yml so the two jobs cannot drift apart.

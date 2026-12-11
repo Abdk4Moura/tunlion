@@ -570,7 +570,7 @@ async fn lane_reports_its_running_job(paused: bool) {
     let lane = StoreLane::start(tx);
     assert!(lane.running_for().is_none());
     let (go, wait) = tokio::sync::oneshot::channel::<()>();
-    lane.run(async move {
+    lane.run("job", async move {
         let _ = wait.await;
         StoreDone::CertAdopted
     });
@@ -675,11 +675,11 @@ async fn an_identity_proof_is_not_held_behind_a_stuck_store_lane_job() {
     let store_lane = StoreLane::start(tx.clone());
     let priority_lane = StoreLane::start(tx);
     let (go, wait) = tokio::sync::oneshot::channel::<()>();
-    store_lane.run(async move {
+    store_lane.run("job", async move {
         let _ = wait.await;
         StoreDone::CertAdopted
     });
-    priority_lane.write(|| StoreDone::Departed { pid: "p".into(), name: None });
+    priority_lane.write("test", || StoreDone::Departed { pid: "p".into(), name: None });
     let _ = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("the priority lane woke the loop");
     assert!(store_lane.running_for().is_some(), "the store lane job is still running");
     let done = priority_lane.take_done();
@@ -704,13 +704,13 @@ async fn a_cut_after_a_proof_closes_the_proven_link_while_the_store_lane_is_stuc
     let store_lane = StoreLane::start(tx.clone());
     let priority_lane = StoreLane::start(tx);
     let (go, wait) = tokio::sync::oneshot::channel::<()>();
-    store_lane.run(async move {
+    store_lane.run("job", async move {
         let _ = wait.await;
         StoreDone::CertAdopted
     });
     let record = crate::recv::identity::ExposeRecord { principal_kind: PrincipalKind::Delegated { caps: Vec::new() }, deadline: 0, recognized: false };
     let rec = record.clone();
-    priority_lane.write(move || StoreDone::IdentityExposed {
+    priority_lane.write("identity proof", move || StoreDone::IdentityExposed {
         pid: "lease".into(),
         nonce: None,
         cert: proof_cert(device),
@@ -719,7 +719,7 @@ async fn a_cut_after_a_proof_closes_the_proven_link_while_the_store_lane_is_stuc
     });
     // The cut (here, the roster write that removes the device) is queued
     // after the proof.
-    priority_lane.write(|| StoreDone::RosterStored { epoch: 2, result: Ok(true) });
+    priority_lane.write("test", || StoreDone::RosterStored { epoch: 2, result: Ok(true) });
     let mut done = Vec::new();
     while done.len() < 2 {
         let _ = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("the priority lane woke the loop");
@@ -772,12 +772,57 @@ fn proofs_cuts_and_rosters_are_written_on_the_priority_lane() {
     let at = text.find("async fn on_identity_expose(").expect("the identity-expose handler");
     let end = text[at..].find("Ok(Step::Proceed)\n    }").expect("its end");
     let body = &text[at..at + end];
-    assert!(body.contains("priority_lane.write(move || {"), "{body}");
+    assert!(body.contains("priority_lane.write(\"identity proof\", move || {"), "{body}");
     assert!(!body.contains("store_lane"), "the proof queued behind the store lane: {body}");
     let sync = text.find("matches!(&req.kind, ReqKind::AccessSync)").expect("the access-sync request");
-    assert!(text[sync..sync + 1200].contains("priority_lane.write(move || {"), "access changes behind the store lane");
-    assert!(text.contains("priority_lane.write(move || StoreDone::RosterStored {"), "rosters behind the store lane");
+    assert!(text[sync..sync + 1200].contains("priority_lane.write(\"access sync\", move || {"), "access changes behind the store lane");
+    assert!(text.contains("priority_lane.write(\"roster\", move || StoreDone::RosterStored {"), "rosters behind the store lane");
     assert!(text.contains(".chain(priority_lane.take_done())"), "the priority lane is never drained");
     assert!(text.contains("priority_watch.observe("), "the priority lane is not watched");
     assert!(text.contains("\"priority_lane\": priority_watch.health("), "the priority lane is not reported");
+}
+
+/// A store-lane job that does not come back names itself: the lane reports
+/// the label it was queued with, and the watch's line carries it with what
+/// waits behind it (the 2026-12-10 lane held proofs for five minutes and said
+/// nothing about why).
+#[tokio::test]
+async fn a_stuck_store_lane_job_names_itself() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let lane = StoreLane::start(tx);
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    lane.write("access gossip apply", move || {
+        let _ = wait.recv();
+        StoreDone::CertAdopted
+    });
+    let mut running = None;
+    for _ in 0..200 {
+        running = lane.running_for();
+        if running.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (label, _) = running.expect("the job runs");
+    assert_eq!(label, "access gossip apply");
+    let mut watch = held_reads::WriteLaneWatch::default();
+    let line = watch
+        .observe("store", "access gossip, LAN, fleet-index and auth-key writes", Some((label, held_reads::LANE_STUCK)))
+        .expect("reported");
+    assert!(line.contains("access gossip apply job on the store lane"), "{line}");
+    assert_eq!(watch.health(Some((label, held_reads::LANE_STUCK)))["job"], "access gossip apply");
+    let _ = go.send(());
+}
+
+/// Every production lane job is queued under its own name, never a generic
+/// one, and the store lane is watched and reported like the priority lane.
+#[test]
+fn every_lane_job_is_named_and_the_store_lane_is_watched() {
+    let text = super::source::production();
+    for generic in ["write(\"write\"", "run(\"job\"", "write(\"test\"", "write(move ||", "run(async move {"] {
+        let hits: Vec<&str> = text.lines().filter(|l| l.contains("_lane.") || l.trim_start().starts_with("lane.")).filter(|l| l.contains(generic)).collect();
+        assert!(hits.is_empty(), "a lane job without a name ({generic}): {hits:?}");
+    }
+    assert!(text.contains("store_watch.observe("), "the store lane is not watched");
+    assert!(text.contains("\"store_lane\": store_watch.health("), "the store lane is not reported");
 }
