@@ -16,7 +16,7 @@
 
 use crate::bridge;
 use crate::window_model as wm;
-use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
+use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, JoinRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -106,6 +106,8 @@ pub struct State {
     /// This device's own asks (`requests --json` owner_asks), and whether a
     /// phone can be asked here.
     asks_mine: Vec<bridge::owner_ask::OwnerAskRow>,
+    /// Devices asking to be one of yours (`requests --json` join_asks).
+    joins: Vec<bridge::join_ask::JoinAsk>,
     phone_ok: bool,
     /// Where the asking row shows ("lock:NAME", "lock:" for this device,
     /// "key").
@@ -189,6 +191,10 @@ enum ProofFor {
     Lock(Option<String>),
     /// A join key: its argv, and whether any number of devices may use it.
     Key { argv: Vec<String>, group: String, many: bool },
+    /// Approving a join ask (a device that joined with a key and asks to be
+    /// one of yours): its id, how a sentence names it, and the one stdin line
+    /// (id and typed number) the run reads. The number lives only here.
+    Join { id: String, label: String, answer: String },
 }
 
 impl ProofFor {
@@ -196,6 +202,7 @@ impl ProofFor {
         match self {
             ProofFor::Lock(d) => format!("lock:{}", d.as_deref().unwrap_or_default()),
             ProofFor::Key { .. } => "key".into(),
+            ProofFor::Join { id, .. } => format!("join:{id}"),
         }
     }
 }
@@ -247,6 +254,7 @@ impl State {
             proof: None,
             last_proof: None,
             asks_mine: vec![],
+            joins: vec![],
             phone_ok: false,
             phone_for: String::new(),
             phone_ask: None,
@@ -596,7 +604,13 @@ fn render_asks(ui: &AppWindow, s: &State) {
     ui.set_grants_live(s.grants.is_some());
     ui.set_requests_failed(s.requests_failed);
     let waiting = s.rows.iter().filter(|r| r.done.is_none()).count() + s.signed.iter().filter(|r| r.done.is_none() && r.req.card_here()).count();
-    ui.set_waiting(waiting as i32 + i32::from(s.preview.as_ref().is_some_and(|p| p.get("offer_live").is_some())));
+    ui.set_waiting((waiting + s.joins.len()) as i32 + i32::from(s.preview.as_ref().is_some_and(|p| p.get("offer_live").is_some())));
+    sync(ui.get_joins(), s.joins.iter().map(|j| JoinRow { id: j.id.clone().into(), title: j.title.clone().into(), detail: j.detail.clone().into() }).collect(), |m| ui.set_joins(m));
+    ui.set_join_busy(match s.proof.as_ref().map(|p| &p.what) {
+        Some(ProofFor::Join { id, .. }) => id.clone().into(),
+        _ => "".into(),
+    });
+    ui.set_join_approve_label(if s.phone_ok { "Ask your phone".to_string() } else { format!("Approve with {}", wm::proof_word()) }.into());
     sync_model(&s.asks, card_rows(s));
     let ending = s.report.as_ref().map(|r| r.ending_soon.as_slice()).unwrap_or_default();
     sync(
@@ -1045,6 +1059,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     match r.requests {
         Some(raw) => {
             s.asks_mine = bridge::owner_ask::rows(&raw);
+            s.joins = bridge::join_ask::rows(&raw);
             s.phone_ok = bridge::owner_ask::phone_offered(&raw);
             let signed = wm::signed_requests(&raw);
             let now = s.now;
@@ -1759,6 +1774,7 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
     let argv = match &what {
         ProofFor::Lock(d) => bridge::lockdown::off_argv(d.as_deref()),
         ProofFor::Key { argv, .. } => argv.clone(),
+        ProofFor::Join { id, .. } => bridge::join_ask::approve_argv(id).unwrap_or_default(),
     };
     let run = match bridge::owner_ask::ProofRun::start(&argv) {
         Ok(r) => r,
@@ -1767,6 +1783,9 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
             return;
         }
     };
+    if let ProofFor::Join { answer, .. } = &what {
+        run.send_line(answer);
+    }
     // Touch ID chosen over the phone: the person's own choice goes to the run
     // on its stdin, so it withdraws its ask and goes on to Touch ID itself.
     // (A withdraw sent over the wire, `requests deny`, ends the run.)
@@ -1862,6 +1881,20 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tunlion devices.")),
             }
         }
+        ProofFor::Join { label, id, .. } => {
+            c.st.borrow_mut().phone_for.clear();
+            match bridge::join_ask::outcome(code, &said) {
+                bridge::join_ask::Outcome::Done => {
+                    c.say(1, format!("{label} is one of your devices now."));
+                    c.load(false, false, false);
+                }
+                _ if asked && code == Some(130) => {}
+                bridge::join_ask::Outcome::NeedsTerminal => {
+                    c.say(2, format!("Approving needs your phone or {} on this device. Or in a terminal: tunlion requests approve {id}", wm::proof_word()));
+                }
+                bridge::join_ask::Outcome::Said(why) => c.say(2, wm::said_line(&why)),
+            }
+        }
         ProofFor::Key { group, many, .. } => {
             let parsed = bridge::join_key::parse(&said);
             // SAFETY: zero bytes are valid UTF-8. The key's only other copy
@@ -1900,6 +1933,13 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
 fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
     match what {
         ProofFor::Lock(d) => lockdown_off_in_terminal(c, d.as_deref()),
+        ProofFor::Join { id, .. } => {
+            let tl = common::which_cli::command_exe().display().to_string();
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &["requests", "approve", id.as_str()], "", common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            if !spawn_first(&cmds) {
+                c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
+            }
+        }
         ProofFor::Key { argv, group, .. } => {
             let tl = common::which_cli::command_exe().display().to_string();
             let args: Vec<&str> = argv.iter().map(String::as_str).filter(|a| *a != "--json").collect();
@@ -2148,6 +2188,41 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
+        ui.on_join_approve(move |id, typed| {
+            let id = id.to_string();
+            let Some(answer) = bridge::join_ask::answer_line(&id, &typed) else {
+                c.say(2, "Type the two-digit number the device shows.");
+                return;
+            };
+            let label = {
+                let s = c.st.borrow();
+                if s.proof.is_some() {
+                    drop(s);
+                    c.say(3, "Another approval is open. Finish or cancel it first.");
+                    return;
+                }
+                match s.joins.iter().find(|j| j.id == id) {
+                    Some(j) => j.label.clone(),
+                    None => return,
+                }
+            };
+            start_proof(&c, ProofFor::Join { id, label, answer }, false);
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_join_decline(move |id| {
+            let Some(argv) = bridge::join_ask::decline_argv(&id) else { return };
+            let label = c.st.borrow().joins.iter().find(|j| j.id == id.as_str()).map(|j| j.label.clone()).unwrap_or_default();
+            c.run(argv, move |c, r| match r {
+                Some((0, _)) => c.say(1, format!("Declined. {label} stays temporary.")),
+                Some((_, said)) => c.say(2, wm::said_line(&said)),
+                None => c.say(2, "Couldn't confirm the decline; check the Requests page."),
+            });
+        });
+    }
+    {
+        let c = c.clone();
         ui.on_make_key(move || make_key(&c));
     }
     {
@@ -2171,6 +2246,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     }
                     start_proof(&c, w, false);
                 }
+                Some(w @ ProofFor::Join { .. }) => start_proof(&c, w, false),
                 None => {}
             }
         });
@@ -2967,6 +3043,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("B/answered", false),
     ("B/ending", false),
     ("B/empty", false),
+    ("B/joinask", false),
     ("B/loading", false),
     ("B/error", false),
     ("A/ask", true),
@@ -3065,6 +3142,16 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             requests["access_requests"] = Value::Array(vec![]);
         }
         "stopped" => status["running"] = Value::Bool(false),
+        // A device that joined with a key and asks to be one of yours.
+        "joinask" => {
+            requests["join_asks"] = serde_json::json!([
+                {"id": "3e97ca7c4cf3", "device": "jane-laptop", "key": "81eb37bf", "title": "Make device key 81eb 37bf, named \"jane-laptop\", one of your devices",
+                 "detail": ["Device key 81eb37bf. It joined with a join key for ci and is temporary now.", "As one of your devices it reaches what your devices reach, until you remove it."], "expires_at": now + 3000}
+            ]);
+            requests["asks"] = Value::Array(vec![]);
+            requests["access_requests"] = Value::Array(vec![]);
+            requests["ending_soon"] = Value::Array(vec![]);
+        }
         // First run: no device but this one, nothing waiting, nothing sent.
         "first" => {
             devices["data"]["devices"] = Value::Array(vec![]);
