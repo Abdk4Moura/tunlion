@@ -754,8 +754,7 @@ jobs:
         if: runner.os == 'Linux' && (github.event_name != 'pull_request' || needs.changes.outputs.peerloop != 'false')
         shell: bash
         run: |
-          sudo apt-get install -y -qq coturn >/dev/null 2>&1 \
-            || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq coturn; }
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" coturn
           # The distro service would hold the default port; the gate runs its own.
           sudo systemctl stop coturn >/dev/null 2>&1 || true
           t0=$(date +%s)
