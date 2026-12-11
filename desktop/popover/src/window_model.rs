@@ -2091,6 +2091,41 @@ mod tests {
         plain_of("the fleet", &format!("{:?}", f));
     }
 
+    /// The real `tunlion set --json` of a fresh install (names and paths
+    /// made neutral): every setting the CLI lists reaches the window, with
+    /// the words the Advanced list shows, and every kind is one the editor
+    /// knows. A new key or kind in the CLI that the window cannot show
+    /// fails here, not in front of a person.
+    #[test]
+    fn every_setting_the_cli_lists_reaches_the_window() {
+        let v: Value = serde_json::from_str(include_str!("../fixtures/set-real.json")).unwrap();
+        let cli_keys: Vec<&str> = v.as_array().unwrap().iter().filter(|r| r["scope"] == "global").map(|r| r["key"].as_str().unwrap()).collect();
+        let rows = settings(&v);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), cli_keys, "no key dropped or reordered");
+        assert!(rows.len() >= 26, "{} settings", rows.len());
+        for r in &rows {
+            assert!(!r.help.is_empty(), "{} has no help", r.key);
+            assert!(["bool", "enum", "list", "path", "text"].contains(&r.kind.as_str()), "{}: kind {}", r.key, r.kind);
+            assert!(r.kind != "enum" || !r.choices.is_empty(), "{}: an enum with no choices", r.key);
+        }
+        for k in CURATED {
+            assert!(value_of(&rows, k).is_some(), "the curated row {k} is not in the CLI's list");
+        }
+        assert_eq!(rows.iter().filter(|r| r.per_device).count(), 6, "the per-device keys, each with its override rows");
+    }
+
+    /// The real `tunlion requests --json` of a fresh install (fields the
+    /// CLI leaves out when empty are absent): the window's reader takes it.
+    #[test]
+    fn the_real_empty_requests_report_reads() {
+        let raw = include_str!("../fixtures/requests-real.json");
+        let report: tunlion_desktop_common::api_types::RequestsReport = serde_json::from_str(raw).expect("the desktop's own reader takes the CLI's output");
+        assert!(report.ok && report.asks.is_empty() && report.join_asks.is_empty() && report.owner_asks.is_empty() && !report.phone_available);
+        assert!(signed_requests_report(&report).is_empty());
+        let v: Value = serde_json::from_str(raw).unwrap();
+        assert!(crate::bridge::join_ask::rows(&v).is_empty() && crate::bridge::owner_ask::rows(&v).is_empty());
+    }
+
     #[test]
     fn a_waiting_change_never_shows_a_whole_key() {
         let owner = json!({"credentials": [{"kind": "device", "label": "macbook", "here": true, "live": true}]});
