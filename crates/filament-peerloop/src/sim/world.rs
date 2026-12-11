@@ -371,6 +371,7 @@ impl SimIdentity {
         let Some((f, _)) = self.prover() else {
             return crate::recv::identity::ExposeRecord {
                 principal_kind: filament_cap::capability::PrincipalKind::Delegated { caps: Vec::new() },
+                stored: true,
                 deadline: 0,
                 recognized: false,
             };
@@ -393,7 +394,7 @@ impl SimIdentity {
         // `DeviceStore::sibling_recognized`: a record, or (on a joined
         // device, not the owner's) the owner's roster.
         let recognized = recorded || (!f.is_primary(&self.node) && f.lists(&cert.device_pub));
-        crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized }
+        crate::recv::identity::ExposeRecord { principal_kind, stored: true, deadline, recognized }
     }
 }
 
@@ -781,7 +782,7 @@ struct SimDaemon {
 impl RecvDaemon for SimDaemon {
     async fn warm_req(
         &mut self,
-        conn: &Conn,
+        conn: &mut Conn,
         muxes: &mut HashMap<String, Arc<crate::l2::Mux>>,
         tx: &mpsc::UnboundedSender<filament_transport::net::Ev>,
         req: Req,

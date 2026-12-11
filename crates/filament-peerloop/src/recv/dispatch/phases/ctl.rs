@@ -612,7 +612,7 @@ impl RecvLoop<'_> {
                 }
             }
             #[cfg(not(unix))]
-            ports.daemon.warm_req(&conn, &mut *l2_muxes, &tx, req).await;
+            ports.daemon.warm_req(&mut *conn, &mut *l2_muxes, &tx, req).await;
         }
     }
 
@@ -675,8 +675,30 @@ impl RecvLoop<'_> {
             if let ReqKind::FleetRendezvous { name } = req.kind.clone() {
                 broker_fleet_rendezvous(&conn, &fleet_verified, log.as_ref(), name, req).await;
             } else {
-                ports.daemon.warm_req(&conn, &mut *l2_muxes, &tx, req).await;
+                ports.daemon.warm_req(&mut *conn, &mut *l2_muxes, &tx, req).await;
             }
+        }
+        // Warm execs held for a proving link: re-drive each whose peer now
+        // resolves (the proving-to-proven transition), refuse each past its
+        // bound or with no proving candidate left. The handler re-resolves
+        // fresh, so a link that changed under the hold is never ridden on
+        // the waiter's say-so.
+        #[cfg(unix)]
+        if !conn.builds.pending_warm_execs.is_empty() {
+            let pending = std::mem::take(&mut conn.builds.pending_warm_execs);
+            let mut keep = Vec::new();
+            for w in pending {
+                if crate::conn::warm_link_for(conn, &w.peer).is_some() {
+                    ports.daemon.warm_req(&mut *conn, &mut *l2_muxes, &tx, w.req).await;
+                } else if filament_transport::clock::Instant::now() >= w.deadline
+                    || !crate::conn::proving_candidate(conn)
+                {
+                    w.req.reject("no warm path: no live link to that peer").await;
+                } else {
+                    keep.push(w);
+                }
+            }
+            conn.builds.pending_warm_execs = keep;
         }
         // Held events left waiting (a lost read's, say) get a read.
         start_held_read(&mut *held, &mut *read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices, &read_losses.held);

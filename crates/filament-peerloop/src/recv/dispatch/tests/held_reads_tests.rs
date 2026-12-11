@@ -708,7 +708,7 @@ async fn a_cut_after_a_proof_closes_the_proven_link_while_the_store_lane_is_stuc
         let _ = wait.await;
         StoreDone::CertAdopted
     });
-    let record = crate::recv::identity::ExposeRecord { principal_kind: PrincipalKind::Delegated { caps: Vec::new() }, deadline: 0, recognized: false };
+    let record = crate::recv::identity::ExposeRecord { principal_kind: PrincipalKind::Delegated { caps: Vec::new() }, stored: true, deadline: 0, recognized: false };
     let rec = record.clone();
     priority_lane.write("identity proof", move || StoreDone::IdentityExposed {
         pid: "lease".into(),
@@ -716,6 +716,7 @@ async fn a_cut_after_a_proof_closes_the_proven_link_while_the_store_lane_is_stuc
         cert: proof_cert(device),
         record: rec,
         fps: None,
+        prior: crate::recv::identity::PriorIdentity::none(),
     });
     // The cut (here, the roster write that removes the device) is queued
     // after the proof.

@@ -2476,6 +2476,7 @@ mod tests {
                 identity_cert_expires: Some(1000),
                 identity_proven_fps: None,
                 principal_kind: filament_cap::capability::PrincipalKind::OwnerDevice,
+                identity_confirmed: false,
                 host,
             },
         );

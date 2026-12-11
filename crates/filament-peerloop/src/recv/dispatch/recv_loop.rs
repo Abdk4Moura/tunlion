@@ -281,6 +281,11 @@ pub(super) struct RecvLoop<'a> {
     pub(super) pty_bindings: HashMap<String, HashMap<u32, String>>,
     pub(super) parked_opens: Vec<ParkedOpen>,
     pub(super) sender_exhausted: bool,
+    /// The readiness edge's publish half: published by the first pass that
+    /// answers a control request (never before the loop demonstrably
+    /// answers), so sd_notify, the ready marker and the detach ready pipe
+    /// all announce the same proven-serving moment.
+    pub(super) readiness: crate::driver::Readiness,
     pub(super) run: RunArgs<'a>,
     pub(super) claim: CodeClaim,
     pub(super) fleet: FleetLinks,
@@ -310,6 +315,23 @@ pub(super) enum Woke {
 }
 
 impl RecvLoop<'_> {
+    /// Publish the one readiness edge, once: sd_notify READY=1, the ready
+    /// marker and the detach ready pipe, all from this point -- the loop
+    /// answered a control request (or, with no control socket, turned its
+    /// first pass). A one-shot receive never publishes.
+    pub(super) fn publish_ready_edge(&mut self) {
+        if !self.run.daemon || self.readiness.is_published() {
+            return;
+        }
+        let readiness = self.readiness.clone();
+        let daemon = &mut self.ports.daemon;
+        readiness.publish(|| {
+            daemon.sdnotify_ready();
+            daemon.sdnotify_status("up - serving");
+            daemon.mark_daemon_ready();
+        });
+    }
+
     /// One pass of the receive loop: the phases in their order, then the
     /// event's handler. A phase that ends the pass early (the loop's old
     /// `continue`) or the receive (its old `return Ok(())`) says so with a
@@ -317,8 +339,10 @@ impl RecvLoop<'_> {
     pub(super) async fn pass(&mut self) -> Result<Step> {
         self.prelude().await?;
         let (woke, from_ready, ready_view) = self.wait().await?;
+        let mut answered_ctl = false;
         let ev = match woke {
             Woke::Ctl(req) => {
+                answered_ctl = req.is_some();
                 self.ctl_request(req).await;
                 None
             }
@@ -327,6 +351,11 @@ impl RecvLoop<'_> {
         let (ev, ready_view) = self.admit_event(ev, from_ready, ready_view);
         self.store_lane().await?;
         self.ctl_ready().await;
+        // The ready edge, part one: this pass answered a control request
+        // (handled inline above, or served from its store read here).
+        if answered_ctl {
+            self.publish_ready_edge();
+        }
         self.parked_opens().await;
         self.session_tick().await?;
         self.signaling_heal(&ev).await;
@@ -335,6 +364,12 @@ impl RecvLoop<'_> {
         self.stall_watch().await;
         self.upgrade_prober().await;
         step!(self.exit_checks().await?);
+        // The ready edge, part two: the loop has turned a full pass (wait,
+        // lanes, upkeep). Publishing is once-only, so every launch mode
+        // reaches the edge here at the latest -- and a following `up` is
+        // answered by this demonstrably cycling loop, never raced against
+        // a daemon that has not started turning yet.
+        self.publish_ready_edge();
         let Some((ev, event_source)) = ev else { return Ok(Step::NextPass) };
         self.fleet_gates().await?;
         self.handle(ev, event_source, ready_view).await

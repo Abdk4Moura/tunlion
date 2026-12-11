@@ -191,7 +191,7 @@ impl RecvLoop<'_> {
                     }
                 }
                 StoreDone::CertAdopted => {}
-                StoreDone::IdentityExposed { pid, nonce, cert, record, fps } => {
+                StoreDone::IdentityExposed { pid, nonce, cert, record, fps, prior } => {
                     exposing.remove(&pid);
                     // The proof answered the challenge held for this link
                     // when it was checked. A challenge re-issued since (a
@@ -199,15 +199,50 @@ impl RecvLoop<'_> {
                     // answer; a link that went has nothing to prove.
                     let held = nonce.is_some()
                         && identity_nonces.get(&pid).map(|(n, _, _)| *n) == nonce;
-                    if !held || conn.link(&pid).is_none() {
-                        log.debug(&format!(
-                            "  identity proof for {pid} not applied: the link or the challenge it answered changed while it was recorded"
-                        ));
-                    } else if let Some(why) =
-                        crate::recv::identity::proves_another_device(&conn, &pid, &cert)
-                    {
-                        log.say(&format!("l2: identity-expose dropped for {pid}: {why}"));
+                    // The proof was applied provisionally on the loop; any
+                    // failure below un-proves it exactly (grants included)
+                    // and refuses the warm requests waiting on it. The
+                    // recheck below decides against the pre-proof standing
+                    // (a sibling stays a sibling), which the provisional
+                    // fail-closed ceiling replaced, so restore just the
+                    // principal first.
+                    if let Some(l) = conn.link_mut(&pid) {
+                        l.principal_kind = prior.principal_kind.clone();
+                    }
+                    let failure = if !held || conn.link(&pid).is_none() {
+                        Some("the link or the challenge it answered changed while it was recorded".to_string())
+                    } else if !record.stored {
+                        Some("its durable identity record could not be written".to_string())
                     } else {
+                        crate::recv::identity::proves_another_device(&conn, &pid, &cert)
+                            .map(str::to_string)
+                    };
+                    if let Some(why) = failure {
+                        let shown_name = conn.link(&pid).and_then(|l| l.verified_name.clone());
+                        if let Some(l) = conn.link_mut(&pid) {
+                            if l.identity_device_pub == Some(cert.device_pub) && !l.identity_confirmed {
+                                prior.restore(l);
+                            }
+                        }
+                        log.say(&format!("l2: identity-expose for {pid} not confirmed: {why}"));
+                        #[cfg(unix)]
+                        {
+                            let mut names = vec![crate::petname::key_name(&cert.device_pub)];
+                            if let Some(n) = shown_name {
+                                names.push(n);
+                            }
+                            conn.reject_proof_waiters(&names).await;
+                        }
+                        #[cfg(not(unix))]
+                        let _ = shown_name;
+                    } else {
+                        // The confirmed principal is decided against the
+                        // link's pre-proof standing (a sibling stays a
+                        // sibling), which the provisional marking replaced
+                        // with the fail-closed ceiling.
+                        if let Some(l) = conn.link_mut(&pid) {
+                            l.principal_kind = prior.principal_kind.clone();
+                        }
                         crate::recv::identity::apply_identity_proof(
                             &mut *conn,
                             &pid,

@@ -409,7 +409,7 @@ impl RevocationReads for NoRevocationReads {
 pub trait RecvDaemon: Send + Sync {
     async fn warm_req(
         &mut self,
-        conn: &Conn,
+        conn: &mut Conn,
         muxes: &mut HashMap<String, Arc<Mux>>,
         tx: &mpsc::UnboundedSender<Ev>,
         req: crate::control::Req,
@@ -846,7 +846,7 @@ pub mod test_support {
     impl RecvDaemon for NoDaemon {
         async fn warm_req(
             &mut self,
-            _: &Conn,
+            _: &mut Conn,
             _: &mut HashMap<String, Arc<Mux>>,
             _: &mpsc::UnboundedSender<Ev>,
             _: crate::control::Req,

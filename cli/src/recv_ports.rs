@@ -659,7 +659,7 @@ impl RecvServers for CliRecv {
 impl RecvDaemon for CliRecv {
     async fn warm_req(
         &mut self,
-        conn: &Conn,
+        conn: &mut Conn,
         muxes: &mut HashMap<String, Arc<Mux>>,
         tx: &mpsc::UnboundedSender<Ev>,
         req: Req,
@@ -735,6 +735,8 @@ impl RecvDaemon for CliRecv {
         crate::fleet_support::fleet_share_root()
     }
     fn mark_daemon_ready(&mut self) {
+        // The same edge, for the detach parent blocked on its ready pipe.
+        crate::platform::ready_pipe::signal_ready();
         crate::file_io::mark_daemon_ready()
     }
     fn record_proxy(&self, bind: &str, port: u16) {
