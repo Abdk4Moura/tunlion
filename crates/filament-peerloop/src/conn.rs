@@ -1155,6 +1155,32 @@ impl Conn {
 /// exact authenticated LAN DEVICE reservation (routing only; the link stays
 /// untrusted and un-Proven).
 #[cfg_attr(not(unix), allow(dead_code))]
+/// How long after a link is established its identity proof counts as in
+/// flight: a proof lands within seconds (median 2 s); a link still unproven
+/// past this is not about to prove anything.
+pub const PROOF_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The miss a warm request gets while a live daemon link is still proving
+/// which device it is: the target may be behind it. A client may ask again
+/// for a short while (`exec`: up to 3 s) before falling back. It starts with
+/// `no warm path` so an older client takes it as a plain miss.
+pub const WARM_MISS_PROVING: &str = "no warm path: a live link is still proving its key";
+
+/// Is a live link to a device's daemon still proving which device it is? A
+/// link re-made after a network change is live seconds before its identity
+/// proof lands, and until then it names no key, so a request by key misses
+/// it. Only a link established within `PROOF_IN_FLIGHT` counts. Pure over
+/// the links.
+pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
+    conn.links.values().any(|l| {
+        l.peer_daemon
+            && l.transport.as_ref().is_some_and(|t| t.is_alive())
+            && l.identity_state != filament_cap::capability::IdentityState::Resolved
+            && crate::access_gate::peer_device_key(l).is_none()
+            && l.established_at.is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT)
+    })
+}
+
 pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transport>)> {
     let devices = conn.store_devices();
     warm_link_for_in(conn, peer, &devices, &|name: &str| conn.store_record_revoked(name))
