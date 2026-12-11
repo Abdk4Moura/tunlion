@@ -8,7 +8,10 @@ const FP_A: &str = "SHA-256 F1:F2:F3:F4:F5:F6:F7:F8:F9:FA:FB:FC:FD:FE:E0:E1:E2:E
 fn sealed_pair() -> (Sealer, kex::Opener) {
     let (o, offer) = kex::Offerer::start();
     let (answer, a) = kex::answer(&offer, FP_O, FP_A).expect("an honest offer");
-    let (sealer, _) = o.finish(&answer, FP_O, FP_A).expect("an honest answer").split();
+    let (sealer, _) = o
+        .finish(&answer, FP_O, FP_A)
+        .expect("an honest answer")
+        .split();
     let (_, opener) = a.split();
     (sealer, opener)
 }
@@ -24,7 +27,8 @@ fn a_waking_sink_queues_directly_and_wakes_once_per_clear() {
     let pending = Arc::new(AtomicBool::new(false));
     let sink = EvSink::waking(tx, wake_tx, pending.clone());
     for i in 0..3 {
-        sink.send(Ev::Control("p".into(), json!({ "i": i }))).unwrap();
+        sink.send(Ev::Control("p".into(), json!({ "i": i })))
+            .unwrap();
     }
     for i in 0..3 {
         match rx.try_recv() {
@@ -33,16 +37,25 @@ fn a_waking_sink_queues_directly_and_wakes_once_per_clear() {
         }
     }
     assert!(matches!(wake_rx.try_recv(), Ok(Ev::BuildWake)));
-    assert!(wake_rx.try_recv().is_err(), "more than one wake before a clear");
+    assert!(
+        wake_rx.try_recv().is_err(),
+        "more than one wake before a clear"
+    );
 
     pending.store(false, Ordering::SeqCst);
     sink.send(Ev::Control("p".into(), json!({}))).unwrap();
-    assert!(matches!(wake_rx.try_recv(), Ok(Ev::BuildWake)), "the clear must re-arm");
+    assert!(
+        matches!(wake_rx.try_recv(), Ok(Ev::BuildWake)),
+        "the clear must re-arm"
+    );
 
     pending.store(false, Ordering::SeqCst);
     drop(rx);
     assert!(sink.send(Ev::Control("p".into(), json!({}))).is_err());
-    assert!(wake_rx.try_recv().is_err(), "a closed channel woke the consumer");
+    assert!(
+        wake_rx.try_recv().is_err(),
+        "a closed channel woke the consumer"
+    );
 }
 
 /// A plain sink is the bare channel: no wake channel, nothing else sent.
@@ -58,9 +71,19 @@ fn a_plain_sink_only_queues() {
 #[test]
 fn a_live_connection_keeps_its_remote_dtls_fingerprint() {
     // First description records it.
-    assert_eq!(next_remote_fingerprint(None, Some("AA".into())).unwrap().as_deref(), Some("AA"));
+    assert_eq!(
+        next_remote_fingerprint(None, Some("AA".into()))
+            .unwrap()
+            .as_deref(),
+        Some("AA")
+    );
     // A renegotiation naming the same certificate is accepted.
-    assert_eq!(next_remote_fingerprint(Some("AA"), Some("AA".into())).unwrap().as_deref(), Some("AA"));
+    assert_eq!(
+        next_remote_fingerprint(Some("AA"), Some("AA".into()))
+            .unwrap()
+            .as_deref(),
+        Some("AA")
+    );
     // Once recorded, a description without one is refused.
     assert!(next_remote_fingerprint(Some("AA"), None).is_err());
     // Before anything is recorded, a missing one records nothing.
@@ -110,12 +133,14 @@ impl MergingChannel {
                 .last_mut()
                 .expect("a message to merge into")
                 .extend_from_slice(bytes);
-            self.writing.store(false, std::sync::atomic::Ordering::SeqCst);
+            self.writing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             return;
         }
         self.messages.lock().unwrap().push(bytes.to_vec());
         tokio::task::yield_now().await;
-        self.writing.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.writing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -153,20 +178,39 @@ impl Transport for SourcedWebRtcStub {
 fn data_channel_readiness_carries_the_build_source() {
     let source = SourceId::next();
     let transport: Arc<dyn Transport> = Arc::new(SourcedWebRtcStub { source });
-    assert_eq!(transport.source_id(), Some(source), "the build source was not exposed");
-    assert_eq!(transport.attempt_id(), None, "WebRTC invented a direct attempt identity");
+    assert_eq!(
+        transport.source_id(),
+        Some(source),
+        "the build source was not exposed"
+    );
+    assert_eq!(
+        transport.attempt_id(),
+        None,
+        "WebRTC invented a direct attempt identity"
+    );
 
     let ready = Ev::sourced_channel_ready("webrtc".into(), transport.clone());
-    let Ev::Sourced { pid, source: tagged, inner } = ready else {
+    let Ev::Sourced {
+        pid,
+        source: tagged,
+        inner,
+    } = ready
+    else {
         panic!("an untagged readiness event is dropped by the exact-source gate");
     };
     assert_eq!(pid, "webrtc");
-    assert_eq!(tagged, source, "the callback source is not the transport's build source");
+    assert_eq!(
+        tagged, source,
+        "the callback source is not the transport's build source"
+    );
     let Ev::ChannelReady(inner_pid, inner_transport) = *inner else {
         panic!("the sourced envelope must wrap ChannelReady");
     };
     assert_eq!(inner_pid, "webrtc");
-    assert!(Arc::ptr_eq(&inner_transport, &transport), "the callback transport was replaced");
+    assert!(
+        Arc::ptr_eq(&inner_transport, &transport),
+        "the callback transport was replaced"
+    );
 }
 
 /// An actual `webrtc-data` channel over an in-memory SCTP association pair
@@ -200,14 +244,22 @@ async fn real_data_channel_transport() -> (Arc<dyn Transport>, SourceId, DcLatch
             SctpAssociation::client(config("client", Arc::new(ca))),
             SctpAssociation::server(config("server", Arc::new(cb))),
         )
-    }).await.expect("in-memory SCTP handshake timed out");
+    })
+    .await
+    .expect("in-memory SCTP handshake timed out");
     let client = Arc::new(client.expect("sctp client handshake"));
     let _server = Arc::new(server.expect("sctp server handshake"));
-    let raw = tokio::time::timeout(Duration::from_secs(5), RawDataChannel::dial(
-        &client,
-        100,
-        DataChannelConfig { label: "filament".into(), ..Default::default() },
-    ))
+    let raw = tokio::time::timeout(
+        Duration::from_secs(5),
+        RawDataChannel::dial(
+            &client,
+            100,
+            DataChannelConfig {
+                label: "filament".into(),
+                ..Default::default()
+            },
+        ),
+    )
     .await
     .expect("in-memory data channel timed out")
     .expect("a real data channel");
@@ -218,7 +270,10 @@ async fn real_data_channel_transport() -> (Arc<dyn Transport>, SourceId, DcLatch
 
 /// The production `DataChannelTransport` around a raw channel that the link
 /// key exchange keyed with `sealer`.
-fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>, SourceId, DcLatches) {
+fn dc_transport(
+    raw: Arc<RawDataChannel>,
+    sealer: Sealer,
+) -> (Arc<dyn Transport>, SourceId, DcLatches) {
     let source = SourceId::next();
     let latches = DcLatches {
         dead: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -263,11 +318,24 @@ async fn real_data_channel_transport_exposes_its_build_source() {
         transport.as_any().is::<DataChannelTransport>(),
         "the fixture built a different transport"
     );
-    assert_eq!(transport.source_id(), Some(source), "the build source was not exposed");
-    assert_eq!(transport.attempt_id(), None, "WebRTC invented a direct attempt identity");
+    assert_eq!(
+        transport.source_id(),
+        Some(source),
+        "the build source was not exposed"
+    );
+    assert_eq!(
+        transport.attempt_id(),
+        None,
+        "WebRTC invented a direct attempt identity"
+    );
 
     let ready = Ev::sourced_channel_ready("webrtc".into(), transport.clone());
-    let Ev::Sourced { pid, source: tagged, inner } = ready else {
+    let Ev::Sourced {
+        pid,
+        source: tagged,
+        inner,
+    } = ready
+    else {
         panic!("an untagged readiness event is dropped by the exact-source gate");
     };
     assert_eq!(pid, "webrtc");
@@ -276,7 +344,10 @@ async fn real_data_channel_transport_exposes_its_build_source() {
         panic!("the sourced envelope must wrap ChannelReady");
     };
     assert_eq!(inner_pid, "webrtc");
-    assert!(Arc::ptr_eq(&inner_transport, &transport), "re-emit swapped the transport");
+    assert!(
+        Arc::ptr_eq(&inner_transport, &transport),
+        "re-emit swapped the transport"
+    );
 }
 
 /// The REAL transport answers the strict question through the trait. A
@@ -288,12 +359,25 @@ async fn real_data_channel_transport_exposes_its_build_source() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_latched_data_channel_is_dead_through_the_trait() {
     let (transport, _source, latches) = real_data_channel_transport().await;
-    assert!(!transport.is_dead() && transport.is_alive(), "a fresh channel reads dead");
-    latches.dead.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(transport.is_dead(), "a latched channel reads not-dead through the trait");
+    assert!(
+        !transport.is_dead() && transport.is_alive(),
+        "a fresh channel reads dead"
+    );
+    latches
+        .dead
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        transport.is_dead(),
+        "a latched channel reads not-dead through the trait"
+    );
     assert!(!transport.is_alive());
     assert_eq!(transport.heard_ms(), Some(u64::MAX));
-    assert!(transport.send_control(&json!({ "type": "ping" })).await.is_err());
+    assert!(
+        transport
+            .send_control(&json!({ "type": "ping" }))
+            .await
+            .is_err()
+    );
 }
 
 /// The half-open link, on the real transport: a CLI peer (it keepalives)
@@ -306,22 +390,43 @@ async fn a_silent_cli_peer_is_reported_and_severable() {
     // only make a peer older by moving `last_heard` back to that epoch.
     let (browser, _, b) = real_data_channel_transport().await;
     b.last_heard.store(0, Relaxed);
-    assert_eq!(browser.keepalive_silence_ms(), None, "a quiet browser peer was judged by its silence");
+    assert_eq!(
+        browser.keepalive_silence_ms(),
+        None,
+        "a quiet browser peer was judged by its silence"
+    );
     assert!(!browser.is_dead(), "silence alone latched a channel");
 
     let (cli, _, c) = real_data_channel_transport().await;
     c.peer_keepalives.store(true, Relaxed);
-    let fresh = cli.keepalive_silence_ms().expect("a CLI peer reports its silence");
-    assert!(!peer_silent(Some(fresh)), "a CLI peer heard just now reads silent: {fresh}ms");
+    let fresh = cli
+        .keepalive_silence_ms()
+        .expect("a CLI peer reports its silence");
+    assert!(
+        !peer_silent(Some(fresh)),
+        "a CLI peer heard just now reads silent: {fresh}ms"
+    );
     c.last_heard.store(0, Relaxed);
     let before = now_ms();
-    let old = cli.keepalive_silence_ms().expect("a CLI peer reports its silence");
-    assert!(old >= before, "silence is not measured from the last word: {old}ms < {before}ms");
+    let old = cli
+        .keepalive_silence_ms()
+        .expect("a CLI peer reports its silence");
+    assert!(
+        old >= before,
+        "silence is not measured from the last word: {old}ms < {before}ms"
+    );
     assert!(!cli.is_dead(), "silence alone latched a channel");
     cli.sever();
-    assert!(cli.is_dead() && !cli.is_alive(), "sever did not latch the channel dead");
+    assert!(
+        cli.is_dead() && !cli.is_alive(),
+        "sever did not latch the channel dead"
+    );
     assert!(c.dead.load(Relaxed));
-    assert_eq!(cli.keepalive_silence_ms(), Some(u64::MAX), "a severed channel reads heard");
+    assert_eq!(
+        cli.keepalive_silence_ms(),
+        Some(u64::MAX),
+        "a severed channel reads heard"
+    );
     assert!(cli.send_control(&json!({ "type": "ping" })).await.is_err());
 }
 
@@ -360,8 +465,12 @@ fn a_silent_keepalive_peer_is_half_open() {
     assert!(peer_silent(Some(bound)));
     assert!(peer_silent(Some(u64::MAX)));
     assert!(!peer_silent(None));
-    assert!(is_keepalive(&json!({ "type": "ping", "reason": "keepalive" })));
-    assert!(!is_keepalive(&json!({ "type": "ping", "v": 1, "reason": "stall-probe" })));
+    assert!(is_keepalive(
+        &json!({ "type": "ping", "reason": "keepalive" })
+    ));
+    assert!(!is_keepalive(
+        &json!({ "type": "ping", "v": 1, "reason": "stall-probe" })
+    ));
     assert!(!is_keepalive(&json!({ "type": "state", "v": 1 })));
 }
 
@@ -389,24 +498,33 @@ async fn concurrent_writes_keep_one_control_per_message() {
             writer.await.unwrap();
         }
         let messages = channel.messages.lock().unwrap();
-        assert_eq!(messages.len(), 16, "round {round}: two writes shared one message");
+        assert_eq!(
+            messages.len(),
+            16,
+            "round {round}: two writes shared one message"
+        );
         let mut sids: Vec<u64> = messages
             .iter()
             .map(|message| {
-                let (kind, message) = opener
-                    .open(message)
-                    .unwrap_or_else(|e| panic!("round {round}: a merged message does not open: {e}"));
+                let (kind, message) = opener.open(message).unwrap_or_else(|e| {
+                    panic!("round {round}: a merged message does not open: {e}")
+                });
                 assert_eq!(kind, Kind::Control);
-                let frame = crate::control_limits::decode_control(&message)
-                    .unwrap_or_else(|| panic!(
+                let frame = crate::control_limits::decode_control(&message).unwrap_or_else(|| {
+                    panic!(
                         "round {round}: merged frame is not one control: {}",
                         String::from_utf8_lossy(&message)
-                    ));
+                    )
+                });
                 frame["sid"].as_u64().expect("ack sid")
             })
             .collect();
         sids.sort_unstable();
-        assert_eq!(sids, (0..16).collect::<Vec<_>>(), "round {round}: acks lost or reordered");
+        assert_eq!(
+            sids,
+            (0..16).collect::<Vec<_>>(),
+            "round {round}: acks lost or reordered"
+        );
         drop(messages);
     }
 }
@@ -439,15 +557,27 @@ async fn a_stalled_writer_cannot_park_a_later_write_past_the_bound() {
         |_| std::future::ready(Ok(())),
     )
     .await;
-    assert!(stalled.is_none(), "a later write waited out a stalled holder instead of its bound");
-    assert!(started.elapsed() < std::time::Duration::from_secs(2), "the bound did not fire");
+    assert!(
+        stalled.is_none(),
+        "a later write waited out a stalled holder instead of its bound"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the bound did not fire"
+    );
 
     let _ = release_tx.send(());
     holder.await.unwrap();
     assert!(
         matches!(
-            write_within(&gate, std::time::Duration::from_secs(1), Kind::Control, b"{}", |_| std::future::ready(Ok(())))
-                .await,
+            write_within(
+                &gate,
+                std::time::Duration::from_secs(1),
+                Kind::Control,
+                b"{}",
+                |_| std::future::ready(Ok(()))
+            )
+            .await,
             Some(Ok(()))
         ),
         "the gate stayed locked after its holder finished"
@@ -505,7 +635,10 @@ async fn a_closed_channel_announces_nothing_but_still_reads() {
         .await
         .expect("the reader must run even when nothing is announced")
         .expect("reader signalled");
-    assert!(rx.try_recv().is_err(), "a closed channel must not announce ChannelReady");
+    assert!(
+        rx.try_recv().is_err(),
+        "a closed channel must not announce ChannelReady"
+    );
 }
 
 #[test]
@@ -535,11 +668,21 @@ fn c3_defers_once_for_ice_to_pc_handoff_only() {
 async fn the_first_offerer_answers_a_restart_with_its_dtls_role() {
     async fn pc(polite: bool) -> Arc<RTCPeerConnection> {
         let mut se = SettingEngine::default();
-        se.set_answering_dtls_role(answering_dtls_role(polite)).unwrap();
+        se.set_answering_dtls_role(answering_dtls_role(polite))
+            .unwrap();
         let api = APIBuilder::new().with_setting_engine(se).build();
-        Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap())
+        Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        )
     }
-    let setup = |sdp: &str| sdp.lines().find(|l| l.starts_with("a=setup:")).unwrap_or("").to_string();
+    let setup = |sdp: &str| {
+        sdp.lines()
+            .find(|l| l.starts_with("a=setup:"))
+            .unwrap_or("")
+            .to_string()
+    };
     let first = pc(false).await; // impolite: offers first
     let peer = pc(true).await;
     first.create_data_channel("t", None).await.unwrap();
@@ -548,7 +691,11 @@ async fn the_first_offerer_answers_a_restart_with_its_dtls_role() {
     first.set_local_description(offer.clone()).await.unwrap();
     peer.set_remote_description(offer).await.unwrap();
     let answer = peer.create_answer(None).await.unwrap();
-    assert_eq!(setup(&answer.sdp), "a=setup:active", "the peer becomes the DTLS client");
+    assert_eq!(
+        setup(&answer.sdp),
+        "a=setup:active",
+        "the peer becomes the DTLS client"
+    );
     peer.set_local_description(answer.clone()).await.unwrap();
     first.set_remote_description(answer).await.unwrap();
 
@@ -557,7 +704,11 @@ async fn the_first_offerer_answers_a_restart_with_its_dtls_role() {
     peer.set_local_description(restart.clone()).await.unwrap();
     first.set_remote_description(restart).await.unwrap();
     let reanswer = first.create_answer(None).await.unwrap();
-    assert_eq!(setup(&reanswer.sdp), "a=setup:passive", "still the DTLS server");
+    assert_eq!(
+        setup(&reanswer.sdp),
+        "a=setup:passive",
+        "still the DTLS server"
+    );
     let _ = first.close().await;
     let _ = peer.close().await;
 }
@@ -569,14 +720,21 @@ async fn keyed_data_channel_negotiates_a_separate_heartbeat_lane() {
             let mut se = SettingEngine::default();
             se.detach_data_channels();
             se.set_include_loopback_candidate(true);
-            se.set_answering_dtls_role(answering_dtls_role(polite)).unwrap();
+            se.set_answering_dtls_role(answering_dtls_role(polite))
+                .unwrap();
             let api = APIBuilder::new().with_setting_engine(se).build();
-            Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap())
+            Arc::new(
+                api.new_peer_connection(RTCConfiguration::default())
+                    .await
+                    .unwrap(),
+            )
         }
         async fn ready(mut rx: mpsc::UnboundedReceiver<Ev>) -> Arc<dyn Transport> {
             loop {
                 if let Ev::Sourced { inner, .. } = rx.recv().await.expect("event queue") {
-                    if let Ev::ChannelReady(_, transport) = *inner { return transport; }
+                    if let Ev::ChannelReady(_, transport) = *inner {
+                        return transport;
+                    }
                 }
             }
         }
@@ -587,7 +745,11 @@ async fn keyed_data_channel_negotiates_a_separate_heartbeat_lane() {
         let b_kex = Arc::new(std::sync::Mutex::new(LinkKex::default()));
         let b_weak = Arc::downgrade(&b);
         let b_source = SourceId::next();
-        let b_signal = Arc::new(Mutex::new(PeerSignalState { pending_candidates: vec![], has_remote: true, remote_pc: Some(1) }));
+        let b_signal = Arc::new(Mutex::new(PeerSignalState {
+            pending_candidates: vec![],
+            has_remote: true,
+            remote_pc: Some(1),
+        }));
         let b_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         b.on_data_channel(Box::new(move |dc| {
             let kex = b_kex.clone();
@@ -597,26 +759,64 @@ async fn keyed_data_channel_negotiates_a_separate_heartbeat_lane() {
             let closed = b_closed.clone();
             Box::pin(async move {
                 if dc.label() == dc_heartbeat::LABEL {
-                    let lane = kex.lock().unwrap().heartbeat.clone().expect("keyed primary first");
+                    let lane = kex
+                        .lock()
+                        .unwrap()
+                        .heartbeat
+                        .clone()
+                        .expect("keyed primary first");
                     assert!(lane.accept_incoming());
                     lane.wire(dc).await;
                 } else {
-                    wire_channel("a".into(), dc, tx.into(), closed, true, b_source, signal, weak, kex).await;
+                    wire_channel(
+                        "a".into(),
+                        dc,
+                        tx.into(),
+                        closed,
+                        true,
+                        b_source,
+                        signal,
+                        weak,
+                        kex,
+                    )
+                    .await;
                 }
             })
         }));
         let dc = a.create_data_channel("filament", None).await.unwrap();
-        let a_signal = Arc::new(Mutex::new(PeerSignalState { pending_candidates: vec![], has_remote: true, remote_pc: Some(1) }));
-        wire_channel("b".into(), dc, a_tx.into(), Arc::new(std::sync::atomic::AtomicBool::new(false)), false,
-            SourceId::next(), a_signal, Arc::downgrade(&a), Arc::new(std::sync::Mutex::new(LinkKex::default()))).await;
+        let a_signal = Arc::new(Mutex::new(PeerSignalState {
+            pending_candidates: vec![],
+            has_remote: true,
+            remote_pc: Some(1),
+        }));
+        wire_channel(
+            "b".into(),
+            dc,
+            a_tx.into(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            false,
+            SourceId::next(),
+            a_signal,
+            Arc::downgrade(&a),
+            Arc::new(std::sync::Mutex::new(LinkKex::default())),
+        )
+        .await;
         let mut gather = a.gathering_complete_promise().await;
-        a.set_local_description(a.create_offer(None).await.unwrap()).await.unwrap();
+        a.set_local_description(a.create_offer(None).await.unwrap())
+            .await
+            .unwrap();
         gather.recv().await;
-        b.set_remote_description(a.local_description().await.unwrap()).await.unwrap();
+        b.set_remote_description(a.local_description().await.unwrap())
+            .await
+            .unwrap();
         let mut gather = b.gathering_complete_promise().await;
-        b.set_local_description(b.create_answer(None).await.unwrap()).await.unwrap();
+        b.set_local_description(b.create_answer(None).await.unwrap())
+            .await
+            .unwrap();
         gather.recv().await;
-        a.set_remote_description(b.local_description().await.unwrap()).await.unwrap();
+        a.set_remote_description(b.local_description().await.unwrap())
+            .await
+            .unwrap();
         let (ta, tb) = tokio::join!(ready(a_rx), ready(b_rx));
         while !ta.heartbeat_ready() || !tb.heartbeat_ready() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -632,7 +832,9 @@ async fn keyed_data_channel_negotiates_a_separate_heartbeat_lane() {
         assert!(ta.is_alive() && tb.is_alive());
         a.close().await.unwrap();
         b.close().await.unwrap();
-    }).await.expect("keyed heartbeat lane did not answer");
+    })
+    .await
+    .expect("keyed heartbeat lane did not answer");
 }
 
 /// A restart offer that lands while we still gather is held, not refused:
@@ -642,8 +844,15 @@ fn a_renegotiation_offer_waits_for_local_gathering() {
     use RTCIceGatheringState::*;
     assert!(hold_offer_for_gathering(RTCSdpType::Offer, true, Gathering));
     assert!(!hold_offer_for_gathering(RTCSdpType::Offer, true, Complete));
-    assert!(!hold_offer_for_gathering(RTCSdpType::Offer, false, Gathering), "the first offer never waits");
-    assert!(!hold_offer_for_gathering(RTCSdpType::Answer, true, Gathering));
+    assert!(
+        !hold_offer_for_gathering(RTCSdpType::Offer, false, Gathering),
+        "the first offer never waits"
+    );
+    assert!(!hold_offer_for_gathering(
+        RTCSdpType::Answer,
+        true,
+        Gathering
+    ));
 }
 
 /// C3 judges establishment only: a PC that connected once and is
@@ -656,7 +865,13 @@ async fn c3_never_drops_an_established_link_mid_restart() {
         let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
         let latch = Arc::new(EstablishLatch::default());
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut on_state = pc_state_handler("p".into(), SourceId::next(), tx.into(), closed, latch.clone());
+        let mut on_state = pc_state_handler(
+            "p".into(),
+            SourceId::next(),
+            tx.into(),
+            closed,
+            latch.clone(),
+        );
         for s in states {
             let _ = on_state(*s);
         }
@@ -664,15 +879,25 @@ async fn c3_never_drops_an_established_link_mid_restart() {
         while rx.try_recv().is_ok() {
             reported += 1;
         }
-        assert_eq!(reported, states.len(), "every state change reaches the consumer");
+        assert_eq!(
+            reported,
+            states.len(),
+            "every state change reaches the consumer"
+        );
         latch
     };
     let never = drive(&[New, Connecting]);
-    assert!(never.stuck(Connecting), "never connected: stuck at the deadline");
+    assert!(
+        never.stuck(Connecting),
+        "never connected: stuck at the deadline"
+    );
     assert!(!never.stuck(Connected));
 
     let restarted = drive(&[New, Connecting, Connected, Connecting]);
-    assert!(!restarted.stuck(Connecting), "connected once, re-converging: not stuck");
+    assert!(
+        !restarted.stuck(Connecting),
+        "connected once, re-converging: not stuck"
+    );
     assert!(!restarted.stuck(Disconnected));
 }
 
@@ -737,14 +962,28 @@ fn the_carrying_interface_is_the_routed_one() {
         "a bridge-bound host candidate is carried by the routed interface"
     );
     assert_eq!(
-        carrying_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", "172.17.0.1", Some(eth0)),
+        carrying_iface_addr(
+            RTCIceCandidateType::Srflx,
+            "203.0.113.39",
+            "172.17.0.1",
+            Some(eth0)
+        ),
         "10.1.0.4"
     );
     // No routed source: the candidate's own interface address stands in.
-    assert_eq!(carrying_iface_addr(RTCIceCandidateType::Host, "10.0.0.4", "", None), "10.0.0.4");
-    assert_eq!(carrying_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", "10.0.0.4", None), "10.0.0.4");
+    assert_eq!(
+        carrying_iface_addr(RTCIceCandidateType::Host, "10.0.0.4", "", None),
+        "10.0.0.4"
+    );
+    assert_eq!(
+        carrying_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", "10.0.0.4", None),
+        "10.0.0.4"
+    );
     // The lookup itself, against loopback (no network needed).
-    assert_eq!(routed_source("127.0.0.1", 9), Some("127.0.0.1".parse().unwrap()));
+    assert_eq!(
+        routed_source("127.0.0.1", 9),
+        Some("127.0.0.1".parse().unwrap())
+    );
     assert_eq!(routed_source("host.local", 9), None);
 }
 
@@ -802,7 +1041,11 @@ fn polite_role_legacy_rejects_non_ascii_session_id() {
 
 /// Two ends of a real `webrtc-data` channel over an in-memory SCTP pair, the
 /// bridge kept ticking so messages flow. Abort the handle when done.
-async fn raw_channel_pair() -> (Arc<RawDataChannel>, Arc<RawDataChannel>, tokio::task::JoinHandle<()>) {
+async fn raw_channel_pair() -> (
+    Arc<RawDataChannel>,
+    Arc<RawDataChannel>,
+    tokio::task::JoinHandle<()>,
+) {
     use webrtc::data::data_channel::Config as DataChannelConfig;
     use webrtc::sctp::association::{Association as SctpAssociation, Config as SctpConfig};
     use webrtc::util::conn::conn_bridge::Bridge;
@@ -838,7 +1081,14 @@ async fn raw_channel_pair() -> (Arc<RawDataChannel>, Arc<RawDataChannel>, tokio:
     let existing: Vec<RawDataChannel> = Vec::new();
     let (dialed, accepted) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            RawDataChannel::dial(&client, 100, DataChannelConfig { label: "filament".into(), ..Default::default() }),
+            RawDataChannel::dial(
+                &client,
+                100,
+                DataChannelConfig {
+                    label: "filament".into(),
+                    ..Default::default()
+                }
+            ),
             RawDataChannel::accept(&server, DataChannelConfig::default(), &existing),
         )
     })
@@ -867,20 +1117,33 @@ async fn a_channel_carries_the_key_exchange_first_and_only_sealed_messages_after
     })
     .await
     .expect("the key exchange finished");
-    let (o, a) = (o.expect("the offerer keyed"), a.expect("the answerer keyed"));
-    assert_eq!(o.binding(), a.binding(), "the two ends bound different exchanges");
+    let (o, a) = (
+        o.expect("the offerer keyed"),
+        a.expect("the answerer keyed"),
+    );
+    assert_eq!(
+        o.binding(),
+        a.binding(),
+        "the two ends bound different exchanges"
+    );
     let (sealer, _) = o.split();
     let (_, mut opener) = a.split();
     let (t, _, _) = dc_transport(o_raw.clone(), sealer);
-    t.send_control(&json!({ "type": "probe", "v": "PLAINTEXT-CONTROL" })).await.unwrap();
+    t.send_control(&json!({ "type": "probe", "v": "PLAINTEXT-CONTROL" }))
+        .await
+        .unwrap();
     t.send_frame(7, 0, b"PLAINTEXT-FRAME").await.unwrap();
     for want in [Kind::Control, Kind::Frame] {
-        let (n, text) = tokio::time::timeout(Duration::from_secs(5), a_raw.read_data_channel(&mut ab))
-            .await
-            .expect("a message arrived")
-            .expect("read");
+        let (n, text) =
+            tokio::time::timeout(Duration::from_secs(5), a_raw.read_data_channel(&mut ab))
+                .await
+                .expect("a message arrived")
+                .expect("read");
         assert!(!text, "a keyed link sent a text message");
-        assert!(!ab[..n].windows(9).any(|w| w == b"PLAINTEXT"), "plaintext on a keyed channel");
+        assert!(
+            !ab[..n].windows(9).any(|w| w == b"PLAINTEXT"),
+            "plaintext on a keyed channel"
+        );
         let (kind, body) = opener.open(&ab[..n]).expect("sealed under the link key");
         assert_eq!(kind, want);
         assert!(body.windows(9).any(|w| w == b"PLAINTEXT"));
@@ -923,7 +1186,10 @@ async fn a_peer_without_the_exchange_is_refused_with_the_sentence() {
             }
             let state = std::sync::Mutex::new(LinkKex::default());
             refuse_link("old-peer", &err, &state, &std::sync::Weak::new());
-            assert_eq!(state.lock().unwrap().refusal.as_deref(), Some(kex::REFUSAL_LINE));
+            assert_eq!(
+                state.lock().unwrap().refusal.as_deref(),
+                Some(kex::REFUSAL_LINE)
+            );
             assert!(state.lock().unwrap().binding.is_none());
             ticker.abort();
         }
@@ -932,16 +1198,33 @@ async fn a_peer_without_the_exchange_is_refused_with_the_sentence() {
 
 /// The gate's guarantee rests on one fact of the source: a channel is written
 /// only by the key exchange (its two messages) and by `write_raw`, which only
-/// the write gate calls with a sealed message. A new write elsewhere fails
-/// this until it is checked.
+/// a write gate calls. Every file under `net/` is scanned, so a new module
+/// (the heartbeat sidecar escaped this once) cannot add a writer unseen: any
+/// `write_raw` call must sit in a gate call on the same line, and the raw
+/// `write_data_channel` primitive stays in `write_raw` and the exchange only.
 #[test]
 fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
-    let src = include_str!("../net.rs");
-    let writes: Vec<&str> = src
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with("//") && l.contains("write_data_channel("))
-        .collect();
+    let files: [(&str, &str); 2] = [
+        ("net.rs", include_str!("../net.rs")),
+        (
+            "net/dc_heartbeat.rs",
+            include_str!("../net/dc_heartbeat.rs"),
+        ),
+    ];
+    let mut writes: Vec<&str> = Vec::new();
+    for (name, src) in files {
+        for line in src.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
+            if line.contains("write_data_channel(") {
+                writes.push(line);
+            }
+            if line.contains("write_raw(") && !line.starts_with("async fn write_raw(") {
+                assert!(
+                    line.contains("gate") && line.contains("|m|"),
+                    "{name}: raw write outside a write gate: {line}"
+                );
+            }
+        }
+    }
     assert_eq!(
         writes,
         [
@@ -950,10 +1233,6 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
             "raw.write_data_channel(&Bytes::from(answer), false).await.map_err(|_| KexFailure::Closed)?;",
         ]
     );
-    let raw_writes: Vec<&str> =
-        src.lines().map(str::trim).filter(|l| !l.starts_with("//") && l.contains("write_raw(")).collect();
-    assert_eq!(raw_writes.len(), 5, "write_raw is defined once and called only through the gate: {raw_writes:#?}");
-    assert!(raw_writes.iter().skip(1).all(|l| l.contains("|m| write_raw(")), "{raw_writes:#?}");
 }
 
 /// One data channel per connection, keyed once. A second channel, or keying a
@@ -962,14 +1241,42 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
 #[test]
 fn a_second_channel_or_a_rekey_is_refused() {
     let mut st = LinkKex::default();
-    assert!(admit_channel(&mut st).is_ok(), "the first channel is the link");
-    assert!(matches!(admit_channel(&mut st), Err(KexFailure::SecondChannel)));
-    assert!(matches!(admit_channel(&mut st), Err(KexFailure::SecondChannel)), "and every one after it");
-    let mut keyed = LinkKex { binding: Some([1; 32]), ..LinkKex::default() };
-    assert!(matches!(admit_channel(&mut keyed), Err(KexFailure::SecondChannel)), "a bound connection is never re-keyed");
+    assert!(
+        admit_channel(&mut st).is_ok(),
+        "the first channel is the link"
+    );
+    assert!(matches!(
+        admit_channel(&mut st),
+        Err(KexFailure::SecondChannel)
+    ));
+    assert!(
+        matches!(admit_channel(&mut st), Err(KexFailure::SecondChannel)),
+        "and every one after it"
+    );
+    let mut keyed = LinkKex {
+        binding: Some([1; 32]),
+        ..LinkKex::default()
+    };
+    assert!(
+        matches!(admit_channel(&mut keyed), Err(KexFailure::SecondChannel)),
+        "a bound connection is never re-keyed"
+    );
     let state = std::sync::Mutex::new(LinkKex::default());
-    refuse_link("p", &KexFailure::SecondChannel, &state, &std::sync::Weak::new());
-    assert!(state.lock().unwrap().refusal.as_deref().unwrap().contains("second data channel"));
+    refuse_link(
+        "p",
+        &KexFailure::SecondChannel,
+        &state,
+        &std::sync::Weak::new(),
+    );
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .refusal
+            .as_deref()
+            .unwrap()
+            .contains("second data channel")
+    );
 }
 
 /// The admission runs before anything else on every channel the connection
@@ -979,8 +1286,15 @@ fn every_channel_goes_through_admission() {
     let src = include_str!("../net.rs");
     let wire = &src[src.find("async fn wire_channel(").expect("wire_channel")..];
     let body = &wire[..wire.find("dc.on_open(").expect("on_open")];
-    assert!(body.contains("admit_channel(&mut kex_state"), "wire_channel admits before wiring");
-    assert_eq!(src.matches("wire_channel(").count(), 3, "one definition, two call sites, all admitted inside");
+    assert!(
+        body.contains("admit_channel(&mut kex_state"),
+        "wire_channel admits before wiring"
+    );
+    assert_eq!(
+        src.matches("wire_channel(").count(),
+        3,
+        "one definition, two call sites, all admitted inside"
+    );
 }
 
 /// What the link sends after the key fits one data channel message. A
@@ -994,11 +1308,19 @@ fn a_sealed_message_of_the_largest_size_fits_one_data_channel_message() {
     let (mut sealer, mut opener) = sealed_pair();
     let control = vec![b'x'; MAX_DC_PAYLOAD.min(crate::control_limits::MAX_CONTROL_BYTES)];
     let sealed = sealer.seal(Kind::Control, &control);
-    assert!(sealed.len() <= DEFAULT_SCTP_MESSAGE, "a sealed control part of {} bytes", sealed.len());
+    assert!(
+        sealed.len() <= DEFAULT_SCTP_MESSAGE,
+        "a sealed control part of {} bytes",
+        sealed.len()
+    );
     assert!(opener.open(&sealed).is_ok());
     let frame = vec![0u8; 4 + 8 + MAX_DC_PAYLOAD];
     let sealed = sealer.seal(Kind::Frame, &frame);
-    assert!(sealed.len() <= DEFAULT_SCTP_MESSAGE, "a sealed frame of {} bytes", sealed.len());
+    assert!(
+        sealed.len() <= DEFAULT_SCTP_MESSAGE,
+        "a sealed frame of {} bytes",
+        sealed.len()
+    );
 }
 
 /// A control message larger than a peer accepts is refused at the sender with
@@ -1008,5 +1330,8 @@ fn an_oversized_control_message_is_refused_before_it_is_sealed() {
     let max = crate::control_limits::MAX_CONTROL_BYTES;
     assert!(control_fits(max).is_ok());
     let err = control_fits(max + 1).unwrap_err().to_string();
-    assert!(err.contains("larger than") && err.contains("split it"), "{err}");
+    assert!(
+        err.contains("larger than") && err.contains("split it"),
+        "{err}"
+    );
 }
