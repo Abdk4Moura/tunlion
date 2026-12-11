@@ -217,8 +217,8 @@ class SocketIOSignaling extends Emitter {
     this.socket.emit('pair-create', { nameplate, v: 2 })
   }
   // The claimer splits the typed code CLIENT-SIDE and sends ONLY the nameplate.
-  pairClaimV2(nameplate) {
-    this.socket.emit('pair-claim', { nameplate, v: 2 })
+  pairClaimV2(nameplate, id) {
+    this.socket.emit('pair-claim', { nameplate, v: 2, id, token: this.token, gen: this.gen })
   }
   // C12: raise known-device presence channels (sha256 meeting points; the
   // server never sees a secret). Idempotent; safe to re-send on reconnect.
