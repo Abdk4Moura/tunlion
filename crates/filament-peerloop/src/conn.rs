@@ -2641,9 +2641,7 @@ impl Conn {
                                 crate::link_manager::liveness::Liveness::Suspect
                                     | crate::link_manager::liveness::Liveness::Down
                             ),
-                        held: l.verified_name.is_some()
-                            && l.peer_daemon
-                            && self.link_carries(pid)
+                        held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid)
                             && !matches!(
                                 self.link_liveness(pid),
                                 crate::link_manager::liveness::Liveness::Suspect
