@@ -106,7 +106,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
             if name.is_empty() {
                 return None;
             }
-            let label = safe_text(&name);
+            let label = tunlion_desktop_common::plain_keys(&safe_text(&name));
             let removed = hidden_chars(&name);
             let label = if label.is_empty() { "(unnamed)".to_string() } else { label };
             let mut cap_ends: Vec<(String, u64)> =
@@ -2047,6 +2047,57 @@ mod tests {
         let caps = vec!["transfer".to_string(), "shell".to_string()];
         assert_eq!(ending_what(Some("shell"), &caps), "shell", "only shell ends");
         assert_eq!(ending_what(None, &caps), "files, shell");
+    }
+
+    /// Words the window draws from the CLI's real output must never carry a
+    /// raw key (16 or more hex digits in a row), a Unix timestamp, or an em
+    /// dash.
+    fn plain_of(what: &str, s: &str) {
+        let hex = s.as_bytes().split(|b| !b.is_ascii_hexdigit()).any(|r| r.len() >= 16);
+        let stamp = s.as_bytes().split(|b| !b.is_ascii_digit()).any(|r| r.len() == 10 && r[0] == b'1');
+        assert!(!hex && !stamp && !s.contains('\u{2014}'), "{what} shows a raw key, timestamp or em dash: {s:?}");
+    }
+
+    /// The real recordings of an owner with a Temporary key member and a
+    /// key member asking to be one of your devices (scripts/
+    /// record-cli-contract.sh).
+    #[test]
+    fn the_real_owner_output_reads_in_plain_words() {
+        let get = |n: &str| -> Value {
+            let p = format!("{}/fixtures/real/{n}.json", env!("CARGO_MANIFEST_DIR"));
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p}: {e}"))).unwrap()
+        };
+        let now = 1_796_965_000;
+        let devs = devices(&get("devices"));
+        assert_eq!(devs.len(), 2, "both key members read");
+        assert!(devs.iter().all(is_key_member), "a key member is not listed as one of your devices");
+        let sb = sidebar(&devs, "", now);
+        for r in sb.own.iter().chain(&sb.own_off).chain(&sb.temp) {
+            plain_of("a sidebar row", &format!("{} | {} | {} | {}", r.name, r.right, r.spoken, r.line));
+        }
+        for g in key_groups(&devs) {
+            plain_of("a key group", &format!("{} | {}", g.label(), g.detail()));
+        }
+        for d in &devs {
+            plain_of("a device name", &d.shown());
+            plain_of("a status line", &status_line(d, now));
+            plain_of("a short status", &short_status(d, now));
+            for (k, v) in facts(d, "ci", now).iter().chain(&glance(d, None, now)).chain(&addresses(d)) {
+                if !["Address", "Mesh", "Name on your mesh"].contains(&k.as_str()) {
+                    plain_of(&format!("the fact {k}"), v);
+                }
+            }
+        }
+        let asks = crate::bridge::join_ask::rows(&get("requests"));
+        assert_eq!(asks.len(), 1, "the pending join ask reads");
+        plain_of("the join ask", &format!("{} | {} | {}", asks[0].title, asks[0].detail, asks[0].label));
+        let grants = tunlion_desktop_common::grants::parse(&get("grants")).expect("grants read");
+        for g in &grants {
+            plain_of("a grant", &g.summary);
+        }
+        let keys = get("join-keys");
+        let f = fleet(None, Some(&get("pending")), Some(&keys), "this-host");
+        plain_of("the fleet", &format!("{:?}", f));
     }
 
     /// The real `tunlion set --json` of a fresh install (names and paths
