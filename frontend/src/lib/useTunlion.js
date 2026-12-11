@@ -10,7 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createSignaling } from './signaling.js'
 import { signalGate, claimOnce, waitForSignal, pairTimeoutReason, signalUnavailable, shareEarlyCreate, createKey } from './signalReady.js'
 import { createSession } from './session.js'
-import { PeerLink, politeRole, legacyPoliteRole } from './webrtc.js'
+import { PeerLink, politeRole, PendingLinks } from './webrtc.js'
 import { api } from './api.js'
 import { tel, telPeer, installTel, flush as telFlush } from './tel.js'
 import * as linkdiag from './linkdiag.js'
@@ -111,6 +111,7 @@ export function useTunlion() {
   // stale). Set everywhere setConnected is.
   const connectedRef = useRef(false)
   const linksRef = useRef(new Map()) // peerId -> PeerLink
+  const pendingLinksRef = useRef(new PendingLinks()) // peers awaiting role-election identity
   const transferOwner = useRef(new Map()) // transferId -> peerId
   const cfgRef = useRef(null)
   const cfgTimerRef = useRef(null)
@@ -467,20 +468,22 @@ export function useTunlion() {
           }
         }
       }
-      // Phase 1: tolerate peers without a UID while measuring the legacy path.
-      // Phase 2 removes this branch once stale records and old clients are gone.
-      const roleArgs = { myUid: uidRef.current, peerUid: uid, myId: myIdRef.current, peerId: id }
+      // Role election needs the peer uid and our sid. Until both are known,
+      // retain the pending entry (known-peer identity is already in
+      // expectedSecretRef) and create nothing: a guessed role can stall or
+      // glare. The welcome flush releases entries once our sid is known.
+      if (!uid || !myIdRef.current) {
+        pendingLinksRef.current.defer(id, { name: name || 'device', uid: uid || null, relayOnly: !!relayOnly })
+        return null
+      }
+      pendingLinksRef.current.drop(id)
       let polite
       try {
-        // `known-peer` can precede welcome on a relay reconnect, leaving
-        // myIdRef null briefly. Handle that explicitly instead of letting
-        // politeRole throw into an unhandled promise rejection.
-        polite = (uid == null || myIdRef.current == null)
-          ? legacyPoliteRole(roleArgs)
-          : politeRole(roleArgs)
+        polite = politeRole({ myUid: uidRef.current, peerUid: uid, myId: myIdRef.current, peerId: id })
       } catch (err) {
-        log.warn('politeness identity missing; deferring role election', id.slice(-6), err)
-        polite = true
+        log.warn('politeness identity invalid; deferring role election', id.slice(-6), err)
+        pendingLinksRef.current.defer(id, { name: name || 'device', uid, relayOnly: !!relayOnly })
+        return null
       }
       addPeer({ id, name, uid: uid || null, color: colorFor(id), status: 'connecting', route: null, lastSeen: 'now' })
       const link = new PeerLink({
@@ -857,6 +860,12 @@ export function useTunlion() {
         // and an away hint given before it is sent.
         if (gateRef.current.opened(sig) && awayWantedRef.current) sig.away?.(true)
         existing.forEach((p) => makeLink({ id: p.id, name: p.name, uid: p.uid }))
+        // Our sid is known now: release peers deferred for role election.
+        for (const p of pendingLinksRef.current.ready(myIdRef.current)) {
+          makeLink(p)
+          const dev = expectedSecretRef.current.get(p.id)
+          if (dev) updatePeer(p.id, { known: dev.name, knownId: dev.id, oneSided: false })
+        }
         subscribeKnown() // re-introduce any known device the wipe-era logic lost
       })
       sig.on('peer-joined', ({ id, name, uid }) => {
@@ -899,6 +908,7 @@ export function useTunlion() {
           tel('pake-peer-left-grace', { peer: id.slice(-6) })
         }
         provenRef.current.delete(id)
+        pendingLinksRef.current.drop(id)
         linksRef.current.get(id)?.close()
         linksRef.current.delete(id)
         removePeer(id)
@@ -930,6 +940,7 @@ export function useTunlion() {
         tel('session-superseded', {})
         for (const link of linksRef.current.values()) link.close()
         linksRef.current.clear()
+        pendingLinksRef.current.clear()
         setPeers([])
         setPendingKeeps([])
         setPendingPakeKeep([])
@@ -966,6 +977,7 @@ export function useTunlion() {
       })
       sig.on('known-peer-left', ({ id }) => {
         expectedSecretRef.current.delete(id)
+        pendingLinksRef.current.drop(id)
         const l = linksRef.current.get(id)
         if (l) {
           l.close()
@@ -1035,6 +1047,7 @@ export function useTunlion() {
           // candidates from peers we don't know about (#7).
           if (data?.type === 'description' && data.description?.type === 'offer') {
             link = makeLink({ id: from, name: from })
+            if (!link) return // deferred for role-election identity; welcome/digest re-creates it
           } else {
             return
           }
@@ -1190,6 +1203,7 @@ export function useTunlion() {
     const sig = sigRef.current
     linksRef.current.forEach((l) => l.close())
     linksRef.current.clear()
+    pendingLinksRef.current.clear()
     setPeers([])
     setConnected(false)
     sig.leave()
