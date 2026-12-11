@@ -54,7 +54,7 @@ env:
   CARGO_INCREMENTAL: "0"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 jobs:
@@ -541,7 +541,9 @@ jobs:
           set -euo pipefail
           ( cd cli && cargo build --bin tunlion --features test-hooks )
           cp target/debug/tunlion "$RUNNER_TEMP/tunlion-hooks-df"
-          out="$(TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 600 bash cli/tests/direct-flap-gates.sh 2>&1)" || { echo "$out"; exit 1; }
+          work_root="$RUNNER_TEMP/df"
+          mkdir -p "$work_root"
+          out="$(TMPDIR="$work_root" KEEP_GATE_WORK=1 TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 600 bash cli/tests/direct-flap-gates.sh 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
           [ "$got" -eq 7 ] || { echo "::error::direct-flap-gates passed $got of 7"; exit 1; }
@@ -557,3 +559,18 @@ jobs:
             exit 1
           fi
           echo "no daemon loop iteration over budget"
+
+      # Keep the daemon traces and control-socket samples, not the pairing
+      # fixture's config directories, which contain private keys.
+      - name: Keep direct-flap diagnostics on failure
+        if: ${{ failure() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gates-work-direct-flap
+          path: |
+            ${{ runner.temp }}/df/wt-direct-flap.*/**/up[AB].log
+            ${{ runner.temp }}/df/wt-direct-flap.*/**/linksA.txt
+            ${{ runner.temp }}/df/wt-direct-flap.*/backend.log
+            ${{ runner.temp }}/loop-budget.record
+          retention-days: 7
+          if-no-files-found: warn

@@ -842,6 +842,36 @@ async fn a_silent_candidate_is_bounded_and_all_invalid_errors_are_honest() {
     let _ = (host_service, peer_service, host_dir, peer_dir);
 }
 
+/// A candidate that reaches the ceremony with the join's budget already spent
+/// (dialing took the rest of it, which a slow machine does) ran out of time; it
+/// did not refuse the code. The ceremony's own deadline check used to report it
+/// as a refusal, so a slow dial printed "rejected the code" and the join's last
+/// reason read "ceremony or protocol failure" instead of "ceremony timed out".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_candidate_met_after_the_budget_is_spent_timed_out_it_did_not_refuse() {
+    let _guard = lock_test_config();
+    let _cfg = ConfigDir::new("spent-budget");
+    let mut pair = connected_pair().await;
+    let hello = json!({"role": "joiner-test"});
+    let result = join_candidate(
+        &mut pair.peer,
+        "brave otter",
+        "3141",
+        &hello,
+        Instant::now(),
+    )
+    .await;
+    assert!(
+        matches!(result, JoinCandidate::Retry("ceremony timed out")),
+        "a candidate reached with no budget left timed out; it must not be called a refusal"
+    );
+    assert_eq!(
+        rejected_code_line("ceremony timed out", "lpa1"),
+        None,
+        "and nothing may tell the person their code was rejected"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn all_invalid_candidates_exit_at_the_original_join_budget() {
     let _guard = lock_test_config();

@@ -90,7 +90,7 @@ use serde_json::{Value, json};
 use std::io::IsTerminal;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-mod devices_view;
+pub(crate) mod devices_view;
 mod gating;
 pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in, silent_names};
 #[cfg(test)]
@@ -799,6 +799,13 @@ pub(crate) async fn async_main() -> Result<()> {
                     &report,
                 )
                 .await;
+                let res = match res {
+                    Ok(crate::recv_cmd::ReceiveExit::Finished) => Ok(()),
+                    Ok(crate::recv_cmd::ReceiveExit::Interrupted(code)) => {
+                        crate::exit_codes::interrupted_exit(code);
+                    }
+                    Err(error) => Err(error),
+                };
                 // Refused files decide the outcome: all refused is the
                 // refusal's own code, some refused is partial.
                 let res = crate::recv_report::finish(&report, res);

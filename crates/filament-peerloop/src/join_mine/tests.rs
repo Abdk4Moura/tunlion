@@ -274,8 +274,10 @@ fn the_owner_screen_names_the_device_and_what_it_becomes() {
     let a = &open[0];
     assert_eq!((a.device, a.number, a.groups.clone()), (m.joiner, filed.number, vec!["ci".to_string()]));
     assert!(choices(&a.ask).contains(&a.number));
-    let d = words::detail(a);
+    let d = words::detail(a, "a device");
     assert!(d[0].contains(&short(&m.joiner)) && d[0].contains("join key for ci") && d[0].contains("temporary now"), "{d:?}");
+    assert!(d[0].starts_with("A device joined with a join key"), "words first, never key digits: {d:?}");
+    assert!(words::detail(a, "\"lab\"")[0].starts_with("\"lab\" joined with a join key"));
     assert!(words::caution(a).contains(&format!("the number {}", a.number)));
     assert_eq!(words::title("\"lab\""), "Make \"lab\" one of your devices");
     assert!(words::waiting(&filed).contains(&filed.number.to_string()));

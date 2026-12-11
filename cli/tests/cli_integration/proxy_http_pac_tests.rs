@@ -34,21 +34,21 @@ fn proxy_help_shows_http_port_flag() {
     );
 }
 
-/// Test that `tunlion reach --socks --http-port 0` disables HTTP proxy.
+/// Test that `tunlion forward --socks` without `--http-port` disables the
+/// HTTP proxy (an explicit `--http-port 0` now means ephemeral instead).
 #[test]
-fn proxy_http_port_zero_disables() {
+fn proxy_http_port_omitted_disables() {
     let bin = filament_bin();
 
-    // Start proxy with http-port=0 (disabled), then kill it after a moment
+    // Start proxy with no --http-port (disabled) on an ephemeral SOCKS port,
+    // then kill it after a moment
     let mut child = Command::new(&bin)
         .env("TUNLION_CONFIG_DIR", std::env::temp_dir().join("filament-proxy-test-disabled"))
         .arg("forward")
         .arg("--socks")
         .arg("localhost:9")
-        .arg("--http-port")
-        .arg("0")
         .arg("--port")
-        .arg("19999")
+        .arg("0")
         .stdin(std::process::Stdio::null())
         .spawn()
         .expect("failed to start tunlion proxy");
@@ -62,7 +62,7 @@ fn proxy_http_port_zero_disables() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    // Should NOT contain "HTTP CONNECT proxy" since http_port=0
+    // Should NOT contain "HTTP CONNECT proxy" since --http-port was omitted
     assert!(
         !stderr.contains("HTTP CONNECT proxy"),
         "Expected no HTTP proxy message when http_port=0, got: {}",
@@ -70,111 +70,105 @@ fn proxy_http_port_zero_disables() {
     );
 }
 
-/// A port nothing listens on now: bound once, then released.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port").local_addr().unwrap().port()
-}
-
 /// Test that PAC file from live proxy contains the correct SOCKS5 port.
 /// This is a real end-to-end test that starts the proxy and queries it.
-/// Hermetic: its own ports and config dir, and a readiness poll bounded at
-/// 30 s (startup measured at about 24 ms) instead of a fixed sleep.
+/// Hermetic: both ports are kernel-assigned (`--port 0 --http-port 0`) and
+/// read back from the proxy's own startup banner, so no guessed port is
+/// ever bound by the test and then raced by another process. Readiness is
+/// the banner itself (printed only after both listeners are bound), then
+/// the PAC answer.
 #[test]
 fn pac_file_returns_correct_socks_port() {
     let bin = filament_bin();
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let config_dir = std::env::temp_dir().join(format!("tunlion-pac-test-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&config_dir).unwrap();
-    let stderr_path = config_dir.join("forward.stderr");
+    let banner_path = config_dir.join("proxy.banner");
+    let banner_file = std::fs::File::create(&banner_path).expect("create banner file");
 
-    // free_port releases what it bound before the proxy binds it, and many test
-    // processes pick ports at the same time, so another process can end up on the
-    // port this one chose (seen on Windows: the proxy printed its banner on the
-    // port and curl got no PAC for the whole deadline). Each attempt therefore
-    // picks fresh ports, and the log keeps what every attempt saw, so a failure
-    // says whether the port was refused, reset or silent instead of showing an
-    // empty PAC. Three attempts of 12 s end a pass the moment the PAC answers.
-    let mut socks_port;
-    let mut pac_content = String::new();
-    let mut stderr = String::new();
-    let mut log = String::new();
-    let mut attempts = 0;
+    let mut child = Command::new(&bin)
+        .env("TUNLION_CONFIG_DIR", &config_dir)
+        .arg("forward")
+        .arg("--socks")
+        .arg("localhost:9")
+        .arg("--port")
+        .arg("0")
+        .arg("--http-port")
+        .arg("0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(banner_file.try_clone().expect("clone banner file")))
+        .stderr(std::process::Stdio::from(banner_file))
+        .spawn()
+        .expect("failed to start tunlion proxy");
+
+    // Both listeners are bound before their banners print, so the ports in
+    // the banner are the ports answering. Poll the banner file, bounded.
+    let banner_port = |banner: &str, marker: &str| -> Option<u16> {
+        let at = banner.find(marker)? + marker.len();
+        let digits: String = banner[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    };
     let started = std::time::Instant::now();
+    let (socks_port, http_port);
+    let mut banner = String::new();
     loop {
-        attempts += 1;
-        socks_port = free_port();
-        while socks_port == 1080 {
-            socks_port = free_port(); // Never the default: this catches a hardcoded 1080
-        }
-        // The two listeners must differ.
-        let mut http_port = free_port();
-        while http_port == socks_port {
-            http_port = free_port();
-        }
-        let mut child = Command::new(&bin)
-            .env("TUNLION_CONFIG_DIR", &config_dir)
-            .arg("forward")
-            .arg("--socks")
-            .arg("localhost:9")
-            .arg("--port")
-            .arg(socks_port.to_string())
-            .arg("--http-port")
-            .arg(http_port.to_string())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(&stderr_path).unwrap())
-            .spawn()
-            .expect("failed to start tunlion proxy");
-
-        // Ready when the PAC endpoint answers. The loop leaves the moment it does.
-        let pac_url = format!("http://127.0.0.1:{http_port}/proxy.pac");
-        let attempt_start = std::time::Instant::now();
-        let mut last_curl = String::from("curl never ran");
-        pac_content.clear();
-        while attempt_start.elapsed() < std::time::Duration::from_secs(12) {
-            let output = std::process::Command::new("curl")
-                .args(["-sS", "--max-time", "2"])
-                .arg(&pac_url)
-                .output()
-                .expect("failed to run curl");
-            pac_content = String::from_utf8_lossy(&output.stdout).into_owned();
-            last_curl = format!(
-                "last curl {}, stderr {:?}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-            if pac_content.contains("FindProxyForURL") {
-                break;
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                pac_content = format!("(the proxy exited early: {status})");
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-        log.push_str(&format!(
-            "attempt {attempts}: ports {socks_port}/{http_port}, {:?}, {last_curl}\n",
-            attempt_start.elapsed()
-        ));
-        if pac_content.contains("FindProxyForURL") || attempts >= 3 {
+        banner = std::fs::read_to_string(&banner_path).unwrap_or_default();
+        let socks = banner_port(&banner, "SOCKS5 proxy on 127.0.0.1:");
+        let http = banner_port(&banner, "PAC file: http://127.0.0.1:");
+        if let (Some(s), Some(h)) = (socks, http) {
+            socks_port = s;
+            http_port = h;
             break;
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            let _ = std::fs::remove_dir_all(&config_dir);
+            panic!("the proxy exited early: {status}\nbanner:\n{banner}");
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "no proxy banner within 30 s\nbanner:\n{banner}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    assert_ne!(socks_port, 0, "banner must name the bound SOCKS port:\n{banner}");
+    assert_ne!(http_port, 0, "banner must name the bound HTTP port:\n{banner}");
+
+    let pac_url = format!("http://127.0.0.1:{http_port}/proxy.pac");
+    let mut pac_content = String::new();
+    let mut last_curl = String::from("curl never ran");
+    while started.elapsed() < std::time::Duration::from_secs(30) {
+        let output = std::process::Command::new("curl")
+            .args(["-sS", "--max-time", "5"])
+            .arg(&pac_url)
+            .output()
+            .expect("failed to run curl");
+        pac_content = String::from_utf8_lossy(&output.stdout).into_owned();
+        last_curl = format!(
+            "last curl {}, stderr {:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        if pac_content.contains("FindProxyForURL") {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            pac_content = format!("(the proxy exited early: {status})");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
     let waited = started.elapsed();
     let _ = std::fs::remove_dir_all(&config_dir);
-    let pac_content = format!("{pac_content}\n(after {waited:?}; {log}proxy stderr:\n{stderr})");
+    let pac_content = format!("{pac_content}\n(after {waited:?}; {last_curl})");
 
-    // PAC must contain the ACTUAL configured SOCKS port, not hardcoded 1080
+    // PAC must contain the ACTUAL bound SOCKS port from the banner, not a hardcoded 1080
     assert!(
         pac_content.contains(&format!("SOCKS5 127.0.0.1:{socks_port}")),
-        "PAC should contain 'SOCKS5 127.0.0.1:{socks_port}' (configured port), got: {}",
+        "PAC should contain 'SOCKS5 127.0.0.1:{socks_port}' (bound port), got: {}",
         pac_content
     );
-
-    // Must NOT contain hardcoded 1080 (the old bug)
     assert!(
         !pac_content.contains("SOCKS5 127.0.0.1:1080"),
         "PAC should NOT contain hardcoded port 1080, got: {}",

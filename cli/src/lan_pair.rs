@@ -811,6 +811,15 @@ async fn join_candidate(
     {
         Ok(Ok((peer_name, secret, cert, hello))) => JoinCandidate::Paired { peer_name, secret, cert, hello },
         Ok(Err(_)) => {
+            // An error that arrives with the budget spent is the ceremony's own
+            // deadline check, not the candidate refusing the code. `timeout`
+            // polls its future once before it looks at the clock, so a
+            // candidate reached with the budget already used up (dialing took
+            // it, as it does on a slow machine) gets here, not to the arm below.
+            if Instant::now() >= deadline {
+                link.conn.close(quinn::VarInt::from_u32(0), b"pairing candidate timed out");
+                return JoinCandidate::Retry("ceremony timed out");
+            }
             // Never log the protocol error or frame: it can carry peer-chosen
             // material. A fixed category is enough to diagnose a bad candidate.
             link.conn.close(quinn::VarInt::from_u32(0), b"pairing candidate rejected");

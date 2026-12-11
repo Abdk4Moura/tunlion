@@ -1,0 +1,1 @@
+{"grants":[{"counts":true,"name":"a0ed28df62195ae7ed94d81020d53544cf7d26eed585948bc284e7bceb105178","signed_by_this_device":false,"signer":"ed25519:eaee9442004fdcdd3366f56bbe21d2ef498acee72dfdc525d7e226456505578e","state":"counts","summary":"from everyone may send files on all devices until revoked","until":null}],"ok":true}
