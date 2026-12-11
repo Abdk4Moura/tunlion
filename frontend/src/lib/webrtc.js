@@ -753,8 +753,10 @@ export class PeerLink {
   _setChannel(channel) {
     rlog.debug('channel', this.id.slice(-6), channel.label, 'polite', this.polite)
     if (channel.label === HEARTBEAT_LABEL) {
-      if (this.polite && this._heartbeat) this._heartbeat.attach(channel)
-      else channel.close()
+      if (this.polite && this._heartbeat) {
+        this._heartbeatChannel = channel
+        this._heartbeat.attach(channel)
+      } else channel.close()
       return
     }
     // One channel per connection, keyed once (the CLI's admit_channel): a
@@ -834,7 +836,7 @@ export class PeerLink {
     this._keys = keys
     this.channel = channel
     if (typeof keys.sealHeartbeat === 'function' && typeof keys.openHeartbeat === 'function') {
-      this._heartbeat = new HeartbeatLane(keys, (nonce, receivedMs) => this.onHeartbeatAck?.(nonce, receivedMs))
+      this._heartbeat = new HeartbeatLane(keys, (nonce, receivedMs) => this.onHeartbeatAck?.(nonce, receivedMs), (frame) => this._sendHeartbeat(frame))
       // The capability is sent from noteProof(), not here: a temporary
       // link's host refuses any control outside its session vocabulary,
       // and at keyed time this link may yet become one.
@@ -1468,6 +1470,17 @@ export class PeerLink {
     try {
       if (this.channel) this.channel.send(this._keys.sealControl(encodeControl(obj)))
     } catch {}
+  }
+
+  // The heartbeat lane's sealed send, beside _control: PeerLink owns every
+  // channel write, sealed with the lane's own keys (never before _onKeyed
+  // created them). Returns whether the frame went out.
+  _sendHeartbeat(frame) {
+    try {
+      const channel = this._heartbeatChannel
+      if (channel) channel.send(this._keys.sealHeartbeat(frame))
+      return !!channel
+    } catch { return false }
   }
 
   // A peer proof just verified this link (the hook's proof-ok). Mark it
