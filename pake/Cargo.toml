@@ -24,6 +24,7 @@ crate-type = ["cdylib", "rlib"]
 filament-pair = { path = "../crates/filament-pair" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+tunlion-proto = { path = "../crates/filament-proto" }
 # OsRng -> crypto.getRandomValues in the browser.
 getrandom = { version = "0.2", features = ["js"] }
 wasm-bindgen = "0.2"

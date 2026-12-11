@@ -317,6 +317,11 @@ impl RecvLoop<'_> {
     pub(super) async fn pass(&mut self) -> Result<Step> {
         self.prelude().await?;
         let (woke, from_ready, ready_view) = self.wait().await?;
+        // The verdict is produced before answering requests, even if the
+        // control socket is busy and no application messages arrive.
+        for pid in self.conn.observe_heartbeats() {
+            self.log.debug(&format!("heartbeat: link {pid} became suspect"));
+        }
         let ev = match woke {
             Woke::Ctl(req) => {
                 self.ctl_request(req).await;

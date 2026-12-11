@@ -64,6 +64,22 @@ export class ChannelOfferer {
 }
 
 /**
+ * A browser link uses exactly the native manager's transition policy.
+ */
+export class LinkHeartbeat {
+    free(): void;
+    [Symbol.dispose](): void;
+    acknowledge(nonce: bigint, received_ms: bigint, now_ms: bigint): void;
+    advance(verified: boolean, now_ms: bigint): boolean;
+    heartbeatSupported(): void;
+    constructor(now_ms: bigint);
+    probeDue(now_ms: bigint): boolean;
+    rttMs(): bigint | undefined;
+    tryProbe(nonce: bigint, now_ms: bigint): boolean;
+    verdict(): string;
+}
+
+/**
  * A live pairing session for the browser (SPAKE2 plus ML-KEM-768). Owns
  * the secret scalar and the decapsulation key.
  */
@@ -172,6 +188,15 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_linkheartbeat_free: (a: number, b: number) => void;
+    readonly linkheartbeat_new: (a: bigint) => number;
+    readonly linkheartbeat_heartbeatSupported: (a: number) => void;
+    readonly linkheartbeat_tryProbe: (a: number, b: bigint, c: bigint) => number;
+    readonly linkheartbeat_probeDue: (a: number, b: bigint) => number;
+    readonly linkheartbeat_acknowledge: (a: number, b: bigint, c: bigint, d: bigint) => void;
+    readonly linkheartbeat_advance: (a: number, b: number, c: bigint) => number;
+    readonly linkheartbeat_verdict: (a: number) => [number, number];
+    readonly linkheartbeat_rttMs: (a: number) => [number, bigint];
     readonly __wbg_pakesession_free: (a: number, b: number) => void;
     readonly pakesession_new: (a: number, b: number, c: number, d: number) => number;
     readonly pakesession_fromSeed: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];

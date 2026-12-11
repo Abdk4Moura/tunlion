@@ -45,6 +45,7 @@
 mod builds;
 mod digest;
 mod direct;
+mod heartbeat;
 mod promote;
 mod source_routing;
 mod stall;
@@ -892,6 +893,7 @@ pub struct Conn {
     pub relay_only: bool,
     pub to_filter: Option<String>,
     pub links: SimHashMap<String, Link>,
+    heartbeat: crate::link_manager::liveness::Registry,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1429,6 +1431,7 @@ impl Conn {
             relay_only,
             to_filter,
             links: SimHashMap::default(),
+            heartbeat: crate::link_manager::liveness::Registry::default(),
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,

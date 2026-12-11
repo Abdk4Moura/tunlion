@@ -111,6 +111,27 @@ Carrier integration constraints:
   reachability evaluates freshness using manager dispatch time. A queued
   ACK must not move the manager's clock backwards.
 
+### Parallel recovery rendezvous
+
+Never call the existing generic WebRTC rebuild on Suspect: it replaces the
+only PC indexed by the remote SID. Allocate a separate signaling session for
+the candidate with its own generation and an expiring rendezvous bound to
+the incumbent peer key. The invite is sent over signaling, since the current
+path may be mute. An invite must be authenticated independently of the
+server's asserted name and SID. Only the expected peer may consume it;
+duplicate invites for the same attempt coalesce, and old invites cannot
+overwrite a newer generation. Reusing the incumbent session's token would
+retire its SID on a new join and is forbidden.
+
+The candidate does not become a routing target after signaling, open, or
+identity proof alone. Require its own same-generation ACK and the expected
+verified identity. Change the selected generation as one manager transition;
+then retire the old path without interrupting already-pinned streams. If
+the candidate fails, discard it without changing incumbent selection. A
+fresh ACK can also recover the incumbent while the candidate is in flight.
+`proofs/transport_upgrade_model.py` checks separate slots, no premature
+teardown, and no reuse of ACKs across generations.
+
 ### What the bounds mean
 
 No protocol can distinguish a dead peer from a healthy peer whose traffic

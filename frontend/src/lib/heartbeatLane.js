@@ -8,9 +8,10 @@ const FRAME_LEN = 14
 const PACKET_LEN = FRAME_LEN + 32
 
 export class HeartbeatLane {
-  constructor(keys, onAck) {
+  constructor(keys, onAck, onEcho) {
     this.keys = keys
     this.onAck = onAck
+    this.onEcho = onEcho
   }
 
   create(pc) {
@@ -31,7 +32,9 @@ export class HeartbeatLane {
       const frame = this.keys.openHeartbeat(new Uint8Array(data))
       if (frame?.length !== FRAME_LEN || !MAGIC.every((value, i) => frame[i] === value)) return
       const nonce = new DataView(frame.buffer, frame.byteOffset, FRAME_LEN).getBigUint64(6)
-      if (frame[5] === 0) this.send(1, nonce)
+      if (frame[5] === 0) {
+        if (this.send(1, nonce)) this.onEcho?.()
+      }
       else if (frame[5] === 1) this.onAck(nonce, receivedMs)
     }
   }

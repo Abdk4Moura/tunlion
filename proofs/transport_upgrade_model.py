@@ -390,6 +390,62 @@ def print_trace(r, title):
 
 
 # ======================================================================= main
+def check_rendezvous(mutant=None):
+    # An incumbent and candidate occupy distinct signaling slots. Evidence
+    # arrives out of order and is scoped to the current candidate generation.
+    # Enumerate failed/restarted candidates, stale evidence and cutovers.
+    initial = ("up", 0, None, False, False, "incumbent")
+    frontier = {initial}
+    checked = 0
+    events = ("suspect", "recover", "down", "candidate-lost", "candidate-proof",
+              "candidate-ack", "old-ack", "stale-candidate-ack", "poll")
+    for _ in range(9):
+        after = set()
+        for state, event in product(frontier, events):
+            path, serial, candidate, proof, ack, selected = state
+            old_path = path
+            valid = candidate is not None
+            if event == "suspect" and path == "up":
+                path = "suspect"
+                if not valid:
+                    serial += 1
+                    candidate = ("incumbent" if mutant == "overwrite-sid" else "candidate", serial)
+                if mutant == "tear-before-answer":
+                    path = "absent"
+            elif event == "recover" and path == "suspect":
+                path = "up"
+            elif event == "down" and path in ("up", "suspect"):
+                path = "down"
+            elif event == "candidate-lost" and valid:
+                candidate, proof, ack = None, False, False
+            elif event == "candidate-proof" and valid:
+                proof = True
+            elif event == "candidate-ack" and valid:
+                ack = True
+            elif event in ("old-ack", "stale-candidate-ack") and valid and mutant == "borrow-ack":
+                ack = True
+
+            assert candidate is None or candidate[0] != "incumbent", ("slots overlap", state, event)
+            if old_path in ("up", "suspect") and path == "absent":
+                assert False, ("destroy then race", state, event)
+            if event in ("old-ack", "stale-candidate-ack"):
+                assert ack == state[4], ("foreign ACK", state, event)
+            if candidate is not None and ((proof and ack) or mutant == "promote-on-open"):
+                assert proof and ack, ("promotion before proof and ACK", state, event)
+                # Atomic selected-generation change. Old path retirement is
+                # after selection, never a state in which no path is selected.
+                selected = candidate
+                assert selected[1] == serial
+                continue  # selection ends this attempt
+            if event == "suspect" and old_path == "up":
+                assert candidate is not None, ("no immediate redial intent", state)
+            assert selected == "incumbent", ("unproven selection", state)
+            after.add((path, serial, candidate, proof, ack, selected))
+            checked += 1
+        frontier = after
+    return checked
+
+
 if __name__ == '__main__':
     print("=" * 78)
     print("TRANSPORT-UPGRADE PROOF  (two paths; destroy-then-race vs build-alongside)")
@@ -709,6 +765,15 @@ if __name__ == '__main__':
             banner(r, indent='  ')
 
     # ------------------------------------------------------------- theorems
+    n = check_rendezvous()
+    for mutant in ("overwrite-sid", "tear-before-answer", "promote-on-open", "borrow-ack"):
+        try:
+            check_rendezvous(mutant)
+        except AssertionError:
+            pass
+        else:
+            raise SystemExit(f"rendezvous mutant survived: {mutant}")
+    print(f"\nParallel candidate: {n} transitions, four mutants caught")
     print("\n" + "=" * 78)
     print("THEOREMS")
     print("=" * 78)

@@ -810,7 +810,7 @@ export class PeerLink {
             offerer: !this.polite, // the impolite side created the channel
             fps,
             send: (bytes) => channel.send(bytes),
-            onKeyed: (keys) => this._onKeyed(channel, keys),
+            onKeyed: (keys) => this._onKeyed(channel, keys, api.LinkHeartbeat),
             onRefused: (line) => this._refuseLink(line),
           })
           this._kex.start()
@@ -827,15 +827,36 @@ export class PeerLink {
     )
   }
 
-  _onKeyed(channel, keys) {
+  _onKeyed(channel, keys, LinkHeartbeat) {
     if (this._closed || channel !== this._raw) return
     if (this._keys) return this._refuseLink('the other device opened a second data channel on a connection that already has one')
     clearTimeout(this._kexDeadline)
     this._keys = keys
     this.channel = channel
-    if (typeof keys.sealHeartbeat === 'function' && typeof keys.openHeartbeat === 'function') {
-      this._heartbeat = new HeartbeatLane(keys, (nonce, receivedMs) => this.onHeartbeatAck?.(nonce, receivedMs))
+    if (LinkHeartbeat && typeof keys.sealHeartbeat === 'function' && typeof keys.openHeartbeat === 'function') {
+      const state = new LinkHeartbeat(BigInt(Math.floor(performance.now())))
+      this._heartbeat = new HeartbeatLane(keys, (nonce, receivedMs) => {
+        state.acknowledge(nonce, BigInt(Math.floor(receivedMs)), BigInt(Math.floor(performance.now())))
+        rlog.debug('heartbeat ACK', this.id.slice(-6))
+      }, () => rlog.debug('heartbeat echo', this.id.slice(-6)))
       if (this.polite) this._control({ type: HEARTBEAT_CAPABILITY })
+      this._heartbeatTimer = setInterval(() => {
+        const now = BigInt(Math.floor(performance.now()))
+        if (this._heartbeat.channel?.readyState === 'open') {
+          state.heartbeatSupported()
+          if (state.probeDue(now)) {
+            const [nonce] = crypto.getRandomValues(new BigUint64Array(1))
+            if (state.tryProbe(nonce, now)) this._heartbeat.send(0, nonce)
+          }
+        }
+        const redial = state.advance(!!this._verified, now)
+        const verdict = state.verdict()
+        if (verdict !== this._linkLiveness) rlog.debug('heartbeat state', this.id.slice(-6), verdict)
+        this._linkLiveness = verdict
+        this._heartbeatRtt = state.rttMs()
+        if (redial) this.onHeartbeatSuspect?.()
+      }, 250)
+      this._heartbeatState = state
     }
     rlog.debug('link keyed', this.id.slice(-6))
     linkdiag.record('action', { what: 'keyed' }, this._diagMeta())
@@ -1559,6 +1580,8 @@ export class PeerLink {
     this._kex?.cancel()
     clearTimeout(this._kexDeadline)
     this._heartbeat?.close()
+    clearInterval(this._heartbeatTimer)
+    this._heartbeatState?.free()
     try { (this.channel || this._raw)?.close() } catch {}
     try { this.pc.close() } catch {}
   }

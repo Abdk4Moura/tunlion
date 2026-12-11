@@ -1,6 +1,15 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
+export const __wbg_linkheartbeat_free: (a: number, b: number) => void;
+export const linkheartbeat_new: (a: bigint) => number;
+export const linkheartbeat_heartbeatSupported: (a: number) => void;
+export const linkheartbeat_tryProbe: (a: number, b: bigint, c: bigint) => number;
+export const linkheartbeat_probeDue: (a: number, b: bigint) => number;
+export const linkheartbeat_acknowledge: (a: number, b: bigint, c: bigint, d: bigint) => void;
+export const linkheartbeat_advance: (a: number, b: number, c: bigint) => number;
+export const linkheartbeat_verdict: (a: number) => [number, number];
+export const linkheartbeat_rttMs: (a: number) => [number, bigint];
 export const __wbg_pakesession_free: (a: number, b: number) => void;
 export const pakesession_new: (a: number, b: number, c: number, d: number) => number;
 export const pakesession_fromSeed: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
