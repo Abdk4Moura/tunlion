@@ -13,7 +13,8 @@ class DemoCore : TunlionCore {
         demo("laptop", true, "lan", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
         demo("build-01", true, "direct", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
         demo("nas", true, "relayed", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
-        demo("old-desktop", false, null, CoreRelationship.FLEET, send = CoreAccessState.UNKNOWN),
+        demo("old-desktop", false, null, CoreRelationship.FLEET, send = CoreAccessState.UNKNOWN,
+            link = LinkState.Offline("3 days ago")),
         demo("jane-laptop", true, "direct", CoreRelationship.PAIRED, send = CoreAccessState.PENDING),
         demo("ci-runner-7", null, null, CoreRelationship.TEMPORARY, send = CoreAccessState.BLOCKED, expiry = "ends today at 18:00"),
     )
@@ -80,10 +81,11 @@ class DemoCore : TunlionCore {
     }
 
     private fun demo(name: String, online: Boolean?, route: String?, rel: CoreRelationship,
-        send: CoreAccessState, expiry: String? = null) = CoreDevice(
+        send: CoreAccessState, expiry: String? = null, link: LinkState? = null) = CoreDevice(
         id = "demo-$name", name = name, online = online, route = route,
         plainLine = "Sample device for the design demo.", canSendFiles = send == CoreAccessState.AVAILABLE,
         canOpenShell = false, relationship = rel, expiry = expiry,
+        link = link ?: linkFromPresence(online, route, null),
         actions = listOf(CoreAction(CoreActionKind.SEND, send, "Sample state"),
             CoreAction(CoreActionKind.RECEIVE_INBOX, CoreAccessState.AVAILABLE, "Sample state")))
     // Settings > Owner keys: the chip key's first screen. Setting up makes a
