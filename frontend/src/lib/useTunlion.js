@@ -35,7 +35,7 @@ import { pakePartnerFor, versionMismatchAction } from '../net/app/pakePartner.js
 import { TemporaryGuest, terminalMustClose, unhex as unhexBytes } from '../net/app/temporaryAccess.js'
 import { isSamePeerBack, PEER_LEFT_GRACE_MS, rememberClosedLink, closedLinks } from '../net/app/pairRejoin.js'
 // APPLICATION/state-reducer — pure peer/transfer list transforms (Phase 2).
-import { addPeerToList, patchPeerInList, removePeerFromList, upsertTransferInList } from '../net/app/state.js'
+import { addPeerToList, patchPeerInList, removePeerFromList, upsertTransferInList, peerWithIdentity } from '../net/app/state.js'
 
 // Deterministic hue so a peer keeps the same color everywhere it appears.
 function hueFor(seed) {
@@ -145,8 +145,9 @@ export function useTunlion() {
   const prevScopeRef = useRef('auto') // restore the discovery bar after a code is used
 
   // ---- snapshot helpers (keep React state in sync with the live PeerLinks) --
+  const peerIdentityRef = useRef(new Map()) // peerId -> {name, uid} seen before its row exists
   const addPeer = useCallback((p) => {
-    setPeers((prev) => addPeerToList(prev, p))
+    setPeers((prev) => addPeerToList(prev, peerWithIdentity(p, peerIdentityRef.current.get(p.id))))
   }, [])
 
   // Update an EXISTING peer only, never re-adds (#3). A late callback from a
@@ -872,12 +873,14 @@ export function useTunlion() {
           if (pakePeerRef.current !== id) pakePeerRef.current = id
           tel('pake-peer-back', { peer: id.slice(-6), after: Date.now() - gone.at })
         }
+        peerIdentityRef.current.set(id, { name, uid: uid || peerIdentityRef.current.get(id)?.uid || null })
         const existing = linksRef.current.get(id)
         if (existing) {
           // A re-announce (e.g. a name change on rejoin) must relabel the row,
           // not be swallowed because the link already exists.
           existing.name = name
-          updatePeer(id, { name })
+          if (uid) existing.peerUid = uid
+          updatePeer(id, { name, ...(uid ? { uid } : null) })
           return
         }
         makeLink({ id, name, uid })
@@ -900,6 +903,7 @@ export function useTunlion() {
           tel('pake-peer-left-grace', { peer: id.slice(-6) })
         }
         provenRef.current.delete(id)
+        peerIdentityRef.current.delete(id)
         linksRef.current.get(id)?.close()
         linksRef.current.delete(id)
         removePeer(id)
@@ -947,9 +951,10 @@ export function useTunlion() {
       sig.on('peer-updated', ({ id, name, uid }) => {
         if (!id || !name) return
         if (uid && uid === uidRef.current) return
+        peerIdentityRef.current.set(id, { name, uid: uid || peerIdentityRef.current.get(id)?.uid || null })
         const link = linksRef.current.get(id)
-        if (link) link.name = name
-        updatePeer(id, { name })
+        if (link) { link.name = name; if (uid) link.peerUid = uid }
+        updatePeer(id, { name, ...(uid ? { uid } : null) })
       })
       // C12: a known device came online (matched one of our secret-derived
       // channels): link to it regardless of rooms. Both sides receive this;
@@ -967,6 +972,7 @@ export function useTunlion() {
       })
       sig.on('known-peer-left', ({ id }) => {
         expectedSecretRef.current.delete(id)
+        peerIdentityRef.current.delete(id)
         const l = linksRef.current.get(id)
         if (l) {
           l.close()
