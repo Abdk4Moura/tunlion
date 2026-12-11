@@ -14,4 +14,5 @@ mod prelude;
 mod session;
 mod signaling;
 mod store_done;
+pub(in crate::recv::dispatch) use store_done::cut_links;
 mod upkeep;

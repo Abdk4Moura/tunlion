@@ -134,3 +134,6 @@ pub use liveness::{RevokeRecheck, direct_permitted, ice_fallback_allowed, link_c
 pub use petname::{LinkPetname, link_petname};
 pub use retry::{schedule_retry, stuck_backoff};
 pub use warm::{WarmBackoff, WarmHold};
+
+#[cfg(test)]
+mod access_lock_guard_tests;

@@ -176,14 +176,23 @@ fn is_format_char(c: char) -> bool {
         '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{06dd}' | '\u{070f}' | '\u{08e2}' | '\u{180e}'
         | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{206a}'..='\u{206f}'
         | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{1bca0}'..='\u{1bca3}'
-        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+        // Variation selectors and the fillers that draw as blanks.
+        | '\u{fe00}'..='\u{fe0f}' | '\u{3164}' | '\u{115f}' | '\u{2800}')
+}
+
+/// A mark that draws as a double quote: the plain one, the curly, low and
+/// full-width ones, the double prime and ditto marks, the Hebrew gershayim and
+/// the guillemets.
+fn is_quote_like(c: char) -> bool {
+    matches!(c, '"' | '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' | '\u{ff02}' | '\u{02ba}' | '\u{2033}' | '\u{3003}' | '\u{301d}' | '\u{301e}' | '\u{05f4}' | '\u{ab}' | '\u{bb}')
 }
 
 /// A name inside a prompt a person approves on: [`shown`], then no format
 /// characters and no quote marks, so it cannot close its own quotes and add
 /// words of its own. Pure.
 pub(crate) fn prompt_name(s: &str) -> String {
-    let cleaned: String = s.chars().filter(|c| !is_format_char(*c)).map(|c| if matches!(c, '"' | '\u{201c}' | '\u{201d}' | '\u{ff02}') { '\'' } else { c }).collect();
+    let cleaned: String = s.chars().filter(|c| !is_format_char(*c)).map(|c| if is_quote_like(c) { '\'' } else { c }).collect();
     shown(&cleaned)
 }
 
@@ -241,6 +250,13 @@ pub(crate) fn is_device_layer(target: &Target, self_dev: &DeviceKey) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_prompt_name_cannot_draw_its_own_quotes_or_blanks() {
+        let n = prompt_name("a\u{02ba}b\u{2033}c\u{3003}d\u{301d}e\u{301e}f\u{201e}g\u{201f}h\u{05f4}i\u{ab}j\u{bb}k\"l");
+        assert_eq!(n, "a'b'c'd'e'f'g'h'i'j'k'l");
+        assert_eq!(prompt_name("x\u{fe0f}y\u{3164}z\u{115f}w\u{2800}v"), "xyzwv");
+    }
+
     use super::*;
 
     #[test]
