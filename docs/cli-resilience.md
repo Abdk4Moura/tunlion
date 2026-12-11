@@ -346,7 +346,8 @@ claim. Telemetry (server `TEL` lines + browser beacons) measured the cause:
 the hidden tab's socket dies ~5 s after hiding and recovery takes ~4.3 s
 after refocus — the mint raced the dead socket. Fix: client waits for
 socket-up and auto-retries once; server refreshes the creator's lease at
-`pair-create`; `peek_pair` diagnoses stale claims (`existed`/`creator_alive`).
+`pair-create`. The relay reports `sender-gone` when a creator lacks a live
+room, distinct from an unknown allocation or an already-used code.
 The same instrumentation later proved the rejoin-belt (#14) and second-wind
 (#13) web fixes live.
 
