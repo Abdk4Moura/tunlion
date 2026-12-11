@@ -2,7 +2,7 @@
 use super::test_inline;
 use super::direct::{BUILD_REAP_GRACE, buffered_offer_signal, held_signal_ttl, is_candidate_sdp_signal};
 use super::{
-    Conn, DirectAuthDomain, Link, LinkEvents, MAX_ATTEMPTS, MAX_LINKS, Presence,
+    Conn, DirectAuthDomain, DropReason, Link, LinkEvents, MAX_ATTEMPTS, MAX_LINKS, Presence,
     ev_weight, ice_fallback_allowed, schedule_retry, stuck_backoff,
 };
 use crate::host::Tone;
@@ -1093,7 +1093,7 @@ impl Conn {
                             .get(&pid)
                             .is_none_or(|l| Some(l.generation) == plan.prior_generation)
                         {
-                            self.drop_link(&pid);
+                            self.drop_link(&pid, DropReason::Replaced);
                         }
                     }
                 }
@@ -1296,7 +1296,7 @@ impl Conn {
         // this an evicted departed sid was re-dialled by warm-hold seconds
         // later and its ladder never got to exhaust.
         self.retire_sid(&victim);
-        self.drop_link(&victim);
+        self.drop_link(&victim, DropReason::Replaced);
         true
     }
 
@@ -1365,7 +1365,7 @@ impl Conn {
         let carried = (built.replace == Replace::StuckAttempt)
             .then(|| self.stuck_episode(&built.peer_id))
             .flatten();
-        self.drop_link(&built.peer_id);
+        self.drop_link(&built.peer_id, DropReason::Replaced);
         if webrtc_only {
             self.direct.webrtc_only.insert(built.peer_id.clone());
         }
@@ -2035,7 +2035,7 @@ impl Conn {
                     "dropping peer (connection {why} after completion, nothing left to fetch)"
                 ),
             ));
-            self.drop_link(pid);
+            self.drop_link(pid, DropReason::VerdictDown);
             return Ok(was_active);
         }
         // The sid left signaling while this attempt was stuck. A rebuild
@@ -2076,7 +2076,7 @@ impl Conn {
                 // staged (its link and intent tags guard every later replay),
                 // and the slot is pending for whichever link this dial yields.
                 let staged = self.direct.buffered_offers.remove(pid);
-                self.drop_link(pid);
+                self.drop_link(pid, DropReason::StuckLadder);
                 if was_active {
                     self.note_active(pid);
                 }
@@ -2164,12 +2164,23 @@ impl Conn {
     /// that ran out; a stop for a departure or a missing offer says nothing
     /// about the path, so it keeps the sid's current level.
     fn end_stuck_ladder(&mut self, pid: &str, escalate: bool) {
+        // A link the manager holds Up is not stuck, whatever an attempt
+        // around it did: never retire or drop it for a ladder's sake.
+        if matches!(
+            self.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ) {
+            self.log.debug(&format!(
+                "stuck ladder for {pid} not ended: the link is up"
+            ));
+            return;
+        }
         if escalate {
             self.retire_sid(pid);
         } else {
             self.retire_sid_holding_level(pid);
         }
-        self.drop_link(pid);
+        self.drop_link(pid, DropReason::StuckLadder);
         self.builds.departed.remove(pid);
         self.builds.sdp_heard.remove(pid);
         self.builds.no_offer_once.remove(pid);

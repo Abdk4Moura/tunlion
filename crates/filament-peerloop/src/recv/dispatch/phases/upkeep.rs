@@ -57,7 +57,7 @@ impl RecvLoop<'_> {
                     "tunlion: link to '{pid}' died, dropping so it can re-connect"
                 ));
                 // Drop first: its close releases a sync task parked in a write.
-                conn.drop_link(&pid);
+                conn.drop_link(&pid, crate::conn::DropReason::VerdictDown);
                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                 // Removing the mux is not ending its streams: every served
                 // session holds its own Arc, so a bare remove left a remote

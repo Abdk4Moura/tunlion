@@ -363,7 +363,7 @@ impl RecvLoop<'_> {
                         held_reads::PEER_HELD_MAX,
                         held_reads::PEER_HELD_BYTES / (1024 * 1024)
                     ));
-                    conn.drop_link(&pid);
+                    conn.drop_link(&pid, crate::conn::DropReason::WedgedLink);
                 }
                 ev
             }

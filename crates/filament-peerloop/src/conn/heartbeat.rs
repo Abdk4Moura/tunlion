@@ -1,6 +1,6 @@
 use filament_transport::clock::now_ms;
 
-use super::{Conn, Link};
+use super::{Conn, DropReason, Link};
 use crate::link_manager::liveness::{Liveness, RedialIntent};
 
 impl Conn {
@@ -97,7 +97,7 @@ impl Conn {
                 self.log.debug(&format!(
                     "heartbeat: link {pid} down; retiring it and redialling direct"
                 ));
-                self.drop_link(pid);
+                self.drop_link(pid, DropReason::VerdictDown);
                 if let Some((name, secret)) = binding {
                     self.start_direct(pid, &name, &secret).await;
                 }

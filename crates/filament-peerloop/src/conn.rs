@@ -883,6 +883,47 @@ impl WarmSettings {
 pub use crate::link_manager::{WarmDecision, WarmLinkView, WarmRosterView, warm_decide};
 
 
+/// Why a link is being dropped. Closed set: every `drop_link` caller
+/// names its reason, and the verdict gate in `drop_link` refuses the
+/// non-immediate ones against a link held Up. A source scan pins the set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropReason {
+    /// Admission refused, duplicate, or unverified-link eviction.
+    Refused,
+    /// Owner cut-off, revocation, or membership end.
+    OwnerCut,
+    /// The manager verdict is Down (closed or heartbeat-silent link).
+    VerdictDown,
+    /// A proven replacement takes over; the incumbent retires after it.
+    ReplacementProven,
+    /// A build/rebuild replaces a non-Up incumbent.
+    Replaced,
+    /// The stuck-attempt ladder ended (exhausted, departed, no offer).
+    StuckLadder,
+    /// A stream or control path wedged on a non-Up link.
+    WedgedLink,
+    /// The stall watchdog proved the data path wedged; teardown frees it.
+    StallTeardown,
+    /// Signaling departure: peer-left, digest absence, peer-initiated move.
+    PeerGone,
+    /// Test-hooks premature-close repro only.
+    TestRepro,
+}
+
+impl DropReason {
+    /// Reasons that may drop even a heartbeat-live link, immediately.
+    pub fn immediate(self) -> bool {
+        matches!(
+            self,
+            DropReason::Refused
+                | DropReason::OwnerCut
+                | DropReason::ReplacementProven
+                | DropReason::StallTeardown
+                | DropReason::TestRepro
+        )
+    }
+}
+
 pub struct Conn {
     pub transport_context: filament_transport::TransportContext,
     pub server: String,
@@ -1971,7 +2012,7 @@ impl Conn {
                 .links
                 .get(&old_sid)
                 .and_then(|l| l.expected_secret.clone());
-            self.drop_link(&old_sid);
+            self.drop_link(&old_sid, DropReason::Replaced);
             if let Some((name, secret)) = &secret {
                 self.note_binding(&peer_id, (name.clone(), secret.clone()));
             }
@@ -2061,7 +2102,7 @@ impl Conn {
             if active_deferred {
                 if let Some(old) = self.active.clone() {
                     if old != peer_id {
-                        self.drop_link(&old);
+                        self.drop_link(&old, DropReason::PeerGone);
                     }
                 }
             }
@@ -2286,7 +2327,22 @@ impl Conn {
     /// missing. This is that instrument: no runtime cost, and it cannot drift
     /// from the call sites the way a manual audit does.
     #[track_caller]
-    pub fn drop_link(&mut self, pid: &str) {
+    pub fn drop_link(&mut self, pid: &str, reason: DropReason) {
+        // The one teardown rule: a link the manager holds Up is never
+        // dropped for silence, replacement or ladder reasons. Explicit
+        // cuts, proven replacements, stall teardowns and test repros are
+        // immediate; everything else needs the verdict below Up.
+        if !reason.immediate()
+            && matches!(
+                self.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            )
+        {
+            self.log.debug(&format!(
+                "drop_link refused for {pid}: verdict is Up (reason {reason:?})"
+            ));
+            return;
+        }
         // The link's queued events are discarded with its stream.
         let (old, _events) = self.unlink(pid);
         if let Some(old) = old {
@@ -3118,14 +3174,14 @@ impl Conn {
             Some(PrincipalKind::Delegated { .. })
         ) {
             let name = self.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
-            self.drop_link(&pid);
+            self.drop_link(&pid, DropReason::OwnerCut);
             self.log.debug(&format!(
                 "ephemeral device {name} disconnected, enrollment revoked"
             ));
             return false;
         }
         let was_active = self.is_active(&pid);
-        self.drop_link(&pid);
+        self.drop_link(&pid, DropReason::OwnerCut);
         if was_active {
             // C21: informed waits, a peer that declared `brb` gets its
             // promised window (plus slack); an unannounced vanish gets the
@@ -3251,7 +3307,7 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: FRESH-RESPONDER peer={from}: offer from a new peer connection, rebuilding the responder"
             ));
-            self.drop_link(from);
+            self.drop_link(from, DropReason::Replaced);
             if let Err(e) = self.ensure_responder(from, &data).await {
                 self.log.trace(&format!("signal: fresh responder failed: {e} (recovering)"));
                 return;
@@ -3271,7 +3327,7 @@ impl Conn {
         match peer.handle_signal(data).await {
             Ok(net::SignalOutcome::Handled) => {}
             Ok(net::SignalOutcome::Glare(offer)) => {
-                self.drop_link(from);
+                self.drop_link(from, DropReason::Replaced);
                 if let Err(e) = self.ensure_responder(from, &offer).await {
                     self.log.trace(&format!("signal: glare rebuild failed: {e} (recovering)"));
                     return;
