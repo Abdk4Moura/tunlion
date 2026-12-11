@@ -736,13 +736,16 @@ into the key-confirmation MAC.
   password and NEVER leave the machine; the nameplate is the only part
   registered with the signaling server. Splitting is `norm_code` then
   `split_code`, identical to `add`/`join`.
-- **Registration.** Unchanged: the server sees `pair-create {nameplate, v:2}`
-  from the serving side and `pair-claim {nameplate, v:2}` from the claimer. The
-  verb is NOT sent. A server that learns the nameplate learns that a code
-  exists, not what it opens.
-- **Burn on use.** Unchanged and server-side. A second claim, or a claim after
-  the 10-minute TTL, yields `pair-error` and the claimer is told the code is
-  spent, never served.
+- **Registration.** The server sees `pair-create {nameplate, v:2}` from the
+  serving side and `pair-claim {nameplate, v:2}` from the claimer. Browsers
+  also send a per-attempt `id` and their joined session's `token` and `gen`.
+  The verb and PAKE password are NOT sent.
+- **Burn on use.** Only a claim against a live creator with a room consumes
+  the nameplate. A successful claim reserves the nameplate for a bounded
+  receipt lifetime. Only the original attempt on the same authenticated page
+  generation can read back the same match; it does not announce a second use.
+  An independent claim receives `pair-error` with `why: "already-used"`.
+  Missing and expired allocations both return `why: "unknown"`.
 - **The scope byte.** `pake-confirm` already carries `scope`
   (`{ type:"pake-confirm", v:2, mac, caps, scope }`), and the MAC is computed
   over `K`, the two sorted DTLS fingerprints, the canonical caps and that byte.
