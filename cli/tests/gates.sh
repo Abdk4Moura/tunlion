@@ -284,7 +284,13 @@ H_SMALL=$(hashof "$SMALL"); H_BIG=$(hashof "$BIG")
 if want 0; then
 # ---------------------------------------------------------------- gate 0 ----
 say "0: unit tests"
-if ( cd "$CLI_DIR" && cargo test -q ) >"$WORK/g0.log" 2>&1; then ok "unit tests"; else bad "unit tests"; tail -n 5 "$WORK/g0.log"; fi
+if ( cd "$CLI_DIR" && cargo test -q ) >"$WORK/g0.log" 2>&1; then ok "unit tests"; else
+  bad "unit tests"
+  # The failing tests' own output (the panic and, for the terminal-driven cells,
+  # both terminals' tails) sits in the "failures:" section, not in the last five
+  # lines: printing only those left a failed shard with just "15 passed; 1 failed".
+  if grep -q '^failures:$' "$WORK/g0.log"; then awk '/^failures:$/{f=1} f' "$WORK/g0.log" | head -n 400; else tail -n 80 "$WORK/g0.log"; fi
+fi
 PYV="$PYV0"
 if [ -x "$PYV" ]; then
   if ( cd "$CLI_DIR/.." && "$PYV" -m unittest backend.tests.test_pair_codes ) >"$WORK/g0b.log" 2>&1; then
