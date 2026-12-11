@@ -18,11 +18,19 @@ on:
   # head, and every later push to a ready PR runs it again.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  # One full run every two hours on main that no later push cancels, so main has a
+  # completed full-suite history (every push-triggered run on main is cancelled
+  # by the next merge).
+  schedule:
+    - cron: "17 */2 * * *"
   workflow_dispatch: {}
 
+# The event is part of the group: a push to main cancels the previous push run
+# and a pull request cancels its own earlier run, but the hourly run is its own
+# group and is never cancelled.
 concurrency:
-  group: test-${{ github.ref }}
-  cancel-in-progress: true
+  group: test-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
   RUSTC_WRAPPER: sccache
