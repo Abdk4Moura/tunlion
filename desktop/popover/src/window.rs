@@ -297,6 +297,20 @@ impl State {
         !matches!(self.sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
     }
 
+    /// The device or group on show is gone from the list (removed or revoked
+    /// elsewhere): go to this device's page, not a blank one.
+    fn leave_gone_page(&mut self) {
+        let gone = if self.is_group() {
+            !wm::key_groups(&self.devices).iter().any(|g| g.key == self.sel)
+        } else {
+            self.is_device() && !self.devices.iter().any(|d| d.name == self.sel)
+        };
+        if gone {
+            self.sel = "this".into();
+            self.pinned = None;
+        }
+    }
+
     /// A group of join-key members is shown (`group:...`).
     fn is_group(&self) -> bool {
         self.sel.starts_with("group:")
@@ -759,7 +773,7 @@ fn render_device(ui: &AppWindow, s: &State) {
         (2, ux::cant_yet(ux::Verb::Shell { as_root: false }, &d.shown()), String::new())
     } else {
         // A name with hidden characters is never printed as a command.
-        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tl shell {}", d.name) })
+        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tunlion shell {}", d.name) })
     };
     ui.set_why_kind(kind);
     ui.set_why(why.into());
@@ -1020,6 +1034,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
             s.ended.retain(|n, _| !holding.contains(n));
             s.read_failed = None;
             s.read_at = s.now;
+            s.leave_gone_page();
         }
         None => s.read_failed = Some(format!("tunlion did not answer in {} s.", READ.as_secs())),
     }
@@ -1844,7 +1859,7 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 bridge::lockdown::Off::NeedsTerminal => lockdown_off_in_terminal(c, device.as_deref()),
                 bridge::lockdown::Off::Cancelled => c.say(3, format!("Not approved. Lockdown is still on on {name}.")),
                 bridge::lockdown::Off::Refused(why) => c.say(2, format!("Lockdown is still on on {name}: {why}")),
-                bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tl devices.")),
+                bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tunlion devices.")),
             }
         }
         ProofFor::Key { group, many, .. } => {
@@ -2014,7 +2029,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             let chosen = common::prefs().terminal;
             let cmds = wm::terminal_commands(os_key(), &tl, &name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
             if spawn_first(&cmds) {
-                c.say(3, format!("Opened a terminal with tl shell {name}."));
+                c.say(3, format!("Opened a terminal with tunlion shell {name}."));
             } else {
                 // The owner's answer: when no terminal starts, say so and
                 // offer Settings; a pointer to the web shell comes later.
@@ -2275,7 +2290,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 match r {
                 Some((0, _)) => c.say(1, format!("Lockdown is on. No remote shell, command or folder reaches {here}.")),
                 Some((_, said)) => c.say(2, format!("Lockdown is still off: {}", wm::said_line(&said))),
-                None => c.say(2, "Couldn't confirm lockdown; check tl set lockdown."),
+                None => c.say(2, "Couldn't confirm lockdown; check tunlion set lockdown."),
                 }
             });
         });
@@ -2930,6 +2945,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/this", false),
     ("A/pinned", false),
     ("A/stopped", false),
+    ("C/first", false),
     ("A/readfail", false),
     ("A/fleetfail", false),
     ("A/settingsfail", false),
@@ -3049,6 +3065,13 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             requests["access_requests"] = Value::Array(vec![]);
         }
         "stopped" => status["running"] = Value::Bool(false),
+        // First run: no device but this one, nothing waiting, nothing sent.
+        "first" => {
+            devices["data"]["devices"] = Value::Array(vec![]);
+            requests["asks"] = Value::Array(vec![]);
+            requests["access_requests"] = Value::Array(vec![]);
+            requests["ending_soon"] = Value::Array(vec![]);
+        }
         "files" => pv["offer_live"] = pv["offer"].clone(),
         "joined" => {
             if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut) {
@@ -3431,6 +3454,23 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device page whose device is gone from the list falls back to this
+    /// device's page; one still there stays.
+    #[test]
+    fn a_page_for_a_device_that_is_gone_goes_to_this_device() {
+        let mut s = State::new("laptop".into(), 1000);
+        s.devices = wm::devices(&serde_json::json!({"data": {"devices": [{"name": "studio", "tier": "MESH", "online": true, "mesh": "studio.lion", "caps": []}]}}));
+        s.sel = "studio".into();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "studio");
+        s.devices.clear();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "this");
+        s.sel = "settings".into();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "settings", "a page that is not a device stays");
+    }
 
     #[test]
     fn a_read_that_ends_after_a_newer_one_was_applied_is_dropped() {
