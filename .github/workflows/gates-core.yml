@@ -378,7 +378,10 @@ jobs:
           TUNLION_TEST_AUTOSTART: "1"
           RUST_BACKTRACE: "1"
           TUNLION_GATE_RELEASE: "1"
+          # A known work dir, so a failed shard can upload it (below).
+          TUNLION_TEST_WORK: ${{ runner.temp }}/gates-work-unit
         run: |
+          mkdir -p "$TUNLION_TEST_WORK"
           export GATES_ONLY="$(bash tests/gates-shards.sh ids unit)"
           echo "shard unit: gates $GATES_ONLY"
           bash tests/gates.sh --with-relay 2>&1 | tee "$RUNNER_TEMP/gates-unit.log" || true
@@ -389,6 +392,27 @@ jobs:
         with:
           name: gates-log-unit
           path: ${{ runner.temp }}/gates-unit.log
+          if-no-files-found: warn
+
+      # The shard step above never fails (the ratchet judges the log), so a
+      # failed gate is read from the log. Its work dir (cargo output, backend and
+      # terminal logs) is kept for a week; the random payloads are not.
+      - name: Did a gate in this shard fail?
+        id: unitfail
+        if: always()
+        shell: bash
+        run: |
+          if grep -q '^FAIL' "$RUNNER_TEMP/gates-unit.log" 2>/dev/null; then echo "failed=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Keep the gates work dir after a failure
+        if: ${{ always() && steps.unitfail.outputs.failed == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gates-work-unit
+          path: |
+            ${{ runner.temp }}/gates-work-unit
+            !${{ runner.temp }}/gates-work-unit/*.bin
+          retention-days: 7
           if-no-files-found: warn
 
       # A code pairing delivers each side's certificate or fails on both sides

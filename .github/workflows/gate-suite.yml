@@ -744,11 +744,12 @@ jobs:
               # A script exits nonzero for NOT-EXERCISED alone too; that case
               # was reported above, so only a real failure is named here.
               echo "::error::$g exited $code"; rc=1
-            elif [ "$((got + nex))" -ne "$want" ]; then
-              echo "::error::$g passed $got gates but $want were expected; a gate did not run"; rc=1
+            elif [ "$((got + nex))" -lt "$want" ]; then
+              echo "::error::$g passed $got gates but at least $want are expected; a gate did not run"; rc=1
             elif [ "$nex" -gt 0 ]; then
               echo "$g: $got/$want gates passed, $nex NOT EXERCISED (reported above)"
             else
+              if [ "$((got + nex))" -gt "$want" ]; then echo "::warning::$g passed $got gates and the table says $want: raise its EXPECT entry to $got"; fi
               echo "$g: $got/$want gates passed"
             fi
           done
@@ -779,7 +780,8 @@ jobs:
           got=$(printf '%s\n' "$out" | grep -cE '^(PASS|KNOWN-RED):' || true)
           if [ "$code" -eq 124 ]; then echo "::error::$g HUNG (600s)"; exit 1; fi
           if [ "$code" -ne 0 ]; then echo "::error::$g exited $code"; exit 1; fi
-          if [ "$got" -ne "$want" ]; then echo "::error::$g passed $got gates but $want were expected"; exit 1; fi
+          if [ "$got" -lt "$want" ]; then echo "::error::$g passed $got gates but at least $want are expected"; exit 1; fi
+          if [ "$got" -gt "$want" ]; then echo "::warning::$g passed $got gates and want=$want: raise it to $got"; fi
           echo "$g: $got/$want gates passed"
 
       # A fleet sibling's ungranted shell is refused fast and by name, also on
@@ -799,7 +801,8 @@ jobs:
           got=$(printf '%s\n' "$out" | grep -cE '^(PASS|KNOWN-RED):' || true)
           if [ "$code" -eq 124 ]; then echo "::error::$g HUNG (600s)"; exit 1; fi
           if [ "$code" -ne 0 ]; then echo "::error::$g exited $code"; exit 1; fi
-          if [ "$got" -ne "$want" ]; then echo "::error::$g passed $got gates but $want were expected"; exit 1; fi
+          if [ "$got" -lt "$want" ]; then echo "::error::$g passed $got gates but at least $want are expected"; exit 1; fi
+          if [ "$got" -gt "$want" ]; then echo "::warning::$g passed $got gates and want=$want: raise it to $got"; fi
           echo "$g: $got/$want gates passed"
 
   # Fail fast on a red push, and re-run what that cancelled once a re-run

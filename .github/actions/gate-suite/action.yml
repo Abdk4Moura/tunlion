@@ -303,8 +303,15 @@ runs:
             echo "::error::$g HUNG: killed by the ${bound}s per-gate timeout, so the output above is partial and every gate after it in this suite still ran"; rc=1
           elif [ "$code" -ne 0 ]; then
             echo "::error::$g exited $code"; rc=1
-          elif [ "$got" -ne "$want" ]; then
-            echo "::error::$g passed $got gates but $want were expected; a gate did not run"; rc=1
+          elif [ "$got" -lt "$want" ]; then
+            echo "::error::$g passed $got gates but at least $want are expected; a gate did not run"; rc=1
+          elif [ "$got" -gt "$want" ]; then
+            # The table is a FLOOR. A gate added without its count bumped (or
+            # two pull requests each adding one) used to turn every run red
+            # although every gate passed; a gate that stops running still
+            # fails above. Raise the entry when you see this.
+            echo "::warning::$g passed $got gates and the table says $want: raise its EXPECT entry to $got"
+            echo "$g: $got gates passed (table floor $want)"
           else
             echo "$g: $got/$want gates passed"
           fi
