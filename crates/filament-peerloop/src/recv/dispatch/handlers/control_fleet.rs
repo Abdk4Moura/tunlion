@@ -1274,8 +1274,29 @@ impl RecvLoop<'_> {
                                     // a route grant on the advertiser,
                                     // from this device, containing the
                                     // prefix.
+                                    // Every prefix in ONE wait for the
+                                    // store. A busy store is no answer:
+                                    // the routes installed stay as they
+                                    // are, and the next announce decides
+                                    // (an empty restatement here would
+                                    // withdraw them, an exit route
+                                    // included).
+                                    let grants = match crate::access_gate::routes_via(
+                                        host.as_ref(),
+                                        conn.access_cache(),
+                                        idev,
+                                        &advertised,
+                                    ) {
+                                        Ok(g) => g,
+                                        Err(crate::access_gate::StoreBusy) => {
+                                            log.debug(&format!(
+                                                "  routes via {who} kept as they are: the access store is busy"
+                                            ));
+                                            return Ok(Step::NextPass);
+                                        }
+                                    };
                                     let granted = |cidr: &str| {
-                                        crate::access_gate::route_via(host.as_ref(), conn.access_cache(), idev, cidr)
+                                        advertised.iter().zip(&grants).any(|(c, g)| *g && c == cidr)
                                     };
                                     let RouteAcceptance {
                                         accepted: ok,
