@@ -79,6 +79,7 @@ export class PakeCeremony {
     this.secret = null // set ONLY after confirmation passes
     this._refused = false // our check of the peer's confirmation failed
     this.aborted = null // abort reason if the pairing was refused
+    this.abortKind = null // 'confirm-failed' | 'peer-refused' | 'old-peer' | 'protocol'
     this._pendingConfirmMac = null // a confirm that arrived before fingerprints
     this._resendAt = null
     this._resendStep = 0
@@ -135,13 +136,13 @@ export class PakeCeremony {
     const pake = data?.type === 'pake-msg' || data?.type === 'pake-confirm' || data?.type === 'pake-refused'
     if (pake && data.v !== PAKE_VERSION) {
       // A settled ceremony keeps its outcome: a stray old frame changes nothing.
-      if (!this.secret) this.aborted = OLD_PEER
+      if (!this.secret) { this.aborted = OLD_PEER; this.abortKind = 'old-peer' }
       return true
     }
     // The peer's confirmation check failed: end a ceremony that has not settled.
     if (data?.type === 'pake-refused') {
       // Only before we settle, and only from a peer that took part (we hold K).
-      if (!this.secret && this.haveK) this.aborted = PEER_REFUSED
+      if (!this.secret && this.haveK) { this.aborted = PEER_REFUSED; this.abortKind = 'peer-refused' }
       return true
     }
     // Our check of the peer's confirmation failed, and the peer re-sends it
@@ -169,6 +170,7 @@ export class PakeCeremony {
       if (this.haveK && data.ct && !this.session.hasKey()) {
         if (!this.session.absorbCiphertext(b64d(data.ct))) {
           this.aborted = 'malformed key-exchange ciphertext'
+          this.abortKind = 'protocol'
           return true
         }
       }
@@ -199,6 +201,7 @@ export class PakeCeremony {
       let binding = null
       try { binding = bindingFrom(data) } catch (e) {
         this.aborted = String(e?.message || e)
+        this.abortKind = 'protocol'
         return false
       }
       if (binding) {
@@ -215,7 +218,7 @@ export class PakeCeremony {
     const ok = this.temporary
       ? data.purpose === PURPOSE && data.access_role === 'host' && sameBinding(safeBinding(data), this.temporary.binding)
       : data.purpose === undefined && data.access_binding === undefined
-    if (!ok) this.aborted = 'pairing purpose/binding mismatch; temporary access cannot fall back to an ordinary pairing'
+    if (!ok) { this.aborted = 'pairing purpose/binding mismatch; temporary access cannot fall back to an ordinary pairing'; this.abortKind = 'protocol' }
     return ok
   }
 
@@ -234,6 +237,7 @@ export class PakeCeremony {
     const r = this.session.finish(b64d(msgB64), ekB64 ? b64d(ekB64) : new Uint8Array())
     if (r === 'malformed') {
       this.aborted = 'malformed key-exchange message'
+      this.abortKind = 'protocol'
       return
     }
     // 'wait': we encapsulate and this copy had no key; the element's own
@@ -259,6 +263,7 @@ export class PakeCeremony {
       this.staleConfirms += 1
     } else {
       this.aborted = 'key confirmation failed: wrong code or tampering (a server cannot forge this)'
+      this.abortKind = 'confirm-failed'
       // Tell the other side, so it ends with this instead of waiting out its deadline.
       this._refused = true
       this.sendSignal(this._refusal())

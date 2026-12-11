@@ -1282,7 +1282,7 @@ export function useTunlion() {
       pendingPakeRef.current = null
     } else if (p.aborted) {
       tel('pake-refused', { why: p.aborted })
-      setPairStatus(`pairing refused: ${p.aborted}`)
+      setPairStatus(p.abortKind ? { kind: 'ceremony-refused', outcome: p.abortKind } : `pairing refused: ${p.aborted}`)
       pakeRef.current = null
       pendingPakeRef.current = null
     }
