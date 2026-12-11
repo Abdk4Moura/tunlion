@@ -12,7 +12,7 @@
 // secret over the DataChannel; a received pair-keep means the peer is v1 → the
 // caller refuses with "update to pair securely".
 
-import initPake, { PakeSession, canonicalCaps, normCode, splitCode, splitChosenCode as wasmSplitChosenCode, ChannelOfferer, channelAnswer, channelRefusalLine } from '../pake/filament_pake.js'
+import initPake, { PakeSession, canonicalCaps, normCode, splitCode, splitChosenCode as wasmSplitChosenCode, ChannelOfferer, channelAnswer, channelRefusalLine, LinkHeartbeat } from '../pake/filament_pake.js'
 import pakeWasmUrl from '../pake/filament_pake_bg.wasm?url'
 import { validateChosenPassword } from './words.js'
 import { PakeCeremony } from '../net/app/pakePairing.js'
@@ -31,7 +31,7 @@ const utf8 = (s) => new TextEncoder().encode(s)
 /// imports the wasm itself and stays loadable in plain node.
 export async function channelKexApi() {
   await pakeReady()
-  return { ChannelOfferer, channelAnswer, channelRefusalLine }
+  return { ChannelOfferer, channelAnswer, channelRefusalLine, LinkHeartbeat }
 }
 
 // The caps v2 first-pairing agrees on. "transfer" is the L0 baseline (always

@@ -541,7 +541,10 @@ def liveness_step(previous, now, sent, identity, open_path, supported, ack,
         state = "up"
     if mutant == "idle-down" and phase == "up":
         state = "down"
-    redial = phase == "up" and state in ("suspect", "down") and mutant != "no-redial"
+    redial = (
+        (phase == "up" and state in ("suspect", "down"))
+        or (phase == "suspect" and state == "down")
+    ) and mutant != "no-redial"
     return (state, last, rtt), redial, False
 
 
@@ -581,7 +584,9 @@ def check_liveness(mutant=None):
                         assert last == before[1], ("L3 ignore invalid ACK", context)
                     if crash is not None and now - crash >= DOWN_AT and ever_up:
                         assert phase == "down", ("L4 dead stays down", context)
-                    if before[0] == "up" and phase in ("suspect", "down"):
+                    if (before[0] == "up" and phase in ("suspect", "down")) or (
+                        before[0] == "suspect" and phase == "down"
+                    ):
                         assert redial, ("L5 no redial delay", context)
                     else:
                         assert not redial, ("L5 no duplicate redial", context)

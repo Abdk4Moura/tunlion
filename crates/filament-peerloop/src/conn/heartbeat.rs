@@ -1,0 +1,134 @@
+use filament_transport::clock::now_ms;
+
+use super::{Conn, DropReason, Link};
+use crate::link_manager::liveness::{Liveness, RedialIntent};
+
+impl Conn {
+    /// Gather a generation-consistent snapshot. The registry owns the
+    /// deadlines and returns any edges to the caller; this observer never
+    /// replaces or tears down a primary transport.
+    pub(crate) fn observe_heartbeats(&mut self) -> Vec<RedialIntent> {
+        let links = &self.links;
+        self.heartbeat
+            .retain(|pid, _| links.get(pid).is_some_and(|l| l.transport.is_some()));
+        let now = now_ms();
+        // LAN device reservations authenticate against the current store;
+        // read it once per pass, and only when such a link is present.
+        let lan_devices: Vec<(String, String)> =
+            if links.values().any(|l| l.lan_binding.is_some()) {
+                self.store_devices()
+            } else {
+                Vec::new()
+            };
+        let mut suspect = Vec::new();
+        for (pid, link) in links {
+            let Some(t) = link.transport.as_deref() else {
+                continue;
+            };
+            if let Some(intent) = self.heartbeat.observe(
+                pid,
+                link.transport_id,
+                t,
+                verified_identity(self, link, &lan_devices),
+                now,
+            ) {
+                suspect.push(intent);
+            }
+        }
+        suspect
+    }
+
+    pub(crate) fn heartbeat_redial_is_current(&self, intent: &RedialIntent) -> bool {
+        if self.sid_retired(intent.pid()) {
+            return false;
+        }
+        self.links.get(intent.pid()).is_some_and(|link| {
+            link.transport.as_deref().is_some_and(|t| {
+                self.heartbeat
+                    .redial_is_current(intent, link.transport_id, t)
+            })
+        })
+    }
+
+    /// Act on one redial intent, revalidated against the current
+    /// generation at dispatch: Suspect builds a direct candidate alongside
+    /// the incumbent (never the generic rebuild, never a teardown);
+    /// Down may retire the incumbent first, then dials direct. A peer with
+    /// no pair binding gets no dial from here: roster and warm-hold events
+    /// own its return, and no fallback may target a retired generation.
+    pub(crate) async fn act_on_redial(&mut self, intent: &RedialIntent) {
+        if !self.heartbeat_redial_is_current(intent) {
+            return;
+        }
+        let pid = intent.pid().to_string();
+        let verdict = self.link_liveness(&pid);
+        self.redial_for_verdict(&pid, verdict).await;
+    }
+
+    /// The same action for a caller that observed the verdict itself (the
+    /// L3 tick on a route miss): re-reads nothing, acts on the verdict the
+    /// registry just published for this generation.
+    pub(crate) async fn redial_pid(&mut self, pid: &str) {
+        let verdict = self.link_liveness(pid);
+        self.redial_for_verdict(pid, verdict).await;
+    }
+
+    async fn redial_for_verdict(&mut self, pid: &str, verdict: Liveness) {
+        let binding = self
+            .links
+            .get(pid)
+            .and_then(|l| l.expected_secret.clone())
+            .or_else(|| {
+                let name = self.links.get(pid)?.verified_name.clone()?;
+                self.store_devices()
+                    .into_iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+            });
+        match verdict {
+            Liveness::Suspect => {
+                if let Some((name, secret)) = binding {
+                    self.log.debug(&format!(
+                        "heartbeat: link {pid} suspect; building a direct candidate alongside"
+                    ));
+                    self.start_upgrade_probe(pid, &name, &secret).await;
+                }
+            }
+            Liveness::Down => {
+                self.log.debug(&format!(
+                    "heartbeat: link {pid} down; retiring it and redialling direct"
+                ));
+                self.drop_link(pid, DropReason::VerdictDown);
+                if let Some((name, secret)) = binding {
+                    self.start_direct(pid, &name, &secret).await;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn link_liveness(&self, pid: &str) -> Liveness {
+        let Some(link) = self.links.get(pid) else {
+            return Liveness::Down;
+        };
+        let Some(t) = link.transport.as_deref() else {
+            return Liveness::Dialing;
+        };
+        self.heartbeat.verdict(pid, link.transport_id, t)
+    }
+}
+
+fn verified_identity(
+    conn: &Conn,
+    link: &Link,
+    lan_devices: &[(String, String)],
+) -> bool {
+    (link.trusted && link.verified_name.is_some())
+        || crate::access_gate::peer_device_key(link).is_some()
+        || link
+            .authenticated_device_name(
+                lan_devices,
+                &conn.builds.revoked_bindings,
+                &|name| conn.store_record_revoked(name),
+            )
+            .is_some()
+}

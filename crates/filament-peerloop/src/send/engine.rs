@@ -1427,7 +1427,7 @@ async fn drive_over(
             }
             Ev::PeerLeft(v) => {
                 let pid = v["id"].as_str().unwrap_or_default();
-                conn.drop_link(pid);
+                conn.drop_link(pid, crate::conn::DropReason::PeerGone);
             }
             Ev::PcState(pid, state) => conn.on_pc_state(&pid, &state).await,
             _ => {}

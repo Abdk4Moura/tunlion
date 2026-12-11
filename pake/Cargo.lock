@@ -266,6 +266,7 @@ version = "0.1.0"
 dependencies = [
  "filament-pair",
  "getrandom 0.2.17",
+ "tunlion-proto",
  "wasm-bindgen",
 ]
 
@@ -884,6 +885,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tunlion-proto"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

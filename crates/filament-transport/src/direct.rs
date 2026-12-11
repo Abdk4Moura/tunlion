@@ -537,7 +537,7 @@ thread_local! {
 
 pub struct DirectTransport {
     conn: quinn::Connection,
-    datagrams: std::sync::OnceLock<datagrams::PrimaryDatagrams>,
+    datagrams: Option<datagrams::PrimaryDatagrams>,
     send: Arc<Mutex<SendStream>>,
     /// Immutable identity of this transport attempt, captured before the reader
     /// can enqueue any inbound event.
@@ -607,10 +607,7 @@ use crate::clock::now_ms;
 
 impl DirectTransport {
     fn primary_datagrams(&self) -> Option<&datagrams::PrimaryDatagrams> {
-        self.primary.then(|| {
-            self.datagrams
-                .get_or_init(|| datagrams::PrimaryDatagrams::spawn(self.conn.clone()))
-        })
+        self.datagrams.as_ref()
     }
 
     /// Frame: [1B kind][4B BE len][payload].
@@ -1503,8 +1500,8 @@ pub fn make_transport_unread(
         lost_at_ms.clone(),
     );
     let transport: Arc<dyn Transport> = Arc::new(DirectTransport {
+        datagrams: primary.then(|| datagrams::PrimaryDatagrams::spawn(conn.clone())),
         conn,
-        datagrams: std::sync::OnceLock::new(),
         send: Arc::new(Mutex::new(send)),
         source,
         attempt,

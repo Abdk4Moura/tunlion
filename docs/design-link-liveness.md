@@ -81,7 +81,7 @@ plus RTT only when `Up`.
 | Proving | Send a probe immediately. `Up` requires verified, current-generation identity and a fresh ACK. Either prerequisite can arrive first. Transport loss ends the generation; no ACK means it never appears online. Establishment and identity deadlines remain separate. |
 | Up | Send a fresh probe every 2 s with a 2 s response window. A matching ACK updates RTT from a monotonic clock. If neither of the next two probes answers by its deadline (6 s after the last successful challenge was sent), enter Suspect. Hard closure/revocation cannot leave an Up projection. |
 | Suspect | Emit a redial intent on entry, independent of the periodic scan. Coalesce with any existing attempt; keep access policy, capacity and retry limits. Keep probing the incumbent. A fresh same-generation ACK can recover it; a verified, answering candidate can replace it. |
-| Down | At 9 s from the send time of the last acknowledged challenge (plus at most 1 s dispatch budget), report Down. An ACK still in flight at peer death cannot restart the full allowance. A timeout does not sever the incumbent or terminate existing streams. Continue recovery until hard close, policy retirement or safe handoff. Late/duplicate ACKs for expired challenges or another generation cannot revive it. |
+| Down | At 9 s from the send time of the last acknowledged challenge (plus at most 1 s dispatch budget), report Down and emit a second redial intent. An ACK still in flight at peer death cannot restart the full allowance. Only at Down may the incumbent be retired before a candidate answers; at Suspect it stays serving while a candidate builds alongside. Continue recovery until hard close, policy retirement or safe handoff. Late/duplicate ACKs for expired challenges or another generation cannot revive it. |
 
 Each endpoint echoes a small nonce on the same path; only the requester
 interprets the ACK. Use distinct wire framing and generation-scoped bounded
@@ -90,9 +90,9 @@ separate unordered, expiry-limited DataChannel and a dedicated QUIC datagram
 frame, distinct from IP payloads. Demux before application writes/read
 holds. This avoids application head-of-line and retransmission backoff of
 individual heartbeat frames, but cannot eliminate path or association loss.
-New endpoints must negotiate support; legacy peers must not be severed or
-put into a tight redial loop for not speaking the protocol. Without a fresh
-ACK, display reachability unknown/not confirmed, not inferred online.
+Negotiate the heartbeat lane as part of establishing the path. There is no
+legacy compatibility mode and no fallback reachability signal. An open
+transport without a fresh ACK cannot be Up.
 
 Carrier integration constraints:
 
@@ -110,6 +110,56 @@ Carrier integration constraints:
 * Stamp ACK arrival at the carrier. RTT uses the arrival time; current
   reachability evaluates freshness using manager dispatch time. A queued
   ACK must not move the manager's clock backwards.
+
+### Parallel recovery rendezvous
+
+Never call the existing generic WebRTC rebuild on Suspect: it replaces the
+only PC indexed by the remote SID. Allocate a separate signaling session for
+the candidate with its own generation and an expiring rendezvous bound to
+the incumbent peer key. The invite is sent over signaling, since the current
+path may be mute. An invite must be authenticated independently of the
+server's asserted name and SID. Only the expected peer may consume it;
+duplicate invites for the same attempt coalesce, and old invites cannot
+overwrite a newer generation. Reusing the incumbent session's token would
+retire its SID on a new join and is forbidden.
+
+A queued redial carries the exact peer and generation that requested it.
+Revalidate it against the current registry when the dial starts and before
+starting any fallback. A newer session or explicit retirement invalidates
+the queued work, even if a stale roster entry still exists. Do not select a
+redial target by scanning historical SIDs for the same display name.
+Only a newer session authenticated as the same peer can supersede an
+incumbent by identity. A signaling departure can retire a SID as a dial
+target without closing a still-answering transport. An unsolicited roster
+entry cannot retire another peer's transport by claiming its name or UID.
+
+L3 currently stores the transport in the destination route
+(`peerloop/l3/mod.rs:634,913,931,1546`). Its reader can finish while the
+route stays pointed at that transport, until a fresh announce calls
+`add_peer`. Old PID teardown can also remove the host address after a new
+PID installed it (`l3/mod.rs:1228`). Keep verified overlay destinations and
+subnet grants separate from the selected transport. An Up replacement for
+the same peer must publish its generation to the route and start its
+datagram pump as one update. Only that exact generation can detach its
+route. An explicit device revocation is different: revoke by verified peer
+key, across all generations, before removing its destination or grants.
+The first packet to a verified destination with no selected Up route
+requests the same coalesced redial, without selecting a stale transport.
+Keep the overlay destination while the path is unavailable; loss of a path
+does not revoke the address or change overlay identity. No TUN or daemon
+restart is necessary. Test primary loss during traffic, a new Up within
+the recovery bound, and late cleanup from the old generation. As for exec,
+the recovery bound assumes the replacement can establish and prove itself;
+a heartbeat cannot guarantee network availability.
+
+The candidate does not become a routing target after signaling, open, or
+identity proof alone. Require its own same-generation ACK and the expected
+verified identity. Change the selected generation as one manager transition;
+then retire the old path without interrupting already-pinned streams. If
+the candidate fails, discard it without changing incumbent selection. A
+fresh ACK can also recover the incumbent while the candidate is in flight.
+`proofs/transport_upgrade_model.py` checks separate slots, no premature
+teardown, and no reuse of ACKs across generations.
 
 ### What the bounds mean
 

@@ -45,12 +45,19 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
-        if conn.links.contains_key(&pid) {
+        // A stream-local failure does not condemn a heartbeat-live link:
+        // its streams fail individually, the link stays for the next one.
+        // Only a link the manager does not hold Up is dropped here.
+        let heartbeat_live = matches!(
+            conn.link_liveness(&pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        );
+        if conn.links.contains_key(&pid) && !heartbeat_live {
             log.debug(&format!(
                 "tunlion: dropping zombie warm link to '{pid}' (black-holed a stream)"
             ));
             // Drop first: its close releases a sync task parked in a write.
-            conn.drop_link(&pid);
+            conn.drop_link(&pid, crate::conn::DropReason::WedgedLink);
             sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
             #[cfg(feature = "pty-server")]
             crate::recv::servers::shell::retire_link(

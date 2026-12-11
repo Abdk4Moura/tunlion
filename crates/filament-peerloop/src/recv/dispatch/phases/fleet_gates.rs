@@ -140,7 +140,7 @@ impl RecvLoop<'_> {
             .collect();
         for p in overdue {
             log.debug(&format!("lan: closing {p}: its fleet-hello did not verify in time"));
-            conn.drop_link(&p);
+            conn.drop_link(&p, crate::conn::DropReason::Refused);
         }
         fleet_deferred_offers.retain(|(p, _, _)| conn.links.contains_key(p));
 

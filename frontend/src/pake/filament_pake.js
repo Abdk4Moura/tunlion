@@ -230,6 +230,91 @@ export class ChannelOfferer {
 if (Symbol.dispose) ChannelOfferer.prototype[Symbol.dispose] = ChannelOfferer.prototype.free;
 
 /**
+ * A browser link uses exactly the native manager's transition policy.
+ */
+export class LinkHeartbeat {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        LinkHeartbeatFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_linkheartbeat_free(ptr, 0);
+    }
+    /**
+     * @param {bigint} nonce
+     * @param {bigint} received_ms
+     * @param {bigint} now_ms
+     */
+    acknowledge(nonce, received_ms, now_ms) {
+        wasm.linkheartbeat_acknowledge(this.__wbg_ptr, nonce, received_ms, now_ms);
+    }
+    /**
+     * @param {boolean} verified
+     * @param {bigint} now_ms
+     * @returns {boolean}
+     */
+    advance(verified, now_ms) {
+        const ret = wasm.linkheartbeat_advance(this.__wbg_ptr, verified, now_ms);
+        return ret !== 0;
+    }
+    heartbeatSupported() {
+        wasm.linkheartbeat_heartbeatSupported(this.__wbg_ptr);
+    }
+    /**
+     * @param {bigint} now_ms
+     */
+    constructor(now_ms) {
+        const ret = wasm.linkheartbeat_new(now_ms);
+        this.__wbg_ptr = ret;
+        LinkHeartbeatFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {bigint} now_ms
+     * @returns {boolean}
+     */
+    probeDue(now_ms) {
+        const ret = wasm.linkheartbeat_probeDue(this.__wbg_ptr, now_ms);
+        return ret !== 0;
+    }
+    /**
+     * @returns {bigint | undefined}
+     */
+    rttMs() {
+        const ret = wasm.linkheartbeat_rttMs(this.__wbg_ptr);
+        return ret[0] === 0 ? undefined : BigInt.asUintN(64, ret[1]);
+    }
+    /**
+     * @param {bigint} nonce
+     * @param {bigint} now_ms
+     * @returns {boolean}
+     */
+    tryProbe(nonce, now_ms) {
+        const ret = wasm.linkheartbeat_tryProbe(this.__wbg_ptr, nonce, now_ms);
+        return ret !== 0;
+    }
+    /**
+     * @returns {string}
+     */
+    verdict() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.linkheartbeat_verdict(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+}
+if (Symbol.dispose) LinkHeartbeat.prototype[Symbol.dispose] = LinkHeartbeat.prototype.free;
+
+/**
  * A live pairing session for the browser (SPAKE2 plus ML-KEM-768). Owns
  * the secret scalar and the decapsulation key.
  */
@@ -729,6 +814,9 @@ const ChannelKeysFinalization = (typeof FinalizationRegistry === 'undefined')
 const ChannelOffererFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_channelofferer_free(ptr, 1));
+const LinkHeartbeatFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_linkheartbeat_free(ptr, 1));
 const PakeSessionFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_pakesession_free(ptr, 1));

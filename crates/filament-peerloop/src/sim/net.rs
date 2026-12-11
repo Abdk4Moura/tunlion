@@ -1246,6 +1246,7 @@ impl DirectBackend for SimDirectBackend {
                     last_heard_ms: last_heard_ms.clone(),
                     last_idle_ms,
                     out_tx: tx,
+                    beat_nonce: std::sync::Mutex::new(None),
                     cb,
                     dtls: None,
                 });
@@ -1373,6 +1374,9 @@ struct SimTransport {
     last_heard_ms: Arc<AtomicU64>,
     last_idle_ms: Arc<AtomicU64>,
     out_tx: mpsc::UnboundedSender<SimWireMsg>,
+    /// The last heartbeat nonce sent on this link; the next
+    /// `take_heartbeat_ack` answers it, as the far end's echo would.
+    beat_nonce: std::sync::Mutex<Option<u64>>,
     cb: Option<Vec<u8>>,
     /// A WebRTC channel's DTLS fingerprints (ours, theirs); None for direct.
     dtls: Option<(String, String)>,
@@ -1426,6 +1430,26 @@ impl Transport for SimTransport {
 
     fn heard_ms(&self) -> Option<u64> {
         Some(clock::now_ms().saturating_sub(self.last_heard_ms.load(Ordering::Acquire)))
+    }
+
+    fn heartbeat_ready(&self) -> bool {
+        true
+    }
+
+    fn send_heartbeat(&self, nonce: u64) -> Result<()> {
+        if self.dead.load(Ordering::Acquire) {
+            anyhow::bail!("sim transport closed");
+        }
+        *self.beat_nonce.lock().unwrap_or_else(|e| e.into_inner()) = Some(nonce);
+        Ok(())
+    }
+
+    fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
+        let nonce = self.beat_nonce.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        Some(filament_transport::heartbeat::HeartbeatAck {
+            nonce,
+            received_ms: clock::now_ms(),
+        })
     }
 
     fn is_alive(&self) -> bool {
@@ -1499,6 +1523,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             last_heard_ms: last_heard_ms.clone(),
             last_idle_ms: Arc::new(AtomicU64::new(clock::now_ms())),
             out_tx,
+            beat_nonce: std::sync::Mutex::new(None),
             // A DataChannel exposes no RFC 5705 exporter; the fleet hello
             // binds to the link nonce instead (CONTRACT.md "Link channel binding").
             cb: None,

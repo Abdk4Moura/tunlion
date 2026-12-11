@@ -390,6 +390,134 @@ def print_trace(r, title):
 
 
 # ======================================================================= main
+def check_rendezvous(mutant=None):
+    # An incumbent and candidate occupy distinct signaling slots. Evidence
+    # arrives out of order and is scoped to the current candidate generation.
+    # Enumerate failed/restarted candidates, stale evidence and cutovers.
+    initial = ("up", 0, None, False, False, "incumbent")
+    frontier = {initial}
+    checked = 0
+    events = ("suspect", "recover", "down", "candidate-lost", "candidate-proof",
+              "candidate-ack", "old-ack", "stale-candidate-ack", "poll")
+    for _ in range(9):
+        after = set()
+        for state, event in product(frontier, events):
+            path, serial, candidate, proof, ack, selected = state
+            old_path = path
+            valid = candidate is not None
+            if event == "suspect" and path == "up":
+                path = "suspect"
+                if not valid:
+                    serial += 1
+                    candidate = ("incumbent" if mutant == "overwrite-sid" else "candidate", serial)
+                if mutant == "tear-before-answer":
+                    path = "absent"
+            elif event == "recover" and path == "suspect":
+                path = "up"
+            elif event == "down" and path in ("up", "suspect"):
+                path = "down"
+            elif event == "candidate-lost" and valid:
+                candidate, proof, ack = None, False, False
+            elif event == "candidate-proof" and valid:
+                proof = True
+            elif event == "candidate-ack" and valid:
+                ack = True
+            elif event in ("old-ack", "stale-candidate-ack") and valid and mutant == "borrow-ack":
+                ack = True
+
+            assert candidate is None or candidate[0] != "incumbent", ("slots overlap", state, event)
+            if old_path in ("up", "suspect") and path == "absent":
+                assert False, ("destroy then race", state, event)
+            if event in ("old-ack", "stale-candidate-ack"):
+                assert ack == state[4], ("foreign ACK", state, event)
+            if candidate is not None and ((proof and ack) or mutant == "promote-on-open"):
+                assert proof and ack, ("promotion before proof and ACK", state, event)
+                # Atomic selected-generation change. Old path retirement is
+                # after selection, never a state in which no path is selected.
+                selected = candidate
+                assert selected[1] == serial
+                continue  # selection ends this attempt
+            if event == "suspect" and old_path == "up":
+                assert candidate is not None, ("no immediate redial intent", state)
+            assert selected == "incumbent", ("unproven selection", state)
+            after.add((path, serial, candidate, proof, ack, selected))
+            checked += 1
+        frontier = after
+    return checked
+
+
+def check_redial_generation(mutant=None):
+    # A redial intent can wait for capacity or for an off-loop builder. A
+    # restart can change the registry while that intent waits, even before
+    # known-peer-left arrives. Carry the exact generation across the queue.
+    frontier = {(0, 0, None, None, ())}  # serial, current, queued, fallback, old roster rows
+    checked = 0
+    for _ in range(7):
+        after = set()
+        for (serial, current, queued, fallback, roster), event in product(
+            frontier, ("queue", "appear", "retire", "old-left", "dispatch", "fallback")
+        ):
+            if event == "queue":
+                queued = current
+            elif event == "appear":
+                if current is not None:
+                    roster = (*roster, current)
+                serial += 1
+                current = serial
+            elif event == "retire":
+                current = None
+            elif event == "old-left":
+                roster = roster[1:]
+            elif event == "dispatch" and queued is not None:
+                if queued == current or mutant == "dial-retired-generation":
+                    assert queued == current, ("dial of superseded generation", queued, current, roster)
+                    fallback = queued
+                queued = None
+            elif event == "fallback" and fallback is not None:
+                if fallback == current or mutant == "fall-back-to-retired-generation":
+                    assert fallback == current, ("fallback to superseded generation", fallback, current, roster)
+                fallback = None
+            after.add((serial, current, queued, fallback, roster))
+            checked += 1
+        frontier = after
+    return checked
+
+
+def check_l3_rebind(mutant=None):
+    # One verified overlay destination. Its address stays stable across a
+    # process restart, but its selected transport generation may change.
+    # Keep a packet in flight while generation 0 dies. Generation 1 becomes
+    # Up within the recovery bound; old teardown may arrive alongside it.
+    checked = 0
+    for ready_at, old_close_at, packet_phase in product(range(1, 11), range(12), range(3)):
+        selected, route = 0, 0
+        redial_pending = False
+        deliveries = []
+        for now in range(12):
+            if now == 0:
+                selected = None
+                if mutant != "keep-dead-route":
+                    route = None
+            if now == ready_at:
+                selected = 1
+                if mutant != "never-rebind":
+                    route = selected
+                redial_pending = False
+            if now == old_close_at and (route == 0 or mutant == "old-close-erases-route"):
+                route = None
+            if now % 3 == packet_phase or now >= ready_at:
+                if route is None:
+                    if not redial_pending and mutant != "drop-without-redial":
+                        redial_pending = True
+                    assert redial_pending, ("L3 miss did not request redial", now, ready_at)
+                else:
+                    assert route == selected, ("L3 used an unselected generation", now, selected, route)
+                    deliveries.append(now)
+            checked += 1
+        assert deliveries and deliveries[0] == ready_at, ("L3 did not recover when the replacement reached Up", ready_at, deliveries)
+    return checked
+
+
 if __name__ == '__main__':
     print("=" * 78)
     print("TRANSPORT-UPGRADE PROOF  (two paths; destroy-then-race vs build-alongside)")
@@ -709,6 +837,33 @@ if __name__ == '__main__':
             banner(r, indent='  ')
 
     # ------------------------------------------------------------- theorems
+    n = check_rendezvous()
+    for mutant in ("overwrite-sid", "tear-before-answer", "promote-on-open", "borrow-ack"):
+        try:
+            check_rendezvous(mutant)
+        except AssertionError:
+            pass
+        else:
+            raise SystemExit(f"rendezvous mutant survived: {mutant}")
+    print(f"\nParallel candidate: {n} transitions, four mutants caught")
+    n = check_redial_generation()
+    for mutant in ("dial-retired-generation", "fall-back-to-retired-generation"):
+        try:
+            check_redial_generation(mutant)
+        except AssertionError:
+            pass
+        else:
+            raise SystemExit(f"redial generation mutant survived: {mutant}")
+    print(f"Redial generation: {n} transitions, two retired-generation mutants caught")
+    n = check_l3_rebind()
+    for mutant in ("keep-dead-route", "never-rebind", "old-close-erases-route", "drop-without-redial"):
+        try:
+            check_l3_rebind(mutant)
+        except AssertionError:
+            pass
+        else:
+            raise SystemExit(f"L3 recovery mutant survived: {mutant}")
+    print(f"L3 rebind: {n} transitions, four mutants caught")
     print("\n" + "=" * 78)
     print("THEOREMS")
     print("=" * 78)
