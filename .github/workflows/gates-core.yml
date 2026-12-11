@@ -262,7 +262,9 @@ jobs:
     needs: [changes, core-shards, unit, direct-flap]
     if: ${{ !github.event.pull_request.draft && !cancelled() && needs.changes.outputs.rust != 'false' }}
     name: deterministic core ratchet
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
+    # Keep the verdict off the owner's Mac. Use the same build-1 light pool
+    # as classification when enabled, and hosted Ubuntu for forks or fallback.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && contains(fromJSON(vars.CLASSIFY_RUNS_ON || '[]'), 'build-1') && fromJSON('["self-hosted","build-1"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
