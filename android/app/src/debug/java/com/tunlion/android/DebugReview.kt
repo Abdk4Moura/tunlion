@@ -55,7 +55,7 @@ class DebugReview : ReviewHook {
         var sending by remember { mutableStateOf(false) }
         val image = remember(shot) { shot.asImageBitmap() }
         Dialog(onDismissRequest = { if (!sending) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Surface(Modifier.fillMaxSize(), color = tl.bg) {
+            Box(Modifier.fillMaxSize().background(tl.bg)) {
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Review this screen", style = TlType.title, color = tl.ink)
@@ -79,21 +79,25 @@ class DebugReview : ReviewHook {
                                 Paint().apply { color = android.graphics.Color.WHITE; textSize = 14.dp.toPx(); textAlign = Paint.Align.CENTER; isFakeBoldText = true })
                         }
                     }
-                    OutlinedTextField(note, { note = it.take(4000) }, Modifier.fillMaxWidth(), minLines = 2, maxLines = 5,
-                        label = { Text("What should change?") }, enabled = !sending && !sent,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences))
+                    TlField(note, { note = it.take(4000) }, "What should change?",
+                        enabled = !sending && !sent, minLines = 2, maxLines = 5,
+                        keyboard = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences))
                     if (sent) Text("Sent to the review loop", style = TlType.body, color = tl.ok)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        TextButton(onClick = onDismiss, enabled = !sending) { Text(if (sent) "Close" else "Cancel", color = tl.ink) }
-                        if (pins.isNotEmpty() && !sent) TextButton(onClick = { pins.removeAt(pins.lastIndex) }) { Text("Undo pin", color = tl.ink) }
-                        Button(enabled = !sending && !sent && (note.isNotBlank() || pins.isNotEmpty()), onClick = {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        QuietLink(if (sent) "Close" else "Cancel") { if (!sending) onDismiss() }
+                        if (pins.isNotEmpty() && !sent) QuietLink("Undo pin") { pins.removeAt(pins.lastIndex) }
+                        Spacer(Modifier.weight(1f))
+                        PrimaryButton("Send", busy = sending,
+                            enabled = !sending && !sent && (note.isNotBlank() || pins.isNotEmpty()),
+                            modifier = Modifier.widthIn(min = 120.dp)) {
                             sending = true
                             scope.launch {
                                 val ok = withContext(Dispatchers.IO) { runCatching { write(context, shot, screen, note.trim(), pins.toList()) }.isSuccess }
                                 sending = false
                                 if (ok) { sent = true; tick(view, strong = true); delay(900); onDismiss() }
                             }
-                        }, colors = ButtonDefaults.buttonColors(containerColor = tl.ink, contentColor = tl.inv)) { Text("Send") }
+                        }
                     }
                 }
             }

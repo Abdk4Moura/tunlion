@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -88,14 +89,15 @@ fun FeedbackEditor(source: Bitmap, onDismiss: () -> Unit, onShare: suspend (Bitm
     var error by remember { mutableStateOf<String?>(null) }
     var sharing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val tl = LocalTl.current
     Dialog(onDismissRequest = { if (!sharing) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().background(tl.bg)) {
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
                 Text(if (cropped == null) "Select a part of the app" else "Comment on this section",
-                    style = MaterialTheme.typography.titleLarge)
+                    style = TlType.title, color = tl.ink)
                 Text(if (cropped == null) "Drag around the part you want to change. Nothing is sent yet."
                     else "Only this crop and your comment will be shared.",
-                    style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(vertical = 8.dp))
+                    style = TlType.body, color = tl.sub, modifier = Modifier.padding(vertical = 8.dp))
                 val shown = cropped ?: source
                 val image = remember(shown) { shown.asImageBitmap() }
                 var canvasSize by remember { mutableStateOf(IntSize.Zero) }
@@ -124,16 +126,20 @@ fun FeedbackEditor(source: Bitmap, onDismiss: () -> Unit, onShare: suspend (Bitm
                     }
                 }
                 if (cropped != null) {
-                    OutlinedTextField(value = comment, onValueChange = { comment = it.take(2000) },
-                        label = { Text("What should change?") }, minLines = 2, maxLines = 4,
-                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp), enabled = !sharing)
+                    Box(Modifier.padding(top = 12.dp)) {
+                        TlField(comment, { comment = it.take(2000) }, "What should change?",
+                            enabled = !sharing, minLines = 2, maxLines = 4)
+                    }
                 }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = onDismiss, enabled = !sharing) { Text("Cancel") }
-                    if (cropped != null) TextButton(onClick = { cropped = null }, enabled = !sharing) { Text("Reselect") }
-                    Button(enabled = !sharing && if (cropped == null) (selection?.width ?: 0f) >= 24 && (selection?.height ?: 0f) >= 24 else comment.isNotBlank(),
-                        onClick = {
+                error?.let { Text(it, color = tl.bad, style = TlType.small) }
+                Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    QuietLink("Cancel", Modifier.alpha(if (sharing) 0.5f else 1f)) { if (!sharing) onDismiss() }
+                    if (cropped != null) QuietLink("Reselect", Modifier.alpha(if (sharing) 0.5f else 1f)) { if (!sharing) cropped = null }
+                    Spacer(Modifier.weight(1f))
+                    PrimaryButton(if (cropped == null) "Use this section" else "Share feedback", busy = sharing,
+                        enabled = if (cropped == null) (selection?.width ?: 0f) >= 24 && (selection?.height ?: 0f) >= 24 else comment.isNotBlank(),
+                        modifier = Modifier.widthIn(min = 160.dp)) {
                             val current = cropped
                             if (current == null) selection?.let { rect ->
                                 val left = floor(rect.left).toInt().coerceIn(0, source.width - 1)
@@ -147,7 +153,7 @@ fun FeedbackEditor(source: Bitmap, onDismiss: () -> Unit, onShare: suspend (Bitm
                                 catch (_: Exception) { error = "Could not open sharing. Try again." }
                                 finally { sharing = false }
                             }
-                        }) { Text(if (cropped == null) "Use this section" else if (sharing) "Preparing…" else "Share feedback") }
+                        }
                 }
             }
         }

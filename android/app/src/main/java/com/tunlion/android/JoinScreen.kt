@@ -506,14 +506,14 @@ internal fun JoinAsChoice(selected: JoinAs?, enabled: Boolean, locked: Boolean =
         Text(if (locked) JoinStrings.SET_BY_INVITATION else JoinStrings.JOIN_AS, style = TlType.small, color = tl.sub,
             modifier = Modifier.padding(start = 4.dp))
         Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            JoinAsCard(JoinStrings.AS_MINE, JoinStrings.AS_MINE_SUB, selected == JoinAs.OWN_DEVICE, enabled, locked) { onSelect(JoinAs.OWN_DEVICE) }
-            JoinAsCard(JoinStrings.AS_TEMP, JoinStrings.AS_TEMP_SUB, selected == JoinAs.TEMPORARY, enabled, locked) { onSelect(JoinAs.TEMPORARY) }
+            JoinAsCard(Icons.Outlined.Devices, JoinStrings.AS_MINE, JoinStrings.AS_MINE_SUB, selected == JoinAs.OWN_DEVICE, enabled, locked) { onSelect(JoinAs.OWN_DEVICE) }
+            JoinAsCard(Icons.Outlined.Schedule, JoinStrings.AS_TEMP, JoinStrings.AS_TEMP_SUB, selected == JoinAs.TEMPORARY, enabled, locked) { onSelect(JoinAs.TEMPORARY) }
         }
     }
 }
 
 @Composable
-private fun JoinAsCard(title: String, sub: String, on: Boolean, enabled: Boolean, locked: Boolean, onClick: () -> Unit) {
+private fun JoinAsCard(icon: ImageVector, title: String, sub: String, on: Boolean, enabled: Boolean, locked: Boolean, onClick: () -> Unit) {
     val tl = LocalTl.current
     val view = LocalView.current
     val border by animateColorAsState(if (on) tl.ink else tl.rule, tween(160), label = "as-border")
@@ -527,15 +527,20 @@ private fun JoinAsCard(title: String, sub: String, on: Boolean, enabled: Boolean
         .heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp)
         .alpha(if (locked && !on) 0.45f else 1f),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        // The radio mark: a ring, and an ink dot that springs in when chosen.
-        Box(Modifier.size(20.dp).border(1.5.dp, if (on) tl.ink else tl.sub, androidx.compose.foundation.shape.CircleShape),
+        // The intent row's face: a soft tile with the kind's icon, filled ink when chosen.
+        Box(Modifier.size(40.dp).clip(Radii.control).background(if (on) tl.ink else tl.soft, Radii.control),
             contentAlignment = Alignment.Center) {
-            Box(Modifier.size(10.dp).graphicsLayer { scaleX = dot; scaleY = dot }
-                .background(tl.ink, androidx.compose.foundation.shape.CircleShape))
+            Icon(icon, null, tint = if (on) tl.inv else tl.ink, modifier = Modifier.size(21.dp))
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = tl.ink)
             Text(sub, style = TlType.small, color = tl.sub)
+        }
+        // The chosen mark at the right: a ring, and an ink dot that springs in when chosen.
+        Box(Modifier.size(20.dp).border(1.5.dp, if (on) tl.ink else tl.sub, androidx.compose.foundation.shape.CircleShape),
+            contentAlignment = Alignment.Center) {
+            Box(Modifier.size(10.dp).graphicsLayer { scaleX = dot; scaleY = dot }
+                .background(tl.ink, androidx.compose.foundation.shape.CircleShape))
         }
     }
 }

@@ -94,11 +94,6 @@ internal fun OwnerConsentScreen(question: String?, outcome: ConsentOutcome?, bus
     Column(Modifier.dropObscured(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // No is the default: the filled button, first in reading and focus order.
         PrimaryButton(ConsentStrings.NO, busy, spoken = ConsentStrings.NO_SPOKEN) { onAnswer(false) }
-        OutlinedButton(onClick = { onAnswer(true) }, enabled = !busy,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)
-                .semantics { contentDescription = ConsentStrings.YES_SPOKEN },
-            shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) {
-            Text(ConsentStrings.YES, color = tl.ink, fontWeight = FontWeight.Medium)
-        }
+        SecondaryButton(ConsentStrings.YES, enabled = !busy, spoken = ConsentStrings.YES_SPOKEN) { onAnswer(true) }
     }
 }

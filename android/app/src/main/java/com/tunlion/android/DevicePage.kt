@@ -63,14 +63,20 @@ internal fun linkWord(p: CoreProbe.Link): String = when {
 @Composable
 internal fun GlancePanel(device: CoreDevice, facts: CoreDeviceFacts?, lastProbe: CoreProbe.Link?) {
     val route = when {
-        device.online != true -> null
+        device.link !is LinkState.Online -> null
         lastProbe != null -> linkWord(lastProbe)
-        else -> when (device.route) { "relayed" -> "via relay"; "lan" -> "local network"; "direct" -> "direct"; null -> null; else -> "connected" }
+        else -> routeWordForStatus((device.link as LinkState.Online).route)
     }
+    // Last seen is history the core recorded, shown whenever the device is not
+    // online now: a fact, never a presence claim of its own.
+    val lastSeen = if (device.link !is LinkState.Online)
+        facts?.lastSeen?.let { whenWords(it) }
+            ?: (device.link as? LinkState.Offline)?.seenText?.takeIf { it.isNotBlank() }
+        else null
     val rows = listOfNotNull(
         route?.let { "Route" to it },
         lastProbe?.rttMs?.let { "Latency" to "$it ms" },
-        if (device.online == false) facts?.lastSeen?.let { "Last seen" to whenWords(it) } else null,
+        lastSeen?.let { "Last seen" to it },
         facts?.os?.let { "System" to it },
         "Kind" to deviceKindLabel(device),
     )
@@ -123,7 +129,6 @@ internal fun AddressesPanel(facts: CoreDeviceFacts) {
  * goes direct, the node lets go and the path pulls straight on a spring, and a
  * light runs along it once.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ReachSheet(core: TunlionCore, device: CoreDevice, onLink: (CoreProbe.Link) -> Unit, onDismiss: () -> Unit) {
     val tl = LocalTl.current
@@ -159,13 +164,15 @@ internal fun ReachSheet(core: TunlionCore, device: CoreDevice, onLink: (CoreProb
         if (reduce) snap() else spring(dampingRatio = 0.45f, stiffness = 160f), label = "straight")
     val run = remember { Animatable(0f) }
     LaunchedEffect(straight >= 0.99f) { if (straight >= 0.99f && !reduce) run.animateTo(1f, tween(700, easing = FastOutSlowInEasing)) }
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = tl.surf,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-        dragHandle = { BottomSheetDefaults.DragHandle(color = tl.rule) }) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 24.dp).padding(bottom = 20.dp),
+    TlSheet(onDismiss, tall = true) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("Connection to ${device.name}", style = TlType.title, color = tl.ink)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(device.name, style = TlType.title, color = tl.ink,
+                    modifier = Modifier.semantics { heading() })
+                Text(listOfNotNull(linkText(device.link), relationshipWord(device.relationship)).joinToString(" · "),
+                    style = TlType.small, color = tl.sub)
+            }
             // The path: this phone at the left, the device at the right.
             val linkColor = if (last == null) tl.rule else if (last.relayed) tl.warn else tl.ok
             val ink = tl.ink; val sub = tl.sub; val acc = tl.acc; val surf = tl.surf; val warn = tl.warn
@@ -185,7 +192,7 @@ internal fun ReachSheet(core: TunlionCore, device: CoreDevice, onLink: (CoreProb
                 }
                 // The light that runs along the straight path once.
                 if (run.value in 0.01f..0.99f) drawCircle(acc, 5.dp.toPx(), Offset(a.x + (b.x - a.x) * run.value, y))
-                drawCircle(ink, 8.dp.toPx(), a); drawCircle(if (device.online == true) ink else sub, 8.dp.toPx(), b)
+                drawCircle(ink, 8.dp.toPx(), a); drawCircle(if (device.link is LinkState.Online) ink else sub, 8.dp.toPx(), b)
             }
             Row(Modifier.fillMaxWidth()) {
                 Text("This phone", style = TlType.small, color = tl.sub, modifier = Modifier.weight(1f))

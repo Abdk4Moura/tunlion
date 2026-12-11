@@ -2,11 +2,14 @@ package com.tunlion.android
 
 import android.app.Activity
 import android.view.WindowManager
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
@@ -124,18 +127,26 @@ internal fun OwnerKeyScreen(core: TunlionCore, onSensitiveScreen: (Boolean) -> U
                 modifier = Modifier.semantics { heading() })
             SecondaryText(OwnerKeyStrings.WORDS_BODY)
             NoLearningInput {
-            OutlinedTextField(words, { words = it }, label = { Text(OwnerKeyStrings.WORDS_FIELD) },
-                minLines = 3, enabled = !busy,
+            TlField(words, { words = it }, OwnerKeyStrings.WORDS_FIELD, enabled = !busy,
+                minLines = 3, maxLines = 4, password = true,
                 // Hidden by default, also from accessibility dumps: the field
                 // exposes dots, not the words, until the person shows them.
                 visualTransformation = if (shown) androidx.compose.ui.text.input.VisualTransformation.None
                     else androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                trailingIcon = { TextButton(onClick = { shown = !shown }) { Text(if (shown) OwnerKeyStrings.HIDE else OwnerKeyStrings.SHOW) } },
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false,
+                keyboard = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false,
                     keyboardType = KeyboardType.Password),
                 // A password for accessibility services too, shown or not:
                 // they must not read the words out or log them.
-                modifier = Modifier.fillMaxWidth().testTag("owner-key-words").semantics { password() })
+                modifier = Modifier.testTag("owner-key-words"),
+                trailing = {
+                    Box(Modifier.heightIn(min = 48.dp).clip(Radii.control)
+                        .clickable(role = androidx.compose.ui.semantics.Role.Button) { shown = !shown }
+                        .padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+                        Text(if (shown) OwnerKeyStrings.HIDE else OwnerKeyStrings.SHOW,
+                            style = TlType.small.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
+                            color = LocalTl.current.ink)
+                    }
+                })
             }
             PrimaryButton(OwnerKeyStrings.ADD, busy, enabled = words.trim().split(Regex("\\s+")).size == 12) {
                 scope.launch {
