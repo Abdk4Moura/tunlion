@@ -171,8 +171,9 @@ impl ServiceHost {
             ServiceHost::Launchd => {
                 // The plist file is named after LAUNCHD_LABEL.
                 let plist = std::path::Path::new("/Library/LaunchDaemons/autumated.tunlion.plist");
-                std::fs::write(plist, launchd_plist(LAUNCHD_LABEL, exe, argv))?;
-                launchctl_bootstrap("system", plist)
+                let desired = launchd_plist(LAUNCHD_LABEL, exe, argv);
+                converge_launchd("system", plist, &desired)?;
+                Ok(())
             }
             ServiceHost::Systemd => Err(anyhow::anyhow!(
                 "a system service on Linux is `tunlion up --install --system`"
@@ -714,31 +715,15 @@ fn install_scheduled_task(exe: &Path, argv: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Load a plist into a launchd domain, replacing any copy already loaded
-/// (bootstrap refuses a label that is already there, which is every re-run of
-/// `up --install`). The bootout is allowed to fail: nothing loaded is fine.
-#[cfg(target_os = "macos")]
-fn launchctl_bootstrap(domain: &str, plist: &Path) -> Result<()> {
-    let _ = crate::platform::command("launchctl")
-        .arg("bootout")
-        .arg(format!("{domain}/{LAUNCHD_LABEL}"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let path = plist.display().to_string();
-    run_checked("launchctl", &["bootstrap", domain, &path]).map_err(|e| {
-        anyhow::anyhow!("wrote {path} but {e}. Load it by hand: launchctl bootstrap {domain} {path}")
-    })
-}
-
 #[cfg(target_os = "macos")]
 fn install_launch_agent(exe: &Path, argv: &[String]) -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let dir = PathBuf::from(&home).join("Library/LaunchAgents");
     std::fs::create_dir_all(&dir)?;
     let plist = dir.join(format!("{LAUNCHD_LABEL}.plist"));
-    std::fs::write(&plist, launchd_plist(LAUNCHD_LABEL, exe, argv))?;
-    launchctl_bootstrap(&format!("gui/{}", unsafe { libc::getuid() }), &plist)
+    let desired = launchd_plist(LAUNCHD_LABEL, exe, argv);
+    converge_launchd(&format!("gui/{}", unsafe { libc::getuid() }), &plist, &desired)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -859,6 +844,148 @@ mod service_argv_encoding {
     fn sh_quote_survives_single_quotes() {
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
     }
+
+    #[test]
+    fn a_converged_service_needs_no_steps() {
+        assert_eq!(launch_plan(Some("P"), "P", true, true), Vec::<LaunchStep>::new());
+    }
+
+    #[test]
+    fn a_stale_plist_is_rewritten_and_reloaded() {
+        assert_eq!(
+            launch_plan(Some("old"), "new", true, true),
+            vec![LaunchStep::WritePlist, LaunchStep::Bootout, LaunchStep::Bootstrap]
+        );
+        assert_eq!(
+            launch_plan(None, "new", false, false),
+            vec![LaunchStep::WritePlist, LaunchStep::Bootstrap]
+        );
+    }
+
+    #[test]
+    fn a_current_plist_only_bootstraps_when_unloaded() {
+        assert_eq!(launch_plan(Some("P"), "P", false, false), vec![LaunchStep::Bootstrap]);
+    }
+
+    #[test]
+    fn a_loaded_but_dead_service_is_kicked_not_rewritten() {
+        assert_eq!(launch_plan(Some("P"), "P", true, false), vec![LaunchStep::Kickstart]);
+    }
+}
+
+/// One step of converging a launchd service to its desired plist. Pure
+/// apart from the enum: [`launch_plan`] decides from a state snapshot,
+/// the executor (`converge_launchd`, macOS) only carries it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchStep {
+    WritePlist,
+    Bootout,
+    Bootstrap,
+    Kickstart,
+}
+
+/// Change only what differs, and never disturb a service that is already
+/// converged: a converged, loaded, answering service needs no step at
+/// all (re-running `up --install` used to bootout it for no reason, and a
+/// failed re-bootstrap then left it down).
+pub fn launch_plan(
+    current_plist: Option<&str>,
+    desired_plist: &str,
+    loaded: bool,
+    answering: bool,
+) -> Vec<LaunchStep> {
+    if current_plist != Some(desired_plist) {
+        let mut steps = vec![LaunchStep::WritePlist];
+        if loaded {
+            steps.push(LaunchStep::Bootout);
+        }
+        steps.push(LaunchStep::Bootstrap);
+        steps
+    } else if !loaded {
+        vec![LaunchStep::Bootstrap]
+    } else if !answering {
+        vec![LaunchStep::Kickstart]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Converge one launchd service (macOS): read its plist, loaded state and
+/// pid, plan, carry out only the differing steps, then verify a pid is
+/// there. A bootstrap failure after a bootout retries the pair once (the
+/// label-already-loaded race), and any remaining failure is reported
+/// plainly instead of leaving the service silently down.
+#[cfg(target_os = "macos")]
+fn converge_launchd(domain: &str, plist: &Path, desired: &str) -> Result<Vec<LaunchStep>> {
+    let target = format!("{domain}/{LAUNCHD_LABEL}");
+    let loaded_pid = |target: &str| -> Option<u32> {
+        let out = crate::platform::command("launchctl").arg("print").arg(target).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        crate::platform::launchd_pid(&String::from_utf8_lossy(&out.stdout))
+    };
+    let current = std::fs::read_to_string(plist).ok();
+    let pid_before = loaded_pid(&target);
+    let loaded = pid_before.is_some()
+        || crate::platform::command("launchctl")
+            .arg("print")
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    let plan = launch_plan(current.as_deref(), desired, loaded, pid_before.is_some());
+    if plan.is_empty() {
+        return Ok(plan);
+    }
+    let bootout = |target: &str| {
+        let _ = crate::platform::command("launchctl")
+            .arg("bootout")
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    };
+    let bootstrap = |plist: &Path| -> Result<()> {
+        run_checked("launchctl", &["bootstrap", domain, &plist.display().to_string()])
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    };
+    for step in &plan {
+        match step {
+            LaunchStep::WritePlist => std::fs::write(plist, desired)?,
+            LaunchStep::Bootout => bootout(&target),
+            LaunchStep::Bootstrap => {
+                if let Err(e) = bootstrap(plist) {
+                    // The label may have raced in between print and bootout:
+                    // bootout once more and bootstrap again before failing.
+                    bootout(&target);
+                    bootstrap(plist).map_err(|e2| {
+                        anyhow::anyhow!(
+                            "wrote {path} but {e}; retry also failed ({e2}). Load it by hand: launchctl bootstrap {domain} {path}",
+                            path = plist.display()
+                        )
+                    })?;
+                }
+            }
+            LaunchStep::Kickstart => {
+                run_checked("launchctl", &["kickstart", "-k", &target])
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+        }
+    }
+    // Verify the end state: a pid must be there (launchd can take a
+    // moment to record it after bootstrap/kickstart).
+    for _ in 0..25 {
+        if loaded_pid(&target).is_some() {
+            return Ok(plan);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    anyhow::bail!(
+        "converged {target} but no process is running from {path}; check `launchctl print {target}`",
+        path = plist.display()
+    )
 }
 
 #[cfg(target_os = "windows")]
