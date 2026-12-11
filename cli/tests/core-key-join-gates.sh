@@ -216,7 +216,13 @@ assert len(rows) == 1, doc
 r = rows[0]
 assert r["key"] == os.environ["ASK_DEV"], r
 assert "number" not in r, r
-assert os.environ["ASK_NUM"] not in json.dumps([v for k, v in r.items() if k != "expires_at"]), r
+# The number is two digits and the ask's own id (64 hex characters) and key are
+# hex, so a plain substring test failed whenever the number happened to occur
+# inside one of them (about 1 run in 5). The number must not appear as a figure
+# of its own in what a person reads; the hex identifiers are not text.
+import re
+shown = json.dumps([v for k, v in r.items() if k not in ("expires_at", "id", "key")])
+assert not re.search(r"(?<![0-9A-Za-z])" + re.escape(os.environ["ASK_NUM"]) + r"(?![0-9A-Za-z])", shown), r
 assert r["title"].startswith("Make device key ") and r["title"].endswith("one of your devices"), r
 print("ok")
 PY
