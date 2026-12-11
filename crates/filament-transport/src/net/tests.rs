@@ -969,6 +969,46 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
         }
         text
     }
+    // One line, comment stripped: a trailing `// gate` must not count.
+    fn strip_comment(line: &str) -> &str {
+        match line.find(" //") {
+            Some(i) => line[..i].trim_end(),
+            None => line.trim_end(),
+        }
+    }
+    // The gate shape, precisely: `gate<word>.send(` or `write_within(&gate...`
+    // immediately wrapping the closure that carries the raw write.
+    fn gate_wraps(line: &str) -> bool {
+        let gate_opens = line.contains("write_within(&gate") || {
+            let mut rest = line;
+            let mut found = false;
+            while let Some(i) = rest.find("gate") {
+                let after = &rest[i + 4..];
+                let wbytes = after
+                    .char_indices()
+                    .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+                    .last()
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .unwrap_or(0);
+                if after[wbytes..].starts_with(".send(") {
+                    found = true;
+                    break;
+                }
+                rest = &after[wbytes.max(1)..];
+            }
+            found
+        };
+        gate_opens
+            && (line.contains("|m| write_raw(") || line.contains("|m| super::write_raw("))
+    }
+    fn fn_name(line: &str) -> Option<String> {
+        let at = line.find("fn ")?;
+        let name: String = line[at + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        (!name.is_empty()).then_some(name)
+    }
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let transport_src = std::fs::canonicalize(manifest.join("src"))
         .unwrap_or_else(|_| manifest.join("src"));
@@ -980,25 +1020,60 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
         transport_src.display()
     );
     let mut writes: Vec<String> = Vec::new();
+    // Every `write_raw` call site, pinned by file and enclosing function.
+    // A new writer needs an explicit edit here, checked like the code.
+    let mut sites: Vec<(String, String)> = Vec::new();
     for path in &files {
         let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if base == "tests.rs" || path.components().any(|c| c.as_os_str() == "tests") {
             continue;
         }
+        let rel = path
+            .strip_prefix(&transport_src)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
         let Ok(text) = std::fs::read_to_string(path) else { continue };
-        for line in production_text(&text).lines().map(str::trim).filter(|l| !l.starts_with("//")) {
+        let mut enclosing = String::new();
+        for raw_line in production_text(&text).lines() {
+            let line = strip_comment(raw_line.trim());
+            if line.starts_with("//") {
+                continue;
+            }
+            if let Some(name) = fn_name(line) {
+                enclosing = name;
+            }
             if line.contains("write_data_channel(") {
                 writes.push(line.to_string());
             }
             if line.contains("write_raw(") && !line.starts_with("async fn write_raw(") {
                 assert!(
-                    line.contains("gate") && line.contains("|m|"),
+                    gate_wraps(line),
                     "{}: raw write outside a write gate: {line}",
                     path.display()
                 );
+                sites.push((rel.clone(), enclosing.clone()));
             }
         }
     }
+    sites.sort();
+    let mut expected_sites: Vec<(String, String)> = [
+        ("net.rs", "open_keyed"),
+        ("net.rs", "open_keyed"),
+        ("net.rs", "open_keyed"),
+        ("net.rs", "send_control"),
+        ("net.rs", "send_frame"),
+        ("net/dc_heartbeat.rs", "wire"),
+    ]
+    .iter()
+    .map(|(f, fun)| (f.to_string(), fun.to_string()))
+    .collect();
+    expected_sites.sort();
+    assert_eq!(
+        sites,
+        expected_sites,
+        "write_raw call sites changed; a new writer needs an explicit edit to this list"
+    );
     assert_eq!(
         writes.iter().map(String::as_str).collect::<Vec<_>>(),
         [
