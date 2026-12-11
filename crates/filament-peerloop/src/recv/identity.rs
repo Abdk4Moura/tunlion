@@ -885,6 +885,25 @@ pub fn apply_identity_proof(
     log: &dyn LogSink,
 ) {
     if let Some(l) = conn.link_mut(pid) {
+        mark_link_proven(l, cert, rec);
+    }
+    let principal = conn
+        .link(pid)
+        .map(|l| format!("{:?}", l.principal_kind))
+        .unwrap_or_default();
+    log.debug(&format!(
+        "{} identity proven for peer {} principal={}",
+        log.paint(Tone::Ok, log.glyph_ok()),
+        pid,
+        principal
+    ));
+}
+
+/// The link half of [`apply_identity_proof`]: the link is proven by `cert`,
+/// with the principal `rec` found. Decided against the link's state as it is
+/// now, before it is overwritten. No store access.
+pub fn mark_link_proven(l: &mut crate::conn::Link, cert: &DeviceCert, rec: &ExposeRecord) {
+    {
         // A sibling stays a sibling, with its certificate's own expiry rather
         // than a persisted deadline (see `principal_after_proof`).
         let f = ProofFacts {
@@ -904,16 +923,6 @@ pub fn apply_identity_proof(
         l.identity_cert_expires = Some(expires);
         l.principal_kind = next;
     }
-    let principal = conn
-        .link(pid)
-        .map(|l| format!("{:?}", l.principal_kind))
-        .unwrap_or_default();
-    log.debug(&format!(
-        "{} identity proven for peer {} principal={}",
-        log.paint(Tone::Ok, log.glyph_ok()),
-        pid,
-        principal
-    ));
 }
 
 /// The intro scope a vouch stores. A vouch introduces a DEVICE, not a user.

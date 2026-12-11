@@ -170,6 +170,46 @@ impl LaneWatch {
     }
 }
 
+/// Watches a write lane's running job (the priority lane). Like
+/// [`LaneWatch`], it only reports: past `LANE_STUCK` the job is named once,
+/// and again when it is over; nothing is replaced or re-queued.
+#[derive(Default, Debug)]
+pub(super) struct WriteLaneWatch {
+    stuck: Option<&'static str>,
+}
+
+impl WriteLaneWatch {
+    /// The `lane`'s running job (its label and age), if any. `waits` says what
+    /// waits behind it. Returns the line to log on a change.
+    pub(super) fn observe(&mut self, lane: &str, waits: &str, running: Option<(&'static str, Duration)>) -> Option<String> {
+        match (running.filter(|(_, age)| *age >= LANE_STUCK), self.stuck) {
+            (Some((label, age)), None) => {
+                self.stuck = Some(label);
+                Some(format!(
+                    "tunlion: a {label} job on the {lane} lane has run {}s and has not come back; {waits} wait behind it",
+                    age.as_secs()
+                ))
+            }
+            (None, Some(label)) => {
+                self.stuck = None;
+                Some(format!("tunlion: the stuck {label} job on the {lane} lane is over"))
+            }
+            _ => None,
+        }
+    }
+
+    /// The lane as `cap-status` reports it: `stuck` while its running job is
+    /// past `LANE_STUCK`, else `ok`. Pure.
+    pub(super) fn health(&self, running: Option<(&'static str, Duration)>) -> Value {
+        let stuck = self.stuck.is_some() || running.is_some_and(|(_, age)| age >= LANE_STUCK);
+        json!({
+            "state": if stuck { "stuck" } else { "ok" },
+            "job": running.map(|(label, _)| label),
+            "for_secs": running.map(|(_, age)| age.as_secs()),
+        })
+    }
+}
+
 /// The read lane as `cap-status` reports it (`read_lane`): `stuck` while its
 /// running job is past `LANE_STUCK`, `failing` while a kind of read is lost
 /// in a row, else `ok`. Pure.
