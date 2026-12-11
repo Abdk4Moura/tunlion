@@ -4266,6 +4266,65 @@ async fn a_newer_direct_link_survives_a_released_candidate() {
     assert!(conn.builds.builds.is_empty(), "the rejected candidate held its slot");
 }
 
+/// A proven, answering incumbent is never replaced by an unproven build,
+/// even from the stuck-attempt ladder (the dovm burst shape: healthy CI
+/// links dropped by apply while a rebuild landed).
+#[tokio::test]
+async fn an_up_incumbent_survives_a_released_candidate() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-up";
+    let direct: Arc<dyn Transport> = FakeQuic::flowing();
+    let mut link = direct_link(pid, "peer", "peer", direct.clone());
+    link.generation = 7;
+    conn.links.insert(pid.to_string(), link);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(
+            conn.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ),
+        "fixture: the incumbent is up"
+    );
+    conn.builds.builds.insert(pid.to_string(), build_state(42));
+    let peer = net::Peer::connect(
+        pid.to_string(),
+        conn.my_uid.clone(),
+        true,
+        Vec::new(),
+        false,
+        conn.sio.clone(),
+        conn.tx.clone(),
+        42,
+    )
+    .await
+    .expect("build a local candidate");
+    conn.builds.current_intent.insert(pid.to_string(), 42);
+    let source = peer.source();
+    conn.apply_built_peer(BuiltPeer {
+        peer_id: pid.to_string(),
+        generation: 42,
+        source,
+        peer,
+        info: json!({ "id": pid, "name": "peer" }),
+        name: "peer".to_string(),
+        uid: None,
+        carried_secret: None,
+        active_on_apply: false,
+        replace: Replace::StuckAttempt,
+        caller: std::panic::Location::caller(),
+        prior_generation: Some(7),
+    });
+    assert!(
+        conn.links[pid]
+            .transport
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, &direct)),
+        "an up incumbent was replaced by an unproven candidate"
+    );
+    assert!(conn.builds.builds.is_empty(), "the rejected candidate held its slot");
+}
+
 /// Cancelling a build releases the slot and the captured binding without
 /// touching a serving link.
 #[tokio::test]
