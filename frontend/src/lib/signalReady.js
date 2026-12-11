@@ -33,7 +33,8 @@ export function signalLatch() {
 }
 
 // The hook's view of its channel across mounts and failed setups.
-// - opened(sig): the first welcomed join; later welcomes change nothing.
+// - opened(sig): the first welcome for the current room join.
+// - closed(sig): a socket disconnect or room change invalidates that welcome.
 // - setupFailed(err): /api/config or /api/room failed; waiters are told.
 // - reset(): a mount's cleanup. A ready or failed latch is replaced (the next
 //   mount builds a new channel); a pending one is kept, so a claim queued
@@ -53,6 +54,10 @@ export function signalGate() {
       latch.open(sig)
       return true
     },
+    closed(sig) {
+      if (latch.ready === sig) latch = signalLatch()
+    },
+    isCurrent(l) { return latch === l },
     setupFailed(err) { latch.fail(err) },
     reset() {
       if (latch.ready || latch.failed) latch = signalLatch()
@@ -79,14 +84,18 @@ export function signalGate() {
 //                 work on this page (reload)
 //   'send-failed' the channel threw on the send itself
 export async function claimOnce(gate, attempt, { isCurrent, onQueued, send }) {
-  const latch = gate.current()
-  if (!latch.ready) onQueued?.()
-  let sig
-  try { sig = await latch.when() } catch { return gate.retryable ? 'unreached' : 'final' }
-  if (!isCurrent()) return 'stale'
-  try { send(sig) } catch (e) { attempt.sendError = e; return 'send-failed' }
-  attempt.sent = true
-  return 'sent'
+  while (isCurrent()) {
+    const latch = gate.current()
+    if (!latch.ready) onQueued?.()
+    let sig
+    try { sig = await latch.when() } catch { return gate.retryable ? 'unreached' : 'final' }
+    if (!gate.isCurrent(latch)) continue // this welcome was revoked before the send
+    if (!isCurrent()) break
+    try { send(sig) } catch (e) { attempt.sendError = e; return 'send-failed' }
+    attempt.sent = true
+    return 'sent'
+  }
+  return 'stale'
 }
 
 // The channel, or null if it is not ready within `ms` or its setup failed.

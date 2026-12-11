@@ -9,11 +9,14 @@ Run:  python -m unittest backend.tests.test_pair_codes
 """
 import io
 import json as _json
+import os
 import re
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
+from threading import Barrier
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import signaling  # noqa: E402
@@ -734,6 +737,55 @@ class PakeV2Nameplate(unittest.TestCase):
         errs = [e["args"][0]["error"] for e in b.get_received() if e["name"] == "pair-error"]
         self.assertEqual(errs, ["invalid"], "a burned nameplate must not re-match")
 
+    def test_duplicate_claim_replays_only_to_the_winning_attempt(self):
+        app, sio = self._server()
+        creator = sio.test_client(app)
+        creator.emit("join", {"room": "host", "name": "creator", "uid": "uc"})
+        creator.emit("pair-create", {"nameplate": "6262", "v": 2})
+        creator.get_received()
+        claimer = sio.test_client(app)
+        claimer.emit("join", {"room": "guest", "name": "claimer", "uid": "uk", "gen": "g1"})
+        token = next(e["args"][0]["token"] for e in claimer.get_received() if e["name"] == "welcome")
+        claim = {"nameplate": "6262", "v": 2, "id": "12345678-9abc-4def-8123-456789abcdef",
+                 "token": token, "gen": "g1"}
+        unjoined = sio.test_client(app)
+        unjoined.emit("pair-claim", claim)
+        self.assertEqual([e["args"][0]["why"] for e in unjoined.get_received() if e["name"] == "pair-error"], ["not-joined"])
+        claimer.emit("pair-claim", claim)
+        first = [e["args"][0] for e in claimer.get_received() if e["name"] == "pair-matched"]
+        self.assertEqual(len(first), 1)
+        self.assertEqual([e["name"] for e in creator.get_received()], ["pair-used"])
+
+        # A fresh socket for the same page generation can still recover its match.
+        claimer.disconnect()
+        claimer = sio.test_client(app)
+        claimer.emit("join", {"room": "guest", "name": "claimer", "uid": "uk", "gen": "g1", "token": token})
+        claimer.get_received()
+        claimer.emit("pair-claim", claim)
+        self.assertEqual([e["args"][0] for e in claimer.get_received() if e["name"] == "pair-matched"], first)
+        self.assertEqual(creator.get_received(), [])
+
+        # An independently submitted code is not a replay, even on the same socket.
+        claimer.emit("pair-claim", {**claim, "id": "abcdef12-3456-4abc-8123-456789abcdef"})
+        self.assertEqual([e["args"][0]["why"] for e in claimer.get_received() if e["name"] == "pair-error"], ["already-used"])
+
+    def test_claim_during_creator_room_transition_does_not_consume_code(self):
+        app, sio = self._server()
+        creator = sio.test_client(app)
+        creator.emit("join", {"room": "host", "name": "creator", "uid": "uc"})
+        creator.emit("pair-create", {"nameplate": "6262", "v": 2})
+        creator.emit("leave", {})
+        creator.get_received()
+        claimer = sio.test_client(app)
+        claimer.emit("join", {"room": "guest", "name": "claimer", "uid": "uk"})
+        claimer.get_received()
+        claim = {"nameplate": "6262", "v": 2}
+        claimer.emit("pair-claim", claim)
+        self.assertEqual([e["args"][0]["why"] for e in claimer.get_received() if e["name"] == "pair-error"], ["sender-gone"])
+        creator.emit("join", {"room": "host", "name": "creator", "uid": "uc"})
+        claimer.emit("pair-claim", claim)
+        self.assertIn("pair-matched", [e["name"] for e in claimer.get_received()])
+
     def test_v1_refused(self):
         """Decision #1: non-v2 clients receive 'update-required'."""
         app, sio = self._server()
@@ -753,7 +805,7 @@ class PakeV2Nameplate(unittest.TestCase):
 
 class Gate3BurnAndNoRetry(unittest.TestCase):
     """Gate #3 (burn-on-claim + no-retry): THE load-bearing dependency. A wrong
-    password / confirmation MUST consume the nameplate (GETDEL) and force the
+    password / confirmation MUST consume the nameplate and force the
     creator to re-mint fresh words, never retry the same code. The single-online-
     guess bound rests entirely on this."""
 
@@ -851,12 +903,47 @@ class NameplateNormalization(unittest.TestCase):
         self.assertEqual(signaling._norm_code(None), "")
         self.assertEqual(len(signaling._norm_code("x" * 500)), 48)
 
-    def test_registry_burn_once_atomic(self):
+
+def _check_registry_claim(test, reg, code, sid, room):
+    test.assertTrue(reg.pair_create(code, sid))
+    test.assertEqual(reg.pair_claim(code, "first"), ("sender-gone", None, None))
+    reg.add(sid, room, "creator")
+    start = Barrier(2)
+
+    def claim(owner):
+        start.wait()
+        return reg.pair_claim(code, owner)
+
+    owners = ("first", "second")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = dict(zip(owners, pool.map(claim, owners)))
+    test.assertCountEqual(results.values(), [("matched", sid, room), ("already-used", None, None)])
+    winner = next(owner for owner, result in results.items() if result[0] == "matched")
+    test.assertEqual(reg.pair_claim(code, winner, allowed=False), ("replay", sid, room))
+    test.assertFalse(reg.pair_create(code, sid))
+
+
+class ClaimRegistryParity(unittest.TestCase):
+    def test_memory_registry_burn_once_atomic(self):
+        _check_registry_claim(self, signaling._MemRegistry(), "333", "sid-a", "host")
+
+    @unittest.skipUnless(os.environ.get("FIL_TEST_REDIS_URL"), "real Redis required for Lua")
+    def test_redis_registry_burn_once_atomic(self):
+        from uuid import uuid4
+
+        ident = uuid4().hex
+        reg = signaling._RedisRegistry(os.environ["FIL_TEST_REDIS_URL"])
+        code = f"test-{ident}"
+        self.addCleanup(reg.r.delete, f"filament:pair:{code}", f"filament:pair-receipt:{code}", reg._rk(ident))
+        self.addCleanup(reg.remove, ident)
+        _check_registry_claim(self, reg, code, ident, ident)
+
+    def test_memory_registry_unclaimed_expiry(self):
         reg = signaling._MemRegistry()
-        self.assertTrue(reg.pair_create("333", "sid-a", ttl=600))
-        self.assertFalse(reg.pair_create("333", "sid-b", ttl=600), "NX: duplicate create must fail")
-        self.assertEqual(reg.pair_claim("333"), "sid-a")
-        self.assertIsNone(reg.pair_claim("333"), "second claim must find nothing (burned)")
+        reg.add("sid-a", "host", "creator")
+        self.assertTrue(reg.pair_create("333", "sid-a", ttl=0))
+        self.assertEqual(reg.pair_claim("333", "winner"), ("unknown", None, None))
+        self.assertTrue(reg.pair_create("333", "sid-a"))
 
 
 if __name__ == "__main__":
