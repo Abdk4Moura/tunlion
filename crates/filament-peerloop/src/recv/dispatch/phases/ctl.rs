@@ -321,16 +321,24 @@ impl RecvLoop<'_> {
                     {
                         if let Some(self_key) = host.device_pubkey_bytes() {
                             let now = crate::access_store::now_utc_secs();
-                            let is_eph = access_cache
-                                .with_store_within(&config_dir, crate::access_store::DECISION_WAIT, |ps| {
-                                    Ok(crate::authkey_access::is_self_ephemeral_key_joined(
-                                        ps.store(),
-                                        &self_key,
-                                        ps.local_state(),
-                                        now,
-                                    ))
-                                })
-                                .unwrap_or(false);
+                            let is_eph = match access_cache.decision_snapshot(&config_dir) {
+                                Some(snap) => crate::authkey_access::is_self_ephemeral_key_joined(
+                                    &snap.store,
+                                    &self_key,
+                                    &snap.local,
+                                    now,
+                                ),
+                                None => access_cache
+                                    .with_store_within(&config_dir, crate::access_store::DECISION_WAIT, |ps| {
+                                        Ok(crate::authkey_access::is_self_ephemeral_key_joined(
+                                            ps.store(),
+                                            &self_key,
+                                            ps.local_state(),
+                                            now,
+                                        ))
+                                    })
+                                    .unwrap_or(false),
+                            };
                             if is_eph {
                                 depart_frames.push(crate::authkey_access::build_depart_msg(
                                     &self_key,

@@ -356,10 +356,10 @@ mod tests {
         assert!(scope.withdrawn(host.as_ref()), "the first recheck after the release ends it");
     }
 
-    /// A temporary session's veto on a busy store: an admission refuses
-    /// (`NoChain`), a recheck has no answer (`Err`), and no veto once free.
+    /// A temporary session's veto on a busy store: the published snapshot
+    /// answers at once (no veto either way here), never a busy refusal.
     #[tokio::test]
-    async fn the_agreement_veto_refuses_an_admission_and_gives_a_recheck_no_answer_while_busy() {
+    async fn the_agreement_veto_answers_from_the_snapshot_while_busy() {
         let rig = Rig::new();
         rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
         let host = rig.host();
@@ -369,23 +369,23 @@ mod tests {
         let held = hold_lock(&rig);
         assert_eq!(
             crate::access::agreement_veto(host.as_ref(), &cache, &rig.peer, verb),
-            Some(tunlion_access::Reason::NoChain),
-            "an admission refuses on a busy store"
+            None,
+            "the snapshot answers while the store is busy"
         );
         assert_eq!(
             crate::access::agreement_veto_or_busy(host.as_ref(), &cache, &rig.peer, verb),
-            Err(crate::access_gate::StoreBusy),
-            "a recheck has no answer"
+            Ok(None),
+            "no busy refusal once a snapshot is published"
         );
         drop(held);
         assert_eq!(crate::access::agreement_veto_or_busy(host.as_ref(), &cache, &rig.peer, verb), Ok(None));
     }
 
-    /// Every prefix of an announce is decided in ONE wait for the store: N
-    /// prefixes on a busy store cost one bound, not N, and answer busy (the
-    /// caller keeps its routes) rather than "none granted".
+    /// Every prefix of an announce is decided from the snapshot at once:
+    /// N prefixes on a busy store cost no wait at all and answer from the
+    /// published revision, rather than "none granted" behind a refusal.
     #[tokio::test]
-    async fn every_advertised_prefix_is_decided_in_one_bounded_wait() {
+    async fn every_advertised_prefix_is_decided_from_the_snapshot_at_once() {
         let rig = Rig::new();
         let host = rig.host();
         let cache = crate::access_store::SharedAccessStore::new();
@@ -396,8 +396,8 @@ mod tests {
         let at = std::time::Instant::now();
         let busy = crate::access_gate::routes_via(host.as_ref(), &cache, Some(rig.peer), &cidrs);
         let took = at.elapsed();
-        assert_eq!(busy, Err(crate::access_gate::StoreBusy), "busy is no answer, not none granted");
-        assert!(took < crate::access_store::DECISION_WAIT + std::time::Duration::from_secs(2), "one bound for all eight: {took:?}");
+        assert_eq!(busy, Ok(vec![false; 8]), "the snapshot answers for all eight");
+        assert!(took < std::time::Duration::from_secs(1), "no wait for all eight: {took:?}");
         drop(held);
     }
 

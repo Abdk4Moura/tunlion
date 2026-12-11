@@ -818,6 +818,12 @@ pub fn routes_via(
         return Ok(none());
     }
     let now = host.now_secs();
+    if let Some(snap) = cache.decision_snapshot(&dir) {
+        return Ok(cidrs
+            .iter()
+            .map(|c| route_via_in(&snap.store, &snap.local, &self_key, &via, c, now))
+            .collect());
+    }
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
         Ok(cidrs.iter().map(|c| route_via_in(ps.store(), ps.local_state(), &self_key, &via, c, now)).collect())
     }) {
@@ -875,6 +881,11 @@ fn decide_or_busy(
     let now = host.now_secs();
     // Only a Route ask needs this host's addresses; enumerate them live.
     let own = if matches!(ask, Ask::Route(_)) { OwnAddrs::live() } else { OwnAddrs::default() };
+    // Snapshot first: the lane-published revision needs no lock at all.
+    // The bounded wait below is only the cold path before first publish.
+    if let Some(snap) = cache.decision_snapshot(&dir) {
+        return Ok(decide_in_at(&snap.store, &snap.local, &self_key, &peer, ask, now, &own));
+    }
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
         Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own))
     }) {

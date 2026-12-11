@@ -3087,6 +3087,25 @@ pub struct PersistentAccessStore {
     revision: u64,
 }
 
+/// An immutable decision snapshot: the verified store and local state at
+/// one revision, published by the store lane after every reload or write
+/// that changed the revision. Loop decisions read this and nothing else:
+/// no store lock, no file lock, no wait. A simulator supplies one directly
+/// (pre-published grant/cut state, revision chosen by the scenario) with
+/// no `access.lock` involved.
+pub struct DecisionSnapshot {
+    pub revision: u64,
+    pub store: Store,
+    pub local: LocalState,
+    /// The object log this snapshot was read from (inode, byte offset,
+    /// generation). A mismatch against the files on disk means another
+    /// writer appended since publication: the snapshot is stale and
+    /// readers fall back to a bounded reload (which republishes).
+    pub log_ino: Option<u64>,
+    pub log_offset: u64,
+    pub log_gen: u64,
+}
+
 /// Process-local handle that reuses one verified `PersistentAccessStore` and
 /// reloads only appended frames from disk.
 #[derive(Clone, Default)]
@@ -3099,6 +3118,11 @@ pub struct SharedAccessStore {
     /// [`mesh_members`], published off the event loop with the cut snapshot;
     /// `None` until published, and whenever the store is inactive or unread.
     mesh_members: Arc<RwLock<Option<BTreeSet<DeviceKey>>>>,
+    /// The latest decision snapshot, published under the store lock after
+    /// a reload or write changed the revision. Readers take this briefly
+    /// and never touch disk or lock files.
+    decision: Arc<RwLock<Option<Arc<DecisionSnapshot>>>>,
+    decision_revision: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SharedAccessStore {
@@ -3294,7 +3318,71 @@ impl SharedAccessStore {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::with_guard(guard, config_dir, f)
+        self.with_guard(guard, config_dir, f)
+    }
+
+    /// The latest published decision snapshot, if it is still the store
+    /// on disk: the object log's inode, length and generation must match
+    /// what the snapshot was read from (another process appending makes
+    /// it stale, and the caller reloads bounded instead). Taking it
+    /// touches no lock file; the stat is the only syscall.
+    pub fn decision_snapshot(&self, config_dir: &Path) -> Option<Arc<DecisionSnapshot>> {
+        let snap = match self.decision.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }?;
+        let dir = config_dir.join(ACCESS_DIR);
+        let objects = dir.join(OBJECTS_LOG);
+        let meta = match std::fs::metadata(&objects) {
+            Ok(m) => m,
+            // A store that has never been written has no log file yet; an
+            // offset-zero snapshot is still the store on disk.
+            Err(_) if snap.log_offset == 0 && snap.log_ino.is_none() => return Some(snap),
+            Err(_) => return None,
+        };
+        let gen = read_log_gen(&dir.join(LOG_GEN_FILE)).ok()?;
+        if snap.log_ino == file_ino(&objects)
+            && snap.log_offset == meta.len()
+            && snap.log_gen == gen
+        {
+            Some(snap)
+        } else {
+            None
+        }
+    }
+
+    /// Install a caller-built snapshot (a simulator scenario, or a test
+    /// fixture): readers see it exactly as a lane publication.
+    pub fn install_decision_snapshot(&self, snapshot: Arc<DecisionSnapshot>) {
+        self.decision_revision
+            .store(snapshot.revision, std::sync::atomic::Ordering::SeqCst);
+        match self.decision.write() {
+            Ok(mut g) => *g = Some(snapshot),
+            Err(poisoned) => *poisoned.into_inner() = Some(snapshot),
+        }
+    }
+
+    fn publish_decision(&self, ps: &PersistentAccessStore) {
+        let revision = ps.revision;
+        if self
+            .decision_revision
+            .swap(revision, std::sync::atomic::Ordering::SeqCst)
+            == revision
+        {
+            return;
+        }
+        let snapshot = Arc::new(DecisionSnapshot {
+            revision,
+            store: ps.store.clone(),
+            local: ps.local_state.clone(),
+            log_ino: ps.loaded_log_ino,
+            log_offset: ps.loaded_log_offset,
+            log_gen: ps.loaded_log_gen,
+        });
+        match self.decision.write() {
+            Ok(mut g) => *g = Some(snapshot),
+            Err(poisoned) => *poisoned.into_inner() = Some(snapshot),
+        }
     }
 
     /// [`with_store`](Self::with_store), giving up as busy ([`is_busy`]) when
@@ -3316,10 +3404,11 @@ impl SharedAccessStore {
             Err(std::sync::TryLockError::Poisoned(p)) => Ok(Some(p.into_inner())),
             Err(std::sync::TryLockError::WouldBlock) => Ok(None),
         })?;
-        Self::with_guard(guard, config_dir, f)
+        self.with_guard(guard, config_dir, f)
     }
 
     fn with_guard<R>(
+        &self,
         mut guard: std::sync::MutexGuard<'_, Option<(PathBuf, PersistentAccessStore)>>,
         config_dir: &Path,
         f: impl FnOnce(&mut PersistentAccessStore) -> Result<R>,
@@ -3345,7 +3434,10 @@ impl SharedAccessStore {
             return Err(e);
         }
         match f(ps) {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                self.publish_decision(ps);
+                Ok(v)
+            }
             Err(e) => {
                 // Clear cache so any in-memory mutation before a failed write cannot linger.
                 *guard = None;
@@ -3358,6 +3450,10 @@ impl SharedAccessStore {
         if let Ok(mut guard) = self.inner.lock() {
             *guard = None;
         }
+        if let Ok(mut decision) = self.decision.write() {
+            *decision = None;
+        }
+        self.decision_revision.store(0, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut meta) = self.cut_cache_meta.lock() {
             *meta = (0, 0);
         }
@@ -9074,5 +9170,39 @@ mod tests {
         go_tx.send(()).unwrap();
         t.join().unwrap();
         cache.with_store_within(&dir.0, std::time::Duration::from_millis(100), |_| Ok(())).expect("free again");
+    }
+
+    /// The published decision snapshot answers while the cache lock and
+    /// the file lock are both held elsewhere: no wait, no busy refusal.
+    #[test]
+    fn the_decision_snapshot_answers_while_the_store_is_locked() {
+        let dir = TempDir::new("decision-snapshot");
+        let cache = SharedAccessStore::new();
+        let revision = cache
+            .with_store(&dir.0, |ps| Ok(ps.revision()))
+            .expect("an empty store opens");
+        let snap = cache.decision_snapshot(&dir.0).expect("published on open");
+        assert_eq!(snap.revision, revision);
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let other = cache.clone();
+        let dir2 = dir.0.clone();
+        let t = std::thread::spawn(move || {
+            other
+                .with_store(&dir2, |_| {
+                    held_tx.send(()).unwrap();
+                    let _ = go_rx.recv();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        held_rx.recv().unwrap();
+        let at = std::time::Instant::now();
+        let snap = cache.decision_snapshot(&dir.0).expect("snapshot reads under both locks");
+        assert_eq!(snap.revision, revision);
+        assert!(at.elapsed() < std::time::Duration::from_secs(1), "{:?}", at.elapsed());
+        go_tx.send(()).unwrap();
+        t.join().unwrap();
     }
 }
