@@ -428,7 +428,7 @@ pub(crate) async fn up_cmd(
     // all proceed. The lock is held for this daemon's whole life (the guard
     // lives until `up_cmd` returns) and the kernel drops it if we die.
     let lock_path = platform::Paths::config_path("up.lock");
-    let _instance = match platform::InstanceLock::try_acquire(&lock_path) {
+    let instance = match platform::InstanceLock::try_acquire(&lock_path) {
         Ok(Some(lock)) => {
             // Name ourselves in the lock, so a loser can say which process
             // holds it instead of "already running (starting)" about nobody.
@@ -568,7 +568,13 @@ pub(crate) async fn up_cmd(
     )
     .await;
     crate::file_io::remove_pidfile();
-    res
+    // `interrupted_exit` skips destructors. Unlock explicitly after teardown
+    // and before exiting: the kernel may still be reaping other threads.
+    drop(instance);
+    match res? {
+        crate::recv_cmd::ReceiveExit::Finished => Ok(()),
+        crate::recv_cmd::ReceiveExit::Interrupted(code) => crate::exit_codes::interrupted_exit(code),
+    }
 }
 
 /// Exit status when `up` finds a daemon already running with settings other
