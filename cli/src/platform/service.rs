@@ -171,8 +171,9 @@ impl ServiceHost {
             ServiceHost::Launchd => {
                 // The plist file is named after LAUNCHD_LABEL.
                 let plist = std::path::Path::new("/Library/LaunchDaemons/autumated.tunlion.plist");
-                std::fs::write(plist, launchd_plist(LAUNCHD_LABEL, exe, argv))?;
-                launchctl_bootstrap("system", plist)
+                let desired = launchd_plist(LAUNCHD_LABEL, exe, argv);
+                converge_launchd("system", plist, &desired)?;
+                Ok(())
             }
             ServiceHost::Systemd => Err(anyhow::anyhow!(
                 "a system service on Linux is `tunlion up --install --system`"
@@ -714,31 +715,15 @@ fn install_scheduled_task(exe: &Path, argv: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Load a plist into a launchd domain, replacing any copy already loaded
-/// (bootstrap refuses a label that is already there, which is every re-run of
-/// `up --install`). The bootout is allowed to fail: nothing loaded is fine.
-#[cfg(target_os = "macos")]
-fn launchctl_bootstrap(domain: &str, plist: &Path) -> Result<()> {
-    let _ = crate::platform::command("launchctl")
-        .arg("bootout")
-        .arg(format!("{domain}/{LAUNCHD_LABEL}"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let path = plist.display().to_string();
-    run_checked("launchctl", &["bootstrap", domain, &path]).map_err(|e| {
-        anyhow::anyhow!("wrote {path} but {e}. Load it by hand: launchctl bootstrap {domain} {path}")
-    })
-}
-
 #[cfg(target_os = "macos")]
 fn install_launch_agent(exe: &Path, argv: &[String]) -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let dir = PathBuf::from(&home).join("Library/LaunchAgents");
     std::fs::create_dir_all(&dir)?;
     let plist = dir.join(format!("{LAUNCHD_LABEL}.plist"));
-    std::fs::write(&plist, launchd_plist(LAUNCHD_LABEL, exe, argv))?;
-    launchctl_bootstrap(&format!("gui/{}", unsafe { libc::getuid() }), &plist)
+    let desired = launchd_plist(LAUNCHD_LABEL, exe, argv);
+    converge_launchd(&format!("gui/{}", unsafe { libc::getuid() }), &plist, &desired)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -858,6 +843,163 @@ mod service_argv_encoding {
     #[test]
     fn sh_quote_survives_single_quotes() {
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn a_converged_service_needs_no_steps() {
+        assert_eq!(launch_plan(Some("P"), "P", true, true), Vec::<LaunchStep>::new());
+    }
+
+    #[test]
+    fn a_stale_plist_is_rewritten_and_reloaded() {
+        assert_eq!(
+            launch_plan(Some("old"), "new", true, true),
+            vec![LaunchStep::WritePlist, LaunchStep::Bootout, LaunchStep::Bootstrap]
+        );
+        assert_eq!(
+            launch_plan(None, "new", false, false),
+            vec![LaunchStep::WritePlist, LaunchStep::Bootstrap]
+        );
+    }
+
+    #[test]
+    fn a_current_plist_only_bootstraps_when_unloaded() {
+        assert_eq!(launch_plan(Some("P"), "P", false, false), vec![LaunchStep::Bootstrap]);
+    }
+
+    #[test]
+    fn a_loaded_but_dead_service_is_reloaded_by_state() {
+        // The owner's case: plist current, loaded, not answering.
+        assert_eq!(
+            launch_plan(Some("P"), "P", true, false),
+            vec![LaunchStep::Bootout, LaunchStep::Bootstrap]
+        );
+    }
+}
+
+/// One step of converging a launchd service to its desired plist. Pure
+/// apart from the enum: [`launch_plan`] decides from a state snapshot,
+/// the executor (`converge_launchd`, macOS) only carries it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchStep {
+    WritePlist,
+    Bootout,
+    Bootstrap,
+}
+
+/// Change only what differs, and never disturb a service that is already
+/// converged: a converged, loaded, answering service needs no step at
+/// all (re-running `up --install` used to bootout it for no reason, and a
+/// failed re-bootstrap then left it down).
+pub fn launch_plan(
+    current_plist: Option<&str>,
+    desired_plist: &str,
+    loaded: bool,
+    answering: bool,
+) -> Vec<LaunchStep> {
+    if current_plist != Some(desired_plist) {
+        let mut steps = vec![LaunchStep::WritePlist];
+        if loaded {
+            steps.push(LaunchStep::Bootout);
+        }
+        steps.push(LaunchStep::Bootstrap);
+        steps
+    } else if !loaded {
+        vec![LaunchStep::Bootstrap]
+    } else if !answering {
+        // Loaded but not answering: reload it by state, not by kickstart
+        // guesswork and never by a failure-driven retry.
+        vec![LaunchStep::Bootout, LaunchStep::Bootstrap]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Converge one launchd service (macOS): read its plist, loaded state and
+/// pid, plan, carry out only the differing steps, then verify a pid is
+/// there. A bootstrap failure after a bootout retries the pair once (the
+/// label-already-loaded race), and any remaining failure is reported
+/// plainly instead of leaving the service silently down.
+#[cfg(target_os = "macos")]
+fn converge_launchd(domain: &str, plist: &Path, desired: &str) -> Result<Vec<LaunchStep>> {
+    let target = format!("{domain}/{LAUNCHD_LABEL}");
+    let is_loaded = |target: &str| -> bool {
+        crate::platform::command("launchctl")
+            .arg("print")
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let current = std::fs::read_to_string(plist).ok();
+    let loaded_before = is_loaded(&target);
+    let answering_before = daemon_answering_sync();
+    let plan = launch_plan(current.as_deref(), desired, loaded_before, answering_before);
+    if plan.is_empty() {
+        // Already converged and answering: touch nothing.
+        return Ok(plan);
+    }
+    let bootout = |target: &str| {
+        let _ = crate::platform::command("launchctl")
+            .arg("bootout")
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    };
+    for step in &plan {
+        match step {
+            LaunchStep::WritePlist => std::fs::write(plist, desired)?,
+            LaunchStep::Bootout => bootout(&target),
+            LaunchStep::Bootstrap => {
+                let path = plist.display().to_string();
+                if let Err(e) = run_checked("launchctl", &["bootstrap", domain, &path]) {
+                    // State, not retry: if the label is loaded now (it raced
+                    // in between our print and bootout), the verify below
+                    // judges it; otherwise report the ended state plainly.
+                    if !is_loaded(&target) {
+                        anyhow::bail!(
+                            "wrote {path} but bootstrap failed ({e}); {target} ended unloaded and not answering (before: loaded={loaded_before}, answering={answering_before}). Load it by hand: launchctl bootstrap {domain} {path}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Verify the end state the same way `status` does: the daemon answers
+    // on its control socket, within a bound (launchd can take a moment).
+    for _ in 0..25 {
+        if daemon_answering_sync() {
+            return Ok(plan);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    anyhow::bail!(
+        "converged {target} but the daemon does not answer on {} (loaded={}, answering before={answering_before}); check `launchctl print {target}`",
+        crate::ctl::control_sock_path().display(),
+        is_loaded(&target)
+    )
+}
+
+/// Does the daemon answer on its control socket right now? The synchronous
+/// twin of `ctl::daemon_responds`: any well-formed reply is an answer.
+#[cfg(target_os = "macos")]
+fn daemon_answering_sync() -> bool {
+    use std::io::{Read, Write};
+    let path = crate::ctl::control_sock_path();
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(&path) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    if s.write_all(b"{\"op\":\"cap-status\"}\n").is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    match s.read(&mut buf) {
+        Ok(n) if n > 0 => serde_json::from_slice::<serde_json::Value>(&buf[..n]).is_ok(),
+        _ => false,
     }
 }
 

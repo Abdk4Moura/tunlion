@@ -213,6 +213,24 @@ pub(crate) fn lockdown_problem_line(problem: &str) -> String {
 /// What status and the window say while lockdown is on (owner wording).
 pub(crate) const LOCKDOWN_LINE: &str = "Locked down: no remote access to this device";
 
+/// The network helper was installed here (its LaunchDaemon plist is
+/// present) but the helper binary itself is gone: the overlay's kernel
+/// path cannot work until it is restored. Pure over the two existences.
+pub(crate) fn helper_missing_line(plist_present: bool, binary_present: bool) -> Option<String> {
+    (plist_present && !binary_present).then(|| {
+        format!(
+            "network helper is missing: {} is installed but {} is gone; reinstall with `tunlion up --install`",
+            filament_peerloop::l3::tun::utun_helper::PLIST,
+            filament_peerloop::l3::tun::utun_helper::BINARY
+        )
+    })
+}
+
+fn helper_missing() -> bool {
+    use filament_peerloop::l3::tun::utun_helper::{BINARY, PLIST};
+    std::path::Path::new(PLIST).exists() && !std::path::Path::new(BINARY).exists()
+}
+
 pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     // A live pid is not a working daemon. Ask it something, briefly: a stopped
     // (SIGSTOP) or wedged daemon, or one whose control socket could not be
@@ -354,6 +372,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // Why the lockdown setting cannot be trusted (it then counts
                 // as off), or null.
                 "lockdown_problem": crate::settings::lockdown_problem(),
+                // The network helper was installed here but its binary is
+                // gone: true only in that state.
+                "helper_missing": helper_missing(),
                 // The local names this device answers to, or when they start.
                 "names": names_json,
                 // A running daemon's inbox that is missing or not a directory
@@ -409,6 +430,12 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     }
     if let Some(problem) = crate::settings::lockdown_problem() {
         ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &lockdown_problem_line(&problem))));
+    }
+    if let Some(line) = helper_missing_line(
+        std::path::Path::new(filament_peerloop::l3::tun::utun_helper::PLIST).exists(),
+        std::path::Path::new(filament_peerloop::l3::tun::utun_helper::BINARY).exists(),
+    ) {
+        ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &line)));
     }
     match pid_alive {
         _ if starting.is_some() => {
@@ -1535,7 +1562,7 @@ pub(crate) fn detach_failure_kind(tail: &[String]) -> crate::exit_codes::ExitKin
 
 #[cfg(test)]
 mod approve_window_tests {
-    use super::{ApprovePlan, approve_window, window_reason};
+    use super::{ApprovePlan, approve_window, helper_missing_line, window_reason};
     use filament_peerloop::consent::Ask;
 
     const NOW: u64 = 1_796_032_800;
@@ -1597,6 +1624,16 @@ mod approve_window_tests {
         assert_eq!(approve_window(Some("1h"), Some(Ask::NoEnd), NOW, true), Ok(ApprovePlan::Grant(Ask::For(3600))));
         let e = approve_window(Some("1hr"), None, NOW, false).unwrap_err();
         assert!(e.contains(crate::ask_window::FORMS), "{e}");
+    }
+
+    #[test]
+    fn a_missing_helper_binary_is_named_only_when_it_was_installed() {
+        let line = helper_missing_line(true, false).expect("installed but gone");
+        assert!(line.contains("network helper is missing"), "{line}");
+        assert!(line.contains("reinstall"), "{line}");
+        assert_eq!(helper_missing_line(true, true), None);
+        assert_eq!(helper_missing_line(false, false), None);
+        assert_eq!(helper_missing_line(false, true), None);
     }
 
     #[test]
