@@ -152,7 +152,7 @@ pub(crate) fn asks(dir: &Path) -> Result<Vec<JoinAskCard>, CoreError> {
                 ask_id: hex::encode(a.ask),
                 device_key: hex::encode(a.device),
                 title: words::title(&name),
-                detail: words::detail(&a),
+                detail: words::detail(&a, &name),
                 caution: words::caution(&a),
                 question: QUESTION.into(),
                 choices: jm::choices(&a.ask).to_vec(),

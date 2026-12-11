@@ -701,7 +701,9 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
 /// Rows for the owner's devices known only by their signed `Enrol` here (no
 /// record, not on the roster): a key-joined device the owner approved as one
 /// of his devices, on every device of the mesh, and the owner's devices on
-/// that device. Named by key name, filed under FLEET.
+/// that device. Shown by its label (the name its link gives, else its short
+/// key; never its key name), filed under FLEET; liveness and route are read
+/// by its key name.
 fn enrolled_entries(
     records: &[Value],
     warm: Option<&Value>,
@@ -716,14 +718,16 @@ fn enrolled_entries(
         .filter_map(|d| d["device_pub"].as_str().map(str::to_string))
         .collect();
     let enrolled = crate::device_names::enrolled_members_here();
-    crate::device_names::enrolled_unlisted(&enrolled, records, &roster_pubs)
+    let unlisted = crate::device_names::enrolled_unlisted(&enrolled, records, &roster_pubs);
+    let labels = if unlisted.is_empty() { Default::default() } else { crate::dispatch::devices_view::member_labels_here(warm) };
+    unlisted
         .into_iter()
         .map(|d| {
             let name = filament_peerloop::petname::key_name(&d);
             let online = presence(warm.map(|_| warm_names), silent, &name, 0, now);
             fleet_ui::devices::DeviceEntry {
                 verdict: None,
-                name: name.clone(),
+                name: labels.get(&d).cloned().unwrap_or_else(|| crate::dispatch::devices_view::short_key(&d)),
                 tier: fleet_ui::devices::DeviceTier::Fleet,
                 online,
                 route: crate::warm_device_route(warm, &name),

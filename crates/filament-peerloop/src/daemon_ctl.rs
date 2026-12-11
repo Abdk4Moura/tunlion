@@ -502,6 +502,10 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 "verified": &name,
                 // The device key the link authenticated (64 hex), or null.
                 "key": key.map(hex::encode),
+                // For a link listed by its key name: the name the peer's own
+                // presence announced for itself. A claim about itself, for
+                // display only, never a name to address it by.
+                "said": said_name(link.verified_name.as_deref(), &link.info, &link.name),
                 // Admitted as one of this owner's own devices by a verified
                 // fleet hello (never for another owner's device in the mesh).
                 "fleet": link.fleet_admitted(),
@@ -560,6 +564,17 @@ pub fn listed_link_name(verified: Option<&str>, trusted: bool, key: Option<&[u8;
         (None, Some(k)) => Some(crate::petname::key_name(k)),
         _ => None,
     }
+}
+
+/// The name a link listed by its key name says it has: its presence name
+/// (the roster entry it was met by, else the link's own), or null for a link
+/// that proved a name. Display only. Pure.
+pub fn said_name(verified: Option<&str>, info: &Value, name: &str) -> Value {
+    if verified.is_some() {
+        return Value::Null;
+    }
+    let n = info["name"].as_str().unwrap_or(name).trim();
+    if n.is_empty() { Value::Null } else { json!(n) }
 }
 
 /// Deferred ssh-bootstrap replies, keyed by the peer's link pid. A `Bootstrap`
@@ -1536,5 +1551,17 @@ mod listed_name_tests {
         // An untrusted link with a name and no key, or nothing at all: not listed.
         assert_eq!(listed_link_name(Some("studio"), false, None), None);
         assert_eq!(listed_link_name(None, false, None), None);
+    }
+
+    /// A link listed by its key name carries the name its presence said; a
+    /// link that proved a name carries none.
+    #[test]
+    fn a_key_named_link_carries_the_name_it_said() {
+        use super::said_name;
+        use serde_json::json;
+        assert_eq!(said_name(None, &json!({"name": "runner"}), "x"), json!("runner"));
+        assert_eq!(said_name(None, &json!({}), "runner"), json!("runner"));
+        assert_eq!(said_name(None, &json!({"name": " "}), ""), serde_json::Value::Null);
+        assert_eq!(said_name(Some("studio"), &json!({"name": "runner"}), "runner"), serde_json::Value::Null);
     }
 }

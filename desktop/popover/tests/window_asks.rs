@@ -143,7 +143,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     show(&ui);
     assert_eq!(ui.get_joins().row_count(), 1);
     let j = ui.get_joins().row_data(0).unwrap();
-    assert_eq!(j.title.as_str(), "Make device key 81eb 37bf, named \"jane-laptop\", one of your devices");
+    assert_eq!(j.title.as_str(), "Make \"jane-laptop\" one of your devices");
     assert!(by(&ui, "The number the device shows", AccessibleRole::TextInput).is_some(), "the number field");
     assert_eq!(button(&ui, "Decline").accessible_enabled(), Some(true));
     assert_eq!(button_prefix(&ui, "Approve").accessible_enabled(), Some(false), "no number typed yet");

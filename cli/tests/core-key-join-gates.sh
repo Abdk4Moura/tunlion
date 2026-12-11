@@ -183,8 +183,8 @@ for _ in $(seq 1 45); do
   sleep 1
 done
 echo "## owner requests: $REQS"
-if grep -qF -- "$ASK_ID  Make device key" <<<"$REQS" \
-   && grep -qF -- "Device key $ASK_DEV. It joined with a join key for ci and is temporary now." <<<"$REQS" \
+if grep -qF -- "$ASK_ID  Make " <<<"$REQS" \
+   && grep -qF -- "joined with a join key for ci and is temporary now. It shows the key $ASK_DEV." <<<"$REQS" \
    && grep -qF -- "shows $ASK_DEV and the number $ASK_NUM" <<<"$REQS"; then
   ok "K7: the owner sees the ask: which device (its short key), its number, and what it becomes"
 else
@@ -196,7 +196,7 @@ OUT8=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID"
 rc8=$?
 REQS8=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
 echo "## approve without a terminal rc=$rc8: $OUT8"
-if [ "$rc8" != 0 ] && grep -qF "needs a person" <<<"$OUT8" && grep -qF -- "$ASK_ID  Make device key" <<<"$REQS8"; then
+if [ "$rc8" != 0 ] && grep -qF "needs a person" <<<"$OUT8" && grep -qF -- "$ASK_ID  Make " <<<"$REQS8"; then
   ok "K8: no approval without a person at a terminal; nothing signed, still temporary"
 else
   bad "K8: an approval without a person was not refused"
@@ -223,7 +223,7 @@ assert "number" not in r, r
 import re
 shown = json.dumps([v for k, v in r.items() if k not in ("expires_at", "id", "key")])
 assert not re.search(r"(?<![0-9A-Za-z])" + re.escape(os.environ["ASK_NUM"]) + r"(?![0-9A-Za-z])", shown), r
-assert r["title"].startswith("Make device key ") and r["title"].endswith("one of your devices"), r
+assert r["title"].startswith("Make ") and r["title"].endswith(" one of your devices") and not re.search("[0-9a-f]{4} [0-9a-f]{4}", r["title"]), r
 print("ok")
 PY
 )
@@ -246,7 +246,7 @@ if [ "$ROWOK" = ok ] && [ "$rcS" != 0 ] && grep -qF "served one" <<<"$SERVED_OUT
    && [ "$rcST" != 0 ] && grep -qF "served one" <<<"$SERVED_TTY" \
    && [ "$rcF" != 0 ] && grep -qF "do not apply" <<<"$FLAG_OUT" \
    && [ "$rcB" != 0 ] && grep -qF "<id> <number>" <<<"$BAD_OUT" \
-   && [ "$rcN" != 0 ] && ! grep -qF "join-approve" <<<"$NOPROOF_OUT" && grep -qF -- "$ASK_ID  Make device key" <<<"$REQS8B"; then
+   && [ "$rcN" != 0 ] && ! grep -qF "join-approve" <<<"$NOPROOF_OUT" && grep -qF -- "$ASK_ID  Make " <<<"$REQS8B"; then
   ok "K8b: --json lists the ask with no number; a served session (approve, decline, json), a flag that does not apply, a bad line and a missing proof each sign nothing and leave it open"
 else
   echo "## rows: $ROWOK $JROW"
@@ -293,7 +293,7 @@ read -r ASK_N NUM_N PUB_N <<<"$(JOINEDN="$JOINEDN" "$PYV" -c '
 import json, os
 d = json.loads(os.environ["JOINEDN"]); a = d["approval"]
 print(a["ask_id"][:12], a["number"], d["device_pub"])' 2>/dev/null)"
-env TUNLION_CONFIG_DIR="$DN" "$BIN" --server "$SERVER" up --dir "$WORK/Ndrop" >"$WORK/upn.log" 2>&1 &
+env TUNLION_CONFIG_DIR="$DN" "$BIN" --server "$SERVER" --name-as lab2 up --dir "$WORK/Ndrop" >"$WORK/upn.log" 2>&1 &
 FIX_PIDS+=($!)
 for _ in $(seq 1 45); do
   timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1 | grep -qF -- "$ASK_N" && break
@@ -308,29 +308,44 @@ rows = json.loads(os.environ["DEVS"])["data"]["devices"]
 pub = os.environ["PUB"]
 sys.exit(0 if any(r.get("tier") == "FLEET" and (not pub or r.get("key") == pub) for r in rows) else 1)'
 }
-DEVS10=""; JDEVS10=""
+named_row() {  # $1 = devices --json, $2 = key, $3 = name: its row shows that name, its key name in keyName
+  DEVS="$1" PUB="$2" NAME="$3" "$PYV" -c '
+import json, os, re, sys
+rows = [r for r in json.loads(os.environ["DEVS"])["data"]["devices"] if r.get("key") == os.environ["PUB"]]
+sys.exit(0 if len(rows) == 1 and rows[0].get("name") == os.environ["NAME"] and re.fullmatch("[0-9a-f]{20}", rows[0].get("keyName") or "") and os.environ["PUB"].startswith(rows[0]["keyName"]) else 1)'
+}
+no_key_rows() {  # $1 = devices (human): no row is named by a 20-hex run
+  ! grep -qE '^ +[0-9a-f]{20}' <<<"$1"
+}
+DEVS10=""; JDEVS10=""; LIST10=""
 for _ in $(seq 1 45); do
   DEVS10=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
   JDEVS10=$(timeout 20 env TUNLION_CONFIG_DIR="$DN" "$BIN" devices --json 2>/dev/null)
-  own_row "$DEVS10" "$PUB_N" && own_row "$JDEVS10" "" && break
+  LIST10=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)
+  own_row "$DEVS10" "$PUB_N" && own_row "$JDEVS10" "" && named_row "$DEVS10" "$PUB_N" lab2 && break
   sleep 1
 done
 JREQ10=$(timeout 20 env TUNLION_CONFIG_DIR="$DN" "$BIN" requests 2>&1)
 if grep -qF "is one of your devices now" <<<"$OUT10" && own_row "$DEVS10" "$PUB_N" && own_row "$JDEVS10" "" \
-   && grep -qF "This is one of your devices now." <<<"$JREQ10"; then
-  ok "K10: after approval the owner lists it as one of its devices, and it lists the owner's as its own"
+   && grep -qF "This is one of your devices now." <<<"$JREQ10" \
+   && named_row "$DEVS10" "$PUB_N" lab2 && grep -qE '^ +lab2 ' <<<"$LIST10" && no_key_rows "$LIST10"; then
+  ok "K10: after approval the owner lists it as one of its devices, by its own name (lab2), and it lists the owner's as its own"
 else
-  echo "## owner devices: $DEVS10"; echo "## joiner devices: $JDEVS10"; echo "## joiner requests: $JREQ10"
+  echo "## owner devices: $DEVS10"; echo "## owner list: $LIST10"; echo "## joiner devices: $JDEVS10"; echo "## joiner requests: $JREQ10"
   bad "K10: an approved device is not listed as one of the owner's devices on both sides"
 fi
 
 # ------------------------------- K11 enrol of a key member lists it the same
 OUT11=$(owner_at_tty 60 y "$(cat "$WORK/phrase")" enrol "$JOIN_PUB" 2>&1)
 DEVS11=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
-if grep -qF "is enrolled" <<<"$OUT11" && own_row "$DEVS11" "$JOIN_PUB"; then
-  ok "K11: a key member enrolled with tunlion enrol is listed as one of the owner's devices"
+LIST11=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)
+# It never served, so no link names it: its short key, never its key name.
+SHORT11="key ${JOIN_PUB:0:4} ${JOIN_PUB:4:4}"
+if grep -qF "is enrolled" <<<"$OUT11" && own_row "$DEVS11" "$JOIN_PUB" \
+   && named_row "$DEVS11" "$JOIN_PUB" "$SHORT11" && grep -qF "  $SHORT11 " <<<"$LIST11" && no_key_rows "$LIST11"; then
+  ok "K11: a key member enrolled with tunlion enrol is listed as one of the owner's devices, by its short key"
 else
-  echo "## enrol: $(printf '%s' "$OUT11" | grep -v -F "$(head -c 12 "$WORK/phrase")" | tail -3)"; echo "## owner devices: $DEVS11"
+  echo "## enrol: $(printf '%s' "$OUT11" | grep -v -F "$(head -c 12 "$WORK/phrase")" | tail -3)"; echo "## owner devices: $DEVS11"; echo "## owner list: $LIST11"
   bad "K11: an enrolled key member is not listed as one of the owner's devices"
 fi
 
@@ -398,6 +413,36 @@ else
   echo "## core joiner: $JOINEDL $(tail -3 "$WORK/joinl.err" "$WORK/serve-l.err" | tr '\n' ' ')"
   echo "## owner requests: $REQS14"
   bad "K14: the ask of a Core whose engine started later did not reach the owner"
+fi
+
+# ------------------------- K15 the owner shows a key member by its own name
+# A CLI joiner named runner (`tunlion --name-as runner up --join-key-file`): the
+# owner's `devices` shows it as runner in the KEY-JOINED block, never its key
+# name, and `devices --json` names it runner with its key name in `keyName`.
+DR="$WORK/runner"; mkdir -p "$DR"; printf 'server %s\n' "$SERVER" >"$DR/config"
+KEYJSON6=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
+  join-key create --group ci --phrase-file - --json 2>"$WORK/keycreate6.err" <"$WORK/phrase")
+KEYJSON="$KEYJSON6" "$PYV" -c 'import json,os,sys; open(sys.argv[1],"w").write(json.loads(os.environ["KEYJSON"])["token"])' "$WORK/key6" \
+  || { cat "$WORK/keycreate6.err"; bad "K15: the sixth key was not made"; }
+env TUNLION_CONFIG_DIR="$DR" "$BIN" --server "$SERVER" --name-as runner up --join-key-file "$WORK/key6" --dir "$WORK/Rdrop" \
+  >"$WORK/upr.log" 2>&1 &
+FIX_PIDS+=($!)
+LIST15=""; DEVS15=""
+for _ in $(seq 1 60); do
+  LIST15=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>&1)
+  DEVS15=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
+  grep -qE '^ +runner +online' <<<"$LIST15" && break
+  sleep 1
+done
+echo "## owner devices: $(sed -n '/KEY-JOINED/,$p' <<<"$LIST15")"
+if grep -qE '^ +runner +online' <<<"$LIST15" && ! sed -n '/KEY-JOINED/,$p' <<<"$LIST15" | grep -qE '^ +[0-9a-f]{20}' && DEVS="$DEVS15" "$PYV" -c '
+import json, os, re, sys
+rows = [r for r in json.loads(os.environ["DEVS"])["data"]["devices"] if r.get("tier") == "KEY" and r.get("name") == "runner"]
+sys.exit(0 if len(rows) == 1 and re.fullmatch("[0-9a-f]{20}", rows[0]["keyName"]) and rows[0]["key"].startswith(rows[0]["keyName"]) else 1)'; then
+  ok "K15: the owner shows a key member by the name it chose (runner), its key name kept in keyName"
+else
+  tail -5 "$WORK/upr.log"; echo "## owner devices --json: $DEVS15"
+  bad "K15: the owner does not show the key member by its own name"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

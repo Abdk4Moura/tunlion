@@ -323,8 +323,8 @@ fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
         Object::AuthKey { groups, uses, expires, ephemeral, .. } => {
             crate::auth_keys::key_reason(groups, *uses, *expires, *ephemeral)
         }
-        // A join ask's approval: the prompt names the device, key first,
-        // as the card did (one title for every surface).
+        // A join ask's approval: the prompt names the device in words, as
+        // the card did (one title for every surface).
         Object::Enrol { device, until: None } => crate::join_mine_cmd::title_from(device, name),
         other => describe_object(other),
     }
@@ -5578,12 +5578,9 @@ mod tests {
         let r = touch_reason(&key);
         assert!(r.starts_with("make a join key for ci: any number of devices, until "), "{r}");
         let enrol = Object::Enrol { device: [3; 32], until: None };
-        // An enrolment's prompt names the device, key first and never the full
-        // key: "Make device key 0303 0303 one of your devices".
-        for name in [None, Some("jane-laptop")] {
-            let r = touch_reason_named(&enrol, name);
-            assert!(r.starts_with("Make device key 0303 0303") && r.ends_with("one of your devices"), "{r}");
-        }
+        // An enrolment's prompt names the device in words, never key digits.
+        assert_eq!(touch_reason_named(&enrol, None), "Make the new device one of your devices");
+        assert_eq!(touch_reason_named(&enrol, Some("jane-laptop")), "Make \"jane-laptop\" one of your devices");
         let src = include_str!("owner_proof.rs").replace("\r\n", "\n");
         let code = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests")).unwrap()];
         assert!(!code.contains(concat!("touchid::", "sign_object(")) && !code.contains(concat!("touchid::", "sign_object,")), "an unnamed Touch ID prompt");
