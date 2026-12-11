@@ -1274,8 +1274,29 @@ impl RecvLoop<'_> {
                                     // a route grant on the advertiser,
                                     // from this device, containing the
                                     // prefix.
+                                    // Every prefix in ONE wait for the
+                                    // store. A busy store is no answer:
+                                    // the routes installed stay as they
+                                    // are, and the next announce decides
+                                    // (an empty restatement here would
+                                    // withdraw them, an exit route
+                                    // included).
+                                    let grants = match crate::access_gate::routes_via(
+                                        host.as_ref(),
+                                        conn.access_cache(),
+                                        idev,
+                                        &advertised,
+                                    ) {
+                                        Ok(g) => g,
+                                        Err(crate::access_gate::StoreBusy) => {
+                                            log.debug(&format!(
+                                                "  routes via {who} kept as they are: the access store is busy"
+                                            ));
+                                            return Ok(Step::NextPass);
+                                        }
+                                    };
                                     let granted = |cidr: &str| {
-                                        crate::access_gate::route_via(host.as_ref(), conn.access_cache(), idev, cidr)
+                                        advertised.iter().zip(&grants).any(|(c, g)| *g && c == cidr)
                                     };
                                     let RouteAcceptance {
                                         accepted: ok,
@@ -1416,18 +1437,19 @@ impl RecvLoop<'_> {
         let RecvLoop {
             ref mut ports,
             reads: StoreReads {
-                ref store_lane,
+                ref priority_lane,
                 ..
             },
             ..
         } = *self;
         // A newer roster is stored (a tmp write, an fsync and a
-        // rename) before it counts: off the loop, in order
-        // (StoreLane). What it means for the loop is applied when
+        // rename) before it counts: off the loop, in order, on the
+        // priority lane (a roster that drops a device revokes it, so it
+        // never waits behind gossip or LAN work on the store lane). What it means for the loop is applied when
         // the write is done. The certificate it is checked
         // against is read there too.
         let (identity, v, now) = (ports.identity.clone(), v.clone(), identity::now_secs());
-        store_lane.write(move || StoreDone::RosterStored {
+        priority_lane.write(move || StoreDone::RosterStored {
             epoch: v["epoch"].as_u64().unwrap_or(0),
             // No certificate here: nothing to check it against,
             // and nothing is stored (as before).

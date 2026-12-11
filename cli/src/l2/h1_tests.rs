@@ -1235,8 +1235,28 @@ async fn the_session_ticker_ends_a_device_cut_in_the_access_store() {
     kept.detach();
     // One recheck interval (5 s default) plus slack.
     let bound = crate::revoke_recheck_interval() + Duration::from_secs(3);
-    assert!(gone.wait_ended(bound).await, "the cut device's detached shell ended within one tick");
-    assert!(!kept.is_dead(), "an uncut device's detached shell is untouched");
+    // Both assertions say what they saw, so a failure under load names its own
+    // cause: a slow tick shows the time it took, and an uncut session that died
+    // shows what every ticker check says about its key and what the process
+    // config dir holds (the checks read it; nothing here should have changed it).
+    let t0 = std::time::Instant::now();
+    let ended = gone.wait_ended(bound).await;
+    assert!(
+        ended,
+        "the cut device's detached shell ended within one tick (waited {:?} of {bound:?} after both spawns)",
+        t0.elapsed()
+    );
+    let kept_key = [6u8; 32];
+    assert!(
+        !kept.is_dead(),
+        "an uncut device's detached shell is untouched; it died. ticker checks now: live_session_cut={:?} peer_liveness_alive={:?}; config dir {:?} holds {:?}",
+        crate::identity_state::live_session_cut(Some(&kept_key)),
+        crate::identity_state::peer_liveness_alive(Some(&kept_key)),
+        crate::platform::Paths::config_dir(),
+        std::fs::read_dir(crate::platform::Paths::config_dir())
+            .map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+            .ok()
+    );
     kept.end();
     assert!(kept.wait_ended(Duration::from_secs(3)).await);
 }

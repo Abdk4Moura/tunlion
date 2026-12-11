@@ -1075,9 +1075,11 @@ pub struct StreamRecheck {
 }
 
 impl StreamRecheck {
-    /// The close reason when the engine no longer allows this stream.
+    /// The close reason when the engine no longer allows this stream. A busy
+    /// store is no answer: the stream stays, and the next recheck asks again
+    /// (`decide_for_recheck`).
     pub fn withdrawn(&self, host: &dyn HostServices, idev: Option<[u8; 32]>) -> Option<String> {
-        let v = crate::access_gate::decide_for(host, &self.cache, idev, &self.ask);
+        let v = crate::access_gate::decide_for_recheck(host, &self.cache, idev, &self.ask)?;
         (!v.allowed).then(|| crate::refusal::Refusal::from_verdict(v, self.what, None).reason)
     }
 }
