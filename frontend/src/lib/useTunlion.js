@@ -894,7 +894,7 @@ export function useTunlion() {
           gone.timer = setTimeout(() => {
             if (pakeLeftRef.current !== gone) return
             pakeLeftRef.current = null
-            failPairingRef.current?.('the other device ended the pairing before it finished. Usually the code was mistyped or already used. Nothing was stored; ask for a fresh code.', 'peer-left')
+            failPairingRef.current?.({ kind: 'peer-left' }, 'peer-left')
           }, PEER_LEFT_GRACE_MS)
           pakeLeftRef.current = gone
           tel('pake-peer-left-grace', { peer: id.slice(-6) })
