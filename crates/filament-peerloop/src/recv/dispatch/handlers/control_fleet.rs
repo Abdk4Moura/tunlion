@@ -704,7 +704,7 @@ impl RecvLoop<'_> {
                                             .unwrap_or_default();
                                         let (pid, device_pub, shown) =
                                             (pid.clone(), ok.device_pub, shown.clone());
-                                        store_lane.write(move || {
+                                        store_lane.write("fleet index", move || {
                                             let result = store
                                                 .devices_upsert_atomic(
                                                     &shown,
@@ -1398,7 +1398,7 @@ impl RecvLoop<'_> {
                     // (StoreLane). The ack goes out when it is
                     // done, as before.
                     let (store, pid) = (ports.store.clone(), pid.clone());
-                    store_lane.write(move || StoreDone::Departed {
+                    store_lane.write("depart", move || StoreDone::Departed {
                         name: store.mark_lapsed_now(&dpub_arr),
                         pid,
                     });
@@ -1428,7 +1428,7 @@ impl RecvLoop<'_> {
         // the write is done. The certificate it is checked
         // against is read there too.
         let (identity, v, now) = (ports.identity.clone(), v.clone(), identity::now_secs());
-        priority_lane.write(move || StoreDone::RosterStored {
+        priority_lane.write("roster", move || StoreDone::RosterStored {
             epoch: v["epoch"].as_u64().unwrap_or(0),
             // No certificate here: nothing to check it against,
             // and nothing is stored (as before).
