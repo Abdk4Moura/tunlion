@@ -2915,6 +2915,16 @@ pub fn is_private_addr(addr: &str) -> bool {
     }
 }
 
+/// True when `ip` is on a network this host is directly attached to:
+/// loopback, this host's own address, or a private/link-local/CGNAT/ULA
+/// address (`is_private_addr`). This is path evidence about one observed
+/// connection, unlike which module admitted the peer: a peer dialing this
+/// host's public address over the internet is not on-link however it was
+/// admitted, and a private-network peer is on-link however it arrived.
+pub fn is_on_link_addr(ip: &std::net::IpAddr) -> bool {
+    ip.is_loopback() || is_private_addr(&ip.to_string()) || is_own_addr(&ip.to_string())
+}
+
 /// True when the address is in the Tailscale overlay range (100.64.0.0/10,
 /// shared CGNAT space). Used to give the route a useful label.
 pub fn is_tailscale_addr(addr: &str) -> bool {
@@ -3473,6 +3483,24 @@ mod direct_route_label_tests {
     fn a_same_host_direct_link_is_direct_over_lo() {
         assert_eq!(direct_route_label("127.0.0.1:52986".parse().unwrap()), "direct over lo");
         assert_eq!(direct_route_label("[::1]:4000".parse().unwrap()), "direct over lo");
+    }
+
+    #[test]
+    fn on_link_is_observed_path_not_admission() {
+        use super::is_on_link_addr;
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(is_on_link_addr(&ip("127.0.0.1")));
+        assert!(is_on_link_addr(&ip("192.168.1.20")));
+        assert!(is_on_link_addr(&ip("10.0.0.5")));
+        assert!(is_on_link_addr(&ip("172.16.3.4")));
+        assert!(is_on_link_addr(&ip("169.254.1.1")));
+        assert!(is_on_link_addr(&ip("100.64.0.9")));
+        assert!(is_on_link_addr(&ip("fd00::2")));
+        assert!(is_on_link_addr(&ip("fe80::1")));
+        assert!(!is_on_link_addr(&ip("203.0.113.9")));
+        assert!(!is_on_link_addr(&ip("8.8.8.8")));
+        assert!(!is_on_link_addr(&ip("2001:4860:4860::8888")));
     }
 }
 

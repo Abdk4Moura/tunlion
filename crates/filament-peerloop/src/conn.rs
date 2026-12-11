@@ -779,9 +779,16 @@ pub fn label_is_raw_id(label: &str, id: &str, uid: Option<&str>) -> bool {
 pub fn shown_direct_route(label: &str, t: &Arc<dyn Transport>) -> String {
     match (label, t.remote_addr()) {
         ("direct-quic", Some(remote)) => filament_transport::net::direct_route_label(remote),
-        // Met by local discovery, no server: "lan (direct over wlan0)".
+        // Met by local discovery, no server: "lan (direct over wlan0)" when
+        // the observed remote address is on-link. A LAN-admitted link whose
+        // peer is on the internet is a direct path, not a LAN path.
         (filament_transport::lan::ROUTE_LAN, Some(remote)) => {
-            format!("lan ({})", filament_transport::net::direct_route_label(remote))
+            let shown = filament_transport::net::direct_route_label(remote);
+            if filament_transport::net::is_on_link_addr(&remote.ip()) {
+                format!("lan ({shown})")
+            } else {
+                shown
+            }
         }
         _ => label.to_string(),
     }
