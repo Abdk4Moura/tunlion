@@ -80,6 +80,7 @@ const TESTS: &[(&str, &str)] = &[
     ("dispatch/tests/signing_call_sites.rs", include_str!("signing_call_sites.rs")),
     ("dispatch/tests/source.rs", include_str!("source.rs")),
     ("dispatch/tests/state_ping_off_loop_tests.rs", include_str!("state_ping_off_loop_tests.rs")),
+    ("dispatch/tests/announce_store_check_tests.rs", include_str!("announce_store_check_tests.rs")),
 ];
 
 /// Every production file, concatenated.
