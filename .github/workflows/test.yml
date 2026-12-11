@@ -369,7 +369,7 @@ jobs:
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
                    filament-transfer filament-transport tunlion-core tunlion-lan tunlion-access tunlion-objects \
-                   tunlion-owner-proof tunlion-client; do
+                   tunlion-owner-proof tunlion-client tunlion-simulator; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
               rest:filament-peerloop) continue ;;
@@ -544,7 +544,7 @@ jobs:
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
                    filament-transfer filament-transport tunlion-core tunlion-lan tunlion-access tunlion-objects \
-                   tunlion-owner-proof tunlion-client; do
+                   tunlion-owner-proof tunlion-client tunlion-simulator; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
               rest:filament-peerloop) continue ;;
