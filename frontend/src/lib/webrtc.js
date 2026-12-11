@@ -768,10 +768,10 @@ export class PeerLink {
     channel.onmessage = (e) => {
       if (this._keys && channel === this.channel) return this._onSealed(e.data)
       if (this._kex) return this._kex.onMessage(e.data)
-      // Arrived while the wasm module loads: the exchange's first message,
-      // and nothing more than a few can be honest.
-      if ((this._early ||= []).length >= 4) return this._refuseLink('the other device sent data before the link key exchange')
-      this._early.push(e.data)
+      // Arrived while the wasm module loads. Only the first message can be
+      // the exchange; extras racing ahead of the load are dropped, and the
+      // first message still gets its verdict from ChannelKex once loaded.
+      if (!this._early) this._early = [e.data]
     }
     // One persistent drain handler feeds ALL concurrent senders, never
     // clobbered by a per-transfer assignment (#4).
