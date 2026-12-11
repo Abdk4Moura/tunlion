@@ -651,6 +651,7 @@ export class PeerLink {
         await this.pc.setLocalDescription(answer)
         this.sendSignal({ type: 'description', uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
       }
+      this._maybeStartKex()
     } else if (data.type === 'candidate') {
       // Hold candidates until there's a remote description to attach them to.
       if (!this.pc.remoteDescription) {
@@ -762,7 +763,7 @@ export class PeerLink {
     channel.binaryType = 'arraybuffer'
     channel.bufferedAmountLowThreshold = this.chunkSize
     channel.onopen = () => {
-      rlog.debug('channel open, starting the link key exchange', this.id.slice(-6), channel.label)
+      rlog.debug('channel open', this.id.slice(-6), channel.label)
       this._startKex(channel)
     }
     channel.onmessage = (e) => {
@@ -780,24 +781,37 @@ export class PeerLink {
       this._drainWaiters = []
       waiters.forEach((r) => r())
     }
+    if (channel.readyState === 'open') this._startKex(channel)
   }
 
   _startKex(channel) {
+    if (this._closed || this._kexDeadline || channel !== this._raw) return
     // The deadline runs from the channel opening, not from the module loading:
     // a module that never loads must not leave the link waiting forever.
-    clearTimeout(this._kexDeadline)
-    this._kexDeadline = setTimeout(
-      () => this._refuseLink(`the other device did not answer the ML-KEM-768 link key exchange within ${KEX_DEADLINE_MS / 1000}s`),
-      KEX_DEADLINE_MS,
-    )
+    this._kexDeadline = setTimeout(() => {
+      const reason = this._dtlsFingerprints()
+        ? `the other device did not answer the ML-KEM-768 link key exchange within ${KEX_DEADLINE_MS / 1000}s`
+        : 'could not connect: both DTLS fingerprints were not available before link setup ended'
+      this._refuseLink(reason, 'transport')
+    }, KEX_DEADLINE_MS)
+    this._maybeStartKex()
+  }
+
+  _maybeStartKex() {
+    const channel = this._raw
+    if (this._closed || !this._kexDeadline || this._kexStarting || channel?.readyState !== 'open') return
+    // Native SCTP can report open while the async SDP operation is still
+    // publishing the answer to JS. Neither event alone authorizes KEX.
+    if (this.pc.signalingState !== 'stable') return
+    const fps = this._dtlsFingerprints()
+    if (!fps) return
+    this._kexStarting = true
     this.loadKex().then(
       (api) => {
         if (this._closed || channel !== this._raw) {
           rlog.debug('link key exchange not started: link closed or channel replaced', this.id.slice(-6))
           return
         }
-        const fps = this._dtlsFingerprints()
-        if (!fps) return this._refuseLink('the channel opened before both DTLS fingerprints were known')
         try {
           this._kex = new ChannelKex({
             api,
@@ -853,12 +867,12 @@ export class PeerLink {
 
   // The link key exchange refused this link: say why, then end it. Nothing was
   // sent on it but the exchange.
-  _refuseLink(line) {
+  _refuseLink(line, kind = 'protocol') {
     if (this._refusal || this._closed) return
     this._refusal = line
     rlog.error('link refused', this.id.slice(-6), line)
     linkdiag.record('action', { what: 'refused', reason: line }, this._diagMeta())
-    this.onRefused(line)
+    this.onRefused(line, kind)
     this.close()
   }
 
