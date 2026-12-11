@@ -422,6 +422,9 @@ export class PeerLink {
     this.temporaryMode = false // set as soon as the code turns out to be temporary
     this._ptySid = null
     this._ptySession = null // stable PTY session id, reused across reconnects (#4)
+    this.ptyReady = false // durable PTY ack state for a subscriber that binds late
+    this.ptyClosed = false
+    this.ptyRefusal = null
     this.route = null // 'local' | 'direct' | 'relayed'
 
     // Resume support: a stable per-tab identity for the remote peer, plus
@@ -881,7 +884,7 @@ export class PeerLink {
     const { sid, offset, payload } = f
     // web-shell: PTY bytes for the open terminal stream (empty frame = closed).
     if (sid === this._ptySid) {
-      if (isCloseFrame(payload)) { linkdiag.record('pty', { what: 'remote-close', session: this._ptySession }, this._diagMeta()); this.onPtyClose(); this._ptySid = null }
+      if (isCloseFrame(payload)) { linkdiag.record('pty', { what: 'remote-close', session: this._ptySession }, this._diagMeta()); this.ptyReady = false; this.ptyClosed = true; this.ptyRefusal = null; this.onPtyClose(); this._ptySid = null }
       else this.onPtyData(payload)
       return
     }
@@ -986,6 +989,9 @@ export class PeerLink {
   // already shown. On a reattach it lets the CLI replay only what was missed
   // instead of the whole buffer again; omitted on the first open.
   openPty(cols, rows, session, resumeFrom, ask) {
+    this.ptyReady = false
+    this.ptyClosed = false
+    this.ptyRefusal = null
     this._ptySid = highHalfSid(this._nextSid++)
     this._ptyOut = 0 // bytes sent on this sid: the frame offset (wire.js)
     this._ptySession = session || null
@@ -999,7 +1005,9 @@ export class PeerLink {
       if (!frame) {
         const sid = this._ptySid
         this._ptySid = null
-        queueMicrotask(() => this.onPtyClose({ err: 'this temporary access has no shell, or it has ended', code: null, as: null, request: null }))
+        this.ptyClosed = true
+        this.ptyRefusal = { err: 'this temporary access has no shell, or it has ended', code: null, as: null, request: null }
+        queueMicrotask(() => this.onPtyClose(this.ptyRefusal))
         return sid
       }
       this._control(frame)
@@ -1036,6 +1044,9 @@ export class PeerLink {
     linkdiag.record('pty', { what: 'close', session: this._ptySession }, this._diagMeta())
     if (this._ptySession && !this.temporaryMode) this._control({ type: 'pty-close', session: this._ptySession })
     if (this._ptySid != null) this._control({ type: 'l2-close', sid: this._ptySid })
+    this.ptyReady = false
+    this.ptyClosed = true
+    this.ptyRefusal = null
     this._ptySid = null
     this._ptySession = null
   }
@@ -1067,6 +1078,9 @@ export class PeerLink {
         // reports it) distinguishes a reattach to a surviving shell from a fresh
         // spawn, the persistence path the brief asks us to capture.
         linkdiag.record('pty', { what: msg.reattached ? 'reattach' : 'attach', session: this._ptySession }, this._diagMeta())
+        this.ptyReady = true
+        this.ptyClosed = false
+        this.ptyRefusal = null
         this.onPtyReady()
         return
       case 'l2-close':
@@ -1074,7 +1088,10 @@ export class PeerLink {
         // (`err`), its code and the CLI's name for this device (`as`): pass
         // them on so the terminal can say why instead of "session ended".
         if (msg.sid === this._ptySid) {
-          this.onPtyClose(msg.err ? { err: msg.err, code: msg.code || null, as: msg.as || null, request: msg.request || null } : null)
+          this.ptyReady = false
+          this.ptyClosed = true
+          this.ptyRefusal = msg.err ? { err: msg.err, code: msg.code || null, as: msg.as || null, request: msg.request || null } : null
+          this.onPtyClose(this.ptyRefusal)
           this._ptySid = null
         }
         return
