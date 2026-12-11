@@ -764,15 +764,18 @@ class Pool:
             main = heads.get("main")
         if not main:
             return self.fail_provision(label, "could not read main's head")
-        # The warm-up: the full fast lane on main. Its verdict is not posted
-        # (main gets its own job); what matters is the warm target dir.
+        # Build every fast-lane test set. Main's normal job still runs the
+        # tests and posts the verdict; admission only needs the warm target.
         wid = f"warm-{label.rsplit('-', 1)[1]}"
-        rc, out, err = run(["tunlion", "exec", w, *WENV, "--", "bash", REMOTE_BIN + "/runner.sh", "job", wid,
-                            main, main, "--all"], timeout=3600)
+        rc, out, err = run(["tunlion", "exec", w, *WENV, "--", "bash", REMOTE_BIN + "/runner.sh", "prewarm",
+                            wid, main], timeout=3600)
         res = parse_result(out)
         (self.dir / "logs" / f"{wid}-{label}.log").write_text(out + "\n--- stderr ---\n" + err)
-        if res is None or res.get("verdict") == "error":
-            return self.fail_provision(label, "warm-up job gave no result: " + (out + err).strip()[-300:])
+        if (rc != 0 or not isinstance(res, dict) or res.get("kind") != "prewarm" or res.get("id") != wid
+                or res.get("head") != main or res.get("verdict") != "pass"):
+            detail = res.get("summary") if isinstance(res, dict) else None
+            detail = detail or (out + err).strip()[-200:] or "no result"
+            return self.fail_provision(label, f"warm-up build did not pass (exec {rc}): {detail}")
         with self.lock:
             l["state"] = "ready"
             l["admitted"] = time.time()

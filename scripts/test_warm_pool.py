@@ -104,6 +104,43 @@ class PoolPrewarmTests(unittest.TestCase):
         evs = [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
         return [e for e in evs if kind is None or e["kind"] == kind]
 
+    def run_admission(self, verdict):
+        runner = lease(1, state="warming", warm_head=None, requested=time.time())
+        label = runner["label"]
+        self.p.s["leases"][label] = runner
+        released = []
+        self.p.release = lambda name, why: released.append((name, why))
+        self.p.ship = lambda worker: (0, "", "")
+        result = {"kind": "prewarm", "head": MAIN, "id": "warm-90001", "verdict": verdict,
+                  "summary": "built" if verdict == "pass" else "build failed: sim",
+                  "timings": {"build_sim": 3}}
+        self.fake.answer = lambda argv: (
+            (0, "SETUP_OK", "") if argv[-1] == "setup" else
+            (0, "FASTLANE_RESULT " + json.dumps(result), "")
+        )
+        self.p.warm(label)
+        self.assertEqual(self.fake.calls, [
+            ["tunlion", "exec", runner["worker"], *pool.WENV, "--", "bash", pool.REMOTE_BIN + "/runner.sh", "setup"],
+            ["tunlion", "exec", runner["worker"], *pool.WENV, "--", "bash", pool.REMOTE_BIN + "/runner.sh",
+             "prewarm", "warm-90001", MAIN],
+        ])
+        return runner, released
+
+    def test_passing_admission_build_marks_main_warm_without_running_tests(self):
+        runner, released = self.run_admission("pass")
+        self.assertEqual(runner["state"], "ready")
+        self.assertEqual(runner["warm_head"], MAIN)
+        self.assertEqual(self.events("lease_ready")[0]["warm_verdict"], "pass")
+        self.assertEqual(released, [])
+
+    def test_failed_admission_build_is_never_marked_warm(self):
+        runner, released = self.run_admission("fail")
+        self.assertNotEqual(runner["state"], "ready")
+        self.assertIsNone(runner["warm_head"])
+        self.assertEqual(self.events("lease_ready"), [])
+        self.assertIn("build failed: sim", self.events("provision_failed")[0]["why"])
+        self.assertEqual(released, [(runner["label"], "provision_failed")])
+
     def test_main_move_prewarms_every_idle_ready_runner_behind_main(self):
         L = self.p.s["leases"]
         L["r1"] = lease(1)
