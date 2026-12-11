@@ -1434,7 +1434,8 @@ def register(socketio, registry, poll_watch=None):
             _tel("pair-claim-fail", sid=sid, code=code, why=outcome)
             refuse("slow-down" if outcome == "slow-down" else "invalid", outcome)
             return
-        _tel("pair-claim-ok", sid=sid, code=code, creator=creator, room=room, replay=outcome == "replay")
+        _tel("pair-claim-ok" if outcome == "matched" else "pair-claim-replay",
+             sid=sid, code=code, creator=creator, room=room)
         if outcome == "matched":
             emit("pair-used", {"code": code}, to=creator)
         emit("pair-matched", {**reply, "room": room})
