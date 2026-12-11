@@ -130,3 +130,142 @@ fn every_dispatch_file_is_scanned() {
     assert_eq!(declared, expected, "a listed file is not a module of recv::dispatch");
     assert!(PRODUCTION.len() >= 40 && TESTS.len() >= 22, "the scanned set is not the whole module");
 }
+
+/// No event-loop handler touches disk directly. A store read or write, an
+/// `fsync`, or a filesystem call in a handler parks the loop for as long as
+/// the disk takes (the `l3-announce` promotion write held it 1.2-12 s under
+/// load). That work belongs on the store lane or a blocking worker: the two
+/// files that are that machinery are excluded, and every remaining site is
+/// pinned below by file and enclosing function, so a new one needs an
+/// explicit edit here. Sites inside a lane job or a `run_blocking` closure
+/// are listed too (the scan is textual); each entry names where it runs.
+#[test]
+fn no_handler_touches_disk_outside_the_allowlist() {
+    let needles = [
+        "std::fs::",
+        "read_to_string",
+        ".sync_all(",
+        ".sync_data(",
+        "promote_provisional_identity(",
+        "load_provisional_identity(",
+        "clear_provisional_identity(",
+        "store_provisional_identity(",
+        "devices_touch(",
+        "devices_remove(",
+        "devices_upsert_atomic(",
+        "devices_store(",
+        "devices_store_new(",
+        "devices_store_remembered(",
+    ];
+    fn production_text(text: &str) -> &str {
+        let mut from = 0;
+        while let Some(rel) = text[from..].find("#[cfg(") {
+            let at = from + rel;
+            let Some(end) = text[at..].find(")]") else { break };
+            let gate = &text[at..at + end];
+            let rest = text[at + end + 2..].trim_start();
+            if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
+                return &text[..at];
+            }
+            from = at + 1;
+        }
+        text
+    }
+    let mut sites: std::collections::BTreeSet<(String, String, String)> =
+        std::collections::BTreeSet::new();
+    for (path, text) in PRODUCTION {
+        // The lane machinery and the off-loop workers are the allowlist.
+        if matches!(*path, "dispatch/store_lane.rs" | "dispatch/tasks.rs") {
+            continue;
+        }
+        let mut enclosing = String::new();
+        for raw in production_text(text).lines() {
+            let line = raw.trim();
+            let line = match line.find(" //") {
+                Some(i) => line[..i].trim_end(),
+                None => line,
+            };
+            if line.starts_with("//") {
+                continue;
+            }
+            if let Some(at) = line.find("fn ") {
+                let name: String = line[at + 3..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    enclosing = name;
+                }
+            }
+            for needle in needles {
+                if line.contains(needle) {
+                    sites.insert((path.to_string(), enclosing.clone(), needle.to_string()));
+                }
+            }
+        }
+    }
+    // Every site the scan may find today, by where it runs:
+    // - dispatch/code_stream.rs apply_code_stream_action sync_all: inside
+    //   a run_blocking closure retiring a stream.
+    // - dispatch/fleet_link.rs fleet_trace_append std::fs:: the opt-in
+    //   fleet trace append (a debug sink file, capped appends).
+    // - handlers on_channel_ready / phases store_lane / upkeep liveness
+    //   devices_touch: inside run_blocking closures.
+    // - handlers/control_fleet.rs announce_store_check: the off-loop
+    //   helper itself, called only from the priority lane job.
+    // - handlers/control_files.rs std::fs::: partial-file metadata and
+    //   removal on the cancel/offer paths.
+    // - handlers/control_fleet.rs on_fleet_hello: devices read for the
+    //   name-taken check, and the upsert inside its StoreLane job.
+    // - handlers/control_pair.rs: provisional load on pair-keep, devices
+    //   read and store-new on pair-intro.
+    // - handlers/stdin.rs on_stdin_line devices_remove: a local command.
+    // Class A (snapshot decisions) removes the store reads behind these
+    // entries; until then a new site fails here instead of spreading.
+    let allowlist: [(&str, &str, &str); 20] = [
+        ("dispatch/code_stream.rs", "apply_code_stream_action", ".sync_all("),
+        ("dispatch/fleet_link.rs", "fleet_trace_append", "std::fs::"),
+        ("dispatch/handlers/channel_ready.rs", "on_channel_ready", "devices_touch("),
+        ("dispatch/handlers/control_files.rs", "on_file_cancel", "std::fs::"),
+        ("dispatch/handlers/control_files.rs", "on_file_offer", "std::fs::"),
+        (
+            "dispatch/handlers/control_fleet.rs",
+            "announce_store_check",
+            "clear_provisional_identity(",
+        ),
+        (
+            "dispatch/handlers/control_fleet.rs",
+            "announce_store_check",
+            "load_provisional_identity(",
+        ),
+        (
+            "dispatch/handlers/control_fleet.rs",
+            "announce_store_check",
+            "promote_provisional_identity(",
+        ),
+        ("dispatch/handlers/control_fleet.rs", "announce_store_check", "read_to_string"),
+        ("dispatch/handlers/control_fleet.rs", "announce_store_check", "std::fs::"),
+        (
+            "dispatch/handlers/control_fleet.rs",
+            "on_fleet_hello",
+            "devices_upsert_atomic(",
+        ),
+        ("dispatch/handlers/control_fleet.rs", "on_fleet_hello", "read_to_string"),
+        ("dispatch/handlers/control_fleet.rs", "on_fleet_hello", "std::fs::"),
+        ("dispatch/handlers/control_pair.rs", "on_pair_intro", "devices_store_new("),
+        ("dispatch/handlers/control_pair.rs", "on_pair_intro", "read_to_string"),
+        ("dispatch/handlers/control_pair.rs", "on_pair_intro", "std::fs::"),
+        ("dispatch/handlers/control_pair.rs", "on_pair_keep", "load_provisional_identity("),
+        ("dispatch/handlers/stdin.rs", "on_stdin_line", "devices_remove("),
+        ("dispatch/phases/store_done.rs", "store_lane", "devices_touch("),
+        ("dispatch/phases/upkeep.rs", "liveness", "devices_touch("),
+    ];
+    let allowed: std::collections::BTreeSet<(String, String, String)> = allowlist
+        .iter()
+        .map(|(f, fun, n)| (f.to_string(), fun.to_string(), n.to_string()))
+        .collect();
+    assert_eq!(
+        sites, allowed,
+        "direct disk/store sites in dispatch handlers changed; new ones belong on the store lane"
+    );
+}

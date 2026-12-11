@@ -109,6 +109,138 @@ impl RecvLoop<'_> {
             .chain(read_lane.take_done())
         {
             match done {
+                #[cfg(feature = "mesh")]
+                StoreDone::L3AnnounceChecked(checked) => {
+                    let L3AnnounceChecked {
+                        pid,
+                        transport_id,
+                        transport,
+                        ann,
+                        ip,
+                        cb,
+                        who,
+                        l3_name,
+                        outcome,
+                    } = checked;
+                    // The check ran for one transport generation and one
+                    // announce sequence; a reconnect or a newer announce
+                    // in between supersedes it, and the newer announce
+                    // carries its own check.
+                    let current = conn.link(&pid).is_some_and(|l| {
+                        l.transport_id == transport_id
+                            && l.transport
+                                .as_ref()
+                                .is_some_and(|t| Arc::ptr_eq(t, &transport))
+                    });
+                    let current_seq = l3_seen.get(&pid).map(|a| a.seq) == Some(ann.seq);
+                    if !(current && current_seq) {
+                        log.debug(&format!(
+                            "  l3-announce check for {pid} superseded while it ran; dropped"
+                        ));
+                        continue;
+                    }
+                    match outcome {
+                        L3AnnounceOutcome::RefuseMismatch(message) => {
+                            log.say(&log.paint(Tone::Warn, &format!("  {message}")));
+                            continue;
+                        }
+                        L3AnnounceOutcome::RefusePromote { who, message } => {
+                            log.say(&log.paint(
+                                Tone::Warn,
+                                &format!(
+                                    "  {message} for device {who} - clearing provisional, no anchor written"
+                                ),
+                            ));
+                            continue;
+                        }
+                        L3AnnounceOutcome::RefuseTakeover { message } => {
+                            log.say(&log.paint(
+                                Tone::Warn,
+                                &format!("  takeover guard at overlay establishment: {message}"),
+                            ));
+                            continue;
+                        }
+                        outcome => {
+                            let v4 = ann.addr_v4();
+                            if !crate::recv::fleet::route_ok(conn, &pid, ann.relay_datagrams) {
+                                log.debug(&format!(
+                                    "  L3 route for {who} withheld: relayed link and peer does not advertise relay datagrams"
+                                ));
+                                if let Some(l3) = l3.as_ref() {
+                                    l3.set_peer_subnets(&pid, &transport, &[]).await;
+                                }
+                                continue;
+                            }
+                            if let Some(l3) = l3.as_ref() {
+                                l3.add_peer(
+                                    &pid,
+                                    &l3_name,
+                                    ip.into(),
+                                    Some(v4.into()),
+                                    Some(ann.pubkey),
+                                    transport.clone(),
+                                )
+                                .await;
+                                if super::super::handlers::record_verified_announce_if(
+                                    l3_verified,
+                                    &pid,
+                                    &ann,
+                                    &cb,
+                                    true,
+                                ) {
+                                    conn.note_announced_key(&pid, ann.pubkey);
+                                }
+                                log.say_folded(&format!(
+                                    "  {} L3 peer {l3_name} ({ip} / {v4})",
+                                    log.paint(Tone::Ok, log.glyph_ok())
+                                ));
+                                // Only under a name the link proved.
+                                if let Some(record) = crate::petname::overlay_record_name(
+                                    conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
+                                ) {
+                                    let store = ports.store.clone();
+                                    tokio::spawn(async move {
+                                        let _ = crate::sim_rt::run_blocking(move || {
+                                            store.devices_touch(&record, Some(ip), Some(v4));
+                                        })
+                                        .await;
+                                    });
+                                }
+                                match outcome {
+                                    L3AnnounceOutcome::Busy => {
+                                        log.debug(&format!(
+                                            "  routes via {who} kept as they are: the access store is busy"
+                                        ));
+                                    }
+                                    L3AnnounceOutcome::Proceed {
+                                        accepted,
+                                        declined,
+                                        accept,
+                                        advertised_len,
+                                    } => {
+                                        if declined > 0 {
+                                            log.debug(&format!(
+                                                "  {declined} of {advertised_len} route(s) from {who} not installed (accept-routes={accept}, or not granted)"
+                                            ));
+                                        }
+                                        // ALWAYS restate, including the
+                                        // empty case: a full restatement is
+                                        // how a WITHDRAWAL is applied.
+                                        l3.set_peer_subnets(&pid, &transport, &accepted).await;
+                                        if !accepted.is_empty() {
+                                            log.say(&format!(
+                                                "  {} routes via {who}: {}",
+                                                log.paint(Tone::Ok, log.glyph_ok()),
+                                                accepted.join(", ")
+                                            ));
+                                        }
+                                    }
+                                    _ => unreachable!("refusals handled above"),
+                                }
+                            }
+                        }
+                    }
+                }
                 #[cfg(feature = "fleet")]
                 StoreDone::FleetIndexed { pid, generation, device_pub, shown, result } => {
                     fleet_indexing.remove(&device_pub);

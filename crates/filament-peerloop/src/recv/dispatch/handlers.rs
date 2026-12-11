@@ -8,6 +8,8 @@ mod channel_ready;
 mod control;
 mod control_files;
 mod control_fleet;
+#[cfg(feature = "mesh")]
+pub(in crate::recv::dispatch) use control_fleet::record_verified_announce_if;
 mod control_identity;
 mod control_links;
 mod control_pair;

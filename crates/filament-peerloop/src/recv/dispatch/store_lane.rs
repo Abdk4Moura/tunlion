@@ -153,6 +153,45 @@ pub(super) enum StoreDone {
         gossip_messages: Vec<(String, Value)>,
         newly_cut_devices: Vec<[u8; 32]>,
     },
+    /// An `l3-announce`'s store checks (pinned cert, provisional promotion,
+    /// route grants) ran off the loop. Install only if the link generation
+    /// and announce sequence are still the ones this check ran for.
+    #[cfg(feature = "mesh")]
+    L3AnnounceChecked(L3AnnounceChecked),
+}
+
+/// The result of an announce's off-loop store checks.
+#[cfg(feature = "mesh")]
+pub(super) enum L3AnnounceOutcome {
+    /// Checks passed; subnets to install (possibly empty: a withdrawal).
+    Proceed {
+        accepted: Vec<String>,
+        declined: usize,
+        accept: bool,
+        advertised_len: usize,
+    },
+    /// The access store was busy: install the peer, keep its subnet routes.
+    Busy,
+    /// The overlay key does not match the pinned certificate for `who`.
+    RefuseMismatch(String),
+    /// The provisional identity does not match the overlay key.
+    RefusePromote { who: String, message: String },
+    /// The takeover guard refused the provisional promotion write.
+    RefuseTakeover { message: String },
+}
+
+/// One checked announce, carried from the handler to its completion.
+#[cfg(feature = "mesh")]
+pub(super) struct L3AnnounceChecked {
+    pub(super) pid: String,
+    pub(super) transport_id: u64,
+    pub(super) transport: std::sync::Arc<dyn filament_transport::net::Transport>,
+    pub(super) ann: filament_overlay::Announce,
+    pub(super) ip: std::net::Ipv6Addr,
+    pub(super) cb: Vec<u8>,
+    pub(super) who: String,
+    pub(super) l3_name: String,
+    pub(super) outcome: L3AnnounceOutcome,
 }
 
 /// Peer-triggered store writes, run OFF the event loop.
