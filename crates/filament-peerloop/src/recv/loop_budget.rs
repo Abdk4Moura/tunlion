@@ -202,6 +202,38 @@ pub struct IterationBudget {
     /// stretch takes no virtual time, so its charge is added to the stretch.
     #[cfg(feature = "sim")]
     sim_charge_at_open: u64,
+    /// Tests only: stretch durations read from this clock instead of the
+    /// wall clock, so a test states exact stretch lengths rather than
+    /// racing real sleeps against the scheduler.
+    #[cfg(test)]
+    test_clock: Option<Arc<ManualInstant>>,
+}
+
+/// A manually advanced instant for tests: `advance` moves it, `now` reads
+/// it. The base is a real instant; only the offset is test-controlled.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct ManualInstant {
+    base: Instant,
+    ms: AtomicU64,
+}
+
+#[cfg(test)]
+impl ManualInstant {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: filament_transport::clock::now(),
+            ms: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn advance(&self, by: Duration) {
+        self.ms.fetch_add(by.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn now(&self) -> Instant {
+        self.base + Duration::from_millis(self.ms.load(Ordering::Relaxed))
+    }
 }
 
 impl IterationBudget {
@@ -222,7 +254,29 @@ impl IterationBudget {
             detail: None,
             #[cfg(feature = "sim")]
             sim_charge_at_open: 0,
+            #[cfg(test)]
+            test_clock: None,
         }
+    }
+
+    /// Tests only: a budget whose stretch durations come from `clock`.
+    #[cfg(test)]
+    pub(crate) fn with_test_clock(
+        budget: Duration,
+        panic: bool,
+        clock: Arc<ManualInstant>,
+    ) -> Self {
+        let mut b = Self::new(budget, panic, None);
+        b.test_clock = Some(clock);
+        b
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.test_clock {
+            return clock.now();
+        }
+        filament_transport::clock::now()
     }
 
     /// The daemon's budget: [`BUDGET`], fatal when [`PANIC_ENV`] is `1`.
@@ -257,7 +311,7 @@ impl IterationBudget {
         {
             self.sim_charge_at_open = crate::sim_rt::loop_charged_ms();
         }
-        self.open = Some((filament_transport::clock::now(), phase, paused_before));
+        self.open = Some((self.now(), phase, paused_before));
     }
 
     /// The loop is about to wait for its next event: stop counting.
@@ -278,7 +332,7 @@ impl IterationBudget {
     fn close_stretch(&mut self) {
         if let Some((at, phase, paused_before)) = self.open.take() {
             #[allow(unused_mut)]
-            let mut took = filament_transport::clock::now().saturating_duration_since(at);
+            let mut took = self.now().saturating_duration_since(at);
             #[cfg(feature = "sim")]
             {
                 let charged = crate::sim_rt::loop_charged_ms().saturating_sub(self.sim_charge_at_open);
@@ -446,30 +500,36 @@ mod tests {
 
     #[test]
     fn time_waiting_for_the_next_event_is_not_counted() {
-        let mut b = IterationBudget::new(SHORT, true, None);
+        let clock = ManualInstant::new();
+        let mut b = IterationBudget::with_test_clock(SHORT, true, clock.clone());
         b.enter("prelude");
         b.idle();
         // The select! wait: idle, however long.
-        std::thread::sleep(SHORT + Duration::from_millis(50));
+        clock.advance(Duration::from_secs(3600));
         b.enter("periodic");
         assert!(b.finish().is_none());
     }
 
     #[test]
     fn busy_stretches_add_up_and_the_longest_names_the_phase() {
-        let mut b = IterationBudget::new(SHORT, false, None);
+        // Stretch lengths are stated on the manual clock, not raced as real
+        // sleeps: the assertion that 70 ms beats 40 ms used to depend on
+        // scheduler jitter between the two sleeps and flaked on rerun.
+        let clock = ManualInstant::new();
+        let mut b = IterationBudget::with_test_clock(SHORT, false, clock.clone());
         b.enter("ctl");
         b.event("Exec");
-        std::thread::sleep(Duration::from_millis(70));
+        clock.advance(Duration::from_millis(70));
         b.idle();
         b.enter("periodic");
-        std::thread::sleep(Duration::from_millis(40));
+        clock.advance(Duration::from_millis(40));
         let v = b.finish().expect("70 + 40 ms of busy time is over a 100 ms budget");
         assert_eq!((v.phase, v.event), ("ctl", "Exec"));
-        assert!(v.slowest < v.busy, "{v:?}");
+        assert_eq!(v.slowest, Duration::from_millis(70), "{v:?}");
+        assert_eq!(v.busy, Duration::from_millis(110), "{v:?}");
         // A slow prelude is not blamed on the event the iteration then got.
         b.enter("prelude");
-        std::thread::sleep(Duration::from_millis(120));
+        clock.advance(Duration::from_millis(120));
         b.idle();
         b.enter("periodic");
         b.event("Welcome");
