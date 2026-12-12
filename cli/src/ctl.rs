@@ -75,7 +75,7 @@ use tunlion_client::parse_warm_pty_end;
 pub use imp::{
     daemon_present, daemon_responds, forward_probe, serve_at, try_access_sync,
     try_approve_request, try_bootstrap, try_cap_status, try_deny_request, try_dial,
-    try_dial_reason, try_fleet_rendezvous, try_l3_state, try_list_pending, try_list_warm,
+    try_dial_reason, try_fleet_rendezvous, try_l3_state, try_list_pending, try_list_warm, try_view_snapshot,
     try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason, try_remote_lockdown,
     try_reconfigure_to, try_reconfigure_with, try_reload, try_reload_expose, try_resize, try_revocation_sync,
     try_unmount, try_wake, try_depart, warm_pty_end_reason,
@@ -85,7 +85,7 @@ pub use imp::{
 #[allow(unused_imports)]
 pub use stub::{
     daemon_present, daemon_responds, forward_probe, try_access_sync, try_approve_request,
-    try_cap_status, try_deny_request, try_fleet_rendezvous, try_list_pending, try_list_warm,
+    try_cap_status, try_deny_request, try_fleet_rendezvous, try_list_pending, try_list_warm, try_view_snapshot,
     try_ping, try_ping_verdict, try_reconfigure_to, try_reconfigure_with, try_reload, try_remote_lockdown, try_revocation_sync, try_wake,
     try_depart,
 };
@@ -237,6 +237,10 @@ mod imp {
 
     pub async fn try_list_warm() -> Option<Value> {
         client().try_list_warm().await
+    }
+
+    pub async fn try_view_snapshot() -> Option<Value> {
+        client().try_view_snapshot().await
     }
 
     pub async fn try_fleet_rendezvous(name: &str) -> Option<String> {
@@ -786,6 +790,10 @@ mod stub {
 
     pub async fn try_list_warm() -> Option<Value> {
         client().try_list_warm().await
+    }
+
+    pub async fn try_view_snapshot() -> Option<Value> {
+        client().try_view_snapshot().await
     }
 
     pub async fn forward_probe(

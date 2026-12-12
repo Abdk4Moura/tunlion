@@ -33,5 +33,9 @@ jobs:
           python3 -m pip install --quiet pyyaml==6.0.2
           python3 scripts/check_ci_paths.py --self-test
           python3 scripts/check_ci_paths.py
+      - name: View-model boundaries
+        run: |
+          python3 scripts/check_view_model_boundaries.py --self-test
+          python3 scripts/check_view_model_boundaries.py
       - name: Release channel rule
         run: bash scripts/release-channel.sh --self-test

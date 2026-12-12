@@ -90,26 +90,31 @@ use serde_json::{Value, json};
 use std::io::IsTerminal;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) mod device_ref;
 pub(crate) mod devices_view;
 mod gating;
-pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in, silent_names};
+pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in};
 #[cfg(test)]
 pub(crate) use devices_view::devices_json_rows_from;
-use devices_view::answering_links;
 pub(crate) use gating::json_supported;
 use gating::state_check_exempt;
 
 /// The menu's "Turn lockdown off on <device>" entries: one per own device
 /// whose last word was that it is locked down. Pure.
-pub(crate) fn lockdown_off_actions(warm: Option<&serde_json::Value>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = warm
-        .and_then(|w| w.get("sibling_lockdown"))
-        .and_then(|m| m.as_object())
+pub(crate) fn lockdown_off_actions(model: Option<&tunlion_view::ViewModel>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = model
         .map(|m| {
-            m.iter()
-                .filter(|(_, on)| on.as_bool() == Some(true))
-                .map(|(name, _)| {
-                    (format!("Turn lockdown off on {name}"), format!("set lockdown off --device {}", crate::refusal::word(name)))
+            m.devices
+                .iter()
+                .filter(|d| d.lockdown)
+                .filter_map(|d| {
+                    let key = crate::view_adapter::key_of(d)?;
+                    let label = tunlion_view::wording::name_word(&d.device_ref);
+                    let key_name = filament_peerloop::petname::key_name(&key);
+                    Some((
+                        format!("Turn lockdown off on {label}"),
+                        format!("set lockdown off --device {}", crate::refusal::word(&key_name)),
+                    ))
                 })
                 .collect()
         })
@@ -361,9 +366,9 @@ pub(crate) async fn async_main() -> Result<()> {
             // An own device that says it is locked down gets its way back on
             // the same list, after the everyday actions.
             if owner || joined {
-                let warm = crate::ctl::try_list_warm().await;
+                let snapshot = crate::view_adapter::try_view_snapshot().await;
                 let at = actions.len().min(3);
-                for (i, (label, verb)) in lockdown_off_actions(warm.as_ref()).into_iter().enumerate() {
+                for (i, (label, verb)) in lockdown_off_actions(snapshot.as_ref().map(|s| &s.model)).into_iter().enumerate() {
                     actions.insert(at + i, (label, verb));
                 }
             }
@@ -1716,15 +1721,14 @@ pub(crate) async fn async_main() -> Result<()> {
                         ui::json_out(&envelope);
                     } else {
                         // "online" on this screen means what it means in
-                        // --json (device_view::presence): the device answered
-                        // a liveness ping on the held link just now (or the
-                        // link reaches one of its command processes), or, with
-                        // no daemon link at all, a process here saw it lately.
+                        // --json: the published model's state for the
+                        // device is `online` (the daemon's verdict).
                         // A held link alone showed a SIGSTOPped, stopped or
                         // wiped peer as "online (last seen just now)" while
                         // every send to it failed; a link that fails its ping
                         // is offline whatever lastSeen says (split_by_ping).
-                        let warm = answering_links(ctl::try_list_warm().await).await;
+                        let snapshot = crate::view_adapter::try_view_snapshot().await;
+                        let model = snapshot.as_ref().map(|s| &s.model);
                         let pending = ctl::try_list_pending().await;
                         let now = identity::now_secs();
                         // Honest roster heading: show the epoch and when it was
@@ -1744,7 +1748,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         // One name column for the whole screen: the device
                         // list and the key-joined block line up.
                         let (entries, key_rows) = listing.run(|| {
-                            (device_entries(warm.as_ref()), devices_view::key_member_rows_here(warm.as_ref()))
+                            (device_entries(model), devices_view::key_member_rows_here(model))
                         });
                         let w = fleet_ui::devices::name_width(
                             entries

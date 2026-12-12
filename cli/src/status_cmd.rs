@@ -254,7 +254,11 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     // The peers it holds a live link to: those links do not need the server,
     // so while it is off the server they are what still works (#940).
     let warm = if responding == Some(true) { crate::ctl::try_list_warm().await } else { None };
-    let linked = crate::daemon_health::linked_names(warm.as_ref());
+    let linked = if responding == Some(true) {
+        crate::view_adapter::try_view_snapshot().await.map(|s| crate::view_adapter::online_names(&s.model))
+    } else {
+        None
+    };
     // Links the daemon refused because the peer did not run the link key
     // exchange, with the reason (empty when none; null when no daemon answered).
     let refused = crate::daemon_health::refused_links(warm.as_ref());

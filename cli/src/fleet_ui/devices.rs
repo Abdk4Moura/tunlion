@@ -7,6 +7,10 @@ use crate::ui::{self, Tone};
 /// A device entry for rendering.
 #[derive(Debug, Clone)]
 pub struct DeviceEntry {
+    /// The published model's device key for this row, when the row was
+    /// joined to the model by key. Internal join metadata only: never
+    /// rendered (the model owns display identity; see view_adapter).
+    pub model_key: Option<[u8; 32]>,
     pub name: String,
     pub tier: DeviceTier,
     /// A warm link is held open RIGHT NOW. `None` = the warm-link data is
@@ -355,6 +359,7 @@ mod tests {
     fn full_device_list() {
         let devices = vec![
             DeviceEntry {
+                model_key: None,
                 name: "pixel-7".into(),
                 tier: DeviceTier::Fleet,
                 verdict: None,
@@ -365,6 +370,7 @@ mod tests {
                 last_seen: None,
             },
             DeviceEntry {
+                model_key: None,
                 name: "carol".into(),
                 tier: DeviceTier::External,
                 verdict: None,
@@ -386,6 +392,7 @@ mod tests {
     fn an_ephemeral_device_is_listed_apart_from_the_fleet() {
         let devices = vec![
             DeviceEntry {
+                model_key: None,
                 name: "laptop".into(),
                 tier: DeviceTier::Fleet,
                 verdict: None,
@@ -396,6 +403,7 @@ mod tests {
                 last_seen: None,
             },
             DeviceEntry {
+                model_key: None,
                 name: "ci-worker-3".into(),
                 tier: DeviceTier::Ephemeral,
                 verdict: None,
@@ -418,6 +426,7 @@ mod tests {
     fn needs_review_section() {
         let devices = vec![
             DeviceEntry {
+                model_key: None,
                 name: "old-laptop".into(),
                 tier: DeviceTier::NeedsReview,
                 verdict: None,
@@ -468,6 +477,7 @@ mod tests {
     #[test]
     fn a_device_with_no_identity_says_paired() {
         let devices = vec![DeviceEntry {
+            model_key: None,
             name: "dvps".into(),
             tier: DeviceTier::Paired,
             verdict: None,
@@ -524,6 +534,7 @@ mod tests {
     #[test]
     fn the_invitations_block_follows_the_list() {
         let devices = vec![DeviceEntry {
+            model_key: None,
             name: "laptop".into(),
             tier: DeviceTier::Fleet,
             verdict: None,
@@ -547,6 +558,7 @@ mod tests {
     #[test]
     fn the_list_reads_like_doctor() {
         let row = |name: &str, tier, online, detail: &str| DeviceEntry {
+            model_key: None,
             name: name.into(),
             tier,
             verdict: None,
@@ -590,6 +602,7 @@ mod tests {
     fn ended_ci_workers_collapse_to_one_line() {
         let ended = Verdict { word: "expired", tone: Tone::Err, ended: true };
         let row = |n: &str, online, verdict| DeviceEntry {
+            model_key: None,
             name: n.into(),
             tier: DeviceTier::Ephemeral,
             verdict,
@@ -615,6 +628,7 @@ mod tests {
     #[test]
     fn the_word_is_the_verdict_not_liveness() {
         let d = DeviceEntry {
+            model_key: None,
             name: "stolen".into(),
             tier: DeviceTier::Fleet,
             verdict: Some(Verdict { word: "revoked", tone: Tone::Err, ended: true }),
