@@ -72,6 +72,10 @@ stop() { T down --yes >>"$EV/mac.log" 2>&1; sleep 2; }
 chmod 600 "$INV/mac.key"   # an artifact download is world-readable; join refuses that
 T join --invite-file "$INV/mac.key" --name "$MAC_NAME" >>"$EV/mac.log" 2>&1 || { rec join FAIL "join"; exit 1; }
 T set explicit-only on >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only on"
+# The access store must exist before any expose below can publish a grant
+# the gate honours; without it the share step is skipped and the peer is
+# dropped at the gate however the binding reads locally.
+T setup --phrase-out "$WORK/phrase.txt" --posture files --yes >>"$EV/mac.log" 2>&1 || rec setup FAIL "setup"
 
 # ---- fallback: no helper ----------------------------------------------------
 [ ! -e "$PLIST" ] && [ ! -e "$SOCK" ] || rec fallback FAIL "a helper is already installed"
@@ -149,7 +153,7 @@ probe() { curl -fsS --max-time 20 -g "http://[$PEER_V6]:8766/probe/$MY_V6/$1" | 
 python3 -m http.server 9081 --bind 127.0.0.1 >"$EV/srv-9081.log" 2>&1 & S1=$!
 python3 -m http.server 8082 --bind :: >"$EV/srv-8082.log" 2>&1 & S2=$!
 sleep 1
-T expose 8081 --to 127.0.0.1:9081 >>"$EV/mac.log" 2>&1
+T expose 8081 --to 127.0.0.1:9081 --peer "$PEER_NAME" >>"$EV/mac.log" 2>&1
 sleep 4
 rc=$(probe 8081); [ "$rc" = 0 ] && rec inbound-allowed PASS "peer reaches exposed :8081 (curl rc 0)" || rec inbound-allowed FAIL "curl rc $rc"
 # Diagnostic only: whether a local app reaches this Mac's own overlay address.
@@ -185,7 +189,7 @@ kill $S2 2>/dev/null
 
 # ---- names: the mesh label (from the root) and a local mesh name, by the helper -----
 MESH="cimesh$(printf '%05d' $((RANDOM % 100000)))"
-T setup --phrase-out "$WORK/phrase.txt" --posture files --yes >>"$EV/mac.log" 2>&1 || rec names-setup FAIL "setup"
+# (setup ran right after join, above, so expose could publish grants.)
 T status --json > "$EV/status-names.json" 2>&1
 LABEL=$(/usr/bin/python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("names") or {}).get("label") or "")' "$EV/status-names.json")
 [ ${#LABEL} = 10 ] && rec names-label PASS "setup gave the mesh label $LABEL, with nothing asked" || rec names-label FAIL "label '$LABEL'"

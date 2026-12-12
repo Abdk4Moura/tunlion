@@ -35,6 +35,7 @@ T init --name "$PEER_NAME" --recovery-file "$WORK/rec.txt" --yes >>"$EV/peer.log
 # honours; without it the share step is skipped and the Mac is dropped at
 # the gate however the binding reads locally.
 T setup --posture files --phrase-out "$WORK/setup.phrase" --yes >>"$EV/peer.log" 2>&1 || die "setup"
+sudo chmod 644 "$WORK/setup.phrase" 2>/dev/null || true
 T set l3-mode kernel >>"$EV/peer.log" 2>&1 || die "set l3-mode kernel"
 nohup sudo env TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" up --dir "$WORK/drop" \
   >"$EV/daemon.log" 2>&1 </dev/null &
@@ -110,7 +111,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   if [ -z "$enrolled" ]; then
     n=$(T pending --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("count", 0))' 2>/dev/null)
     if [ "${n:-0}" != "0" ]; then
-      if T pending confirm --phrase-file "$WORK/setup.phrase" --yes >>"$EV/peer.log" 2>&1; then
+      if T pending confirm --phrase-file - --yes < "$WORK/setup.phrase" >>"$EV/peer.log" 2>&1; then
         enrolled=1; log "enrolment confirmed for $MAC_NAME"
       else
         log "pending confirm failed; will retry next tick"
