@@ -91,6 +91,16 @@ fn mutations_the_schema_must_reject() {
             m["devices"][0]["ref"]["key"] = json!("xyz");
             m
         }),
+        ("extra field on ref", {
+            let mut m = base.clone();
+            m["devices"][0]["ref"]["shortKey"] = json!("key 0001 0203");
+            m
+        }),
+        ("extra top-level field", {
+            let mut m = base.clone();
+            m["surprise"] = json!(true);
+            m
+        }),
         ("missing ref label", {
             let mut m = base.clone();
             m["devices"][0]["ref"].as_object_mut().expect("ref object").remove("label");

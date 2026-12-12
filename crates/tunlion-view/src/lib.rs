@@ -281,6 +281,7 @@ fn schema_interface_present(
 /// on when that is known (only for a direct route). Data, not a phrase:
 /// the wording table renders "direct over eth0" from this structure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RouteView {
     pub kind: RouteKind,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_interface")]
@@ -300,6 +301,7 @@ fn schema_label(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::S
 /// Addressing aliases (short key, key name) are resolver-internal and
 /// never published, so no surface can mistake one for a display name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceRefView {
     #[schemars(schema_with = "schema_label")]
     pub label: Option<String>,
@@ -319,6 +321,7 @@ pub enum MembershipBy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MembershipView {
     pub by: MembershipBy,
 }
@@ -337,6 +340,7 @@ fn schema_membership_present(
 
 /// One device row of the published model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceView {
     #[serde(rename = "ref")]
     pub device_ref: DeviceRefView,
@@ -355,12 +359,14 @@ pub struct DeviceView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AsksView {
     pub pending: usize,
 }
 
 /// One typed outcome, joined to its device reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct OutcomeView {
     pub device: DeviceRefView,
     pub kind: OutcomeKind,
@@ -414,6 +420,7 @@ impl JsonSchema for Version1 {
 
 /// The published model: links, asks and outcomes composed once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ViewModel {
     pub v: Version1,
     pub devices: Vec<DeviceView>,

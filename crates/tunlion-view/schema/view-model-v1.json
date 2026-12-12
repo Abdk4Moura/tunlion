@@ -30,6 +30,7 @@
       "const": 1
     }
   },
+  "additionalProperties": false,
   "definitions": {
     "AsksView": {
       "type": "object",
@@ -42,7 +43,8 @@
           "format": "uint",
           "minimum": 0.0
         }
-      }
+      },
+      "additionalProperties": false
     },
     "DeviceRefView": {
       "description": "A device reference as every surface renders it: the resolved label (or none, for `Unnamed`) and the full key as machine identity only. Addressing aliases (short key, key name) are resolver-internal and never published, so no surface can mistake one for a display name.",
@@ -67,7 +69,8 @@
         "nameKind": {
           "$ref": "#/definitions/NameKind"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "DeviceState": {
       "description": "The person-facing state word a surface renders. Internal verdict names never reach a surface. One list only: serde wire names, with the derived schema enum generated from the same variants.",
@@ -115,7 +118,8 @@
         "state": {
           "$ref": "#/definitions/DeviceState"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "MembershipBy": {
       "type": "string",
@@ -132,7 +136,8 @@
         "by": {
           "$ref": "#/definitions/MembershipBy"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "NameKind": {
       "description": "How a device's display name was resolved. The resolver owns this decision; the projection only passes it through.",
@@ -178,7 +183,8 @@
         "kind": {
           "$ref": "#/definitions/OutcomeKind"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "RouteKind": {
       "description": "The route kind a surface renders. Identifiers only: wording for these lives in the shared wording table, nowhere else.",
@@ -204,7 +210,8 @@
         "kind": {
           "$ref": "#/definitions/RouteKind"
         }
-      }
+      },
+      "additionalProperties": false
     }
   }
 }
