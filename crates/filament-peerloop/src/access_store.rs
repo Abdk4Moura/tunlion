@@ -2870,6 +2870,23 @@ fn busy_error() -> io::Error {
     )
 }
 
+/// fsync, except in deterministic simulations: there durability latency is
+/// charged virtually (see sim::SimStore) and a real sync leaks machine load
+/// (journal commit waits) into virtual time and wall-clock timeouts. Writes
+/// remain visible to a reopen in the same process via page cache, which is
+/// all a sim run needs; a simulated crash never needs power-loss durability.
+fn sync_all_sim(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(feature = "sim")]
+    {
+        let _ = f;
+        Ok(())
+    }
+    #[cfg(not(feature = "sim"))]
+    {
+        f.sync_all()
+    }
+}
+
 /// Whether `e` is a lock not acquired by its deadline: the store is busy, not
 /// unreadable. A caller never takes it for a corrupt store.
 pub fn is_busy(e: &anyhow::Error) -> bool {
@@ -2879,6 +2896,19 @@ pub fn is_busy(e: &anyhow::Error) -> bool {
 /// Poll `try_once` until it succeeds or `deadline` passes, sleeping a little
 /// longer each time (2 ms up to 25 ms).
 fn poll_until<T>(deadline: std::time::Instant, mut try_once: impl FnMut() -> io::Result<Option<T>>) -> io::Result<T> {
+    // In a deterministic simulation there is no other thread to release the
+    // lock while this thread sleeps: blocking here on a real-clock deadline
+    // would freeze virtual time (and burn real seconds) instead of waiting
+    // a virtual instant. One attempt, then busy, exactly as a contended
+    // decision sees it at that tick.
+    #[cfg(feature = "sim")]
+    {
+        return match try_once()? {
+            Some(v) => Ok(v),
+            None => Err(busy_error()),
+        };
+    }
+    #[allow(unreachable_code)]
     let mut nap = std::time::Duration::from_millis(2);
     loop {
         if let Some(v) = try_once()? {
@@ -3411,7 +3441,7 @@ impl PersistentAccessStore {
             .with_context(|| format!("write {}", marker.display()))?;
         #[cfg(unix)]
         if let Ok(dir_f) = File::open(&self.dir) {
-            let _ = dir_f.sync_all();
+            let _ = sync_all_sim(&dir_f);
         }
         Ok(())
     }
@@ -4386,7 +4416,7 @@ fn read_object_log_from(
                 truncated = remaining as u64;
                 let valid_end = start_offset + pos as u64;
                 f.set_len(valid_end)?;
-                f.sync_all()?;
+                sync_all_sim(&f)?;
                 break;
             }
             bail!("corrupt access object log {}: truncated frame length", path.display());
@@ -4400,7 +4430,7 @@ fn read_object_log_from(
                 truncated = remaining as u64;
                 let valid_end = start_offset + pos as u64;
                 f.set_len(valid_end)?;
-                f.sync_all()?;
+                sync_all_sim(&f)?;
                 break;
             }
             bail!("corrupt access object log {}: invalid frame length {len}", path.display());
@@ -4656,7 +4686,7 @@ pub fn repair_store(
 
     #[cfg(unix)]
     if let Ok(dir_f) = File::open(&dir) {
-        let _ = dir_f.sync_all();
+        let _ = sync_all_sim(&dir_f);
     }
 
     Ok(RepairReport {
@@ -5020,7 +5050,7 @@ fn bump_log_gen(path: &Path, dir: &Path) -> Result<u64> {
         .with_context(|| format!("write {}", path.display()))?;
     #[cfg(unix)]
     if let Ok(dir_f) = File::open(dir) {
-        let _ = dir_f.sync_all();
+        let _ = sync_all_sim(&dir_f);
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -5067,12 +5097,12 @@ fn append_object_log(path: &Path, frames: &[&[u8]]) -> Result<u64> {
     let mut f = opts.open(path).with_context(|| format!("open {}", path.display()))?;
     f.write_all(&batch)?;
     f.flush()?;
-    f.sync_all()?;
+    sync_all_sim(&f)?;
     #[cfg(unix)]
     if was_new {
         if let Some(parent) = path.parent() {
             if let Ok(dir_f) = File::open(parent) {
-                let _ = dir_f.sync_all();
+                let _ = sync_all_sim(&dir_f);
             }
         }
     }
