@@ -83,7 +83,10 @@ T setup --phrase-out "$WORK/phrase.txt" --posture files --yes >>"$EV/mac.log" 2>
 T enrol "$PEER_NAME" --json >>"$EV/mac.log" 2>&1; echo "enrol peer rc=$?" >>"$EV/mac.log"
 n=$(T pending --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("count", 0))' 2>/dev/null)
 if [ "${n:-0}" != "0" ]; then
-  T pending confirm --phrase-file - --yes <"$WORK/phrase.txt" >>"$EV/mac.log" 2>&1 || rec setup FAIL "enrol peer confirm"
+  # Not via T(): T feeds the binary /dev/null, which would starve the
+  # phrase on stdin (the names stage below calls the binary directly too).
+  env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" pending confirm --phrase-file - --yes \
+    <"$WORK/phrase.txt" >>"$EV/mac.log" 2>&1 || rec setup FAIL "enrol peer confirm"
 fi
 
 # ---- fallback: no helper ----------------------------------------------------
