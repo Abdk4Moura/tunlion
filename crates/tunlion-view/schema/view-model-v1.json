@@ -1,0 +1,216 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ViewModel",
+  "description": "The published model: links, asks and outcomes composed once.",
+  "type": "object",
+  "required": [
+    "asks",
+    "devices",
+    "outcomes",
+    "v"
+  ],
+  "properties": {
+    "asks": {
+      "$ref": "#/definitions/AsksView"
+    },
+    "devices": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/DeviceView"
+      }
+    },
+    "outcomes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/OutcomeView"
+      }
+    },
+    "v": {
+      "type": "integer",
+      "const": 1
+    }
+  },
+  "definitions": {
+    "AsksView": {
+      "type": "object",
+      "required": [
+        "pending"
+      ],
+      "properties": {
+        "pending": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "DeviceRefView": {
+      "description": "A device reference as every surface renders it: the resolved label (or none, for `Unnamed`), the short key as a labelled field for the number-match check (never a display name), the full key, and the addressing key name.",
+      "type": "object",
+      "required": [
+        "key",
+        "keyName",
+        "nameKind",
+        "shortKey"
+      ],
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "keyName": {
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nameKind": {
+          "$ref": "#/definitions/NameKind"
+        },
+        "shortKey": {
+          "type": "string"
+        }
+      }
+    },
+    "DeviceState": {
+      "description": "The person-facing state word a surface renders. Internal verdict names never reach a surface. One list only: serde wire names, with the derived schema enum generated from the same variants.",
+      "type": "string",
+      "enum": [
+        "online",
+        "connecting",
+        "reconnecting",
+        "offline",
+        "not reached yet"
+      ]
+    },
+    "DeviceView": {
+      "description": "One device row of the published model.",
+      "type": "object",
+      "required": [
+        "lockdown",
+        "ref",
+        "route",
+        "state"
+      ],
+      "properties": {
+        "lastSeen": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "lockdown": {
+          "type": "boolean"
+        },
+        "membership": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MembershipView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ref": {
+          "$ref": "#/definitions/DeviceRefView"
+        },
+        "route": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "lan",
+                "direct",
+                "relay",
+                "unknown"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^direct over \\S"
+            }
+          ]
+        },
+        "rttMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "state": {
+          "$ref": "#/definitions/DeviceState"
+        }
+      }
+    },
+    "MembershipBy": {
+      "type": "string",
+      "enum": [
+        "owner"
+      ]
+    },
+    "MembershipView": {
+      "type": "object",
+      "required": [
+        "by"
+      ],
+      "properties": {
+        "by": {
+          "$ref": "#/definitions/MembershipBy"
+        }
+      }
+    },
+    "NameKind": {
+      "description": "How a device's display name was resolved. The resolver owns this decision; the projection only passes it through.",
+      "oneOf": [
+        {
+          "description": "A verified label a person gave this device.",
+          "type": "string",
+          "enum": [
+            "verified"
+          ]
+        },
+        {
+          "description": "No verified label. Carries no text: the shared wording table renders the words for this kind; the model never invents them.",
+          "type": "string",
+          "enum": [
+            "unnamed"
+          ]
+        }
+      ]
+    },
+    "OutcomeKind": {
+      "description": "A typed ceremony/request outcome. Wording for these lives only in the shared wording table; the model carries the kind.",
+      "type": "string",
+      "enum": [
+        "PeerRefused",
+        "ConfirmFailed",
+        "TimedOut",
+        "Transport",
+        "Protocol"
+      ]
+    },
+    "OutcomeView": {
+      "description": "One typed outcome, joined to its device reference.",
+      "type": "object",
+      "required": [
+        "device",
+        "kind"
+      ],
+      "properties": {
+        "device": {
+          "$ref": "#/definitions/DeviceRefView"
+        },
+        "kind": {
+          "$ref": "#/definitions/OutcomeKind"
+        }
+      }
+    }
+  }
+}
