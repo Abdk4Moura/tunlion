@@ -234,96 +234,65 @@ pub enum DeviceState {
     Reconnecting,
     #[serde(rename = "offline")]
     Offline,
-    #[serde(rename = "not reached yet")]
+    #[serde(rename = "notReached")]
     NotReachedYet,
 }
 
-/// The route word a surface renders.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Route {
+/// The route kind a surface renders. Identifiers only: wording for
+/// these lives in the shared wording table, nowhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteKind {
     Lan,
     Direct,
     Relay,
-    DirectOver(String),
     Unknown,
 }
 
-impl Route {
-    fn as_str(&self) -> String {
-        match self {
-            Self::Lan => "lan".to_string(),
-            Self::Direct => "direct".to_string(),
-            Self::Relay => "relay".to_string(),
-            Self::DirectOver(iface) => format!("direct over {iface}"),
-            Self::Unknown => "unknown".to_string(),
+fn de_interface<'de, D>(de: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<String>::deserialize(de)?;
+    match &v {
+        Some(iface) if iface.is_empty() || iface.chars().any(|c| c.is_whitespace()) => {
+            Err(serde::de::Error::custom("route interface must be a nonempty name without whitespace"))
         }
+        _ => Ok(v),
     }
 }
 
-impl Serialize for Route {
-    fn serialize<S>(&self, ser: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        ser.serialize_str(&self.as_str())
-    }
+fn schema_interface_present(
+    gen: &mut schemars::gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    let _ = gen;
+    let mut s = schemars::schema::SchemaObject::default();
+    s.instance_type = Some(schemars::schema::SingleOrVec::Single(Box::new(
+        schemars::schema::InstanceType::String,
+    )));
+    s.string = Some(Box::new(schemars::schema::StringValidation {
+        pattern: Some("^\\S+$".to_string()),
+        ..Default::default()
+    }));
+    s.into()
 }
 
-impl<'de> Deserialize<'de> for Route {
-    fn deserialize<D>(de: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(de)?;
-        match s.as_str() {
-            "lan" => Ok(Self::Lan),
-            "direct" => Ok(Self::Direct),
-            "relay" => Ok(Self::Relay),
-            "unknown" => Ok(Self::Unknown),
-            other => match other.strip_prefix("direct over ") {
-                Some(iface) if !iface.is_empty() => Ok(Self::DirectOver(iface.to_string())),
-                _ => Err(serde::de::Error::custom(format!("unknown route {other:?}"))),
-            },
-        }
-    }
+/// The route a surface renders: its kind, plus the interface it arrived
+/// on when that is known (only for a direct route). Data, not a phrase:
+/// the wording table renders "direct over eth0" from this structure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RouteView {
+    pub kind: RouteKind,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_interface")]
+    #[schemars(schema_with = "schema_interface_present")]
+    pub interface: Option<String>,
 }
 
-impl JsonSchema for Route {
-    fn is_referenceable() -> bool {
-        false
-    }
-    fn schema_name() -> String {
-        "Route".to_string()
-    }
-    fn json_schema(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
-        let _ = gen;
-        use schemars::schema::{
-            InstanceType, Schema, SchemaObject, SingleOrVec, StringValidation, SubschemaValidation,
-        };
-        let words = SchemaObject {
-            instance_type: Some(SingleOrVec::Single(Box::new(InstanceType::String))),
-            enum_values: Some(
-                ["lan", "direct", "relay", "unknown"].iter().map(|w| schemars::_serde_json::Value::String(w.to_string())).collect(),
-            ),
-            ..Default::default()
-        };
-        let over = SchemaObject {
-            instance_type: Some(SingleOrVec::Single(Box::new(InstanceType::String))),
-            string: Some(Box::new(StringValidation {
-                pattern: Some("^direct over \\S".to_string()),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        SchemaObject {
-            subschemas: Some(Box::new(SubschemaValidation {
-                any_of: Some(vec![Schema::Object(words), Schema::Object(over)]),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }
-        .into()
-    }
+fn schema_label(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    // Required, and null only for Unnamed: the schema for the label
+    // field when present is string-or-null, and the field itself is
+    // never omitted by the producer.
+    gen.subschema_for::<Option<String>>()
 }
 
 /// A device reference as every surface renders it: the resolved label
@@ -332,6 +301,7 @@ impl JsonSchema for Route {
 /// never published, so no surface can mistake one for a display name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DeviceRefView {
+    #[schemars(schema_with = "schema_label")]
     pub label: Option<String>,
     #[serde(rename = "nameKind")]
     pub name_kind: NameKind,
@@ -371,7 +341,7 @@ pub struct DeviceView {
     #[serde(rename = "ref")]
     pub device_ref: DeviceRefView,
     pub state: DeviceState,
-    pub route: Route,
+    pub route: RouteView,
     #[serde(default, rename = "rttMs", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "schema_u64_present")]
     pub rtt_ms: Option<u64>,
@@ -470,18 +440,21 @@ fn ref_view(input: &DeviceRefInput) -> DeviceRefView {
     DeviceRefView { label, name_kind, key: hex_of(&input.key) }
 }
 
-fn route_of(facts: &RouteFacts) -> Route {
+fn route_of(facts: &RouteFacts) -> RouteView {
     if !facts.readable {
-        Route::Unknown
+        RouteView { kind: RouteKind::Unknown, interface: None }
     } else if facts.relayed {
-        Route::Relay
+        RouteView { kind: RouteKind::Relay, interface: None }
     } else if facts.on_link {
-        Route::Lan
+        RouteView { kind: RouteKind::Lan, interface: None }
     } else {
-        match facts.interface.as_deref() {
-            Some(iface) if !iface.is_empty() => Route::DirectOver(iface.to_string()),
-            _ => Route::Direct,
-        }
+        let interface = facts
+            .interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|iface| !iface.is_empty())
+            .map(str::to_string);
+        RouteView { kind: RouteKind::Direct, interface }
     }
 }
 
@@ -597,17 +570,28 @@ mod tests {
 
     #[test]
     fn route_words_follow_the_observed_facts_only() {
+        let view = |kind: RouteKind, interface: Option<&str>| RouteView {
+            kind,
+            interface: interface.map(str::to_string),
+        };
         let cases = [
-            (RouteFacts { relayed: false, on_link: false, interface: None, readable: true }, "direct"),
-            (RouteFacts { relayed: false, on_link: true, interface: Some("eth0".into()), readable: true }, "lan"),
-            (RouteFacts { relayed: true, on_link: true, interface: Some("eth0".into()), readable: true }, "relay"),
-            (RouteFacts { relayed: false, on_link: false, interface: Some("eth0".into()), readable: true }, "direct over eth0"),
-            (RouteFacts { relayed: false, on_link: true, interface: None, readable: false }, "unknown"),
-            (RouteFacts { relayed: true, on_link: true, interface: None, readable: false }, "unknown"),
+            (RouteFacts { relayed: false, on_link: false, interface: None, readable: true }, view(RouteKind::Direct, None)),
+            (RouteFacts { relayed: false, on_link: true, interface: Some("eth0".into()), readable: true }, view(RouteKind::Lan, None)),
+            (RouteFacts { relayed: true, on_link: true, interface: Some("eth0".into()), readable: true }, view(RouteKind::Relay, None)),
+            (RouteFacts { relayed: false, on_link: false, interface: Some("eth0".into()), readable: true }, view(RouteKind::Direct, Some("eth0"))),
+            (RouteFacts { relayed: false, on_link: false, interface: Some("  eth0  ".into()), readable: true }, view(RouteKind::Direct, Some("eth0"))),
+            (RouteFacts { relayed: false, on_link: false, interface: Some("   ".into()), readable: true }, view(RouteKind::Direct, None)),
+            (RouteFacts { relayed: false, on_link: true, interface: None, readable: false }, view(RouteKind::Unknown, None)),
+            (RouteFacts { relayed: true, on_link: true, interface: None, readable: false }, view(RouteKind::Unknown, None)),
         ];
         for (facts, want) in cases {
-            assert_eq!(route_of(&facts).as_str(), want, "{facts:?}");
+            assert_eq!(route_of(&facts), want, "{facts:?}");
         }
+        // Producer, decoder and schema agree on the interface shape.
+        assert!(serde_json::from_str::<RouteView>(r#"{"kind":"direct","interface":" "}"#).is_err());
+        assert!(serde_json::from_str::<RouteView>(r#"{"kind":"direct","interface":" eth0"}"#).is_err());
+        assert!(serde_json::from_str::<RouteView>(r#"{"kind":"direct","interface":"eth0"}"#).is_ok());
+        assert!(serde_json::from_str::<RouteView>(r#"{"kind":"carrier"}"#).is_err());
     }
 
     #[test]
@@ -615,10 +599,11 @@ mod tests {
         let k = key(1);
         let cases = [
             (LinkInput::Up { rtt_ms: 3 }, "online", Some(3)),
+            (LinkInput::Dialing, "connecting", None),
             (LinkInput::Proving, "connecting", None),
             (LinkInput::Suspect, "reconnecting", None),
             (LinkInput::Down, "offline", None),
-            (LinkInput::Absent, "not reached yet", None),
+            (LinkInput::Absent, "notReached", None),
         ];
         for (link, want_state, want_rtt) in cases {
             let mut d = device(k, DisplayName::verified("Pixel"), link);
@@ -733,11 +718,8 @@ mod tests {
     #[test]
     fn unknown_state_route_and_version_are_rejected() {
         assert!(serde_json::from_str::<DeviceState>(r#""sideways""#).is_err());
-        assert!(serde_json::from_str::<Route>(r#""carrier""#).is_err());
-        assert!(serde_json::from_str::<Route>(r#""direct over ""#).is_err());
-        assert!(serde_json::from_str::<Route>(r#""direct over""#).is_err());
-        assert!(serde_json::from_str::<Route>(r#""direct over eth0""#).is_ok());
-        assert!(serde_json::from_str::<DeviceState>(r#""not reached yet""#).is_ok());
+        assert!(serde_json::from_str::<DeviceState>(r#""notReached""#).is_ok());
+        assert!(serde_json::from_str::<DeviceState>(r#""not reached yet""#).is_err());
         let v2 = r#"{"v":2,"devices":[],"asks":{"pending":0},"outcomes":[]}"#;
         assert!(serde_json::from_str::<ViewModel>(v2).is_err());
         let v1 = r#"{"v":1,"devices":[],"asks":{"pending":0},"outcomes":[]}"#;
@@ -812,7 +794,7 @@ mod tests {
                     assert!(!has_hex_run_at_least(label, 16), "round {round}: label {label:?}");
                 }
                 // lan only from readable, on-link, non-relayed facts.
-                if view.route == Route::Lan {
+                if view.route.kind == RouteKind::Lan {
                     assert!(input.route.readable && input.route.on_link && !input.route.relayed, "round {round}");
                 }
                 // History never promotes: only Up is online.

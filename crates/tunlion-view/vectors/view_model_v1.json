@@ -48,7 +48,10 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
-          "route": "direct over eth0",
+          "route": {
+            "kind": "direct",
+            "interface": "eth0"
+          },
           "rttMs": 42,
           "lastSeen": 900,
           "membership": {
@@ -103,7 +106,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "reconnecting",
-          "route": "lan",
+          "route": {
+            "kind": "lan"
+          },
           "lastSeen": 999,
           "membership": {
             "by": "owner"
@@ -157,7 +162,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "offline",
-          "route": "lan",
+          "route": {
+            "kind": "lan"
+          },
           "lastSeen": 1000,
           "lockdown": false
         }
@@ -208,7 +215,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "connecting",
-          "route": "direct",
+          "route": {
+            "kind": "direct"
+          },
           "membership": {
             "by": "owner"
           },
@@ -260,8 +269,10 @@
             "nameKind": "unnamed",
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
-          "state": "not reached yet",
-          "route": "unknown",
+          "state": "notReached",
+          "route": {
+            "kind": "unknown"
+          },
           "lockdown": false
         }
       ],
@@ -315,7 +326,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
-          "route": "direct",
+          "route": {
+            "kind": "direct"
+          },
           "rttMs": 10,
           "membership": {
             "by": "owner"
@@ -373,7 +386,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
-          "route": "lan",
+          "route": {
+            "kind": "lan"
+          },
           "rttMs": 5,
           "membership": {
             "by": "owner"
@@ -431,7 +446,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
-          "route": "relay",
+          "route": {
+            "kind": "relay"
+          },
           "rttMs": 9,
           "membership": {
             "by": "owner"
@@ -489,7 +506,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
-          "route": "unknown",
+          "route": {
+            "kind": "unknown"
+          },
           "rttMs": 5,
           "membership": {
             "by": "owner"
@@ -676,7 +695,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "offline",
-          "route": "unknown",
+          "route": {
+            "kind": "unknown"
+          },
           "lockdown": false
         }
       ],
@@ -779,7 +800,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
-          "route": "direct",
+          "route": {
+            "kind": "direct"
+          },
           "rttMs": 7,
           "lockdown": true
         }
@@ -871,8 +894,10 @@
             "nameKind": "verified",
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
-          "state": "not reached yet",
-          "route": "unknown",
+          "state": "notReached",
+          "route": {
+            "kind": "unknown"
+          },
           "lockdown": false
         },
         {
@@ -882,7 +907,10 @@
             "key": "abababababababababababababababababababababababababababababababab"
           },
           "state": "online",
-          "route": "direct over eth0",
+          "route": {
+            "kind": "direct",
+            "interface": "eth0"
+          },
           "rttMs": 7,
           "membership": {
             "by": "owner"
@@ -961,7 +989,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "offline",
-          "route": "lan",
+          "route": {
+            "kind": "lan"
+          },
           "lastSeen": 500,
           "membership": {
             "by": "owner"
@@ -975,7 +1005,10 @@
             "key": "abababababababababababababababababababababababababababababababab"
           },
           "state": "online",
-          "route": "direct over eth0",
+          "route": {
+            "kind": "direct",
+            "interface": "eth0"
+          },
           "rttMs": 7,
           "membership": {
             "by": "owner"
@@ -1029,7 +1062,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "connecting",
-          "route": "direct",
+          "route": {
+            "kind": "direct"
+          },
           "membership": {
             "by": "owner"
           },
@@ -1086,7 +1121,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
-          "route": "direct",
+          "route": {
+            "kind": "direct"
+          },
           "rttMs": 11,
           "membership": {
             "by": "owner"
@@ -1144,7 +1181,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
-          "route": "direct",
+          "route": {
+            "kind": "direct"
+          },
           "rttMs": 3,
           "membership": {
             "by": "owner"
@@ -1197,8 +1236,10 @@
             "nameKind": "verified",
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
-          "state": "not reached yet",
-          "route": "unknown",
+          "state": "notReached",
+          "route": {
+            "kind": "unknown"
+          },
           "lastSeen": 900,
           "membership": {
             "by": "owner"
@@ -1277,7 +1318,9 @@
             "key": "0102030405060708aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           },
           "state": "online",
-          "route": "direct",
+          "route": {
+            "kind": "direct"
+          },
           "rttMs": 5,
           "membership": {
             "by": "owner"
@@ -1291,7 +1334,9 @@
             "key": "0102030405060708bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           },
           "state": "offline",
-          "route": "direct",
+          "route": {
+            "kind": "direct"
+          },
           "membership": {
             "by": "owner"
           },
@@ -1361,7 +1406,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
-          "route": "direct",
+          "route": {
+            "kind": "direct"
+          },
           "rttMs": 4,
           "membership": {
             "by": "owner"
@@ -1449,7 +1496,9 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "offline",
-          "route": "unknown",
+          "route": {
+            "kind": "unknown"
+          },
           "lockdown": false
         }
       ],
@@ -1520,8 +1569,131 @@
             "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
-          "route": "unknown",
+          "route": {
+            "kind": "unknown"
+          },
           "rttMs": 4,
+          "membership": {
+            "by": "owner"
+          },
+          "lockdown": false
+        }
+      ],
+      "asks": {
+        "pending": 0
+      },
+      "outcomes": []
+    }
+  },
+  {
+    "name": "whitespace_interface_is_no_interface",
+    "now": 1000,
+    "snapshot": {
+      "devices": [
+        {
+          "device_ref": {
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "short_key": "key 0001 0203",
+            "key_name": "00010203040506070809",
+            "display": {
+              "text": "Pixel",
+              "kind": "verified"
+            }
+          },
+          "link": {
+            "Up": {
+              "rtt_ms": 6
+            }
+          },
+          "route": {
+            "relayed": false,
+            "on_link": false,
+            "interface": "   ",
+            "readable": true
+          },
+          "last_seen": null,
+          "owner_enrolled": true,
+          "lockdown": false
+        }
+      ],
+      "asks": [],
+      "outcomes": []
+    },
+    "expected": {
+      "v": 1,
+      "devices": [
+        {
+          "ref": {
+            "label": "Pixel",
+            "nameKind": "verified",
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+          },
+          "state": "online",
+          "route": {
+            "kind": "direct"
+          },
+          "rttMs": 6,
+          "membership": {
+            "by": "owner"
+          },
+          "lockdown": false
+        }
+      ],
+      "asks": {
+        "pending": 0
+      },
+      "outcomes": []
+    }
+  },
+  {
+    "name": "padded_interface_is_trimmed",
+    "now": 1000,
+    "snapshot": {
+      "devices": [
+        {
+          "device_ref": {
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "short_key": "key 0001 0203",
+            "key_name": "00010203040506070809",
+            "display": {
+              "text": "Pixel",
+              "kind": "verified"
+            }
+          },
+          "link": {
+            "Up": {
+              "rtt_ms": 6
+            }
+          },
+          "route": {
+            "relayed": false,
+            "on_link": false,
+            "interface": " eth0 ",
+            "readable": true
+          },
+          "last_seen": null,
+          "owner_enrolled": true,
+          "lockdown": false
+        }
+      ],
+      "asks": [],
+      "outcomes": []
+    },
+    "expected": {
+      "v": 1,
+      "devices": [
+        {
+          "ref": {
+            "label": "Pixel",
+            "nameKind": "verified",
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+          },
+          "state": "online",
+          "route": {
+            "kind": "direct",
+            "interface": "eth0"
+          },
+          "rttMs": 6,
           "membership": {
             "by": "owner"
           },
