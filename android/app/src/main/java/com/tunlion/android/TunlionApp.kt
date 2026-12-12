@@ -8,6 +8,7 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -63,7 +64,7 @@ private fun LegacyTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
-private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT, CONNECT, INVITE, OWNER_KEY }
+private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT, CONNECT, INVITE, OWNER_KEY, WHOSE }
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -100,8 +101,15 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var joinedDone by rememberSaveable { mutableStateOf(false) }
     var joinedAs by rememberSaveable { mutableStateOf<JoinAs?>(null) }
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
-    // This phone's security chip as an owner key: the core's word, read when Settings opens.
-    var ownerKey by remember { mutableStateOf(CoreOwnerKeyState.UNAVAILABLE) }
+    var inviteLength by rememberSaveable { mutableStateOf<Long?>(null) }
+    // This phone's security chip as an owner key: the core's word (a live owner credential in this
+    // phone's mesh store is READY). Null until the core answers, so nothing is claimed before it does.
+    var ownerKey by remember { mutableStateOf<CoreOwnerKeyState?>(null) }
+    LaunchedEffect(status.statusLoaded, status.identityLoaded, status.fingerprint, status.membership, status.devices.size) {
+        if (status.statusLoaded) ownerKey = try { core.ownerKey() }
+            catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { CoreOwnerKeyState.UNAVAILABLE }
+    }
+    val role = phoneRole(status, ownerKey)
     // While an ask to be one of the owner's devices waits, read where it stands every few seconds
     // (local). Approved goes to the joined state; any other end stays on the card with its line.
     // An ask still waiting from before (the app was closed or left the card): pick it up again.
@@ -137,6 +145,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             "join" -> navigation.navigate(Screen.PAIR.name)
             "joined" -> { joinedAs = JoinAs.OWN_DEVICE; joinedDone = true; navigation.navigate(Screen.PAIR.name) }
             "invite" -> { inviteKind = CoreInviteKind.OWN_DEVICE; navigation.navigate(Screen.INVITE.name) }
+            "whose" -> navigation.navigate(Screen.WHOSE.name)
             "settings" -> navigation.navigate(Screen.SETTINGS.name)
             "owner-key" -> navigation.navigate(Screen.OWNER_KEY.name)
         }
@@ -403,12 +412,12 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     }, topBar = {
         Column {
         Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars)
-            .padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            .padding(horizontal = if (destination == Screen.HOME) 8.dp else 16.dp, vertical = if (destination == Screen.HOME) 0.dp else 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
             if (destination == Screen.HOME) {
-                TunlionMark(Modifier.size(25.dp))
-                Spacer(Modifier.width(9.dp))
-                Text("tunlion", fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
-                    letterSpacing = (-.5).sp, modifier = Modifier.weight(1f))
+                // No bar on Home: it opens on this phone's own card, with the menu a small control
+                // in the corner. The mark stays on Welcome, the launcher and About.
+                Spacer(Modifier.weight(1f))
                 BarButton(Icons.Outlined.Menu, "Actions") { showActions = true }
             } else {
                 BarButton(Icons.Outlined.ArrowBack, "Back", enabled = !busy) {
@@ -425,13 +434,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Screen.SETUP -> "Set up this phone"
                     Screen.RECOVERY -> "Recovery words"
                     Screen.CONSENT -> ConsentStrings.TITLE
-                    Screen.CONNECT, Screen.INVITE -> ""
+                    Screen.CONNECT, Screen.INVITE, Screen.WHOSE -> ""
                     Screen.OWNER_KEY -> OwnerKeyStrings.TITLE
                     else -> "Tunlion"
                 }, style = TlType.heading, color = LocalTl.current.ink)
             }
         }
-        HorizontalDivider(color = LocalTl.current.rule)
+        if (destination != Screen.HOME) HorizontalDivider(color = LocalTl.current.rule)
         }
     }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
@@ -443,7 +452,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 notice = "Cancelled."
             }
                 Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(pageScroll)
-                    .padding(horizontal = 16.dp).padding(top = 16.dp, bottom = 32.dp).navigationBarsPadding()
+                    .padding(horizontal = 16.dp).padding(top = if (destination == Screen.HOME) 0.dp else 16.dp, bottom = 32.dp).navigationBarsPadding()
                     .padding(bottom = if (destination == Screen.HOME) 120.dp else 0.dp),
                     verticalArrangement = Arrangement.spacedBy(if (destination == Screen.HOME) 16.dp else 24.dp)) {
                     when (destination) {
@@ -484,8 +493,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             if (enginePhase == EnginePhase.FAILED) {
                                 OutlinedButton(onClick = { perform({ core.stop() }) }, enabled = !busy) { Text("Confirm receiver is off") }
                             }
-                            if (status.identityState == CoreIdentityState.JOINED)
-                                SecondaryText("This phone joined through another device. It holds no owner key.")
+                            homeRoleLine(role, ownerKey)?.let { SecondaryText(it) }
                             AskSection(core, asks, onChanged = { askRefetch++ })
                             if (status.devices.isEmpty()) NoDevices(onConnect = { navigate(Screen.CONNECT) })
                             else DevicesPanel(status.devices, remember {
@@ -501,11 +509,18 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             }
                         }
-                        Screen.PAIR -> if (joinedDone) JoinedState(joinedAs) { joinedDone = false; joinedAs = null; navigate(Screen.HOME) }
+                        Screen.PAIR, Screen.CONNECT -> if (joinedDone) JoinedState(joinedAs) { joinedDone = false; joinedAs = null; navigate(Screen.HOME) }
                         else JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
                             status.deviceName, openedInvitation, waitingForApproval = joinWaiting, approval = approval,
                             available = enginePhase == EnginePhase.AVAILABLE,
-                            onMakeAvailable = { requestNotifications(); perform({ core.start() }) }, onJoinCode = { code, name, joinAs ->
+                            onMakeAvailable = { requestNotifications(); perform({ core.start() }) },
+                            connectTail = if (destination != Screen.CONNECT) null else { pickFile ->
+                                ConnectTail(incomingOffer(role, ownerKey, core.canInvite), busy, status.enrollmentSupported, pickFile,
+                                    onShowCode = { navigate(Screen.WHOSE) },
+                                    onUnattended = { inviteKind = CoreInviteKind.JOIN_KEY; inviteLength = null; navigate(Screen.INVITE) },
+                                    onSetUpKey = { navigate(Screen.OWNER_KEY) },
+                                    onSetUpPhone = { navigate(Screen.SETUP) })
+                            }, onJoinCode = { code, name, joinAs ->
                                 requestNotifications()
                                 performJoin(joinAs) {
                                     when (val result = core.joinCode(code, true)) {
@@ -557,10 +572,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 onAnswer = { yes -> answerOwner(yes) },
                                 onDone = { consentOutcome = null; navigate(Screen.HOME) })
                         }
-                        Screen.CONNECT -> ConnectChooser(core.canInvite,
-                            onPick = { kind -> inviteKind = kind; navigate(Screen.INVITE) },
-                            onHaveCode = { navigate(Screen.PAIR) })
-                        Screen.INVITE -> InviteScreen(core, inviteKind, onDone = { navigate(Screen.HOME) })
+                        Screen.WHOSE -> WhoseScreen(
+                            onMine = { inviteKind = CoreInviteKind.OWN_DEVICE; inviteLength = null; navigate(Screen.INVITE) },
+                            onTheirs = { secs -> inviteKind = CoreInviteKind.PERSON; inviteLength = secs; navigate(Screen.INVITE) })
+                        Screen.INVITE -> InviteScreen(core, inviteKind, inviteLength, onDone = { navigate(Screen.HOME) })
                         Screen.FILES -> FilesScreen(status, busy, onReceive = { code -> requestNotifications(); perform({ core.receiveCode(code) }) },
                             onMakeCode = { selectedDevice = null; navigate(Screen.SEND) },
                             onConnect = { navigate(Screen.PAIR) }, onPickDevice = { device ->
@@ -618,21 +633,16 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             SettingGroup("This phone") {
                                 SettingRow("Name", status.deviceName ?: android.os.Build.MODEL)
                                 Hairline()
-                                SettingRow("Identity", when (status.identityState) {
-                                    CoreIdentityState.LOCAL -> "Owner key on this phone"
-                                    CoreIdentityState.JOINED -> "Joined; no owner key on this phone"
-                                    CoreIdentityState.BLANK -> "Not set up"
-                                    CoreIdentityState.LOADING -> "Not read yet"
-                                })
+                                SettingRow("Identity", identitySetting(role))
                                 Hairline()
                                 SettingRow("Notifications", if (notificationsEnabled) "Allowed" else "Off",
                                     detail = if (notificationsEnabled) null else "Files and requests can't reach you while they're off.",
                                     onClick = openNotifications)
                             }
                             LaunchedEffect(Unit) { ownerKey = core.ownerKey() }
-                            if (ownerKey != CoreOwnerKeyState.UNAVAILABLE) SettingGroup(OwnerKeyStrings.GROUP) {
-                                SettingRow(OwnerKeyStrings.ROW, ownerKeyValue(ownerKey), onClick = { navigate(Screen.OWNER_KEY) })
-                            }
+                            ownerKey?.takeIf { it != CoreOwnerKeyState.UNAVAILABLE }?.let { key -> SettingGroup(OwnerKeyStrings.GROUP) {
+                                SettingRow(OwnerKeyStrings.ROW, ownerKeyValue(key), onClick = { navigate(Screen.OWNER_KEY) })
+                            } }
                             if (android.os.Build.VERSION.SDK_INT < 29) ReceiveFolderSetting()
                             if (status.identityState == CoreIdentityState.LOCAL) RecoveryWordsGroup(onSensitiveScreen)
                             SettingGroup("Experimental") {
@@ -1145,18 +1155,37 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
 
 private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transparent, Radii.control))
 
+/** The app's own primary button: ink on paper, the control radius, a soft press. No Material button chrome. */
 @Composable internal fun PrimaryButton(text: String, busy: Boolean = false, enabled: Boolean = true, spoken: String? = null,
     onClick: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
+    val tl = LocalTl.current
     val showProgress = delayedBusy(busy)
-    Button(onClick, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)
-        .then(if (spoken != null) Modifier.semantics { contentDescription = spoken } else Modifier),
-        shape = Radii.control, colors = ButtonDefaults.buttonColors(containerColor = colors.onBackground, contentColor = colors.background)) {
+    val live = enabled && !busy
+    val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val pressed by press.collectIsPressedAsState()
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).pressScale(pressed && live).clip(Radii.control)
+        .background(if (live || showProgress) tl.ink else tl.soft, Radii.control)
+        .clickable(press, androidx.compose.foundation.LocalIndication.current, enabled = live,
+            role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
+        .then(if (spoken != null) Modifier.semantics { contentDescription = spoken } else Modifier)
+        .padding(horizontal = 18.dp),
+        horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
         if (showProgress) {
-            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = colors.onSurfaceVariant)
+            TlSpinner(tl.inv, Modifier.size(16.dp))
             Spacer(Modifier.width(9.dp))
         }
-        Text(if (showProgress) "Please wait…" else text, fontWeight = FontWeight.SemiBold)
+        Text(if (showProgress) "Please wait…" else text, style = TlType.body.copy(fontWeight = FontWeight.SemiBold),
+            color = if (live || showProgress) tl.inv else tl.sub)
+    }
+}
+
+/** A short arc turning: the app's own busy mark (still with animations off). */
+@Composable internal fun TlSpinner(color: Color, modifier: Modifier = Modifier) {
+    val turn = if (LocalReducedMotion.current) 0f else rememberInfiniteTransition(label = "spin").animateFloat(0f, 360f,
+        infiniteRepeatable(tween(900, easing = LinearEasing)), label = "turn").value
+    androidx.compose.foundation.Canvas(modifier) {
+        drawArc(color, turn, 270f, false, style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx(),
+            cap = androidx.compose.ui.graphics.StrokeCap.Round))
     }
 }
 
@@ -1177,18 +1206,3 @@ private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transpar
     uncheckedBorderColor = MaterialTheme.colorScheme.outline,
 )
 
-@Composable private fun TunlionMark(modifier: Modifier) {
-    val ink = MaterialTheme.colorScheme.onBackground
-    val accent = MaterialTheme.colorScheme.primary
-    Canvas(modifier) {
-        val factor = size.minDimension / 80f
-        val arch = Path().apply {
-            moveTo(12f, 74f); lineTo(12f, 24f); quadraticTo(12f, 10f, 26f, 10f)
-            lineTo(54f, 10f); quadraticTo(68f, 10f, 68f, 24f); lineTo(68f, 74f)
-        }
-        withTransform({ scale(factor, factor, pivot = androidx.compose.ui.geometry.Offset.Zero) }) {
-            drawPath(arch, ink, style = Stroke(width = 10f))
-            drawRect(accent, androidx.compose.ui.geometry.Offset(33f, 46f), androidx.compose.ui.geometry.Size(14f, 28f))
-        }
-    }
-}
