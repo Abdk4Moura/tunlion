@@ -976,6 +976,21 @@ mod tests {
         assert!(steps > 1000 && cases > 1000, "vectors too few to mean anything: {steps} steps, {cases} cases");
     }
 
+    /// The Python model's calibrated constants, asserted as values. The
+    /// model used to regex these out of the source text, so a formatting
+    /// edit broke it while the property held; the replay above guards the
+    /// behaviour and these assertions guard the numbers themselves.
+    #[test]
+    fn model_constants_match_the_python_model() {
+        assert_eq!(WARM_RELAY_STALE_MS, 8_000);
+        assert_eq!(DIRECT_EARLY_DEATH_MS, 60_000);
+        assert_eq!(DIRECT_PROVEN_MS, 10 * 60_000);
+        assert_eq!(DIRECT_FLAP_STRIKES, 2);
+        assert_eq!(DIRECT_FLAP_STRIKE_WINDOW_MS, 10 * 60_000);
+        assert_eq!(DIRECT_COOLDOWN_BASE_MS, 30 * 60_000);
+        assert_eq!(DIRECT_COOLDOWN_CAP_MS, 4 * 60 * 60_000);
+    }
+
     fn wl<'a>(pid: &'a str, live: bool, held: bool) -> WarmLinkView<'a> {
         WarmLinkView { pid, petname: Some("mac"), name: "mac", live, held }
     }

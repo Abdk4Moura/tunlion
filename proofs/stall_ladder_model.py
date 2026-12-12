@@ -27,64 +27,11 @@ FAILURE_STATE = {
     "roster-re-adoption": "roster",
 }
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def source_ladder_constants():
-    """Read the ladder bounds from the Rust tree this model claims to describe."""
-    # Anchor is anywhere in the Rust that carries the ladder: cli/src since the
-    # 2026-09-12 main.rs decomposition, and filament-peerloop/src since #465
-    # slice 3 moved `const MAX_ATTEMPTS` into limits.rs.
-    import glob
-    src_dirs = [
-        os.path.join(ROOT, "cli", "src"),
-        os.path.join(ROOT, "crates", "filament-peerloop", "src"),
-    ]
-    files = []
-    for src_dir in src_dirs:
-        files.extend(
-            sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True))
-        )
-    if not files:
-        raise SystemExit(
-            "stall-ladder guard: no .rs files under the known roots; "
-            "the calibration cannot be confirmed current. Refusing to report."
-        )
-    main = "".join(open(p, encoding="utf-8", errors="replace").read() for p in files)
-    # net.rs moved to crates/filament-transport on 2026-08-27. This guard READS
-    # the source to keep the model calibrated against it, so a file move breaks
-    # it loudly, which is how the move was caught. Try the current home, fall
-    # back to the old one so the guard still works on older checkouts.
-    net_paths = [
-        os.path.join(ROOT, "crates", "filament-transport", "src", "net.rs"),
-        os.path.join(ROOT, "cli", "src", "net.rs"),
-    ]
-    net_path = next((p for p in net_paths if os.path.exists(p)), None)
-    if net_path is None:
-        raise SystemExit(
-            "stall-ladder guard: cannot find net.rs in any known location "
-            f"({net_paths}). This guard calibrates against the source, so it "
-            "must be pointed at the file rather than skipped."
-        )
-    net = open(net_path).read()
-    attempts = re.search(r"const\s+MAX_ATTEMPTS:\s*u32\s*=\s*(\d+)", main)
-    watchdog = re.search(r"pub\s+const\s+WATCHDOG_SECS:\s*u64\s*=\s*(\d+)", net)
-    if not attempts or not watchdog:
-        raise SystemExit("LADDER COHERENCE FAILED: could not find MAX_ATTEMPTS or WATCHDOG_SECS")
-    return int(attempts.group(1)), int(watchdog.group(1))
-
-
-def coherence_guard():
-    source_attempts, source_watchdog = source_ladder_constants()
-    if (source_attempts, source_watchdog) != (MAX_ATTEMPTS, WATCHDOG_SECS):
-        raise SystemExit(
-            "LADDER COHERENCE FAILED: source changed to "
-            f"MAX_ATTEMPTS={source_attempts}, WATCHDOG_SECS={source_watchdog}; "
-            "recalibrate this model before changing its constants"
-        )
-    print(f"COHERENCE: source MAX_ATTEMPTS={source_attempts}, WATCHDOG_SECS={source_watchdog}")
-
-
+# Calibrated ladder bounds. Drift from production is guarded semantically
+# by value assertions in Rust (limits::tests::ladder_bounds_match_the_model
+# asserts MAX_ATTEMPTS and WATCHDOG_SECS equal these literals), not by
+# reading source text: a rename or reformat of the Rust constants no longer
+# breaks or silently passes this model.
 @dataclass(frozen=True)
 class Environment:
     transience: str
@@ -192,7 +139,6 @@ def explore():
 
 
 def main():
-    coherence_guard()
     gate_0()
     sweep_guard()
     for name, observation in CALIBRATIONS.items():
