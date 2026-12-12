@@ -106,16 +106,21 @@ deadline=$(( $(date +%s) + 100*60 ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
   pgrep -f "$BIN up" >/dev/null || die "daemon exited"
   # The Mac is a mesh member only once this owner confirms its enrolment;
-  # until then the gate drops its overlay traffic. Confirm as soon as the
-  # join lands in pending (the Mac retries its claim fetch meanwhile).
-  if [ -z "$enrolled" ]; then
-    n=$(T pending --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("count", 0))' 2>/dev/null)
-    if [ "${n:-0}" != "0" ]; then
+  # until then the gate drops its overlay traffic. `pending --json` never
+  # queues that Enrol (the own-device backfill runs only at an interactive
+  # prompt), so queue it explicitly, as cli/tests/lib/access.sh does, once
+  # the daemon reports the join landed; the Mac retries its claim fetch
+  # meanwhile. Exit 17 from enrol is "queued", the expected outcome.
+  if [ -z "$enrolled" ] && grep -q "$MAC_NAME is not in your mesh" "$EV/daemon.log" 2>/dev/null; then
+    T enrol "$MAC_NAME" --json >>"$EV/peer.log" 2>&1; rc=$?
+    if [ "$rc" = 0 ] || [ "$rc" = 17 ]; then
       if T pending confirm --phrase-file - --yes < "$WORK/setup.phrase" >>"$EV/peer.log" 2>&1; then
         enrolled=1; log "enrolment confirmed for $MAC_NAME"
       else
         log "pending confirm failed; will retry next tick"
       fi
+    else
+      log "enrol queue rc=$rc; will retry next tick"
     fi
   fi
   # The Mac fetches /claimed over the overlay right after it joins; a
