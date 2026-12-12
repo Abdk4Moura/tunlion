@@ -304,6 +304,29 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText("Try sending files").performScrollTo().assertIsNotEnabled()
     }
 
+    @Test fun detailsNeverShowTheFullDeviceKey() {
+        // A fake key shaped like a real one (64 hex chars), never a real secret:
+        // the device page must not put it in front of a person, folded or not.
+        val key = "ab".repeat(32)
+        val peer = CoreDevice("peer-key", "Stored laptop", null, null,
+            "Stored facts only, not remote acknowledgment.", false, false,
+            relationship = CoreRelationship.PAIRED,
+            actions = listOf(
+                CoreAction(CoreActionKind.SEND, CoreAccessState.UNKNOWN, "Remote receiver authorization is not observed")))
+        val policy = CoreDevicePolicy(
+            name = peer.name, deviceKey = key, relationship = CoreRelationship.PAIRED,
+            expires = null, revoked = false,
+            enrollment = CoreEnrollment(CoreEnrollmentKind.PAIRED, emptyList(), null),
+            delivery = CoreDelivery(CoreDeliveryKind.NOT_TRACKED, null),
+            actions = listOf(CoreActionPolicy(CoreActionKind.SEND, CoreAccessState.UNKNOWN,
+                CorePolicySource.RECORD, "Remote receiver authorization is not observed")),
+        )
+        open(DeviceCore(deviceStatus(peer), mapOf("Stored laptop" to policy)))
+        compose.onNodeWithText("Stored laptop").performClick()
+        compose.onNodeWithText("Details").performScrollTo().performClick()
+        compose.onAllNodesWithText(key, substring = true).assertCountEquals(0)
+    }
+
     @Test fun deviceListShowsRelationshipAndEveryActionState() {
         val peer = CoreDevice("peer-key", "Stored laptop", null, null,
             "Stored facts only, not remote acknowledgment.", false, false,
