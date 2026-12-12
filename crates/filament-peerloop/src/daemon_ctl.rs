@@ -442,7 +442,7 @@ pub async fn link_route(route: RouteFacts) -> String {
         (Some(p), false) => p.route().await,
         _ => None,
     };
-    route_label(route.direct, &route.direct_route, ice)
+    route_label(route.direct, &route.direct_route, ice, route.remote)
 }
 
 /// What [`link_route`] needs from a link, owned, so it can be read in a task.
@@ -450,17 +450,42 @@ pub struct RouteFacts {
     pub direct: bool,
     pub direct_route: String,
     pub peer: Option<std::sync::Arc<net::Peer>>,
+    /// The address this link is actually pinned to, when the transport
+    /// names one. Route words are read from it, not from which module
+    /// admitted the peer.
+    pub remote: Option<std::net::SocketAddr>,
 }
 
 impl RouteFacts {
     pub fn of(link: &crate::conn::Link) -> Self {
-        RouteFacts { direct: link.direct, direct_route: link.direct_route.clone(), peer: link.peer.clone() }
+        RouteFacts {
+            direct: link.direct,
+            direct_route: link.direct_route.clone(),
+            peer: link.peer.clone(),
+            remote: link.transport.as_ref().and_then(|t| t.remote_addr()),
+        }
     }
 }
 
-/// [`link_route`]'s decision. Pure.
-pub fn route_label(direct: bool, direct_route: &str, ice: Option<String>) -> String {
+/// [`link_route`]'s decision. Pure. A `lan` admission label is published
+/// only when the observed remote address is on-link; a peer that reached
+/// this host over the internet (through the LAN listener, say) is a direct
+/// path, whatever admitted it.
+pub fn route_label(
+    direct: bool,
+    direct_route: &str,
+    ice: Option<String>,
+    remote: Option<std::net::SocketAddr>,
+) -> String {
     if direct {
+        if direct_route == filament_transport::lan::ROUTE_LAN {
+            return match remote {
+                Some(remote) if filament_transport::net::is_on_link_addr(&remote.ip()) => {
+                    direct_route.to_string()
+                }
+                _ => "direct-quic".to_string(),
+            };
+        }
         direct_route.to_string()
     } else {
         ice.unwrap_or_else(|| net::ROUTE_UNKNOWN.to_string())
@@ -1266,16 +1291,39 @@ pub async fn handle_warm_pty_reason(req: control::Req) {
 mod route_label_tests {
     use super::route_label;
 
+    fn addr(s: &str) -> Option<std::net::SocketAddr> {
+        Some(s.parse().expect("test socket address"))
+    }
+
     /// #944: a WebRTC link whose selected pair is direct is not "relay".
     #[test]
     fn a_webrtc_link_is_named_by_its_selected_pair() {
-        assert_eq!(route_label(false, "direct-quic", Some("direct over eth0".into())), "direct over eth0");
-        assert_eq!(route_label(false, "direct-quic", Some("relay".into())), "relay");
+        assert_eq!(route_label(false, "direct-quic", Some("direct over eth0".into()), None), "direct over eth0");
+        assert_eq!(route_label(false, "direct-quic", Some("relay".into()), None), "relay");
         // Unreadable pair: not known, so not claimed either way.
-        assert_eq!(route_label(false, "direct-quic", None), "unknown");
+        assert_eq!(route_label(false, "direct-quic", None, None), "unknown");
         // A direct QUIC link keeps its own label; no ICE pair is consulted.
-        assert_eq!(route_label(true, "direct-quic", Some("relay".into())), "direct-quic");
-        assert_eq!(route_label(true, "lan", None), "lan");
+        assert_eq!(route_label(true, "direct-quic", Some("relay".into()), None), "direct-quic");
+    }
+
+    /// The lan label is path evidence, not the admitting module: a peer
+    /// that reached this host over the internet through the LAN listener
+    /// has a public remote address and is a direct path. Only an on-link
+    /// remote address (loopback, private, link-local, CGNAT/ULA) keeps
+    /// the lan word, and a link whose transport names no remote address
+    /// does not claim it either.
+    #[test]
+    fn a_lan_admitted_link_is_lan_only_when_its_remote_is_on_link() {
+        assert_eq!(route_label(true, "lan", None, addr("203.0.113.9:47821")), "direct-quic");
+        assert_eq!(route_label(true, "lan", None, addr("[2001:db8::1]:47821")), "direct-quic");
+        assert_eq!(route_label(true, "lan", None, None), "direct-quic");
+        assert_eq!(route_label(true, "lan", None, addr("192.168.1.20:47821")), "lan");
+        assert_eq!(route_label(true, "lan", None, addr("127.0.0.1:47821")), "lan");
+        assert_eq!(route_label(true, "lan", None, addr("[fd00::2]:47821")), "lan");
+        assert_eq!(route_label(true, "lan", None, addr("100.64.1.5:47821")), "lan");
+        // A non-lan direct label is untouched by the remote address.
+        assert_eq!(route_label(true, "direct-quic", None, addr("192.168.1.20:1")), "direct-quic");
+        assert_eq!(route_label(true, "holepunched", None, addr("203.0.113.9:1")), "holepunched");
     }
 }
 

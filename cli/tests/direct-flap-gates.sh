@@ -98,6 +98,29 @@ for line in sys.stdin:
     sys.stdout.write(f"{time.time():.3f} {line}")
     sys.stdout.flush()
 PY
+# Control-socket readiness probe: exits 0 only when the daemon's loop has
+# answered a list-warm request. A bound socket file is not enough: under
+# load the loop can take seconds after the banner to process its first
+# control request, and a sampler started on file existence alone records
+# that startup wait as a sample error (observed on #1249: first sample
+# timed out 5s after the banner, every later sample clean).
+cat >"$WORK/ctl_ready.py" <<'PY'
+import json, socket, sys
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    s.connect(sys.argv[1])
+    s.sendall(b'{"op":"list-warm"}\n')
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    json.loads(buf.decode())
+except Exception:
+    sys.exit(1)
+PY
 # $1 config dir, $2 name, $3 drop dir, $4 log, $5 "hook" to drop direct paths.
 start_daemon() {
   local hook=()
@@ -116,6 +139,14 @@ start_daemon() {
     [ -S "$1/control.sock" ] && break
     sleep 0.5
   done
+  # Ready means answered, not merely bound (see ctl_ready.py above). The
+  # sampler starts only after this, so its window contains no startup race.
+  local ready=0
+  for i in $(seq 1 60); do
+    if python3 "$WORK/ctl_ready.py" "$1/control.sock" 2>/dev/null; then ready=1; break; fi
+    sleep 0.5
+  done
+  [ "$ready" = 1 ] || { echo "daemon $2 never answered its control socket; log tail:"; tail -20 "$4"; exit 2; }
 }
 # Wait for the child, not for its argv to disappear. A dying thread-group
 # leader can lose its cmdline before the rest of the process has exited.
