@@ -1,5 +1,5 @@
 use super::direct::DirectReadyCheck;
-use super::{Conn, DirectAdoption, DirectAuth, Link, MAX_ATTEMPTS, PendingSource, Presence};
+use super::{Conn, DirectAdoption, DirectAuth, DropReason, Link, MAX_ATTEMPTS, PendingSource, Presence};
 use crate::host::Tone;
 use crate::limits::{STALL_MAX_REPAIRS, VERIFY_PROBE_SID};
 use crate::resilience;
@@ -674,7 +674,7 @@ impl Conn {
             let known = l.expected_secret.clone();
             let info = l.info.clone();
             let was_active = self.is_active(pid);
-            self.drop_link(pid); // tears down the wedged transport (frees the port)
+            self.drop_link(pid, DropReason::StallTeardown); // tears down the wedged transport (frees the port)
             if let Some((name, secret)) = known {
                 self.start_direct(pid, &name, &secret).await;
                 if was_active {
@@ -734,7 +734,7 @@ impl Conn {
         // if a secret is known: direct is what just failed, and relay is a WebRTC
         // path, so we go straight to `establish` (relay-only ICE). The metadata is
         // captured AFTER the drop: drop_link cancels a build and clears it.
-        self.drop_link(pid);
+        self.drop_link(pid, DropReason::StallTeardown);
         if let Some((name, secret)) = &known {
             self.note_binding(pid, (name.clone(), secret.clone()));
         }
@@ -1132,7 +1132,7 @@ impl Conn {
         // an upgraded daemon link used to come back as a command link (no
         // warm placement, no warm-hold hold, no flap accounting, #892).
         let carried_far_end = self.links.get(pid).map(|l| (l.peer_daemon, l.uid.clone()));
-        self.drop_link(pid);
+        self.drop_link(pid, DropReason::ReplacementProven);
         let adopted = self.adopt_direct_transport(
             pid,
             t.clone(),

@@ -6,6 +6,8 @@
 
 use serde_json::{json, Value};
 
+pub mod link_liveness;
+
 // ---- control-message builders (the file-transfer wire vocabulary) -----------
 // The exact JSON control shapes, mirroring frontend/src/net/protocol/transfer.js.
 // Control messages are parsed by key (order-independent), so these stay

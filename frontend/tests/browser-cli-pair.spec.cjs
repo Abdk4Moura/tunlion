@@ -128,6 +128,7 @@ async function rows(page) {
   note('CLI devices after add:\n' + cli(['devices']));
 
   // The machine then runs its daemon, as a person would.
+  const daemonLogStart = logs.length;
   const up = spawn(BIN, ['up', '--server', BASE, '--dir', path.join(W, 'drop'), '--no-interactive'], { env: { ...CLI_ENV, TUNLION_LOG: 'debug' }, stdio: ['ignore', fs.openSync(path.join(W, 'up.log'), 'w'), fs.openSync(path.join(W, 'up.log'), 'a')] });
   procs.push(up);
 
@@ -145,6 +146,29 @@ async function rows(page) {
       await sleep(500);
     }
   };
+  if (process.env.BCP_HEARTBEAT === '1') {
+    let upAt = -1;
+    for (let i = 0; i < 80 && upAt < 0; i++) {
+      upAt = logs.findIndex((line, i) => i >= daemonLogStart && /heartbeat state.*\bup\b/.test(line));
+      if (upAt < 0) await sleep(250);
+    }
+    if (upAt < 0) fail('link never reached heartbeat Up: ' + logs.slice(-25).join('\n'));
+    await watch('idle', WATCH_MS);
+    const beatLogs = logs.slice(upAt).filter((line) => /heartbeat (ACK|echo|state)/.test(line));
+    const acks = beatLogs.filter((line) => /heartbeat ACK/.test(line));
+    const echoes = beatLogs.filter((line) => /heartbeat echo/.test(line));
+    if (acks.length < 20 || echoes.length < 20) {
+      fail(`heartbeat traffic did not keep flowing in both directions: ${acks.length} ACKs, ${echoes.length} echoes`);
+    }
+    if (beatLogs.some((line) => /heartbeat state.*\b(suspect|down)\b/.test(line))) {
+      fail('idle link did not stay up: ' + beatLogs.filter((line) => /heartbeat state/.test(line)).join('\n'));
+    }
+    if (!cameUp || off.length) fail('idle device row did not stay online: ' + JSON.stringify(off));
+    note(`OK: ${acks.length} heartbeat ACKs and ${echoes.length} echoes; idle link stayed up`);
+    await browser.close();
+    cleanup();
+    return;
+  }
   await watch('idle', WATCH_MS);
   note('CLI devices (1):\n' + cli(['devices']));
   await watch('after-devices', 30000);

@@ -880,7 +880,7 @@ impl L3 {
         if let Some(old) = self.by_pid.lock().await.insert(pid.to_string(), ips.clone()) {
             for ip in old {
                 if !ips.contains(&ip) {
-                    self.retract_route(ip).await;
+                    self.routes.lock().await.remove_host_owned_by(&ip, pid);
                 }
             }
         }
@@ -1215,12 +1215,6 @@ impl L3 {
         }
     }
 
-    /// Drop the route for a specific overlay IP. The datagram pump is keyed by pid,
-    /// not by IP, so it is aborted separately (add_peer supersede / remove_by_pid).
-    async fn retract_route(&self, ip: IpAddr) {
-        self.routes.lock().await.remove_host(&ip);
-    }
-
     /// Retract every route a link (by pid) installed and abort its pump. NOT called
     /// on a transient link drop (that would break continuity across a repair);
     /// reserved for an explicit device-forget path. Kept for that use.
@@ -1230,7 +1224,7 @@ impl L3 {
         if let Some(ips) = self.by_pid.lock().await.remove(pid) {
             let mut map = self.routes.lock().await;
             for ip in ips {
-                map.remove_host(&ip);
+                map.remove_host_owned_by(&ip, pid);
             }
         }
         if let Some(r) = self.readers.lock().await.remove(pid) {
@@ -1576,8 +1570,12 @@ impl RouteTable {
         self.hosts.insert(ip, (t, pid.to_string()));
     }
 
-    fn remove_host(&mut self, ip: &IpAddr) {
-        self.hosts.remove(ip);
+    fn remove_host_owned_by(&mut self, ip: &IpAddr, pid: &str) {
+        // The same verified address can move to a new signaling session.
+        // Cleanup from the old session may only retract its own binding.
+        if self.hosts.get(ip).is_some_and(|(_, owner)| owner == pid) {
+            self.hosts.remove(ip);
+        }
     }
 
     fn contains_host(&self, ip: &IpAddr) -> bool {
@@ -2126,7 +2124,7 @@ mod tests {
         // Host routes are untouched by subnet churn, which is the whole point of
         // keeping them in a separate map.
         assert!(Arc::ptr_eq(&rt.lookup(v4("10.1.0.7")).unwrap(), &c));
-        rt.remove_host(&v4("10.1.0.7"));
+        rt.remove_host_owned_by(&v4("10.1.0.7"), "host");
         assert!(Arc::ptr_eq(&rt.lookup(v4("10.1.0.7")).unwrap(), &b), "now covered by the /16");
     }
 
@@ -2312,6 +2310,26 @@ mod tests {
             assert_eq!(l3.addr_v4_of("bob").await, None);
             assert_eq!(l3.addr_of("bob").await, Some("fdf1:1af7:c30d::2".parse().unwrap()));
         });
+    }
+
+    #[tokio::test]
+    async fn old_pid_cleanup_preserves_the_replacement_overlay_routes() {
+        let l3 = test_l3();
+        let v6 = "fdf1:1af7:c30d::1".parse().unwrap();
+        let v4 = "198.18.5.6".parse().unwrap();
+        let old: Arc<dyn Transport> = Arc::new(DgramTransport);
+        let replacement: Arc<dyn Transport> = Arc::new(DgramTransport);
+
+        l3.add_peer("old", "peer", v6, Some(v4), None, old).await;
+        l3.add_peer("new", "peer", v6, Some(v4), None, replacement.clone()).await;
+        l3.remove_by_pid("old").await;
+
+        let table = l3.routes.lock().await;
+        for addr in [v6, v4] {
+            let (transport, pid) = table.lookup_with_pid(addr).expect("replacement route removed");
+            assert_eq!(pid, "new");
+            assert!(Arc::ptr_eq(&transport, &replacement));
+        }
     }
 
     #[test]

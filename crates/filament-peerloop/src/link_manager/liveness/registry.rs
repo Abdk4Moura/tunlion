@@ -1,0 +1,199 @@
+use std::collections::BTreeMap;
+
+use filament_transport::net::{SourceId, Transport};
+
+use super::{LinkLiveness, Liveness, Transition};
+
+type Generation = (u64, Option<SourceId>);
+
+/// A recovery request is scoped to the transport generation that lost ACKs.
+/// Check it again before starting delayed work, including any fallback.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RedialIntent {
+    pid: String,
+    generation: Generation,
+}
+
+impl RedialIntent {
+    pub(crate) fn pid(&self) -> &str {
+        &self.pid
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Registry {
+    links: BTreeMap<String, (Generation, LinkLiveness)>,
+}
+
+impl Registry {
+    pub(crate) fn retain(
+        &mut self,
+        keep: impl FnMut(&String, &mut (Generation, LinkLiveness)) -> bool,
+    ) {
+        self.links.retain(keep);
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        pid: &str,
+        transport_id: u64,
+        transport: &dyn Transport,
+        verified: bool,
+        now_ms: u64,
+    ) -> Option<RedialIntent> {
+        let current = (transport_id, transport.source_id());
+        let (generation, state) = self.links.entry(pid.to_owned()).or_default();
+        if *generation != current {
+            *generation = current;
+            *state = LinkLiveness::default();
+        }
+        if transport.is_dead() || !transport.is_alive() {
+            state.transport_closed();
+            return None;
+        }
+        state.transport_ready(now_ms);
+        if transport.heartbeat_ready() {
+            state.heartbeat_supported();
+        }
+        // ACKs can queue since the last pass. Record them before advancing
+        // deadlines; an ACK that arrived in time must not trigger a retry.
+        // The carrier queue is bounded; don't service an unbounded stream of
+        // invalid input ahead of another link's timer.
+        for _ in 0..8 {
+            let Some(ack) = transport.take_heartbeat_ack() else {
+                break;
+            };
+            state.record_ack(ack.nonce, ack.received_ms, now_ms);
+        }
+        let edge = state.identity_changed(verified, now_ms);
+        if state.probe_due(now_ms) {
+            let mut nonce = [0; 8];
+            if getrandom::getrandom(&mut nonce).is_ok() {
+                let nonce = u64::from_ne_bytes(nonce);
+                if state.try_probe(nonce, now_ms) {
+                    let _ = transport.send_heartbeat(nonce);
+                }
+            }
+        }
+        (edge == Transition::Redial).then(|| RedialIntent {
+            pid: pid.to_owned(),
+            generation: current,
+        })
+    }
+
+    pub(crate) fn redial_is_current(
+        &self,
+        intent: &RedialIntent,
+        transport_id: u64,
+        transport: &dyn Transport,
+    ) -> bool {
+        intent.generation == (transport_id, transport.source_id())
+            && self
+                .links
+                .get(intent.pid())
+                .is_some_and(|(generation, state)| {
+                    *generation == intent.generation
+                        && matches!(state.verdict(), Liveness::Suspect | Liveness::Down)
+                })
+    }
+
+    pub(crate) fn verdict(
+        &self,
+        pid: &str,
+        transport_id: u64,
+        transport: &dyn Transport,
+    ) -> Liveness {
+        self.links
+            .get(pid)
+            .filter(|(generation, _)| *generation == (transport_id, transport.source_id()))
+            .map_or(Liveness::Proving, |(_, state)| state.verdict())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filament_transport::heartbeat::HeartbeatAck;
+    use std::sync::Mutex;
+
+    struct Carrier {
+        sent: Mutex<Option<u64>>,
+        incoming: Mutex<Option<HeartbeatAck>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for Carrier {
+        async fn send_control(&self, _: &serde_json::Value) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn send_frame(&self, _: u32, _: u64, _: &[u8]) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn flush(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn max_payload(&self) -> usize {
+            0
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn heartbeat_ready(&self) -> bool {
+            true
+        }
+        fn send_heartbeat(&self, nonce: u64) -> anyhow::Result<()> {
+            *self.sent.lock().unwrap() = Some(nonce);
+            Ok(())
+        }
+        fn take_heartbeat_ack(&self) -> Option<HeartbeatAck> {
+            self.incoming.lock().unwrap().take()
+        }
+    }
+
+    #[test]
+    fn observed_incumbent_ack_is_not_evidence_for_replacement() {
+        let carrier = Carrier {
+            sent: Mutex::new(None),
+            incoming: Mutex::new(None),
+        };
+        let mut registry = Registry::default();
+        assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
+        let old_nonce = carrier.sent.lock().unwrap().unwrap();
+        let ack = HeartbeatAck {
+            nonce: old_nonce,
+            received_ms: 20,
+        };
+        *carrier.incoming.lock().unwrap() = Some(ack);
+        assert!(registry.observe("p", 1, &carrier, true, 100).is_none());
+        assert_eq!(
+            registry.verdict("p", 1, &carrier),
+            Liveness::Up { rtt_ms: 20 }
+        );
+        assert_eq!(registry.verdict("p", 2, &carrier), Liveness::Proving);
+        *carrier.incoming.lock().unwrap() = Some(ack);
+        assert!(registry.observe("p", 2, &carrier, true, 101).is_none());
+        assert_eq!(registry.verdict("p", 2, &carrier), Liveness::Proving);
+    }
+
+    #[test]
+    fn queued_redial_cannot_target_a_replacement_or_retired_generation() {
+        let carrier = Carrier {
+            sent: Mutex::new(None),
+            incoming: Mutex::new(None),
+        };
+        let mut registry = Registry::default();
+        assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
+        *carrier.incoming.lock().unwrap() = Some(HeartbeatAck {
+            nonce: carrier.sent.lock().unwrap().unwrap(),
+            received_ms: 20,
+        });
+        assert!(registry.observe("p", 1, &carrier, true, 20).is_none());
+        let intent = registry
+            .observe("p", 1, &carrier, true, 6000)
+            .expect("first miss edge");
+        assert!(registry.redial_is_current(&intent, 1, &carrier));
+        assert!(!registry.redial_is_current(&intent, 2, &carrier));
+        registry.retain(|_, _| false);
+        assert!(!registry.redial_is_current(&intent, 1, &carrier));
+    }
+}
