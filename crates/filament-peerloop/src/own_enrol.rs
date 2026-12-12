@@ -469,13 +469,18 @@ pub struct Adoption {
 
 /// Whether a bundle may be adopted at all, before its objects are read: the
 /// checks that bind it to this device's own-device join. Pure.
+///
+/// Holding an owner key refuses adoption -- unless it is THIS mesh's owner
+/// key (own fleet user == inviter's): a phone restored from the owner's
+/// phrase holds that key by recovery, and adopting its own mesh's bundle
+/// is exactly its path home. A different owner's key still refuses.
 pub fn may_adopt(a: &Adoption) -> std::result::Result<Inviter, &'static str> {
-    if a.owner_here {
-        return Err("this device holds an owner key");
-    }
     let Some(inviter) = a.inviter else {
         return Err("this device did not join as the owner's own device");
     };
+    if a.owner_here && a.own_fleet_user != Some(inviter.fleet_user) {
+        return Err("this device holds an owner key");
+    }
     if a.sender != inviter.device {
         return Err("the bundle does not come from the device this one joined under");
     }
@@ -525,7 +530,7 @@ pub fn adopt(ps: &mut PersistentAccessStore, self_key: &DeviceKey, a: &Adoption,
     if !is_owner_enrolled(&mem, Some(self_key), &local, &inviter.device, now) {
         bail!("the bundle does not enrol the device that sent it");
     }
-    ps.set_root(root)?;
+    ps.set_root_cas(root)?;
     let frames: Vec<Vec<u8>> = mem.iter().map(|(_, s)| s.encode()).collect();
     let _ = ps.insert_many_raw(&frames)?;
     ps.record_heard(now)?;
@@ -716,7 +721,9 @@ mod tests {
         refused(&mut ps, &me, &unsolicited, &b, "own ask");
         let no_inviter = Adoption { inviter: None, ..honest(pubkey(&owner_dev)) };
         refused(&mut ps, &me, &no_inviter, &b, "did not join as the owner's own device");
-        let owner_here = Adoption { owner_here: true, ..honest(pubkey(&owner_dev)) };
+        // Holding a DIFFERENT owner's key refuses; holding this mesh's own
+        // key by restoration is the recovery path and adopts (below).
+        let owner_here = Adoption { owner_here: true, own_fleet_user: Some([8u8; 32]), ..honest(pubkey(&owner_dev)) };
         refused(&mut ps, &me, &owner_here, &b, "holds an owner key");
         assert!(!PersistentAccessStore::exists(dir.path()));
     }

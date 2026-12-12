@@ -140,6 +140,16 @@ impl Core {
                     CoreError::Identity(format!("{e:#}"))
                 }
             })?;
+        // From here the identity is written. If a crashed first-owner
+        // commit left THIS phrase's Genesis in the store, completing its
+        // missing Mesh/Enrol is recovery of that explicit creation, not
+        // a new root: no matching Genesis, nothing is completed and the
+        // phone stays rootless for adoption.
+        crate::owner_key::complete_rooted_store(&self.dir, &device_pub, &normalized).map_err(|e| {
+            CoreError::Identity(format!(
+                "the identity was restored, but completing its rooted store failed: {e}"
+            ))
+        })?;
         Ok(RestoreReceipt { fingerprint: user.fingerprint(), device_name })
     }
 }

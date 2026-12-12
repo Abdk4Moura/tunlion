@@ -3629,6 +3629,29 @@ impl PersistentAccessStore {
     pub fn set_root(&mut self, root: Hash) -> Result<()> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
+        self.set_root_locked(root)
+    }
+
+    /// Set the root only if none is set yet (or the same root is re-set
+    /// before setup completes): a different root, or any set after setup
+    /// completed, is refused under the access lock. Root writers that
+    /// must never take over an existing mesh (bootstrap, adoption, join
+    /// bundles) use this instead of the overwriting `set_root`.
+    pub fn set_root_cas(&mut self, root: Hash) -> Result<()> {
+        let _lock = AccessLock::acquire(&self.lock_path)?;
+        self.refresh_unlocked()?;
+        if let Some(existing) = self.local_state.root_hash()? {
+            if existing != root {
+                bail!("access store already rooted under a different mesh");
+            }
+            if self.local_state.setup_complete {
+                bail!("access store setup is complete; its root is immutable");
+            }
+        }
+        self.set_root_locked(root)
+    }
+
+    fn set_root_locked(&mut self, root: Hash) -> Result<()> {
         self.local_state.set_root_hash(root);
         write_local_state(&self.local_path, &self.local_state)?;
         let (raws, new_offset, truncated) = read_object_log_from(&self.objects_path, 0, true)?;
@@ -4965,7 +4988,7 @@ pub fn activate_from_join_bundle(
     }
 
     let mut ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))?;
-    ps.set_root(expected_root)?;
+    ps.set_root_cas(expected_root)?;
     let frames: Vec<Vec<u8>> = mem.iter().map(|(_, s)| s.encode()).collect();
     let _ = ps.insert_many_raw(&frames)?;
     if now > 0 {

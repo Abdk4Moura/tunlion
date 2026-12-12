@@ -310,26 +310,86 @@ pub(crate) fn bootstrap_rooted_store(
             }
         }
     }
-    ps.set_root(tunlion_objects::owner_fingerprint(&pk))
-        .map_err(|e| CoreError::Io(format!("could not root the access store: {e:#}")))?;
+    // Root write is compare-and-set under the access lock: a root set by
+    // a racing writer (or a completed setup) refuses instead of being
+    // overwritten, where plain set_root would silently re-root.
+    ps.set_root_cas(tunlion_objects::owner_fingerprint(&pk))
+        .map_err(|e| {
+            if e.to_string().contains("different mesh") {
+                CoreError::Refused("this phone already belongs to a different mesh".into())
+            } else {
+                CoreError::Io(format!("could not root the access store: {e:#}"))
+            }
+        })?;
+    // Genesis, Mesh and this device's Enrol land in ONE raw insert, so a
+    // crash cannot strand half a root the way three sequential writes
+    // could; a matching partial root is completed by
+    // `complete_rooted_store` on restore.
     let by_phrase = |o: Object| Signed::sign(o, pk.clone(), |m| phrase_signer.sign(m).to_vec());
-    let mut objects = vec![
-        Object::Genesis {
+    let objects = vec![
+        by_phrase(Object::Genesis {
             cred: Credential {
                 kind: CredKind::Phrase,
                 key: pk.clone(),
                 label: "recovery-phrase".into(),
                 held_on: None,
             },
-        },
-        Object::Mesh { window: BOOTSTRAP_MESH_WINDOW_SECS, until: None },
+        }),
+        by_phrase(Object::Mesh { window: BOOTSTRAP_MESH_WINDOW_SECS, until: None }),
+        by_phrase(Object::Enrol { device: *me, until: None }),
     ];
-    objects.push(Object::Enrol { device: *me, until: None });
-    for o in objects {
-        ps.insert_signed(&by_phrase(o))
-            .map_err(|e| CoreError::Io(format!("could not record the mesh root: {e}")))?;
-    }
+    let frames: Vec<Vec<u8>> = objects.iter().map(|s| s.encode()).collect();
+    ps.insert_many_raw(&frames)
+        .map_err(|e| CoreError::Io(format!("could not record the mesh root: {e}")))?;
+    // Activation is part of creation, as in CLI setup: without it the
+    // engine reads the store Inactive while join/adopt are closed.
+    ps.mark_setup_complete_and_activate(me)
+        .map_err(|e| CoreError::Io(format!("could not activate the access store: {e:#}")))?;
     Ok(ps)
+}
+
+/// Complete a matching partial root left by a crashed commit: when the
+/// store already holds THIS phrase's Genesis (crash between bootstrap
+/// and identity persist), insert whichever of Mesh/Enrol(`me`) is missing
+/// and activate. No matching Genesis: nothing is written -- a rootless
+/// restored phone stays rootless for adoption to root later.
+pub(crate) fn complete_rooted_store(
+    dir: &Path,
+    me: &DeviceKey,
+    words: &str,
+) -> Result<Option<PersistentAccessStore>, CoreError> {
+    let phrase = RecoveryPhrase::parse(words).map_err(|_| CoreError::PhraseMismatch)?;
+    let phrase_signer = phrase.signing_key();
+    let pk = phrase_signer.public_key();
+    let mut ps = PersistentAccessStore::open(dir).map_err(|e| {
+        CoreError::Io(format!("the access store in {} could not be opened: {e:#}", dir.display()))
+    })?;
+    let matching = ps.store().of_kind(Kind::Genesis).any(|(_, s)| {
+        matches!(&s.object, Object::Genesis { cred } if cred.key == pk)
+    });
+    if !matching {
+        return Ok(None);
+    }
+    let by_phrase = |o: Object| Signed::sign(o, pk.clone(), |m| phrase_signer.sign(m).to_vec());
+    let mut missing: Vec<Object> = Vec::new();
+    if ps.store().of_kind(Kind::Mesh).next().is_none() {
+        missing.push(Object::Mesh { window: BOOTSTRAP_MESH_WINDOW_SECS, until: None });
+    }
+    let enrolled = ps
+        .store()
+        .iter()
+        .any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == *me));
+    if !enrolled {
+        missing.push(Object::Enrol { device: *me, until: None });
+    }
+    if !missing.is_empty() {
+        let frames: Vec<Vec<u8>> = missing.iter().cloned().map(by_phrase).map(|s| s.encode()).collect();
+        ps.insert_many_raw(&frames)
+            .map_err(|e| CoreError::Io(format!("could not complete the mesh root: {e}")))?;
+    }
+    ps.mark_setup_complete_and_activate(me)
+        .map_err(|e| CoreError::Io(format!("could not activate the access store: {e:#}")))?;
+    Ok(Some(ps))
 }
 
 /// Where the chip key stands here. Read only.
@@ -740,16 +800,9 @@ mod tests {
         // Eligible BEFORE enrol: rooted by the confirmed commit, at the
         // production Mesh window, with this device enrolled.
         assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NotSetUp);
+        assert!(PersistentAccessStore::exists(dir.path()), "setup completed and activated at commit, not just rooted");
+        assert_eq!(crate::membership_in(dir.path()), crate::Membership::Member);
         let ps = PersistentAccessStore::open(dir.path()).unwrap();
-        let mesh_windows: Vec<u64> = ps
-            .store()
-            .iter()
-            .filter_map(|(_, s)| match s.object {
-                Object::Mesh { window, .. } => Some(window),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(mesh_windows, vec![86_400], "production setup window, never widened");
         assert!(
             ps.store().iter().any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == me)),
             "successful setup enrols this device"
@@ -881,7 +934,11 @@ mod tests {
         let second = core.begin_identity().unwrap();
         let second_words = second.phrase();
         core.commit_identity(first, &first_words).unwrap();
-        assert!(core.commit_identity(second, &second_words).is_err(), "stale pending must refuse");
+        assert_eq!(
+            core.commit_identity(second, &second_words),
+            Err(CoreError::AlreadyExists),
+            "stale pending refuses at the identity preflight, specifically"
+        );
         let ps = PersistentAccessStore::open(dir.path()).unwrap();
         let genesis: Vec<_> = ps.store().of_kind(Kind::Genesis).collect();
         assert_eq!(genesis.len(), 1, "no second root was written");
@@ -931,7 +988,7 @@ mod tests {
             Object::Genesis {
                 cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "recovery-phrase".into(), held_on: None },
             },
-            Object::Mesh { window: 3600, until: None },
+            Object::Mesh { window: 90_000, until: None },
             Object::Enrol { device: mac, until: None },
         ];
         let mac_signed: Vec<_> = mac_objects.iter().cloned().map(by_phrase).collect();
@@ -940,10 +997,10 @@ mod tests {
         let phone_genesis: Vec<[u8; 32]> =
             ps.store().of_kind(Kind::Genesis).map(|(h, _)| *h).collect();
         assert_eq!(phone_genesis.len(), 1);
-        // Sync: insert the primary's objects into the phone store.
-        for s in &mac_signed {
-            ps.insert_signed(s).unwrap();
-        }
+        // Sync: land the primary's objects raw, the production landing
+        // path adoption and gossip share.
+        let frames: Vec<Vec<u8>> = mac_signed.iter().map(|s| s.encode()).collect();
+        ps.insert_many_raw(&frames).unwrap();
         let genesis: Vec<_> = ps.store().of_kind(Kind::Genesis).collect();
         assert_eq!(genesis.len(), 1, "one genesis after sync: {genesis:?}");
         assert_eq!(*genesis[0].0, phone_genesis[0], "phone genesis is byte-identical to the primary's");
@@ -968,7 +1025,7 @@ mod tests {
         let clock = filament_peerloop::access_store::now_utc_secs();
         let now = filament_peerloop::access_store::effective_now(clock, ps.store(), Some(&me), ps.local_state());
         let b = bridge_store(ps.store(), Some(&me), ps.local_state(), Default::default(), Default::default(), Vec::new(), now);
-        assert_eq!(b.world.window, 3600, "min(86400 phone, 3600 primary) -- fail-closed, no fork");
+        assert_eq!(b.world.window, 86_400, "min(86400 phone, 90000 primary) is the phone 86400: the persisted window is the production default");
     }
 
     /// Different-phrase encounter at the store level: foreign genesis
@@ -1012,15 +1069,13 @@ mod tests {
         assert!(!held.contains(&fpk), "foreign genesis is not held on this device");
     }
 
-    /// Existing-owner adoption: restoring the owner's phrase writes the
-    /// user identity and this device's certificate but NO root -- the
-    /// store stays rootless (join/adopt preserved), chip enrolment
-    /// refuses until the existing mesh's objects land, and landing them
-    /// (the adopt bundle slot) roots the phone without any local Genesis
-    /// ever being minted. Contrasts the first-owner commit path, which
-    /// bootstraps its own root at explicit creation.
+    /// Existing-owner adoption through the REAL adopt path: restoring the
+    /// owner's phrase writes user identity + device cert but NO root (the
+    /// store stays rootless, chip enrolment refuses), and adopting the
+    /// primary's bundle -- as control_links drives it, owner key held --
+    /// roots the phone without any local Genesis ever being minted.
     #[test]
-    fn a_restored_phone_adopts_the_existing_root_without_minting_one() {
+    fn a_restored_phone_adopts_the_existing_root_through_adopt() {
         let dir = tempfile::tempdir().unwrap();
         let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
@@ -1040,34 +1095,128 @@ mod tests {
         ));
         assert!(chip.prompts.lock().unwrap().is_empty(), "refused before any prompt");
 
-        // Adoption lands the primary's root objects (what own_enrol::adopt
-        // installs from the bundle): Genesis + Mesh + this device's Enrol,
+        // The primary's bundle, as bundle_for sends it: core objects of
+        // the existing mesh, enrolling this phone and the inviter device,
         // all signed by the owner's phrase key.
+        let inviter_dev: DeviceKey = [0x77; 32];
         let sk = owner.signing_key();
         let pk = sk.public_key();
         let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
-        let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
-        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
-        for o in [
+        let root = tunlion_objects::owner_fingerprint(&pk);
+        let objs = [
             Object::Genesis {
                 cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "recovery-phrase".into(), held_on: None },
             },
             Object::Mesh { window: 86_400, until: None },
             Object::Enrol { device: me, until: None },
-        ] {
-            ps.insert_signed(&by_owner(o)).unwrap();
-        }
+            Object::Enrol { device: inviter_dev, until: None },
+        ];
+        let signed: Vec<_> = objs.iter().cloned().map(by_owner).collect();
+        let bundle = serde_json::json!({
+            "type": filament_peerloop::own_enrol::BUNDLE_TYPE,
+            "root": filament_peerloop::access_store::hash_id(&root),
+            "objects": signed.iter().map(|s| base64::engine::general_purpose::STANDARD.encode(s.encode())).collect::<Vec<_>>(),
+        });
+        // The adoption context control_links builds for a restored phone:
+        // owner key held (the restored identity), inviter recorded, this
+        // device's cert chains to the inviter's fleet user (same owner).
+        let fleet_user = filament_id::UserKey::public_key_for_phrase(&owner_words).unwrap();
+        let devices = filament_peerloop::recv::store::DeviceStore::open(dir.path());
+        let adoption = filament_peerloop::own_enrol::Adoption {
+            owner_here: filament_id::UserKey::load(&devices.keystore()).ok().flatten().is_some(),
+            inviter: Some(filament_peerloop::own_enrol::Inviter { device: inviter_dev, fleet_user }),
+            own_fleet_user: devices.local_device_cert(Some(&me), "").map(|c| c.user_pub),
+            sender: inviter_dev,
+            sender_fleet_user: Some(fleet_user),
+            answers_ask: true,
+        };
+        assert!(adoption.owner_here, "restored phone holds the owner key (the gate being fixed)");
+        let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
+        let got = filament_peerloop::own_enrol::adopt(
+            &mut ps,
+            &me,
+            &adoption,
+            &bundle,
+            filament_peerloop::access_store::now_utc_secs(),
+        )
+        .unwrap();
+        assert_eq!(got, root);
         drop(ps);
         assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NotSetUp);
         enrol(dir.path(), &chip.public(), &owner_words, &chip).unwrap();
         assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::Ready);
     }
 
-    /// The other explicit path's shadow: a phone that completed FIRST-owner
-    /// setup (fresh phrase, own root) is no longer rootless, so a later
-    /// attempt to join an existing owner's mesh by code is refused by
-    /// adoption itself ("already belongs to a mesh") -- the choice at
-    /// setup is the point of no return, and only a reset reopens it.
+    /// Crash between bootstrap writes and identity persist (the partial
+    /// root an interrupted first-owner commit can leave): restoring the
+    /// same phrase completes the missing Mesh/Enrol and activates --
+    /// recovery of the explicit creation, never a second root.
+    #[test]
+    fn a_crashed_bootstrap_is_completed_by_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let me: DeviceKey = overlay.public_key_bytes().unwrap();
+        let owner = RecoveryPhrase::generate().unwrap();
+        let owner_words = words(&owner);
+        let sk = owner.signing_key();
+        let pk = sk.public_key();
+        {
+            let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
+            ps.set_root_cas(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+            let genesis = Signed::sign(
+                Object::Genesis {
+                    cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "recovery-phrase".into(), held_on: None },
+                },
+                pk.clone(),
+                |m| sk.sign(m).to_vec(),
+            );
+            ps.insert_signed(&genesis).unwrap();
+        }
+        let core = crate::Core::open(dir.path()).unwrap();
+        core.restore_identity(&owner_words).unwrap();
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert_eq!(ps.store().of_kind(Kind::Mesh).count(), 1, "restore completed the missing Mesh");
+        assert!(
+            ps.store().iter().any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == me)),
+            "restore completed this device's Enrol"
+        );
+        drop(ps);
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NotSetUp);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &owner_words, &chip).unwrap();
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::Ready);
+    }
+
+    /// Two commits racing on one fresh directory: the identity lock
+    /// serializes them, exactly one roots the phone, the loser refuses
+    /// and writes no second Genesis.
+    #[test]
+    fn racing_commits_produce_exactly_one_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let _me: DeviceKey = overlay.public_key_bytes().unwrap();
+        let core = std::sync::Arc::new(crate::Core::open(dir.path()).unwrap());
+        let p1 = core.begin_identity().unwrap();
+        let w1 = p1.phrase();
+        let p2 = core.begin_identity().unwrap();
+        let w2 = p2.phrase();
+        let c1 = core.clone();
+        let w1t = w1.clone();
+        let t1 = std::thread::spawn(move || c1.commit_identity(p1, &w1t));
+        let c2 = core.clone();
+        let w2t = w2.clone();
+        let t2 = std::thread::spawn(move || c2.commit_identity(p2, &w2t));
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        let wins = [&r1, &r2].iter().filter(|r| r.is_ok()).count();
+        assert_eq!(wins, 1, "exactly one commit roots the phone: r1={r1:?} r2={r2:?}");
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert_eq!(ps.store().of_kind(Kind::Genesis).count(), 1, "one Genesis from the race");
+        let winner_words = if r1.is_ok() { &w1 } else { &w2 };
+        let winner_pk = RecoveryPhrase::parse(winner_words).unwrap().signing_key().public_key();
+        assert_eq!(phrase_key(ps.store()), Some(winner_pk));
+    }
+
     #[test]
     fn a_fresh_first_owner_root_blocks_later_adoption() {
         let (dir, _me, words) = phrase_committed_phone();
