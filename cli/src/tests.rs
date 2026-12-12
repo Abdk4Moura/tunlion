@@ -890,7 +890,7 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
     // A forward target keeps its port.
     match canonicalize_cmd(Cmd::Forward {
         target: "HomeBox:5432".into(), lport: None, stdio: false, socks: false,
-        port: 1080, bind: "127.0.0.1".into(), http_port: 0, allow_remote: false,
+        port: 1080, bind: "127.0.0.1".into(), http_port: None, allow_remote: false,
     }).unwrap() {
         Cmd::Forward { target, .. } => assert_eq!(target, "home-box:5432"),
         _ => unreachable!(),

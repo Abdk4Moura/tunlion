@@ -818,7 +818,7 @@ impl RecvDaemon for CliRecv {
         let log = self.log.clone();
         tokio::spawn(async move {
             if let Err(e) =
-                l2::proxy_serve(&server, listener, "127.0.0.1", port, 0, relay, tok.into()).await
+                l2::proxy_serve(&server, listener, "127.0.0.1", port, None, relay, tok.into()).await
             {
                 // A proxy that stops is reported on the daemon log; the loop
                 // does not own its lifetime.

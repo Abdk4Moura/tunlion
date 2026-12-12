@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Fixture tests for check_test_allowances.py. Run directly:
+python3 scripts/test_check_test_allowances.py
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_test_allowances as chk  # noqa: E402
+
+OPEN = {4242: "open"}
+STATES = {**OPEN, 999: "closed"}
+
+
+def state_of(n):
+    return STATES.get(n)
+
+
+def diff_of(path, plus_lines, minus_lines=()):
+    body = [f"diff --git a/{path} b/{path}", f"+++ b/{path}", "@@ -10,3 +10,9 @@ context"]
+    body += [f"-{line}" for line in minus_lines]
+    body += [f"+{line}" for line in plus_lines]
+    return "\n".join(body) + "\n"
+
+
+def check(name, diff, expect_errors):
+    errors = chk.evaluate(chk.scan_diff(diff), state_of)
+    assert bool(errors) == expect_errors, f"{name}: errors={errors}"
+    print(f"ok: {name}")
+
+
+check("bare ignore is rejected",
+      diff_of("cli/tests/cli_integration/x_tests.rs", ['#[ignore = "later"]']),
+      True)
+check("ignore with open marker passes",
+      diff_of("cli/tests/cli_integration/x_tests.rs",
+              ["// allowance: #4242 the recovery lane owns this",
+               '#[ignore = "waits on #4242"]']),
+      False)
+check("ignore with closed marker fails",
+      diff_of("cli/tests/cli_integration/x_tests.rs",
+              ["// allowance: #999 already closed",
+               '#[ignore = "stale"]']),
+      True)
+check("sleep in a shell gate is rejected",
+      diff_of("cli/tests/some-gates.sh", ["sleep 2  # give it time"]),
+      True)
+check("unrelated product code is not scanned",
+      diff_of("cli/src/prod.rs", ["    std::thread::sleep(Duration::from_millis(2));"]),
+      False)
+check("raised workflow timeout is rejected",
+      diff_of(".github/workflows/x.yml",
+              ["    timeout-minutes: 20"], ["    timeout-minutes: 10"]),
+      True)
+check("same workflow timeout is allowed",
+      diff_of(".github/workflows/x.yml",
+              ["    timeout-minutes: 10"], ["    timeout-minutes: 10"]),
+      False)
+check("rerun-on-fail is rejected",
+      diff_of(".github/workflows/x.yml", ["        continue-on-error: true"]),
+      True)
+check("seq polling loop in a gate is rejected",
+      diff_of("cli/tests/some-gates.sh", ["for _ in $(seq 1 30); do curl -fsS $URL; done"]),
+      True)
+check("try-finally wording without a loop is allowed",
+      diff_of("cli/tests/cli_integration/x_tests.rs", ["    assert!(result.is_ok());"]),
+      False)
+
+print("test_check_test_allowances: all fixtures pass")
