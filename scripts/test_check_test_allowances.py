@@ -56,6 +56,20 @@ check("same workflow timeout is allowed",
       diff_of(".github/workflows/x.yml",
               ["    timeout-minutes: 10"], ["    timeout-minutes: 10"]),
       False)
+check("a new job's own timeout is allowed",
+      diff_of(".github/workflows/x.yml",
+              ["  not-a-draft:", "    timeout-minutes: 5"]),
+      False)
+check("a raised timeout in the same job is rejected",
+      diff_of(".github/workflows/x.yml",
+              ["  existing-job:", "    timeout-minutes: 20"],
+              ["  existing-job:", "    timeout-minutes: 10"]),
+      True)
+check("an unchanged timeout in the same job is allowed",
+      diff_of(".github/workflows/x.yml",
+              ["  existing-job:", "    timeout-minutes: 10"],
+              ["  existing-job:", "    timeout-minutes: 10"]),
+      False)
 check("rerun-on-fail is rejected",
       diff_of(".github/workflows/x.yml", ["        continue-on-error: true"]),
       True)

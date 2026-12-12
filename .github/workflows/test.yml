@@ -42,6 +42,26 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
+  # The one required check that fails on drafts. Every real required job
+  # simply skips on a draft (skipped counts as passing), so a draft still
+  # cannot merge, and no same-named guard run can shadow a real result.
+  # Runs no PR code and checks out nothing.
+  not-a-draft:
+    if: ${{ github.event_name == 'pull_request' }}
+    name: not a draft
+    runs-on: ${{ (github.event.pull_request.head.repo.full_name == github.repository && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.CLASSIFY_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Draft, required checks run when the PR is marked ready
+        if: ${{ github.event.pull_request.draft }}
+        shell: bash
+        run: |
+          echo "::error::draft: required checks run when the pull request is marked ready"
+          exit 1
+      - name: Ready
+        if: ${{ !github.event.pull_request.draft }}
+        run: echo "pull request is ready for review"
+
   # The Linux suite runs as parallel shards on separate runners, and the
   # required check `cargo test (linux)` is the job at the end that passes only
   # when every shard passed.
@@ -741,7 +761,7 @@ jobs:
   # fail open, so an empty one never excuses a skip.
   test-linux:
     needs: [changes, test, test-crates-peerloop, test-crates-rest, test-l3]
-    if: ${{ always() }}
+    if: ${{ always() && !github.event.pull_request.draft }}
     name: cargo test (linux)
     # Reads the shards' results and runs nothing else, so it runs on
     # owner-mac like the classify job (changes.yml says why, and names the
@@ -749,16 +769,6 @@ jobs:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      # A DRAFT gets a red required check, never a skipped one: branch
-      # protection counts skipped as passed, so a skipped result would read
-      # green on this commit in the window after it is marked ready and
-      # before the full run reports. ready_for_review starts that run.
-      - name: Draft, the full suite runs when the PR is marked ready
-        if: ${{ github.event.pull_request.draft }}
-        shell: bash
-        run: |
-          echo "::error::draft: the full suite runs when the pull request is marked ready"
-          exit 1
       - name: Every Linux shard passed
         env:
           RUST: ${{ needs.changes.outputs.rust }}
@@ -1027,7 +1037,7 @@ jobs:
   # The required check for Windows; same rule as `cargo test (linux)`.
   test-windows:
     needs: [changes, test-windows-cli, test-windows-crates]
-    if: ${{ always() }}
+    if: ${{ always() && !github.event.pull_request.draft }}
     name: cargo test (windows)
     # Reads the shards' results and runs nothing else, so it runs on
     # owner-mac like the classify job (changes.yml says why, and names the
@@ -1035,16 +1045,6 @@ jobs:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      # A DRAFT gets a red required check, never a skipped one: branch
-      # protection counts skipped as passed, so a skipped result would read
-      # green on this commit in the window after it is marked ready and
-      # before the full run reports. ready_for_review starts that run.
-      - name: Draft, the full suite runs when the PR is marked ready
-        if: ${{ github.event.pull_request.draft }}
-        shell: bash
-        run: |
-          echo "::error::draft: the full suite runs when the pull request is marked ready"
-          exit 1
       - name: Every Windows shard passed
         env:
           RUST: ${{ needs.changes.outputs.rust }}
@@ -1066,17 +1066,14 @@ jobs:
 
   cross-build:
     needs: changes
-    # A matrix job skipped at JOB level reports one check with the literal
-    # name "build (${{ matrix.target }})", so the three required checks would
-    # never report. The job therefore always runs (and expands its matrix),
-    # and each STEP is gated instead: a browser-only change gives three
+    # On a draft the job skips at job level (the matrix does not expand,
+    # so no same-named guard result can shadow the ready run; the
+    # not-a-draft check is what blocks merging a draft). On a ready PR
+    # each STEP is gated instead: a browser-only change gives three
     # fast, green, correctly named checks.
-    # On a draft the job still runs (so the three required checks report)
-    # and fails at its first step, on the light runner rather than a hosted
-    # macOS or Windows slot.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft }}
     name: build (${{ matrix.target }})
-    runs-on: ${{ github.event.pull_request.draft && ((github.event.pull_request.head.repo.full_name == github.repository && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]')) || 'ubuntu-latest') || matrix.os }}
+    runs-on: ${{ matrix.os }}
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -1113,18 +1110,6 @@ jobs:
             features: ""
             use_sccache_c: false
     steps:
-      # A DRAFT gets a red required check, never a skipped one: branch
-      # protection counts skipped as passed, so a skipped result would read
-      # green on this commit in the window after it is marked ready and
-      # before the full run reports. ready_for_review starts that run.
-      - name: Draft, the full suite runs when the PR is marked ready
-        # The gate output keeps the per-step contract scripts/check_ci_paths.py
-        # checks; on a draft the changes job is skipped, so it reads '' here.
-        if: ${{ github.event.pull_request.draft && needs.changes.outputs.rust != 'false' }}
-        shell: bash
-        run: |
-          echo "::error::draft: the full suite runs when the pull request is marked ready"
-          exit 1
       - name: Browser-only change, build skipped
         if: ${{ needs.changes.outputs.rust == 'false' }}
         run: echo "Only browser or docs paths changed (see the changes job); nothing for the CLI build to check."
