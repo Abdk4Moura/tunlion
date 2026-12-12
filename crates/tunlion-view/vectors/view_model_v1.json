@@ -45,9 +45,7 @@
           "ref": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
           "route": "direct over eth0",
@@ -102,9 +100,7 @@
           "ref": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "reconnecting",
           "route": "lan",
@@ -158,9 +154,7 @@
           "ref": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "offline",
           "route": "lan",
@@ -211,9 +205,7 @@
           "ref": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "connecting",
           "route": "direct",
@@ -266,9 +258,7 @@
           "ref": {
             "label": null,
             "nameKind": "unnamed",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "not reached yet",
           "route": "unknown",
@@ -322,9 +312,7 @@
           "ref": {
             "label": null,
             "nameKind": "unnamed",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
           "route": "direct",
@@ -382,9 +370,7 @@
           "ref": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
           "route": "lan",
@@ -442,9 +428,7 @@
           "ref": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
           "route": "relay",
@@ -502,9 +486,7 @@
           "ref": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
           "route": "unknown",
@@ -691,9 +673,7 @@
           "ref": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "offline",
           "route": "unknown",
@@ -708,9 +688,7 @@
           "device": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "kind": "PeerRefused"
         },
@@ -718,9 +696,7 @@
           "device": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "kind": "ConfirmFailed"
         },
@@ -728,9 +704,7 @@
           "device": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "kind": "TimedOut"
         },
@@ -738,9 +712,7 @@
           "device": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "kind": "Transport"
         },
@@ -748,9 +720,7 @@
           "device": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "kind": "Protocol"
         },
@@ -758,9 +728,7 @@
           "device": {
             "label": null,
             "nameKind": "unnamed",
-            "shortKey": "key abab abab",
-            "key": "abababababababababababababababababababababababababababababababab",
-            "keyName": "abababababababababab"
+            "key": "abababababababababababababababababababababababababababababababab"
           },
           "kind": "PeerRefused"
         }
@@ -808,9 +776,7 @@
           "ref": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
           "route": "direct",
@@ -903,9 +869,7 @@
           "ref": {
             "label": "Robin Laptop",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "not reached yet",
           "route": "unknown",
@@ -915,9 +879,7 @@
           "ref": {
             "label": "Robin Laptop",
             "nameKind": "verified",
-            "shortKey": "key abab abab",
-            "key": "abababababababababababababababababababababababababababababababab",
-            "keyName": "abababababababababab"
+            "key": "abababababababababababababababababababababababababababababababab"
           },
           "state": "online",
           "route": "direct over eth0",
@@ -996,9 +958,7 @@
           "ref": {
             "label": "Robin Laptop",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "offline",
           "route": "lan",
@@ -1012,9 +972,7 @@
           "ref": {
             "label": "Robin Laptop",
             "nameKind": "verified",
-            "shortKey": "key abab abab",
-            "key": "abababababababababababababababababababababababababababababababab",
-            "keyName": "abababababababababab"
+            "key": "abababababababababababababababababababababababababababababababab"
           },
           "state": "online",
           "route": "direct over eth0",
@@ -1068,9 +1026,7 @@
           "ref": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "connecting",
           "route": "direct",
@@ -1127,9 +1083,7 @@
           "ref": {
             "label": "Pixel",
             "nameKind": "verified",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
           "route": "direct",
@@ -1187,13 +1141,387 @@
           "ref": {
             "label": null,
             "nameKind": "unnamed",
-            "shortKey": "key 0001 0203",
-            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-            "keyName": "00010203040506070809"
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
           },
           "state": "online",
           "route": "direct",
           "rttMs": 3,
+          "membership": {
+            "by": "owner"
+          },
+          "lockdown": false
+        }
+      ],
+      "asks": {
+        "pending": 0
+      },
+      "outcomes": []
+    }
+  },
+  {
+    "name": "absent_with_history_stays_not_reached",
+    "now": 1000,
+    "snapshot": {
+      "devices": [
+        {
+          "device_ref": {
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "short_key": "key 0001 0203",
+            "key_name": "00010203040506070809",
+            "display": {
+              "text": "Pixel",
+              "kind": "verified"
+            }
+          },
+          "link": "Absent",
+          "route": {
+            "relayed": false,
+            "on_link": false,
+            "interface": null,
+            "readable": false
+          },
+          "last_seen": 900,
+          "owner_enrolled": true,
+          "lockdown": false
+        }
+      ],
+      "asks": [],
+      "outcomes": []
+    },
+    "expected": {
+      "v": 1,
+      "devices": [
+        {
+          "ref": {
+            "label": "Pixel",
+            "nameKind": "verified",
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+          },
+          "state": "not reached yet",
+          "route": "unknown",
+          "lastSeen": 900,
+          "membership": {
+            "by": "owner"
+          },
+          "lockdown": false
+        }
+      ],
+      "asks": {
+        "pending": 0
+      },
+      "outcomes": []
+    }
+  },
+  {
+    "name": "short_key_collision_pair_stays_two_unnamed_devices",
+    "now": 1000,
+    "snapshot": {
+      "devices": [
+        {
+          "device_ref": {
+            "key": "0102030405060708aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "short_key": "key 0102 0304",
+            "key_name": "0102030405060708aaaa",
+            "display": {
+              "text": null,
+              "kind": "unnamed"
+            }
+          },
+          "link": {
+            "Up": {
+              "rtt_ms": 5
+            }
+          },
+          "route": {
+            "relayed": false,
+            "on_link": false,
+            "interface": null,
+            "readable": true
+          },
+          "last_seen": null,
+          "owner_enrolled": true,
+          "lockdown": false
+        },
+        {
+          "device_ref": {
+            "key": "0102030405060708bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "short_key": "key 0102 0304",
+            "key_name": "0102030405060708aaaa",
+            "display": {
+              "text": null,
+              "kind": "unnamed"
+            }
+          },
+          "link": "Down",
+          "route": {
+            "relayed": false,
+            "on_link": false,
+            "interface": null,
+            "readable": true
+          },
+          "last_seen": null,
+          "owner_enrolled": true,
+          "lockdown": false
+        }
+      ],
+      "asks": [],
+      "outcomes": []
+    },
+    "expected": {
+      "v": 1,
+      "devices": [
+        {
+          "ref": {
+            "label": null,
+            "nameKind": "unnamed",
+            "key": "0102030405060708aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "state": "online",
+          "route": "direct",
+          "rttMs": 5,
+          "membership": {
+            "by": "owner"
+          },
+          "lockdown": false
+        },
+        {
+          "ref": {
+            "label": null,
+            "nameKind": "unnamed",
+            "key": "0102030405060708bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "state": "offline",
+          "route": "direct",
+          "membership": {
+            "by": "owner"
+          },
+          "lockdown": false
+        }
+      ],
+      "asks": {
+        "pending": 0
+      },
+      "outcomes": []
+    }
+  },
+  {
+    "name": "outcome_on_known_unnamed_device",
+    "now": 0,
+    "snapshot": {
+      "devices": [
+        {
+          "device_ref": {
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "short_key": "key 0001 0203",
+            "key_name": "00010203040506070809",
+            "display": {
+              "text": null,
+              "kind": "unnamed"
+            }
+          },
+          "link": {
+            "Up": {
+              "rtt_ms": 4
+            }
+          },
+          "route": {
+            "relayed": false,
+            "on_link": false,
+            "interface": null,
+            "readable": true
+          },
+          "last_seen": null,
+          "owner_enrolled": true,
+          "lockdown": false
+        }
+      ],
+      "asks": [],
+      "outcomes": [
+        {
+          "device_ref": {
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "short_key": "key 0001 0203",
+            "key_name": "00010203040506070809",
+            "display": {
+              "text": null,
+              "kind": "unnamed"
+            }
+          },
+          "kind": "TimedOut"
+        }
+      ]
+    },
+    "expected": {
+      "v": 1,
+      "devices": [
+        {
+          "ref": {
+            "label": null,
+            "nameKind": "unnamed",
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+          },
+          "state": "online",
+          "route": "direct",
+          "rttMs": 4,
+          "membership": {
+            "by": "owner"
+          },
+          "lockdown": false
+        }
+      ],
+      "asks": {
+        "pending": 0
+      },
+      "outcomes": [
+        {
+          "device": {
+            "label": null,
+            "nameKind": "unnamed",
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+          },
+          "kind": "TimedOut"
+        }
+      ]
+    }
+  },
+  {
+    "name": "duplicate_outcomes_preserved_verbatim",
+    "now": 0,
+    "snapshot": {
+      "devices": [
+        {
+          "device_ref": {
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "short_key": "key 0001 0203",
+            "key_name": "00010203040506070809",
+            "display": {
+              "text": "Pixel",
+              "kind": "verified"
+            }
+          },
+          "link": "Down",
+          "route": {
+            "relayed": false,
+            "on_link": false,
+            "interface": null,
+            "readable": false
+          },
+          "last_seen": null,
+          "owner_enrolled": false,
+          "lockdown": false
+        }
+      ],
+      "asks": [],
+      "outcomes": [
+        {
+          "device_ref": {
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "short_key": "key 0001 0203",
+            "key_name": "00010203040506070809",
+            "display": {
+              "text": "Pixel",
+              "kind": "verified"
+            }
+          },
+          "kind": "PeerRefused"
+        },
+        {
+          "device_ref": {
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "short_key": "key 0001 0203",
+            "key_name": "00010203040506070809",
+            "display": {
+              "text": "Pixel",
+              "kind": "verified"
+            }
+          },
+          "kind": "PeerRefused"
+        }
+      ]
+    },
+    "expected": {
+      "v": 1,
+      "devices": [
+        {
+          "ref": {
+            "label": "Pixel",
+            "nameKind": "verified",
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+          },
+          "state": "offline",
+          "route": "unknown",
+          "lockdown": false
+        }
+      ],
+      "asks": {
+        "pending": 0
+      },
+      "outcomes": [
+        {
+          "device": {
+            "label": "Pixel",
+            "nameKind": "verified",
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+          },
+          "kind": "PeerRefused"
+        },
+        {
+          "device": {
+            "label": "Pixel",
+            "nameKind": "verified",
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+          },
+          "kind": "PeerRefused"
+        }
+      ]
+    }
+  },
+  {
+    "name": "unreadable_relayed_route_is_unknown",
+    "now": 1000,
+    "snapshot": {
+      "devices": [
+        {
+          "device_ref": {
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "short_key": "key 0001 0203",
+            "key_name": "00010203040506070809",
+            "display": {
+              "text": "Pixel",
+              "kind": "verified"
+            }
+          },
+          "link": {
+            "Up": {
+              "rtt_ms": 4
+            }
+          },
+          "route": {
+            "relayed": true,
+            "on_link": true,
+            "interface": "eth0",
+            "readable": false
+          },
+          "last_seen": null,
+          "owner_enrolled": true,
+          "lockdown": false
+        }
+      ],
+      "asks": [],
+      "outcomes": []
+    },
+    "expected": {
+      "v": 1,
+      "devices": [
+        {
+          "ref": {
+            "label": "Pixel",
+            "nameKind": "verified",
+            "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+          },
+          "state": "online",
+          "route": "unknown",
+          "rttMs": 4,
           "membership": {
             "by": "owner"
           },

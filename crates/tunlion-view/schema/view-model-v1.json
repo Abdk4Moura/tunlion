@@ -45,20 +45,17 @@
       }
     },
     "DeviceRefView": {
-      "description": "A device reference as every surface renders it: the resolved label (or none, for `Unnamed`), the short key as a labelled field for the number-match check (never a display name), the full key, and the addressing key name.",
+      "description": "A device reference as every surface renders it: the resolved label (or none, for `Unnamed`) and the full key as machine identity only. Addressing aliases (short key, key name) are resolver-internal and never published, so no surface can mistake one for a display name.",
       "type": "object",
       "required": [
         "key",
-        "keyName",
-        "nameKind",
-        "shortKey"
+        "nameKind"
       ],
       "properties": {
         "key": {
-          "type": "string"
-        },
-        "keyName": {
-          "type": "string"
+          "description": "Machine identity only: never rendered by a surface. The resolver's addressing forms (short key, key name) stay internal to resolution and are not published.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         },
         "label": {
           "type": [
@@ -68,9 +65,6 @@
         },
         "nameKind": {
           "$ref": "#/definitions/NameKind"
-        },
-        "shortKey": {
-          "type": "string"
         }
       }
     },
@@ -96,10 +90,7 @@
       ],
       "properties": {
         "lastSeen": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": "integer",
           "format": "uint64",
           "minimum": 0.0
         },
@@ -107,14 +98,7 @@
           "type": "boolean"
         },
         "membership": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/MembershipView"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/definitions/MembershipView"
         },
         "ref": {
           "$ref": "#/definitions/DeviceRefView"
@@ -137,10 +121,7 @@
           ]
         },
         "rttMs": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": "integer",
           "format": "uint64",
           "minimum": 0.0
         },

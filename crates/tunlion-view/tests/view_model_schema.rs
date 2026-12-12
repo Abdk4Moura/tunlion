@@ -86,11 +86,6 @@ fn mutations_the_schema_must_reject() {
             m["devices"][0]["ref"]["key"] = json!("xyz");
             m
         }),
-        ("short non-hex keyName", {
-            let mut m = base.clone();
-            m["devices"][0]["ref"]["keyName"] = json!("xyz");
-            m
-        }),
     ];
     for (name, mutant) in &mutations {
         assert!(
@@ -117,7 +112,6 @@ fn has_hex_run_at_least(s: &str, n: usize) -> bool {
 
 /// No string field except a device reference's own `key` may carry a
 /// run of 16 or more hex digits (the no-raw-key-on-a-surface rule).
-/// `keyName` is not exempt.
 #[test]
 fn no_hex_run_outside_ref_key_in_golden_outputs() {
     fn walk(v: &Value, in_ref_key: bool, out: &mut Vec<String>) {

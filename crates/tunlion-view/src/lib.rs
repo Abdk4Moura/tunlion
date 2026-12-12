@@ -327,19 +327,19 @@ impl JsonSchema for Route {
 }
 
 /// A device reference as every surface renders it: the resolved label
-/// (or none, for `Unnamed`), the short key as a labelled field for the
-/// number-match check (never a display name), the full key, and the
-/// addressing key name.
+/// (or none, for `Unnamed`) and the full key as machine identity only.
+/// Addressing aliases (short key, key name) are resolver-internal and
+/// never published, so no surface can mistake one for a display name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DeviceRefView {
     pub label: Option<String>,
     #[serde(rename = "nameKind")]
     pub name_kind: NameKind,
-    #[serde(rename = "shortKey")]
-    pub short_key: String,
+    /// Machine identity only: never rendered by a surface. The
+    /// resolver's addressing forms (short key, key name) stay internal
+    /// to resolution and are not published.
+    #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
     pub key: String,
-    #[serde(rename = "keyName")]
-    pub key_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -353,6 +353,18 @@ pub struct MembershipView {
     pub by: MembershipBy,
 }
 
+/// Schema for a present optional u64: the producer omits absent
+/// optionals, so an explicit null is invalid, not a spelling of absent.
+fn schema_u64_present(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    gen.subschema_for::<u64>()
+}
+
+fn schema_membership_present(
+    gen: &mut schemars::gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    gen.subschema_for::<MembershipView>()
+}
+
 /// One device row of the published model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DeviceView {
@@ -360,11 +372,14 @@ pub struct DeviceView {
     pub device_ref: DeviceRefView,
     pub state: DeviceState,
     pub route: Route,
-    #[serde(rename = "rttMs", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "rttMs", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "schema_u64_present")]
     pub rtt_ms: Option<u64>,
-    #[serde(rename = "lastSeen", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "lastSeen", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "schema_u64_present")]
     pub last_seen: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "schema_membership_present")]
     pub membership: Option<MembershipView>,
     pub lockdown: bool,
 }
@@ -452,13 +467,7 @@ fn ref_view(input: &DeviceRefInput) -> DeviceRefView {
     } else {
         (None, NameKind::Unnamed)
     };
-    DeviceRefView {
-        label,
-        name_kind,
-        short_key: input.short_key.clone(),
-        key: hex_of(&input.key),
-        key_name: input.key_name.clone(),
-    }
+    DeviceRefView { label, name_kind, key: hex_of(&input.key) }
 }
 
 fn route_of(facts: &RouteFacts) -> Route {
@@ -693,7 +702,6 @@ mod tests {
         let m = project(&snap(vec![d]), 0);
         assert_eq!(m.devices[0].device_ref.label, None);
         assert_eq!(m.devices[0].device_ref.name_kind, NameKind::Unnamed);
-        assert_eq!(m.devices[0].device_ref.short_key, short);
         // Snapshot decoding: JSON bypasses constructors entirely.
         let hex = hex_of(&k);
         let json = format!(
@@ -704,6 +712,22 @@ mod tests {
         let m = project(&snapshot, 0);
         assert_eq!(m.devices[0].device_ref.label, None);
         assert_eq!(m.devices[0].device_ref.name_kind, NameKind::Unnamed);
+        // Inconsistent name fields cannot bypass either: text with
+        // kind Unnamed, and no text with kind Verified, both render
+        // textless unnamed on rows and on outcomes.
+        for display in [
+            DisplayName { text: Some("Pixel".to_string()), kind: NameKind::Unnamed },
+            DisplayName { text: None, kind: NameKind::Verified },
+        ] {
+            let d = device(k, display, LinkInput::Up { rtt_ms: 1 });
+            let mut s2 = snap(vec![]);
+            s2.outcomes = vec![OutcomeInput { device_ref: d.device_ref.clone(), kind: OutcomeKind::TimedOut }];
+            s2.devices = vec![d];
+            let m = project(&s2, 0);
+            assert_eq!(m.devices[0].device_ref.label, None);
+            assert_eq!(m.outcomes[0].device.label, None);
+            assert_eq!(m.outcomes[0].device.name_kind, NameKind::Unnamed);
+        }
     }
 
     #[test]
@@ -794,7 +818,7 @@ mod tests {
                 // History never promotes: only Up is online.
                 if !matches!(input.link, LinkInput::Up { .. }) { assert_ne!(view.state, DeviceState::Online, "round {round}"); }
                 // Short key is its own field, never the label.
-                assert_ne!(view.device_ref.label.as_deref(), Some(view.device_ref.short_key.as_str()), "round {round}");
+                assert_ne!(view.device_ref.label.as_deref(), Some(input.device_ref.short_key.as_str()), "round {round}");
             }
         }
     }
