@@ -74,6 +74,16 @@ pub(crate) fn access_inputs_for(
     if filament_peerloop::access_store::PersistentAccessStore::has_files(config_dir) {
         return match cache.with_store(config_dir, |ps| {
             let mut local = ps.local_state().clone();
+            // `tunlion set explicit-only on|off` writes the settings file,
+            // and setup only seeded the store from it when none was stored,
+            // so a set made after setup would never reach the gate. An
+            // explicit on/off in settings wins over the stored value here;
+            // unset/auto keeps the store's (the setup-time default).
+            match crate::settings::get_str_at(config_dir, "explicit-only", None).as_deref() {
+                Some("on") => local.explicit_only = Some(true),
+                Some("off") => local.explicit_only = Some(false),
+                _ => {}
+            }
             if local.explicit_only.is_none() && has_local_user_key {
                 local.explicit_only = Some(true);
             }
@@ -260,6 +270,19 @@ mod tests {
         g.refresh(host_owner, (vec![ip(me_ip)], vec![]), &[ip(me_ip)]);
         g.peer_up("mem", "member", vec![ip(mem_ip)], Some(mem));
         assert!(!g.inbound("mem", &tcp_v4(mem_ip, 40000, me_ip, 22)));
+
+        // `set explicit-only off` writes only the settings file; it must win
+        // over the stored default here, or the set is a silent no-op. (The
+        // gate's LAN-rule allow for explicit_only=false is covered in
+        // filament-peerloop's gate tests; this asserts the overlay.)
+        std::fs::write(dir.0.join("config"), "explicit-only off\n").unwrap();
+        let host_off = access_inputs_for(&cache, &dir.0, Some(me), true, 2500);
+        assert_eq!(host_off.local.explicit_only, Some(false));
+
+        // And `set explicit-only on` wins back the same way.
+        std::fs::write(dir.0.join("config"), "explicit-only on\n").unwrap();
+        let host_on = access_inputs_for(&cache, &dir.0, Some(me), true, 2500);
+        assert_eq!(host_on.local.explicit_only, Some(true));
 
         // When a store is present without self_key, the gate fails closed.
         let host_nokey = access_inputs_for(&cache, &dir.0, None, false, 2500);
