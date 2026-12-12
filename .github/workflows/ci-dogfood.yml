@@ -128,11 +128,11 @@ jobs:
           # (shell and files from do-vm's device key). Its membership ends on `down`
           # (the last step) or after 30 minutes unheard by an owner-enrolled
           # member. docs: design-access.md section 9.
-          TUNLION_AUTH_KEY: ${{ secrets.TUNLION_CI_AUTH_KEY }}
+          TUNLION_JOIN_KEY: ${{ secrets.TUNLION_CI_AUTH_KEY }}
           WORKER_MINUTES: ${{ inputs.worker_minutes }}
         run: |
           set -euo pipefail
-          if [ -z "${TUNLION_AUTH_KEY:-}" ]; then
+          if [ -z "${TUNLION_JOIN_KEY:-}" ]; then
             echo "::error::TUNLION_CI_AUTH_KEY is not set"
             exit 2
           fi
