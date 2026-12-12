@@ -260,20 +260,83 @@ fn phrase_key(store: &Store) -> Option<PublicKey> {
     })
 }
 
-fn open_rooted(dir: &Path) -> Option<PersistentAccessStore> {
+/// The rooted store at `dir`, if one is there: `Ok(None)` when no store
+/// files exist or the store holds no Genesis (genuinely unrooted), and an
+/// error when files exist but the store cannot be opened -- a broken
+/// store is its own failure, never conflated with "no mesh here".
+fn open_rooted(dir: &Path) -> Result<Option<PersistentAccessStore>, CoreError> {
     if !PersistentAccessStore::has_files(dir) {
-        return None;
+        return Ok(None);
     }
-    let ps = PersistentAccessStore::open(dir).ok()?;
+    let ps = PersistentAccessStore::open(dir).map_err(|e| {
+        CoreError::Io(format!("the access store in {} could not be opened: {e:#}", dir.display()))
+    })?;
     let rooted = ps.store().of_kind(Kind::Genesis).next().is_some();
-    rooted.then_some(ps)
+    Ok(rooted.then_some(ps))
+}
+
+/// Offline window (seconds) of the mesh a bootstrapped phone creates: the
+/// production setup default (`cli_def` window_secs, 86_400), never widened
+/// here. A test may assert the persisted value is exactly this.
+const BOOTSTRAP_MESH_WINDOW_SECS: u64 = 86_400;
+
+/// Open (creating if absent) the access store at `dir` and root it in
+/// `user`'s phrase: Genesis + Mesh, plus this phone's Enrol when `me` is
+/// known. Idempotent for the same phrase; refused when the store is
+/// already rooted by a different phrase. Called only from explicit
+/// confirmed identity creation (`Core::commit_identity`): no read path and
+/// no later ceremony creates a root implicitly.
+pub(crate) fn bootstrap_rooted_store(
+    dir: &Path,
+    me: &DeviceKey,
+    confirmed_phrase: &str,
+) -> Result<PersistentAccessStore, CoreError> {
+    // The genesis credential is the owner-proof phrase key (the CLI
+    // setup's derivation), NOT the committed user identity key: the two
+    // derive differently from the same words, and every later phrase
+    // check (chip enrolment included) verifies against the genesis key.
+    let phrase = RecoveryPhrase::parse(confirmed_phrase).map_err(|_| CoreError::PhraseMismatch)?;
+    let phrase_signer = phrase.signing_key();
+    let pk = phrase_signer.public_key();
+    let mut ps = PersistentAccessStore::open(dir).map_err(|e| {
+        CoreError::Io(format!("the access store in {} could not be opened: {e:#}", dir.display()))
+    })?;
+    if let Some((_, s)) = ps.store().of_kind(Kind::Genesis).next() {
+        if let Object::Genesis { cred } = &s.object {
+            if cred.key != pk {
+                return Err(CoreError::Refused(
+                    "this phone already belongs to a different mesh".into(),
+                ));
+            }
+        }
+    }
+    ps.set_root(tunlion_objects::owner_fingerprint(&pk))
+        .map_err(|e| CoreError::Io(format!("could not root the access store: {e:#}")))?;
+    let by_phrase = |o: Object| Signed::sign(o, pk.clone(), |m| phrase_signer.sign(m).to_vec());
+    let mut objects = vec![
+        Object::Genesis {
+            cred: Credential {
+                kind: CredKind::Phrase,
+                key: pk.clone(),
+                label: "recovery-phrase".into(),
+                held_on: None,
+            },
+        },
+        Object::Mesh { window: BOOTSTRAP_MESH_WINDOW_SECS, until: None },
+    ];
+    objects.push(Object::Enrol { device: *me, until: None });
+    for o in objects {
+        ps.insert_signed(&by_phrase(o))
+            .map_err(|e| CoreError::Io(format!("could not record the mesh root: {e}")))?;
+    }
+    Ok(ps)
 }
 
 /// Where the chip key stands here. Read only.
 pub(crate) fn status(dir: &Path) -> Result<OwnerKeyStatus, CoreError> {
     let public = stored_public_key(dir);
     let public_hex = public.map(hex::encode);
-    let (Some(me), Some(ps)) = (self_device(dir), open_rooted(dir)) else {
+    let (Some(me), Some(ps)) = (self_device(dir), open_rooted(dir)?) else {
         return Ok(OwnerKeyStatus { state: OwnerKeyState::NoMesh, public_key: public_hex });
     };
     let held = keys_held_on(ps.store(), &me, &ps);
@@ -323,7 +386,7 @@ pub(crate) fn enrol(
         return Err(CoreError::Usage("the chip key is not a valid compressed P-256 public key".into()));
     }
     let me = self_device(dir).ok_or_else(|| CoreError::Identity("this phone has no device key yet".into()))?;
-    let mut ps = open_rooted(dir)
+    let mut ps = open_rooted(dir)?
         .ok_or_else(|| CoreError::Refused("this phone is not one of your devices yet, so it cannot hold an owner key".into()))?;
     let held = keys_held_on(ps.store(), &me, &ps);
     let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
@@ -340,7 +403,6 @@ pub(crate) fn enrol(
     if phrase_key(ps.store()).as_ref() != Some(&phrase_signer.public_key()) {
         return Err(CoreError::PhraseMismatch);
     }
-
     let object = Object::CredAdd {
         cred: Credential { kind: CredKind::Passkey, key: key.clone(), label: PHONE_CHIP_LABEL.to_string(), held_on: Some(me) },
     };
@@ -453,7 +515,7 @@ pub(crate) fn enrol_device_checked(
     still_valid: &dyn Fn(&PersistentAccessStore) -> Result<(), CoreError>,
 ) -> Result<EnrolReceipt, CoreError> {
     let me = self_device(dir).ok_or_else(|| CoreError::Identity("this phone has no device key yet".into()))?;
-    let mut ps = open_rooted(dir)
+    let mut ps = open_rooted(dir)?
         .ok_or_else(|| CoreError::Refused("this phone is not one of your devices yet".into()))?;
     if *key == me {
         return Err(CoreError::Usage("this phone cannot add itself".into()));
@@ -655,6 +717,199 @@ mod tests {
             CoreError::Refused(_)
         ));
         assert!(second.prompts.lock().unwrap().is_empty(), "refused before any prompt");
+    }
+
+    /// A phone set up by phrase alone (the public Core begin/commit path,
+    /// as Android drives it): device key and committed identity exist,
+    /// and the commit itself roots the phone (Genesis/Mesh/Enrol), so
+    /// owner-key status is eligible (NotSetUp) before any enrolment.
+    fn phrase_committed_phone() -> (tempfile::TempDir, DeviceKey, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let me: DeviceKey = overlay.public_key_bytes().unwrap();
+        let core = crate::Core::open(dir.path()).unwrap();
+        let pending = core.begin_identity().unwrap();
+        let words = pending.phrase();
+        core.commit_identity(pending, &words).unwrap();
+        (dir, me, words)
+    }
+
+    #[test]
+    fn a_phrase_committed_phone_is_rooted_and_enrolled_before_chip_enrolment() {
+        let (dir, me, phrase_words) = phrase_committed_phone();
+        // Eligible BEFORE enrol: rooted by the confirmed commit, at the
+        // production Mesh window, with this device enrolled.
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NotSetUp);
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        let mesh_windows: Vec<u64> = ps
+            .store()
+            .iter()
+            .filter_map(|(_, s)| match s.object {
+                Object::Mesh { window, .. } => Some(window),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mesh_windows, vec![86_400], "production setup window, never widened");
+        assert!(
+            ps.store().iter().any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == me)),
+            "successful setup enrols this device"
+        );
+
+        let chip = SoftChip::new(7);
+        let receipt = enrol(dir.path(), &chip.public(), &phrase_words, &chip).unwrap();
+        assert_eq!(receipt.label, PHONE_CHIP_LABEL);
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::Ready);
+    }
+
+    #[test]
+    fn a_mistyped_confirmation_commits_no_identity_and_no_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let _me: DeviceKey = overlay.public_key_bytes().unwrap();
+        let core = crate::Core::open(dir.path()).unwrap();
+        let pending = core.begin_identity().unwrap();
+        let other = RecoveryPhrase::generate().unwrap();
+        assert_eq!(
+            core.commit_identity(pending, &words(&other)),
+            Err(CoreError::PhraseMismatch)
+        );
+        assert!(!dir.path().join("access").join("objects.log").exists(), "nothing rooted on a mismatch");
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NoMesh);
+        // And enrolment on this genuinely unrooted phone is still refused.
+        let chip = SoftChip::new(7);
+        assert!(matches!(
+            enrol(dir.path(), &chip.public(), &words(&other), &chip).unwrap_err(),
+            CoreError::Refused(_)
+        ));
+        assert!(chip.prompts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_opened_is_an_error_not_an_unrooted_phone() {
+        let (dir, _me, phrase_words) = phrase_committed_phone();
+        // Files present but unreadable as a store: opening must surface as
+        // its own error, never be conflated with "no mesh here".
+        let objects = dir.path().join("access").join("objects.log");
+        std::fs::write(&objects, b"not a tunlion access log at all").unwrap();
+        let chip = SoftChip::new(7);
+        let err = enrol(dir.path(), &chip.public(), &phrase_words, &chip).unwrap_err();
+        assert!(
+            !err.to_string().contains("not one of your devices"),
+            "a broken store is not an unrooted phone: {err}"
+        );
+        assert!(matches!(status(dir.path()), Err(_)), "status reports the open failure, not NoMesh");
+    }
+
+    #[test]
+    fn a_fresh_directory_commits_rooted_without_a_precreated_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!dir.path().join("overlay.ed25519").exists());
+        let core = crate::Core::open(dir.path()).unwrap();
+        let pending = core.begin_identity().unwrap();
+        let words = pending.phrase();
+        core.commit_identity(pending, &words).unwrap();
+        let me = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"))
+            .public_key_bytes()
+            .unwrap();
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NotSetUp);
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert!(
+            ps.store().iter().any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == me)),
+            "the created device key is enrolled by the successful setup"
+        );
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words, &chip).unwrap();
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::Ready);
+    }
+
+    #[test]
+    fn a_foreign_rooted_store_refuses_commit_before_any_identity_write() {
+        // A store already rooted by another phrase (a joined phone's dir):
+        // committing a new identity here must refuse BEFORE writing the
+        // user key, so begin_identity stays usable and nothing is taken over.
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let me: DeviceKey = overlay.public_key_bytes().unwrap();
+        let other = RecoveryPhrase::generate().unwrap();
+        let sk = other.signing_key();
+        let pk = sk.public_key();
+        let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+        {
+            let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
+            ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+            ps.insert_signed(&by_owner(Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "other".into(), held_on: None },
+            }))
+            .unwrap();
+            ps.insert_signed(&by_owner(Object::Enrol { device: me, until: None })).unwrap();
+        }
+        let core = crate::Core::open(dir.path()).unwrap();
+        let pending = core.begin_identity().unwrap();
+        let words = pending.phrase();
+        let err = core.commit_identity(pending, &words).unwrap_err();
+        assert!(matches!(err, CoreError::Refused(_)), "{err}");
+        assert!(!dir.path().join("identity.ed25519").exists(), "no identity was written over a foreign root");
+        assert!(core.begin_identity().is_ok(), "begin is still usable after the refusal");
+    }
+
+    #[test]
+    fn a_rooted_phone_recovers_its_identity_from_the_same_phrase() {
+        // The strand window in reverse: rooted store present, identity
+        // file gone (the persist failure shape). Restoring the same
+        // phrase rewrites the same user key and enrolment proceeds.
+        let (dir, _me, words) = phrase_committed_phone();
+        std::fs::remove_file(dir.path().join("identity.ed25519")).unwrap();
+        let core = crate::Core::open(dir.path()).unwrap();
+        core.restore_identity(&words).unwrap();
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NotSetUp);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words, &chip).unwrap();
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::Ready);
+    }
+
+    #[test]
+    fn a_stale_pending_loses_without_writing_a_second_root() {
+        // Two begins race; the first commit wins. The stale second commit
+        // must refuse at the locked preflight (user key already present)
+        // BEFORE any bootstrap write: exactly one Genesis, the winner's.
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let _me: DeviceKey = overlay.public_key_bytes().unwrap();
+        let core = crate::Core::open(dir.path()).unwrap();
+        let first = core.begin_identity().unwrap();
+        let first_words = first.phrase();
+        let second = core.begin_identity().unwrap();
+        let second_words = second.phrase();
+        core.commit_identity(first, &first_words).unwrap();
+        assert!(core.commit_identity(second, &second_words).is_err(), "stale pending must refuse");
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        let genesis: Vec<_> = ps.store().of_kind(Kind::Genesis).collect();
+        assert_eq!(genesis.len(), 1, "no second root was written");
+        let winner = RecoveryPhrase::parse(&first_words).unwrap();
+        let (_, s) = genesis[0];
+        assert_eq!(s.signer, winner.signing_key().public_key());
+    }
+
+    #[test]
+    fn a_joined_certificate_refuses_commit_before_any_root_write() {
+        // Joined state (a device certificate) with no user key and no
+        // access root: commit refuses at the locked preflight and writes
+        // no Genesis -- the bootstrap cannot take over a joined device.
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let me: DeviceKey = overlay.public_key_bytes().unwrap();
+        let store = filament_peerloop::recv::store::DeviceStore::open(dir.path());
+        let other = filament_id::UserKey::from_seed(&[7u8; 32]).unwrap();
+        let cert = filament_id::DeviceCert::certify(&other, me, filament_id::now_secs(), 3600).unwrap();
+        store
+            .write_local_device_cert_record(&serde_json::json!({ "name": "phone", "cert": cert.to_json() }))
+            .unwrap();
+        let core = crate::Core::open(dir.path()).unwrap();
+        let pending = core.begin_identity().unwrap();
+        let words = pending.phrase();
+        assert!(core.commit_identity(pending, &words).is_err());
+        assert!(!dir.path().join("access").join("objects.log").exists(), "no root was written over joined state");
+        assert!(!dir.path().join("identity.ed25519").exists());
     }
 
     #[test]
