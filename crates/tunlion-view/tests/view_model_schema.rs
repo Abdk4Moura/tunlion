@@ -51,14 +51,19 @@ fn mutations_the_schema_must_reject() {
             m["devices"][0]["state"] = json!("garbage");
             m
         }),
-        ("empty direct-over interface", {
+        ("garbage route kind", {
             let mut m = base.clone();
-            m["devices"][0]["route"] = json!("direct over ");
+            m["devices"][0]["route"] = json!({"kind": "wifi"});
             m
         }),
-        ("garbage route word", {
+        ("whitespace route interface", {
             let mut m = base.clone();
-            m["devices"][0]["route"] = json!("wifi");
+            m["devices"][0]["route"] = json!({"kind": "direct", "interface": " "});
+            m
+        }),
+        ("prose not-reached state", {
+            let mut m = base.clone();
+            m["devices"][0]["state"] = json!("not reached yet");
             m
         }),
         ("future version", {
@@ -84,6 +89,11 @@ fn mutations_the_schema_must_reject() {
         ("short non-hex key", {
             let mut m = base.clone();
             m["devices"][0]["ref"]["key"] = json!("xyz");
+            m
+        }),
+        ("missing ref label", {
+            let mut m = base.clone();
+            m["devices"][0]["ref"].as_object_mut().expect("ref object").remove("label");
             m
         }),
     ];
