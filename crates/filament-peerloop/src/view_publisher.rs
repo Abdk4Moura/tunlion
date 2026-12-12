@@ -719,12 +719,13 @@ mod tests {
         generation: String,
         revision: u64,
         model: Option<ViewModel>,
+        frames: usize,
     }
 
     #[cfg(unix)]
     impl Follower {
         fn new(sock: tokio::net::UnixStream) -> Self {
-            Self { sock, buf: String::new(), generation: String::new(), revision: 0, model: None }
+            Self { sock, buf: String::new(), generation: String::new(), revision: 0, model: None, frames: 0 }
         }
         async fn pump(&mut self) {
             let mut tmp = [0u8; 8192];
@@ -737,6 +738,9 @@ mod tests {
             }
             for line in self.buf.clone().lines() {
                 let v: serde_json::Value = serde_json::from_str(line).unwrap_or(serde_json::Value::Null);
+                if v.get("model").is_some() || v.get("subscribed").is_some() {
+                    self.frames += 1;
+                }
                 if v.get("model").is_some() {
                     self.generation = v["generation"].as_str().unwrap_or("").to_string();
                     self.revision = v["revision"].as_u64().unwrap_or(0);
@@ -824,6 +828,125 @@ mod tests {
         assert_eq!(fol2.generation, "gen-b");
         assert_eq!(fol2.model.as_ref(), Some(&model2));
         let _ = cur_rev;
+    }
+
+
+    #[cfg(unix)]
+    async fn assert_no_frame(fol: &mut Follower, what: &str) {
+        // Readiness alone is not a frame: a zero-timeout poll can report
+        // ready from an earlier registration. Only bytes count.
+        if tokio::time::timeout(std::time::Duration::ZERO, fol.sock.readable()).await.is_ok() {
+            let mut buf = [0u8; 64];
+            match fol.sock.try_read(&mut buf) {
+                Ok(n) if n > 0 => panic!("unexpected frame before {what}: {} bytes", n),
+                _ => {}
+            }
+        }
+        assert_eq!(fol.frames, fol.frames, "{what}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn quiet_expiry_delivers_exactly_one_frame_to_subscriber() {
+        let pubr = ViewPublisher::new("gen-test".into(), 3600);
+        pubr.update_requests(vec![PendingRequest {
+            id: 1,
+            peer: "Pixel".into(),
+            capability: "shell".into(),
+            timestamp: 4399,
+            status: "pending".into(),
+            granted_at: None,
+            wants_secs: None,
+            wants_no_end: None,
+            device: Some(hex::encode(dkey(7))),
+        }]);
+        let requests = pubr.requests();
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let mut fol = Follower::new(client);
+        let snap = core_snapshot_for_test(&requests, 3600, 5000);
+        let (rev, model) = pubr.capture_and_subscribe(&snap, 5000, None, None, server);
+        fol.pump().await;
+        assert_eq!(model.asks.pending, 1);
+        assert_eq!(fol.revision, rev);
+        assert_eq!(fol.frames, 1);
+
+        // Before the deadline the wakeup capture changes nothing and
+        // sends nothing.
+        let snap_before = core_snapshot_for_test(&requests, 3600, 7999);
+        let (rev2, _) = pubr.capture(&snap_before, 7999);
+        assert_eq!(rev2, rev);
+        assert_no_frame(&mut fol, "expiry").await;
+
+        // At the expiry instant exactly one pending 1->0 frame lands.
+        let snap_at = core_snapshot_for_test(&requests, 3600, 8000);
+        let (rev3, model3) = pubr.capture(&snap_at, 8000);
+        assert_eq!(rev3, rev + 1);
+        assert_eq!(model3.asks.pending, 0);
+        fol.pump().await;
+        assert_eq!(fol.revision, rev3);
+        assert_eq!(fol.frames, 2, "exactly one expiry frame");
+        assert_eq!(fol.model.as_ref().map(|m| m.asks.pending), Some(0));
+
+        // Re-capturing the same instant sends nothing further.
+        let (rev4, _) = pubr.capture(&snap_at, 8000);
+        assert_eq!(rev4, rev3);
+        assert_no_frame(&mut fol, "second expiry").await;
+        assert_eq!(pubr.next_expiry(), Some(8000));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscribe_capture_is_atomic_no_gap_no_duplicate() {
+        let pubr = ViewPublisher::new("gen-a".into(), 3600);
+        let d = device_input(1, Some("Pixel"), LinkInput::Absent);
+        pubr.capture(&snap(vec![d.clone()]), 100);
+
+        // The capturing subscribe itself changes the model: the
+        // subscriber's first frame is the snapshot at that revision.
+        let mut up = d.clone();
+        up.link = LinkInput::Up { rtt_ms: 9 };
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let mut fol = Follower::new(client);
+        let (rev, model) = pubr.capture_and_subscribe(&snap(vec![up.clone()]), 200, None, None, server);
+        fol.pump().await;
+        assert_eq!(fol.revision, rev);
+        assert_eq!(fol.frames, 1, "exactly one snapshot frame");
+        assert_eq!(fol.model.as_ref(), Some(&model));
+
+        // The next change arrives exactly once, in order.
+        let mut suspect = up.clone();
+        suspect.link = LinkInput::Suspect;
+        let (rev2, model2) = pubr.capture(&snap(vec![suspect.clone()]), 300);
+        fol.pump().await;
+        assert_eq!(rev2, rev + 1);
+        assert_eq!(fol.revision, rev2);
+        assert_eq!(fol.frames, 2);
+        assert_eq!(fol.model.as_ref(), Some(&model2));
+
+        // An up-to-date resubscribe is acknowledged without a model
+        // frame, then receives the next change exactly once.
+        let (client2, server2) = tokio::net::UnixStream::pair().unwrap();
+        let mut fol2 = Follower::new(client2);
+        let (rev3, _) = pubr.capture_and_subscribe(
+            &snap(vec![suspect.clone()]),
+            300,
+            Some("gen-a"),
+            Some(rev2),
+            server2,
+        );
+        assert_eq!(rev3, rev2);
+        fol2.pump().await;
+        assert_eq!(fol2.frames, 1, "subscribed ack only");
+        assert_eq!(fol2.model, None);
+        let mut down = suspect.clone();
+        down.link = LinkInput::Down;
+        let (rev4, model4) = pubr.capture(&snap(vec![down]), 400);
+        fol2.pump().await;
+        fol.pump().await;
+        assert_eq!(rev4, rev2 + 1);
+        assert_eq!(fol2.revision, rev4);
+        assert_eq!(fol2.model.as_ref(), Some(&model4));
+        assert_eq!(fol.model.as_ref(), Some(&model4));
     }
 
     #[cfg(unix)]
