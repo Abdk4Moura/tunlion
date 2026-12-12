@@ -37,7 +37,7 @@ on:
   workflow_dispatch: {}
 
 concurrency:
-  group: cap-ci-${{ github.ref }}
+  group: cap-ci-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 env:
