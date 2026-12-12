@@ -88,11 +88,11 @@ async fn connected_pair() -> (
             async { acc_ep.accept().await.expect("accept").await.expect("handshake") },
         );
         let (dial_auth, acc_auth) = tokio::join!(
-            authenticate(&conn, &tkey, true),
-            authenticate(&incoming, &tkey, false),
+            authenticate(&conn, &tkey, true, [1u8; 32]),
+            authenticate(&incoming, &tkey, false, [2u8; 32]),
         );
-        let (send_d, recv_d) = dial_auth.expect("dialer auth");
-        let (send_a, recv_a) = acc_auth.expect("acceptor auth");
+        let (send_d, recv_d, _far_d) = dial_auth.expect("dialer auth");
+        let (send_a, recv_a, _far_a) = acc_auth.expect("acceptor auth");
         ((conn, send_d, recv_d), (incoming, send_a, recv_a))
     };
     // A STALL MUST FAIL LOUDLY: a bounded wait turns a deadlock into a named
@@ -100,6 +100,35 @@ async fn connected_pair() -> (
     tokio::time::timeout(std::time::Duration::from_secs(20), exchange)
         .await
         .expect("connected_pair: the QUIC handshake/authenticate exchange did not                      complete within 20s (it must FAIL here, never hang the job)")
+}
+
+/// A dial to this process's own listener authenticates perfectly (the pair
+/// secret is symmetric and both ends hold it): only the instance nonce
+/// tells the far end is us. Both ends refuse when the far nonce is ours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticate_refuses_a_link_whose_far_instance_is_ours() {
+    let exchange = async {
+        let (dial_ep, _) = bind_endpoint().expect("dialer endpoint");
+        let (acc_ep, acc_port) = bind_endpoint().expect("acceptor endpoint");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], acc_port));
+        let dialing = dial_ep.connect(addr, "filament-direct").expect("connect");
+        let tkey = transport_key("t2-secret");
+        let (conn, incoming) = tokio::join!(
+            async { dialing.await.expect("dial handshake") },
+            async { acc_ep.accept().await.expect("accept").await.expect("handshake") },
+        );
+        let ours = crate::instance_nonce();
+        let (dial_auth, acc_auth) = tokio::join!(
+            authenticate(&conn, &tkey, true, ours),
+            authenticate(&incoming, &tkey, false, ours),
+        );
+        (dial_auth, acc_auth)
+    };
+    let (dial_auth, acc_auth) = tokio::time::timeout(std::time::Duration::from_secs(20), exchange)
+        .await
+        .expect("the self-dial exchange completes (bounded) in 20s");
+    assert!(dial_auth.is_err(), "the dialer refuses its own instance");
+    assert!(acc_auth.is_err(), "the acceptor refuses its own instance");
 }
 
 /// Poll a predicate for a bounded time, so a test states HOW LONG it is
@@ -126,7 +155,7 @@ async fn a_peer_that_stops_reading_cannot_wedge_control_sends() {
         let ((conn_d, send_d, recv_d), (_conn_a, _send_a, _recv_a)) = connected_pair().await;
         // The peer side never reads `_recv_a`: alive, connected, not draining.
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None, None);
         let writer = ours.clone();
         let flood = tokio::spawn(async move {
             let chunk = vec![7u8; 60 * 1024];
@@ -171,7 +200,7 @@ async fn a_peer_that_stops_reading_cannot_park_send_frame() {
         let ((conn_d, send_d, recv_d), (_conn_a, _send_a, _recv_a)) = connected_pair().await;
         // The peer side never reads `_recv_a`: alive, connected, not draining.
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None, None);
         let chunk = vec![7u8; 60 * 1024];
         let mut stalled = None;
         for i in 0..2000u64 {
@@ -217,7 +246,7 @@ async fn a_slow_but_progressing_reader_keeps_the_link() {
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
         let ((conn_d, send_d, recv_d), (_conn_a, _send_a, recv_a)) = connected_pair().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None, None);
         let total = FRAMES as usize * (5 + 4 + 8 + FRAME);
         let reader = tokio::spawn(async move {
             let mut recv = recv_a;
@@ -293,7 +322,7 @@ async fn a_contended_send_lock_fails_the_write_but_keeps_the_link() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let ((conn_d, send_d, recv_d), (_conn_a, _send_a, _recv_a)) = connected_pair().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None, None);
         let dt = ours
             .as_any()
             .downcast_ref::<DirectTransport>()
@@ -347,11 +376,11 @@ async fn direct_ready_is_queued_before_a_frame_the_peer_already_sent() {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
         let peer = make_transport(
-            "us".to_string(), conn_d, send_d, recv_d, peer_tx, false, None, true, None,
+            "us".to_string(), conn_d, send_d, recv_d, peer_tx, false, None, true, None, None,
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ours = make_transport_unread(
-            "peer".to_string(), conn_a, send_a, recv_a, tx.clone(), true, None, true, None,
+            "peer".to_string(), conn_a, send_a, recv_a, tx.clone(), true, None, true, None, None,
         );
         peer.send_control(&serde_json::json!({ "type": "identity-auth-key-enroll-request" }))
             .await
@@ -392,9 +421,9 @@ async fn worker_ready_precedes_actual_sourced_chunk() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
-        let peer = make_transport("us".into(), conn_d, send_d, recv_d, peer_tx, false, None, false, None);
+        let peer = make_transport("us".into(), conn_d, send_d, recv_d, peer_tx, false, None, false, None, None);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let worker = make_transport_unread("peer".into(), conn_a, send_a, recv_a, tx.clone(), true, None, false, None);
+        let worker = make_transport_unread("peer".into(), conn_a, send_a, recv_a, tx.clone(), true, None, false, None, None);
         let source = worker.transport().source_id().unwrap();
         let primary = SourceId::next();
         peer.send_frame(42, 17, b"payload").await.unwrap();
@@ -421,11 +450,11 @@ async fn an_unannounced_link_still_reads_when_dropped() {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
         let peer = make_transport(
-            "us".to_string(), conn_d, send_d, recv_d, peer_tx, false, None, true, None,
+            "us".to_string(), conn_d, send_d, recv_d, peer_tx, false, None, true, None, None,
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ours = make_transport_unread(
-            "peer".to_string(), conn_a, send_a, recv_a, tx, true, None, true, None,
+            "peer".to_string(), conn_a, send_a, recv_a, tx, true, None, true, None, None,
         );
         let t = ours.transport().clone();
         let source = t.source_id().expect("source id");
@@ -475,6 +504,7 @@ async fn primary_link_reports_dead_when_the_peer_ends_its_send_half() {
             None,
             true, // PRIMARY: its inbound path is the link's inbound path
             None,
+            None,
         );
         assert!(!primary.is_dead(), "a fresh link is alive");
         // The peer cleanly ends its send half, exactly as a dropped or
@@ -513,6 +543,7 @@ async fn worker_stream_is_not_killed_by_its_peers_send_half_ending() {
             false,
             None,
             false, // WORKER: ending a one-shot stream is normal
+            None,
             None,
         );
         let _ = send_a.finish();

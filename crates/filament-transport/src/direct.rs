@@ -416,7 +416,7 @@ pub async fn serve_tun_listen(bind: SocketAddr, secret: &[u8; 32]) -> Result<qui
                 tokio::spawn(async move {
                     let ok = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                         let conn = incoming.await.map_err(|e| handshake_error(e, "serve-tun accept handshake"))?;
-                        authenticate(&conn, &secret, false).await?;
+                        authenticate(&conn, &secret, false, crate::instance_nonce()).await?;
                         Ok::<_, anyhow::Error>(conn)
                     })
                     .await;
@@ -439,7 +439,7 @@ pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<qu
     for _ in 0..8 {
         let attempt = async {
             let conn = ep.connect(peer, "filament-direct")?.await.map_err(|e| handshake_error(e, "serve-tun dial handshake"))?;
-            authenticate(&conn, secret, true).await?;
+            authenticate(&conn, secret, true, crate::instance_nonce()).await?;
             Ok::<_, anyhow::Error>(conn)
         };
         match attempt.await {
@@ -583,6 +583,9 @@ pub struct DirectTransport {
     /// (early transports freeze) and then the prober's DIRECT standby (a late
     /// transport) actually carries data.
     born_ms: u64,
+    /// The far end's instance nonce from `authenticate`; None when the
+    /// transport was built without an authenticate exchange (tests).
+    far_instance_nonce: Option<[u8; 32]>,
     /// `now_ms` at which the reader saw the network lose this path (idle
     /// timeout, reset, read error), or 0 while it has not. A close either end
     /// chose never sets it. See `Transport::path_life`.
@@ -1031,6 +1034,10 @@ impl Transport for DirectTransport {
         self.answerer
     }
 
+    fn far_instance_nonce(&self) -> Option<[u8; 32]> {
+        self.far_instance_nonce
+    }
+
     fn idle_ms(&self) -> u64 {
         if self.is_dead() {
             return u64::MAX;
@@ -1435,8 +1442,9 @@ pub fn make_transport(
     ep: Option<quinn::Endpoint>,
     primary: bool,
     attempt: Option<AttemptId>,
+    far_nonce: Option<[u8; 32]>,
 ) -> Arc<dyn Transport> {
-    let mut unread = make_transport_unread(peer_id, conn, send, recv, tx, answerer, ep, primary, attempt);
+    let mut unread = make_transport_unread(peer_id, conn, send, recv, tx, answerer, ep, primary, attempt, far_nonce);
     if let Some(reader) = unread.take_reader() {
         tokio::spawn(reader);
     }
@@ -1455,6 +1463,7 @@ pub fn make_transport_unread(
     ep: Option<quinn::Endpoint>,
     primary: bool,
     attempt: Option<AttemptId>,
+    far_nonce: Option<[u8; 32]>,
 ) -> UnreadTransport {
     let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
     let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1494,6 +1503,7 @@ pub fn make_transport_unread(
         #[cfg(feature = "test-hooks")]
         frozen: std::sync::atomic::AtomicBool::new(false),
         born_ms,
+        far_instance_nonce: far_nonce,
         lost_at_ms,
     });
     let reader: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> =
@@ -1518,7 +1528,7 @@ pub fn spawn_mesh_accept(
                 match conn.accept_bi().await {
                     Ok((send, recv)) => {
                         let conn2 = conn.clone();
-                        let worker = make_transport_unread(pid.clone(), conn2, send, recv, tx.clone(), true, None, false, None);
+                        let worker = make_transport_unread(pid.clone(), conn2, send, recv, tx.clone(), true, None, false, None, None);
                         announce_workers(vec![worker], &tx, pid.clone(), primary_source);
                     }
                     Err(_) => return,
@@ -1562,10 +1572,10 @@ pub async fn dial_workers(
                 let connecting =
                     ep.connect(peer, "filament-direct").context("worker connect")?;
                 let conn = connecting.await.map_err(|e| handshake_error(e, "worker dial handshake"))?;
-                let (s, r) = authenticate(&conn, &tkey, true).await?;
+                let (s, r, far_nonce) = authenticate(&conn, &tkey, true, crate::instance_nonce()).await?;
                 // Pass the endpoint to make_transport so its lifetime is
                 // bound to the DirectTransport (no detached keepalive task).
-                Ok::<_, anyhow::Error>((conn, s, r, ep))
+                Ok::<_, anyhow::Error>((conn, s, r, ep, far_nonce))
             })
         })
         .collect();
@@ -1574,9 +1584,9 @@ pub async fn dial_workers(
         tokio::select! {
             result = futs.next() => {
                 match result {
-                    Some(Ok((conn, send, recv, ep))) => {
+                    Some(Ok((conn, send, recv, ep, far_nonce))) => {
                         workers.push(make_transport_unread(
-                            peer_id.clone(), conn, send, recv, tx.clone(), false, Some(ep), false, None,
+                            peer_id.clone(), conn, send, recv, tx.clone(), false, Some(ep), false, None, Some(far_nonce),
                         ));
                         if workers.len() >= count { break; }
                     }
@@ -1621,10 +1631,10 @@ pub async fn accept_workers(
                 match ep.accept().await {
                     Some(incoming) => {
                         let conn = incoming.await.map_err(|e| handshake_error(e, "worker accept handshake"))?;
-                        let (s, r) = authenticate(&conn, &tkey, false).await?;
+                        let (s, r, far_nonce) = authenticate(&conn, &tkey, false, crate::instance_nonce()).await?;
                         // Pass the endpoint to make_transport so its lifetime
                         // is bound to the DirectTransport.
-                        Ok::<_, anyhow::Error>((conn, s, r, ep))
+                        Ok::<_, anyhow::Error>((conn, s, r, ep, far_nonce))
                     }
                     None => bail!("worker endpoint closed before connection arrived"),
                 }
@@ -1636,9 +1646,9 @@ pub async fn accept_workers(
         tokio::select! {
             result = futs.next() => {
                 match result {
-                    Some(Ok((conn, send, recv, ep))) => {
+                    Some(Ok((conn, send, recv, ep, far_nonce))) => {
                         workers.push(make_transport_unread(
-                            peer_id.clone(), conn, send, recv, tx.clone(), true, Some(ep), false, None,
+                            peer_id.clone(), conn, send, recv, tx.clone(), true, Some(ep), false, None, Some(far_nonce),
                         ));
                         if workers.len() >= count { break; }
                     }
@@ -1929,8 +1939,8 @@ pub async fn race_connect_answered(
         tkey: [u8; 32],
         is_dialer: bool,
         exchange: bool,
-    ) -> Result<(quinn::Connection, SendStream, RecvStream, bool)> {
-        let (mut s, mut r) = authenticate(&conn, &tkey, is_dialer).await?;
+    ) -> Result<(quinn::Connection, SendStream, RecvStream, bool, [u8; 32])> {
+        let (mut s, mut r, far_nonce) = authenticate(&conn, &tkey, is_dialer, crate::instance_nonce()).await?;
         // #237: after auth, exchange the peer-observed address. The acceptor
         // tells the dialer the source address it saw the dialer connect from;
         // the dialer records it and supersedes the server's whoami assertion.
@@ -1938,7 +1948,7 @@ pub async fn race_connect_answered(
         // so a mixed old/new fleet skips the frame on both sides instead of
         // hanging or misaligning the stream.
         exchange_observed_address(context, &conn, is_dialer, &mut s, &mut r, exchange).await?;
-        Ok((conn, s, r, is_dialer))
+        Ok((conn, s, r, is_dialer, far_nonce))
     }
 
     /// Post-auth observed-address exchange (see `auth_conn`). The acceptor
@@ -2012,7 +2022,7 @@ pub async fn race_connect_answered(
         Ok(())
     }
 
-    let mut futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = Result<(quinn::Connection, SendStream, RecvStream, bool)>> + Send>>> = Vec::new();
+    let mut futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = Result<(quinn::Connection, SendStream, RecvStream, bool, [u8; 32])>> + Send>>> = Vec::new();
     // Set when the PREFERRED connection's QUIC handshake completed (see
     // `pick_preferred`).
     let preferred_answered = Arc::new(AtomicBool::new(false));
@@ -2097,7 +2107,7 @@ pub async fn race_connect_answered(
         }
     };
 
-    let (conn, send, recv, _is_dialer) = winner;
+    let (conn, send, recv, _is_dialer, far_nonce) = winner;
     // DEBUG, direct-connect diagnostic (the user-facing route label is the
     // `route:` line emitted in main.rs; this is the internal detail).
     crate::hooks::debug(&format!(
@@ -2136,6 +2146,7 @@ pub async fn race_connect_answered(
         Some(ep_for_transport),
         true,
         Some(attempt),
+        Some(far_nonce),
     ))
 }
 

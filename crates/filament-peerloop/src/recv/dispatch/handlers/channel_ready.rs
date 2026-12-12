@@ -63,6 +63,14 @@ impl RecvLoop<'_> {
         } = *self;
         let conn = &mut **conn;
         let st = &mut **st;
+        // Self-link door: a transport whose far instance is this process
+        // (or whose recorded key is ours) is never admitted.
+        if conn.refuse_self_link(&pid, &*t) {
+            log.say(&format!("l2: refusing self-link from {pid} (far instance is this device)"));
+            t.force_close();
+            conn.drop_link(&pid);
+            return Ok(());
+        }
         // Continuation is bound to the code-authorized link.
         if recv_code_path
             && *recv_pake_done

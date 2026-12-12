@@ -654,23 +654,34 @@ fn to_dial(a: SocketAddr) -> SocketAddr {
 
 /// Acceptor side of spec section 10: read the dialer's tag, find the secret
 /// that produced it, answer with ours.
-async fn accept_auth(conn: &quinn::Connection, keys: &[LanKey]) -> Result<(LanKey, quinn::SendStream, quinn::RecvStream)> {
+async fn accept_auth(conn: &quinn::Connection, keys: &[LanKey], own_nonce: [u8; 32]) -> Result<(LanKey, quinn::SendStream, quinn::RecvStream, [u8; 32])> {
     let km = direct::keying_material(conn)?;
     let (mut send, mut recv) = conn.accept_bi().await.context("accept auth stream")?;
-    let mut tag = [0u8; 32];
-    recv.read_exact(&mut tag).await.context("read auth tag")?;
+    // The dialer's tag followed by its instance nonce (see
+    // direct::authenticate): the secret alone cannot tell our own dial
+    // from a peer's.
+    let mut frame = [0u8; 64];
+    recv.read_exact(&mut frame).await.context("read auth tag")?;
+    let (tag, far_nonce) = frame.split_at(32);
+    let far_nonce: [u8; 32] = far_nonce.try_into().expect("64-byte frame halves");
     let mut hit: Option<&LanKey> = None;
     for k in keys {
         let tkey = direct::transport_key(&k.secret);
         // Every key is tried even after a match, so timing does not say which.
-        if direct::ct_eq(&direct::auth_tag(&tkey, &km, "dialer"), &tag) && hit.is_none() {
+        if direct::ct_eq(&direct::auth_tag(&tkey, &km, "dialer"), tag) && hit.is_none() {
             hit = Some(k);
         }
     }
     let k = hit.ok_or_else(|| anyhow!("DIRECT-AUTH-FAIL: no held secret matches this lan dialer"))?;
+    if far_nonce == own_nonce {
+        anyhow::bail!("DIRECT-AUTH-FAIL: self-link (far instance nonce is ours), rejecting peer");
+    }
     let tkey = direct::transport_key(&k.secret);
-    send.write_all(&direct::auth_tag(&tkey, &km, "acceptor")).await.context("write auth tag")?;
-    Ok((k.clone(), send, recv))
+    let mut reply = [0u8; 64];
+    reply[..32].copy_from_slice(&direct::auth_tag(&tkey, &km, "acceptor"));
+    reply[32..].copy_from_slice(&own_nonce);
+    send.write_all(&reply).await.context("write auth tag")?;
+    Ok((k.clone(), send, recv, far_nonce))
 }
 
 /// Accept loop on the listener. A direct connection becomes
@@ -684,6 +695,7 @@ pub fn spawn_accept(
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     allow: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
     tx: UnboundedSender<Ev>,
+    own_nonce: [u8; 32],
 ) -> JoinHandle<()> {
     #[cfg(test)]
     let test_port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -749,17 +761,17 @@ pub fn spawn_accept(
                         }
                         return Ok(None);
                     }
-                    let (k, send, recv) = accept_auth(&conn, &keys()).await?;
-                    Ok::<_, anyhow::Error>(Some((conn, k, send, recv)))
+                    let (k, send, recv, far_nonce) = accept_auth(&conn, &keys(), own_nonce).await?;
+                    Ok::<_, anyhow::Error>(Some((conn, k, send, recv, far_nonce)))
                 })
                 .await;
                 match r {
-                    Ok(Ok(Some((conn, k, send, recv)))) => {
+                    Ok(Ok(Some((conn, k, send, recv, far_nonce)))) => {
                         if shutdown2.is_stopped() { conn.close(quinn::VarInt::from_u32(0), b"lan stopped"); return; }
                         let remote = canonical(conn.remote_address());
                         let pid = fresh_pid();
                         let attempt = AttemptId::next();
-                        let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), true, Some(ep2), true, Some(attempt));
+                        let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), true, Some(ep2), true, Some(attempt), Some(far_nonce));
                         let _ = tx.send(Ev::Lan(LanEvent::Linked { pid, name: k.name, secret: k.secret, fleet: k.fleet, attempt, transport, remote, dialer: false }));
                     }
                     Ok(Ok(None)) => {}
@@ -879,7 +891,7 @@ pub async fn pair_read(recv: &mut RecvStream) -> Result<Value> {
 /// Dial `addrs` concurrently with `key`; the first authenticated connection
 /// wins and is announced as `Ev::Lan(Linked)` with `dialer: true`. Returns
 /// the address that answered.
-pub async fn dial(ep: Endpoint, key: LanKey, addrs: Vec<SocketAddr>, tx: UnboundedSender<Ev>) -> Option<SocketAddr> {
+pub async fn dial(ep: Endpoint, key: LanKey, addrs: Vec<SocketAddr>, tx: UnboundedSender<Ev>, own_nonce: [u8; 32]) -> Option<SocketAddr> {
     use futures_util::stream::{FuturesUnordered, StreamExt};
     if addrs.is_empty() {
         return None;
@@ -896,8 +908,8 @@ pub async fn dial(ep: Endpoint, key: LanKey, addrs: Vec<SocketAddr>, tx: Unbound
             async move {
                 tokio::time::sleep(DIAL_STAGGER * i as u32).await;
                 let conn = ep.connect(to_dial(a), "filament-direct")?.await.map_err(|e| direct::handshake_error(e, "lan dial handshake"))?;
-                let (s, r) = direct::authenticate(&conn, &tkey, true).await?;
-                Ok::<_, anyhow::Error>((a, conn, s, r))
+                let (s, r, far_nonce) = direct::authenticate(&conn, &tkey, true, own_nonce).await?;
+                Ok::<_, anyhow::Error>((a, conn, s, r, far_nonce))
             }
         })
         .collect();
@@ -913,11 +925,11 @@ pub async fn dial(ep: Endpoint, key: LanKey, addrs: Vec<SocketAddr>, tx: Unbound
     .await
     .ok()
     .flatten();
-    let (addr, conn, send, recv) = won?;
+    let (addr, conn, send, recv, far_nonce) = won?;
     let pid = fresh_pid();
     let remote = canonical(conn.remote_address());
     let attempt = AttemptId::next();
-    let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), false, Some(ep), true, Some(attempt));
+    let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), false, Some(ep), true, Some(attempt), Some(far_nonce));
     let _ = tx.send(Ev::Lan(LanEvent::Linked { pid, name: key.name, secret: key.secret, fleet: key.fleet, attempt, transport, remote, dialer: true }));
     Some(addr)
 }
@@ -936,6 +948,10 @@ pub struct Options {
     /// a pairing beacon and never accepts a pairing connection.
     pub pairing: Option<[u8; 16]>,
     pub skip: Skip,
+    /// Test seam: the instance nonce this service presents, simulating
+    /// another process in an in-process loopback pair. Production leaves
+    /// this `None` and presents `crate::instance_nonce()`.
+    pub instance_nonce_override: Option<[u8; 32]>,
 }
 
 struct Shared {
@@ -966,6 +982,7 @@ impl Shared {
 /// A running discovery service.
 #[derive(Clone)]
 pub struct LanService {
+    own_nonce: [u8; 32],
     shared: Arc<Mutex<Shared>>,
     pub store: LanStore,
     pk: [u8; 32],
@@ -1097,6 +1114,7 @@ impl LanService {
         pairing_tx: Option<Sender<PairingNotice>>,
         tx: UnboundedSender<Ev>,
     ) -> Result<LanService> {
+        let own_nonce = opts.instance_nonce_override.unwrap_or_else(crate::instance_nonce);
         let store = LanStore::new(config_dir);
         let pk = store.presence_key()?;
         let mut errors = Vec::new();
@@ -1139,11 +1157,12 @@ impl LanService {
                     let g = allow_shared.lock().unwrap();
                     pairing_source_allowed(&g.ifaces, ip)
                 });
-            let h = spawn_accept(ep, keys, pair_tx, shutdown.clone(), tasks.clone(), allow, tx.clone());
+            let h = spawn_accept(ep, keys, pair_tx, shutdown.clone(), tasks.clone(), allow, tx.clone(), own_nonce);
             tasks.lock().unwrap().push(h);
         }
         let store_tick = store.clone();
         let svc = LanService {
+            own_nonce,
             shared: shared.clone(),
             store,
             pk,
@@ -1362,10 +1381,11 @@ impl LanService {
         let ep = self.dial_ep.clone();
         let tx = self.tx.clone();
         let store = self.store.clone();
+        let own_nonce = self.own_nonce;
         tokio::spawn(async move {
             let name = key.name.clone();
             let fleet = key.fleet;
-            if let Some(addr) = dial(ep, key, addrs, tx).await {
+            if let Some(addr) = dial(ep, key, addrs, tx, own_nonce).await {
                 if !fleet {
                     // A store write (lock, fsync, rename): never on a runtime
                     // worker.
@@ -1520,6 +1540,7 @@ mod tests {
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(|_| true),
             tx,
+            [4u8; 32],
         );
         let mut dial = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1649,11 +1670,11 @@ mod tests {
             ]
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        spawn_accept(lep, held, None, Shutdown::new(), Arc::new(Mutex::new(Vec::new())), Arc::new(|_| true), tx.clone());
+        spawn_accept(lep, held, None, Shutdown::new(), Arc::new(Mutex::new(Vec::new())), Arc::new(|_| true), tx.clone(), [4u8; 32]);
         let target: SocketAddr = format!("127.0.0.1:{lport}").parse().unwrap();
 
         let (dep, _) = bind(0).unwrap();
-        let won = tokio::time::timeout(Duration::from_secs(8), dial(dep, LanKey { name: "desk".into(), secret: "22".repeat(32), fleet: false }, vec![target], tx.clone()))
+        let won = tokio::time::timeout(Duration::from_secs(8), dial(dep, LanKey { name: "desk".into(), secret: "22".repeat(32), fleet: false }, vec![target], tx.clone(), [3u8; 32]))
             .await
             .unwrap();
         assert_eq!(won, Some(target));
@@ -1670,7 +1691,7 @@ mod tests {
         // (Linked events carry unread transports; dropping them here starts
         // their readers, as an unannounced UnreadTransport does.)
         let (bad, _) = bind(0).unwrap();
-        let lost = tokio::time::timeout(Duration::from_secs(8), dial(bad, LanKey { name: "x".into(), secret: "33".repeat(32), fleet: false }, vec![target], tx))
+        let lost = tokio::time::timeout(Duration::from_secs(8), dial(bad, LanKey { name: "x".into(), secret: "33".repeat(32), fleet: false }, vec![target], tx, [3u8; 32]))
             .await
             .unwrap();
         assert_eq!(lost, None, "a secret the listener does not hold never links");
@@ -1687,12 +1708,12 @@ mod tests {
         let held: Arc<dyn Fn() -> Vec<LanKey> + Send + Sync> =
             Arc::new(|| vec![LanKey { name: "desk".into(), secret: "44".repeat(32), fleet: false }]);
         let (atx, mut arx) = tokio::sync::mpsc::unbounded_channel();
-        spawn_accept(lep, held, None, Shutdown::new(), Arc::new(Mutex::new(Vec::new())), Arc::new(|_| true), atx.clone());
+        spawn_accept(lep, held, None, Shutdown::new(), Arc::new(Mutex::new(Vec::new())), Arc::new(|_| true), atx.clone(), [4u8; 32]);
         let (dtx, mut drx) = tokio::sync::mpsc::unbounded_channel();
         let (dep, _) = bind(0).unwrap();
         let target: SocketAddr = format!("127.0.0.1:{lport}").parse().unwrap();
         let key = LanKey { name: "laptop".into(), secret: "44".repeat(32), fleet: false };
-        assert!(tokio::time::timeout(Duration::from_secs(8), dial(dep, key, vec![target], dtx.clone())).await.unwrap().is_some());
+        assert!(tokio::time::timeout(Duration::from_secs(8), dial(dep, key, vec![target], dtx.clone(), [3u8; 32])).await.unwrap().is_some());
         // Dialer: announce its side and send a control frame at once.
         let Some(Ev::Lan(LanEvent::Linked { transport: dt, .. })) = tokio::time::timeout(Duration::from_secs(8), drx.recv()).await.unwrap() else {
             panic!("dialer did not link")
@@ -1818,7 +1839,7 @@ mod tests {
         let (dtx, _drx) = tokio::sync::mpsc::unbounded_channel();
         let dialer = tokio::spawn(async move {
             let key = LanKey { name: "peer".into(), secret: "55".repeat(32), fleet: false };
-            let _ = tokio::time::timeout(Duration::from_secs(8), dial(dep, key, vec![target], dtx)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(8), dial(dep, key, vec![target], dtx, [3u8; 32])).await;
         });
 
         tokio::time::timeout(Duration::from_secs(8), seam.after_spawn.notified())

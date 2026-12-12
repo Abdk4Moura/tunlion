@@ -10,6 +10,15 @@
 //   complete     -> done; a receive transfer also carries { url, blob }
 //   declined     -> receiver said no
 //   failed       -> connection/transfer error
+// This page's instance nonce, generated once per page load. A link whose
+// far nonce equals it is a link to ourselves (two PeerLinks in this page,
+// or a page paired with itself): the shared pair secret cannot tell, this
+// can. Sent sealed after a device proof verifies (never on a temporary
+// link, whose host refuses controls outside its session vocabulary).
+const INSTANCE_NONCE = Array.from(crypto.getRandomValues(new Uint8Array(32)))
+  .map((b) => b.toString(16).padStart(2, '0'))
+  .join('')
+
 import { log } from './log.js'
 import { ChannelKex, openSealed, KEX_DEADLINE_MS } from '../net/app/channelKex.js'
 import * as linkdiag from './linkdiag.js'
@@ -827,6 +836,14 @@ export class PeerLink {
     clearTimeout(this._kexDeadline)
     this._keys = keys
     this.channel = channel
+    // Offer this page's instance nonce at once: the far end delays its own
+    // ready until it arrives and passes. On a native peer the transport
+    // intercepts it before any control dispatch (so a temporary link's
+    // host gate never sees it); on a browser peer the demux above does.
+    if (!this._instanceNonceSent) {
+      this._instanceNonceSent = true
+      this._control({ type: 'tunlion-instance-nonce', nonce: INSTANCE_NONCE })
+    }
     rlog.debug('link keyed', this.id.slice(-6))
     linkdiag.record('action', { what: 'keyed' }, this._diagMeta())
     clearTimeout(this._watchdog) // established, watchdog stands down (#8)
@@ -1093,6 +1110,16 @@ export class PeerLink {
         }
     }
     switch (msg.type) {
+      case 'tunlion-instance-nonce': {
+        // The far end's per-process nonce: ours means the far end IS this
+        // page. Refuse before anything from this link is acted on.
+        if (msg.nonce === INSTANCE_NONCE) {
+          this._refuseLink('the far end is this browser itself (self-link refused)')
+        } else {
+          this._farInstanceNonce = msg.nonce
+        }
+        break
+      }
       case CTRL.OFFER: {
         const t = this._track({
           id: msg.id, peerId: this.id, peerName: this.name, direction: 'receive',
@@ -1451,6 +1478,18 @@ export class PeerLink {
     try {
       if (this.channel) this.channel.send(this._keys.sealControl(encodeControl(obj)))
     } catch {}
+  }
+
+  // A peer proof just verified this link (the hook's proof-ok). Mark it and
+  // offer this page's instance nonce: the far end refuses a self-link by
+  // comparing it to its own. Temporary links never call this (their host
+  // refuses controls outside its session vocabulary).
+  noteProof() {
+    this._verified = true
+    if (!this.temporaryMode && !this._instanceNonceSent) {
+      this._instanceNonceSent = true
+      this._control({ type: 'tunlion-instance-nonce', nonce: INSTANCE_NONCE })
+    }
   }
   _track(t) {
     this.transfers.set(t.id, t)

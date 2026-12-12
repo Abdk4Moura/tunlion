@@ -344,6 +344,14 @@ pub(crate) fn unverified_lan_fleet_held(conn: &Conn) -> Vec<(String, IpAddr, Ins
 /// total cap the oldest unverified one is closed to make room.
 pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &dyn crate::host::LogSink) {
     if let LanEvent::Linked { pid, name, secret, fleet, attempt, transport, remote, dialer } = ev {
+        let far_t = transport.transport();
+        if conn.refuse_self_link(&pid, &**far_t) {
+            log.debug(&format!(
+                "lan: refused self-link from {remote}: far instance is this device"
+            ));
+            far_t.force_close();
+            return;
+        }
         if fleet && !dialer {
             match admit_unverified(&unverified_lan_fleet_held(conn), remote.ip()) {
                 UnverifiedAdmit::Admit => {}
