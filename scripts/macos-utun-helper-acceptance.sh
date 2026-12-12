@@ -182,7 +182,15 @@ T set explicit-only off >>"$EV/mac.log" 2>&1
 # The toggle takes effect on the next `tunlion up` (the set says so), so
 # restart the daemon and wait for kernel L3 before probing, not a sleep.
 stop; start; wait_l3 kernel >/dev/null || true
-rc=$(probe 8082); [ "$rc" = 0 ] && rec inbound-control-gate-off PASS "same :8082 listener answers once explicit-only is off (curl rc 0)" || rec inbound-control-gate-off FAIL "curl rc $rc"
+# Evidence for the gate decision at this point: who this store enrols, and
+# whether the probe's packets are dropped at the gate (drops delta) or
+# delivered and lost downstream (no delta).
+T owner list > "$EV/owner-list-gateoff.txt" 2>&1 || true
+d0=$(drops)
+rc=$(probe 8082); d1=$(drops)
+log "gate-off probe rc=$rc port-drops $d0 -> $d1"
+T status --json > "$EV/status-gateoff.json" 2>&1 || true
+[ "$rc" = 0 ] && rec inbound-control-gate-off PASS "same :8082 listener answers once explicit-only is off (curl rc 0)" || rec inbound-control-gate-off FAIL "curl rc $rc"
 T set explicit-only on >>"$EV/mac.log" 2>&1
 stop; start; wait_l3 kernel >/dev/null || true
 rc=$(probe 8082); [ "$rc" != 0 ] && rec inbound-denied-again PASS "refused again once explicit-only is back on (curl rc $rc)" || rec inbound-denied-again FAIL "curl rc $rc"
