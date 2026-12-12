@@ -21,8 +21,13 @@ struct FakeQuic {
     /// True for the fixture where `is_alive` is false but the transport has
     /// not reported `is_dead` yet (a QUIC close before the flag latches).
     closed_not_dead: bool,
+    /// Whether this fixture reports ICE gathering in flight.
+    gathering: std::sync::Mutex<bool>,
 }
 impl FakeQuic {
+    fn set_gathering(&self, gathering: bool) {
+        *self.gathering.lock().unwrap() = gathering;
+    }
     fn with(
         idle_ms: u64,
         heard: Option<u64>,
@@ -37,6 +42,7 @@ impl FakeQuic {
             heard,
             dead_flag,
             closed_not_dead,
+        gathering: std::sync::Mutex::new(false),
         })
     }
     fn live() -> Arc<Self> {
@@ -106,6 +112,9 @@ impl Transport for FakeQuic {
     }
     fn heard_ms(&self) -> Option<u64> {
         self.heard
+    }
+    fn is_gathering(&self) -> bool {
+        *self.gathering.lock().unwrap()
     }
     fn force_close(&self) {
         self.closes.fetch_add(1, Ordering::Relaxed);
@@ -7205,6 +7214,52 @@ async fn a_completed_receive_does_not_defer_the_departed_sender() {
     conn.recv_done = true;
     conn.on_peer_left(&json!({ "id": pid }));
     assert!(!conn.links.contains_key(pid), "a completed receive deferred its departed sender");
+}
+
+/// C9 mechanism, pinned: a deferred leave must not be discharged on
+/// flow-idle alone. During an ICE restart's gathering no frames move for
+/// seconds while the transport stays alive; reaping on idle>3s tore down
+/// a live, restarting transfer (sender log: "link went idle after
+/// deferred leave, dropping now"). Only a DEAD transport discharges.
+#[tokio::test]
+async fn a_deferred_leave_survives_a_restart_gathering_idle() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-restart";
+    conn.links.insert(pid.into(), relay_link(pid, "peer", "peer", FakeQuic::flowing()));
+    assert!(!conn.on_peer_left(&json!({ "id": pid })) && conn.links.contains_key(pid));
+    assert!(conn.digest.deferred_left.contains_key(pid), "mid-transfer leave deferred");
+    // Restart gathering: no frames for 10s, transport alive and gathering.
+    let gathering = FakeQuic::with_activity(10_000, None);
+    gathering.set_gathering(true);
+    conn.links.get_mut(pid).unwrap().transport = Some(gathering);
+    conn.reap_deferred();
+    assert!(
+        conn.digest.deferred_left.contains_key(pid),
+        "a live restarting link must not be reaped on idle alone"
+    );
+    assert!(conn.links.contains_key(pid));
+    // A dead transport discharges at once (green guard).
+    let dead_pid = "sid-restart-dead";
+    conn.links.insert(dead_pid.into(), relay_link(dead_pid, "peer", "peer", FakeQuic::flowing()));
+    assert!(!conn.on_peer_left(&json!({ "id": dead_pid })));
+    conn.links.get_mut(dead_pid).unwrap().transport = Some(FakeQuic::dead());
+    conn.reap_deferred();
+    assert!(!conn.digest.deferred_left.contains_key(dead_pid), "dead transport discharges the deferral");
+    assert!(conn.digest.deferred_left.contains_key(pid), "live link still deferred after the dead one reaped");
+    // Backstop: alive but idle past the restart budget also discharges, so
+    // a blackholed peer cannot leak a deferred entry forever.
+    let stale = FakeQuic::with_activity(31_000, None);
+    stale.set_gathering(true);
+    conn.links.get_mut(pid).unwrap().transport = Some(stale);
+    conn.reap_deferred();
+    assert!(!conn.digest.deferred_left.contains_key(pid), "idle past the restart budget discharges");
+    // Gathering over, still merely idle: the old flow-idle reap applies.
+    let done_pid = "sid-restart-done";
+    conn.links.insert(done_pid.into(), relay_link(done_pid, "peer", "peer", FakeQuic::flowing()));
+    assert!(!conn.on_peer_left(&json!({ "id": done_pid })));
+    conn.links.get_mut(done_pid).unwrap().transport = Some(FakeQuic::with_activity(10_000, None));
+    conn.reap_deferred();
+    assert!(!conn.digest.deferred_left.contains_key(done_pid), "idle and not gathering discharges as before");
 }
 
 /// A control the transport already READ, but the loop had not forwarded

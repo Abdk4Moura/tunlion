@@ -876,6 +876,13 @@ pub trait Transport: Send + Sync {
     fn channel_binding(&self) -> Option<Vec<u8>> {
         None
     }
+    /// Is this transport currently gathering ICE candidates (an ICE
+    /// restart in flight)? Deferred peer-left reaping must not discharge
+    /// on flow-idle while gathering: no frames move then by construction,
+    /// on a live pc (the C9 restart stall). Default false.
+    fn is_gathering(&self) -> bool {
+        false
+    }
     /// The literal remote socket address the underlying connection is pinned to
     /// (the `IP:port` `tunlion ping` shows for a direct link). `None` for a
     /// transport with no single socket endpoint (a relay/DataChannel link, whose
@@ -1024,6 +1031,8 @@ where
 
 pub struct DataChannelTransport {
     raw: Arc<RawDataChannel>,
+    /// The peer connection, for ICE gathering state (`is_gathering`).
+    pc: std::sync::Weak<RTCPeerConnection>,
     heartbeat: Option<Arc<dc_heartbeat::Sidecar>>,
     // The immutable SourceId allocated for this build, before its first event
     // was enqueued. Re-armed readiness must carry THIS id, never a fresh one:
@@ -1295,6 +1304,12 @@ impl Transport for DataChannelTransport {
 
     fn max_payload(&self) -> usize {
         MAX_DC_PAYLOAD
+    }
+
+    fn is_gathering(&self) -> bool {
+        self.pc
+            .upgrade()
+            .is_some_and(|pc| pc.ice_gathering_state() == RTCIceGatheringState::Gathering)
     }
 
     fn heard_ms(&self) -> Option<u64> {
@@ -3514,7 +3529,7 @@ async fn open_keyed(
                     Arc::new(DataChannelTransport {
                         heartbeat: Some(heartbeat),
                         raw, source, drained, dead, last_activity, last_heard, first_data,
-                        peer_keepalives: keepalives_heard, answerer: polite,
+                        peer_keepalives: keepalives_heard, pc: pc.clone(), answerer: polite,
                         write_gate,
                         l3_in: tokio::sync::Mutex::new(l3_in_rx),
                         l3_out: l3_out_tx,
