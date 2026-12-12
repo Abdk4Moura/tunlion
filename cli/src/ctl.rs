@@ -455,6 +455,11 @@ mod imp {
                         ReqKind::FleetRendezvous { name }
                     }
                     Some("list-pending") => ReqKind::ListPending,
+                    Some("view-snapshot") => ReqKind::ViewSnapshot,
+                    Some("view-subscribe") => ReqKind::ViewSubscribe {
+                        since_generation: v["since_generation"].as_str().map(str::to_string),
+                        since_revision: v["since_revision"].as_u64(),
+                    },
                     Some("approve-request") => {
                         let Some(id) = v["id"].as_u64() else { return };
                         let Some(allow) = v["allow"].as_str().map(str::to_string) else { return };

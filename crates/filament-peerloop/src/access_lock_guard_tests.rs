@@ -97,3 +97,17 @@ fn live_rechecks_wait_for_the_store_off_the_async_threads() {
     // l2/mux.rs: `me.withdrawn(` inside `withdrawn_off_thread`.
     assert_eq!(found, vec![("l2/mux.rs".to_string(), 1)], "a recheck calls the synchronous withdrawn: use withdrawn_off_thread");
 }
+
+/// The view publisher reads only in-memory copies: no store loads, no
+/// unbounded store waits, no device-store access from its module.
+/// (The requests copy it publishes is refreshed by the store lane's
+/// consumers and the control arms that already loaded the queue.)
+#[test]
+fn view_publisher_does_no_store_io() {
+    let text = production_text(&std::path::PathBuf::from("src/view_publisher.rs"));
+    for needle in ["requests_load(", "requests_save(", "with_store(", "PersistentAccessStore::open(", "devices_store"] {
+        assert_eq!(text.matches(needle).count(), 0, "publisher must not call {needle}");
+    }
+    // The global unbounded-caller counts are held by
+    // `unbounded_calls_are_placed`; the publisher adds none.
+}

@@ -156,6 +156,12 @@ pub enum ReqKind {
     FleetRendezvous { name: String },
     /// List pending consent requests.
     ListPending,
+    /// The view-model snapshot at the publisher's current revision.
+    ViewSnapshot,
+    /// Subscribe to view-model changes after `since` (generation +
+    /// revision); a stale or absent `since` answers with a fresh
+    /// snapshot frame first, then ordered changes follow on the socket.
+    ViewSubscribe { since_generation: Option<String>, since_revision: Option<u64> },
     /// Approve a pending request by id.
     /// `expires: None` grants with NO END; only ever sent when the owner
     /// confirmed it (`--for never`, or yes to the terminal question).
@@ -200,6 +206,8 @@ impl ReqKind {
             ReqKind::ListWarm => "ListWarm",
             ReqKind::FleetRendezvous { .. } => "FleetRendezvous",
             ReqKind::ListPending => "ListPending",
+            ReqKind::ViewSnapshot => "ViewSnapshot",
+            ReqKind::ViewSubscribe { .. } => "ViewSubscribe",
             ReqKind::ApproveRequest { .. } => "ApproveRequest",
             ReqKind::DenyRequest { .. } => "DenyRequest",
             ReqKind::Depart => "Depart",

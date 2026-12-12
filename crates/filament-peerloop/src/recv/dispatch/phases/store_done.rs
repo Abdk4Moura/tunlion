@@ -21,6 +21,7 @@ impl RecvLoop<'_> {
             ref writer_tasks,
             ref mut loop_budget,
             ref mut l2_muxes,
+            ref view_publisher,
             #[cfg(feature = "pty-server")]
             ref mut pty_bindings,
             ref mut sender_exhausted,
@@ -562,6 +563,7 @@ impl RecvLoop<'_> {
                         log.debug(&format!("tunlion: dropped devices scan {seq}: not the one in flight"));
                         continue;
                     };
+                    view_publisher.update_requests(facts.requests.clone());
                     if let Some(line) = read_losses.scan.ok("devices scan") {
                         log.say(&line);
                     }

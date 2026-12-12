@@ -4,6 +4,43 @@
 use super::*;
 
 impl RecvLoop<'_> {
+
+    /// Publish the view model when it changed, and at ask expiry even
+    /// when nothing else moved (budget phase `view-publish`). All
+    /// inputs are loop-owned in-memory state plus the publisher's own
+    /// requests copy and outcome ring: no store reads here.
+    pub(in crate::recv::dispatch) async fn view_publish(&mut self) {
+        let RecvLoop {
+            ref mut conn,
+            ref view_publisher,
+            ref mut loop_budget,
+            ticks: Ticks {
+                ref mut last_view_publish,
+                ..
+            },
+            ..
+        } = *self;
+        loop_budget.enter("view-publish");
+        let now = filament_id::now_secs();
+        let expiry_due = view_publisher
+            .next_expiry()
+            .is_some_and(|exp| exp <= now);
+        if last_view_publish.elapsed() < std::time::Duration::from_secs(1) && !expiry_due {
+            return;
+        }
+        *last_view_publish = std::time::Instant::now();
+        let conn = &mut **conn;
+        let mut snap = crate::view_publisher::core_snapshot(
+            conn,
+            &view_publisher.requests(),
+            &view_publisher.outcomes_snapshot(now),
+            view_publisher.request_ttl_secs(),
+            now,
+        );
+        crate::view_publisher::refine_routes(conn, &mut snap).await;
+        view_publisher.capture(&snap, now);
+    }
+
     /// Links whose transport died (budget phase `link-health`).
     pub(in crate::recv::dispatch) async fn link_health(&mut self) {
         let RecvLoop {

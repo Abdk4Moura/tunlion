@@ -619,6 +619,12 @@ pub trait HostServices: Send + Sync + 'static {
     /// key-revocation list, and a change is a store write. An inert host has
     /// neither, so there is nothing to expire and nothing to persist.
     fn requests_expire(&self, _requests: &mut Vec<PendingRequest>) {}
+    /// Seconds a pending ask waits before it expires (the publisher's
+    /// in-memory copy turns this into each ask's deadline; expiry
+    /// itself stays the host's `requests_expire` above).
+    fn request_ttl_secs(&self) -> u64 {
+        3600
+    }
     /// Why `peer` cannot be let in by an approval, when it cannot: revoked
     /// here, forgotten, or past its delegated access. `None` when it is barred
     /// by nothing.

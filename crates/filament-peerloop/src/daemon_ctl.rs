@@ -813,6 +813,10 @@ pub async fn handle_warm_req(
             req.reject("fleet-rendezvous not handled here").await
         }
         control::ReqKind::ListPending => req.reject("list-pending not handled here").await,
+        control::ReqKind::ViewSnapshot => req.reject("view-snapshot not handled here").await,
+        control::ReqKind::ViewSubscribe { .. } => {
+            req.reject("view-subscribe not handled here").await
+        }
         control::ReqKind::ApproveRequest { .. } => {
             req.reject("approve-request not handled here").await
         }
