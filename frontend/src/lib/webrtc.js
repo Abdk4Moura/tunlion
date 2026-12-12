@@ -652,29 +652,28 @@ export class PeerLink {
         this.sendSignal({ type: 'description', uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
       }
     } else if (data.type === 'candidate') {
-      // Hold candidates until there's a remote description to attach them to.
-      if (!this.pc.remoteDescription) {
-        this._pendingCandidates.push(data.candidate)
-        return
-      }
-      try {
-        await this.pc.addIceCandidate(data.candidate)
-      } catch (err) {
-        if (!this._ignoreOffer) rlog.warn('addIceCandidate failed', this.id.slice(-6), err)
-      }
+      // Hold candidates until there's a remote description to attach them to,
+      // and flush through the same pending queue afterwards so a rejected
+      // add is retried on the next flush instead of being dropped.
+      this._pendingCandidates.push(data.candidate)
+      if (!this.pc.remoteDescription) return
+      await this._flushCandidates()
     }
   }
 
   async _flushCandidates() {
     const pending = this._pendingCandidates
     this._pendingCandidates = []
+    const failed = []
     for (const c of pending) {
       try {
         await this.pc.addIceCandidate(c)
       } catch (err) {
-        rlog.warn('queued candidate failed', this.id.slice(-6), err)
+        if (!this._ignoreOffer) rlog.warn('queued candidate failed, keeping it pending', this.id.slice(-6), err)
+        failed.push(c)
       }
     }
+    if (failed.length) this._pendingCandidates = [...failed, ...this._pendingCandidates]
   }
 
   // Inspect the ICE stats to learn which path the connection actually took:
