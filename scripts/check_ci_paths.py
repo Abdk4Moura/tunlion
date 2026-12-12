@@ -19,6 +19,11 @@ Policy:
   (c) browser-gates.yml still runs for frontend changes and not for CLI-only
       ones; pake-wasm.yml still runs for the browser's copy of the handshake
       and for its Rust source.
+  (d) In gates-core.yml's unit and direct-flap jobs, the sccache setup
+      step is continue-on-error and the uncached-build fallback runs with
+      if: always(), so an action failure reaches the fallback instead of
+      killing the job untried. The ratchet job keeps its cache-hit
+      conditional on both steps.
 """
 from __future__ import annotations
 
@@ -197,6 +202,17 @@ def check(workflows: dict[str, dict]) -> list[str]:
                 f"{fname}:{jid}: runs cargo/rustup and starts on a browser-only {'/'.join(browser_starts)}, "
                 f"but is not gated by `needs: changes` with `if: ${{{{ !cancelled() && {GATE_OUTPUT} }}}}`"
             )
+    gc = workflows.get("gates-core.yml")
+    if gc is not None:
+        for jid in ("unit", "direct-flap"):
+            job = (gc.get("jobs") or {}).get(jid) or {}
+            steps = job.get("steps") or []
+            scc = [s for s in steps if "sccache-action" in str(s.get("uses", ""))]
+            fb = [s for s in steps if "Fall back to uncached" in str(s.get("name", ""))]
+            if not scc or scc[0].get("continue-on-error") not in (True, "true"):
+                errors.append(f"gates-core.yml:{jid}: sccache-action step must be continue-on-error (its failure must reach the fallback, not kill the job untried)")
+            if not fb or "always()" not in str(fb[0].get("if", "")):
+                errors.append(f"gates-core.yml:{jid}: uncached-build fallback must run with if: always()")
     for c, ok in found_required.items():
         if not ok:
             errors.append(f"required check {c!r} has no job behind it")
@@ -315,6 +331,18 @@ def self_test() -> int:
     _on(broken["turn-stream.yml"]).pop("push", None)
     _on(broken["turn-stream.yml"])["schedule"] = [{"cron": "23 */2 * * *"}]
     expect(not any("never runs on main" in e for e in check(broken)), "a schedule alone satisfies the runs-on-main rule")
+    broken = copy.deepcopy(real)
+    for st in broken["gates-core.yml"]["jobs"]["unit"]["steps"]:
+        if "sccache-action" in str(st.get("uses", "")):
+            st.pop("continue-on-error", None)
+    expect(any("gates-core.yml:unit" in e and "continue-on-error" in e for e in check(broken)),
+           "a sccache-action step without continue-on-error is reported")
+    broken = copy.deepcopy(real)
+    for st in broken["gates-core.yml"]["jobs"]["direct-flap"]["steps"]:
+        if "Fall back to uncached" in str(st.get("name", "")):
+            st.pop("if", None)
+    expect(any("gates-core.yml:direct-flap" in e and "always()" in e for e in check(broken)),
+           "an uncached-build fallback without always() is reported")
     # Dedupe intact: two ready runs of one PR render the same group (the
     # draft discriminator is the only variable part), so a newer ready push
     # still cancels the older ready run.
