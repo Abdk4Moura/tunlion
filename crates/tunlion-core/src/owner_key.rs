@@ -1122,15 +1122,22 @@ mod tests {
         // device's cert chains to the inviter's fleet user (same owner).
         let fleet_user = filament_id::UserKey::public_key_for_phrase(&owner_words).unwrap();
         let devices = filament_peerloop::recv::store::DeviceStore::open(dir.path());
+        // owner_here as control_links computes it: loaded key compared with
+        // the inviter's fleet user (false here: the restored key IS it).
+        let loaded_pub = filament_id::UserKey::load(&devices.keystore())
+            .ok()
+            .flatten()
+            .map(|k| k.public_key_bytes());
         let adoption = filament_peerloop::own_enrol::Adoption {
-            owner_here: filament_id::UserKey::load(&devices.keystore()).ok().flatten().is_some(),
+            owner_here: loaded_pub.is_some_and(|p| p != fleet_user),
             inviter: Some(filament_peerloop::own_enrol::Inviter { device: inviter_dev, fleet_user }),
             own_fleet_user: devices.local_device_cert(Some(&me), "").map(|c| c.user_pub),
             sender: inviter_dev,
             sender_fleet_user: Some(fleet_user),
             answers_ask: true,
         };
-        assert!(adoption.owner_here, "restored phone holds the owner key (the gate being fixed)");
+        assert!(!adoption.owner_here, "restored key IS the inviter's: not a different owner");
+        assert!(loaded_pub.is_some(), "the restored phone does hold an owner key (same owner)");
         let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
         let got = filament_peerloop::own_enrol::adopt(
             &mut ps,

@@ -3640,26 +3640,31 @@ impl PersistentAccessStore {
     pub fn set_root_cas(&mut self, root: Hash) -> Result<()> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
+        if self.local_state.setup_complete {
+            bail!("access store setup is complete; its root is immutable");
+        }
         if let Some(existing) = self.local_state.root_hash()? {
             if existing != root {
                 bail!("access store already rooted under a different mesh");
-            }
-            if self.local_state.setup_complete {
-                bail!("access store setup is complete; its root is immutable");
             }
         }
         self.set_root_locked(root)
     }
 
     fn set_root_locked(&mut self, root: Hash) -> Result<()> {
-        self.local_state.set_root_hash(root);
-        write_local_state(&self.local_path, &self.local_state)?;
+        // Reload under the NEW root first: only a log that verifies there
+        // may persist the root hash, so a failed reload never strands a
+        // wrong root on disk.
         let (raws, new_offset, truncated) = read_object_log_from(&self.objects_path, 0, true)?;
-        self.last_truncated_bytes = truncated;
         let mut store = Store::new(root);
         if let Err((idx, reason)) = load_own_log(&mut store, &raws, self.verifier.as_ref()) {
             bail!("re-root access store failed at object {idx} ({})", reason.as_str());
         }
+        let mut local_state = self.local_state.clone();
+        local_state.set_root_hash(root);
+        write_local_state(&self.local_path, &local_state)?;
+        self.local_state = local_state;
+        self.last_truncated_bytes = truncated;
         self.store = store;
         self.cached_store = Arc::new(self.store.clone());
         self.loaded_log_offset = new_offset;
@@ -7462,6 +7467,55 @@ mod tests {
 
         let reopened = PersistentAccessStore::open(&dir.0).unwrap();
         assert!(reopened.local_state().history_full);
+    }
+
+    #[test]
+    fn set_root_cas_refuses_a_different_root_and_any_set_after_setup() {
+        let dir = TempDir::new("root-cas");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let other_root = owner_fingerprint(&RecoveryPhrase::generate().unwrap().signing_key().public_key());
+        let (_, a_dev) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root_cas(root).unwrap();
+        ps.set_root_cas(root).unwrap();
+        let err = ps.set_root_cas(other_root).unwrap_err();
+        assert!(err.to_string().contains("different mesh"), "{err}");
+        // Complete the setup, then even the same root refuses.
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential {
+                    kind: CredKind::Phrase,
+                    key: phrase_pk,
+                    label: "p".into(),
+                    held_on: None,
+                },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+            .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+            .unwrap();
+        ps.mark_setup_complete_and_activate(&a_dev).unwrap();
+        let err = ps.set_root_cas(root).unwrap_err();
+        assert!(err.to_string().contains("setup is complete"), "{err}");
+        assert_eq!(ps.local_state().root_hash().unwrap(), Some(root), "root never moved");
+    }
+
+    #[test]
+    fn set_root_cas_refuses_a_root_on_a_completed_rootless_store() {
+        // Setup-complete with no root set is an inconsistent store: CAS
+        // refuses to root it rather than blessing the state.
+        let dir = TempDir::new("root-cas-complete");
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.local_state.setup_complete = true;
+        write_local_state(&ps.local_path, &ps.local_state).unwrap();
+        let root = owner_fingerprint(&RecoveryPhrase::generate().unwrap().signing_key().public_key());
+        let err = ps.set_root_cas(root).unwrap_err();
+        assert!(err.to_string().contains("setup is complete"), "{err}");
     }
 
     #[test]

@@ -452,7 +452,9 @@ pub fn too_large_line(len: usize) -> String {
 /// What the joiner knows about itself and the sender when a bundle arrives.
 #[derive(Clone, Copy, Debug)]
 pub struct Adoption {
-    /// This device holds an owner (fleet user) key.
+    /// This device holds a DIFFERENT owner's key (the loaded user key is
+    /// not the inviter's fleet user). A phone restored from this owner's
+    /// phrase holds exactly the inviter's key and carries `false` here.
     pub owner_here: bool,
     /// The inviter recorded at an own-device join, if any.
     pub inviter: Option<Inviter>,
@@ -469,18 +471,13 @@ pub struct Adoption {
 
 /// Whether a bundle may be adopted at all, before its objects are read: the
 /// checks that bind it to this device's own-device join. Pure.
-///
-/// Holding an owner key refuses adoption -- unless it is THIS mesh's owner
-/// key (own fleet user == inviter's): a phone restored from the owner's
-/// phrase holds that key by recovery, and adopting its own mesh's bundle
-/// is exactly its path home. A different owner's key still refuses.
 pub fn may_adopt(a: &Adoption) -> std::result::Result<Inviter, &'static str> {
+    if a.owner_here {
+        return Err("this device holds an owner key");
+    }
     let Some(inviter) = a.inviter else {
         return Err("this device did not join as the owner's own device");
     };
-    if a.owner_here && a.own_fleet_user != Some(inviter.fleet_user) {
-        return Err("this device holds an owner key");
-    }
     if a.sender != inviter.device {
         return Err("the bundle does not come from the device this one joined under");
     }
@@ -725,6 +722,11 @@ mod tests {
         // key by restoration is the recovery path and adopts (below).
         let owner_here = Adoption { owner_here: true, own_fleet_user: Some([8u8; 32]), ..honest(pubkey(&owner_dev)) };
         refused(&mut ps, &me, &owner_here, &b, "holds an owner key");
+        // Held key differs but the CERT matches the inviter: still refused.
+        // owner_here is the loaded-key comparison (control_links), never the
+        // cert's fleet user, so a matching cert cannot launder a foreign key.
+        let cert_matches_held_differs = Adoption { owner_here: true, ..honest(pubkey(&owner_dev)) };
+        refused(&mut ps, &me, &cert_matches_held_differs, &b, "holds an owner key");
         assert!(!PersistentAccessStore::exists(dir.path()));
     }
 
