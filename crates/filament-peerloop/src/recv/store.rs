@@ -417,6 +417,7 @@ fn keep_devices_backup(path: &Path, next: &[Value]) {
 }
 
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum JsonArrayBackup {
     Plain,
     Devices,
@@ -798,11 +799,38 @@ impl DeviceStore {
         let _lock = StoreLock::acquire(lock_path)
             .with_context(|| format!("lock {}", lock_path.display()))?;
         let mut arr = read_json_array_checked(path, label)?;
+        // Secrets held before the mutation, for the Devices backup rule
+        // below: the backup only has to change when a secret leaves.
+        let prev_secrets: Vec<String> = if backup == JsonArrayBackup::Devices {
+            arr.iter()
+                .filter_map(|d| d["secret"].as_str().map(str::to_string))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (out, changed) = f(&mut arr)?;
         if changed {
             match backup {
                 JsonArrayBackup::Plain => keep_backup(path),
-                JsonArrayBackup::Devices => keep_devices_backup(path, &arr),
+                JsonArrayBackup::Devices => {
+                    // Skip the backup rewrite (two fsyncs under the lock)
+                    // when no secret was removed and a backup already
+                    // exists: its secret set is a subset of the current
+                    // one, which is all the recovery invariant needs
+                    // ("the backup never holds a removed secret"). Stamp
+                    // and counter writes -- the hot path under this lock --
+                    // therefore sync the main file only, instead of
+                    // convoying every writer behind a second fsync pair.
+                    let next_secrets: std::collections::HashSet<&str> = arr
+                        .iter()
+                        .filter_map(|d| d["secret"].as_str())
+                        .collect();
+                    let removed_any =
+                        prev_secrets.iter().any(|s| !next_secrets.contains(s.as_str()));
+                    if removed_any || !backup_path(path).exists() {
+                        keep_devices_backup(path, &arr);
+                    }
+                }
             }
             secret_write::SecretFile::write_str(path, &serde_json::to_string_pretty(&arr)?)
                 .with_context(|| format!("atomic write {label}"))?;
