@@ -125,7 +125,15 @@ T status > "$EV/status-kernel.txt" 2>&1
 check handoff-status "status says overlay: kernel" grep -q "overlay: kernel" "$EV/status-kernel.txt"
 
 # Tell the peer the invitation is claimed, so it deletes the artifact.
-curl -fsS --max-time 15 -g "http://[$PEER_V6]:8766/claimed" >/dev/null 2>&1 || log "could not report the claim"
+# The peer confirms our enrolment when it sees the join land; until that
+# lands the gate drops this fetch, so retry on the observable state
+# (the fetch succeeding) for a bounded window instead of one attempt.
+claim_ok=""
+for _ in $(seq 1 30); do
+  if curl -fsS --max-time 5 -g "http://[$PEER_V6]:8766/claimed" >/dev/null 2>&1; then claim_ok=1; break; fi
+  sleep 2
+done
+[ -n "$claim_ok" ] || log "could not report the claim"
 
 # ---- outbound: curl over the overlay to the Linux peer --------------------------
 route -n get -inet6 "$PEER_V6" > "$EV/route-get-peer.txt" 2>&1

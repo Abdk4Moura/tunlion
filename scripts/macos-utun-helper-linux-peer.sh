@@ -100,10 +100,23 @@ log "invitation written; the workflow publishes it"
 exit 0
 fi
 
-claimed=""; finished=""
+claimed=""; finished=""; enrolled=""
 deadline=$(( $(date +%s) + 100*60 ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
   pgrep -f "$BIN up" >/dev/null || die "daemon exited"
+  # The Mac is a mesh member only once this owner confirms its enrolment;
+  # until then the gate drops its overlay traffic. Confirm as soon as the
+  # join lands in pending (the Mac retries its claim fetch meanwhile).
+  if [ -z "$enrolled" ]; then
+    n=$(T pending --json 2>/dev/null | grep -o '"count": *[0-9]*' | grep -o '[0-9]*' | head -1)
+    if [ "${n:-0}" != "0" ]; then
+      if T pending confirm --phrase-file "$WORK/setup.phrase" --yes >>"$EV/peer.log" 2>&1; then
+        enrolled=1; log "enrolment confirmed for $MAC_NAME"
+      else
+        log "pending confirm failed; will retry next tick"
+      fi
+    fi
+  fi
   # The Mac fetches /claimed over the overlay right after it joins; a
   # `devices` listing would name the pending invitation before any claim.
   if [ -z "$claimed" ] && grep -q 'GET /claimed' "$EV/http.log" 2>/dev/null; then
