@@ -176,6 +176,7 @@ pub(crate) mod link_fixture {
             identity_cert_expires: Some(u64::MAX),
             identity_proven_fps: None,
             principal_kind: PrincipalKind::OwnerDevice,
+            identity_confirmed: false,
             host,
         }
     }

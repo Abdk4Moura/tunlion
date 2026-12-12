@@ -221,6 +221,12 @@ impl IdentityService {
             return false;
         };
         let rec = self.record_exposed_identity(pid, &cert);
+        if !rec.stored {
+            self.log.debug(&format!(
+                "  identity proof for {pid} not applied: its durable record could not be written"
+            ));
+            return false;
+        }
         apply_identity_proof(conn, pid, &cert, &rec, self.log.as_ref());
         identity_nonces.remove(pid);
         true
@@ -252,9 +258,10 @@ impl IdentityService {
     /// device records give the certificate. A proof never writes a key into a
     /// paired device's record: a record gets its key from pairing. BLOCKING.
     pub fn record_exposed_identity(&self, pid: &str, cert: &DeviceCert) -> ExposeRecord {
-        let _ = self
+        let stored = self
             .store
-            .store_provisional_identity(&format!("peer-{pid}"), cert);
+            .store_provisional_identity(&format!("peer-{pid}"), cert)
+            .is_ok();
         let own_user_pub = self.store.owner_pub_from_keystore();
         let (principal_kind, not_after, max_offline, last_seen) = self
             .store
@@ -266,6 +273,7 @@ impl IdentityService {
             effective_principal_deadline(cert.expires, not_after, last_seen, max_offline);
         ExposeRecord {
             principal_kind,
+            stored,
             deadline,
             recognized,
         }
@@ -638,6 +646,10 @@ pub fn local_device_cert(
 pub struct ExposeRecord {
     /// The principal the device records give the certificate.
     pub principal_kind: PrincipalKind,
+    /// Whether the provisional identity record was durably written. A proof
+    /// whose write failed confirms nothing: a provisionally proven link is
+    /// un-proven again (its grants go with the proof).
+    pub stored: bool,
     /// Its composed deadline (`effective_principal_deadline`).
     pub deadline: u64,
     /// The proven key is a recognized sibling (recorded, or on a joined
@@ -874,6 +886,81 @@ pub fn expose_answer(nonce: &[u8; 32], cert: &DeviceCert, sig: &[u8; 64]) -> Val
     })
 }
 
+/// A link's identity fields before a proof was provisionally applied, so a
+/// proof whose durable write fails can be un-proven exactly: the grants it
+/// appeared to carry go, and the prior standing (sibling admission, pair
+/// inference) returns.
+#[derive(Debug, Clone)]
+pub struct PriorIdentity {
+    pub device_pub: Option<[u8; 32]>,
+    pub user_pub: Option<[u8; 32]>,
+    pub binding: BindingStrength,
+    pub state: IdentityState,
+    pub cert_expires: Option<u64>,
+    pub proven_fps: Option<(String, String)>,
+    pub principal_kind: PrincipalKind,
+}
+
+impl PriorIdentity {
+    pub fn capture(l: &crate::conn::Link) -> Self {
+        Self {
+            device_pub: l.identity_device_pub,
+            user_pub: l.identity_user_pub,
+            binding: l.identity_binding,
+            state: l.identity_state,
+            cert_expires: l.identity_cert_expires,
+            proven_fps: l.identity_proven_fps.clone(),
+            principal_kind: l.principal_kind.clone(),
+        }
+    }
+
+    /// The identity of a link that had none (no link record to capture).
+    pub fn none() -> Self {
+        Self {
+            device_pub: None,
+            user_pub: None,
+            binding: BindingStrength::None,
+            state: IdentityState::Pending,
+            cert_expires: None,
+            proven_fps: None,
+            principal_kind: PrincipalKind::Delegated { caps: Vec::new() },
+        }
+    }
+
+    pub fn restore(&self, l: &mut crate::conn::Link) {
+        l.identity_device_pub = self.device_pub;
+        l.identity_user_pub = self.user_pub;
+        l.identity_binding = self.binding;
+        l.identity_state = self.state;
+        l.identity_cert_expires = self.cert_expires;
+        l.identity_proven_fps = self.proven_fps.clone();
+        l.principal_kind = self.principal_kind.clone();
+        l.identity_confirmed = false;
+    }
+}
+
+/// Mark a link proven by a certificate whose signature, lifetime and
+/// possession proof have just verified on this loop ([`check_expose`]),
+/// before the durable identity record lands. Routing by the proven key
+/// works at once; the principal stays fail-closed (an empty delegated
+/// ceiling) and held work stays held until the durable side confirms
+/// ([`mark_link_proven`]), because neither may ride a proof whose record
+/// could not be written. No store access.
+pub fn mark_link_proven_provisional(
+    l: &mut crate::conn::Link,
+    cert: &DeviceCert,
+    fps: Option<(String, String)>,
+) {
+    l.identity_device_pub = Some(cert.device_pub);
+    l.identity_user_pub = Some(cert.user_pub);
+    l.identity_binding = BindingStrength::Proven;
+    l.identity_state = IdentityState::Resolved;
+    l.identity_cert_expires = Some(cert.expires);
+    l.identity_proven_fps = fps;
+    l.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
+    l.identity_confirmed = false;
+}
+
 /// Mark link `pid` proven by `cert`, with the principal `rec` found, and say
 /// so. Decided against the link's state as it is now, before it is
 /// overwritten. No store access.
@@ -922,6 +1009,7 @@ pub fn mark_link_proven(l: &mut crate::conn::Link, cert: &DeviceCert, rec: &Expo
         l.identity_state = IdentityState::Resolved;
         l.identity_cert_expires = Some(expires);
         l.principal_kind = next;
+        l.identity_confirmed = true;
     }
 }
 

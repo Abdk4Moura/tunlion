@@ -152,6 +152,7 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
         identity_cert_expires: None,
         identity_proven_fps: None,
         principal_kind: PrincipalKind::OwnerDevice,
+        identity_confirmed: false,
         host: Arc::new(crate::host::NoHost),
     }
 }
@@ -556,12 +557,11 @@ async fn a_link_known_only_by_its_announced_key_is_reached_by_its_key_name() {
     }
 }
 
-/// A live daemon link, re-made seconds ago and not yet proven, is a proof in
-/// flight: a warm request by key that misses is told so (the client asks
-/// again). Once its key is proven, or once it has been unproven for
-/// `PROOF_IN_FLIGHT`, it is not.
+/// A live daemon link not yet proven is a proving candidate a warm request
+/// waits on: no age bound guesses whether its proof is coming. Once its key
+/// is known by any proof, it is not a candidate.
 #[tokio::test]
-async fn a_fresh_unproven_daemon_link_is_a_proof_in_flight() {
+async fn a_live_unproven_daemon_link_is_a_proving_candidate_at_any_age() {
     let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
     let pid = "lease-link";
     let mut link = direct_link(pid, "ci-runner", "ci-runner", FakeQuic::flowing());
@@ -572,16 +572,119 @@ async fn a_fresh_unproven_daemon_link_is_a_proof_in_flight() {
     link.identity_device_pub = None;
     link.identity_state = filament_cap::capability::IdentityState::Pending;
     link.identity_binding = filament_cap::capability::BindingStrength::None;
-    let now = Instant::now();
-    link.established_at = Some(now);
+    link.established_at = Some(Instant::now() - Duration::from_secs(3600));
     conn.links.insert(pid.to_string(), link);
-    assert!(crate::conn::proof_in_flight(&conn, now), "fresh and unproven: in flight");
-    assert!(
-        !crate::conn::proof_in_flight(&conn, now + crate::conn::PROOF_IN_FLIGHT + Duration::from_secs(1)),
-        "unproven for longer than the bound: not in flight"
-    );
+    assert!(crate::conn::proving_candidate(&conn), "live, unproven, daemon: a candidate at any age");
     conn.note_announced_key(pid, [0x5a; 32]);
-    assert!(!crate::conn::proof_in_flight(&conn, now), "its key is known: nothing in flight");
+    assert!(!crate::conn::proving_candidate(&conn), "its key is known: nothing proving");
+}
+
+/// A verified proof marks the link proven on the loop at once (routing by
+/// key works, the principal stays fail-closed until the durable record
+/// confirms it), and a failed durable write restores the prior identity:
+/// the grants go with the proof.
+#[tokio::test]
+async fn provisional_proven_routes_by_key_and_unproves_on_write_failure() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "lease-link";
+    let mut link = direct_link(pid, "ci-runner", "ci-runner", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = true;
+    link.identity_device_pub = None;
+    link.identity_state = filament_cap::capability::IdentityState::Pending;
+    link.identity_binding = filament_cap::capability::BindingStrength::None;
+    conn.links.insert(pid.to_string(), link);
+    let key = [0x42u8; 32];
+    let cert = filament_id::DeviceCert {
+        device_pub: key,
+        user_pub: [0x43u8; 32],
+        expires: 4_102_444_800,
+        issued: 0,
+        sig: [0u8; 64],
+    };
+    let prior = crate::recv::identity::PriorIdentity::capture(conn.link(pid).unwrap());
+    assert_eq!(crate::access_gate::peer_device_key(conn.link(pid).unwrap()), None, "unproven: no key");
+    crate::recv::identity::mark_link_proven_provisional(
+        conn.link_mut(pid).unwrap(),
+        &cert,
+        None,
+    );
+    let l = conn.link(pid).unwrap();
+    assert_eq!(l.identity_binding, filament_cap::capability::BindingStrength::Proven);
+    assert!(!l.identity_confirmed, "provisional is not durable-confirmed");
+    assert_eq!(
+        l.principal_kind,
+        filament_cap::capability::PrincipalKind::Delegated { caps: Vec::new() },
+        "fail-closed principal until the durable record confirms one"
+    );
+    assert_eq!(
+        crate::access_gate::peer_device_key(l),
+        Some(key),
+        "a verified proof routes by key at once, with no durable write waited on"
+    );
+    assert!(!crate::conn::proving_candidate(&conn), "proven: no longer proving");
+
+    // The durable write fails: the prior identity returns, grants included.
+    prior.restore(conn.link_mut(pid).unwrap());
+    let l = conn.link(pid).unwrap();
+    assert_eq!(l.identity_binding, filament_cap::capability::BindingStrength::None);
+    assert_eq!(l.identity_device_pub, None);
+    assert_eq!(l.principal_kind, filament_cap::capability::PrincipalKind::OwnerDevice, "prior principal restored");
+    assert_eq!(crate::access_gate::peer_device_key(l), None, "un-proven: the key is gone");
+    assert!(crate::conn::proving_candidate(&conn), "un-proven again: a candidate again");
+}
+
+/// A warm request waiting on a proof is refused at once when that proof's
+/// durable write fails, so it takes the plain no-warm-path fallback instead
+/// of riding a link whose grants were just revoked. Waiters for other
+/// peers stay registered.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_waiter_is_refused_when_the_proof_write_fails() {
+    use tokio::io::AsyncReadExt;
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let key = [0x42u8; 32];
+    let peer = crate::petname::key_name(&key);
+    let mk_req = |peer: &str| {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        (
+            client,
+            crate::control::Req {
+                kind: crate::control::ReqKind::Exec {
+                    peer: peer.to_string(),
+                    argv: vec!["true".to_string()],
+                    cwd: None,
+                    env: Vec::new(),
+                    tty: false,
+                    ask: None,
+                },
+                sock: server,
+            },
+        )
+    };
+    let (mut refused_client, req) = mk_req(&peer);
+    conn.builds.pending_warm_execs.push(crate::l2::warm_exec::PendingWarmExec {
+        peer: peer.clone(),
+        req,
+        deadline: Instant::now() + Duration::from_secs(10),
+    });
+    let (_other_client, other_req) = mk_req("someone-else");
+    conn.builds.pending_warm_execs.push(crate::l2::warm_exec::PendingWarmExec {
+        peer: "someone-else".to_string(),
+        req: other_req,
+        deadline: Instant::now() + Duration::from_secs(10),
+    });
+
+    conn.reject_proof_waiters(&[peer]).await;
+
+    assert_eq!(conn.builds.pending_warm_execs.len(), 1, "only the failed proof's waiter was refused");
+    assert_eq!(conn.builds.pending_warm_execs[0].peer, "someone-else");
+    let mut line = String::new();
+    refused_client.read_to_string(&mut line).await.unwrap();
+    assert!(line.contains("\"ok\":false"), "{line}");
+    assert!(line.contains("no warm path"), "a plain miss the client falls back from: {line}");
 }
 
 /// Re-adopting an EXISTING link over LAN starts its identity over. A link

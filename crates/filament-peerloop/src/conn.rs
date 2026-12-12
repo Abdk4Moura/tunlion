@@ -550,6 +550,13 @@ pub struct Link {
     /// Principal kind: OwnerDevice or Delegated { caps }. A Delegated
     /// principal CANNOT exist without its ceiling — the compiler enforces it.
     pub principal_kind: PrincipalKind,
+    /// Whether the durable identity record for this link's proof has landed.
+    /// A proof verified on the loop marks the identity fields at once
+    /// (provisional, fail-closed principal) so routing by key does not wait
+    /// on the store lane; only a confirmed proof releases held work (a
+    /// parked open, a withheld ChannelReady). Cleared whenever the identity
+    /// fields are reset or replaced.
+    pub identity_confirmed: bool,
     /// The session's host facts. `resolve_peer_identity` reads the stored
     /// certificate and principal record through this, so `Link` never names a
     /// CLI module. It is the same object `Conn` carries.
@@ -1154,30 +1161,18 @@ impl Conn {
 /// transport pair, both of which this crate owns. The body now also resolves an
 /// exact authenticated LAN DEVICE reservation (routing only; the link stays
 /// untrusted and un-Proven).
-#[cfg_attr(not(unix), allow(dead_code))]
-/// How long after a link is established its identity proof counts as in
-/// flight: a proof lands within seconds (median 2 s); a link still unproven
-/// past this is not about to prove anything.
-pub const PROOF_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// The miss a warm request gets while a live daemon link is still proving
-/// which device it is: the target may be behind it. A client may ask again
-/// for a short while (`exec`: up to 3 s) before falling back. It starts with
-/// `no warm path` so an older client takes it as a plain miss.
-pub const WARM_MISS_PROVING: &str = "no warm path: a live link is still proving its key";
-
 /// Is a live link to a device's daemon still proving which device it is? A
-/// link re-made after a network change is live seconds before its identity
-/// proof lands, and until then it names no key, so a request by key misses
-/// it. Only a link established within `PROOF_IN_FLIGHT` counts. Pure over
-/// the links.
-pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
+/// link re-made after a network change is live before its identity proof
+/// verifies, and until then it names no key, so a request by key misses
+/// it. No age bound guesses whether the proof is coming: a warm request
+/// waits on the proving-to-proven transition itself (see
+/// `l2::warm_exec`), bounded by its own deadline. Pure over the links.
+pub fn proving_candidate(conn: &Conn) -> bool {
     conn.links.values().any(|l| {
         l.peer_daemon
             && l.transport.as_ref().is_some_and(|t| t.is_alive())
             && l.identity_state != filament_cap::capability::IdentityState::Resolved
             && crate::access_gate::peer_device_key(l).is_none()
-            && l.established_at.is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT)
     })
 }
 
@@ -1187,6 +1182,28 @@ pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transpo
 }
 
 impl Conn {
+    /// Refuse every warm request waiting on a proof for one of `names` (a
+    /// device key name, or the proved petname): that proof's durable write
+    /// failed, so the link was un-proven and riding it would send on a
+    /// grant that no longer stands. The refusal is a plain no-warm-path
+    /// miss, which is exactly the client's cold-fallback signal. Waiters
+    /// for other peers stay registered.
+    #[cfg(unix)]
+    pub async fn reject_proof_waiters(&mut self, names: &[String]) {
+        let pending = std::mem::take(&mut self.builds.pending_warm_execs);
+        let mut keep = Vec::new();
+        for w in pending {
+            if names.iter().any(|n| w.peer.eq_ignore_ascii_case(n)) {
+                w.req
+                    .reject("no warm path: its identity proof could not be recorded")
+                    .await;
+            } else {
+                keep.push(w);
+            }
+        }
+        self.builds.pending_warm_execs = keep;
+    }
+
     /// May this link carry a SEND to its target yet? Only a transport that
     /// authenticated itself, or a link that proved the device key:
     ///

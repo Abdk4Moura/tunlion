@@ -1956,6 +1956,7 @@ impl Conn {
                 identity_cert_expires: None,
                 identity_proven_fps: None,
                 principal_kind: PrincipalKind::OwnerDevice,
+                identity_confirmed: false,
                 host: self.host.clone(),
             },
         );
@@ -2390,6 +2391,7 @@ impl Conn {
                     } else {
                         PrincipalKind::OwnerDevice
                     },
+                    identity_confirmed: false,
                     host: self.host.clone(),
                 },
             );

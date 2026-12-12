@@ -277,18 +277,15 @@ pub(crate) async fn up_cmd(
             // so the receiver's console lands in daemon.log.
             let log_path = crate::platform::Paths::config_path("daemon.log");
             let args: Vec<&str> = daemon_argv.iter().map(String::as_str).collect();
-            let started = match crate::platform::spawn_detached(&exe, &args, &log_path) {
-                Ok(_) => {
-                    // Give the receiver a moment to write its pidfile.
-                    let mut live = false;
-                    for _ in 0..40 {
-                        if daemon_alive().is_some() {
-                            live = true;
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(250));
+            // Block on the ready edge (the receiver's loop answering), the
+            // same inherited signal `up --detach` waits on -- never a
+            // pidfile poll: a pidfile exists long before anything answers.
+            let started = match crate::platform::ready_pipe::ready_pipe() {
+                Ok((ready_writer, ready_reader)) => {
+                    match crate::platform::spawn_detached(&exe, &args, &log_path, Some(ready_writer)) {
+                        Ok(_) => ready_reader.wait_ready(std::time::Duration::from_secs(10)),
+                        Err(_) => false,
                     }
-                    live
                 }
                 Err(_) => false,
             };
