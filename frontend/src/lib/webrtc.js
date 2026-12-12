@@ -329,13 +329,26 @@ export function politeRole({ myUid, peerUid, myId, peerId }) {
   return myUid > peerUid || (myUid === peerUid && myId > peerId)
 }
 
-// Phase-1 compatibility only. Mixed-version peers can still disagree here;
-// this path is measured and must be removed in phase 2.
-export function legacyPoliteRole({ myUid, peerUid, myId, peerId }) {
-  console.warn('politeRole: legacy path', { peerPresent: true, uidAvailable: peerUid != null, myId, peerId })
-  if (myUid && peerUid && myUid !== peerUid) return myUid > peerUid
-  if (myId && peerId) return myId > peerId
-  return true
+// Peers whose link cannot be created yet because role election needs a
+// peer uid or the local sid. Entries are retained (known-peer identity is
+// recorded separately by the hook) and released only when both are known;
+// a guessed role can make both sides polite or both impolite.
+export class PendingLinks {
+  #byId = new Map()
+  defer(id, entry) { this.#byId.set(id, { ...entry, id }) }
+  drop(id) { this.#byId.delete(id) }
+  clear() { this.#byId.clear() }
+  has(id) { return this.#byId.has(id) }
+  ready(myId) {
+    if (!myId) return []
+    const out = []
+    for (const [id, entry] of this.#byId) {
+      if (!entry.uid) continue
+      out.push(entry)
+      this.#byId.delete(id)
+    }
+    return out
+  }
 }
 
 // A browser has no direct-QUIC rung: the native clients race an authenticated
@@ -652,29 +665,28 @@ export class PeerLink {
         this.sendSignal({ type: 'description', uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
       }
     } else if (data.type === 'candidate') {
-      // Hold candidates until there's a remote description to attach them to.
-      if (!this.pc.remoteDescription) {
-        this._pendingCandidates.push(data.candidate)
-        return
-      }
-      try {
-        await this.pc.addIceCandidate(data.candidate)
-      } catch (err) {
-        if (!this._ignoreOffer) rlog.warn('addIceCandidate failed', this.id.slice(-6), err)
-      }
+      // Hold candidates until there's a remote description to attach them to,
+      // and flush through the same pending queue afterwards so a rejected
+      // add is retried on the next flush instead of being dropped.
+      this._pendingCandidates.push(data.candidate)
+      if (!this.pc.remoteDescription) return
+      await this._flushCandidates()
     }
   }
 
   async _flushCandidates() {
     const pending = this._pendingCandidates
     this._pendingCandidates = []
+    const failed = []
     for (const c of pending) {
       try {
         await this.pc.addIceCandidate(c)
       } catch (err) {
-        rlog.warn('queued candidate failed', this.id.slice(-6), err)
+        if (!this._ignoreOffer) rlog.warn('queued candidate failed, keeping it pending', this.id.slice(-6), err)
+        failed.push(c)
       }
     }
+    if (failed.length) this._pendingCandidates = [...failed, ...this._pendingCandidates]
   }
 
   // Inspect the ICE stats to learn which path the connection actually took:
@@ -768,10 +780,10 @@ export class PeerLink {
     channel.onmessage = (e) => {
       if (this._keys && channel === this.channel) return this._onSealed(e.data)
       if (this._kex) return this._kex.onMessage(e.data)
-      // Arrived while the wasm module loads: the exchange's first message,
-      // and nothing more than a few can be honest.
-      if ((this._early ||= []).length >= 4) return this._refuseLink('the other device sent data before the link key exchange')
-      this._early.push(e.data)
+      // Arrived while the wasm module loads. Only the first message can be
+      // the exchange; extras racing ahead of the load are dropped, and the
+      // first message still gets its verdict from ChannelKex once loaded.
+      if (!this._early) this._early = [e.data]
     }
     // One persistent drain handler feeds ALL concurrent senders, never
     // clobbered by a per-transfer assignment (#4).
