@@ -5543,35 +5543,6 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
     }
 }
 
-/// `devices --json` names the held link's route as lan, direct or relay, from
-/// the daemon's own link list; the human row still calls out only lan.
-#[test]
-fn devices_json_route_names_lan_direct_and_relay() {
-    let links = json!({"links": [
-        {"name": "nas", "warm": true, "direct": true, "route": "lan"},
-        {"name": "Studio", "warm": true, "direct": true, "route": "direct-quic"},
-        {"name": "far", "warm": true, "direct": true, "route": "holepunched"},
-        {"name": "phone", "warm": true, "direct": false, "route": "relay"},
-        {"name": "cold", "warm": false, "direct": true, "route": "direct-quic"},
-        {"name": "webrtc", "warm": true, "direct": false, "route": "direct over eth0"},
-        {"name": "odd", "warm": true, "direct": false, "route": "something-new"},
-        {"name": "unlabelled", "warm": true, "direct": false},
-    ]});
-    let v = Some(&links);
-    assert_eq!(warm_route_kind(v, "nas"), Some("lan"));
-    assert_eq!(warm_route_kind(v, "studio"), Some("direct"));
-    assert_eq!(warm_route_kind(v, "far"), Some("direct"));
-    assert_eq!(warm_route_kind(v, "phone"), Some("relay"));
-    assert_eq!(warm_route_kind(v, "webrtc"), Some("direct"), "a direct ICE pair is direct, whatever `direct` says");
-    assert_eq!(warm_route_kind(v, "odd"), None, "an unknown label says nothing");
-    assert_eq!(warm_route_kind(v, "unlabelled"), None, "no label is not relay");
-    assert_eq!(warm_route_kind(v, "cold"), None, "not held");
-    assert_eq!(warm_route_kind(v, "absent"), None);
-    assert_eq!(warm_route_kind(None, "nas"), None);
-    assert_eq!(warm_device_route(v, "nas").as_deref(), Some("lan"));
-    assert_eq!(warm_device_route(v, "studio"), None, "the human row is unchanged");
-}
-
 /// quinn-proto's `__rustls-post-quantum-test` feature (enabled for
 /// `negotiated_group`) puts an `expect` on the key exchange group inside
 /// `handshake_data()`. On an ESTABLISHED connection the group is always
@@ -5734,10 +5705,29 @@ fn key_file_errors_are_prose_not_copy_paste_commands() {
 /// said it is locked down, and nothing for one that is not.
 #[test]
 fn the_menu_offers_lockdown_off_for_a_locked_own_device() {
-    let warm = serde_json::json!({ "sibling_lockdown": { "server": true, "laptop": false } });
+    let key = [7u8; 32];
+    let model = tunlion_view::ViewModel {
+        v: tunlion_view::Version1,
+        devices: vec![tunlion_view::DeviceView {
+            device_ref: tunlion_view::DeviceRefView {
+                label: Some("server".to_string()),
+                name_kind: tunlion_view::NameKind::Verified,
+                key: hex::encode(key),
+            },
+            state: tunlion_view::DeviceState::Online,
+            route: tunlion_view::RouteView { kind: tunlion_view::RouteKind::Direct, interface: None },
+            rtt_ms: Some(5),
+            last_seen: None,
+            membership: None,
+            lockdown: true,
+        }],
+        asks: tunlion_view::AsksView { pending: 0 },
+        outcomes: vec![],
+    };
+    let key_name = filament_peerloop::petname::key_name(&key);
     assert_eq!(
-        crate::dispatch::lockdown_off_actions(Some(&warm)),
-        vec![("Turn lockdown off on server".to_string(), "set lockdown off --device server".to_string())]
+        crate::dispatch::lockdown_off_actions(Some(&model)),
+        vec![("Turn lockdown off on server".to_string(), format!("set lockdown off --device {key_name}"))]
     );
     assert!(crate::dispatch::lockdown_off_actions(None).is_empty());
 }

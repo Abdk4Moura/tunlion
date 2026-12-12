@@ -109,3 +109,66 @@ fn a_listing_reads_the_stores_once_and_says_the_same() {
     // Outside the scope every reader goes to disk again.
     assert!(crate::dispatch::devices_json_rows_from(&all, None).is_empty());
 }
+
+/// The published model is the only presence oracle now: a device the
+/// model puts `up` (on-link) renders online with the lan route, a
+/// device the model puts `down` renders offline even with a fresh
+/// model last-seen, and a device absent from the model renders
+/// unknown — the deleted stamp/ping presence rule cannot promote it.
+#[test]
+fn model_state_drives_online_and_route_without_presence() {
+    let _cfg = crate::tests::scratch_config_dir("listing-model");
+    let dir = crate::settings::config_dir();
+    fixture(&dir);
+    let all = crate::devices_store::devices_load();
+    let now = crate::identity::now_secs();
+    let key = [1u8; 32];
+    let model_with = |link: tunlion_view::LinkInput, last_seen: Option<u64>| {
+        tunlion_view::project(
+            &tunlion_view::CoreSnapshot {
+                devices: vec![tunlion_view::DeviceInput {
+                    device_ref: tunlion_view::DeviceRefInput {
+                        key,
+                        short_key: "key 0101 0101".into(),
+                        key_name: filament_peerloop::petname::key_name(&key),
+                        display: tunlion_view::DisplayName::verified("dev-00"),
+                    },
+                    link,
+                    route: tunlion_view::RouteFacts {
+                        relayed: false,
+                        on_link: true,
+                        interface: None,
+                        readable: true,
+                    },
+                    last_seen,
+                    owner_enrolled: false,
+                    lockdown: false,
+                }],
+                asks: vec![],
+                outcomes: vec![],
+            },
+            now,
+        )
+    };
+
+    let up = model_with(tunlion_view::LinkInput::Up { rtt_ms: 9 }, None);
+    let rows = crate::dispatch::devices_json_rows_from(&all, Some(&up));
+    let dev0 = rows.iter().find(|r| r["name"] == json!("dev-00")).expect("dev-00 row");
+    assert_eq!(dev0["online"], json!(true), "{rows:#?}");
+    assert_eq!(dev0["route"], json!("lan"), "{rows:#?}");
+    let dev1 = rows.iter().find(|r| r["name"] == json!("dev-01")).expect("dev-01 row");
+    assert_eq!(dev1["online"], Value::Null, "absent from the model is unknown, not offline: {rows:#?}");
+
+    let entries = crate::device_view::device_entries(Some(&up));
+    let e0 = entries.iter().find(|e| e.name == "dev-00").expect("dev-00 entry");
+    assert_eq!(e0.online, Some(true));
+    assert_eq!(e0.route.as_deref(), Some("lan"));
+    let e1 = entries.iter().find(|e| e.name == "dev-01").expect("dev-01 entry");
+    assert_eq!(e1.online, None);
+
+    let down = model_with(tunlion_view::LinkInput::Down, Some(now));
+    let rows = crate::dispatch::devices_json_rows_from(&all, Some(&down));
+    let dev0 = rows.iter().find(|r| r["name"] == json!("dev-00")).expect("dev-00 row");
+    assert_eq!(dev0["online"], json!(false), "history never promotes: {rows:#?}");
+    assert_eq!(dev0["status"], json!("offline"));
+}

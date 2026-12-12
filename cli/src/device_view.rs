@@ -16,7 +16,6 @@ use crate::identity;
 use crate::load_owner_key;
 use crate::local_device_cert;
 use crate::ui;
-use crate::warm_device_names;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -194,72 +193,6 @@ pub(crate) fn roster_entry_listed(records: &[Value], petname: &str, device_pub_h
                 .is_some_and(|c| hex::encode(c.device_pub).eq_ignore_ascii_case(k))
         }) || r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(petname))
     })
-}
-
-#[cfg(test)]
-mod presence_tests {
-    use super::{presence, PRESENCE_FRESH_SECS};
-    use std::collections::HashSet;
-
-    const NOW: u64 = 1_800_000_000;
-
-    fn set(names: &[&str]) -> HashSet<String> {
-        names.iter().map(|n| n.to_string()).collect()
-    }
-
-    #[test]
-    fn a_link_whose_peer_is_there_is_online_whatever_the_stamp() {
-        assert_eq!(presence(Some(&set(&["mac"])), &set(&[]), "mac", 0, NOW), Some(true));
-    }
-
-    /// Names match exactly, as stored: no case folding.
-    #[test]
-    fn names_match_exactly() {
-        assert_eq!(presence(Some(&set(&["Mac"])), &set(&[]), "mac", 0, NOW), Some(false));
-        assert_eq!(presence(Some(&set(&[])), &set(&["Mac"]), "mac", NOW - 2, NOW), Some(true));
-    }
-
-    /// A frozen or powered-off peer on direct QUIC keeps its link "alive"
-    /// until the idle timeout and the daemon stamps it meanwhile. The failed
-    /// ping wins over the fresh stamp.
-    #[test]
-    fn a_daemon_link_that_failed_its_ping_is_offline_even_with_a_fresh_stamp() {
-        assert_eq!(presence(Some(&set(&[])), &set(&["mac"]), "mac", NOW - 1, NOW), Some(false));
-        assert_eq!(presence(Some(&set(&[])), &set(&["mac"]), "mac", NOW, NOW), Some(false));
-    }
-
-    /// No daemon link at all: a command process here (`tunlion shell dvps` on
-    /// the Mac, whose daemon has no link to dvps) stamps the device it holds
-    /// a link to. It was "seen 43m ago" while the owner typed into it.
-    #[test]
-    fn with_no_daemon_link_a_fresh_stamp_is_online() {
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dvps", NOW - 3, NOW), Some(true));
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dvps", NOW - PRESENCE_FRESH_SECS, NOW), Some(true));
-    }
-
-    #[test]
-    fn a_device_seen_before_the_window_is_offline() {
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "mac", NOW - PRESENCE_FRESH_SECS - 1, NOW), Some(false));
-        assert_eq!(presence(Some(&set(&["other"])), &set(&[]), "mac", 0, NOW), Some(false));
-    }
-
-    /// A wall clock that stepped back leaves stamps in the future; they do
-    /// not count as fresh beyond a few seconds of slack.
-    #[test]
-    fn a_stamp_from_the_future_is_not_fresh() {
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "mac", NOW + 3600, NOW), Some(false));
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "mac", NOW + 3, NOW), Some(true));
-        assert_eq!(presence(None, &set(&[]), "mac", NOW + 3600, NOW), None);
-    }
-
-    /// #217: no daemon answer is not "offline". A fresh stamp (a command
-    /// process's own link) still says online.
-    #[test]
-    fn with_no_daemon_only_a_fresh_stamp_says_anything() {
-        assert_eq!(presence(None, &set(&[]), "mac", NOW - 600, NOW), None);
-        assert_eq!(presence(None, &set(&[]), "mac", 0, NOW), None);
-        assert_eq!(presence(None, &set(&[]), "mac", NOW - 2, NOW), Some(true));
-    }
 }
 
 #[cfg(test)]
@@ -457,55 +390,8 @@ pub(crate) fn list_tier(
     tier_for(cert, same_owner, invited_as_person)
 }
 
-/// How recently a device must have been seen to count as online when the
-/// daemon holds no link to it. A command process (`shell`, `exec`, ...) on
-/// this device stamps the device it holds its own link to every 10 s
-/// (`l2::note_presence`), so such a device is never more than one stamp old.
-pub(crate) const PRESENCE_FRESH_SECS: u64 = 25;
-
-/// How far a stamp may sit in the future and still count: a wall clock that
-/// stepped back must not make every stamp fresh.
-const PRESENCE_CLOCK_SLACK_SECS: u64 = 5;
-
-/// Is `name` online? The one rule every surface uses (`devices`, its
-/// `--json`, the window and the tray through `requests --json`, the ladder
-/// picker). Pure.
-///
-/// - Online when the daemon holds a link to it whose peer is there now
-///   (`here`: its daemon link answered a liveness ping, or the link reaches
-///   one of its command processes, such as the owner's `tunlion shell` from
-///   a laptop whose own daemon has no link here).
-/// - Offline when the daemon's link to it did not answer (`silent`), whatever
-///   `lastSeen` says: a frozen or powered-off peer keeps a direct link
-///   "alive" until the QUIC idle timeout, and is stamped meanwhile.
-/// - With no daemon link either way: online when a process here saw it within
-///   [`PRESENCE_FRESH_SECS`] (a command process's own link), else offline
-///   when the daemon answered, else unknown (`None`, #217).
-pub(crate) fn presence(
-    here: Option<&std::collections::HashSet<String>>,
-    silent: &std::collections::HashSet<String>,
-    name: &str,
-    last_seen: u64,
-    now: u64,
-) -> Option<bool> {
-    if here.is_some_and(|h| h.contains(name)) {
-        return Some(true);
-    }
-    if silent.contains(name) {
-        return Some(false);
-    }
-    let fresh = last_seen > 0
-        && last_seen <= now + PRESENCE_CLOCK_SLACK_SECS
-        && now.saturating_sub(last_seen) <= PRESENCE_FRESH_SECS;
-    match here {
-        Some(_) => Some(fresh),
-        None => fresh.then_some(true),
-    }
-}
-
-pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::DeviceEntry> {
-    let warm_names = warm_device_names(warm);
-    let silent = crate::dispatch::silent_names(warm);
+pub(crate) fn device_entries(model: Option<&tunlion_view::ViewModel>) -> Vec<fleet_ui::devices::DeviceEntry> {
+    let model_by_key = model.map(crate::view_adapter::by_key);
     let same_owner = same_owner_key();
     // This device joined someone and its own access has ended: the rows of
     // that owner's devices say so instead of listing what it may no longer do.
@@ -552,7 +438,19 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 list_tier(cert.as_ref(), same_owner.as_ref(), invited_as_person)
             };
             let (last_seen, _, _) = devices_info(&name).unwrap_or((0, None, None));
-            let online = presence(warm.map(|_| &warm_names), &silent, &name, last_seen, now);
+            let cert_key = cert.as_ref().map(|c| c.device_pub);
+            let view = cert_key
+                .and_then(|k| model_by_key.as_ref().and_then(|m| m.get(&k)).copied())
+                .or_else(|| {
+                    // Code-paired devices carry no certificate here; the
+                    // model's proven label is the record name for them.
+                    model.and_then(|m| {
+                        m.devices.iter().find(|v| {
+                            v.device_ref.label.as_deref() == Some(name.as_str())
+                        })
+                    })
+                });
+            let online = view.map(crate::view_adapter::online_of);
             let last_seen = (last_seen > 0).then(|| {
                 let ago = now.saturating_sub(last_seen);
                 if ago < 60 {
@@ -620,9 +518,9 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             };
             let (verdict, detail) = row_verdict(&facts, now);
             // An own device that says it is locked down, as information.
-            let detail = match crate::sibling_lockdown(warm, &name) {
-                Some(true) if detail.is_empty() => "locked down".to_string(),
-                Some(true) => format!("locked down, {detail}"),
+            let detail = match view {
+                Some(v) if v.lockdown && detail.is_empty() => "locked down".to_string(),
+                Some(v) if v.lockdown => format!("locked down, {detail}"),
                 _ => detail,
             };
             // An access deadline keeps its severity colour; it is not said
@@ -640,7 +538,10 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 // `warm` is None and the row omits the status instead of
                 // rendering "offline" for every device always (`presence`).
                 online,
-                route: crate::warm_device_route(warm, &name),
+                route: view
+                    .filter(|v| v.route.kind == tunlion_view::RouteKind::Lan)
+                    .map(|_| "lan".to_string()),
+                model_key: cert_key.or_else(|| view.and_then(|v| crate::view_adapter::key_of(v))),
                 verdict,
                 detail,
                 countdown,
@@ -681,6 +582,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                             let detail = roster_row_label(&name, &my_name).to_string();
                             Some(fleet_ui::devices::DeviceEntry {
                                 verdict: None,
+                                model_key: None,
                                 name,
                                 tier: fleet_ui::devices::DeviceTier::MeshRoster,
                                 online: None, // unknown liveness (#217), never idle/offline
@@ -694,7 +596,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 })
                 .unwrap_or_default(),
         )
-        .chain(enrolled_entries(&records, warm, &warm_names, &silent, now))
+        .chain(enrolled_entries(&records, model, now))
         .collect()
 }
 
@@ -706,10 +608,8 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
 /// by its key name.
 fn enrolled_entries(
     records: &[Value],
-    warm: Option<&Value>,
-    warm_names: &std::collections::HashSet<String>,
-    silent: &std::collections::HashSet<String>,
-    now: u64,
+    model: Option<&tunlion_view::ViewModel>,
+    _now: u64,
 ) -> Vec<fleet_ui::devices::DeviceEntry> {
     let roster_pubs: Vec<String> = crate::roster::stored_roster()
         .and_then(|r| r["devices"].as_array().cloned())
@@ -719,18 +619,23 @@ fn enrolled_entries(
         .collect();
     let enrolled = crate::device_names::enrolled_members_here();
     let unlisted = crate::device_names::enrolled_unlisted(&enrolled, records, &roster_pubs);
-    let labels = if unlisted.is_empty() { Default::default() } else { crate::dispatch::devices_view::member_labels_here(warm) };
+    let by_key = model.map(crate::view_adapter::by_key);
     unlisted
         .into_iter()
         .map(|d| {
-            let device = crate::dispatch::devices_view::DeviceRef::resolve(&d, &labels);
-            let online = presence(warm.map(|_| warm_names), silent, &device.key_name, 0, now);
+            let view = by_key.as_ref().and_then(|m| m.get(&d).copied());
             fleet_ui::devices::DeviceEntry {
                 verdict: None,
-                name: device.label.clone(),
+                model_key: Some(d),
+                name: match view {
+                    Some(v) => tunlion_view::wording::name_word(&v.device_ref),
+                    None => tunlion_view::wording::unnamed_word().to_string(),
+                },
                 tier: fleet_ui::devices::DeviceTier::Fleet,
-                online,
-                route: crate::warm_device_route(warm, &device.key_name),
+                online: view.map(crate::view_adapter::online_of),
+                route: view
+                    .filter(|v| v.route.kind == tunlion_view::RouteKind::Lan)
+                    .map(|_| "lan".to_string()),
                 detail: String::new(),
                 countdown: String::new(),
                 last_seen: None,

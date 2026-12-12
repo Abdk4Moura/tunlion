@@ -10,6 +10,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod wording;
+
 pub const VIEW_MODEL_VERSION: u32 = 1;
 
 /// A device key, as the snapshot carries it.

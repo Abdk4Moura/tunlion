@@ -88,7 +88,7 @@ impl Client {
 }
 
 #[cfg(unix)]
-pub use imp::{read_line, try_list_warm_at, try_open_at};
+pub use imp::{read_line, try_list_warm_at, try_open_at, try_view_snapshot_at};
 
 // --------------------------------------------------------------- unix impl ----
 #[cfg(unix)]
@@ -141,6 +141,21 @@ mod imp {
     }
 
     /// `try_list_warm` against an explicit socket path for hermetic tests.
+    /// `try_view_snapshot` against an explicit socket path for hermetic tests.
+    /// The reply cap is generous: a snapshot is the whole model, not a
+    /// one-line status (list-warm's 16 KiB would truncate a large mesh).
+    pub async fn try_view_snapshot_at(path: &Path) -> Option<Value> {
+        let mut s = UnixStream::connect(path).await.ok()?;
+        let mut line = serde_json::to_vec(&serde_json::json!({ "op": "view-snapshot" })).ok()?;
+        line.push(b'\n');
+        s.write_all(&line).await.ok()?;
+        s.flush().await.ok()?;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(4), read_line(&mut s, 1 << 20))
+            .await.ok()?.ok()?;
+        let v: Value = serde_json::from_str(&reply).ok()?;
+        (v["ok"].as_bool() == Some(true)).then_some(v)
+    }
+
     pub async fn try_list_warm_at(path: &Path) -> Option<Value> {
         let mut s = UnixStream::connect(path).await.ok()?;
         let mut line = serde_json::to_vec(&json!({ "op": "list-warm" })).ok()?;
@@ -756,6 +771,10 @@ mod imp {
             try_list_warm_at(&self.path()).await
         }
 
+        pub async fn try_view_snapshot(&self) -> Option<Value> {
+            try_view_snapshot_at(&self.path()).await
+        }
+
 
         /// Ask our daemon to broker a private rendezvous with a fleet sibling.
         ///
@@ -969,6 +988,10 @@ mod stub {
         }
 
         pub async fn try_list_warm(&self) -> Option<Value> {
+            None
+        }
+
+        pub async fn try_view_snapshot(&self) -> Option<Value> {
             None
         }
 

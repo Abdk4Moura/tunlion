@@ -4449,6 +4449,7 @@ dependencies = [
  "tunlion-signal",
  "tunlion-transfer",
  "tunlion-transport",
+ "tunlion-view",
  "unicode-width",
  "webrtc",
  "windows-sys 0.59.0",
