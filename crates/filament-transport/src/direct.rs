@@ -334,6 +334,7 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 mod candidates;
+mod datagrams;
 mod handshake;
 /// The WireGuard preshared key exported from a direct link.
 pub mod wg_psk;
@@ -536,6 +537,7 @@ thread_local! {
 
 pub struct DirectTransport {
     conn: quinn::Connection,
+    datagrams: std::sync::OnceLock<datagrams::PrimaryDatagrams>,
     send: Arc<Mutex<SendStream>>,
     /// Immutable identity of this transport attempt, captured before the reader
     /// can enqueue any inbound event.
@@ -604,6 +606,13 @@ const KIND_DATA: u8 = 1;
 use crate::clock::now_ms;
 
 impl DirectTransport {
+    fn primary_datagrams(&self) -> Option<&datagrams::PrimaryDatagrams> {
+        self.primary.then(|| {
+            self.datagrams
+                .get_or_init(|| datagrams::PrimaryDatagrams::spawn(self.conn.clone()))
+        })
+    }
+
     /// Frame: [1B kind][4B BE len][payload].
     /// Every write on this link is BOUNDED BY PROGRESS, and a write that makes
     /// no progress within the bound closes the connection.
@@ -960,7 +969,22 @@ impl Transport for DirectTransport {
     // Datagrams are lossy + unordered, like the UDP WireGuard rides, so the inner
     // flow's own congestion control stays in charge.
     fn supports_datagrams(&self) -> bool {
-        true
+        self.primary
+    }
+
+    fn heartbeat_ready(&self) -> bool {
+        self.primary && self.conn.max_datagram_size().is_some()
+    }
+
+    fn send_heartbeat(&self, nonce: u64) -> Result<()> {
+        if self.is_dead() || self.primary_datagrams().is_none() {
+            return Err(anyhow!("no primary heartbeat lane"));
+        }
+        datagrams::write_heartbeat(&self.conn, crate::heartbeat::Frame::Probe(nonce))
+    }
+
+    fn take_heartbeat_ack(&self) -> Option<crate::heartbeat::HeartbeatAck> {
+        self.primary_datagrams()?.take_ack()
     }
     fn is_dead(&self) -> bool {
         // #312: a PRIMARY link whose peer ended its send half can never receive
@@ -1010,10 +1034,10 @@ impl Transport for DirectTransport {
     }
 
     async fn recv_datagram(&self) -> Result<bytes::Bytes> {
-        self.conn
-            .read_datagram()
+        self.primary_datagrams()
+            .ok_or_else(|| anyhow!("only a primary stream owns the datagram receive lane"))?
+            .recv_ip()
             .await
-            .map_err(|e| anyhow!("read_datagram: {e}"))
     }
 
     fn max_datagram_size(&self) -> Option<usize> {
@@ -1480,6 +1504,7 @@ pub fn make_transport_unread(
     );
     let transport: Arc<dyn Transport> = Arc::new(DirectTransport {
         conn,
+        datagrams: std::sync::OnceLock::new(),
         send: Arc::new(Mutex::new(send)),
         source,
         attempt,

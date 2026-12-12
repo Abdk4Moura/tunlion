@@ -31,6 +31,7 @@ export class ChannelKeys {
      * body. Throws when it does not authenticate.
      */
     open(msg: Uint8Array): Uint8Array;
+    openHeartbeat(frame: Uint8Array): Uint8Array | undefined;
     /**
      * Seal a control message (the JSON text).
      */
@@ -39,6 +40,7 @@ export class ChannelKeys {
      * Seal a data frame (`[sid][offset][payload]`).
      */
     sealFrame(frame: Uint8Array): Uint8Array;
+    sealHeartbeat(frame: Uint8Array): Uint8Array;
 }
 
 /**
@@ -195,6 +197,8 @@ export interface InitOutput {
     readonly channelAnswer: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly channelAnswerWithCoins: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly __wbg_channelkeys_free: (a: number, b: number) => void;
+    readonly channelkeys_sealHeartbeat: (a: number, b: number, c: number) => [number, number];
+    readonly channelkeys_openHeartbeat: (a: number, b: number, c: number) => [number, number];
     readonly channelkeys_sealControl: (a: number, b: number, c: number) => [number, number];
     readonly channelkeys_sealFrame: (a: number, b: number, c: number) => [number, number];
     readonly channelkeys_open: (a: number, b: number, c: number) => [number, number, number, number];

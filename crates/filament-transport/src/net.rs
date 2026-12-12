@@ -48,6 +48,8 @@ use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
+
+mod dc_heartbeat;
 use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::signaling_state::RTCSignalingState;
@@ -773,6 +775,20 @@ pub trait Transport: Send + Sync {
     fn is_alive(&self) -> bool {
         true
     }
+    /// The carrier can accept requests on a negotiated heartbeat lane.
+    fn heartbeat_ready(&self) -> bool {
+        false
+    }
+    /// Send a challenge on the heartbeat lane, never the application write
+    /// queue. This is I/O only; failure does not decide reachability.
+    fn send_heartbeat(&self, _nonce: u64) -> Result<()> {
+        anyhow::bail!("transport has no heartbeat lane")
+    }
+    /// Take an ACK stamped at the carrier. The link manager validates its
+    /// nonce, freshness and transport generation.
+    fn take_heartbeat_ack(&self) -> Option<crate::heartbeat::HeartbeatAck> {
+        None
+    }
     // --- L3 data plane (serve_tun): IP packets over unreliable datagrams ---
     /// Whether this transport can carry L3 datagrams. Direct-QUIC links use real
     /// QUIC datagrams; relay/DataChannel links carry them on a reserved sid (see
@@ -1008,6 +1024,7 @@ where
 
 pub struct DataChannelTransport {
     raw: Arc<RawDataChannel>,
+    heartbeat: Option<Arc<dc_heartbeat::Sidecar>>,
     // The immutable SourceId allocated for this build, before its first event
     // was enqueued. Re-armed readiness must carry THIS id, never a fresh one:
     // the exact-source gate accepts a transport only while its build source is
@@ -1116,6 +1133,18 @@ impl DataChannelTransport {
 
 #[async_trait]
 impl Transport for DataChannelTransport {
+    fn heartbeat_ready(&self) -> bool {
+        self.heartbeat.as_ref().is_some_and(|lane| lane.ready())
+    }
+
+    fn send_heartbeat(&self, nonce: u64) -> Result<()> {
+        self.heartbeat.as_ref().context("missing heartbeat lane")?.send(nonce)
+    }
+
+    fn take_heartbeat_ack(&self) -> Option<crate::heartbeat::HeartbeatAck> {
+        self.heartbeat.as_ref()?.take_ack()
+    }
+
     async fn send_control(&self, msg: &Value) -> Result<()> {
         if self.is_dead() {
             return Err(anyhow!("channel closed"));
@@ -1636,6 +1665,9 @@ pub const PC_OP_INLINE_BUDGET: Duration = Duration::from_millis(250);
 enum PcOp {
     Signal(Value, Option<tokio::sync::oneshot::Sender<Result<SignalOutcome>>>),
     RestartIce,
+    /// Create the heartbeat sidecar channel and drive its offer, serialized
+    /// with signals and ICE restarts so the three never glare.
+    HeartbeatChannel(Arc<dc_heartbeat::Sidecar>),
 }
 
 /// What the peer's negotiation task needs: shared handles only, so no
@@ -1911,11 +1943,28 @@ impl Peer {
             remote_pc: None,
         }));
         let kex = Arc::new(std::sync::Mutex::new(LinkKex::default()));
+        // The negotiation task starts before any channel is wired, so a
+        // late channel creation (the heartbeat sidecar) can queue its
+        // offer behind signals and ICE restarts instead of racing them.
+        let fps = Arc::new(Mutex::new((None, None)));
+        let worker = PcWorker {
+            id: peer_id.clone(),
+            polite,
+            pc: pc.clone(),
+            state: state.clone(),
+            fps: fps.clone(),
+            sio: sio.clone(),
+            generation,
+            #[cfg(test)]
+            hold: Arc::new(Mutex::new(())),
+        };
+        let ops_busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ops = worker.clone().spawn(ops_busy.clone());
         if !polite {
             let dc = pc.create_data_channel("filament", None).await?;
             wire_channel(
                 peer_id.clone(), dc, tx.clone(), closed.clone(), polite, source, state.clone(),
-                Arc::downgrade(&pc), kex.clone(),
+                Arc::downgrade(&pc), kex.clone(), Some(ops.clone()),
             )
             .await;
             let offer = pc.create_offer(None).await?;
@@ -1941,6 +1990,7 @@ impl Peer {
             let state = state.clone();
             let weak_pc = Arc::downgrade(&pc);
             let kex = kex.clone();
+            let ops = ops.clone();
             pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
                 let tx = tx.clone();
                 let closed = closed.clone();
@@ -1948,8 +1998,18 @@ impl Peer {
                 let state = state.clone();
                 let weak_pc = weak_pc.clone();
                 let kex = kex.clone();
+                let ops = ops.clone();
                 Box::pin(async move {
-                    wire_channel(pid, dc, tx, closed, polite, source, state, weak_pc, kex).await;
+                    if dc.label() == dc_heartbeat::LABEL {
+                        let sidecar = kex.lock().expect("kex state").heartbeat.clone();
+                        if let Some(sidecar) = sidecar.filter(|s| s.accept_incoming()) {
+                            sidecar.wire(dc).await;
+                        } else {
+                            let _ = dc.close().await;
+                        }
+                        return;
+                    }
+                    wire_channel(pid, dc, tx, closed, polite, source, state, weak_pc, kex, Some(ops)).await;
                 })
             }));
         }
@@ -1985,20 +2045,6 @@ impl Peer {
             });
         }
 
-        let fps = Arc::new(Mutex::new((None, None)));
-        let worker = PcWorker {
-            id: peer_id.clone(),
-            polite,
-            pc: pc.clone(),
-            state: state.clone(),
-            fps: fps.clone(),
-            sio: sio.clone(),
-            generation,
-            #[cfg(test)]
-            hold: Arc::new(Mutex::new(())),
-        };
-        let ops_busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ops = worker.clone().spawn(ops_busy.clone());
         unfinished.1 = None;
         let real = Box::new(RealPeer {
             id: peer_id.clone(),
@@ -2423,6 +2469,10 @@ impl PcWorker {
                         }
                     }
                     PcOp::RestartIce => self.restart_ice().await,
+                    PcOp::HeartbeatChannel(sidecar) => {
+                        sidecar.create(self.pc.clone()).await;
+                        self.emit_offer().await;
+                    }
                 }
                 busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -2432,8 +2482,13 @@ impl PcWorker {
 
     async fn restart_ice(&self) {
         let _ = self.pc.restart_ice().await;
-        // restart_ice marks negotiation needed; drive the new offer ourselves
-        // (webrtc-rs has no negotiationneeded auto-loop in this setup).
+        self.emit_offer().await;
+    }
+
+    /// Drive one offer ourselves and emit it: restart_ice and a late
+    /// data-channel creation both mark negotiation needed, and webrtc-rs
+    /// has no negotiationneeded auto-loop in this setup.
+    async fn emit_offer(&self) {
         if let Ok(offer) = self.pc.create_offer(None).await {
             if self.pc.set_local_description(offer).await.is_ok() {
                 if let Some(ld) = self.pc.local_description().await {
@@ -2988,6 +3043,7 @@ struct LinkKex {
     refusal: Option<String>,
     /// Data channels seen on this connection. Both ends open exactly one.
     channels: u32,
+    heartbeat: Option<Arc<dc_heartbeat::Sidecar>>,
 }
 
 /// Admit a data channel onto a connection, or refuse it. A connection carries
@@ -3113,6 +3169,7 @@ async fn wire_channel(
     signal: Arc<Mutex<PeerSignalState>>,
     pc: std::sync::Weak<RTCPeerConnection>,
     kex_state: Arc<std::sync::Mutex<LinkKex>>,
+    ops: Option<mpsc::UnboundedSender<PcOp>>,
 ) {
     let admitted = admit_channel(&mut kex_state.lock().expect("kex state"));
     if let Err(why) = admitted {
@@ -3132,6 +3189,7 @@ async fn wire_channel(
         let pc = pc.clone();
         let kex_state = kex_state.clone();
         let peer_id = peer_id.clone();
+        let ops = ops.clone();
         Box::pin(async move {
             let raw = match dc2.detach().await {
                 Ok(raw) => raw,
@@ -3142,7 +3200,7 @@ async fn wire_channel(
             };
             // The link carries nothing but the key exchange until it is keyed,
             // and no ChannelReady exists before then, so no caller can write.
-            tokio::spawn(open_keyed(peer_id, raw, tx, closed, polite, source, signal, pc, kex_state));
+            tokio::spawn(open_keyed(peer_id, raw, tx, closed, polite, source, signal, pc, kex_state, ops));
         })
     }));
 }
@@ -3160,6 +3218,7 @@ async fn open_keyed(
     signal: Arc<Mutex<PeerSignalState>>,
     pc: std::sync::Weak<RTCPeerConnection>,
     kex_state: Arc<std::sync::Mutex<LinkKex>>,
+    ops: Option<mpsc::UnboundedSender<PcOp>>,
 ) {
     {
         {
@@ -3176,13 +3235,15 @@ async fn open_keyed(
             })
             .await
             .unwrap_or(Err(KexFailure::TimedOut));
-            let (sealer, mut opener) = match keyed {
+            let (sealer, mut opener, heartbeat) = match keyed {
                 Ok(keys) => {
                     let binding = keys.binding();
                     crate::hooks::trace(&format!(
                         "tunlion: CHANNEL-KEYED ({peer_id}: binding {})",
                         binding[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()
                     ));
+                    let (sealer, opener, keys) = keys.split_with_heartbeat();
+                    let heartbeat = Arc::new(dc_heartbeat::Sidecar::new(keys, polite));
                     {
                         // Never re-key: a binding is set once per connection.
                         let mut st = kex_state.lock().expect("kex state");
@@ -3192,8 +3253,9 @@ async fn open_keyed(
                             return;
                         }
                         st.binding = Some(binding);
+                        st.heartbeat = Some(heartbeat.clone());
                     }
-                    keys.split()
+                    (sealer, opener, heartbeat)
                 }
                 Err(why) => {
                     refuse_link(&peer_id, &why, &kex_state, &pc);
@@ -3252,7 +3314,9 @@ async fn open_keyed(
                 let keepalives_heard = keepalives_heard.clone();
                 let peer_id = peer_id.clone();
                 let kex_state = kex_state.clone();
+                let heartbeat = heartbeat.clone();
                 let pc = pc.clone();
+                let ops = ops.clone();
                 async move {
                     loop {
                         let read = raw.read_data_channel(&mut buf).await;
@@ -3288,6 +3352,31 @@ async fn open_keyed(
                             Kind::Control => {
                                 if !closed.load(std::sync::atomic::Ordering::Relaxed) {
                                     if let Some(v) = crate::control_limits::decode_control(&body) {
+                                        if v["type"] == dc_heartbeat::CAPABILITY {
+                                            if !polite && heartbeat.claim() {
+                                                match &ops {
+                                                    // Serialized with signals and ICE restarts, with
+                                                    // its offer driven by the negotiation task.
+                                                    Some(ops) => {
+                                                        let _ = ops.send(PcOp::HeartbeatChannel(
+                                                            heartbeat.clone(),
+                                                        ));
+                                                    }
+                                                    // No negotiation task (manual wiring in tests):
+                                                    // create directly; the caller drives SDP itself.
+                                                    None => {
+                                                        let heartbeat = heartbeat.clone();
+                                                        let pc = pc.clone();
+                                                        tokio::spawn(async move {
+                                                            if let Some(pc) = pc.upgrade() {
+                                                                heartbeat.create(pc).await;
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            continue;
+                                        }
                                         if is_keepalive(&v) {
                                             keepalives_heard.store(true, std::sync::atomic::Ordering::Relaxed);
                                         }
@@ -3345,6 +3434,14 @@ async fn open_keyed(
             let mut ready = None;
             let write_gate = Arc::new(WriteGate::new(sealer));
             if !closed.load(std::sync::atomic::Ordering::Relaxed) {
+                if polite {
+                    let raw = raw.clone();
+                    let gate = write_gate.clone();
+                    tokio::spawn(async move {
+                        let cap = json!({ "type": dc_heartbeat::CAPABILITY }).to_string();
+                        let _ = write_within(&gate, DC_WRITE_STALL, Kind::Control, cap.as_bytes(), |m| write_raw(&raw, m)).await;
+                    });
+                }
                 // Relay/DataChannel links have NO QUIC keepalive, so an idle one
                 // on a container/DERP path is silently evicted in ~10s, after which
                 // warm-reuse refuses it (the 8s staleness gate) and falls back to a
@@ -3415,6 +3512,7 @@ async fn open_keyed(
                 }
                 let transport: Arc<dyn Transport> =
                     Arc::new(DataChannelTransport {
+                        heartbeat: Some(heartbeat),
                         raw, source, drained, dead, last_activity, last_heard, first_data,
                         peer_keepalives: keepalives_heard, answerer: polite,
                         write_gate,
@@ -3575,6 +3673,41 @@ mod negotiation_off_loop_tests {
         })
         .await
         .expect("the queued restart runs once released");
+    }
+
+    /// A heartbeat sidecar created mid-session drives its offer through
+    /// the negotiation task: creating the channel alone never negotiates
+    /// (webrtc-rs has no negotiationneeded auto-loop here), which wedged
+    /// the signaling state against later ICE restarts on relay links.
+    #[tokio::test]
+    async fn a_heartbeat_channel_op_drives_its_offer() {
+        let p = peer(false).await;
+        let fp_o = "SHA-256 0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20:21:22:23:24:25:26:27:28:29";
+        let fp_a = "SHA-256 F1:F2:F3:F4:F5:F6:F7:F8:F9:FA:FB:FC:FD:FE:E0:E1:E2:E3:E4:E5:E6:E7:E8:E9:EA:EB:EC:ED:EE:EF:D0:D1";
+        let (o, offer) = kex::Offerer::start();
+        let (answer, _a) = kex::answer(&offer, fp_o, fp_a).expect("an honest offer");
+        let (_sealer, _opener, beat) = o
+            .finish(&answer, fp_o, fp_a)
+            .expect("an honest answer")
+            .split_with_heartbeat();
+        let sidecar = Arc::new(dc_heartbeat::Sidecar::new(beat, false));
+        let real = p.as_real().expect("a real peer");
+        real.ops
+            .send(PcOp::HeartbeatChannel(sidecar))
+            .expect("queue the heartbeat channel op");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while p.negotiation_backlog() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the heartbeat op runs");
+        assert_eq!(
+            real.pc.signaling_state(),
+            RTCSignalingState::HaveLocalOffer,
+            "the op created the channel but never drove its offer"
+        );
+        p.close().await;
     }
 
     /// The inline bound leaves the event loop most of its iteration budget even

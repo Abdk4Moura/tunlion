@@ -228,6 +228,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
     let (l3_out_tx, _l3_out_rx) = mpsc::channel(1);
     let (_l3_in_tx, l3_in_rx) = mpsc::channel(1);
     let transport: Arc<dyn Transport> = Arc::new(DataChannelTransport {
+        heartbeat: None,
         raw,
         source,
         drained: Arc::new(Notify::new()),
@@ -561,6 +562,79 @@ async fn the_first_offerer_answers_a_restart_with_its_dtls_role() {
     let _ = peer.close().await;
 }
 
+#[tokio::test]
+async fn keyed_data_channel_negotiates_a_separate_heartbeat_lane() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        async fn pc(polite: bool) -> Arc<RTCPeerConnection> {
+            let mut se = SettingEngine::default();
+            se.detach_data_channels();
+            se.set_include_loopback_candidate(true);
+            se.set_answering_dtls_role(answering_dtls_role(polite)).unwrap();
+            let api = APIBuilder::new().with_setting_engine(se).build();
+            Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap())
+        }
+        async fn ready(mut rx: mpsc::UnboundedReceiver<Ev>) -> Arc<dyn Transport> {
+            loop {
+                if let Ev::Sourced { inner, .. } = rx.recv().await.expect("event queue") {
+                    if let Ev::ChannelReady(_, transport) = *inner { return transport; }
+                }
+            }
+        }
+        let a = pc(false).await;
+        let b = pc(true).await;
+        let (a_tx, a_rx) = mpsc::unbounded_channel();
+        let (b_tx, b_rx) = mpsc::unbounded_channel();
+        let b_kex = Arc::new(std::sync::Mutex::new(LinkKex::default()));
+        let b_weak = Arc::downgrade(&b);
+        let b_source = SourceId::next();
+        let b_signal = Arc::new(Mutex::new(PeerSignalState { pending_candidates: vec![], has_remote: true, remote_pc: Some(1) }));
+        let b_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        b.on_data_channel(Box::new(move |dc| {
+            let kex = b_kex.clone();
+            let tx = b_tx.clone();
+            let weak = b_weak.clone();
+            let signal = b_signal.clone();
+            let closed = b_closed.clone();
+            Box::pin(async move {
+                if dc.label() == dc_heartbeat::LABEL {
+                    let lane = kex.lock().unwrap().heartbeat.clone().expect("keyed primary first");
+                    assert!(lane.accept_incoming());
+                    lane.wire(dc).await;
+                } else {
+                    wire_channel("a".into(), dc, tx.into(), closed, true, b_source, signal, weak, kex, None).await;
+                }
+            })
+        }));
+        let dc = a.create_data_channel("filament", None).await.unwrap();
+        let a_signal = Arc::new(Mutex::new(PeerSignalState { pending_candidates: vec![], has_remote: true, remote_pc: Some(1) }));
+        wire_channel("b".into(), dc, a_tx.into(), Arc::new(std::sync::atomic::AtomicBool::new(false)), false,
+            SourceId::next(), a_signal, Arc::downgrade(&a), Arc::new(std::sync::Mutex::new(LinkKex::default())), None).await;
+        let mut gather = a.gathering_complete_promise().await;
+        a.set_local_description(a.create_offer(None).await.unwrap()).await.unwrap();
+        gather.recv().await;
+        b.set_remote_description(a.local_description().await.unwrap()).await.unwrap();
+        let mut gather = b.gathering_complete_promise().await;
+        b.set_local_description(b.create_answer(None).await.unwrap()).await.unwrap();
+        gather.recv().await;
+        a.set_remote_description(b.local_description().await.unwrap()).await.unwrap();
+        let (ta, tb) = tokio::join!(ready(a_rx), ready(b_rx));
+        while !ta.heartbeat_ready() || !tb.heartbeat_ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ta.send_heartbeat(42).unwrap();
+        loop {
+            if let Some(ack) = ta.take_heartbeat_ack() {
+                assert_eq!(ack.nonce, 42);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ta.is_alive() && tb.is_alive());
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+    }).await.expect("keyed heartbeat lane did not answer");
+}
+
 /// A restart offer that lands while we still gather is held, not refused:
 /// webrtc-ice rejects a restart mid-gathering and the offerer never hears back.
 #[test]
@@ -858,28 +932,177 @@ async fn a_peer_without_the_exchange_is_refused_with_the_sentence() {
 
 /// The gate's guarantee rests on one fact of the source: a channel is written
 /// only by the key exchange (its two messages) and by `write_raw`, which only
-/// the write gate calls with a sealed message. A new write elsewhere fails
-/// this until it is checked.
+/// a write gate calls. The crate's sources are discovered by walking `src/`
+/// at test time, so a new module (the heartbeat sidecar escaped a named-file
+/// list once) cannot add a writer unseen: any `write_raw` call must sit in a
+/// gate call on the same line, and the raw `write_data_channel` primitive
+/// stays in `write_raw` and the exchange only. No other crate in the
+/// workspace may reference either primitive.
 #[test]
 fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
-    let src = include_str!("../net.rs");
-    let writes: Vec<&str> = src
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with("//") && l.contains("write_data_channel("))
-        .collect();
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !matches!(name, "target" | ".git" | "node_modules") {
+                    walk(&path, out);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    // Production text of one file: everything before its trailing
+    // `#[cfg(test)] mod ...`, so test strings cannot trip (or hide) a writer.
+    fn production_text(text: &str) -> &str {
+        let mut from = 0;
+        while let Some(rel) = text[from..].find("#[cfg(test)]") {
+            let at = from + rel;
+            let rest = text[at + "#[cfg(test)]".len()..].trim_start_matches([' ', '\t']);
+            let rest = rest.strip_prefix('\n').unwrap_or(rest).trim_start();
+            if rest.starts_with("mod ") || rest.starts_with("mod\t") {
+                return &text[..at];
+            }
+            from = at + 1;
+        }
+        text
+    }
+    // One line, comment stripped: a trailing `// gate` must not count.
+    fn strip_comment(line: &str) -> &str {
+        match line.find(" //") {
+            Some(i) => line[..i].trim_end(),
+            None => line.trim_end(),
+        }
+    }
+    // The gate shape, precisely: `gate<word>.send(` or `write_within(&gate...`
+    // immediately wrapping the closure that carries the raw write.
+    fn gate_wraps(line: &str) -> bool {
+        let gate_opens = line.contains("write_within(&gate") || {
+            let mut rest = line;
+            let mut found = false;
+            while let Some(i) = rest.find("gate") {
+                let after = &rest[i + 4..];
+                let wbytes = after
+                    .char_indices()
+                    .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+                    .last()
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .unwrap_or(0);
+                if after[wbytes..].starts_with(".send(") {
+                    found = true;
+                    break;
+                }
+                rest = &after[wbytes.max(1)..];
+            }
+            found
+        };
+        gate_opens
+            && (line.contains("|m| write_raw(") || line.contains("|m| super::write_raw("))
+    }
+    fn fn_name(line: &str) -> Option<String> {
+        let at = line.find("fn ")?;
+        let name: String = line[at + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        (!name.is_empty()).then_some(name)
+    }
+    // Relative to the crate root (cargo runs tests there): spelling the
+    // manifest dir out would mark this crate "open" to the CI shard picker.
+    let transport_src =
+        std::fs::canonicalize("src").unwrap_or_else(|_| std::path::PathBuf::from("src"));
+    let mut files = Vec::new();
+    walk(&transport_src, &mut files);
+    assert!(
+        !files.is_empty(),
+        "discovery found no transport sources under {}",
+        transport_src.display()
+    );
+    let mut writes: Vec<String> = Vec::new();
+    // Every `write_raw` call site, pinned by file and enclosing function.
+    // A new writer needs an explicit edit here, checked like the code.
+    let mut sites: Vec<(String, String)> = Vec::new();
+    for path in &files {
+        let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if base == "tests.rs" || path.components().any(|c| c.as_os_str() == "tests") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&transport_src)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let mut enclosing = String::new();
+        for raw_line in production_text(&text).lines() {
+            let line = strip_comment(raw_line.trim());
+            if line.starts_with("//") {
+                continue;
+            }
+            if let Some(name) = fn_name(line) {
+                enclosing = name;
+            }
+            if line.contains("write_data_channel(") {
+                writes.push(line.to_string());
+            }
+            if line.contains("write_raw(") && !line.starts_with("async fn write_raw(") {
+                assert!(
+                    gate_wraps(line),
+                    "{}: raw write outside a write gate: {line}",
+                    path.display()
+                );
+                sites.push((rel.clone(), enclosing.clone()));
+            }
+        }
+    }
+    sites.sort();
+    let mut expected_sites: Vec<(String, String)> = [
+        ("net.rs", "open_keyed"),
+        ("net.rs", "open_keyed"),
+        ("net.rs", "open_keyed"),
+        ("net.rs", "send_control"),
+        ("net.rs", "send_frame"),
+        ("net/dc_heartbeat.rs", "wire"),
+    ]
+    .iter()
+    .map(|(f, fun)| (f.to_string(), fun.to_string()))
+    .collect();
+    expected_sites.sort();
     assert_eq!(
-        writes,
+        sites,
+        expected_sites,
+        "write_raw call sites changed; a new writer needs an explicit edit to this list"
+    );
+    assert_eq!(
+        writes.iter().map(String::as_str).collect::<Vec<_>>(),
         [
             "raw.write_data_channel(&message, false).await?;",
             "raw.write_data_channel(&Bytes::from(offer), false).await.map_err(|_| KexFailure::Closed)?;",
             "raw.write_data_channel(&Bytes::from(answer), false).await.map_err(|_| KexFailure::Closed)?;",
-        ]
+        ],
+        "the raw channel primitive escaped write_raw and the key exchange"
     );
-    let raw_writes: Vec<&str> =
-        src.lines().map(str::trim).filter(|l| !l.starts_with("//") && l.contains("write_raw(")).collect();
-    assert_eq!(raw_writes.len(), 5, "write_raw is defined once and called only through the gate: {raw_writes:#?}");
-    assert!(raw_writes.iter().skip(1).all(|l| l.contains("|m| write_raw(")), "{raw_writes:#?}");
+    // No other crate references either primitive (comment lines excluded; the
+    // terminal `ui::write_raw` and secret-write's own helper are different
+    // functions and do not match these needles).
+    let root = std::fs::canonicalize("../..").unwrap_or_else(|_| std::path::PathBuf::from("../.."));
+    let mut all = Vec::new();
+    walk(&root, &mut all);
+    for path in &all {
+        if path.starts_with(&transport_src) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        for line in text.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
+            assert!(
+                !line.contains("write_data_channel(") && !line.contains("write_raw(&"),
+                "{}: transport channel primitive referenced outside filament-transport: {line}",
+                path.display()
+            );
+        }
+    }
 }
 
 /// One data channel per connection, keyed once. A second channel, or keying a
