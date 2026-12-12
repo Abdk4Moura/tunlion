@@ -662,8 +662,8 @@ fn enrolled_entries(
     unlisted
         .into_iter()
         .map(|d| {
-            let name = filament_peerloop::petname::key_name(&d);
-            let online = presence(warm.map(|_| warm_names), &name);
+            let device = crate::dispatch::devices_view::DeviceRef::resolve(&d, &labels);
+            let online = presence(warm.map(|_| warm_names), &device.key_name);
             fleet_ui::devices::DeviceEntry {
                 verdict: None,
                 name: device.label.clone(),
