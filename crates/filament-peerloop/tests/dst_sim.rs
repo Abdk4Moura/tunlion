@@ -813,3 +813,32 @@ fn test_completion_sweep_finalize_stays_off_the_loop() {
     assert_eq!(partial_len("sweep"), None, "the partial was left behind");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
+
+/// Guard against real-time leaks into the sim: with the access lock held, a
+/// bounded store wait in a sim build must come back busy at once, never by
+/// sleeping the runtime thread against a real-clock deadline.
+#[test]
+fn sim_store_wait_is_busy_at_once_not_a_real_sleep() {
+    use filament_peerloop::access_store::{AccessLock, PersistentAccessStore, SharedAccessStore};
+    let dir = std::env::temp_dir().join(format!("tunlion-sim-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("guard dir");
+    std::fs::create_dir_all(dir.join("access")).expect("guard access dir");
+    let _held = AccessLock::acquire(&dir.join("access/access.lock")).expect("hold the lock");
+    let cache = SharedAccessStore::new();
+    let started = Instant::now();
+    let err = cache
+        .with_store_within(&dir, std::time::Duration::from_secs(3), |_| Ok(()))
+        .expect_err("a held lock is busy, not a wait");
+    let elapsed = started.elapsed();
+    assert!(
+        filament_peerloop::access_store::is_busy(&err),
+        "expected busy, got: {err:#}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "sim wait slept for {elapsed:?} of real time; poll_until must not sleep in sim builds"
+    );
+    let _ = PersistentAccessStore::exists(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
