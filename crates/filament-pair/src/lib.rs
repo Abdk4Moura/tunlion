@@ -798,18 +798,29 @@ mod wasm {
         binding: [u8; 32],
         sealer: channel::Sealer,
         opener: channel::Opener,
+        heartbeat: channel::HeartbeatKeys,
     }
 
     impl From<channel::Keys> for ChannelKeys {
         fn from(k: channel::Keys) -> ChannelKeys {
             let binding = k.binding();
-            let (sealer, opener) = k.split();
-            ChannelKeys { binding, sealer, opener }
+            let (sealer, opener, heartbeat) = k.split_with_heartbeat();
+            ChannelKeys { binding, sealer, opener, heartbeat }
         }
     }
 
     #[wasm_bindgen]
     impl ChannelKeys {
+        #[wasm_bindgen(js_name = sealHeartbeat)]
+        pub fn seal_heartbeat(&self, frame: &[u8]) -> Vec<u8> {
+            self.heartbeat.seal(frame)
+        }
+
+        #[wasm_bindgen(js_name = openHeartbeat)]
+        pub fn open_heartbeat(&self, frame: &[u8]) -> Option<Vec<u8>> {
+            self.heartbeat.open(frame).map(<[u8]>::to_vec)
+        }
+
         /// Seal a control message (the JSON text).
         #[wasm_bindgen(js_name = sealControl)]
         pub fn seal_control(&mut self, text: &str) -> Vec<u8> {

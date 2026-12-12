@@ -30,10 +30,11 @@
 //! reliable channel under it (SCTP inside DTLS) does. It protects what is
 //! read, not whether every message arrived.
 //!
-//! One channel per connection, keyed once: the transports refuse a second
-//! channel and never re-key a connection that has a binding.
+//! One application channel per connection, keyed once. A separately
+//! negotiated heartbeat lane uses directional MAC keys derived under
+//! independent HKDF labels, without sharing the application counters.
 //!
-//! Reserved for derived keys (not derived here yet): further secrets come from
+//! Further derived keys come from
 //! the same HKDF (salt = binding, ikm = ss_mlkem) with their own info labels,
 //! never from the two direction keys. `tunlion-channel-kex-v1 wireguard-psk`
 //! is reserved for a WireGuard preshared key bound to a link keyed here; a
@@ -47,10 +48,11 @@
 //! the browser (through the wasm module) drive it.
 
 use crate::{OsRngCompat, KEM_CIPHERTEXT_LEN, KEM_DK_LEN, KEM_KEY_LEN};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use rand_core::RngCore;
 use sha2_pake::{Digest, Sha256};
 
@@ -59,6 +61,8 @@ const LABEL: &[u8] = b"tunlion-channel-kex-v1";
 const KEM_NAME: &[u8] = b"ML-KEM-768";
 const INFO_OFFERER: &[u8] = b"tunlion-channel-kex-v1 offerer to answerer";
 const INFO_ANSWERER: &[u8] = b"tunlion-channel-kex-v1 answerer to offerer";
+const INFO_BEAT_OFFERER: &[u8] = b"tunlion-heartbeat-v1 offerer to answerer";
+const INFO_BEAT_ANSWERER: &[u8] = b"tunlion-heartbeat-v1 answerer to offerer";
 const MAGIC: [u8; 4] = *b"TLKX";
 /// The version of the exchange. No compatibility: any other is refused.
 pub const VERSION: u8 = 1;
@@ -256,10 +260,20 @@ fn derive(ss: &[u8], ek: &[u8], ct: &[u8], fp_offerer: &str, fp_answerer: &str, 
     hk.expand(INFO_OFFERER, &mut o2a).expect("32 bytes is a valid HKDF length");
     hk.expand(INFO_ANSWERER, &mut a2o).expect("32 bytes is a valid HKDF length");
     let (send, recv) = if offerer { (&o2a, &a2o) } else { (&a2o, &o2a) };
+    let mut beat_send = Zeroizing::new([0u8; 32]);
+    let mut beat_recv = Zeroizing::new([0u8; 32]);
+    let (send_info, recv_info) = if offerer {
+        (INFO_BEAT_OFFERER, INFO_BEAT_ANSWERER)
+    } else {
+        (INFO_BEAT_ANSWERER, INFO_BEAT_OFFERER)
+    };
+    hk.expand(send_info, &mut beat_send[..]).expect("valid HKDF length");
+    hk.expand(recv_info, &mut beat_recv[..]).expect("valid HKDF length");
     let keys = Keys {
         binding,
         sealer: Sealer { aead: ChaCha20Poly1305::new(Key::from_slice(send)), next: 0 },
         opener: Opener { aead: ChaCha20Poly1305::new(Key::from_slice(recv)), next: 0 },
+        heartbeat: HeartbeatKeys { send: beat_send, recv: beat_recv },
     };
     o2a.zeroize();
     a2o.zeroize();
@@ -271,6 +285,7 @@ pub struct Keys {
     binding: [u8; 32],
     sealer: Sealer,
     opener: Opener,
+    heartbeat: HeartbeatKeys,
 }
 
 impl Keys {
@@ -283,6 +298,54 @@ impl Keys {
     pub fn split(self) -> (Sealer, Opener) {
         (self.sealer, self.opener)
     }
+
+    pub fn split_with_heartbeat(self) -> (Sealer, Opener, HeartbeatKeys) {
+        (self.sealer, self.opener, self.heartbeat)
+    }
+}
+
+/// A separate directional MAC domain for unordered heartbeat frames. A
+/// frame can arrive out of order; challenge expiry and replay protection
+/// belong to the requester, not to the reliable channel's counter.
+pub struct HeartbeatKeys {
+    send: Zeroizing<[u8; 32]>,
+    recv: Zeroizing<[u8; 32]>,
+}
+
+impl HeartbeatKeys {
+    pub const TAG_LEN: usize = 32;
+
+    pub fn seal(&self, frame: &[u8]) -> Vec<u8> {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.send[..]).expect("valid MAC key");
+        mac.update(frame);
+        let mut out = Vec::with_capacity(frame.len() + Self::TAG_LEN);
+        out.extend_from_slice(frame);
+        out.extend_from_slice(&mac.finalize().into_bytes());
+        out
+    }
+
+    pub fn open<'a>(&self, packet: &'a [u8]) -> Option<&'a [u8]> {
+        let (frame, tag) = packet.split_at_checked(packet.len().checked_sub(Self::TAG_LEN)?)?;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.recv[..]).expect("valid MAC key");
+        mac.update(frame);
+        mac.verify_slice(tag).ok()?;
+        Some(frame)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn heartbeat_mac_binds_direction_and_generation() {
+    let (_, _, a) = derive(&[1; 32], b"ek", b"ct", "a", "b", true).split_with_heartbeat();
+    let (_, _, b) = derive(&[1; 32], b"ek", b"ct", "a", "b", false).split_with_heartbeat();
+    let (_, _, other) = derive(&[1; 32], b"ek", b"new ct", "a", "b", false).split_with_heartbeat();
+    let mut packet = a.seal(b"challenge");
+    assert_eq!(b.open(&packet), Some(&b"challenge"[..]));
+    assert_eq!(a.open(&packet), None, "no reflection");
+    assert_eq!(other.open(&packet), None, "no carryover to a new generation");
+    packet[0] ^= 1;
+    assert_eq!(b.open(&packet), None, "no modification");
+    assert_eq!(b.open(&packet[..HeartbeatKeys::TAG_LEN - 1]), None);
 }
 
 fn nonce(counter: u64) -> Nonce {

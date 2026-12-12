@@ -397,10 +397,22 @@ impl Conn {
         gone
     }
 
+    /// Idle bound (ms) for discharging a deferred leave whose transport is
+    /// alive but silent: an ICE restart's gathering can stall frames well
+    /// past the 3s flowing threshold (C9 evidence: ~11s+ of alloc retries),
+    /// so the backstop sits at a restart budget, not a flow tick. A dead
+    /// transport discharges at once regardless of this bound.
+    const DEFERRED_REAP_IDLE_MS: u64 = 30_000;
+
     /// #28: re-check every deferred peer-left. Called on every main-loop tick
-    /// (idempotent, cheap). A deferred sid is discharged when it is no longer
-    /// flowing, its data channel went idle past the threshold OR died
-    /// (idle_ms == u64::MAX). We then re-inject the ORIGINAL peer-left payload
+    /// (idempotent, cheap). A deferred sid is discharged when its transport
+    /// is DEAD (or gone), or when a still-alive transport has been idle past
+    /// the restart budget below: flow-idle alone at the old 3s threshold
+    /// never discharges, because an ICE restart's gathering stalls frames
+    /// for seconds on a live pc and the old reap tore such transfers down
+    /// mid-restart (C9). The budget backstop bounds the blackhole case (peer
+    /// vanished with no close, transport never dies) instead of leaking the
+    /// deferral forever. We then re-inject the ORIGINAL peer-left payload
     /// (flagged force) so the normal Ev::PeerLeft handler runs verbatim, same
     /// loop-side flush/messaging/rejoin behaviour as a non-deferred leave, with
     /// the link now correctly dropped. A sid that vanished from `links` (e.g. a
@@ -416,7 +428,14 @@ impl Conn {
             .digest
             .deferred_left
             .iter()
-            .filter(|(sid, _)| !self.links.contains_key(*sid) || !self.link_flowing(sid))
+            .filter(|(sid, _)| {
+                !self.links.contains_key(*sid)
+                    || self.transport_of(sid).is_none_or(|t| {
+                        t.is_dead()
+                            || t.idle_ms() >= Self::DEFERRED_REAP_IDLE_MS
+                            || (!self.link_flowing(sid) && !t.is_gathering())
+                    })
+            })
             .map(|(sid, v)| (sid.clone(), v.clone()))
             .collect();
         for (sid, mut payload) in ready {
@@ -424,7 +443,7 @@ impl Conn {
             if !self.links.contains_key(&sid) {
                 continue; // link already gone (superseded); nothing to drop
             }
-            // Force the drop this time (the channel is now idle/dead).
+            // Force the drop this time (the transport is dead).
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("__fil_force_drop".into(), Value::Bool(true));
             }
@@ -434,7 +453,7 @@ impl Conn {
                 .unwrap_or_else(|| "peer".into());
             // DEBUG, resilience internal (deferred-leave reap).
             self.log.debug(&format!(
-                "{name} link went idle after deferred leave, dropping now"
+                "{name} transport dead after deferred leave, dropping now"
             ));
             // Re-inject so the loop's own peer-left branch handles partials,
             // messaging and the rejoin window exactly as a fresh leave would.
