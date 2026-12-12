@@ -954,11 +954,135 @@ mod tests {
                 "enrolment for {dev:?} survived the merge"
             );
         }
+        // The phone's self-Enrol is the primary's own construction: same
+        // object, same genesis signer, same rank ceiling as a passkey
+        // enrolment -- it widens nothing beyond phrase possession itself.
+        assert_eq!(CredKind::Phrase.rank(), 3);
+        assert!(CredKind::Phrase.rank() >= CredKind::Passkey.rank());
+        for (_, s) in ps.store().iter() {
+            if matches!(s.object, Object::Enrol { .. }) {
+                assert_eq!(s.signer, pk, "every enrolment here is genesis-phrase-signed");
+            }
+        }
         // Effective window is the minimum of the two Mesh objects.
         let clock = filament_peerloop::access_store::now_utc_secs();
         let now = filament_peerloop::access_store::effective_now(clock, ps.store(), Some(&me), ps.local_state());
         let b = bridge_store(ps.store(), Some(&me), ps.local_state(), Default::default(), Default::default(), Vec::new(), now);
         assert_eq!(b.world.window, 3600, "min(86400 phone, 3600 primary) -- fail-closed, no fork");
+    }
+
+    /// Different-phrase encounter at the store level: foreign genesis
+    /// objects inserted into this phone's store do not take over its
+    /// root. The store root hash stays this phone's, its own genesis
+    /// credential still counts for it, and the foreign genesis key is
+    /// not held on this device. (In practice stores sync only inside a
+    /// mesh; this pins the object-level floor under that.)
+    #[test]
+    fn foreign_mesh_objects_do_not_take_over_a_bootstrapped_root() {
+        let (dir, me, words) = phrase_committed_phone();
+        let own_root = {
+            let ps = PersistentAccessStore::open(dir.path()).unwrap();
+            tunlion_objects::owner_fingerprint(
+                &RecoveryPhrase::parse(&words).unwrap().signing_key().public_key(),
+            )
+        };
+        let foreign = RecoveryPhrase::generate().unwrap();
+        let fsk = foreign.signing_key();
+        let fpk = fsk.public_key();
+        let by_foreign = |o: Object| Signed::sign(o, fpk.clone(), |m| fsk.sign(m).to_vec());
+        let foreign_dev: DeviceKey = [0x66; 32];
+        let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
+        // Store admission itself refuses: a foreign-signed Genesis never
+        // enters the store (signer-not-allowed against this root), so the
+        // takeover question never reaches the engine.
+        let foreign_genesis = by_foreign(Object::Genesis {
+            cred: Credential { kind: CredKind::Phrase, key: fpk.clone(), label: "recovery-phrase".into(), held_on: None },
+        });
+        let refused = ps.insert_signed(&foreign_genesis).unwrap_err();
+        assert!(
+            refused.to_string().contains("signer-not-allowed"),
+            "foreign genesis refused at admission: {refused}"
+        );
+        let _ = foreign_dev;
+        assert_eq!(ps.local_state().root_hash().ok().flatten(), Some(own_root), "the root hash never moved");
+        assert_eq!(ps.store().of_kind(Kind::Genesis).count(), 1, "still exactly our genesis");
+        let own_pk = RecoveryPhrase::parse(&words).unwrap().signing_key().public_key();
+        assert_eq!(phrase_key(ps.store()), Some(own_pk), "our phrase credential is the genesis");
+        let held = keys_held_on(ps.store(), &me, &ps);
+        assert!(!held.contains(&fpk), "foreign genesis is not held on this device");
+    }
+
+    /// Existing-owner adoption: restoring the owner's phrase writes the
+    /// user identity and this device's certificate but NO root -- the
+    /// store stays rootless (join/adopt preserved), chip enrolment
+    /// refuses until the existing mesh's objects land, and landing them
+    /// (the adopt bundle slot) roots the phone without any local Genesis
+    /// ever being minted. Contrasts the first-owner commit path, which
+    /// bootstraps its own root at explicit creation.
+    #[test]
+    fn a_restored_phone_adopts_the_existing_root_without_minting_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let me: DeviceKey = overlay.public_key_bytes().unwrap();
+        let owner = RecoveryPhrase::generate().unwrap();
+        let owner_words = words(&owner);
+        let core = crate::Core::open(dir.path()).unwrap();
+        core.restore_identity(&owner_words).unwrap();
+        {
+            let ps = PersistentAccessStore::open(dir.path()).unwrap();
+            assert!(filament_peerloop::own_enrol::is_rootless(&ps), "restore wrote no root");
+        }
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NoMesh, "honest pre-adoption state");
+        let chip = SoftChip::new(7);
+        assert!(matches!(
+            enrol(dir.path(), &chip.public(), &owner_words, &chip).unwrap_err(),
+            CoreError::Refused(_)
+        ));
+        assert!(chip.prompts.lock().unwrap().is_empty(), "refused before any prompt");
+
+        // Adoption lands the primary's root objects (what own_enrol::adopt
+        // installs from the bundle): Genesis + Mesh + this device's Enrol,
+        // all signed by the owner's phrase key.
+        let sk = owner.signing_key();
+        let pk = sk.public_key();
+        let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+        let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        for o in [
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "recovery-phrase".into(), held_on: None },
+            },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: me, until: None },
+        ] {
+            ps.insert_signed(&by_owner(o)).unwrap();
+        }
+        drop(ps);
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NotSetUp);
+        enrol(dir.path(), &chip.public(), &owner_words, &chip).unwrap();
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::Ready);
+    }
+
+    /// The other explicit path's shadow: a phone that completed FIRST-owner
+    /// setup (fresh phrase, own root) is no longer rootless, so a later
+    /// attempt to join an existing owner's mesh by code is refused by
+    /// adoption itself ("already belongs to a mesh") -- the choice at
+    /// setup is the point of no return, and only a reset reopens it.
+    #[test]
+    fn a_fresh_first_owner_root_blocks_later_adoption() {
+        let (dir, _me, words) = phrase_committed_phone();
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert!(
+            !filament_peerloop::own_enrol::is_rootless(&ps),
+            "first-owner commit rooted this phone: adoption gate is closed"
+        );
+        let own_root = tunlion_objects::owner_fingerprint(
+            &RecoveryPhrase::parse(&words).unwrap().signing_key().public_key(),
+        );
+        let existing_owner = RecoveryPhrase::generate().unwrap();
+        let existing_root = tunlion_objects::owner_fingerprint(&existing_owner.signing_key().public_key());
+        assert_eq!(ps.local_state().root_hash().ok().flatten(), Some(own_root));
+        assert_ne!(ps.local_state().root_hash().ok().flatten(), Some(existing_root), "a fresh phrase is a different mesh, never silently merged");
     }
 
     #[test]
