@@ -797,9 +797,10 @@ pub(crate) enum Cmd {
         /// Proxy bind address (default: 127.0.0.1)
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
-        /// HTTP CONNECT proxy port (0 = disabled)
-        #[arg(long, default_value_t = 0)]
-        http_port: u16,
+        /// HTTP CONNECT proxy port (not given = disabled; 0 = ephemeral,
+        /// kernel-assigned, printed in the startup banner)
+        #[arg(long)]
+        http_port: Option<u16>,
         /// Allow --bind to a non-loopback address (the proxy is then reachable
         /// from the network, guarded only by its password). Refused without it.
         #[arg(long)]

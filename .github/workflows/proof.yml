@@ -31,7 +31,7 @@ on:
     - cron: "17 3 * * *"
 
 concurrency:
-  group: proof-${{ github.ref }}
+  group: proof-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 jobs:

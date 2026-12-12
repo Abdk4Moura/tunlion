@@ -220,7 +220,7 @@ on:
   workflow_dispatch: {}
 
 concurrency:
-  group: gate-suite-${{ github.ref }}-${{ github.event_name }}
+  group: gate-suite-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:

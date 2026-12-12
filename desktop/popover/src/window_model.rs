@@ -102,12 +102,15 @@ pub fn devices(v: &Value) -> Vec<Device> {
         .into_iter()
         .flatten()
         .filter_map(|d| {
-            let name = d["name"].as_str()?.to_string();
-            if name.is_empty() {
+            let shown = d["name"].as_str()?.to_string();
+            if shown.is_empty() {
                 return None;
             }
-            let label = safe_text(&name);
-            let removed = hidden_chars(&name);
+            // A join-key member is shown by the name it says it has and
+            // addressed by its key name: commands use `keyName`.
+            let name = d["keyName"].as_str().filter(|k| !k.is_empty()).unwrap_or(&shown).to_string();
+            let label = tunlion_desktop_common::plain_keys(&safe_text(&shown));
+            let removed = hidden_chars(&shown);
             let label = if label.is_empty() { "(unnamed)".to_string() } else { label };
             let mut cap_ends: Vec<(String, u64)> =
                 d["capEnds"].as_object().into_iter().flatten().filter_map(|(k, t)| Some((k.clone(), t.as_u64()?))).collect();
@@ -1088,6 +1091,15 @@ impl Fleet {
 /// Groups are the join keys' groups (a key names the groups its devices
 /// join); the rules ("Who can do what") arrive with #964, and until then
 /// that line is left out.
+/// A pending change in words: the CLI's `sentence` (names, no whole key),
+/// or, from an older tunlion, its `summary` with any whole key made short.
+fn change_words(item: &Value) -> String {
+    match item["sentence"].as_str().filter(|s| !s.is_empty()) {
+        Some(s) => safe_text(s),
+        None => tunlion_desktop_common::plain_keys(item["summary"].as_str().unwrap_or("a change")),
+    }
+}
+
 pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value>, here: &str) -> Fleet {
     let creds = owner.and_then(|o| o["credentials"].as_array()).map(Vec::as_slice).unwrap_or_default();
     let live = |c: &&Value| c["live"].as_bool() == Some(true);
@@ -1108,7 +1120,7 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
     let mut lines = vec![("Owner keys".to_string(), String::new(), owner_line)];
     let items = pending.and_then(|p| p["items"].as_array()).map(Vec::as_slice).unwrap_or_default();
     let first = items.first().map(|i| {
-        format!("{} · from {}", tunlion_desktop_common::plain_keys(i["summary"].as_str().unwrap_or("a change")), safe_text(i["queued_by_name"].as_str().unwrap_or("another device")))
+        format!("{} · from {}", change_words(i), safe_text(i["queued_by_name"].as_str().unwrap_or("another device")))
     });
     lines.push((
         "Waiting for your OK".into(),
@@ -1729,6 +1741,19 @@ mod tests {
         ]}}))
     }
 
+    /// A join-key member is shown by the name it says it has and addressed
+    /// (every command) by its key name.
+    #[test]
+    fn a_key_member_is_shown_by_its_name_and_addressed_by_its_key_name() {
+        let d = devices(&json!({"data": {"devices": [
+            {"name": "runner", "keyName": "55f00019bc7ae2d2a78b", "tier": "KEY", "online": true},
+            {"name": "studio", "tier": "FLEET", "online": true}
+        ]}}));
+        assert_eq!(d[0].name, "55f00019bc7ae2d2a78b");
+        assert_eq!(d[0].shown(), "runner");
+        assert_eq!((d[1].name.as_str(), d[1].shown()), ("studio", "studio".to_string()));
+    }
+
     #[test]
     fn status_is_words_local_and_via_relay_never_lan() {
         let d = devs();
@@ -2038,6 +2063,101 @@ mod tests {
         let caps = vec!["transfer".to_string(), "shell".to_string()];
         assert_eq!(ending_what(Some("shell"), &caps), "shell", "only shell ends");
         assert_eq!(ending_what(None, &caps), "files, shell");
+    }
+
+    /// Words the window draws from the CLI's real output must never carry a
+    /// raw key (16 or more hex digits in a row), a Unix timestamp, or an em
+    /// dash.
+    fn plain_of(what: &str, s: &str) {
+        let hex = s.as_bytes().split(|b| !b.is_ascii_hexdigit()).any(|r| r.len() >= 16);
+        let stamp = s.as_bytes().split(|b| !b.is_ascii_digit()).any(|r| r.len() == 10 && r[0] == b'1');
+        assert!(!hex && !stamp && !s.contains('\u{2014}'), "{what} shows a raw key, timestamp or em dash: {s:?}");
+    }
+
+    /// The real recordings of an owner with a Temporary key member and a
+    /// key member asking to be one of your devices (scripts/
+    /// record-cli-contract.sh).
+    #[test]
+    fn the_real_owner_output_reads_in_plain_words() {
+        let get = |n: &str| -> Value {
+            let p = format!("{}/fixtures/real/{n}.json", env!("CARGO_MANIFEST_DIR"));
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p}: {e}"))).unwrap()
+        };
+        let now = 1_796_965_000;
+        let devs = devices(&get("devices"));
+        assert_eq!(devs.len(), 2, "both key members read");
+        assert!(devs.iter().all(is_key_member), "a key member is not listed as one of your devices");
+        let sb = sidebar(&devs, "", now);
+        for r in sb.own.iter().chain(&sb.own_off).chain(&sb.temp) {
+            plain_of("a sidebar row", &format!("{} | {} | {} | {}", r.name, r.right, r.spoken, r.line));
+        }
+        for g in key_groups(&devs) {
+            plain_of("a key group", &format!("{} | {}", g.label(), g.detail()));
+        }
+        for d in &devs {
+            plain_of("a device name", &d.shown());
+            plain_of("a status line", &status_line(d, now));
+            plain_of("a short status", &short_status(d, now));
+            for (k, v) in facts(d, "ci", now).iter().chain(&glance(d, None, now)).chain(&addresses(d)) {
+                if !["Address", "Mesh", "Name on your mesh"].contains(&k.as_str()) {
+                    plain_of(&format!("the fact {k}"), v);
+                }
+            }
+        }
+        let asks = crate::bridge::join_ask::rows(&get("requests"));
+        assert_eq!(asks.len(), 1, "the pending join ask reads");
+        plain_of("the join ask", &format!("{} | {} | {}", asks[0].title, asks[0].detail, asks[0].label));
+        let grants = tunlion_desktop_common::grants::parse(&get("grants")).expect("grants read");
+        for g in &grants {
+            plain_of("a grant", &g.summary);
+        }
+        let keys = get("join-keys");
+        let f = fleet(None, Some(&get("pending")), Some(&keys), "this-host");
+        plain_of("the fleet", &format!("{:?}", f));
+    }
+
+    /// The real `tunlion set --json` of a fresh install (names and paths
+    /// made neutral): every setting the CLI lists reaches the window, with
+    /// the words the Advanced list shows, and every kind is one the editor
+    /// knows. A new key or kind in the CLI that the window cannot show
+    /// fails here, not in front of a person.
+    #[test]
+    fn every_setting_the_cli_lists_reaches_the_window() {
+        let v: Value = serde_json::from_str(include_str!("../fixtures/set-real.json")).unwrap();
+        let cli_keys: Vec<&str> = v.as_array().unwrap().iter().filter(|r| r["scope"] == "global").map(|r| r["key"].as_str().unwrap()).collect();
+        let rows = settings(&v);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), cli_keys, "no key dropped or reordered");
+        assert!(rows.len() >= 26, "{} settings", rows.len());
+        for r in &rows {
+            assert!(!r.help.is_empty(), "{} has no help", r.key);
+            assert!(["bool", "enum", "list", "path", "text"].contains(&r.kind.as_str()), "{}: kind {}", r.key, r.kind);
+            assert!(r.kind != "enum" || !r.choices.is_empty(), "{}: an enum with no choices", r.key);
+        }
+        for k in CURATED {
+            assert!(value_of(&rows, k).is_some(), "the curated row {k} is not in the CLI's list");
+        }
+        assert_eq!(rows.iter().filter(|r| r.per_device).count(), 6, "the per-device keys, each with its override rows");
+    }
+
+    /// The real `tunlion requests --json` of a fresh install (fields the
+    /// CLI leaves out when empty are absent): the window's reader takes it.
+    #[test]
+    fn the_real_empty_requests_report_reads() {
+        let raw = include_str!("../fixtures/requests-real.json");
+        let report: tunlion_desktop_common::api_types::RequestsReport = serde_json::from_str(raw).expect("the desktop's own reader takes the CLI's output");
+        assert!(report.ok && report.asks.is_empty() && report.join_asks.is_empty() && report.owner_asks.is_empty() && !report.phone_available);
+        assert!(signed_requests_report(&report).is_empty());
+        let v: Value = serde_json::from_str(raw).unwrap();
+        assert!(crate::bridge::join_ask::rows(&v).is_empty() && crate::bridge::owner_ask::rows(&v).is_empty());
+    }
+
+    #[test]
+    fn a_waiting_change_reads_as_the_clis_sentence() {
+        let owner = json!({"credentials": [{"kind": "device", "label": "macbook", "here": true, "live": true}]});
+        let key = "81eb37bf".repeat(8);
+        let pending = json!({"ok": true, "count": 1, "items": [{"summary": format!("enrol {key} (until revoked)"), "sentence": "Make pixel one of your devices.", "queued_by_name": "studio"}]});
+        let f = fleet(Some(&owner), Some(&pending), None, "This Mac");
+        assert_eq!(f.lines[1].2, "Make pixel one of your devices. · from studio");
     }
 
     #[test]

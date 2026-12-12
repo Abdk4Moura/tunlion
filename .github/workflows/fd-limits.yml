@@ -11,6 +11,19 @@
 name: Descriptor limits
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/filament-peerloop/src/fd_limit.rs'
+      - 'crates/filament-peerloop/src/process.rs'
+      - 'crates/filament-transport/src/net.rs'
+      - 'crates/filament-transport/src/turn_bridge.rs'
+      - 'crates/filament-transport/tests/peer_fd_release.rs'
+      - 'cli/src/exec_recv.rs'
+      - 'cli/src/main.rs'
+      - 'cli/src/platform/mod.rs'
+      - 'cli/src/platform/pty.rs'
+      - '.github/workflows/fd-limits.yml'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -27,7 +40,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: fd-limits-${{ github.ref }}
+  group: fd-limits-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 jobs:

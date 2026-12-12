@@ -3021,6 +3021,8 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/this", false),
     ("A/pinned", false),
     ("A/stopped", false),
+    ("A/longnames", false),
+    ("A/longvalue", false),
     ("C/first", false),
     ("A/readfail", false),
     ("A/fleetfail", false),
@@ -3142,11 +3144,17 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             requests["access_requests"] = Value::Array(vec![]);
         }
         "stopped" => status["running"] = Value::Bool(false),
+        // Very long names and values: the sidebar, the page head and a path.
+        "longnames" | "longvalue" => {
+            if let Some(d) = devices.pointer_mut("/data/devices/0/name") {
+                *d = Value::String("the-render-farm-machine-in-the-basement-rack-three.example.internal".into());
+            }
+        }
         // A device that joined with a key and asks to be one of yours.
         "joinask" => {
             requests["join_asks"] = serde_json::json!([
-                {"id": "3e97ca7c4cf3", "device": "jane-laptop", "key": "81eb37bf", "title": "Make device key 81eb 37bf, named \"jane-laptop\", one of your devices",
-                 "detail": ["Device key 81eb37bf. It joined with a join key for ci and is temporary now.", "As one of your devices it reaches what your devices reach, until you remove it."], "expires_at": now + 3000}
+                {"id": "3e97ca7c4cf3", "device": "jane-laptop", "key": "81eb37bf", "title": "Make \"jane-laptop\" one of your devices",
+                 "detail": ["A device joined with a join key for ci and is temporary now. It shows the key 81eb37bf.", "As one of your devices it reaches what your devices reach, until you remove it."], "expires_at": now + 3000}
             ]);
             requests["asks"] = Value::Array(vec![]);
             requests["access_requests"] = Value::Array(vec![]);
@@ -3189,6 +3197,13 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     }
     // The devices view's screen: more kinds of device, one locked down.
     let mut settings = v["settings"].clone();
+    if matches!(key, "longnames" | "longvalue") {
+        if let Some(rows) = settings.as_array_mut() {
+            for r in rows.iter_mut().filter(|r| r["key"] == "drop-dir") {
+                r["value"] = Value::String("/Users/someone-with-a-long-name/Library/Mobile Documents/com~apple~CloudDocs/Received from other devices/2026".into());
+            }
+        }
+    }
     if scr == "D" || scr == "F" {
         if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut) {
             if let Some(st) = d.iter_mut().find(|x| x["name"] == "studio") {
@@ -3332,7 +3347,8 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             c.st.borrow_mut().pinned = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
             c.st.borrow_mut().focus = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
         }
-        "settings" | "adv" | "settingsfail" => sel(&c, "settings", false),
+        "settings" | "adv" | "settingsfail" | "longvalue" => sel(&c, "settings", false),
+        "longnames" => sel(&c, "the-render-farm-machine-in-the-basement-rack-three.example.internal", false),
         "fleet" | "fleetfail" => sel(&c, "fleet", false),
         "activity" | "activityfail" => sel(&c, "activity", false),
         "notif" | "answered" => c.st.borrow_mut().focus = Some(key_of("7f3a9c1e04ab0000000000000000000000000000000000000000000000000000")),
