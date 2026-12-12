@@ -76,6 +76,15 @@ T set explicit-only on >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only
 # the gate honours; without it the share step is skipped and the peer is
 # dropped at the gate however the binding reads locally.
 T setup --phrase-out "$WORK/phrase.txt" --posture files --yes >>"$EV/mac.log" 2>&1 || rec setup FAIL "setup"
+# The gate's LAN rule admits only devices this store enrols, and the join
+# did not put the Linux owner in this store as an enrolment. Enrol it
+# explicitly (queue, then confirm with the setup phrase; exit 17 from
+# enrol is "queued", and a zero pending count needs no confirm).
+T enrol "$PEER_NAME" --json >>"$EV/mac.log" 2>&1; echo "enrol peer rc=$?" >>"$EV/mac.log"
+n=$(T pending --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("count", 0))' 2>/dev/null)
+if [ "${n:-0}" != "0" ]; then
+  T pending confirm --phrase-file - --yes <"$WORK/phrase.txt" >>"$EV/mac.log" 2>&1 || rec setup FAIL "enrol peer confirm"
+fi
 
 # ---- fallback: no helper ----------------------------------------------------
 [ ! -e "$PLIST" ] && [ ! -e "$SOCK" ] || rec fallback FAIL "a helper is already installed"
