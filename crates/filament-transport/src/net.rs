@@ -3341,6 +3341,22 @@ async fn open_keyed(
                             last_heard.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
                         }
                         match read {
+                            // A read error while this pc is gathering ICE
+                            // candidates (restart in flight) is transient:
+                            // the SCTP association survives the restart and
+                            // later reads succeed (C8/C12 evidence). Latching
+                            // dead here made the transport deaf for the rest
+                            // of the transfer and let deferred-leave reaping
+                            // tear down a live link (C9). Retry instead;
+                            // gathering always ends (complete or failed), so
+                            // a truly closed channel still breaks below.
+                            Err(_)
+                                if pc.upgrade().is_some_and(|pc| {
+                                    pc.ice_gathering_state() == RTCIceGatheringState::Gathering
+                                }) =>
+                            {
+                                tokio::task::yield_now().await;
+                            }
                             Ok((0, _)) | Err(_) => {
                                 dead.store(true, std::sync::atomic::Ordering::Relaxed);
                                 drained.notify_waiters(); // wake parked senders

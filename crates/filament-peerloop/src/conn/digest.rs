@@ -431,9 +431,13 @@ impl Conn {
             .filter(|(sid, _)| {
                 !self.links.contains_key(*sid)
                     || self.transport_of(sid).is_none_or(|t| {
-                        t.is_dead()
-                            || t.idle_ms() >= Self::DEFERRED_REAP_IDLE_MS
-                            || (!self.link_flowing(sid) && !t.is_gathering())
+                        // Gathering dominates: a restarting pc keeps its
+                        // deferral whatever its flow/dead flags say, until
+                        // gathering ends (then dead/idle discharges apply).
+                        !t.is_gathering()
+                            && (t.is_dead()
+                                || t.idle_ms() >= Self::DEFERRED_REAP_IDLE_MS
+                                || !self.link_flowing(sid))
                     })
             })
             .map(|(sid, v)| (sid.clone(), v.clone()))

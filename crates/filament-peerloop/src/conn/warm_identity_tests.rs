@@ -7246,13 +7246,30 @@ async fn a_deferred_leave_survives_a_restart_gathering_idle() {
     conn.reap_deferred();
     assert!(!conn.digest.deferred_left.contains_key(dead_pid), "dead transport discharges the deferral");
     assert!(conn.digest.deferred_left.contains_key(pid), "live link still deferred after the dead one reaped");
-    // Backstop: alive but idle past the restart budget also discharges, so
-    // a blackholed peer cannot leak a deferred entry forever.
-    let stale = FakeQuic::with_activity(31_000, None);
-    stale.set_gathering(true);
-    conn.links.get_mut(pid).unwrap().transport = Some(stale);
+    // Dead-flagged DURING gathering (a transient read error latched it):
+    // still kept while gathering, discharged once gathering ends.
+    let gdead_pid = "sid-restart-gdead";
+    conn.links.insert(gdead_pid.into(), relay_link(gdead_pid, "peer", "peer", FakeQuic::flowing()));
+    assert!(!conn.on_peer_left(&json!({ "id": gdead_pid })));
+    let gdead = FakeQuic::dead();
+    gdead.set_gathering(true);
+    conn.links.get_mut(gdead_pid).unwrap().transport = Some(gdead);
     conn.reap_deferred();
-    assert!(!conn.digest.deferred_left.contains_key(pid), "idle past the restart budget discharges");
+    assert!(
+        conn.digest.deferred_left.contains_key(gdead_pid),
+        "dead-flagged but gathering: kept (reader retry in flight)"
+    );
+    conn.links.get_mut(gdead_pid).unwrap().transport.as_ref().unwrap().as_any()
+        .downcast_ref::<FakeQuic>().unwrap().set_gathering(false);
+    conn.reap_deferred();
+    assert!(!conn.digest.deferred_left.contains_key(gdead_pid), "gathering over + dead discharges");
+    // Gathering over on the same idle transport: flow-idle reap applies
+    // again, exactly as before this fix. (The 30s backstop bounds the
+    // env-raised flowing-threshold case; see reap_deferred.)
+    conn.links.get_mut(pid).unwrap().transport.as_ref().unwrap().as_any()
+        .downcast_ref::<FakeQuic>().unwrap().set_gathering(false);
+    conn.reap_deferred();
+    assert!(!conn.digest.deferred_left.contains_key(pid), "gathering over + idle discharges as before");
     // Gathering over, still merely idle: the old flow-idle reap applies.
     let done_pid = "sid-restart-done";
     conn.links.insert(done_pid.into(), relay_link(done_pid, "peer", "peer", FakeQuic::flowing()));
