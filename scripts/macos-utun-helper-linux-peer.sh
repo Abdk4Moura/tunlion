@@ -108,7 +108,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   # until then the gate drops its overlay traffic. Confirm as soon as the
   # join lands in pending (the Mac retries its claim fetch meanwhile).
   if [ -z "$enrolled" ]; then
-    n=$(T pending --json 2>/dev/null | grep -o '"count": *[0-9]*' | grep -o '[0-9]*' | head -1)
+    n=$(T pending --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("count", 0))' 2>/dev/null)
     if [ "${n:-0}" != "0" ]; then
       if T pending confirm --phrase-file "$WORK/setup.phrase" --yes >>"$EV/peer.log" 2>&1; then
         enrolled=1; log "enrolment confirmed for $MAC_NAME"
