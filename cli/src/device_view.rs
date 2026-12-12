@@ -723,14 +723,14 @@ fn enrolled_entries(
     unlisted
         .into_iter()
         .map(|d| {
-            let name = filament_peerloop::petname::key_name(&d);
-            let online = presence(warm.map(|_| warm_names), silent, &name, 0, now);
+            let device = crate::dispatch::devices_view::DeviceRef::resolve(&d, &labels);
+            let online = presence(warm.map(|_| warm_names), silent, &device.key_name, 0, now);
             fleet_ui::devices::DeviceEntry {
                 verdict: None,
-                name: labels.get(&d).cloned().unwrap_or_else(|| crate::dispatch::devices_view::short_key(&d)),
+                name: device.label.clone(),
                 tier: fleet_ui::devices::DeviceTier::Fleet,
                 online,
-                route: crate::warm_device_route(warm, &name),
+                route: crate::warm_device_route(warm, &device.key_name),
                 detail: String::new(),
                 countdown: String::new(),
                 last_seen: None,
