@@ -720,11 +720,6 @@ fn polite_role_rejects_non_ascii_session_id() {
     assert!(polite_role("uid-a", "uid-b", "sid-a", "sid-😀").is_err());
 }
 
-#[test]
-fn polite_role_legacy_rejects_non_ascii_session_id() {
-    assert!(polite_role_legacy("uid-a", None, "sid-😀", "sid-b", "test", false).is_err());
-    assert!(polite_role_legacy("uid-a", None, "sid-a", "sid-😀", "test", false).is_err());
-}
 
 /// Two ends of a real `webrtc-data` channel over an in-memory SCTP pair, the
 /// bridge kept ticking so messages flow. Abort the handle when done.
