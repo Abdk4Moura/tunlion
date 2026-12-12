@@ -71,6 +71,8 @@ pub mod conn;
 pub mod consent;
 pub mod control;
 pub mod daemon_ctl;
+#[cfg(feature = "dispatch")]
+pub mod view_publisher;
 pub mod driver;
 pub mod download_output;
 pub mod exec_frame;

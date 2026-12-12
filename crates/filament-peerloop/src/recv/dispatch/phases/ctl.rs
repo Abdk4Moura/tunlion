@@ -75,6 +75,7 @@ impl RecvLoop<'_> {
                 ref store_watch,
                 ..
             },
+            ref view_publisher,
             mesh: MeshState {
                 #[cfg(unix)]
                 ref l3,
@@ -513,6 +514,43 @@ impl RecvLoop<'_> {
                     })).await;
                 } else if matches!(&req.kind, ReqKind::ListWarm) {
                     ports.daemon.list_warm(req, &conn).await;
+                } else if matches!(&req.kind, ReqKind::ViewSnapshot) {
+                    let now = filament_id::now_secs();
+                    let mut snap = crate::view_publisher::core_snapshot(
+                        conn,
+                        &view_publisher.requests(),
+                        &view_publisher.outcomes_snapshot(now),
+                        view_publisher.request_ttl_secs(),
+                        now,
+                    );
+                    crate::view_publisher::refine_routes(conn, &mut snap).await;
+                    let (revision, model) = view_publisher.capture(&snap, now);
+                    req.reply(&json!({
+                        "ok": true,
+                        "generation": view_publisher.generation(),
+                        "revision": revision,
+                        "model": model,
+                    })).await;
+                } else if let ReqKind::ViewSubscribe { since_generation, since_revision } = &req.kind {
+                    let since_generation = since_generation.clone();
+                    let since_revision = *since_revision;
+                    let now = filament_id::now_secs();
+                    let mut snap = crate::view_publisher::core_snapshot(
+                        conn,
+                        &view_publisher.requests(),
+                        &view_publisher.outcomes_snapshot(now),
+                        view_publisher.request_ttl_secs(),
+                        now,
+                    );
+                    crate::view_publisher::refine_routes(conn, &mut snap).await;
+                    let Req { sock, .. } = req;
+                    view_publisher.capture_and_subscribe(
+                        &snap,
+                        now,
+                        since_generation.as_deref(),
+                        since_revision,
+                        sock,
+                    );
                 } else if matches!(&req.kind, ReqKind::FleetRendezvous { .. }) {
                     // Resolves the sibling's link against the store:
                     // served off a read made after it arrived
@@ -522,6 +560,7 @@ impl RecvLoop<'_> {
                 } else if matches!(&req.kind, ReqKind::ListPending) {
                     let mut requests = host.requests_load();
                     host.requests_expire(&mut requests);
+                    view_publisher.update_requests(requests.clone());
                     req.reply(&json!({
                         "ok": true,
                         "requests": requests,
@@ -540,6 +579,7 @@ impl RecvLoop<'_> {
                             // granted; never record an approval for it.
                             r.status = REQUEST_WITHDRAWN.to_string();
                             host.requests_save(&requests);
+                            view_publisher.update_requests(requests.clone());
                             req.reject(&crate::consent::request_bar_refusal(id, &peer, bar)).await;
                         } else if cap != allow {
                             req.reject(&format!("request {id} is for '{cap}', not '{allow}'")).await;
@@ -565,6 +605,7 @@ impl RecvLoop<'_> {
                                         r.status = "approved".to_string();
                                         r.granted_at = Some(now);
                                         host.requests_save(&requests);
+                            view_publisher.update_requests(requests.clone());
                                         log.say(&crate::consent::approval_log_line(&peer, &cap, expires, Some(held), now));
                                         req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": held, "unchanged": true })).await;
                                     } else if let Err(e) = crate::access_gate::grant_here(host.as_ref(), &cache, subject, verb, expires) {
@@ -573,6 +614,7 @@ impl RecvLoop<'_> {
                                         r.status = "approved".to_string();
                                         r.granted_at = Some(now);
                                         host.requests_save(&requests);
+                            view_publisher.update_requests(requests.clone());
                                         log.say(&crate::consent::approval_log_line(&peer, &cap, expires, None, now));
                                         req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": expires })).await;
                                     }
@@ -591,6 +633,7 @@ impl RecvLoop<'_> {
                     if let Some(r) = requests.iter_mut().find(|r| r.id == id && r.status == "pending") {
                         r.status = "denied".to_string();
                         host.requests_save(&requests);
+                            view_publisher.update_requests(requests.clone());
                         req.reply(&json!({ "ok": true, "id": id })).await;
                     } else {
                         req.reject(&format!("request {id} not found or not pending")).await;

@@ -1546,6 +1546,16 @@ async fn recv_run(
     // name (recv::loop_budget). Empty and free in a production build.
     let loop_budget = test_hooks::LoopBudget::new(daemon);
 
+    let view_publisher = {
+        let generation = format!("{}-{}", std::process::id(), conn.my_uid);
+        let publisher = std::sync::Arc::new(crate::view_publisher::ViewPublisher::new(
+            generation,
+            host.request_ttl_secs(),
+        ));
+        publisher.update_requests(host.requests_load());
+        publisher
+    };
+
     let mut run = RecvLoop {
         log,
         host,
@@ -1566,6 +1576,7 @@ async fn recv_run(
         sync_tasks,
         writer_tasks,
         loop_budget,
+        view_publisher,
         l2_enabled,
         l2_muxes,
         pty_bindings,
@@ -1729,6 +1740,7 @@ async fn recv_run(
             last_warm_hold_tick,
             last_watchdog,
             last_link_health,
+            last_view_publish: Instant::now(),
             last_liveness_observe,
             last_sweep,
             sweep_job,

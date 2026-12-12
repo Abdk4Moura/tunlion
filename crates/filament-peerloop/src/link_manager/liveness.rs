@@ -4,8 +4,8 @@
 
 const BEAT_MS: u64 = 2_000;
 const ACK_WINDOW_MS: u64 = 2_000;
-const SUSPECT_MS: u64 = 2 * BEAT_MS + ACK_WINDOW_MS;
-const DOWN_MS: u64 = 9_000;
+pub(crate) const SUSPECT_MS: u64 = 2 * BEAT_MS + ACK_WINDOW_MS;
+pub(crate) const DOWN_MS: u64 = 9_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Liveness {

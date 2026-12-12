@@ -62,6 +62,9 @@ pub(super) struct SweepFacts {
 /// What one scan read.
 pub(super) struct ScanFacts {
     pub sweep: Option<SweepFacts>,
+    /// The consent queue as read off-loop for the view publisher's
+    /// in-memory copy (the loop never loads it itself).
+    pub requests: Vec<crate::consent::PendingRequest>,
     /// The paired devices on disk (`devices_load`).
     pub paired: Vec<(String, String)>,
     /// The invitation of each of `access_pubs` that has one.
@@ -144,5 +147,7 @@ pub(super) fn read(
         .iter()
         .filter_map(|p| host.delegated_access_for(p).map(|a| (*p, a)))
         .collect();
-    ScanFacts { sweep, paired, access }
+    let mut requests = host.requests_load();
+    host.requests_expire(&mut requests);
+    ScanFacts { sweep, paired, access, requests }
 }

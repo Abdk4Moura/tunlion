@@ -41,6 +41,7 @@
         "pending": {
           "type": "integer",
           "format": "uint",
+          "maximum": 9007199254740991.0,
           "minimum": 0.0
         }
       },
@@ -96,6 +97,7 @@
         "lastSeen": {
           "type": "integer",
           "format": "uint64",
+          "maximum": 9007199254740991.0,
           "minimum": 0.0
         },
         "lockdown": {
@@ -113,6 +115,7 @@
         "rttMs": {
           "type": "integer",
           "format": "uint64",
+          "maximum": 9007199254740991.0,
           "minimum": 0.0
         },
         "state": {

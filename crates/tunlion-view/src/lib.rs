@@ -329,7 +329,22 @@ pub struct MembershipView {
 /// Schema for a present optional u64: the producer omits absent
 /// optionals, so an explicit null is invalid, not a spelling of absent.
 fn schema_u64_present(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
-    gen.subschema_for::<u64>()
+    // JS-safe cap: values are unix seconds, RTTs, and counts, all far
+    // below 2^53 in practice; the schema hard-stops anything a JS
+    // number consumer could silently lose precision on.
+    let mut obj = gen.subschema_for::<u64>().into_object();
+    let mut number = obj.number.take().unwrap_or_default();
+    number.maximum = Some(9_007_199_254_740_991.0);
+    obj.number = Some(number);
+    obj.into()
+}
+
+fn schema_usize_capped(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    let mut obj = gen.subschema_for::<usize>().into_object();
+    let mut number = obj.number.take().unwrap_or_default();
+    number.maximum = Some(9_007_199_254_740_991.0);
+    obj.number = Some(number);
+    obj.into()
 }
 
 fn schema_membership_present(
@@ -361,6 +376,7 @@ pub struct DeviceView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AsksView {
+    #[schemars(schema_with = "schema_usize_capped")]
     pub pending: usize,
 }
 

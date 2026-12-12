@@ -241,6 +241,7 @@ pub(super) struct Ticks {
     pub(super) last_warm_hold_tick: Instant,
     pub(super) last_watchdog: Instant,
     pub(super) last_link_health: Instant,
+    pub(super) last_view_publish: Instant,
     pub(super) last_liveness_observe: Instant,
     pub(super) last_sweep: Instant,
     pub(super) sweep_job: Option<tokio::task::JoinHandle<(usize, Option<String>)>>,
@@ -289,6 +290,7 @@ pub(super) struct RecvLoop<'a> {
     pub(super) sig: SignalingHeal,
     pub(super) mesh: MeshState,
     pub(super) ticks: Ticks,
+    pub(super) view_publisher: std::sync::Arc<crate::view_publisher::ViewPublisher>,
 }
 
 /// Go on with the pass, or return what a phase said to do instead.
@@ -356,6 +358,7 @@ impl RecvLoop<'_> {
         self.warm_hold().await;
         self.owed_fleet_arms().await;
         self.devices_scan();
+        self.view_publish().await;
         self.reap();
         self.direct_fallback().await?;
         self.l3_tick();
