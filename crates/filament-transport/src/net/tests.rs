@@ -896,6 +896,186 @@ fn an_instance_nonce_frame_round_trips_and_nothing_else_parses() {
     assert_eq!(parse_instance_nonce(&json!({ "type": "tunlion-instance-nonce2", "nonce": frame["nonce"] })), None);
 }
 
+/// Two wired data channels over a real pc pair (loopback ICE): the impolite
+/// end creates `filament`, the polite end wires what arrives; SDP and
+/// candidates are exchanged directly. Returns the event kinds each side's
+/// consumer saw, drained until both sides saw a DropLink or a bounded
+/// grace after the last ChannelReady.
+///
+/// The pc builder mirrors the DTLS-role test's: impolite answers passive,
+/// polite active, so the kex fingerprints line up on both ends.
+async fn nonce_pair_events(
+    nonce_a: [u8; 32],
+    nonce_b: [u8; 32],
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    async fn pc(polite: bool) -> Arc<RTCPeerConnection> {
+        let mut se = SettingEngine::default();
+        se.set_answering_dtls_role(answering_dtls_role(polite)).unwrap();
+        se.detach_data_channels();
+        let api = APIBuilder::new().with_setting_engine(se).build();
+        Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap())
+    }
+    fn kind_of(ev: &Ev) -> &'static str {
+        match ev {
+            Ev::Sourced { inner, .. } => match &**inner {
+                Ev::ChannelReady(..) => "ready",
+                Ev::DropLink(..) => "drop",
+                Ev::Control(..) => "control",
+                _ => "other",
+            },
+            Ev::DropLink(..) => "drop",
+            Ev::ChannelReady(..) => "ready",
+            _ => "other",
+        }
+    }
+    let a = pc(false).await;
+    let b = pc(true).await;
+    let (tx_a, mut rx_a) = mpsc::unbounded_channel::<Ev>();
+    let (tx_b, mut rx_b) = mpsc::unbounded_channel::<Ev>();
+    let closed_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closed_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sig = || {
+        Arc::new(Mutex::new(PeerSignalState {
+            pending_candidates: vec![],
+            has_remote: true,
+            remote_pc: Some(1),
+        }))
+    };
+    // Candidates are buffered in channels and only added once both remote
+    // descriptions are set (adding earlier is refused by webrtc-rs).
+    let (cand_tx, cand_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
+    let (cand_tx2, cand_rx2) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
+    a.on_ice_candidate(Box::new(move |c: Option<RTCIceCandidate>| {
+        let cand_tx = cand_tx.clone();
+        Box::pin(async move {
+            if let Some(c) = &c {
+                if let Ok(init) = c.to_json() {
+                    let _ = cand_tx.send(init);
+                }
+            }
+        })
+    }));
+    b.on_ice_candidate(Box::new(move |c: Option<RTCIceCandidate>| {
+        let cand_tx = cand_tx2.clone();
+        Box::pin(async move {
+            if let Some(c) = &c {
+                if let Ok(init) = c.to_json() {
+                    let _ = cand_tx.send(init);
+                }
+            }
+        })
+    }));
+    let (tx_b_wire, closed_b_wire, sig_b) = (tx_b.clone(), closed_b.clone(), sig());
+    let weak_b = Arc::downgrade(&b);
+    b.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
+        let tx = tx_b_wire.clone();
+        let closed = closed_b_wire.clone();
+        let weak = weak_b.clone();
+        let sig = sig_b.clone();
+        Box::pin(async move {
+            wire_channel(
+                "b".into(), dc, tx.into(), closed, true, SourceId::next(), sig, weak,
+                Arc::new(std::sync::Mutex::new(LinkKex::default())), nonce_b,
+            )
+            .await;
+        })
+    }));
+    let dc = a.create_data_channel("filament", None).await.unwrap();
+    wire_channel(
+        "a".into(), dc, tx_a.clone().into(), closed_a.clone(), false, SourceId::next(), sig(),
+        Arc::downgrade(&a), Arc::new(std::sync::Mutex::new(LinkKex::default())), nonce_a,
+    )
+    .await;
+    let offer = a.create_offer(None).await.unwrap();
+    a.set_local_description(offer).await.unwrap();
+    // Exchange the gathered local descriptions (candidates embedded), so
+    // no trickle forwarding race can strand the pair.
+    let mut ga = a.gathering_complete_promise().await;
+    let _ = ga.recv().await;
+    let offer = a.local_description().await.expect("local offer");
+    b.set_remote_description(offer).await.unwrap();
+    let answer = b.create_answer(None).await.unwrap();
+    b.set_local_description(answer).await.unwrap();
+    let mut gb = b.gathering_complete_promise().await;
+    let _ = gb.recv().await;
+    let answer = b.local_description().await.expect("local answer");
+    a.set_remote_description(answer).await.unwrap();
+    // Both remote descriptions are in: start forwarding buffered candidates.
+    {
+        let mut rx = cand_rx;
+        let b_fwd = b.clone();
+        tokio::spawn(async move {
+            while let Some(c) = rx.recv().await {
+                let _ = b_fwd.add_ice_candidate(c).await;
+            }
+        });
+    }
+    {
+        let mut rx = cand_rx2;
+        let a_fwd = a.clone();
+        tokio::spawn(async move {
+            while let Some(c) = rx.recv().await {
+                let _ = a_fwd.add_ice_candidate(c).await;
+            }
+        });
+    }
+
+    async fn drain(rx: &mut mpsc::UnboundedReceiver<Ev>, kinds: &mut Vec<&'static str>) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                Ok(Some(ev)) => kinds.push(kind_of(&ev)),
+                Ok(None) => break,
+                Err(_) => {
+                    if kinds.contains(&"ready") || kinds.contains(&"drop") {
+                        // Grace for a following event of the other kind.
+                        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+                            Ok(Some(ev)) => kinds.push(kind_of(&ev)),
+                            _ => {}
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut kinds_a: Vec<&'static str> = Vec::new();
+    let mut kinds_b: Vec<&'static str> = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(drain(&mut rx_a, &mut kinds_a), drain(&mut rx_b, &mut kinds_b))
+    })
+    .await;
+    let _ = a.close().await;
+    let _ = b.close().await;
+    (kinds_a, kinds_b)
+}
+
+/// A self-link never reaches ChannelReady: with both ends presenting this
+/// process's nonce, each side refuses the other as itself and no consumer
+/// ever sees the link ready (so nothing can show Up or place work on it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_self_link_never_reaches_channel_ready() {
+    let ours = crate::instance_nonce();
+    let (kinds_a, kinds_b) = nonce_pair_events(ours, ours).await;
+    assert!(!kinds_a.contains(&"ready"), "impolite side reached ChannelReady: {kinds_a:?}");
+    assert!(!kinds_b.contains(&"ready"), "polite side reached ChannelReady: {kinds_b:?}");
+    assert!(
+        kinds_a.contains(&"drop") || kinds_b.contains(&"drop"),
+        "the self-link was refused by drop on at least one side: a={kinds_a:?} b={kinds_b:?}"
+    );
+}
+
+/// Two distinct instances reach ChannelReady on both sides: the delayed
+/// announce fires once the far nonce has arrived and passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distinct_instances_reach_channel_ready() {
+    let (kinds_a, kinds_b) = nonce_pair_events([1u8; 32], [2u8; 32]).await;
+    assert!(kinds_a.contains(&"ready"), "impolite side never readied: {kinds_a:?}");
+    assert!(kinds_b.contains(&"ready"), "polite side never readied: {kinds_b:?}");
+    assert!(!kinds_a.contains(&"drop"), "impolite side dropped a good link: {kinds_a:?}");
+    assert!(!kinds_b.contains(&"drop"), "polite side dropped a good link: {kinds_b:?}");
+}
+
 /// One data channel per connection, keyed once. A second channel, or keying a
 /// connection that already has a binding, is refused, so a proved link can
 /// never move to a channel keyed by someone else.

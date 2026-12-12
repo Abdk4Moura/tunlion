@@ -836,6 +836,14 @@ export class PeerLink {
     clearTimeout(this._kexDeadline)
     this._keys = keys
     this.channel = channel
+    // Offer this page's instance nonce at once: the far end delays its own
+    // ready until it arrives and passes. On a native peer the transport
+    // intercepts it before any control dispatch (so a temporary link's
+    // host gate never sees it); on a browser peer the demux above does.
+    if (!this._instanceNonceSent) {
+      this._instanceNonceSent = true
+      this._control({ type: 'tunlion-instance-nonce', nonce: INSTANCE_NONCE })
+    }
     rlog.debug('link keyed', this.id.slice(-6))
     linkdiag.record('action', { what: 'keyed' }, this._diagMeta())
     clearTimeout(this._watchdog) // established, watchdog stands down (#8)

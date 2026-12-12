@@ -3251,6 +3251,20 @@ async fn open_keyed(
             // frame; the transport reports it and admission refuses ours.
             let far_nonce: Arc<std::sync::Mutex<Option<[u8; 32]>>> =
                 Arc::new(std::sync::Mutex::new(None));
+            // ChannelReady is DELAYED until that nonce arrives and passes:
+            // announcing at keying would let a self-link show ready (and
+            // place work) for the moments before the refusal lands. The
+            // reader announces from the slot once; the watchdog below
+            // refuses the link if no nonce arrives within KEX_DEADLINE.
+            let ready_slot: Arc<std::sync::Mutex<Option<Ev>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let announced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let wd_dead = dead.clone();
+            let wd_drained = drained.clone();
+            let wd_tx = tx.clone();
+            let wd_pid = peer_id.clone();
+            let wd_pc = pc.clone();
+            let wd_announced = announced.clone();
             // Seed activity at open so a link mid-handshake (no bytes yet) is
             // never falsely treated as idle/supersedable (#28 guard).
             let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
@@ -3303,6 +3317,8 @@ async fn open_keyed(
                 let kex_state = kex_state.clone();
                 let pc = pc.clone();
                 let far_nonce = far_nonce.clone();
+                let ready_slot = ready_slot.clone();
+                let announced = announced.clone();
                 async move {
                     loop {
                         let read = raw.read_data_channel(&mut buf).await;
@@ -3354,6 +3370,16 @@ async fn open_keyed(
                                                     });
                                                 }
                                                 break;
+                                            }
+                                            // Passed: announce ChannelReady now,
+                                            // before any later frame from this peer
+                                            // is forwarded (frames are processed
+                                            // in order, and this nonce frame is
+                                            // first on the wire).
+                                            if !announced.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                                if let Some(ev) = ready_slot.lock().expect("ready slot").take() {
+                                                    let _ = tx.send(ev);
+                                                }
                                             }
                                             continue;
                                         }
@@ -3504,12 +3530,43 @@ async fn open_keyed(
                     inner: Box::new(Ev::ChannelReady(peer_id.clone(), transport)),
                 });
             }
-            announce_then_read(&tx, ready, reader);
+            // Fill the announce slot before the reader starts: a nonce
+            // frame already buffered is processed only after the spawn
+            // below, by which time its ChannelReady is waiting in the slot.
+            if let Some(ev) = ready {
+                *ready_slot.lock().expect("ready slot") = Some(ev);
+                // Bound the wait with the link setup deadline: no far
+                // nonce within it (an old peer, a wedged channel) refuses
+                // the link instead of leaving it silently unannounced.
+                tokio::spawn(async move {
+                    tokio::time::sleep(KEX_DEADLINE).await;
+                    if !wd_announced.load(std::sync::atomic::Ordering::Relaxed) {
+                        crate::hooks::trace(&format!(
+                            "tunlion: no far instance nonce for {wd_pid} within {}s; refusing link",
+                            KEX_DEADLINE.as_secs()
+                        ));
+                        wd_dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                        wd_drained.notify_waiters();
+                        let _ = wd_tx.send(Ev::DropLink(wd_pid));
+                        if let Some(pc) = wd_pc.upgrade() {
+                            tokio::spawn(async move {
+                                let _ = pc.close().await;
+                            });
+                        }
+                    }
+                });
+            }
+            announce_then_read(&tx, None, reader);
         }
     }
 }
 
-/// Queue the channel's `ChannelReady`, THEN start the task that reads it.
+/// Queue `ready` (when given), THEN start the task that reads the channel.
+///
+/// The keyed-link caller passes `None` here: its `ChannelReady` is delayed
+/// until the far instance nonce passes (see `open_keyed`), and the reader
+/// announces it from the slot at that point, still before forwarding any
+/// later frame from the peer.
 ///
 /// Both go into the same unbounded FIFO, so this order is what guarantees a
 /// consumer sees `ChannelReady` for a peer before any `Control` from it. The
