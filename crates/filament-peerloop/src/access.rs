@@ -401,6 +401,20 @@ pub(crate) fn agreement_veto_or_busy(
     }
     let Some(me) = host.device_pubkey_bytes() else { return Ok(Some(Reason::NoChain)) };
     let now = host.now_secs();
+    // Snapshot first, as in decide_or_busy: no lock on the decision path.
+    if let Some(snap) = access.decision_snapshot(&dir) {
+        let ask = use_ask(verb.unwrap_or(Verb::Files));
+        match decide_in(&snap.store, &snap.local, &me, peer, &ask, now).reason {
+            r @ (Reason::Freeze | Reason::FailClosed) => return Ok(Some(r)),
+            _ => {}
+        }
+        if let Some(verb) = verb {
+            if decide_in(&snap.store, &snap.local, &me, &me, &use_ask(verb), now).reason == Reason::Never {
+                return Ok(Some(Reason::Never));
+            }
+        }
+        return Ok(None);
+    }
     match access.with_store_within(&dir, crate::access_store::DECISION_WAIT, |ps| {
             // A freeze or removal of either side is the engine's first answer
             // to any ask between them.
