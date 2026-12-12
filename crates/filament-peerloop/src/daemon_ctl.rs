@@ -519,14 +519,6 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
         }
     }
     let refused = refused_json(&conn.refused, held.iter().filter_map(|(e, _)| e["name"].as_str()));
-    // Pending asks (view model v1): counted from the host's own requests
-    // store after expiry, the same read the ListPending arm answers from.
-    // The count is published, never derived from link state.
-    let asks_pending = {
-        let mut requests = conn.host.requests_load();
-        conn.host.requests_expire(&mut requests);
-        requests.iter().filter(|r| r.status == "pending").count() as u64
-    };
     // Sibling states only over links that are still admitted siblings: what a
     // link said goes with it.
     let siblings: std::collections::HashSet<String> =
@@ -550,13 +542,7 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
         // Diagnostics: inbound opens whose sid was in this end's half (a link
         // whose two ends did not take opposite sid roles). Accepted, counted.
         let our_half_sid_opens = crate::l2::our_half_sid_opens();
-        req.reply(&list_warm_reply(
-            links,
-            refused,
-            sibling_lockdown,
-            our_half_sid_opens,
-            asks_pending,
-        ))
+        req.reply(&list_warm_reply(links, refused, sibling_lockdown, our_half_sid_opens))
         .await;
     });
 }
@@ -570,8 +556,10 @@ pub fn list_warm_reply(
     refused: Value,
     sibling_lockdown: std::collections::HashMap<String, bool>,
     our_half_sid_opens: u64,
-    asks_pending: u64,
 ) -> Value {
+    // Links only: pending asks stay on the requests op; the view-model
+    // publisher composes links and asks into its one published model
+    // (docs/design-view-model.md). This envelope carries no asks count.
     json!({
         "ok": true,
         "v": 1,
@@ -579,7 +567,6 @@ pub fn list_warm_reply(
         "refused": refused,
         "sibling_lockdown": sibling_lockdown,
         "our_half_sid_opens": our_half_sid_opens,
-        "asks": {"pending": asks_pending},
     })
 }
 

@@ -15,10 +15,9 @@ fn list_warm_reply_is_the_versioned_view_model_envelope() {
         json!([]),
         std::collections::HashMap::new(),
         0,
-        2,
     );
     assert_eq!(reply["v"], 1);
-    assert_eq!(reply["asks"], json!({"pending": 2}));
+    assert!(reply.get("asks").is_none(), "list-warm is links only: {reply}");
     assert_eq!(reply["ok"], true);
     assert_eq!(reply["links"], json!(links));
     // Listed links are online only at the Up verdict (handler gate); the
