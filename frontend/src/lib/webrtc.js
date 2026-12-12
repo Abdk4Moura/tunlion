@@ -61,6 +61,20 @@ import { UpgradeProber } from '../net/resilience/upgradeProber.js'
 
 const rlog = log.scope('rtc')
 
+// ICE candidate flush bounds: a candidate whose ufrag generation has been
+// retired by a newer remote description is pruned, and a permanently
+// failing candidate is dropped after a bounded number of attempts.
+const MAX_CANDIDATE_ATTEMPTS = 3
+function ufragOfSdp(sdp) {
+  const m = /a=ice-ufrag:(\S+)/.exec(sdp || '')
+  return m ? m[1] : null
+}
+function candidateUfrag(c) {
+  if (c?.usernameFragment) return c.usernameFragment
+  const m = /ufrag (\S+)/.exec(c?.candidate || '')
+  return m ? m[1] : null
+}
+
 // P4: bound the whole-file re-fetch so a genuinely-corrupt payload fails CLEANLY
 // instead of looping forever; the partial is kept, the transfer stays resumable.
 const MAX_VERIFY_FAILS = 2
@@ -443,6 +457,10 @@ export class PeerLink {
     this.pcTag = 1 + Math.floor(Math.random() * 2 ** 52)
     this._remotePc = null
     this._pendingCandidates = [] // candidates that arrived before the remote description
+    this._remoteUfrag = null // ufrag of the currently applied remote description
+    this._retiredUfrags = new Set() // ufrags rotated past by a newer remote description
+    this._candidateTries = new WeakMap() // candidate -> failed add attempts
+    this._flushChain = null // single-flight chain serializing candidate flushes
 
     this.transfers = new Map() // id -> transfer state (mirrored to the UI)
     this._outgoingFiles = new Map() // id -> { file, sid } streaming on THIS link
@@ -654,8 +672,14 @@ export class PeerLink {
         this.onRotated()
         return
       }
+      const prevUfrag = this._remoteUfrag || ufragOfSdp(this.pc.remoteDescription?.sdp)
       await this.pc.setRemoteDescription(description) // polite peer rolls back implicitly on a glare
       if (origin.action === 'record') this._remotePc = data.pc
+      const newUfrag = ufragOfSdp(this.pc.remoteDescription?.sdp)
+      if (newUfrag) {
+        if (prevUfrag && newUfrag !== prevUfrag) (this._retiredUfrags ||= new Set()).add(prevUfrag)
+        this._remoteUfrag = newUfrag
+      }
       await this._flushCandidates()
       if (description.type === 'offer') {
         const answer = await this.pc.createAnswer() // explicit, for older Safari
@@ -672,14 +696,31 @@ export class PeerLink {
     }
   }
 
-  async _flushCandidates() {
+  _flushCandidates() {
+    const run = () => this._flushCandidatesNow()
+    this._flushChain = (this._flushChain || Promise.resolve()).then(run, run)
+    return this._flushChain
+  }
+
+  async _flushCandidatesNow() {
     const pending = this._pendingCandidates
     this._pendingCandidates = []
     const failed = []
+    const retired = this._retiredUfrags || new Set()
     for (const c of pending) {
+      const uf = candidateUfrag(c)
+      if (uf && retired.has(uf)) continue // stale generation: prune instead of retrying forever
       try {
         await this.pc.addIceCandidate(c)
+        this._candidateTries?.delete(c)
       } catch (err) {
+        const tries = (this._candidateTries ||= new WeakMap())
+        const n = (tries.get(c) || 0) + 1
+        tries.set(c, n)
+        if (n >= MAX_CANDIDATE_ATTEMPTS) {
+          if (!this._ignoreOffer) rlog.warn('dropping candidate after repeated failures', this.id.slice(-6), err)
+          continue
+        }
         if (!this._ignoreOffer) rlog.warn('queued candidate failed, keeping it pending', this.id.slice(-6), err)
         failed.push(c)
       }
