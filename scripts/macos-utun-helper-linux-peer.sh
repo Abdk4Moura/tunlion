@@ -31,6 +31,11 @@ die() { log "FAIL: $*"; tail -60 "$EV/daemon.log" 2>/dev/null; exit 1; }
 T --version | tee -a "$EV/peer.log"
 if [ "$MODE" = start ]; then
 T init --name "$PEER_NAME" --recovery-file "$WORK/rec.txt" --yes >>"$EV/peer.log" 2>&1 || die "init"
+# The access store is what turns an expose binding into grants the L3 gate
+# honours; without it the share step is skipped and the Mac is dropped at
+# the gate however the binding reads locally.
+T setup --posture files --phrase-out "$WORK/setup.phrase" --yes >>"$EV/peer.log" 2>&1 || die "setup"
+sudo chmod 644 "$WORK/setup.phrase" 2>/dev/null || true
 T set l3-mode kernel >>"$EV/peer.log" 2>&1 || die "set l3-mode kernel"
 nohup sudo env TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" up --dir "$WORK/drop" \
   >"$EV/daemon.log" 2>&1 </dev/null &
@@ -81,7 +86,11 @@ curl -fsS --max-time 5 http://127.0.0.1:9766/token.txt >/dev/null || die "probe 
 mkdir -p "$WORK/www" && cp "$WORK/token.txt" "$WORK/www/token.txt"
 ( cd "$WORK/www" && nohup python3 -m http.server 8766 --bind "$V4" >"$EV/http-v4.log" 2>&1 </dev/null & )
 # The owner is explicit-only by default: share the port, as a person would.
-T expose 8766 --to 127.0.0.1:9766 >>"$EV/peer.log" 2>&1 || die "expose 8766"
+# `expose` requires its audience. The Mac's device key is unknowable until
+# it enrols from the invitation below, so the audience is `all` (every mesh
+# member): once the Mac joins it is a member and the gate admits it. Naming
+# the not-yet-enrolled device would publish to nobody.
+T expose 8766 --to 127.0.0.1:9766 --peer all >>"$EV/peer.log" 2>&1 || die "expose 8766"
 
 T add --for device --name "$MAC_NAME" --expires 2h --out "$INV/mac.key" --yes >>"$EV/peer.log" 2>&1 || die "add --for device"
 printf '%s\n' "$V4" > "$INV/peer-v4.txt"; printf '%s\n' "$V6" > "$INV/peer-v6.txt"
@@ -92,10 +101,28 @@ log "invitation written; the workflow publishes it"
 exit 0
 fi
 
-claimed=""; finished=""
+claimed=""; finished=""; enrolled=""
 deadline=$(( $(date +%s) + 100*60 ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
   pgrep -f "$BIN up" >/dev/null || die "daemon exited"
+  # The Mac is a mesh member only once this owner confirms its enrolment;
+  # until then the gate drops its overlay traffic. `pending --json` never
+  # queues that Enrol (the own-device backfill runs only at an interactive
+  # prompt), so queue it explicitly, as cli/tests/lib/access.sh does, once
+  # the daemon reports the join landed; the Mac retries its claim fetch
+  # meanwhile. Exit 17 from enrol is "queued", the expected outcome.
+  if [ -z "$enrolled" ] && grep -q "$MAC_NAME is not in your mesh" "$EV/daemon.log" 2>/dev/null; then
+    T enrol "$MAC_NAME" --json >>"$EV/peer.log" 2>&1; rc=$?
+    if [ "$rc" = 0 ] || [ "$rc" = 17 ]; then
+      if T pending confirm --phrase-file - --yes < "$WORK/setup.phrase" >>"$EV/peer.log" 2>&1; then
+        enrolled=1; log "enrolment confirmed for $MAC_NAME"
+      else
+        log "pending confirm failed; will retry next tick"
+      fi
+    else
+      log "enrol queue rc=$rc; will retry next tick"
+    fi
+  fi
   # The Mac fetches /claimed over the overlay right after it joins; a
   # `devices` listing would name the pending invitation before any claim.
   if [ -z "$claimed" ] && grep -q 'GET /claimed' "$EV/http.log" 2>/dev/null; then
