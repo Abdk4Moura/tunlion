@@ -639,7 +639,12 @@ mod tests {
 
     #[test]
     fn checked_in_schema_matches_generated() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/schema/view-model-v1.json");
+        // Read and (in update mode) write by package-relative path: a
+        // manifest-dir escape here would mark the whole crate "open"
+        // to the CI impact planner, forcing the crate shard on every
+        // diff (scripts/ci_impact.py). Cargo runs tests from the
+        // package root, as the peerloop guard tests assume.
+        let path = "schema/view-model-v1.json";
         let generated = serde_json::to_string_pretty(&schemars::schema_for!(ViewModel))
             .expect("schema serializes")
             + "\n";
@@ -647,9 +652,7 @@ mod tests {
             std::fs::write(path, &generated).unwrap();
             return;
         }
-        let checked = std::fs::read_to_string(path).unwrap_or_else(|e| {
-            panic!("{path}: {e} (regenerate with VIEW_MODEL_UPDATE_SCHEMA=1 cargo test -p tunlion-view)")
-        });
+        let checked = include_str!("../schema/view-model-v1.json");
         assert_eq!(checked, generated, "schema drift: regenerate on purpose");
     }
 

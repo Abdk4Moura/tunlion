@@ -7,15 +7,13 @@
 use serde_json::{json, Value};
 
 fn validator() -> jsonschema::Validator {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/schema/view-model-v1.json");
-    let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let raw = include_str!("../schema/view-model-v1.json");
     let schema: Value = serde_json::from_str(&raw).expect("schema parses");
     jsonschema::validator_for(&schema).expect("schema compiles")
 }
 
 fn goldens() -> Vec<Value> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/vectors/view_model_v1.json");
-    let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let raw = include_str!("../vectors/view_model_v1.json");
     let vectors: Vec<Value> = serde_json::from_str(&raw).expect("vectors parse");
     assert!(!vectors.is_empty(), "no vectors");
     vectors.iter().map(|v| v["expected"].clone()).collect()
