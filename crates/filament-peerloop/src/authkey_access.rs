@@ -852,7 +852,7 @@ pub fn apply_redeem_ack(
         .any(|k| k.ephemeral && k.devices.contains(&device_id(self_key)));
 
     let mut ps = PersistentAccessStore::open(config_dir)?;
-    ps.set_root(root)?;
+    ps.set_root_cas(root)?;
     let frames: Vec<Vec<u8>> = mem.iter().map(|(_, s)| s.encode()).collect();
     let _ = ps.insert_many_raw(&frames)?;
     ps.mark_setup_complete_and_activate(self_key)?;

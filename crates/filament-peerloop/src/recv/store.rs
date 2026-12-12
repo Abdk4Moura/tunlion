@@ -1828,9 +1828,44 @@ impl DeviceStore {
     /// Explicit recovery-confirmed creation participates in the same lock as
     /// implicit bootstrap, so the two mutation paths cannot replace each other.
     pub fn commit_pending_identity(&self, pending: filament_id::PendingIdentity) -> Result<UserKey> {
-        let _lock = StoreLock::acquire(&self.root.join("identity.lock"))
-            .context("lock identity commit")?;
+        self.with_identity_lock(|s| {
+            s.ensure_identity_absent()?;
+            s.commit_pending_identity_locked(pending)
+        })
+    }
+
+    /// Identity creation with its rooted-store bootstrap, atomic under the
+    /// identity lock: preflight (no user key, no joined certificate) runs
+    /// BEFORE `bootstrap` writes anything, and the pending identity is
+    /// persisted only after `bootstrap` succeeds. A stale pending whose
+    /// race was lost refuses at the preflight, having written nothing.
+    /// The lock, preflight and persist stay store-owned; the caller
+    /// supplies only its bootstrap writes.
+    pub fn commit_identity_with_bootstrap(
+        &self,
+        pending: filament_id::PendingIdentity,
+        bootstrap: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<UserKey> {
+        self.with_identity_lock(|s| {
+            s.ensure_identity_absent()?;
+            bootstrap(s)?;
+            s.commit_pending_identity_locked(pending)
+        })
+    }
+
+    fn ensure_identity_absent(&self) -> Result<()> {
         anyhow::ensure!(!self.local_device_cert_path().exists(), "this device already has joined identity state");
+        anyhow::ensure!(
+            !filament_id::user_key_path(&self.keystore()).exists(),
+            "a user identity already exists"
+        );
+        Ok(())
+    }
+
+    fn commit_pending_identity_locked(
+        &self,
+        pending: filament_id::PendingIdentity,
+    ) -> Result<UserKey> {
         pending.commit(&self.keystore())
     }
 

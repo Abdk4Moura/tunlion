@@ -787,8 +787,12 @@ impl Core {
         Ok(UncommittedIdentity { pending })
     }
 
-    /// Persist `pending` only when `confirmed_phrase` is the same 12 words.
-    /// Returns the fingerprint. A mismatch leaves the disk unchanged.
+    /// Persist `pending` only when `confirmed_phrase` is the same 12 words,
+    /// and root this device in a new mesh under that phrase (Genesis, Mesh
+    /// at the production setup window, and this device's Enrol). Creation
+    /// checks and writes run atomically under the identity lock, preflight
+    /// (no existing user key or joined certificate) before any bootstrap
+    /// write. Returns the fingerprint. A mismatch leaves the disk unchanged.
     pub fn commit_identity(
         &self,
         pending: UncommittedIdentity,
@@ -798,7 +802,44 @@ impl Core {
             return Err(CoreError::PhraseMismatch);
         }
         let fingerprint = pending.fingerprint();
-        DeviceStore::open(&self.dir).commit_pending_identity(pending.pending).map_err(id_err)?;
+        // Creation checks and writes under the identity lock, in order:
+        // root this phone in its mesh (Genesis/Mesh/Enrol under the
+        // confirmed phrase), then persist the identity. Bootstrap-first
+        // means a foreign or unreadable existing store refuses here, with
+        // no identity written and `begin_identity` still free to retry;
+        // both creations under one lock means a concurrent setup cannot
+        // interleave a second root or identity. A successful setup always
+        // enrols this device: its device key is created here when absent,
+        // as engine start would. If the persist then fails, the rooted
+        // store is recoverable by restoring the same phrase
+        // (`restore_identity` writes the same user key), never stranded.
+        let store = DeviceStore::open(&self.dir);
+        let mut outcome: Result<(), CoreError> = Ok(());
+        let locked = store.commit_identity_with_bootstrap(pending.pending, |_s| {
+            outcome = (|| {
+                let overlay_path = self.dir.join("overlay.ed25519");
+                let me = crate::host::existing_device_key(&overlay_path)
+                    .and_then(|k| k.public_key_bytes().ok())
+                    .or_else(|| {
+                        filament_peerloop::recv::store::OverlayKey::new(&overlay_path)
+                            .public_key_bytes()
+                            .ok()
+                    })
+                    .ok_or_else(|| {
+                        CoreError::Identity("this phone has no device key yet".into())
+                    })?;
+                owner_key::bootstrap_rooted_store(&self.dir, &me, confirmed_phrase)?;
+                Ok(())
+            })();
+            match &outcome {
+                Ok(()) => Ok(()),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            }
+        });
+        if let Err(e) = outcome {
+            return Err(e);
+        }
+        locked.map_err(id_err)?;
         Ok(fingerprint)
     }
 
