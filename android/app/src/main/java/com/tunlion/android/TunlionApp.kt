@@ -866,7 +866,8 @@ private fun DeviceDetails(
             if (policy.enrollment.ceiling.isNotEmpty())
                 SecondaryText("The admission ceiling bounds every action below. It is not a claim that the device is reachable now.")
             DetailRow("Local policy delivery", deliverySummary(policy.delivery))
-            policy.deviceKey?.let { DetailRow("Device key", it) }
+            // No device key here: a key is never shown in full to a person. The
+            // short labelled form (and copy-full) lives in Addresses and keys.
             policy.expires?.let { DetailRow("Core policy expiry", instantText(it)) }
             val actions = policy.actions
             actionGroup("Effective", actions.filter { isEffective(it.state) }, emptyNote = EFFECTIVE_GROUP_NOTE)
