@@ -354,7 +354,9 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
 
       - uses: mozilla-actions/sccache-action@v0.0.9
+        continue-on-error: true
       - name: Fall back to uncached builds if the cache backend is down
+        if: always()
         shell: bash
         run: |
           if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
@@ -515,7 +517,9 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
 
       - uses: mozilla-actions/sccache-action@v0.0.9
+        continue-on-error: true
       - name: Fall back to uncached builds if the cache backend is down
+        if: always()
         shell: bash
         run: |
           if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
