@@ -912,6 +912,55 @@ mod tests {
         assert!(!dir.path().join("identity.ed25519").exists());
     }
 
+    /// A phone bootstrapped by phrase commit meeting the same mesh created
+    /// elsewhere (the owner's primary, with a tighter Mesh window): the
+    /// Genesis is byte-identical (same hash, deduped on sync, never a
+    /// second root), both Enrols survive, and the effective Mesh window
+    /// is the engine's minimum -- fail-closed, never a fork.
+    #[test]
+    fn a_bootstrapped_phone_meets_the_existing_mesh_without_a_second_root() {
+        let (dir, me, words) = phrase_committed_phone();
+        let phrase = RecoveryPhrase::parse(&words).unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        // The existing mesh ("primary"): same phrase genesis, tighter
+        // window, its own enrolment -- signed exactly as CLI setup signs.
+        let mac: DeviceKey = [0x4d; 32];
+        let by_phrase = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+        let mac_objects = [
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "recovery-phrase".into(), held_on: None },
+            },
+            Object::Mesh { window: 3600, until: None },
+            Object::Enrol { device: mac, until: None },
+        ];
+        let mac_signed: Vec<_> = mac_objects.iter().cloned().map(by_phrase).collect();
+
+        let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
+        let phone_genesis: Vec<[u8; 32]> =
+            ps.store().of_kind(Kind::Genesis).map(|(h, _)| *h).collect();
+        assert_eq!(phone_genesis.len(), 1);
+        // Sync: insert the primary's objects into the phone store.
+        for s in &mac_signed {
+            ps.insert_signed(s).unwrap();
+        }
+        let genesis: Vec<_> = ps.store().of_kind(Kind::Genesis).collect();
+        assert_eq!(genesis.len(), 1, "one genesis after sync: {genesis:?}");
+        assert_eq!(*genesis[0].0, phone_genesis[0], "phone genesis is byte-identical to the primary's");
+        assert_eq!(genesis[0].1.hash(), mac_signed[0].hash());
+        for dev in [me, mac] {
+            assert!(
+                ps.store().iter().any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == dev)),
+                "enrolment for {dev:?} survived the merge"
+            );
+        }
+        // Effective window is the minimum of the two Mesh objects.
+        let clock = filament_peerloop::access_store::now_utc_secs();
+        let now = filament_peerloop::access_store::effective_now(clock, ps.store(), Some(&me), ps.local_state());
+        let b = bridge_store(ps.store(), Some(&me), ps.local_state(), Default::default(), Default::default(), Vec::new(), now);
+        assert_eq!(b.world.window, 3600, "min(86400 phone, 3600 primary) -- fail-closed, no fork");
+    }
+
     #[test]
     fn a_phone_outside_a_mesh_cannot_set_one_up() {
         let dir = tempfile::tempdir().unwrap();
