@@ -26,7 +26,6 @@ class OwnerConsentUiTest {
         compose.setContent { TunlionTheme { TunlionApp(core, false, {}, {}, {}, openedInvitation = bytes) } }
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Connect a device or share access").performClick()
-        compose.onNodeWithText("I have a code or an invitation").performScrollTo().performClick()
         // Join is offered once the core's preview is in.
         compose.waitUntil(5_000) { compose.onAllNodes(hasText("Join") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Join").performScrollTo().performClick()

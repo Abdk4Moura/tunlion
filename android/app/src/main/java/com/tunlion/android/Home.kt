@@ -242,7 +242,7 @@ internal fun NoDevices(onConnect: () -> Unit = {}) {
         Text("No other devices yet.", style = TlType.heading, color = tl.ink)
         Text("Connect one, or use Files to send and receive with a one-time code.", style = TlType.small, color = tl.sub,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-        TextButton(onClick = onConnect) { Text("Connect a device", color = tl.ink, fontWeight = FontWeight.SemiBold) }
+        QuietLink("Connect a device", onClick = onConnect)
     }
 }
 

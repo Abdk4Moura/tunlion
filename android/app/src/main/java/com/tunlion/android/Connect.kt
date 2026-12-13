@@ -4,6 +4,7 @@ import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -19,43 +20,61 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Every string of the Connect screens, one table (spec §23). */
 internal object ConnectStrings {
     const val TITLE = "Connect a device or share access"
-    const val LEAD = "Which way? One device makes a code, the other enters it and joins."
-    const val IN_TITLE = "Another device joins"
-    const val IN_SUB = "This phone makes the code. The other device enters it."
-    const val IN_SPOKEN = "Another device joins through this phone"
-    const val IN_ELSEWHERE = "This phone can't make codes yet. Make one on a computer of yours instead:"
-    const val ADD_COMMAND = "tunlion add"
-    const val OUT_TITLE = "This phone joins"
-    const val OUT_SUB = "Another device made a code, a join key or an invitation."
-    const val OUT_SPOKEN = "This phone joins another device"
-    const val COPY = "Copy"
-    const val COPIED = "Copied"
-    const val OWN = "Add one of my devices"
-    const val OWN_SUB = "A laptop, a server or another phone of yours."
-    const val PERSON = "Share with someone"
-    const val PERSON_SUB = "They get only what you choose, until a time you pick."
     // The CLI's "An unattended device" (add --for runner): an invitation a device claims on its
     // own. A real join key (tlk_, `join-key create`) is not made on this phone.
     const val KEY = "An unattended device"
     const val KEY_SUB = "It claims the invitation on its own, as a temporary member."
-    const val HAVE = "I have a code or an invitation"
-    const val HAVE_SUB = "Join this phone to someone's devices."
+    const val FIELD_LABEL = "Paste or type a code"
+    const val SHOW = "Show a code for another device"
+    const val MORE = "More ways"
+    const val FEWER = "Fewer ways"
+    const val ADD_COMMAND = "tunlion add"
+    const val JOIN_KEY = "Make a join key"
+    const val JOIN_KEY_SUB = "A key any of your machines can join with. Made on a computer of yours:"
+    const val JOIN_KEY_COMMAND = "tunlion join-key create"
+    // Why this phone can't show a code, by where it stands (PhoneRole), in one line.
+    const val VERSION_TITLE = "Codes are made on a computer for now"
+    const val WHY_VERSION = "This version can't make codes yet. On a computer of yours, run:"
+    const val APPROVE_TITLE = "This phone approves new devices"
+    const val WHY_APPROVE = "New devices are added from the device you set up first; this phone approves them when they ask. There, run:"
+    const val ELSEWHERE_TITLE = "New devices are added from another device"
+    const val WHY_JOINED = "This phone joined through another device, so it can't sign a code. On the device you set up first, run:"
+    const val SET_UP_KEY = "Approve your devices from this phone"
+    const val SET_UP_KEY_SUB = "Set up an owner key in this phone's chip, with your recovery words."
+    const val SET_UP_PHONE = "Set up this phone as my first device"
+    const val SET_UP_PHONE_SUB = "Your identity is made here and stays here."
+    const val WHOSE = "Is it yours, or someone else's?"
+    const val MINE = "Mine"
+    const val MINE_SUB = "A laptop, a server or another phone of yours."
+    const val THEIRS = "Someone else's"
+    const val THEIRS_SUB = "They get only what you choose, until a time you pick."
+    const val UNTIL = "Until when?"
     const val OWN_TITLE = "Add one of your devices"
     const val PERSON_TITLE = "Share with someone"
     const val KEY_TITLE = "An unattended device"
     fun runThere() = "On the other device, run this, then enter the code or scan the QR:"
     const val COMMAND = "tunlion join"
-    fun endsIn(m: Int, s: Int) = "Ends in $m:${s.toString().padStart(2, '0')}"
+    fun endsIn(left: Long): String = when {
+        left >= 2 * 86_400 - 3_600 -> "Ends in ${(left + 3_600) / 86_400} days"
+        left >= 3_600 -> "Ends in ${left / 3_600} h ${(left % 3_600) / 60} min"
+        else -> "Ends in ${left / 60}:${(left % 60).toString().padStart(2, '0')}"
+    }
+    const val RUN_THERE_INVITATION = "On the other device, scan the QR, or send this invitation there and run:"
+    const val COPY_INVITATION = "Copy invitation"
+    const val SEND_INVITATION = "Send"
     const val WAITING_OWN = "Waiting for your device…"
     const val WAITING_PERSON = "Waiting for them to join…"
     const val WAITING_KEY = "Waiting for the first device to use it…"
@@ -70,106 +89,116 @@ internal object ConnectStrings {
     const val PERSON_CAN = "They can send you files."
     const val KEY_CAN = "Each device that uses it joins with files only, until the key ends."
     const val LENGTH = "How long"
+    const val COPY = "Copy"
+    const val COPIED = "Copied"
 }
 
 /**
- * Connect a device: the two directions side by side, with the same weight as
- * the desktop's Connect sheet. Each panel draws which way the join goes, then
- * the intents in the main menu's own words. This phone makes the code (another
- * device joins through it), or another device made one (this phone joins).
+ * Connect, below the field: the other reason to open it. One primary button
+ * (show a code for another device), which is always there; when this phone
+ * can't make a code it says why in one line, with where it can be done. The
+ * rarely needed ways stay behind "More ways".
  */
 @Composable
-internal fun ConnectChooser(canInvite: Boolean, onPick: (CoreInviteKind) -> Unit, onHaveCode: () -> Unit) {
+internal fun ConnectTail(offer: IncomingOffer, busy: Boolean, invitationsSupported: Boolean, pickFile: () -> Unit,
+    onShowCode: () -> Unit, onUnattended: () -> Unit, onSetUpKey: () -> Unit, onSetUpPhone: () -> Unit) {
     val tl = LocalTl.current
-    Column(verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
-        Text(ConnectStrings.TITLE, style = TlType.display, color = tl.ink, modifier = Modifier.semantics { heading() })
-        Text(ConnectStrings.LEAD, style = TlType.body, color = tl.sub)
+    var more by rememberSaveable { mutableStateOf(false) }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(horizontal = 4.dp)) {
+        Icon(Icons.Outlined.QrCode2, null, Modifier.size(18.dp).padding(top = 1.dp), tint = tl.sub)
+        Text(JoinStrings.QR, style = TlType.small, color = tl.sub)
     }
-    DirectionPanel(incoming = true, title = ConnectStrings.IN_TITLE, sub = ConnectStrings.IN_SUB) {
-        if (canInvite) {
-            IntentRow(Icons.Outlined.Devices, ConnectStrings.OWN, ConnectStrings.OWN_SUB) { onPick(CoreInviteKind.OWN_DEVICE) }
-            Hairline()
-            IntentRow(Icons.Outlined.PersonAdd, ConnectStrings.PERSON, ConnectStrings.PERSON_SUB) { onPick(CoreInviteKind.PERSON) }
-            Hairline()
-            IntentRow(Icons.Outlined.Dns, ConnectStrings.KEY, ConnectStrings.KEY_SUB) { onPick(CoreInviteKind.JOIN_KEY) }
-        } else {
-            // Said where it can be done instead, with the one command (spec 11: a command only when the fix is elsewhere).
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(ConnectStrings.IN_ELSEWHERE, style = TlType.small, color = tl.sub)
-                CommandLine(ConnectStrings.ADD_COMMAND)
+    OrRule()
+    val canShow = offer == IncomingOffer.MAKE_CODES
+    // Never a dead primary action: the button where this phone can make a code, else what it does instead.
+    when (offer) {
+        IncomingOffer.MAKE_CODES -> PrimaryButton(ConnectStrings.SHOW, enabled = !busy, onClick = onShowCode)
+        IncomingOffer.SET_UP_PHONE -> Column(Modifier.fillMaxWidth().panel()) {
+            IntentRow(Icons.Outlined.PhoneAndroid, ConnectStrings.SET_UP_PHONE, ConnectStrings.SET_UP_PHONE_SUB, onClick = onSetUpPhone)
+        }
+        IncomingOffer.LOADING -> Unit
+        else -> Column(Modifier.fillMaxWidth().panel().testTag("why-no-code")) {
+            val (title, line) = noCodeRow(offer)
+            InfoRow(if (offer == IncomingOffer.APPROVE) Icons.Outlined.Fingerprint else Icons.Outlined.Devices, title, line)
+            Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp)) { CommandLine(ConnectStrings.ADD_COMMAND) }
+            if (offer == IncomingOffer.SET_UP_KEY) {
+                Hairline()
+                IntentRow(Icons.Outlined.Fingerprint, ConnectStrings.SET_UP_KEY, ConnectStrings.SET_UP_KEY_SUB, onClick = onSetUpKey)
             }
         }
     }
-    DirectionPanel(incoming = false, title = ConnectStrings.OUT_TITLE, sub = ConnectStrings.OUT_SUB) {
-        IntentRow(Icons.Outlined.Password, ConnectStrings.HAVE, ConnectStrings.HAVE_SUB, onClick = onHaveCode)
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        QuietLink(if (more) ConnectStrings.FEWER else ConnectStrings.MORE, Modifier.semantics { stateDescription = if (more) "open" else "closed" }) { more = !more }
     }
-}
-
-/** One direction: its drawing, its name and line, then its rows. */
-@Composable
-private fun DirectionPanel(incoming: Boolean, title: String, sub: String, rows: @Composable ColumnScope.() -> Unit) {
-    val tl = LocalTl.current
-    Column(Modifier.fillMaxWidth().panel()) {
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 14.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(title, style = TlType.heading, color = tl.ink, modifier = Modifier.semantics { heading() })
-                Text(sub, style = TlType.small, color = tl.sub)
+    // Only ways that work in this build; nothing is shown disabled.
+    AnimatedVisibility(more, enter = fadeIn(tween(160)) + expandVertically(), exit = fadeOut(tween(100)) + shrinkVertically()) {
+        Column(Modifier.fillMaxWidth().panel()) {
+            if (invitationsSupported) {
+                IntentRow(Icons.Outlined.FileOpen, JoinStrings.FILE, JoinStrings.FILE_SUB, enabled = !busy, onClick = pickFile)
+                Hairline()
             }
-            DirectionDiagram(incoming, Modifier.size(width = 108.dp, height = 44.dp))
+            if (canShow) {
+                IntentRow(Icons.Outlined.Dns, ConnectStrings.KEY, ConnectStrings.KEY_SUB, enabled = !busy, onClick = onUnattended)
+                Hairline()
+            }
+            InfoRow(Icons.Outlined.Key, ConnectStrings.JOIN_KEY, ConnectStrings.JOIN_KEY_SUB)
+            Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp)) { CommandLine(ConnectStrings.JOIN_KEY_COMMAND) }
         }
-        HorizontalDivider(color = tl.rule)
-        rows()
     }
 }
 
-/**
- * Which way a join goes, drawn: this phone (the mark's block on it) and another
- * device, and a short run of ink from the one that holds the code to the one
- * that joins. It runs once as the screen opens, then rests; with animations
- * off it is drawn at rest.
- */
+/** Where this phone can't make a code: what happens instead, as a title and one line. */
+internal fun noCodeRow(offer: IncomingOffer): Pair<String, String> = when (offer) {
+    IncomingOffer.APPROVE -> ConnectStrings.APPROVE_TITLE to ConnectStrings.WHY_APPROVE
+    IncomingOffer.SET_UP_KEY, IncomingOffer.ELSEWHERE -> ConnectStrings.ELSEWHERE_TITLE to ConnectStrings.WHY_JOINED
+    else -> ConnectStrings.VERSION_TITLE to ConnectStrings.WHY_VERSION
+}
+
+/** "Show a code for another device": the one question, whose device it is. */
 @Composable
-internal fun DirectionDiagram(incoming: Boolean, modifier: Modifier = Modifier) {
+internal fun WhoseScreen(onMine: () -> Unit, onTheirs: (Long) -> Unit) {
     val tl = LocalTl.current
-    val reduced = LocalReducedMotion.current
-    val run = remember { Animatable(if (reduced) 1f else 0f) }
-    LaunchedEffect(Unit) {
-        if (!reduced) { delay(if (incoming) 180 else 320); run.animateTo(1f, tween(760, easing = FastOutSlowInEasing)) }
-    }
-    Canvas(modifier.semantics { contentDescription = if (incoming) ConnectStrings.IN_SPOKEN else ConnectStrings.OUT_SPOKEN }) {
-        val u = size.height / 44f
-        val stroke = 1.6f * u
-        // This phone, at the left: a slim body with the mark's accent block.
-        val phone = androidx.compose.ui.geometry.Rect(Offset(2f * u, 4f * u), Size(20f * u, 36f * u))
-        drawRoundRect(tl.ink, phone.topLeft, phone.size, androidx.compose.ui.geometry.CornerRadius(4f * u),
-            style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
-        drawRect(tl.acc, Offset(phone.center.x - 3f * u, phone.bottom - 13f * u), Size(6f * u, 9f * u))
-        // Another device, at the right: a laptop's screen and base.
-        val right = size.width - 2f * u
-        val screen = androidx.compose.ui.geometry.Rect(Offset(right - 36f * u, 8f * u), Size(32f * u, 22f * u))
-        drawRoundRect(tl.ink, screen.topLeft, screen.size, androidx.compose.ui.geometry.CornerRadius(3f * u),
-            style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
-        drawLine(tl.ink, Offset(right - 40f * u, 34f * u), Offset(right, 34f * u), stroke * 1.2f,
-            cap = androidx.compose.ui.graphics.StrokeCap.Round)
-        // The path between them, dotted, and the run along it toward the device that joins.
-        val y = 22f * u
-        val a = phone.right + 7f * u
-        val b = screen.left - 7f * u
-        var x = a
-        while (x < b) { drawCircle(tl.rule, 1.3f * u, Offset(x, y)); x += 6f * u }
-        val from = if (incoming) b else a
-        val to = if (incoming) a else b
-        val head = from + (to - from) * run.value
-        drawLine(tl.ink, Offset(from, y), Offset(head, y), stroke, cap = androidx.compose.ui.graphics.StrokeCap.Round)
-        // The arrowhead, at the run's tip.
-        val dir = if (to > from) 1f else -1f
-        val tip = Offset(head, y)
-        val path = androidx.compose.ui.graphics.Path().apply {
-            moveTo(tip.x - dir * 6f * u, y - 5f * u); lineTo(tip.x, y); lineTo(tip.x - dir * 6f * u, y + 5f * u)
+    var theirs by rememberSaveable { mutableStateOf(false) }
+    // Back from "Until when?" returns to the question, not out of it.
+    androidx.activity.compose.BackHandler(enabled = theirs) { theirs = false }
+    Text(if (theirs) ConnectStrings.UNTIL else ConnectStrings.WHOSE, style = TlType.display, color = tl.ink,
+        modifier = Modifier.semantics { heading() })
+    if (!theirs) {
+        Column(Modifier.fillMaxWidth().panel()) {
+            IntentRow(Icons.Outlined.Devices, ConnectStrings.MINE, ConnectStrings.MINE_SUB, onClick = onMine)
+            Hairline()
+            IntentRow(Icons.Outlined.PersonAdd, ConnectStrings.THEIRS, ConnectStrings.THEIRS_SUB) { theirs = true }
         }
-        drawPath(path, tl.ink.copy(alpha = run.value), style = androidx.compose.ui.graphics.drawscope.Stroke(stroke,
-            cap = androidx.compose.ui.graphics.StrokeCap.Round, join = androidx.compose.ui.graphics.StrokeJoin.Round))
+    } else {
+        Text(ConnectStrings.PERSON_CAN, style = TlType.body, color = tl.sub)
+        Column(Modifier.fillMaxWidth().panel()) {
+            LENGTHS.forEachIndexed { i, (label, secs) ->
+                if (i > 0) Hairline()
+                IntentRow(Icons.Outlined.Schedule, label, lengthLine(secs)) { onTheirs(secs) }
+            }
+        }
+    }
+}
+
+private fun lengthLine(secs: Long) = when (secs) {
+    0L -> "Until midnight tonight"
+    3_600L -> "For the next hour"
+    else -> "For the next ${secs / 86_400} days"
+}
+
+/** A thing this phone does not do here, not a button: an icon, a title and a line. */
+@Composable
+private fun InfoRow(icon: ImageVector, title: String, sub: String) {
+    val tl = LocalTl.current
+    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        Box(Modifier.size(40.dp).background(tl.soft, Radii.control), contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = tl.ink, modifier = Modifier.size(21.dp))
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = tl.ink)
+            Text(sub, style = TlType.small, color = tl.sub)
+        }
     }
 }
 
@@ -184,11 +213,11 @@ internal fun CommandLine(command: String) {
     Row(Modifier.fillMaxWidth().background(tl.soft, Radii.control).padding(start = 12.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(command, style = TlType.mono.copy(fontSize = 15.sp), color = tl.ink, modifier = Modifier.weight(1f))
-        TextButton(onClick = {
+        Box(Modifier.heightIn(min = 48.dp).clip(Radii.control).clickable(role = androidx.compose.ui.semantics.Role.Button) {
             val manager = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
             manager?.setPrimaryClip(android.content.ClipData.newPlainText("tunlion", command))
             copied = true; tick(view, strong = true)
-        }, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Copy $command" }) {
+        }.semantics { contentDescription = "Copy $command" }.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
             Text(if (copied) ConnectStrings.COPIED else ConnectStrings.COPY, color = if (copied) tl.ok else tl.sub,
                 style = TlType.small.copy(fontWeight = FontWeight.SemiBold))
         }
@@ -203,7 +232,7 @@ internal fun CommandLine(command: String) {
  * device's face settling in.
  */
 @Composable
-internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, onDone: () -> Unit) {
+internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength: Long? = null, onDone: () -> Unit) {
     val tl = LocalTl.current
     val view = LocalView.current
     var attempt by remember { mutableIntStateOf(0) }
@@ -211,7 +240,7 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, onDone: () ->
     var failure by remember { mutableStateOf<String?>(null) }
     var joined by remember { mutableStateOf<CoreDevice?>(null) }
     var expired by remember { mutableStateOf(false) }
-    var length by remember { mutableStateOf(LENGTHS[0]) }
+    var length by remember { mutableStateOf(LENGTHS.firstOrNull { it.second == chosenLength } ?: LENGTHS[0]) }
     LaunchedEffect(attempt, length) {
         invite = null; failure = null; joined = null; expired = false
         when (val r = core.invite(kind, length.second)) {
@@ -230,15 +259,20 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, onDone: () ->
         CoreInviteKind.PERSON -> ConnectStrings.PERSON_TITLE
         CoreInviteKind.JOIN_KEY -> ConnectStrings.KEY_TITLE
     }, style = TlType.display, color = tl.ink, modifier = Modifier.semantics { heading() })
-    if (kind != CoreInviteKind.OWN_DEVICE) {
+    if (kind != CoreInviteKind.OWN_DEVICE && chosenLength == null) {
         Text(if (kind == CoreInviteKind.PERSON) ConnectStrings.PERSON_CAN else ConnectStrings.KEY_CAN, style = TlType.body, color = tl.sub)
         // The lengths the desktop offers (length.rs), the first preselected; never "no end".
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SectionLabel(ConnectStrings.LENGTH, Modifier.padding(start = 4.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 LENGTHS.forEach { option ->
-                    FilterChip(length == option, { length = option }, label = { Text(option.first) },
-                        colors = FilterChipDefaults.filterChipColors(selectedContainerColor = tl.ink, selectedLabelColor = tl.inv))
+                    val on = length == option
+                    Box(Modifier.heightIn(min = 40.dp).clip(Radii.control).background(if (on) tl.ink else tl.surf, Radii.control)
+                        .border(1.dp, if (on) tl.ink else tl.rule, Radii.control)
+                        .clickable(role = androidx.compose.ui.semantics.Role.RadioButton) { length = option }
+                        .semantics { selected = on }.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                        Text(option.first, style = TlType.small.copy(fontWeight = FontWeight.SemiBold), color = if (on) tl.inv else tl.ink)
+                    }
                 }
             }
         }
@@ -265,7 +299,8 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, onDone: () ->
             }
         }
     }
-    if (joined == null) TextButton(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text(ConnectStrings.CANCEL, color = tl.sub) }
+    val scope = rememberCoroutineScope()
+    if (joined == null) QuietLink(ConnectStrings.CANCEL, Modifier.fillMaxWidth()) { scope.launch { core.endInvite(); onDone() } }
 }
 
 private val LENGTHS = listOf("1 hour" to 3_600L, "Today" to 0L, "7 days" to 604_800L, "30 days" to 2_592_000L)
@@ -278,13 +313,17 @@ private fun CodeCard(invite: CoreInvite, kind: CoreInviteKind) {
     val left = (invite.expiresAt - now).coerceAtLeast(0)
     Column(Modifier.fillMaxWidth().soft().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text(invite.code, style = TlType.mono.copy(fontSize = 30.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.5.sp),
+        // A spoken code is read across a room; a signed invitation is too long to read, so it is
+        // scanned, or copied and sent. It is a credential: never logged, shared only by the person.
+        val spoken = invite.code.length <= 40
+        if (spoken) Text(invite.code, style = TlType.mono.copy(fontSize = 30.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.5.sp),
             color = tl.ink, textAlign = TextAlign.Center, modifier = Modifier.semantics { contentDescription = "Code ${invite.code.toList().joinToString(" ")}" })
-        Text(ConnectStrings.endsIn((left / 60).toInt(), (left % 60).toInt()), style = TlType.small, color = tl.sub)
-        QrCode(invite.qr, Modifier.size(196.dp).clip(Radii.control).background(Color.White).padding(10.dp))
-        Text(ConnectStrings.runThere(), style = TlType.small, color = tl.sub, textAlign = TextAlign.Center)
+        Text(ConnectStrings.endsIn(left), style = TlType.small, color = tl.sub)
+        QrCode(invite.qr, Modifier.size(if (spoken) 196.dp else 260.dp).clip(Radii.control).background(Color.White).padding(10.dp))
+        Text(if (spoken) ConnectStrings.runThere() else ConnectStrings.RUN_THERE_INVITATION, style = TlType.small, color = tl.sub, textAlign = TextAlign.Center)
         Text(ConnectStrings.COMMAND, style = TlType.mono.copy(fontSize = 16.sp), color = tl.ink,
             modifier = Modifier.background(tl.soft, Radii.control).padding(horizontal = 12.dp, vertical = 6.dp))
+        if (!spoken) ShareInvitation(invite.code)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             StatusDot(online = null, pulsing = true, size = 8.dp)
             Text(when (kind) {
@@ -292,6 +331,36 @@ private fun CodeCard(invite: CoreInvite, kind: CoreInviteKind) {
                 CoreInviteKind.PERSON -> ConnectStrings.WAITING_PERSON
                 CoreInviteKind.JOIN_KEY -> ConnectStrings.WAITING_KEY
             }, style = TlType.small, color = tl.sub, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        }
+    }
+}
+
+/** Copy or send a signed invitation: the person's own act, through the system's own sheet. */
+@Composable
+private fun ShareInvitation(text: String) {
+    val tl = LocalTl.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val view = LocalView.current
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) { if (copied) { delay(1400); copied = false } }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        listOf(if (copied) ConnectStrings.COPIED else ConnectStrings.COPY_INVITATION, ConnectStrings.SEND_INVITATION).forEachIndexed { i, label ->
+            Box(Modifier.heightIn(min = 44.dp).clip(Radii.control).border(1.dp, tl.rule, Radii.control)
+                .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                    if (i == 0) {
+                        val manager = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        val clip = android.content.ClipData.newPlainText("tunlion invitation", text)
+                        // Marked sensitive so the system's clipboard preview does not show it (Android 13+).
+                        clip.description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+                        manager?.setPrimaryClip(clip); copied = true; tick(view, strong = true)
+                    } else {
+                        context.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND)
+                            .setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, text), null)
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                }.padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                Text(label, style = TlType.small.copy(fontWeight = FontWeight.SemiBold), color = if (i == 0 && copied) tl.ok else tl.ink)
+            }
         }
     }
 }

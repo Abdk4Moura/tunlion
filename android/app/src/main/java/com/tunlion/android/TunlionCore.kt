@@ -82,6 +82,8 @@ interface TunlionCore {
         CoreInviteResult.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this phone can't make codes yet"))
     /** Wait until the current code is used, or ends. */
     suspend fun waitInvite(): CoreInviteEnd = CoreInviteEnd.Expired
+    /** Take the current code back so it can never be claimed (Stop sharing). Who joined keeps their access. */
+    suspend fun endInvite() = Unit
     /** Where this phone's security chip stands as an owner key. The core decides; local read only. */
     suspend fun ownerKey(): CoreOwnerKeyState = CoreOwnerKeyState.UNAVAILABLE
     /**
