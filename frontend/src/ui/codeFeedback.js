@@ -30,7 +30,7 @@ function claimFeedback(outcome) {
   switch (outcome) {
     case 'bad-nameplate': return { tone: 'bad', text: 'That is not a full code. A code is words and a number, like brave-otter-ruby-3141.', action: 'Try again' }
     case 'sender-gone': return { tone: 'bad', text: 'The other device is no longer available. Ask them to open Tunlion and share a new code.', action: 'Enter another code' }
-    case 'already-used': return { tone: 'bad', text: 'That code has already been claimed. Ask for a new one.', action: 'Enter another code' }
+    case 'already-used': return { tone: 'bad', text: 'This code was already used by another device.', action: 'Enter another code' }
     case 'not-joined': return { tone: 'bad', text: 'Your connection changed before the code could be checked.', action: 'Try again', resubmit: true }
     case 'slow-down': return { tone: 'bad', text: 'Too many tries. Wait a moment, then try again.', action: 'Try again' }
     case 'update-required': return { tone: 'bad', text: 'This server does not support this version of secure pairing.' }
