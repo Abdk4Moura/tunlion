@@ -109,9 +109,14 @@ fn every_dispatch_file_is_scanned() {
         let parent = path.rsplit_once('/').map(|(dir, _)| dir);
         let mut explicit: Option<&str> = None;
         for line in text.lines().map(str::trim) {
+            let bare = line
+                .strip_prefix("pub(super) ")
+                .or_else(|| line.strip_prefix("pub(crate) "))
+                .or_else(|| line.strip_prefix("pub "))
+                .unwrap_or(line);
             if let Some(file) = line.strip_prefix("#[path = \"").and_then(|r| r.strip_suffix("\"]")) {
                 explicit = Some(file);
-            } else if let Some(name) = line.strip_prefix("mod ").and_then(|r| r.strip_suffix(';')) {
+            } else if let Some(name) = bare.strip_prefix("mod ").and_then(|r| r.strip_suffix(';')) {
                 let file = match (explicit.take(), parent) {
                     (Some(file), Some(dir)) => format!("{dir}/{file}"),
                     (Some(file), None) => file.to_string(),
