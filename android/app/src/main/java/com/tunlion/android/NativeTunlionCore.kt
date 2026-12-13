@@ -166,7 +166,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
 
     override suspend fun joinCode(code: String, remember: Boolean) = enrollmentUnavailable()
     private fun enrollmentUnavailable() = CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED,
-        "Native pairing and fleet enrollment are not connected yet. No device or permission has been changed.")
+        "Joining with a code is not available in this build. Nothing was joined.")
 
     /** The core parses, verifies and judges expiry. This only projects its record. */
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = withContext(Dispatchers.IO) {
