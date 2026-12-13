@@ -1283,13 +1283,20 @@ async fn run_redeem(
                         (Some(k), Some((a, b))) => open_identity_expose(&data, k, Some((&a, &b)), cer.caps_canon(), cer.scope(), own_pub, filament_id::now_secs()),
                         _ => Err("no key exchange yet"),
                     };
-                    match opened {
+                    let verdict = match opened {
                         Ok(cert) => {
                             peer_identity_cert = Some(cert);
+                            filament_peerloop::expose::Verdict::Accepted
                         }
-                        Err(_) => {}
-                    }
-                    if pake_peer.as_deref() == Some(from.as_str()) {
+                        Err(why) => match why {
+                            "no key exchange yet" | "this link's fingerprints are not known" => {
+                                filament_peerloop::expose::Verdict::NotYet
+                            }
+                            other => filament_peerloop::expose::Verdict::Refused(other.to_string()),
+                        },
+                    };
+                    let partner = pake_peer.as_deref() == Some(from.as_str());
+                    if partner && expose_x.on_peer_frame(StdInstant::now(), verdict, cer.peer_acks_expose()) {
                         if expose_ack.is_none() {
                             if let Some(k) = cer.k() {
                                 if let Some(of) = data["nonce"].as_str() {
@@ -1304,9 +1311,11 @@ async fn run_redeem(
                     continue;
                 }
                 if dtype == filament_peerloop::expose::ACK_TYPE {
-                    if let Some(k) = cer.k() {
-                        if let Some(of) = open_expose_ack(k, &data) {
-                            expose_x.on_ack(&of);
+                    if pake_peer.as_deref() == Some(from.as_str()) {
+                        if let Some(k) = cer.k() {
+                            if let Some(of) = open_expose_ack(k, &data) {
+                                expose_x.on_ack(&of);
+                            }
                         }
                     }
                     continue;
