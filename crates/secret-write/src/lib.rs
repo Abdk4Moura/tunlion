@@ -180,7 +180,7 @@ impl SecretFile {
             }
         }
         let _ = std::fs::remove_file(&temp);
-        return Err(last);
+        Err(last)
     }
 
     /// Best-effort parent-directory fsync, for crash durability of the rename.
