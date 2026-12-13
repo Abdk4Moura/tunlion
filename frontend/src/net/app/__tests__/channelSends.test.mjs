@@ -33,7 +33,7 @@ for (const f of files(SRC)) {
   readFileSync(f, 'utf8').split('\n').forEach((line, i) => {
     const t = line.trim()
     if (t.startsWith('//') || !WRITE.test(t)) return
-    if (/_keys\.seal(Control|Frame)\(/.test(t)) { sealed++; return }
+    if (/_keys\.seal(Control|Frame|Heartbeat)\(/.test(t)) { sealed++; return }
     if (ALLOWED_KEX.includes(t)) return
     bad.push(`${relative(SRC, f)}:${i + 1}: ${t}`)
   })

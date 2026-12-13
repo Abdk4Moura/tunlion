@@ -3089,7 +3089,7 @@ pub(crate) async fn setup_cmd(
     let sk = phrase.signing_key();
     let genesis_pk = sk.public_key();
     let root = owner_fingerprint(&genesis_pk);
-    ps.set_root(root)?;
+    ps.set_root_cas(root)?;
 
     let mut inserted_count = 0usize;
     let sign_phrase_fn = |m: &[u8]| sk.sign(m).to_vec();

@@ -417,6 +417,7 @@ fn keep_devices_backup(path: &Path, next: &[Value]) {
 }
 
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum JsonArrayBackup {
     Plain,
     Devices,
@@ -798,11 +799,38 @@ impl DeviceStore {
         let _lock = StoreLock::acquire(lock_path)
             .with_context(|| format!("lock {}", lock_path.display()))?;
         let mut arr = read_json_array_checked(path, label)?;
+        // Secrets held before the mutation, for the Devices backup rule
+        // below: the backup only has to change when a secret leaves.
+        let prev_secrets: Vec<String> = if backup == JsonArrayBackup::Devices {
+            arr.iter()
+                .filter_map(|d| d["secret"].as_str().map(str::to_string))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (out, changed) = f(&mut arr)?;
         if changed {
             match backup {
                 JsonArrayBackup::Plain => keep_backup(path),
-                JsonArrayBackup::Devices => keep_devices_backup(path, &arr),
+                JsonArrayBackup::Devices => {
+                    // Skip the backup rewrite (two fsyncs under the lock)
+                    // when no secret was removed and a backup already
+                    // exists: its secret set is a subset of the current
+                    // one, which is all the recovery invariant needs
+                    // ("the backup never holds a removed secret"). Stamp
+                    // and counter writes -- the hot path under this lock --
+                    // therefore sync the main file only, instead of
+                    // convoying every writer behind a second fsync pair.
+                    let next_secrets: std::collections::HashSet<&str> = arr
+                        .iter()
+                        .filter_map(|d| d["secret"].as_str())
+                        .collect();
+                    let removed_any =
+                        prev_secrets.iter().any(|s| !next_secrets.contains(s.as_str()));
+                    if removed_any || !backup_path(path).exists() {
+                        keep_devices_backup(path, &arr);
+                    }
+                }
             }
             secret_write::SecretFile::write_str(path, &serde_json::to_string_pretty(&arr)?)
                 .with_context(|| format!("atomic write {label}"))?;
@@ -1828,9 +1856,44 @@ impl DeviceStore {
     /// Explicit recovery-confirmed creation participates in the same lock as
     /// implicit bootstrap, so the two mutation paths cannot replace each other.
     pub fn commit_pending_identity(&self, pending: filament_id::PendingIdentity) -> Result<UserKey> {
-        let _lock = StoreLock::acquire(&self.root.join("identity.lock"))
-            .context("lock identity commit")?;
+        self.with_identity_lock(|s| {
+            s.ensure_identity_absent()?;
+            s.commit_pending_identity_locked(pending)
+        })
+    }
+
+    /// Identity creation with its rooted-store bootstrap, atomic under the
+    /// identity lock: preflight (no user key, no joined certificate) runs
+    /// BEFORE `bootstrap` writes anything, and the pending identity is
+    /// persisted only after `bootstrap` succeeds. A stale pending whose
+    /// race was lost refuses at the preflight, having written nothing.
+    /// The lock, preflight and persist stay store-owned; the caller
+    /// supplies only its bootstrap writes.
+    pub fn commit_identity_with_bootstrap(
+        &self,
+        pending: filament_id::PendingIdentity,
+        bootstrap: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<UserKey> {
+        self.with_identity_lock(|s| {
+            s.ensure_identity_absent()?;
+            bootstrap(s)?;
+            s.commit_pending_identity_locked(pending)
+        })
+    }
+
+    fn ensure_identity_absent(&self) -> Result<()> {
         anyhow::ensure!(!self.local_device_cert_path().exists(), "this device already has joined identity state");
+        anyhow::ensure!(
+            !filament_id::user_key_path(&self.keystore()).exists(),
+            "a user identity already exists"
+        );
+        Ok(())
+    }
+
+    fn commit_pending_identity_locked(
+        &self,
+        pending: filament_id::PendingIdentity,
+    ) -> Result<UserKey> {
         pending.commit(&self.keystore())
     }
 

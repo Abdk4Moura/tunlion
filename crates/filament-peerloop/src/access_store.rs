@@ -2870,6 +2870,23 @@ fn busy_error() -> io::Error {
     )
 }
 
+/// fsync, except in deterministic simulations: there durability latency is
+/// charged virtually (see sim::SimStore) and a real sync leaks machine load
+/// (journal commit waits) into virtual time and wall-clock timeouts. Writes
+/// remain visible to a reopen in the same process via page cache, which is
+/// all a sim run needs; a simulated crash never needs power-loss durability.
+fn sync_all_sim(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(feature = "sim")]
+    {
+        let _ = f;
+        Ok(())
+    }
+    #[cfg(not(feature = "sim"))]
+    {
+        f.sync_all()
+    }
+}
+
 /// Whether `e` is a lock not acquired by its deadline: the store is busy, not
 /// unreadable. A caller never takes it for a corrupt store.
 pub fn is_busy(e: &anyhow::Error) -> bool {
@@ -2879,6 +2896,19 @@ pub fn is_busy(e: &anyhow::Error) -> bool {
 /// Poll `try_once` until it succeeds or `deadline` passes, sleeping a little
 /// longer each time (2 ms up to 25 ms).
 fn poll_until<T>(deadline: std::time::Instant, mut try_once: impl FnMut() -> io::Result<Option<T>>) -> io::Result<T> {
+    // In a deterministic simulation there is no other thread to release the
+    // lock while this thread sleeps: blocking here on a real-clock deadline
+    // would freeze virtual time (and burn real seconds) instead of waiting
+    // a virtual instant. One attempt, then busy, exactly as a contended
+    // decision sees it at that tick.
+    #[cfg(feature = "sim")]
+    {
+        return match try_once()? {
+            Some(v) => Ok(v),
+            None => Err(busy_error()),
+        };
+    }
+    #[allow(unreachable_code)]
     let mut nap = std::time::Duration::from_millis(2);
     loop {
         if let Some(v) = try_once()? {
@@ -3411,7 +3441,7 @@ impl PersistentAccessStore {
             .with_context(|| format!("write {}", marker.display()))?;
         #[cfg(unix)]
         if let Ok(dir_f) = File::open(&self.dir) {
-            let _ = dir_f.sync_all();
+            let _ = sync_all_sim(&dir_f);
         }
         Ok(())
     }
@@ -3629,14 +3659,42 @@ impl PersistentAccessStore {
     pub fn set_root(&mut self, root: Hash) -> Result<()> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
-        self.local_state.set_root_hash(root);
-        write_local_state(&self.local_path, &self.local_state)?;
+        self.set_root_locked(root)
+    }
+
+    /// Set the root only if none is set yet (or the same root is re-set
+    /// before setup completes): a different root, or any set after setup
+    /// completed, is refused under the access lock. Root writers that
+    /// must never take over an existing mesh (bootstrap, adoption, join
+    /// bundles) use this instead of the overwriting `set_root`.
+    pub fn set_root_cas(&mut self, root: Hash) -> Result<()> {
+        let _lock = AccessLock::acquire(&self.lock_path)?;
+        self.refresh_unlocked()?;
+        if self.local_state.setup_complete {
+            bail!("access store setup is complete; its root is immutable");
+        }
+        if let Some(existing) = self.local_state.root_hash()? {
+            if existing != root {
+                bail!("access store already rooted under a different mesh");
+            }
+        }
+        self.set_root_locked(root)
+    }
+
+    fn set_root_locked(&mut self, root: Hash) -> Result<()> {
+        // Reload under the NEW root first: only a log that verifies there
+        // may persist the root hash, so a failed reload never strands a
+        // wrong root on disk.
         let (raws, new_offset, truncated) = read_object_log_from(&self.objects_path, 0, true)?;
-        self.last_truncated_bytes = truncated;
         let mut store = Store::new(root);
         if let Err((idx, reason)) = load_own_log(&mut store, &raws, self.verifier.as_ref()) {
             bail!("re-root access store failed at object {idx} ({})", reason.as_str());
         }
+        let mut local_state = self.local_state.clone();
+        local_state.set_root_hash(root);
+        write_local_state(&self.local_path, &local_state)?;
+        self.local_state = local_state;
+        self.last_truncated_bytes = truncated;
         self.store = store;
         self.cached_store = Arc::new(self.store.clone());
         self.loaded_log_offset = new_offset;
@@ -4358,7 +4416,7 @@ fn read_object_log_from(
                 truncated = remaining as u64;
                 let valid_end = start_offset + pos as u64;
                 f.set_len(valid_end)?;
-                f.sync_all()?;
+                sync_all_sim(&f)?;
                 break;
             }
             bail!("corrupt access object log {}: truncated frame length", path.display());
@@ -4372,7 +4430,7 @@ fn read_object_log_from(
                 truncated = remaining as u64;
                 let valid_end = start_offset + pos as u64;
                 f.set_len(valid_end)?;
-                f.sync_all()?;
+                sync_all_sim(&f)?;
                 break;
             }
             bail!("corrupt access object log {}: invalid frame length {len}", path.display());
@@ -4628,7 +4686,7 @@ pub fn repair_store(
 
     #[cfg(unix)]
     if let Ok(dir_f) = File::open(&dir) {
-        let _ = dir_f.sync_all();
+        let _ = sync_all_sim(&dir_f);
     }
 
     Ok(RepairReport {
@@ -4965,7 +5023,7 @@ pub fn activate_from_join_bundle(
     }
 
     let mut ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))?;
-    ps.set_root(expected_root)?;
+    ps.set_root_cas(expected_root)?;
     let frames: Vec<Vec<u8>> = mem.iter().map(|(_, s)| s.encode()).collect();
     let _ = ps.insert_many_raw(&frames)?;
     if now > 0 {
@@ -4992,7 +5050,7 @@ fn bump_log_gen(path: &Path, dir: &Path) -> Result<u64> {
         .with_context(|| format!("write {}", path.display()))?;
     #[cfg(unix)]
     if let Ok(dir_f) = File::open(dir) {
-        let _ = dir_f.sync_all();
+        let _ = sync_all_sim(&dir_f);
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -5039,12 +5097,12 @@ fn append_object_log(path: &Path, frames: &[&[u8]]) -> Result<u64> {
     let mut f = opts.open(path).with_context(|| format!("open {}", path.display()))?;
     f.write_all(&batch)?;
     f.flush()?;
-    f.sync_all()?;
+    sync_all_sim(&f)?;
     #[cfg(unix)]
     if was_new {
         if let Some(parent) = path.parent() {
             if let Ok(dir_f) = File::open(parent) {
-                let _ = dir_f.sync_all();
+                let _ = sync_all_sim(&dir_f);
             }
         }
     }
@@ -7439,6 +7497,55 @@ mod tests {
 
         let reopened = PersistentAccessStore::open(&dir.0).unwrap();
         assert!(reopened.local_state().history_full);
+    }
+
+    #[test]
+    fn set_root_cas_refuses_a_different_root_and_any_set_after_setup() {
+        let dir = TempDir::new("root-cas");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let other_root = owner_fingerprint(&RecoveryPhrase::generate().unwrap().signing_key().public_key());
+        let (_, a_dev) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root_cas(root).unwrap();
+        ps.set_root_cas(root).unwrap();
+        let err = ps.set_root_cas(other_root).unwrap_err();
+        assert!(err.to_string().contains("different mesh"), "{err}");
+        // Complete the setup, then even the same root refuses.
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential {
+                    kind: CredKind::Phrase,
+                    key: phrase_pk,
+                    label: "p".into(),
+                    held_on: None,
+                },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+            .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+            .unwrap();
+        ps.mark_setup_complete_and_activate(&a_dev).unwrap();
+        let err = ps.set_root_cas(root).unwrap_err();
+        assert!(err.to_string().contains("setup is complete"), "{err}");
+        assert_eq!(ps.local_state().root_hash().unwrap(), Some(root), "root never moved");
+    }
+
+    #[test]
+    fn set_root_cas_refuses_a_root_on_a_completed_rootless_store() {
+        // Setup-complete with no root set is an inconsistent store: CAS
+        // refuses to root it rather than blessing the state.
+        let dir = TempDir::new("root-cas-complete");
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.local_state.setup_complete = true;
+        write_local_state(&ps.local_path, &ps.local_state).unwrap();
+        let root = owner_fingerprint(&RecoveryPhrase::generate().unwrap().signing_key().public_key());
+        let err = ps.set_root_cas(root).unwrap_err();
+        assert!(err.to_string().contains("setup is complete"), "{err}");
     }
 
     #[test]
