@@ -479,7 +479,7 @@ class Pairing(Base):
         self.assertEqual(a.wait("pair-used"), {"code": n})
         c = self.peer()
         c.emit("pair-claim", {"nameplate": n, "v": 2})
-        self.assertEqual(c.wait("pair-error"), {"error": "invalid", "why": "unknown"})
+        self.assertEqual(c.wait("pair-error"), {"error": "invalid", "why": "already-used"})
 
     def test_taken_and_validation(self):
         a, _ = self.joined(uniq(), "a")

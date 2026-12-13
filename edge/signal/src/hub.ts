@@ -1020,35 +1020,41 @@ export class SignalHub extends DurableObject<Env> {
 
   private onPairClaim(ctx: Ctx, raw: unknown) {
     const sid = ctx.sid;
-    if (!this.claimLimiter.allow(this.limitKeys(ctx))) {
-      this.emitTo(sid, "pair-error", { error: "slow-down" });
-      return;
-    }
+    const allowed = this.claimLimiter.allow(this.limitKeys(ctx));
     const data = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    const claimId = typeof data.id === "string" && validId(data.id) ? data.id : null;
+    const reply: Record<string, unknown> = claimId ? { id: claimId } : {};
+    const refuse = (error: string, why: string) => this.emitTo(sid, "pair-error", { ...reply, error, why });
     if (data.v !== 2) {
-      this.emitTo(sid, "pair-error", {
-        error: "update-required",
-        why: "this server requires v2 (PAKE handshake); update your client",
-      });
+      refuse(allowed ? "update-required" : "slow-down", allowed ? "update-required" : "slow-down");
       return;
     }
     const code = this.normCode(data.nameplate);
     if (!NAMEPLATE_RE.test(code)) {
-      this.emitTo(sid, "pair-error", { error: "invalid", why: "bad-nameplate" });
+      refuse(allowed ? "invalid" : "slow-down", allowed ? "bad-nameplate" : "slow-down");
       return;
     }
-    const [existed, peekCreator, creatorAlive] = this.reg.peekPair(code);
-    const creator = this.reg.pairClaim(code);
-    const room = creator ? this.reg.roomOf(creator) : null;
+    let owner: string | null = null;
+    if (data.id != null) {
+      const token = data.token; const gen = data.gen;
+      if (!(claimId && typeof token === "string" && token.length <= 512 && validId(gen)
+        && this.reg.holdsSession(token, gen, sid) && this.reg.roomOf(sid))) {
+        refuse(allowed ? "invalid" : "slow-down", allowed ? "not-joined" : "slow-down");
+        return;
+      }
+      // Authenticated attempt identity (DO-local storage, same trust
+      // boundary as the sessions table); replay matches on this alone.
+      owner = `${token}\0${gen}\0${claimId}`;
+    }
+    const [outcome, creator, room] = this.reg.pairClaim(code, owner, allowed, PAIR_TTL);
     if (!room) {
-      tel("pair-claim-fail", { sid, code, existed, creator: peekCreator, creator_alive: creatorAlive });
-      const why = existed && peekCreator ? "sender-gone" : "unknown";
-      this.emitTo(sid, "pair-error", { error: "invalid", why });
+      tel("pair-claim-fail", { sid, code, why: outcome });
+      refuse(outcome === "slow-down" ? "slow-down" : "invalid", outcome);
       return;
     }
-    tel("pair-claim-ok", { sid, code, creator, room });
-    this.emitTo(creator as string, "pair-used", { code });
-    this.emitTo(sid, "pair-matched", { room });
+    tel(outcome === "matched" ? "pair-claim-ok" : "pair-claim-replay", { sid, code, creator, room });
+    if (outcome === "matched") this.emitTo(creator as string, "pair-used", { code });
+    this.emitTo(sid, "pair-matched", { ...reply, room });
   }
 
   /** _do_subscribe: returns [acceptedCount, roster]. */
