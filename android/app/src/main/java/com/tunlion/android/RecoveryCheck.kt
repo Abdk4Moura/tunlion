@@ -108,11 +108,10 @@ internal fun RecoveryWordsGroup(onSensitiveScreen: (Boolean) -> Unit = {}) {
         }
     }
     line?.let { Text(it, style = TlType.small, color = tl.sub, modifier = Modifier.padding(horizontal = 4.dp)) }
-    if (confirmRemove) AlertDialog(onDismissRequest = { confirmRemove = false },
-        title = { Text(SealStrings.REMOVE_TITLE) }, text = { Text(SealStrings.REMOVE_BODY) },
-        confirmButton = { TextButton(onClick = { confirmRemove = false; SealedPhrase.remove(context); has = false; line = SealStrings.REMOVED }) {
-            Text(SealStrings.REMOVE_CONFIRM, color = tl.bad) } },
-        dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel", color = tl.ink) } })
+    if (confirmRemove) TlConfirmDialog(SealStrings.REMOVE_TITLE, SealStrings.REMOVE_BODY,
+        confirmLabel = SealStrings.REMOVE_CONFIRM, destructive = true,
+        onConfirm = { confirmRemove = false; SealedPhrase.remove(context); has = false; line = SealStrings.REMOVED },
+        onDismiss = { confirmRemove = false })
     shown?.let { words ->
         // The words on screen: kept out of screenshots, recents and the review capture while shown.
         // The dialog is its own window, so it is made secure itself, not only the activity's.
@@ -124,11 +123,17 @@ internal fun RecoveryWordsGroup(onSensitiveScreen: (Boolean) -> Unit = {}) {
                 onSensitiveScreen(false)
             }
         }
-        AlertDialog(onDismissRequest = { shown = null },
-            properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
-            confirmButton = { TextButton(onClick = { shown = null }) { Text("Done", color = tl.ink) } },
-            dismissButton = { PrintSheetAction(words) },
-            title = { Text("Your recovery words") },
-            text = { Text(words.split(" ").mapIndexed { i, w -> "${i + 1}. $w" }.joinToString("\n"), style = TlType.mono.copy(fontSize = 15.sp)) })
+        androidx.compose.ui.window.Dialog(onDismissRequest = { shown = null },
+            properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn)) {
+            Column(Modifier.fillMaxWidth().panel().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Your recovery words", style = TlType.heading, color = tl.ink,
+                    modifier = Modifier.semantics { heading() })
+                WordGrid(words)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { PrintSheetAction(words) }
+                    PrimaryButton("Done", modifier = Modifier.weight(1f)) { shown = null }
+                }
+            }
+        }
     }
 }

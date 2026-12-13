@@ -628,11 +628,17 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         val actions = access.actions.map { action ->
             CoreAction(mapActionKind(action.action), mapAccessState(action.state), action.reason)
         }
+        val presence = mapPresence(access.presence)
         return CoreDevice(
             id = access.deviceKey ?: "name:${access.name}",
             name = access.name,
-            online = mapPresence(access.presence),
+            online = presence,
+            // The core snapshot reports presence only today: no route word and
+            // no latency ride along yet, so the link says online and no more.
+            // Route and latency come from a probe (Check connection), never
+            // invented here.
             route = null,
+            link = linkFromPresence(presence, route = null, latencyMs = null),
             plainLine = "Stored device record from the shared core. Remote grants, reachability and delivered files are not observed.",
             canSendFiles = actions.any { it.kind == CoreActionKind.SEND && isEffective(it.state) },
             canOpenShell = actions.any { it.kind == CoreActionKind.TERMINAL && isEffective(it.state) },

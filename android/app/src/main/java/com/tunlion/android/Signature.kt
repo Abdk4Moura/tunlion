@@ -90,11 +90,17 @@ internal fun DeviceGlyph(device: CoreDevice, size: Dp = 40.dp) {
     val tl = LocalTl.current
     Box(Modifier.size(size)) {
         Box(Modifier.fillMaxSize().background(tl.soft, Radii.control), contentAlignment = Alignment.Center) {
-            Icon(deviceIcon(device), null, tint = if (device.online == true) tl.ink else tl.sub,
+            Icon(deviceIcon(device), null, tint = if (device.link is LinkState.Online) tl.ink else tl.sub,
                 modifier = Modifier.size(size * 0.52f))
         }
         Box(Modifier.align(Alignment.BottomEnd).offset(3.dp, 3.dp).background(tl.bg, Radii.badge).padding(2.dp)) {
-            StatusDot(online = device.online, size = 9.dp)
+            // The marker follows the link state the core reported, dot and pulse alike.
+            when (val link = device.link) {
+                is LinkState.Online -> StatusDot(online = true, size = 9.dp)
+                is LinkState.Offline -> StatusDot(online = false, size = 9.dp)
+                LinkState.Connecting, LinkState.Reconnecting -> StatusDot(online = null, pulsing = true, size = 9.dp)
+                LinkState.NotReachedYet -> StatusDot(online = null, size = 9.dp)
+            }
         }
     }
 }
