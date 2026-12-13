@@ -460,6 +460,32 @@ pub struct RedeemStatus {
 /// The joiner-side sentence when the inviter says the code is spent.
 pub const CODE_ALREADY_USED: &str = "This code was already used by another device.";
 
+/// The honest sentence for a server `pair-error` during redeem. Raw server
+/// reason tokens (`unknown`, `sender-gone`, ...) never reach the person.
+/// Already-used is claimed only when the server actually said taken/used;
+/// every other refusal says only what was observed (no waiting device, the
+/// other device gone, too many tries) and that nothing was joined.
+fn pair_error_sentence(why: &str, error: &str) -> String {
+    if error == "taken" || why.contains("used") || why.contains("taken") {
+        return CODE_ALREADY_USED.to_string();
+    }
+    match (why, error) {
+        ("sender-gone", _) => {
+            "That code is not waiting for anyone any more. Nothing was joined.".into()
+        }
+        ("unknown", _) => {
+            "That code does not match a waiting device. Check the words and number, then try again. Nothing was joined.".into()
+        }
+        (_, "slow-down") => {
+            "Too many tries just now. Wait a moment, then try again. Nothing was joined.".into()
+        }
+        (_, "update-required") => {
+            "This server needs a newer app for joining with a code. Nothing was joined.".into()
+        }
+        _ => "The code was not accepted. Nothing was joined.".into(),
+    }
+}
+
 const REDEEM_UNKNOWN: &str = "unknown redeem id";
 
 impl Core {
@@ -653,10 +679,16 @@ impl Core {
     /// code authenticates; there is no nearby number to compare), then
     /// commit. Returns the redeem id to poll with `redeem_status` /
     /// `wait_redeem` until it commits or fails typed.
-    /// Needs an existing identity (typed Identity error otherwise,
-    /// checked before any network work; this phone never mints one here).
-    /// Session skeleton: the worker currently resolves to the same typed
-    /// failure the stub returned, until the ceremony lands behind it.
+    ///
+    /// Joining IS setup (owner ruling): a phone with no identity yet
+    /// creates its device identity here, as the first step of the join and
+    /// before any network work: the overlay device key is generated
+    /// locally under the identity lock (the same lock every identity
+    /// writer takes), so one button press both sets this phone up and
+    /// redeems the code. No owner (user) key is minted and no mesh is
+    /// rooted: a joined device holds no owner fingerprint, and a ceremony
+    /// never creates a root implicitly. A phone that already holds an
+    /// identity is unchanged; the mint is load-or-create.
     pub fn redeem_join_code(
         &self,
         code: &str,
@@ -664,11 +696,18 @@ impl Core {
         _timeout: Option<u64>,
     ) -> Result<String, CoreError> {
         crate::parse_claim_code(code)?;
-        if self.fingerprint()?.is_none() {
-            return Err(CoreError::Identity(
-                "this phone has no identity yet; set this phone up first, then redeem the code".into(),
-            ));
-        }
+        let store = DeviceStore::open(&self.dir);
+        store
+            .with_identity_lock(|_s| {
+                filament_peerloop::recv::store::OverlayKey::new(
+                    self.dir.join("overlay.ed25519"),
+                )
+                .public_key_bytes()
+                .map(|b| b.to_vec())
+            })
+            .map_err(|e| {
+                CoreError::Identity(format!("cannot create this device's key: {e}"))
+            })?;
         let seq = REDEEM_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1157,10 +1196,7 @@ async fn run_redeem(
             Ev::PairError(v) => {
                 let why = v["why"].as_str().unwrap_or_default();
                 let error = v["error"].as_str().unwrap_or_default();
-                if error == "taken" || why.contains("used") || why.contains("taken") {
-                    return Err(failed(CODE_ALREADY_USED.into()));
-                }
-                return Err(failed(if why.is_empty() { "the code was not accepted".into() } else { why.to_string() }));
+                return Err(failed(pair_error_sentence(why, error)));
             }
             Ev::PairCode(_) => {
                 return Err(failed("this server returned a legacy code; update the server or the other device to pair securely".into()));
@@ -1551,18 +1587,37 @@ mod tests {
     }
 
     #[test]
-    fn redeem_without_identity_is_typed_no_identity() {
-        // Fresh phone (no identity committed): redeem must fail typed
-        // NO_IDENTITY before any network work; the UI routes to setup.
+    fn redeem_without_identity_creates_device_key_then_starts() {
+        // Owner ruling: joining IS setup. A fresh phone (no identity)
+        // creates its DEVICE identity locally as redeem's first step
+        // (overlay key generation, no network, under the identity lock),
+        // then starts the session; the poll then fails typed only because
+        // no inviter is reachable. No owner (user) key is minted: a joined
+        // device holds none, and minting one would make this phone owner
+        // of a fleet of its own (see `ensure_identity_unless_key_joined`).
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open(dir.path().join("cfg")).unwrap();
-        let err = core
+        std::fs::write(
+            dir.path().join("cfg").join("config"),
+            "server http://127.0.0.1:9\n",
+        )
+        .unwrap();
+        assert!(core.fingerprint().unwrap().is_none());
+        let overlay_path = dir.path().join("cfg").join("overlay.ed25519");
+        assert!(!overlay_path.exists(), "no device key before redeem");
+        let id = core
             .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
-            .unwrap_err();
-        match &err {
-            CoreError::Identity(msg) => assert!(msg.contains("identity"), "{msg}"),
-            other => panic!("expected typed Identity (NO_IDENTITY), got {other:?}"),
-        }
+            .expect("redeem creates the device key and starts a session");
+        assert!(
+            overlay_path.exists(),
+            "device key exists immediately after redeem starts, before any network result"
+        );
+        assert!(
+            core.fingerprint().unwrap().is_none(),
+            "joining mints no owner key; a joined device has no fingerprint"
+        );
+        let status = core.wait_redeem(&id, 5).expect("wait returns the terminal status");
+        assert_eq!(status.state, RedeemState::Failed);
     }
 
     #[test]
@@ -1613,5 +1668,16 @@ mod tests {
             assert!(!label.is_empty());
         }
         assert_eq!(CODE_ALREADY_USED, "This code was already used by another device.");
+        // Server pair-error reasons become honest sentences; a raw server
+        // token (`unknown`, `sender-gone`, ...) never reaches the person,
+        // and already-used is claimed only when the server said taken/used.
+        for (why, error) in [("unknown", "invalid"), ("sender-gone", "invalid"), ("slow-down", "slow-down"), ("update-required", "update-required"), ("", "")] {
+            let s = pair_error_sentence(why, error);
+            assert!(!s.contains(why) || why.is_empty(), "raw why {why:?} leaked in {s:?}");
+            assert!(s.contains("Nothing was joined."), "honest closing in {s:?}");
+            assert!(!s.contains(CODE_ALREADY_USED), "already-used claimed without server saying so: {s:?}");
+        }
+        assert_eq!(pair_error_sentence("used", "taken"), CODE_ALREADY_USED);
+        assert_eq!(pair_error_sentence("", "taken"), CODE_ALREADY_USED);
     }
 }

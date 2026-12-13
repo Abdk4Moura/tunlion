@@ -170,19 +170,15 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
      * Redeem a spoken or linked code through the core: start the ceremony,
      * then poll `wait_redeem` to its terminal state (the core owns the
      * rendezvous, PAKE proof and commit; see Core::redeem_join_code).
-     * No identity fails typed with the plain set-up-first sentence.
+     * Joining IS setup: a phone with no identity yet gets its device key
+     * created by the core as the join's first step, so nothing here ever
+     * sends the person away to set up and come back.
      */
     override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = withContext(Dispatchers.IO) {
         val id = try {
             session.redeemJoinCode(code, if (joinAs == JoinAs.OWN_DEVICE) NativeJoinAs.MINE else NativeJoinAs.TEMPORARY, null)
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: CoreException.Identity) {
-            val failure = if (error.message?.contains("no identity") == true)
-                CoreResult.Failure(CoreErrorKind.NO_IDENTITY,
-                    "Set this phone up first, then enter the code again. Nothing was joined.")
-            else coreFailure(error)
-            return@withContext CoreJoinOutcome.Failed(failure)
-        } catch (error: CoreException) {
+        catch (error: CoreException) {
             return@withContext CoreJoinOutcome.Failed(coreFailure(error))
         }
         try {
