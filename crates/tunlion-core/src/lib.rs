@@ -34,8 +34,8 @@ pub use owner_ask::{
     OwnerAsks,
 };
 pub use owner_key::{
-    EnrolReceipt, OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus, OwnerPrompt, OwnerSignError, OwnerSigner,
-    PHONE_CHIP_LABEL,
+    owner_authority, EnrolReceipt, OwnerAuthority, OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus,
+    OwnerPrompt, OwnerSignError, OwnerSigner, PHONE_CHIP_LABEL,
 };
 pub use devices::{
     AccessState, ActionKind, ActionPolicy, DeliveryKind, DeliveryState, DeviceAccess, DevicePolicy,

@@ -5749,20 +5749,18 @@ fn the_menu_offers_lockdown_off_for_a_locked_own_device() {
 /// may proceed as an own-device add.
 #[test]
 fn own_device_choice_refuses_loudly_on_a_joined_only_device() {
-    assert!(crate::dispatch::own_device_choice(true, true).is_ok(), "owner key here certifies");
-    assert!(crate::dispatch::own_device_choice(true, false).is_ok());
-    assert!(crate::dispatch::own_device_choice(false, false).is_ok(), "blank device bootstraps its identity");
-    let err = crate::dispatch::own_device_choice(false, true)
+    use tunlion_core::OwnerAuthority as A;
+    assert!(crate::dispatch::own_device_choice_for_authority(&A::LegacyUserKey).is_ok());
+    assert!(crate::dispatch::own_device_choice_for_authority(&A::OwnerDevice).is_ok(), "owner-device key held here enrols");
+    assert!(crate::dispatch::own_device_choice_for_authority(&A::PasskeyHere).is_ok(), "Touch ID / passkey held here enrols");
+    assert!(crate::dispatch::own_device_choice_for_authority(&A::Bootstrap).is_ok(), "blank device bootstraps");
+
+    let err = crate::dispatch::own_device_choice_for_authority(&A::None)
         .expect_err("joined-only inviter must refuse, never silently pair");
     assert!(err.contains("no owner key"), "refusal names why: {err}");
     assert!(err.contains("tunlion add"), "refusal names where to run it: {err}");
 
-    let tid_err = crate::dispatch::own_device_choice_for(false, true, true, &[])
-        .expect_err("touchid-only device without root owner key must refuse");
-    assert!(tid_err.contains("Touch ID"), "touchid refusal names Touch ID: {tid_err}");
-    assert!(tid_err.contains("root owner key"), "touchid refusal names root owner key: {tid_err}");
-
-    let elsewhere_err = crate::dispatch::own_device_choice_for(false, true, false, &["mac".to_string()])
+    let elsewhere_err = crate::dispatch::own_device_choice_for_authority(&A::Elsewhere(vec!["mac".to_string()]))
         .expect_err("device whose owner key is elsewhere must refuse naming holder");
     assert!(elsewhere_err.contains("mac"), "elsewhere refusal names holder: {elsewhere_err}");
     assert!(elsewhere_err.contains("tunlion add"), "elsewhere refusal names command: {elsewhere_err}");

@@ -61,19 +61,28 @@ PY
 }
 
 wait_for_code() {
-  local json_log="$1" pid="$2" code="" deadline=$((SECONDS + 15))
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    if [ -f "$json_log" ]; then
-      code="$(extract_code "$json_log")"
-      if [ -n "$code" ]; then
-        echo "$code"
-        return 0
-      fi
-    fi
-    kill -0 "$pid" 2>/dev/null || return 1
-    read -t 0.1 -r _ < /dev/zero 2>/dev/null || true
-  done
-  return 1
+  local json_log="$1" pid="$2" fifo tail_pid code
+  fifo="$(mktemp -u "$WORK/code.fifo.XXXXXX")"
+  mkfifo "$fifo"
+  tail -n +1 -f --pid="$pid" "$json_log" 2>/dev/null > "$fifo" &
+  tail_pid=$!
+  code="$(timeout 15 python3 -u -c '
+import json, sys
+for line in sys.stdin:
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        continue
+    if ev.get("event") == "code" and ev.get("code"):
+        print(ev["code"], flush=True)
+        sys.exit(0)
+sys.exit(1)
+' < "$fifo" || true)"
+  kill "$tail_pid" 2>/dev/null || true
+  wait "$tail_pid" 2>/dev/null || true
+  rm -f "$fifo"
+  [ -n "$code" ] || return 1
+  echo "$code"
 }
 
 device_tier() {
@@ -103,6 +112,7 @@ say "C1: own + loadable -> fresh CLI"
 DJ="$WORK/cli-fresh"
 mkdir -p "$DJ"
 timeout -k 5 15 env TUNLION_CONFIG_DIR="$DJ" "$BIN" set name cli-fresh > /dev/null 2>&1 || true
+: > "$WORK/c1-add.log"
 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c1-add.log" 2>&1 &
 ADD_PID=$!
 CODE_C1="$(wait_for_code "$WORK/c1-add.log" "$ADD_PID" || true)"
@@ -127,6 +137,7 @@ say "C2: own + loadable -> different owner CLI"
 DX="$WORK/cli-other"
 mkdir -p "$DX"
 timeout -k 5 30 env TUNLION_CONFIG_DIR="$DX" "$BIN" init --name cli-other --recovery-file "$DX/recovery.txt" --yes > /dev/null 2>&1
+: > "$WORK/c2-add.log"
 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c2-add.log" 2>&1 &
 ADD_PID=$!
 CODE_C2="$(wait_for_code "$WORK/c2-add.log" "$ADD_PID" || true)"
@@ -149,10 +160,27 @@ say "C3: own + no owner key (joined member) refuses before code"
 timeout -k 5 15 env TUNLION_CONFIG_DIR="$DJ" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c3-add.log" 2>&1
 C3_RC=$?
 C3_CODE="$(extract_code "$WORK/c3-add.log")"
-if [ "$C3_RC" -ne 0 ] && [ -z "$C3_CODE" ]; then
-  ok "C3: joined member refused add --for device before minting a code (rc=$C3_RC)"
+C3_CHECK="$(python3 - "$WORK/c3-add.log" <<'PY'
+import json, sys
+for line in open(sys.argv[1], errors="replace"):
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        continue
+    err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+    if ev.get("ok") is False and err.get("code") == "usage" and err.get("exit") == 2 and "no owner key" in err.get("message", "").lower():
+        print("OK")
+        sys.exit(0)
+sys.exit(1)
+PY
+)"
+if [ "$C3_RC" -eq 2 ] && [ -z "$C3_CODE" ] && [ "$C3_CHECK" = "OK" ]; then
+  ok "C3: joined member refused add --for device before minting a code (rc=$C3_RC, kind=usage)"
 else
-  bad "C3: joined member must refuse before minting a code (rc=$C3_RC code=$C3_CODE)"
+  bad "C3: joined member must refuse with exit 2, usage error, and no code (rc=$C3_RC has_code=$([ -n "$C3_CODE" ] && echo yes || echo no) check=$C3_CHECK)"
 fi
 
 # --- C4: person -> fresh CLI ---
@@ -160,6 +188,7 @@ say "C4: person -> fresh CLI"
 DP="$WORK/cli-person"
 mkdir -p "$DP"
 timeout -k 5 15 env TUNLION_CONFIG_DIR="$DP" "$BIN" set name cli-person > /dev/null 2>&1 || true
+: > "$WORK/c4-add.log"
 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for person --via code --json > "$WORK/c4-add.log" 2>&1 &
 ADD_PID=$!
 CODE_C4="$(wait_for_code "$WORK/c4-add.log" "$ADD_PID" || true)"
@@ -184,18 +213,17 @@ say "C5: temporary -> fresh CLI"
 DT="$WORK/cli-temp"
 mkdir -p "$DT"
 BEFORE_INV="$(device_count "$DA")"
+: > "$WORK/c5-add.log"
 script -qec "env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR='$DA' '$BIN' --server '$SERVER' add --allow shell --expires 10m" /dev/null > "$WORK/c5-add.log" 2>&1 &
 ADD_PID=$!
-CODE_C5=""
-C5_DEADLINE=$((SECONDS + 15))
-while [ "$SECONDS" -lt "$C5_DEADLINE" ]; do
-  if [ -f "$WORK/c5-add.log" ]; then
-    CODE_C5="$(grep -ioE '[a-z]+-[a-z]+-[0-9]{4}' "$WORK/c5-add.log" | head -1 | tr '[:upper:]' '[:lower:]' || true)"
-    [ -n "$CODE_C5" ] && break
-  fi
-  kill -0 "$ADD_PID" 2>/dev/null || break
-  read -t 0.1 -r _ < /dev/zero 2>/dev/null || true
-done
+C5_FIFO="$(mktemp -u "$WORK/c5.fifo.XXXXXX")"
+mkfifo "$C5_FIFO"
+tail -n +1 -f --pid="$ADD_PID" "$WORK/c5-add.log" 2>/dev/null > "$C5_FIFO" &
+C5_TAIL_PID=$!
+CODE_C5="$(timeout 15 grep -m1 -ioE '[a-z]+-[a-z]+-[0-9]{4}' < "$C5_FIFO" | tr '[:upper:]' '[:lower:]' || true)"
+kill "$C5_TAIL_PID" 2>/dev/null || true
+wait "$C5_TAIL_PID" 2>/dev/null || true
+rm -f "$C5_FIFO"
 if [ -z "$CODE_C5" ]; then
   bad "C5: temporary add did not emit a code"
   kill "$ADD_PID" 2>/dev/null || true
@@ -211,6 +239,34 @@ else
   fi
 fi
 
+# --- C6: owner-device registry key only (no legacy identity/user-key) -> fresh CLI ---
+say "C6: owner-device key in registry (empty legacy user-key) -> fresh CLI"
+DO="$WORK/owner-registry-only"
+DJ2="$WORK/cli-mesh-joiner"
+mkdir -p "$DO" "$DJ2"
+timeout -k 5 30 env TUNLION_CONFIG_DIR="$DO" "$BIN" init --name owner-mesh --recovery-file "$DO/recovery.txt" --yes > /dev/null 2>&1
+rm -f "$DO/identity/user-key"
+timeout -k 5 15 env TUNLION_CONFIG_DIR="$DJ2" "$BIN" set name cli-mesh-joiner > /dev/null 2>&1 || true
+: > "$WORK/c6-add.log"
+env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c6-add.log" 2>&1 &
+ADD_PID=$!
+CODE_C6="$(wait_for_code "$WORK/c6-add.log" "$ADD_PID" || true)"
+if [ -z "$CODE_C6" ]; then
+  bad "C6: add --for device with owner-device registry key did not emit a code"
+  kill "$ADD_PID" 2>/dev/null || true
+else
+  timeout -k 5 30 env TUNLION_CONFIG_DIR="$DJ2" "$BIN" --server "$SERVER" join "$CODE_C6" > "$WORK/c6-join.log" 2>&1
+  J_RC=$?
+  wait "$ADD_PID"; A_RC=$?
+  T_INV="$(device_tier "$DO" "cli-mesh-joiner")"
+  T_JOIN="$(device_tier "$DJ2" "owner-mesh")"
+  if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ]; then
+    ok "C6: FLEET on both sides with owner-device registry key only (inv=$T_INV join=$T_JOIN)"
+  else
+    bad "C6: expected FLEET on both sides (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN)"
+  fi
+fi
+
 # --- Android Emulator rows (A1, A2) ---
 if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
   ADB_BIN="${ADB:-/work/builder/agents/android/tools/sdk/platform-tools/adb}"
@@ -219,8 +275,15 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
   A="$ADB_BIN -s $EMU_SERIAL"
 
   emu_dump_texts() {
-    $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1
-    $A shell cat /sdcard/u.xml | tr ">" "\n" | grep -oE 'text="[^"]+"' || true
+    $A shell rm -f /sdcard/u.xml >/dev/null 2>&1 || true
+    $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1 || return 1
+    $A shell cat /sdcard/u.xml 2>/dev/null | tr ">" "\n" | grep -oE 'text="[^"]+"' || true
+  }
+
+  emu_wait_event() {
+    local secs="$1"
+    # Wait for one AccessibilityEvent, then release UiAutomation before uiautomator dump runs.
+    timeout "$secs" $A shell uiautomator events 2>/dev/null | grep -m1 -q . || true
   }
 
   emu_wait_text() {
@@ -229,19 +292,27 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
       if emu_dump_texts | grep -Fq "text=\"$target\""; then
         return 0
       fi
-      read -t 0.5 -r _ < /dev/zero 2>/dev/null || true
+      emu_wait_event 2
     done
-    return 1
+    emu_dump_texts | grep -Fq "text=\"$target\""
   }
 
   emu_tap_text() {
     local target="$1" b="" deadline=$((SECONDS + 20))
     while [ "$SECONDS" -lt "$deadline" ]; do
-      $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1
-      b=$($A shell cat /sdcard/u.xml | tr ">" "\n" | grep -F "text=\"$target\"" | head -1 | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | grep -oE '[0-9]+' | tr "\n" " ")
-      [ -n "$b" ] && break
-      read -t 0.5 -r _ < /dev/zero 2>/dev/null || true
+      $A shell rm -f /sdcard/u.xml >/dev/null 2>&1 || true
+      if $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1; then
+        b=$($A shell cat /sdcard/u.xml 2>/dev/null | tr ">" "\n" | grep -F "text=\"$target\"" | head -1 | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | grep -oE '[0-9]+' | tr "\n" " ")
+        [ -n "$b" ] && break
+      fi
+      emu_wait_event 2
     done
+    if [ -z "$b" ]; then
+      $A shell rm -f /sdcard/u.xml >/dev/null 2>&1 || true
+      if $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1; then
+        b=$($A shell cat /sdcard/u.xml 2>/dev/null | tr ">" "\n" | grep -F "text=\"$target\"" | head -1 | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | grep -oE '[0-9]+' | tr "\n" " ")
+      fi
+    fi
     [ -n "$b" ] || { echo "UI NOT FOUND: $target" >&2; return 1; }
     set -- $b
     $A shell input tap $((($1+$3)/2)) $((($2+$4)/2))
@@ -252,7 +323,7 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
     $A shell pm grant "$EMU_PKG" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
     $A shell run-as "$EMU_PKG" mkdir -p files/tunlion/state
     $A shell "run-as $EMU_PKG sh -c 'printf \"server http://10.0.2.2:$PORT\\n\" > files/tunlion/state/config'"
-    $A shell am start -n "$EMU_PKG/com.tunlion.android.MainActivity" >/dev/null
+    $A shell am start -W -n "$EMU_PKG/com.tunlion.android.MainActivity" >/dev/null
   }
 
   hide_kbd() {
@@ -269,8 +340,9 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
     $A shell input text "$code"
     emu_tap_text "One of my devices" || return 1
     hide_kbd
-    $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1
-    b=$($A shell cat /sdcard/u.xml | tr ">" "\n" | grep -F "content-desc=\"This phone's name\"" | head -1 | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | grep -oE '[0-9]+' | tr "\n" " ")
+    $A shell rm -f /sdcard/u.xml >/dev/null 2>&1 || true
+    $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1 || { echo "UI DUMP FAILED: NameField" >&2; return 1; }
+    b=$($A shell cat /sdcard/u.xml 2>/dev/null | tr ">" "\n" | grep -F "content-desc=\"This phone's name\"" | head -1 | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | grep -oE '[0-9]+' | tr "\n" " ")
     [ -n "$b" ] || { echo "UI NOT FOUND: NameField" >&2; return 1; }
     set -- $b
     $A shell input tap $((($1+$3)/2)) $((($2+$4)/2))
@@ -284,16 +356,21 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
 
   wait_pid_bounded() {
     local pid="$1" secs="$2"
-    local deadline=$((SECONDS + secs))
-    while kill -0 "$pid" 2>/dev/null; do
-      [ "$SECONDS" -ge "$deadline" ] && { kill "$pid" 2>/dev/null || true; return 124; }
-      read -t 0.5 -r _ < /dev/zero 2>/dev/null || true
-    done
+    (
+      timeout "$secs" python3 -c "import threading; threading.Event().wait()" 2>/dev/null || true
+      kill "$pid" 2>/dev/null || true
+    ) &
+    local wd=$!
     wait "$pid"
+    local rc=$?
+    kill "$wd" 2>/dev/null || true
+    wait "$wd" 2>/dev/null || true
+    return "$rc"
   }
 
   say "A1: own + loadable -> Android emulator clean install (name=EmuOwn)"
   emu_prepare_clean
+  : > "$WORK/a1-add.log"
   env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/a1-add.log" 2>&1 &
   ADD_PID=$!
   CODE_A1="$(wait_for_code "$WORK/a1-add.log" "$ADD_PID" || true)"
@@ -306,18 +383,22 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
     else
       kill "$ADD_PID" 2>/dev/null || true; A_RC=1
     fi
-    emu_wait_text "This phone joined" || true
+    UI_JOINED=0
+    if emu_wait_text "This phone joined"; then
+      UI_JOINED=1
+    fi
     T_INV="$(device_tier "$DA" "EmuOwn")"
     UI_TXT="$(emu_dump_texts)"
-    if [ "$A_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && echo "$UI_TXT" | grep -q "It's one of your devices now"; then
+    if [ "$A_RC" -eq 0 ] && [ "$UI_JOINED" -eq 1 ] && [ "$T_INV" = "FLEET" ] && echo "$UI_TXT" | grep -q "It's one of your devices now"; then
       ok "A1: EmuOwn is FLEET on inviter and Android shows owned"
     else
-      bad "A1: expected EmuOwn=FLEET and owned UI (A_RC=$A_RC inv_EmuOwn=$T_INV dev_tier=$(device_tier "$DA" "device"))"
+      bad "A1: expected EmuOwn=FLEET and owned UI (A_RC=$A_RC ui_joined=$UI_JOINED inv_EmuOwn=$T_INV dev_tier=$(device_tier "$DA" "device"))"
     fi
   fi
 
   say "A2: person -> Android emulator clean install (taps One of my devices, name=EmuPerson -> PAIRED)"
   emu_prepare_clean
+  : > "$WORK/a2-add.log"
   env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for person --via code --json > "$WORK/a2-add.log" 2>&1 &
   ADD_PID=$!
   CODE_A2="$(wait_for_code "$WORK/a2-add.log" "$ADD_PID" || true)"
@@ -330,13 +411,16 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
     else
       kill "$ADD_PID" 2>/dev/null || true; A_RC=1
     fi
-    emu_wait_text "This phone joined" || true
+    UI_JOINED=0
+    if emu_wait_text "This phone joined"; then
+      UI_JOINED=1
+    fi
     T_INV="$(device_tier "$DA" "EmuPerson")"
     UI_TXT="$(emu_dump_texts)"
-    if [ "$A_RC" -eq 0 ] && [ "$T_INV" = "EXTERNAL" ] && ! echo "$UI_TXT" | grep -q "It's one of your devices now"; then
+    if [ "$A_RC" -eq 0 ] && [ "$UI_JOINED" -eq 1 ] && [ "$T_INV" = "EXTERNAL" ] && ! echo "$UI_TXT" | grep -q "It's one of your devices now"; then
       ok "A2: EmuPerson is EXTERNAL on owner (inviter decides) and Android does not claim owned"
     else
-      bad "A2: expected EmuPerson=EXTERNAL and non-owned UI (A_RC=$A_RC inv_EmuPerson=$T_INV dev_tier=$(device_tier "$DA" "device"))"
+      bad "A2: expected EmuPerson=EXTERNAL and non-owned UI (A_RC=$A_RC ui_joined=$UI_JOINED inv_EmuPerson=$T_INV dev_tier=$(device_tier "$DA" "device"))"
     fi
   fi
 fi

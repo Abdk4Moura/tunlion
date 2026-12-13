@@ -518,6 +518,11 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
+    let config_dir = crate::settings::config_dir();
+    let access_store = filament_peerloop::access_store::PersistentAccessStore::has_files(&config_dir)
+        .then(|| filament_peerloop::access_store::PersistentAccessStore::open(&config_dir).ok())
+        .flatten();
+    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
     let records: Vec<Value> = crate::listing_snapshot::device_records();
     // The roster closure below is `move`; it dedupes against these.
     let known = records.clone();
@@ -546,8 +551,21 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             let record = first.get(name.as_str()).copied();
             let invited_as_person = record.is_some_and(|r| r["invitedAs"].as_str() == Some("person"));
             let ephemeral = record.is_some_and(filament_peerloop::recv::store::record_is_ephemeral);
+            let owner_enrolled = cert.as_ref().is_some_and(|c| {
+                access_store.as_ref().is_some_and(|ps| {
+                    filament_peerloop::access_store::is_owner_enrolled(
+                        ps.store(),
+                        self_dev.as_ref(),
+                        ps.local_state(),
+                        &c.device_pub,
+                        now,
+                    )
+                })
+            });
             let tier = if ephemeral && cert.is_some() {
                 fleet_ui::devices::DeviceTier::Ephemeral
+            } else if owner_enrolled && !invited_as_person {
+                fleet_ui::devices::DeviceTier::Fleet
             } else {
                 list_tier(cert.as_ref(), same_owner.as_ref(), invited_as_person)
             };

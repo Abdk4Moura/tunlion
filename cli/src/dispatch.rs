@@ -107,42 +107,26 @@ use gating::state_check_exempt;
 /// certificate FILE, never `local_device_cert()`, which mints a self-cert
 /// on demand and would refuse even a blank device that could bootstrap.
 /// Pure.
-pub(crate) fn own_device_choice(owner_here: bool, joined_cert_file: bool) -> Result<(), String> {
-    own_device_choice_for(owner_here, joined_cert_file, false, &[])
-}
-
-/// Authority-aware check for "Another device I own": distinguishes a Touch ID
-/// only device, an owner key held on another named device, and a joined-only
-/// device with no owner key anywhere. Pure.
-pub(crate) fn own_device_choice_for(
-    owner_here: bool,
-    joined_cert_file: bool,
-    has_touchid: bool,
-    holders: &[String],
-) -> Result<(), String> {
-    if owner_here || !joined_cert_file {
-        Ok(())
-    } else if has_touchid {
-        Err(
-            "This device cannot make another device one of yours: certifying a new device \
-             requires the root owner key, and this device only holds a Touch ID key (which \
-             approves mesh changes on existing certified devices). Run `tunlion add` on the \
-             device that holds your owner key, and choose Another device I own there."
-                .to_string(),
-        )
-    } else if !holders.is_empty() {
-        let list = crate::owner_proof::and_list(holders);
-        Err(format!(
-            "This device cannot make another device one of yours: your owner key is on {list}, \
-             not here. Run `tunlion add` on {list}, and choose Another device I own there."
-        ))
-    } else {
-        Err(
+/// Whether picking "Another device I own" on THIS device can be honoured,
+/// using the single `tunlion_core::OwnerAuthority` from the owner-key registry.
+/// Pure.
+pub(crate) fn own_device_choice_for_authority(auth: &tunlion_core::OwnerAuthority) -> Result<(), String> {
+    use tunlion_core::OwnerAuthority as A;
+    match auth {
+        A::LegacyUserKey | A::OwnerDevice | A::PasskeyHere | A::Bootstrap => Ok(()),
+        A::Elsewhere(holders) => {
+            let list = crate::owner_proof::and_list(holders);
+            Err(format!(
+                "This device cannot make another device one of yours: your owner key is on {list}, \
+                 not here. Run `tunlion add` on {list}, and choose Another device I own there."
+            ))
+        }
+        A::None => Err(
             "This device cannot make another device one of yours: it holds no owner key \
              (it joined through another device). Run `tunlion add` on the device that \
              holds your owner key, and choose Another device I own there."
                 .to_string(),
-        )
+        ),
     }
 }
 
@@ -1404,22 +1388,8 @@ pub(crate) async fn async_main() -> Result<()> {
                     // holds no owner key to enrol with, so it keeps the ordinary
                     // pair it always had here.
                     Some(0) => {
-                        // The inviter's choice decides, so it must be
-                        // honoured or refused out loud: a joined-only
-                        // device (certificate file, no owner key) cannot
-                        // certify, and silently pairing instead is the
-                        // downgrade the owner hit on his Mac. The joined
-                        // test is the cert FILE: `local_device_cert()` mints
-                        // a self-cert on demand and would also refuse a
-                        // blank device that could still bootstrap here.
-                        let owner = identity::UserKey::load(&crate::platform::PlatformKeyStore)?.is_some();
-                        let config_dir = crate::settings::config_dir();
-                        let has_touchid = crate::touchid::paths(&config_dir).sealed.is_file();
-                        let holders = match crate::own_device::owner_key_at(&config_dir) {
-                            Some(crate::own_device::OwnerKeyAt::Elsewhere(hs)) => hs,
-                            _ => Vec::new(),
-                        };
-                        own_device_choice_for(owner, local_device_cert_path().exists(), has_touchid, &holders).map_err(|msg| {
+                        let auth = tunlion_core::owner_authority(&crate::settings::config_dir());
+                        own_device_choice_for_authority(&auth).map_err(|msg| {
                             crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, msg)
                         })?;
                         for_ = Some("device".to_string());
@@ -1608,6 +1578,12 @@ pub(crate) async fn async_main() -> Result<()> {
                     return add_for_cmd(&ui_caps, Some(kind), invitee, allow, expires, reuse, Some(path)).await;
                 }
                 let internal = kind == "device";
+                if internal {
+                    let auth = tunlion_core::owner_authority(&crate::settings::config_dir());
+                    own_device_choice_for_authority(&auth).map_err(|msg| {
+                        crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, msg)
+                    })?;
+                }
                 crate::pair_cmd::FOR_PERSON
                     .store(kind == "person", std::sync::atomic::Ordering::Relaxed);
                 // The ceremony securely bootstraps only when it is ready to

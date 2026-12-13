@@ -873,36 +873,69 @@ fn redeem_persist_grant(
     grant: &Value,
 ) -> Result<(), CoreError> {
     let path = store.local_device_cert_path();
+    let our_pub = overlay
+        .public_key_bytes()
+        .map_err(|e| CoreError::Identity(format!("cannot read this device's key: {e}")))?;
     if path.exists() {
         return Err(CoreError::Refused(
             "this device already holds a certificate; refusing to overwrite it".into(),
         ));
     }
-    let our_pub = overlay
-        .public_key_bytes()
-        .map_err(|e| CoreError::Identity(format!("cannot read this device's key: {e}")))?;
-    let cert = filament_id::DeviceCert::from_json(&grant["device_cert"])
-        .ok_or_else(|| CoreError::Refused("the enrolment carried no certificate".into()))?;
-    if cert.device_pub != our_pub {
-        return Err(CoreError::Refused(
-            "the certificate names a different device; refusing it".into(),
-        ));
+    if grant.get("device_cert").is_some_and(|v| !v.is_null()) {
+        let cert = filament_id::DeviceCert::from_json(&grant["device_cert"])
+            .ok_or_else(|| CoreError::Refused("the enrolment carried no certificate".into()))?;
+        if cert.device_pub != our_pub {
+            return Err(CoreError::Refused(
+                "the certificate names a different device; refusing it".into(),
+            ));
+        }
+        cert.verify(filament_id::now_secs())
+            .map_err(|e| CoreError::Refused(format!("the certificate does not verify: {e}")))?;
+        let owner_name = filament_peerloop::own_enrol::claimed_name(
+            grant["owner_name"].as_str().unwrap_or("owner"),
+        );
+        secret_write::SecretFile::write_str(
+            &path,
+            &serde_json::to_string_pretty(&serde_json::json!({
+                "name": owner_name,
+                "cert": cert.to_json(),
+            }))
+            .map_err(|e| CoreError::Io(e.to_string()))?,
+        )
+        .map_err(|e| CoreError::Io(e.to_string()))?;
+    } else if let Some(arr) = grant.get("mesh_frames").and_then(|v| v.as_array()) {
+        use base64::Engine as _;
+        let root_hex = grant["root"]
+            .as_str()
+            .ok_or_else(|| CoreError::Refused("the enrolment carried no mesh root".into()))?;
+        let root_bytes: [u8; 32] = hex::decode(root_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| CoreError::Refused("the enrolment carried an invalid mesh root".into()))?;
+        let expected_root: tunlion_objects::Hash = root_bytes;
+        let mut frames = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| CoreError::Refused("the enrolment carried a malformed frame".into()))?;
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(s)
+                .map_err(|_| CoreError::Refused("the enrolment carried an invalid frame".into()))?;
+            frames.push(bytes);
+        }
+        let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+        filament_peerloop::access_store::activate_from_join_bundle(
+            dir,
+            &our_pub,
+            expected_root,
+            &frames,
+            filament_id::now_secs(),
+            &verifier,
+        )
+        .map_err(|e| CoreError::Refused(format!("the enrolment bundle did not verify: {e:#}")))?;
+    } else {
+        return Err(CoreError::Refused("the enrolment carried no certificate".into()));
     }
-    cert.verify(filament_id::now_secs())
-        .map_err(|e| CoreError::Refused(format!("the certificate does not verify: {e}")))?;
-    let owner_name = filament_peerloop::own_enrol::claimed_name(
-        grant["owner_name"].as_str().unwrap_or("owner"),
-    );
-    secret_write::SecretFile::write_str(
-        &path,
-        &serde_json::to_string_pretty(&serde_json::json!({
-            "name": owner_name,
-            "cert": cert.to_json(),
-        }))
-        .map_err(|e| CoreError::Io(e.to_string()))?,
-    )
-    .map_err(|e| CoreError::Io(e.to_string()))?;
-    let _ = dir;
     if let Some(rv) = grant["fleet_rv"].as_str() {
         let _ = store.store_fleet_rv(rv);
     }
@@ -1817,5 +1850,22 @@ mod tests {
         }
         assert_eq!(pair_error_sentence("used", "taken"), CODE_ALREADY_USED);
         assert_eq!(pair_error_sentence("", "taken"), CODE_ALREADY_USED);
+    }
+
+    #[test]
+    fn redeem_persist_grant_refuses_mesh_grant_when_cert_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DeviceStore::open(dir.path());
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let _ = overlay.public_key_bytes().unwrap();
+        std::fs::create_dir_all(store.local_device_cert_path().parent().unwrap()).unwrap();
+        std::fs::write(store.local_device_cert_path(), "{}").unwrap();
+        let grant = serde_json::json!({
+            "type": "enrol-grant",
+            "mesh_frames": [],
+            "root": hex::encode([0u8; 32]),
+        });
+        let err = redeem_persist_grant(dir.path(), &store, &overlay, &grant).unwrap_err();
+        assert!(err.to_string().contains("already holds a certificate"), "unexpected error: {err}");
     }
 }
