@@ -395,49 +395,9 @@ pub fn warm_decide(
 // UPGRADE: has a direct standby earned the cutover from relay?
 // ============================================================================
 
-/// What to do with a connected direct standby on this verify tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VerifyAction {
-    /// First look at this standby: start the verify window now.
-    StartWindow,
-    /// The heartbeat failed or the path went idle past the guard: discard the
-    /// standby, stay on relay, back off (the no-flap guard).
-    Discard,
-    /// Still inside the window and holding: keep watching.
-    Wait,
-    /// Moved data continuously for the whole window: cut over to direct.
-    Upgrade,
-}
-
-/// Judge a direct standby. Pure.
-///
-///   elapsed_ms     time since the verify window started; None = not started
-///   beat_ok        this tick's bounded heartbeat over the standby succeeded
-///   idle_ms        the standby's idle time right now
-///   verify_idle_ms the idle guard: at or past it the standby has regressed
-///   verify_ms      how long it must hold before the cutover
-///
-/// The window starts on the first look whatever that look saw; every later look
-/// discards on a failed beat or an idle path before it can upgrade.
-pub fn decide_upgrade_verify(
-    elapsed_ms: Option<u64>,
-    beat_ok: bool,
-    idle_ms: u64,
-    verify_idle_ms: u64,
-    verify_ms: u64,
-) -> VerifyAction {
-    let Some(elapsed) = elapsed_ms else {
-        return VerifyAction::StartWindow;
-    };
-    if !beat_ok || idle_ms >= verify_idle_ms {
-        return VerifyAction::Discard;
-    }
-    if elapsed >= verify_ms {
-        VerifyAction::Upgrade
-    } else {
-        VerifyAction::Wait
-    }
-}
+/// The verify decision lives in filament-proto (`link_verify`) so the
+/// tunlion-simulator replays the production rule; re-exported for callers.
+pub use filament_proto::link_verify::{decide_upgrade_verify, VerifyAction, MIN_VERIFY_BEATS};
 
 // ============================================================================
 // DIRECT FLAP MEMORY: which transport a device's next link is chosen on.
@@ -1277,12 +1237,14 @@ mod tests {
         const IDLE: u64 = 2_000;
         const HOLD: u64 = 3_000;
         // First look always starts the window, even if this look looks bad.
-        assert_eq!(decide_upgrade_verify(None, false, u64::MAX, IDLE, HOLD), VerifyAction::StartWindow);
-        assert_eq!(decide_upgrade_verify(Some(0), true, 0, IDLE, HOLD), VerifyAction::Wait);
-        assert_eq!(decide_upgrade_verify(Some(HOLD), true, 0, IDLE, HOLD), VerifyAction::Upgrade);
+        assert_eq!(decide_upgrade_verify(None, false, u64::MAX, IDLE, HOLD, 0, MIN_VERIFY_BEATS), VerifyAction::StartWindow);
+        assert_eq!(decide_upgrade_verify(Some(0), true, 0, IDLE, HOLD, 0, MIN_VERIFY_BEATS), VerifyAction::Wait);
+        // Elapsed time alone no longer upgrades: the sustained-beat floor must hold too.
+        assert_eq!(decide_upgrade_verify(Some(HOLD), true, 0, IDLE, HOLD, MIN_VERIFY_BEATS - 1, MIN_VERIFY_BEATS), VerifyAction::Wait);
+        assert_eq!(decide_upgrade_verify(Some(HOLD), true, 0, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Upgrade);
         // Any regression discards, however long it held.
-        assert_eq!(decide_upgrade_verify(Some(HOLD * 9), false, 0, IDLE, HOLD), VerifyAction::Discard);
-        assert_eq!(decide_upgrade_verify(Some(HOLD * 9), true, IDLE, IDLE, HOLD), VerifyAction::Discard);
-        assert_eq!(decide_upgrade_verify(Some(HOLD - 1), true, IDLE - 1, IDLE, HOLD), VerifyAction::Wait);
+        assert_eq!(decide_upgrade_verify(Some(HOLD * 9), false, 0, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Discard);
+        assert_eq!(decide_upgrade_verify(Some(HOLD * 9), true, IDLE, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Discard);
+        assert_eq!(decide_upgrade_verify(Some(HOLD - 1), true, IDLE - 1, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Wait);
     }
 }

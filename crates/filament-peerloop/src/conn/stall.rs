@@ -173,6 +173,11 @@ pub struct UpgradeProbe {
     /// the standby's `idle_ms()` floor observed so far in the verify window, used
     /// to require SUSTAINED progress (it must keep moving, not just connect).
     pub verify_last_idle: u64,
+    /// successful verify beats accumulated in the current window; the
+    /// cutover requires MIN_VERIFY_BEATS sustained samples, not elapsed
+    /// time alone (elapsed races loop cadence and upgrades a standby that
+    /// dies after its first few KB before the freeze is ever sampled).
+    pub verify_beats: u32,
     /// Authorization token of the current standby, captured at readiness.
     pub token: Option<net::AttemptId>,
     /// Immutable authorization snapshot copied from the probe's DirectPending.
@@ -194,6 +199,7 @@ impl UpgradeProbe {
             standby_route: "direct-quic",
             verify_started: None,
             verify_last_idle: u64::MAX,
+            verify_beats: 0,
             token: None,
             auth: None,
             deferred: false,
@@ -820,6 +826,7 @@ impl Conn {
         up.standby = None;
         up.verify_started = None;
         up.verify_last_idle = u64::MAX;
+        up.verify_beats = 0;
         // Backoff: first failure → first_ms; then double toward steady_ms (cap).
         let first = net::upgrade_first_ms();
         let steady = net::upgrade_steady_ms();
@@ -1005,12 +1012,25 @@ impl Conn {
         let Some(up) = self.resil.upgrade_probe.get_mut(pid) else {
             return;
         };
-        use crate::link_manager::{VerifyAction, decide_upgrade_verify};
+        use crate::link_manager::{VerifyAction, decide_upgrade_verify, MIN_VERIFY_BEATS};
         let elapsed_ms = up.verify_started.map(|t| t.elapsed().as_millis() as u64);
-        match decide_upgrade_verify(elapsed_ms, beat_ok, idle, verify_idle_ms, verify_ms) {
+        if beat_ok && elapsed_ms.is_some() {
+            up.verify_beats = up.verify_beats.saturating_add(1);
+        }
+        let beats_ok = up.verify_beats;
+        match decide_upgrade_verify(
+            elapsed_ms,
+            beat_ok,
+            idle,
+            verify_idle_ms,
+            verify_ms,
+            beats_ok,
+            MIN_VERIFY_BEATS,
+        ) {
             VerifyAction::StartWindow => {
                 up.verify_started = Some(Instant::now());
                 up.verify_last_idle = idle;
+                up.verify_beats = u32::from(beat_ok);
                 self.log.debug(&format!(
                     "tunlion: UPGRADE-VERIFY peer={pid}: direct standby connected, \
                      it must hold {verify_ms} ms before the cutover"
@@ -1037,8 +1057,15 @@ impl Conn {
         }
         up.verify_last_idle = up.verify_last_idle.min(idle);
         // Sustained: moved data continuously for the whole verify window → upgrade.
-        if decide_upgrade_verify(elapsed_ms, beat_ok, idle, verify_idle_ms, verify_ms)
-            == VerifyAction::Upgrade
+        if decide_upgrade_verify(
+            elapsed_ms,
+            beat_ok,
+            idle,
+            verify_idle_ms,
+            verify_ms,
+            beats_ok,
+            MIN_VERIFY_BEATS,
+        ) == VerifyAction::Upgrade
         {
             let t = standby;
             let route = self
@@ -1413,6 +1440,7 @@ impl Conn {
         up.standby_route = route;
         up.verify_started = None; // judge_upgrade_standby stamps it on first look
         up.verify_last_idle = u64::MAX;
+        up.verify_beats = 0;
         // DEBUG, resilience internal (upgrade verify window opening).
         self.log.debug(&self.log.paint(
             Tone::Dim,

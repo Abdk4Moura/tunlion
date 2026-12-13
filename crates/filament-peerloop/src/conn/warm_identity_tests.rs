@@ -8846,6 +8846,14 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     let held = Duration::from_millis(net::upgrade_verify_ms() + 100);
     conn.resil.upgrade_probe.get_mut(pid).unwrap().verify_started = Instant::now().checked_sub(held);
     conn.judge_upgrade_standby(pid).await;
+    assert!(
+        conn.resil.relay_committed.contains(pid) && !conn.links[pid].direct,
+        "cut over on elapsed time alone, before the sustained-beat floor"
+    );
+    // Sustained samples: adoption only once the beat floor is met too.
+    for _ in 0..400 {
+        conn.judge_upgrade_standby(pid).await;
+    }
     assert!(conn.links[pid].direct, "a standby that held the window was not adopted");
     assert!(conn.links[pid].peer_daemon, "the upgrade forgot the far end is the daemon");
     assert!(Arc::ptr_eq(conn.links[pid].transport.as_ref().unwrap(), &standby_dyn));
