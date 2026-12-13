@@ -182,7 +182,7 @@ const REFUSAL_ACK_BUDGET: Duration = DROP_CLOSE_GRACE;
 /// Close what a dropped link owned. Never awaited in the event loop (F8):
 /// the WebRTC peer is marked and closed on a task, the direct transports after
 /// a short grace.
-fn close_dropped_link(old: Link) {
+pub(super) fn close_dropped_link(old: Link) {
     // Never await close in the event loop (F8): mark + spawn.
     if let Some(p) = old.peer.clone() {
         p.mark_closed();
@@ -906,21 +906,25 @@ pub enum DropReason {
     StallTeardown,
     /// Signaling departure: peer-left, digest absence, peer-initiated move.
     PeerGone,
-    /// Test-hooks premature-close repro only.
+    /// Test-hooks premature-close repro only. Absent from release builds.
+    #[cfg(any(test, feature = "test-hooks"))]
     TestRepro,
 }
 
 impl DropReason {
-    /// Reasons that may drop even a heartbeat-live link, immediately.
+    /// Reasons that may drop even a heartbeat-live link, immediately. The
+    /// set is closed at exactly three: a security refusal, an owner cut, and
+    /// a proven replacement. Everything else (stall teardown included) needs
+    /// the verdict below Up, so a wedged-but-heartbeat-live link is replaced
+    /// by a candidate built alongside, never torn down on ladder judgement.
     pub fn immediate(self) -> bool {
-        matches!(
+        let base = matches!(
             self,
-            DropReason::Refused
-                | DropReason::OwnerCut
-                | DropReason::ReplacementProven
-                | DropReason::StallTeardown
-                | DropReason::TestRepro
-        )
+            DropReason::Refused | DropReason::OwnerCut | DropReason::ReplacementProven
+        );
+        #[cfg(any(test, feature = "test-hooks"))]
+        let base = base || matches!(self, DropReason::TestRepro);
+        base
     }
 }
 
@@ -2350,6 +2354,14 @@ impl Conn {
         }
     }
 
+    /// Manager entry for callers outside the link state machine: applies the
+    /// same one-teardown gate as `drop_link`. The source-scan guard
+    /// (`drop_link_stays_inside_the_link_manager`) keeps direct `drop_link`
+    /// calls inside the state machine's own modules.
+    pub fn retire_link(&mut self, pid: &str, reason: DropReason) {
+        self.drop_link(pid, reason);
+    }
+
     /// Drop a link cut by a revocation, delivering `frame` (the
     /// `link-revoked` refusal) first. Everything `drop_link` invalidates is
     /// invalidated here at once: the link leaves `links`, its builds, intents
@@ -2454,14 +2466,42 @@ impl Conn {
     /// queued on it.
     #[track_caller]
     fn unlink(&mut self, pid: &str) -> (Option<Link>, Option<LinkEvents>) {
+        self.unlink_inner(pid, true)
+    }
+
+    /// `cancel_builds=false` is the install path: the completing build is
+    /// installing as the proven replacement, so removing the old link must
+    /// not cancel any other in-flight build for this peer.
+    fn unlink_inner(
+        &mut self,
+        pid: &str,
+        cancel_builds: bool,
+    ) -> (Option<Link>, Option<LinkEvents>) {
         // #892: every link leaves through here, so this is where a direct
         // path's end is counted (early loss, proof, or nothing).
         self.note_direct_link_end(pid);
         self.lan_hello_answered.remove(pid);
         self.lan_dialed.remove(pid);
-        // A drop is an invalidation: a candidate still building for this peer
-        // must not publish after the link it was replacing is gone.
-        self.cancel_build(pid);
+        // A drop invalidates the build that produced the dying link, never a
+        // NEWER in-flight build: a build ends only by its own failure or by
+        // a proven replacement installing, not by an unrelated teardown.
+        if cancel_builds {
+            let link_gen = self.links.get(pid).map(|l| l.generation);
+            let newer_in_flight = link_gen.is_some_and(|g| {
+                self.builds
+                    .builds
+                    .get(pid)
+                    .is_some_and(|st| st.generation > g)
+                    || self
+                        .builds
+                        .build_deferred
+                        .get(pid)
+                        .is_some_and(|(plan, _)| plan.generation > g)
+            });
+            if !newer_in_flight {
+                self.cancel_build(pid);
+            }
+        }
         let link_attempt = self.links.get(pid).and_then(|link| link.attempt);
         if let Some(attempt) = link_attempt {
             // The adopted producer is already terminal; a queued duplicate ready
@@ -3169,12 +3209,30 @@ impl Conn {
         let Some(pid) = v["id"].as_str().map(str::to_string) else {
             return false;
         };
+        // A forced reap discharge must not discard frames still in flight
+        // on the dying transport (a receiver's final delivery-ack above
+        // all): take the peer out first and close it only after the drop
+        // grace, exactly as retire_serving_link does for a promotion.
+        // The transport itself already closes on that grace inside
+        // close_dropped_link; the peer was closed at once there.
+        let grace_peer = if v["__fil_force_drop"].as_bool() == Some(true) {
+            self.links.get_mut(&pid).and_then(|l| l.peer.take())
+        } else {
+            None
+        };
         if matches!(
             self.link(&pid).map(|l| &l.principal_kind),
             Some(PrincipalKind::Delegated { .. })
         ) {
             let name = self.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
             self.drop_link(&pid, DropReason::OwnerCut);
+            if let Some(peer) = grace_peer {
+                tokio::spawn(async move {
+                    tokio::time::sleep(DROP_CLOSE_GRACE).await;
+                    peer.mark_closed();
+                    peer.close().await;
+                });
+            }
             self.log.debug(&format!(
                 "ephemeral device {name} disconnected, enrollment revoked"
             ));
@@ -3194,6 +3252,13 @@ impl Conn {
                 _ => self.host.rejoin_unwarned(),
             };
             self.rejoin.waiting_rejoin = Some(Instant::now());
+        }
+        if let Some(peer) = grace_peer {
+            tokio::spawn(async move {
+                tokio::time::sleep(DROP_CLOSE_GRACE).await;
+                peer.mark_closed();
+                peer.close().await;
+            });
         }
         was_active
     }

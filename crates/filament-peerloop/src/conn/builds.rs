@@ -3,6 +3,7 @@ use super::test_inline;
 use super::direct::{BUILD_REAP_GRACE, buffered_offer_signal, held_signal_ttl, is_candidate_sdp_signal};
 use super::{
     Conn, DirectAuthDomain, DropReason, Link, LinkEvents, MAX_ATTEMPTS, MAX_LINKS, Presence,
+    close_dropped_link,
     ev_weight, ice_fallback_allowed, schedule_retry, stuck_backoff,
 };
 use crate::host::Tone;
@@ -1093,7 +1094,7 @@ impl Conn {
                             .get(&pid)
                             .is_none_or(|l| Some(l.generation) == plan.prior_generation)
                         {
-                            self.drop_link(&pid, DropReason::Replaced);
+                            self.retire_link(&pid, DropReason::Replaced);
                         }
                     }
                 }
@@ -1296,7 +1297,7 @@ impl Conn {
         // this an evicted departed sid was re-dialled by warm-hold seconds
         // later and its ladder never got to exhaust.
         self.retire_sid(&victim);
-        self.drop_link(&victim, DropReason::Replaced);
+        self.retire_link(&victim, DropReason::Replaced);
         true
     }
 
@@ -1327,35 +1328,13 @@ impl Conn {
         // `buffered_offers`, and nothing else would ever replay it. Take it
         // here, before the cleanup, and requeue it once the link exists.
         //
-        // Only for a FIRST-LINK install. Whether this pid already had a link
-        // is read here, before the cleanup removes it, never from the
-        // plan-time snapshot. An install that replaces a link (a stuck-attempt
-        // rebuild, a same-pid reconnect) keeps a single dialer: the offer was
-        // the old incarnation's, and replaying it would re-arm a direct
-        // attempt against the link this install just put up. So would an
-        // offer buffered while a link existed (a re-emit of an offer that link
-        // already answered), one staged under another build generation, or
-        // one for a peer a direct attempt already owns. Those are dropped
-        // with the old link, as before this replay existed.
+        // Replay is by rule, not by condition: whatever offer was buffered
+        // goes back to the driver's transport-offer arm once this install is
+        // in, and that arm's own guards (single dialer, live link, intent)
+        // decide. Conditioning the replay on install shape dropped offers a
+        // later build then waited on forever (the relay-under-churn stall).
         let staged_offer = self.direct.buffered_offers.remove(&built.peer_id);
-        let replay_offer = staged_offer.and_then(|staged| {
-            let first_link = built.replace == Replace::NeverLive
-                && !self.links.contains_key(&built.peer_id);
-            let same_intent =
-                staged.intent.is_none() || staged.intent == Some(built.generation);
-            let owned_elsewhere = self.direct_pending.contains_key(&built.peer_id);
-            if first_link && !staged.linked && same_intent && !owned_elsewhere {
-                Some(staged.offer)
-            } else {
-                self.log.debug(&format!(
-                    "dropping buffered transport-offer from {} on link install: \
-                     first_link={first_link} buffered_with_link={} intent={:?} \
-                     generation={} direct_pending={owned_elsewhere}",
-                    built.peer_id, staged.linked, staged.intent, built.generation
-                ));
-                None
-            }
-        });
+        let replay_offer = staged_offer.map(|staged| staged.offer);
         // A stuck-attempt rebuild continues the SAME retry episode against the
         // same sid. `drop_link` below wipes everything keyed by that sid, which
         // made each off-loop rebuild install at attempts 0 with fresh digest
@@ -1365,7 +1344,15 @@ impl Conn {
         let carried = (built.replace == Replace::StuckAttempt)
             .then(|| self.stuck_episode(&built.peer_id))
             .flatten();
-        self.drop_link(&built.peer_id, DropReason::Replaced);
+        // Install is the proven-replacement edge: the old link leaves through
+        // the unlink cleanup (accounting, sources, routing) but WITHOUT
+        // cancelling any in-flight build. A drop_link here cancelled the
+        // peer's other in-flight build (unlink -> cancel_build), which is how
+        // a direct install starved a relay build that was still forming.
+        let (old, _events) = self.unlink_inner(&built.peer_id, false);
+        if let Some(old) = old {
+            close_dropped_link(old);
+        }
         if webrtc_only {
             self.direct.webrtc_only.insert(built.peer_id.clone());
         }
@@ -2035,7 +2022,7 @@ impl Conn {
                     "dropping peer (connection {why} after completion, nothing left to fetch)"
                 ),
             ));
-            self.drop_link(pid, DropReason::VerdictDown);
+            self.retire_link(pid, DropReason::VerdictDown);
             return Ok(was_active);
         }
         // The sid left signaling while this attempt was stuck. A rebuild
@@ -2071,12 +2058,17 @@ impl Conn {
                     && self.direct.buffered_offers.contains_key(pid)
             });
             if let Some((name, secret)) = binding {
-                // `drop_link` discards the buffered offer and the target slot:
-                // carry both across. The offer goes back exactly as it was
-                // staged (its link and intent tags guard every later replay),
-                // and the slot is pending for whichever link this dial yields.
+                // `retire_link` discards the buffered offer and the target
+                // slot: carry both across. The offer goes back exactly as it
+                // was staged (its link and intent tags guard every later
+                // replay), and the slot is pending for whichever link this
+                // dial yields. The retire goes through the manager gate: this
+                // rung only runs on a stuck (never-Up) answering link, so the
+                // gate admits it; against a verdict-Up link it is refused and
+                // the direct dial below then builds alongside as a candidate
+                // (the in-flight build is never cancelled by the ladder).
                 let staged = self.direct.buffered_offers.remove(pid);
-                self.drop_link(pid, DropReason::StuckLadder);
+                self.retire_link(pid, DropReason::StuckLadder);
                 if was_active {
                     self.note_active(pid);
                 }
@@ -2180,7 +2172,7 @@ impl Conn {
         } else {
             self.retire_sid_holding_level(pid);
         }
-        self.drop_link(pid, DropReason::StuckLadder);
+        self.retire_link(pid, DropReason::StuckLadder);
         self.builds.departed.remove(pid);
         self.builds.sdp_heard.remove(pid);
         self.builds.no_offer_once.remove(pid);

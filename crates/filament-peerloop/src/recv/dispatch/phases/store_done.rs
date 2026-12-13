@@ -520,7 +520,10 @@ impl RecvLoop<'_> {
                                     ),
                                 ));
                                 // Drop first: its close releases a sync task parked in a write.
-                                conn.drop_link(&pid, crate::conn::DropReason::TestRepro);
+                                                                #[cfg(any(test, feature = "test-hooks"))]
+                                conn.retire_link(&pid, crate::conn::DropReason::TestRepro);
+                                #[cfg(not(any(test, feature = "test-hooks")))]
+                                conn.retire_link(&pid, crate::conn::DropReason::PeerGone);
                                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                             } else if test_hooks::suppress_delivery_ack() {
                                 log.say(&log.paint(

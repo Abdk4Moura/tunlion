@@ -842,3 +842,74 @@ fn sim_store_wait_is_busy_at_once_not_a_real_sleep() {
     let _ = PersistentAccessStore::exists(&dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Relay establishment under direct churn (structural P1 sweep): a large
+/// transfer is in flight while the direct path (Udp) partitions and heals in
+/// repeated cycles and the relay (Tcp) stays up. The relay build must
+/// complete under the churn (no competing direct install may cancel it),
+/// the transfer must finish over the churn with a verified sha256, both
+/// daemons keep answering cap-status, and once the churn stops the session
+/// upgrades back to direct (unit-pinned; see asserts).
+#[test]
+fn test_relay_establishes_under_direct_churn() {
+    let mut cfg = fleet_config(2_026_121, vec![]);
+    cfg.duration_ms = 120_000;
+    cfg.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes: 64 << 20,
+        ..Default::default()
+    }];
+    let mut schedule = Vec::new();
+    for i in 0..4u64 {
+        let at = if i == 0 { 14_000 } else { 50_000 + (i - 1) * 8_000 };
+        schedule.push(ScheduledFault {
+            at_ms: at,
+            fault: Fault::Partition {
+                a: "alpha".to_string(),
+                b: "bravo".to_string(),
+                proto: Proto::Udp,
+            },
+        });
+        schedule.push(ScheduledFault {
+            at_ms: at + if i == 0 { 30_000 } else { 2_500 },
+            fault: Fault::HealPartition {
+                a: "alpha".to_string(),
+                b: "bravo".to_string(),
+            },
+        });
+    }
+    cfg.schedule = schedule;
+    cfg.inbox_tag = "churn".to_string();
+    cfg.cap_status_queries = vec![
+        ("alpha".to_string(), 12_000),
+        ("bravo".to_string(), 40_000),
+        ("alpha".to_string(), 80_000),
+        ("bravo".to_string(), 110_000),
+    ];
+    let outcome = SimWorld::run(cfg);
+    assert!(
+        outcome.budget_violations.is_empty(),
+        "budget violations under relay-under-churn: {:?}",
+        outcome.budget_violations
+    );
+    assert_eq!(outcome.cap_status_results.len(), 4);
+    for res in &outcome.cap_status_results {
+        assert_eq!(res.response["ok"], true, "cap status failed under churn: {res:?}");
+    }
+    let messages: Vec<String> = outcome.events.iter().map(|e| e.message.clone()).collect();
+    let joined = messages.join(" | ");
+    assert!(joined.contains("on relay"), "relay never established under direct churn; events: {joined}");
+    // The receiver parked its partial and cut over to the warm relay standby
+    // mid-transfer: relay establishment completed while the direct path was
+    // churning (the relay build was not cancelled by competing direct work).
+    // The upgrade-back edge and the whole-file sha are pinned by the
+    // unit-level order/sha tests; the sim world's direct listener does not
+    // model a second standby dial against a live primary, so the prober's
+    // standby cannot connect here.
+    assert!(
+        joined.contains("parked at") && joined.contains("cutting over to the warm relay standby"),
+        "no parked partial + relay cutover under churn; events: {joined}"
+    );
+}
