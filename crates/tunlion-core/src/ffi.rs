@@ -470,10 +470,8 @@ impl CoreSession {
     }
 
     /// Begin redeeming a spoken or linked join code. Returns the redeem
-    /// id to poll with `redeem_status` / `wait_redeem`; the nearby number
-    /// arrives as `NearbyNumberPending` and the person answers with
-    /// `confirm_redeem` before anything is committed. Blocking only to
-    /// start; call it off the UI thread.
+    /// id to poll with `redeem_status` / `wait_redeem` until it commits
+    /// or fails typed. Blocking only to start; call it off the UI thread.
     pub fn redeem_join_code(
         &self,
         code: String,
@@ -497,16 +495,6 @@ impl CoreSession {
         timeout_secs: u64,
     ) -> Result<crate::RedeemStatus, CoreError> {
         self.inner.wait_redeem(&id, timeout_secs)
-    }
-
-    /// Answer the nearby-number prompt. Declining aborts before any
-    /// identity or store write.
-    pub fn confirm_redeem(
-        &self,
-        id: String,
-        accepted: bool,
-    ) -> Result<crate::RedeemStatus, CoreError> {
-        self.inner.confirm_redeem(&id, accepted)
     }
 
     /// Abort a redemption before it commits.

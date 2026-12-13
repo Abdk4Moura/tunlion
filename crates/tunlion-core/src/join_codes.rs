@@ -378,38 +378,35 @@ fn is_final(state: &JoinCodeState) -> bool {
     !matches!(state, JoinCodeState::Waiting | JoinCodeState::NotListening)
 }
 
-/// Where a code redemption stands. `NearbyNumberPending` carries the
-/// number in [`RedeemStatus::number`]: the person compares it with the
-/// inviter's screen and answers through `confirm_redeem`; declining
-/// aborts before any identity or store write.
+/// Where a code redemption stands. Code pairing has NO nearby number
+/// (owner ruling): the PAKE code itself authenticates the inviter, so
+/// there is no compare-and-confirm step before the commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum RedeemState {
     /// The rendezvous for the code has started.
     Connecting,
-    /// Waiting for the person to confirm the nearby number.
-    NearbyNumberPending,
-    /// The number matched; proving the pairing to the inviter.
+    /// Proving the pairing to the inviter (PAKE).
     Proving,
     /// The pairing committed locally.
     Committed,
-    /// The person declined the number. Nothing was committed.
-    Declined,
     /// The redemption failed; `failure` says why, in the core's words.
     Failed,
     /// Withdrawn with `end_redeem` before it committed.
     Ended,
 }
 
-/// One redemption's status, polled like a join code's. `number` is set
-/// only in `NearbyNumberPending`; `result` only in `Committed`.
+/// One redemption's status, polled like a join code's. `result` is set
+/// only in `Committed`.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RedeemStatus {
     pub id: String,
     pub state: RedeemState,
-    pub number: Option<String>,
     pub result: Option<crate::CoreJoinResult>,
     pub failure: Option<String>,
 }
+
+/// The joiner-side sentence when the inviter says the code is spent.
+pub const CODE_ALREADY_USED: &str = "This code was already used by another device.";
 
 const REDEEM_UNKNOWN: &str = "unknown redeem id";
 
@@ -600,10 +597,10 @@ impl Core {
     }
 
     /// Begin redeeming a spoken or linked code: claim the inviter's
-    /// rendezvous and prove the pairing on a core-owned thread, surfacing
-    /// the nearby number for the person to compare before anything is
-    /// committed. Returns the redeem id to poll with `redeem_status` /
-    /// `wait_redeem` and answer with `confirm_redeem`.
+    /// rendezvous and prove the pairing on a core-owned thread (the PAKE
+    /// code authenticates; there is no nearby number to compare), then
+    /// commit. Returns the redeem id to poll with `redeem_status` /
+    /// `wait_redeem` until it commits or fails typed.
     /// Interface stub: needs an existing identity (typed Identity error
     /// otherwise, checked before any network work) and fails typed Usage
     /// until the ceremony lands behind this signature, writing nothing.
@@ -633,12 +630,6 @@ impl Core {
     /// passes (at most [`MAX_WAIT_SECS`]), then report it. On timeout the
     /// current status is returned, as `wait_join_code` does.
     pub fn wait_redeem(&self, _id: &str, _timeout_secs: u64) -> Result<RedeemStatus, CoreError> {
-        Err(CoreError::Usage(REDEEM_UNKNOWN.into()))
-    }
-
-    /// Answer the nearby-number prompt. `accepted` false declines with
-    /// nothing committed (no identity or store write has happened yet).
-    pub fn confirm_redeem(&self, _id: &str, _accepted: bool) -> Result<RedeemStatus, CoreError> {
         Err(CoreError::Usage(REDEEM_UNKNOWN.into()))
     }
 
@@ -860,7 +851,30 @@ mod tests {
         assert!(matches!(err, CoreError::Usage(_)), "{err:?}");
         assert!(core.redeem_status("no-such-redeem").is_err());
         assert!(core.wait_redeem("no-such-redeem", 1).is_err());
-        assert!(core.confirm_redeem("no-such-redeem", true).is_err());
         assert!(core.end_redeem("no-such-redeem").is_err());
+    }
+
+    #[test]
+    fn redeem_states_have_no_number_to_compare() {
+        // Owner ruling: code pairing has NO nearby number (the PAKE code
+        // authenticates). The state set is exactly these five; a sixth
+        // variant (e.g. NearbyNumberPending) fails this match to compile.
+        for state in [
+            RedeemState::Connecting,
+            RedeemState::Proving,
+            RedeemState::Committed,
+            RedeemState::Failed,
+            RedeemState::Ended,
+        ] {
+            let label = match state {
+                RedeemState::Connecting => "connecting",
+                RedeemState::Proving => "proving",
+                RedeemState::Committed => "committed",
+                RedeemState::Failed => "failed",
+                RedeemState::Ended => "ended",
+            };
+            assert!(!label.is_empty());
+        }
+        assert_eq!(CODE_ALREADY_USED, "This code was already used by another device.");
     }
 }
