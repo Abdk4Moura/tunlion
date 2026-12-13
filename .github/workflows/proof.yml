@@ -36,24 +36,15 @@ concurrency:
 
 jobs:
   establishment-proof:
-    # Required: on a draft it runs and fails at once (red, never skipped,
-    # since branch protection counts skipped as passed), on the light runner.
-    # Otherwise HEAVY_LINUX_RUNS_ON routes it; "off" or unset keeps the hosted one.
-    runs-on: ${{ github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest') }}
+    # Required: skips on drafts at job level (only the not-a-draft check
+    # fails on drafts, so no same-named guard run can shadow this result).
+    # HEAVY_LINUX_RUNS_ON routes it; "off" or unset keeps the hosted one.
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     # On a 3-CPU heavy slot under load the model check takes 6 to 10 min, so
     # 10 min timed out under load. This bounds run time; the proof is unchanged.
     timeout-minutes: 20
     steps:
-      # A DRAFT gets a red required check, never a skipped one: branch
-      # protection counts skipped as passed, so a skipped result would read
-      # green on this commit in the window after it is marked ready and
-      # before the full run reports. ready_for_review starts that run.
-      - name: Draft, the full suite runs when the PR is marked ready
-        if: ${{ github.event.pull_request.draft }}
-        shell: bash
-        run: |
-          echo "::error::draft: the full suite runs when the pull request is marked ready"
-          exit 1
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:

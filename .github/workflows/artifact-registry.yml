@@ -18,11 +18,28 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Test registry enforcement
         run: python3 scripts/test_artifact_registry.py
+      # New test allowances (retries, sleeps as readiness, tolerant
+      # assertions, ignored tests, raised timeouts, reruns) need an
+      # `allowance: #NNNN` marker naming an open root issue; a marker whose
+      # issue closed fails. Inventory: docs/audits/test-allowances.md.
+      - name: Test allowance enforcement
+        run: python3 scripts/test_check_test_allowances.py
+      - name: Reject new test allowances
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -n "$BASE_SHA" ]; then
+            python3 scripts/check_test_allowances.py --diff "$BASE_SHA"
+          fi
+          python3 scripts/check_test_allowances.py --markers
       - name: Reject unregistered or invalid executable artifacts
         run: python3 scripts/check_artifact_registry.py
       # Browser-only changes skip the Rust jobs (changes.yml). This keeps that
