@@ -28,8 +28,12 @@ It FAILS OPEN at every step. A shard is skipped only when ALL of these hold:
      env::current_dir, .ancestors(), current_exe() followed by .parent() in
      one statement, a ".." path component given to Path::new / PathBuf::from /
      join / push, or include!/include_str!/include_bytes! of anything but a
-     plain string literal or OUT_DIR. An open crate makes its shard run on
-     every Rust change. Sites reviewed as harmless are listed in REVIEWED
+     plain string literal or OUT_DIR. One exception: a CARGO_MANIFEST_DIR
+     read whose path literals all resolve inside its own crate directory
+     stays closed (a test reading its own crate's schema or vectors is the
+     common case); a bare or escaping manifest-dir use stays open. An open
+     crate makes its shard run on every Rust change. Sites reviewed as
+     harmless are listed in REVIEWED
      with the reason; the match is on the exact line text, so editing the
      line makes the crate open again until someone reviews it.
 
@@ -93,6 +97,29 @@ def _norm(posix: str) -> str | None:
         else:
             parts.append(seg)
     return "/".join(parts)
+
+
+_MANIFEST_LITERAL = re.compile(r'"([^"]*)"')
+_MANIFEST_FORMAT_FIELD = re.compile(r"\{[^}]*\}")
+
+
+def _manifest_dir_stays_inside(line: str, crate_dir: str) -> bool:
+    """True when every path literal beside an env!("CARGO_MANIFEST_DIR")
+    use on this line resolves inside crate_dir. A bare use (no literal)
+    or a dynamic whole-path use stays open: the following lines could
+    join anything onto the directory."""
+    suffixes = [m.group(1) for m in _MANIFEST_LITERAL.finditer(line)
+                if m.group(1) != "CARGO_MANIFEST_DIR"]
+    if not suffixes:
+        return False
+    for suffix in suffixes:
+        part = _MANIFEST_FORMAT_FIELD.sub("", suffix)
+        if not part.strip("/"):
+            return False
+        target = _norm(f"{crate_dir}/{part.lstrip('/')}")
+        if target is None or not (target == crate_dir or target.startswith(crate_dir + "/")):
+            return False
+    return True
 
 
 def _path_deps(crate_dir: str) -> list[str]:
@@ -168,8 +195,16 @@ def crate_inputs(crate_dir: str) -> tuple[set[str], list[str]]:
                 s = line.strip()
                 if s.startswith("//"):
                     continue
-                if any(pat.search(s) for pat in OPEN_PATTERNS) and (rel, s) not in REVIEWED:
-                    open_reasons.append(f"{rel}: {s[:120]}")
+                matched = {i for i, pat in enumerate(OPEN_PATTERNS) if pat.search(s)}
+                if not matched or (rel, s) in REVIEWED:
+                    continue
+                # Indexes 0 (CARGO_MANIFEST_DIR) and 7 (include macro):
+                # an include of a manifest-relative path inside the crate
+                # is closed, exactly like the plain suffix form.
+                if (matched <= {0, 7} and 0 in matched
+                        and _manifest_dir_stays_inside(s, crate_dir)):
+                    continue
+                open_reasons.append(f"{rel}: {s[:120]}")
     return inputs, open_reasons
 
 
