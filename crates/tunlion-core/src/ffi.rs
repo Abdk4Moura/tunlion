@@ -469,6 +469,21 @@ impl CoreSession {
         self.inner.end_join_code(&id)
     }
 
+    /// Redeem a spoken or linked join code: rendezvous, pairing proof, the
+    /// nearby number for the person to compare (the listener's answer gates
+    /// the commit), then the same result as a join by invitation or key.
+    /// Blocking; call it off the UI thread. The listener is called on a
+    /// core-owned thread; `on_nearby` blocks until it answers.
+    pub fn redeem_join_code(
+        &self,
+        code: String,
+        join_as: crate::CoreJoinAs,
+        timeout: Option<u64>,
+        listener: Box<dyn crate::RedeemListener>,
+    ) -> Result<crate::CoreJoinResult, CoreError> {
+        self.inner.redeem_join_code(&code, join_as, timeout, listener.as_ref())
+    }
+
     /// Check typed or scanned recovery words in full (count, word list,
     /// checksum) without restoring. Writes nothing.
     pub fn check_recovery_phrase(&self, words: String) -> crate::RecoveryPhraseCheck {

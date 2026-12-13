@@ -378,6 +378,24 @@ fn is_final(state: &JoinCodeState) -> bool {
     !matches!(state, JoinCodeState::Waiting | JoinCodeState::NotListening)
 }
 
+/// Progress and consent for a code redemption, reported to the surface
+/// that owns the person. `on_nearby` blocks the redeeming thread until the
+/// person answers: the number is shown before any identity commit, and
+/// `false` declines with nothing written. Implementations must be
+/// thread-safe; calls arrive on a core-owned thread, never the UI thread.
+#[uniffi::export(callback_interface)]
+pub trait RedeemListener: Send + Sync {
+    /// The rendezvous for the code has started.
+    fn on_connecting(&self);
+    /// The code's nearby number, for the person to compare with the other
+    /// screen. Return true only when they match; false declines.
+    fn on_nearby(&self, number: String) -> bool;
+    /// The number matched; proving the pairing to the inviter.
+    fn on_proving(&self);
+    /// The pairing committed locally.
+    fn on_committed(&self);
+}
+
 impl Core {
     fn owner_display_name(&self) -> String {
         CoreSettings::load(&self.dir)
@@ -562,6 +580,23 @@ impl Core {
                 .map_err(|refusal| CoreError::Config(withdraw_refused(refusal).into()))?;
         }
         self.join_code_status(id)
+    }
+
+    /// Redeem a spoken or linked code: claim the inviter's rendezvous, prove
+    /// the pairing, compare the nearby number with the person, then commit.
+    /// Interface stub: the ceremony lands behind this signature (liveness
+    /// review of the threading model first) and fails typed until then,
+    /// emitting no progress and writing nothing.
+    pub fn redeem_join_code(
+        &self,
+        _code: &str,
+        _join_as: crate::CoreJoinAs,
+        _timeout: Option<u64>,
+        _listener: &dyn RedeemListener,
+    ) -> Result<crate::CoreJoinResult, CoreError> {
+        Err(CoreError::Usage(
+            "redeeming a join code is not available in this build yet".into(),
+        ))
     }
 }
 
@@ -748,5 +783,40 @@ mod tests {
         for m in [NO_OWNER, ONE_USE, UNKNOWN_CODE, CLAIM_FAILED] {
             assert!(!m.contains('\u{2014}'), "{m}");
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingListener {
+        events: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::RedeemListener for RecordingListener {
+        fn on_connecting(&self) {
+            self.events.lock().unwrap().push("connecting".into());
+        }
+        fn on_nearby(&self, number: String) -> bool {
+            self.events.lock().unwrap().push(format!("nearby:{number}"));
+            true
+        }
+        fn on_proving(&self) {
+            self.events.lock().unwrap().push("proving".into());
+        }
+        fn on_committed(&self) {
+            self.events.lock().unwrap().push("committed".into());
+        }
+    }
+
+    #[test]
+    fn redeem_is_typed_unavailable_until_the_ceremony_lands() {
+        // Interface phase: no ceremony yet, so redeem fails typed and the
+        // listener hears nothing (no Nearby can precede a commit that
+        // never happens). The ceremony test replaces this when it lands.
+        let (_dir, core) = owner_core();
+        let listener = RecordingListener::default();
+        let err = core
+            .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None, &listener)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Usage(_)), "{err:?}");
+        assert!(listener.events.lock().unwrap().is_empty());
     }
 }
