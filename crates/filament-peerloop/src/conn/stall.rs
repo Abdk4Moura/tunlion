@@ -905,11 +905,11 @@ impl Conn {
         // without one (the one-shot CLI sender) never advance a registry
         // verdict otherwise, and finish_upgrade_switch's Up edge could
         // never fire for a link this process adopted. Intents are acted on
-        // at once (revalidated inside), so the receive loop's own observe
-        // later in the pass simply sees no unconsumed edge.
-        for intent in self.observe_heartbeats() {
-            self.act_on_redial(&intent).await;
-        }
+        // AFTER the finish loop below: a Down intent must not drop an
+        // adopted link out from under a pending rollback to the held relay
+        // (act_on_redial revalidates generation currency, so intents a
+        // rollback just superseded are skipped there).
+        let intents = self.observe_heartbeats();
         // Before the prober's own gates: a cooldown commitment must end even
         // in a session where the prober cannot run.
         self.lift_expired_flap_commitments();
@@ -926,6 +926,9 @@ impl Conn {
             .collect();
         for pid in pending_switches {
             self.finish_upgrade_switch(&pid).await;
+        }
+        for intent in intents {
+            self.act_on_redial(&intent).await;
         }
         if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
             return;
@@ -1342,13 +1345,28 @@ fn release_retiring(retiring: RetiringLink) {
 
     /// Complete or roll back an adopted upgrade whose direct link has not
     /// yet been announced. Runs on the prober tick before any probe gates:
-    ///   - direct dead before proving: restore the relay snapshot into the
-    ///     link, re-emit ChannelReady on it, back off (`mark_probe_failed`);
+    ///   - direct dead OR verdict Down before proving: restore the relay
+    ///     snapshot into the link, re-emit ChannelReady on it, back off
+    ///     (`mark_probe_failed`). A frozen-but-alive adopted link (flaky
+    ///     standby) is not transport-dead, but the manager verdict Down is
+    ///     the authority that the path is gone: waiting on death alone
+    ///     strands the transfer on the frozen link with the relay held.
     ///   - authenticated identity present and verdict Up: announce the switch
     ///     (ChannelReady drives the resume re-offer at the receiver-acked
     ///     offset), then release the relay;
     ///   - otherwise keep waiting (no timer anywhere in this path).
-    async fn finish_upgrade_switch(&mut self, pid: &str) {
+    /// Whether an adopted upgrade is pending its finish decision. The
+    /// receive loop's redial-intent acting skips these pids: the prober
+    /// tick's finish step owns them this pass (rollback or release),
+    /// ahead of any redial action on the same verdict edge.
+    pub(crate) fn switch_pending(&self, pid: &str) -> bool {
+        self.resil
+            .upgrade_probe
+            .get(pid)
+            .is_some_and(|u| u.retiring.is_some())
+    }
+
+    pub(super) async fn finish_upgrade_switch(&mut self, pid: &str) {
         let Some(retiring) = self
             .resil
             .upgrade_probe
@@ -1366,7 +1384,11 @@ fn release_retiring(retiring: RetiringLink) {
         let direct_dead = direct_t
             .as_ref()
             .is_none_or(|t| t.is_dead() || !t.is_alive());
-        if direct_dead {
+        let verdict_down = matches!(
+            self.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Down
+        );
+        if direct_dead || verdict_down {
             if let Some(l) = self.links.get_mut(pid) {
                 l.transport = retiring.transport.clone();
                 l.peer = retiring.peer.clone();

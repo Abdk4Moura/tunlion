@@ -8798,6 +8798,11 @@ struct FlapQuic {
     source: net::SourceId,
     attempt: net::AttemptId,
     beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
+    /// Test clock control for heartbeat acks: stamp override for the next
+    /// send_heartbeat (None = real now) and a kill switch for acks.
+    /// Defaults preserve the instant-ack behavior every other test uses.
+    ack_stamp: std::sync::Mutex<Option<u64>>,
+    acks_on: AtomicBool,
 }
 impl FlapQuic {
     fn with(attempt: net::AttemptId, lived_ms: u64, lost: bool) -> Arc<Self> {
@@ -8808,6 +8813,8 @@ impl FlapQuic {
             source: net::SourceId::next(),
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
+            ack_stamp: std::sync::Mutex::new(None),
+            acks_on: AtomicBool::new(true),
         })
     }
     /// The network lost this path `ms` after setup (QUIC idle timeout).
@@ -8852,10 +8859,18 @@ impl Transport for FlapQuic {
         true
     }
     fn send_heartbeat(&self, nonce: u64) -> Result<()> {
-        *self.beat_nonce.lock().unwrap() = Some((nonce, filament_transport::clock::now_ms()));
+        let stamp = self
+            .ack_stamp
+            .lock()
+            .unwrap()
+            .unwrap_or_else(filament_transport::clock::now_ms);
+        *self.beat_nonce.lock().unwrap() = Some((nonce, stamp));
         Ok(())
     }
     fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
+        if !self.acks_on.load(Ordering::Relaxed) {
+            return None;
+        }
         let (nonce, sent_ms) = self.beat_nonce.lock().unwrap().take()?;
         Some(filament_transport::heartbeat::HeartbeatAck {
             nonce,
@@ -10379,4 +10394,103 @@ async fn prober_tick_alone_advances_verdict_and_releases_relay() {
         !conn.resil.upgrade_probe.contains_key(pid),
         "switch probe entry not cleared at release"
     );
+}
+
+/// Rollback on verdict Down: an adopted direct link that goes silent
+/// (transport still alive, heartbeat acks gone, verdict Down) must roll
+/// back to the held relay snapshot at the prober tick. Waiting forever
+/// for transport death strands the transfer on a frozen adopted link
+/// with the relay held in the probe (CI RUN F e2 shape: flaky standby
+/// adopted, then frozen, file never completes on relay). Deterministic:
+/// ack stamps are aged in the registry clock space, no wall-clock waits.
+#[tokio::test]
+async fn adopted_link_at_verdict_down_rolls_back_to_held_relay() {
+    let (mut conn, _far, mut rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-rollback-down";
+    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
+    // Serving identity deliberately Pending/None (the default TestHost holds
+    // no record to resolve from), so the adopted link carries no device key:
+    // finish cannot fire on Up alone, and the verdict is the only mover.
+    let mut link = direct_link(pid, "peer", "peer", serving.clone());
+    link.generation = 7;
+    link.expected_secret = Some(("peer".into(), "secret".into()));
+    conn.links.insert(pid.into(), link);
+    conn.active = Some(pid.into());
+    conn.resil.relay_committed.insert(pid.into());
+    let incoming = FlapQuic::healthy();
+    let attempt = incoming.attempt_id().unwrap();
+    conn.direct_pending
+        .insert(pid.into(), direct_pending_with(attempt, ("peer", "secret")));
+    let mut probe = UpgradeProbe::armed();
+    probe.token = Some(attempt);
+    probe.auth = Some(DirectAuth::device(1, "peer", "secret"));
+    conn.resil.upgrade_probe.insert(pid.into(), probe);
+    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
+    assert!(conn.resil.upgrade_probe[pid].retiring.is_some(), "premise: relay held");
+
+    // Age the adopted link in registry-clock space: one valid ack stamped
+    // at 0 (verdict Up at that instant), then ack silence to Down. The
+    // transport itself stays alive throughout (frozen, not dead). The
+    // finish call reads the stored verdict directly (no tick-observe
+    // refresh in between), exactly as the prober tick does after its
+    // observe in prod where ack silence ages in real time.
+    *incoming.ack_stamp.lock().unwrap() = Some(0);
+    let tid = conn.links[pid].transport_id;
+    conn.heartbeat.observe(pid, tid, incoming.as_ref(), true, 0);
+    conn.heartbeat.observe(pid, tid, incoming.as_ref(), true, 0);
+    assert!(
+        matches!(
+            conn.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ),
+        "premise: adopted link verdict Up at the aged instant"
+    );
+    assert!(
+        conn.resil.upgrade_probe[pid].retiring.is_some(),
+        "premise: finish waits (no authenticated identity) with relay held"
+    );
+    incoming.acks_on.store(false, Ordering::Relaxed);
+    conn.heartbeat.observe(pid, tid, incoming.as_ref(), true, 10_000);
+    assert!(
+        matches!(
+            conn.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Down
+        ),
+        "premise: adopted link verdict Down but transport alive"
+    );
+    assert!(!incoming.is_dead(), "premise: transport not dead");
+    // The daemon receive loop must skip this pid's redial intent (the tick
+    // finish owns it): pin the predicate it checks.
+    assert!(
+        conn.switch_pending(pid),
+        "pending switch not marked for the receive-loop skip"
+    );
+
+    conn.finish_upgrade_switch(pid).await;
+    assert!(
+        conn.links[pid]
+            .transport
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, &serving)),
+        "verdict-Down adopted link did not roll back to the held relay transport"
+    );
+    assert!(
+        conn.resil.relay_committed.contains(pid),
+        "rollback must keep the relay commitment (session still relay's)"
+    );
+    assert!(
+        conn.resil
+            .upgrade_probe
+            .get(pid)
+            .is_some_and(|u| u.retiring.is_none()),
+        "rollback must clear the held relay snapshot from the probe"
+    );
+    let mut relay_ready = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(&ev, Ev::Sourced { inner, .. } if matches!(&**inner, Ev::ChannelReady(_, t) if Arc::ptr_eq(t, &serving))) {
+            relay_ready = true;
+        }
+    }
+    assert!(relay_ready, "rollback did not re-announce the relay link");
 }
