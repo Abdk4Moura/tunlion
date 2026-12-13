@@ -1508,7 +1508,10 @@ export class PeerLink {
   // created them). Returns whether the frame went out.
   _sendHeartbeat(frame) {
     try {
-      const channel = this._heartbeatChannel
+      // The lane's own channel, creator or polite-attached alike: the
+      // impolite creator's channel never passes through _setChannel, so
+      // _heartbeatChannel alone would drop every frame it sends.
+      const channel = this._heartbeat?.channel || this._heartbeatChannel
       if (channel) channel.send(this._keys.sealHeartbeat(frame))
       return !!channel
     } catch { return false }
