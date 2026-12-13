@@ -21,7 +21,7 @@
 //! invitation use ledger, and the device record the claim wrote.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -677,14 +677,32 @@ impl Core {
         let id = format!("redeem-{}-{seq:x}", nanos % 0xFFFF_FFFF_FFFF_FFFF);
         let record = std::sync::Arc::new(RedeemRecord::new(id.clone()));
         self.redeems.insert(std::sync::Arc::clone(&record));
+        let dir = self.dir.clone();
+        let code = code.to_string();
         std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                match rt {
+                    Ok(rt) => rt.block_on(run_redeem(dir.clone(), &code, _join_as, _timeout, &record)),
+                    Err(e) => Err(CoreError::Io(format!("redeem runtime unavailable: {e}"))),
+                }
+            }));
             if record.is_cancelled() {
                 record.set(RedeemState::Ended, None);
-            } else {
-                record.set(
+                return;
+            }
+            match outcome {
+                Ok(Ok(result)) => {
+                    let mut status = record.status.lock().unwrap();
+                    status.state = RedeemState::Committed;
+                    status.result = Some(result);
+                    status.failure = None;
+                }
+                Ok(Err(e)) => record.set(RedeemState::Failed, Some(e.to_string())),
+                Err(_) => record.set(
                     RedeemState::Failed,
-                    Some("redeeming a join code is not available in this build yet".into()),
-                );
+                    Some("redeeming the code could not finish".into()),
+                ),
             }
         });
         Ok(id)
@@ -730,6 +748,609 @@ impl Core {
         }
         Ok(record.snapshot())
     }
+}
+
+/// This device's certificate for identity-expose: the stored local cert,
+/// else a self-certification from the overlay key (the CLI's `expose_cert`).
+fn redeem_expose_cert(dir: &Path, store: &DeviceStore) -> Option<filament_id::DeviceCert> {
+    let path = store.local_device_cert_path();
+    if path.is_file() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                if let Some(cert) = filament_id::DeviceCert::from_json(&value["cert"]) {
+                    return Some(cert);
+                }
+            }
+        }
+    }
+    let kp = filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"))
+        .keypair()
+        .ok()?;
+    filament_id::DeviceCert::self_certify(
+        &kp,
+        filament_id::now_secs(),
+        filament_peerloop::recv::identity::SELF_CERT_TTL_SECS,
+    )
+    .ok()
+}
+
+/// Store an owner-signed enrolment received over the pairing ceremony,
+/// verified before it is stored (the CLI's `persist_mesh_grant`).
+fn redeem_persist_grant(
+    dir: &Path,
+    store: &DeviceStore,
+    overlay: &filament_peerloop::recv::store::OverlayKey,
+    grant: &Value,
+) -> Result<(), CoreError> {
+    let path = store.local_device_cert_path();
+    if path.exists() {
+        return Err(CoreError::Refused(
+            "this device already holds a certificate; refusing to overwrite it".into(),
+        ));
+    }
+    let our_pub = overlay
+        .public_key_bytes()
+        .map_err(|e| CoreError::Identity(format!("cannot read this device's key: {e}")))?;
+    let cert = filament_id::DeviceCert::from_json(&grant["device_cert"])
+        .ok_or_else(|| CoreError::Refused("the enrolment carried no certificate".into()))?;
+    if cert.device_pub != our_pub {
+        return Err(CoreError::Refused(
+            "the certificate names a different device; refusing it".into(),
+        ));
+    }
+    cert.verify(filament_id::now_secs())
+        .map_err(|e| CoreError::Refused(format!("the certificate does not verify: {e}")))?;
+    let owner_name = filament_peerloop::own_enrol::claimed_name(
+        grant["owner_name"].as_str().unwrap_or("owner"),
+    );
+    secret_write::SecretFile::write_str(
+        &path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "name": owner_name,
+            "cert": cert.to_json(),
+        }))
+        .map_err(|e| CoreError::Io(e.to_string()))?,
+    )
+    .map_err(|e| CoreError::Io(e.to_string()))?;
+    let _ = dir;
+    if let Some(rv) = grant["fleet_rv"].as_str() {
+        let _ = store.store_fleet_rv(rv);
+    }
+    Ok(())
+}
+
+/// The joiner ceremony behind `redeem_join_code`: claim the inviter's
+/// rendezvous over signaling, prove the pairing (PAKE), exchange identity
+/// exposes, offer this device's key when certless, then commit the pair
+/// (and any enrolment grant) through the same store writes the CLI makes.
+/// Runs on the redeem worker thread's runtime; cancellation is checked
+/// between steps and before every store write.
+async fn run_redeem(
+    dir: PathBuf,
+    code: &str,
+    _join_as: crate::CoreJoinAs,
+    timeout: Option<u64>,
+    record: &RedeemRecord,
+) -> Result<crate::CoreJoinResult, CoreError> {
+    use filament_peerloop::conn::{AdoptSource, Conn, Presence};
+    use filament_peerloop::send::ceremony::{
+        build_enrol_offer, build_identity_expose, open_enrol_offer, open_expose_ack,
+        open_identity_expose, pair_v2_caps, partner_for, seal_expose_ack, Ceremony, Inbound,
+        Partner,
+    };
+    use filament_transport::net::Ev;
+    use serde_json::json;
+    use std::time::Instant as StdInstant;
+
+    let cancelled = || record.is_cancelled();
+    let failed = |msg: String| CoreError::Refused(msg);
+    if cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let store = DeviceStore::open(&dir);
+    let settings = crate::host::CoreSettings::load(&dir)
+        .map_err(|e| CoreError::Config(e.to_string()))?;
+    let server = crate::resolve_server(&settings)?;
+    let display_name = settings
+        .get("name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "device".to_string());
+    let normalized = filament_pair::norm_code(code);
+    let (my_nameplate, my_words) = filament_pair::split_code(&normalized);
+    if my_nameplate.is_empty() || my_words.is_empty() {
+        return Err(CoreError::Usage(
+            "that code does not look right; it is words and a number, like brave-otter-3141".into(),
+        ));
+    }
+    let settings_peer = settings.clone();
+    let settings_membership = settings.clone();
+    let transport_context = filament_transport::TransportContext::new(
+        Some(dir.join("signaling-dns.json")),
+        move |key, peer| settings_peer.setting(key, peer),
+        move |peer| settings_membership.membership(peer),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    let sio = filament_transport::net::connect_signaling(&transport_context, &server, tx.clone())
+        .await
+        .map_err(|e| CoreError::Unreachable(format!("could not reach the signaling server: {e}")))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let my_uid = format!("p{}-{}-{stamp:x}", std::process::id(), REDEEM_SEQ.load(std::sync::atomic::Ordering::SeqCst));
+    let mut sess = filament_peerloop::session::Session::new(&display_name, &my_uid);
+    let solo = format!("pairc-{stamp:x}");
+    sess.emit(&sio, "join", json!({ "room": solo, "name": display_name, "uid": my_uid })).await;
+    sio.emit("pair-claim", json!({ "nameplate": my_nameplate, "v": 2 })).await.ok();
+
+    let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
+    let local_cert = redeem_expose_cert(&dir, &store);
+    let certless_at_start = local_cert.is_none()
+        || !store.local_device_cert_path().is_file();
+    let expose_cert = redeem_expose_cert(&dir, &store);
+    let caps = pair_v2_caps();
+    let scope = filament_id::IntroScope::Device.to_byte();
+    let mut cer = Ceremony::new(&my_words, &my_nameplate, caps.clone(), scope);
+    let exposes_at_start = expose_cert.is_some();
+    cer.set_exposes(exposes_at_start);
+    let mut expose_x = filament_peerloop::expose::ExposeExchange::new();
+    if exposes_at_start {
+        expose_x.promise();
+    }
+    let host = std::sync::Arc::new(crate::host::CoreHost::new(
+        dir.clone(),
+        store.clone(),
+        settings.clone(),
+        overlay.clone(),
+    ));
+    let log = crate::engine_log::engine_log(&dir);
+    let mut conn = Conn::for_command(
+        transport_context,
+        &server,
+        sio.clone(),
+        tx.clone(),
+        my_uid.clone(),
+        settings.relay_only(),
+        None,
+        false,
+        filament_transport::direct::direct_enabled(),
+        log,
+        host,
+    );
+
+    let overall_deadline = StdInstant::now() + Duration::from_secs(timeout.unwrap_or(600));
+    let ceremony_budget = Duration::from_secs(
+        std::env::var("TUNLION_PAIR_GRACE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60),
+    );
+    let mut ceremony_deadline: Option<StdInstant> = None;
+    let mut host_element_received = false;
+    let mut pake_peer: Option<String> = None;
+    let mut petname: Option<String> = None;
+    let mut peer_identity_cert: Option<filament_id::DeviceCert> = None;
+    let mut agreed_secret: Option<String> = None;
+    let mut enrol_settled = false;
+    let mut enrol_declined = false;
+    let mut joined_mesh = false;
+    let mut joined_grant: Option<Value> = None;
+    let mut enrol_deadline: Option<StdInstant> = None;
+    let mut offer_resend_at: Option<StdInstant> = None;
+    let mut sent_enrol_offer = false;
+    let mut got_hold = false;
+    let mut expose_ack: Option<Value> = None;
+    let mut identity_exchange_window: Option<StdInstant> = None;
+
+    let loop_result: Result<crate::CoreJoinResult, CoreError> = async {
+    loop {
+        if cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        conn.pump_builds();
+
+        // Certless offer: send our device key once the exchange is done,
+        // re-send until answered (the CLI's offer block, joiner side).
+        if certless_at_start
+            && agreed_secret.is_some()
+            && !enrol_settled
+            && offer_resend_at.is_none_or(|t| StdInstant::now() >= t)
+            && enrol_deadline.is_none_or(|dl| StdInstant::now() < dl)
+        {
+            if let (Some(pid2), Some(k)) = (pake_peer.clone(), cer.k()) {
+                let fps = conn.link(&pid2).and_then(|l| l.peer.as_ref()).map(|p| p.fingerprints());
+                if let Some(fps) = fps {
+                    if let Some((my_fp, their_fp)) = fps.await {
+                        if let Ok(dpub) = overlay.public_key_bytes() {
+                            let sign = |m: &[u8]| overlay.sign(m).ok().map(|v| <[u8; 64]>::from(v));
+                            if let Some(payload) = build_enrol_offer(
+                                k, &my_fp, &their_fp, cer.caps_canon(), cer.scope(), dpub, &display_name, &sign,
+                            ) {
+                                sio.emit("signal", json!({"to": pid2, "data": payload})).await.ok();
+                                if enrol_deadline.is_none() {
+                                    enrol_deadline = Some(StdInstant::now() + Duration::from_secs(15));
+                                }
+                                sent_enrol_offer = true;
+                                offer_resend_at = Some(StdInstant::now() + Duration::from_secs(1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Commit gate: petname settled, secret agreed, expose settled, and
+        // no enrolment answer still outstanding.
+        let expose_waiting = identity_exchange_window.is_some_and(|dl| StdInstant::now() < dl)
+            && !cer.peer_acks_expose()
+            && peer_identity_cert.is_none()
+            || expose_x.waiting(cer.peer_acks_expose(), cer.peer_will_expose());
+        if let (Some(n), Some(sec)) = (petname.clone(), agreed_secret.clone()) {
+            if !expose_waiting {
+                let awaiting_enrolment = certless_at_start && !enrol_settled && !enrol_declined && {
+                    let dl = *enrol_deadline.get_or_insert_with(|| StdInstant::now() + Duration::from_secs(15));
+                    StdInstant::now() < dl
+                };
+                if !awaiting_enrolment {
+                    if let Some(unmet) = expose_x.unmet(cer.peer_acks_expose(), cer.peer_will_expose()) {
+                        return Err(failed(format!("the other device did not share its identity ({unmet:?})")));
+                    }
+                    if cancelled() {
+                        return Err(CoreError::Cancelled);
+                    }
+                    let store2 = DeviceStore::open(&dir);
+                    let mut expires = 0u64;
+                    match &peer_identity_cert {
+                        None => {
+                            let arr = store2.devices_snapshot().map_err(|e| CoreError::Io(e.to_string()))?;
+                            filament_id::check_fail_closed(&arr, &n, None)
+                                .map_err(|e| CoreError::Refused(e.to_string()))?;
+                            store2
+                                .devices_upsert_atomic(&n, Some(&sec), None, Some(&caps), Some(scope), None, None, true)
+                                .map_err(|e| CoreError::Io(format!("record the pairing: {e}")))?;
+                        }
+                        Some(pcert) => {
+                            store2
+                                .devices_upsert_atomic(&n, Some(&sec), Some(pcert), Some(&caps), Some(scope), None, None, true)
+                                .map_err(|e| CoreError::Io(format!("record the pairing: {e}")))?;
+                            store2
+                                .store_provisional_identity(&n, pcert)
+                                .map_err(|e| CoreError::Io(format!("store provisional identity: {e}")))?;
+                            if !joined_mesh {
+                                let mut ps = PersistentAccessStore::open(&dir)
+                                    .map_err(|e| CoreError::Io(e.to_string()))?;
+                                let ident = overlay.identity().map_err(|e| CoreError::Identity(e.to_string()))?;
+                                let self_key = ident.public_key_bytes();
+                                let sign = |m: &[u8]| -> Result<[u8; 64], String> { Ok(ident.sign(m)) };
+                                let verbs: Vec<_> = caps.iter().filter_map(|c| filament_peerloop::access_gate::verb_of_request(c)).collect();
+                                let until = filament_id::now_secs() + 24 * 3600;
+                                filament_peerloop::access_gate::introduce_in(&mut ps, self_key, &sign, pcert.device_pub, until, &verbs)
+                                    .map_err(|e| CoreError::Io(format!("record the pairing in the access store: {e}")))?;
+                                expires = until;
+                            }
+                        }
+                    }
+                    let owner_name = joined_grant
+                        .as_ref()
+                        .and_then(|g| g["owner_name"].as_str())
+                        .map(filament_peerloop::own_enrol::claimed_name)
+                        .unwrap_or_default();
+                    let device_pub = overlay
+                        .public_key_bytes()
+                        .map(|b| hex::encode(b))
+                        .unwrap_or_default();
+                    return Ok(crate::CoreJoinResult {
+                        name: n,
+                        owner_name,
+                        device_pub,
+                        ceiling: caps.clone(),
+                        expires,
+                        ephemeral: false,
+                        approval: None,
+                        owner_consent: None,
+                    });
+                }
+            }
+        }
+
+        // Deadlines.
+        let now = StdInstant::now();
+        if now >= overall_deadline {
+            return Err(CoreError::Unreachable(
+                "the other device did not answer in time".into(),
+            ));
+        }
+        if let Some(dl) = ceremony_deadline {
+            if now >= dl && agreed_secret.is_none() {
+                return Err(CoreError::Unreachable(
+                    "the other device did not answer in time".into(),
+                ));
+            }
+        }
+
+        sess.tick(&sio).await;
+        conn.reap_deferred();
+
+        // PAKE progression.
+        if let Some(pid) = pake_peer.clone() {
+            if host_element_received {
+                if let Some(data) = cer.take_msg_payload() {
+                    sio.emit("signal", json!({"to": pid, "data": data})).await.ok();
+                }
+            }
+            if cer.has_k() {
+                if let Some(l) = conn.link(&pid) {
+                    if let Some(p) = &l.peer {
+                        if let Some((my_fp, their_fp)) = p.fingerprints().await {
+                            if let Some(data) = cer.take_confirm_payload(&my_fp, &their_fp) {
+                                sio.emit("signal", json!({"to": pid, "data": data})).await.ok();
+                            }
+                        }
+                    }
+                }
+            }
+            if agreed_secret.is_some() && !expose_x.offered() && (exposes_at_start || !cer.peer_acks_expose()) {
+                if let (Some(local_cert), Some(k)) = (expose_cert.clone(), cer.k()) {
+                    let fps = match conn.link(&pid) {
+                        Some(l) => match &l.peer {
+                            Some(p) => p.fingerprints().await,
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    if let Some((my_fp, their_fp)) = fps {
+                        let sign = |m: &[u8]| overlay.sign(m).ok().map(|v| <[u8; 64]>::from(v));
+                        if let Some(payload) = build_identity_expose(k, &my_fp, &their_fp, cer.caps_canon(), cer.scope(), &local_cert, &sign) {
+                            expose_x.offer(payload);
+                        }
+                    }
+                }
+            }
+            let peer_acks = cer.peer_acks_expose();
+            if let Some(payload) = expose_x.take_due(now, peer_acks) {
+                sio.emit("signal", json!({"to": pid, "data": payload})).await.ok();
+            }
+        }
+
+        let poll_interval = if pake_peer.is_some() && agreed_secret.is_none() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(2)
+        };
+        let ev = match tokio::time::timeout(poll_interval, rx.recv()).await {
+            Ok(Some(ev)) => ev,
+            Ok(None) => return Err(failed("signaling closed".into())),
+            Err(_) => continue,
+        };
+        let ev = match conn.stage_event(ev) { Some((ev, _)) => ev, None => continue };
+        match ev {
+            Ev::Welcome(v) => {
+                conn.my_id = v["id"].as_str().unwrap_or_default().to_string();
+                if let Some(peers) = v["peers"].as_array() {
+                    for p in peers {
+                        conn.maybe_adopt(p, true).await.map_err(|e| CoreError::Io(e.to_string()))?;
+                    }
+                }
+                sess.invalidate();
+            }
+            Ev::Synced(v) => {
+                if let Some(roster) = sess.on_synced(&v) {
+                    for p in &roster.peers {
+                        conn.maybe_adopt_from(p, true, AdoptSource::Digest).await.map_err(|e| CoreError::Io(e.to_string()))?;
+                    }
+                }
+            }
+            Ev::PeerJoined(v) => {
+                conn.maybe_adopt(&v, true).await.map_err(|e| CoreError::Io(e.to_string()))?;
+            }
+            Ev::PairMatched(v) => {
+                let room = v["room"].as_str().unwrap_or_default().to_string();
+                ceremony_deadline.get_or_insert_with(|| StdInstant::now() + ceremony_budget);
+                record.set(RedeemState::Proving, None);
+                sess.room = Some(room.clone());
+                sess.touch();
+                sess.emit(&sio, "join", json!({ "room": room, "name": display_name, "uid": my_uid })).await;
+            }
+            Ev::PairUsed(_) => {
+                ceremony_deadline.get_or_insert_with(|| StdInstant::now() + ceremony_budget);
+            }
+            Ev::PairError(v) => {
+                let why = v["why"].as_str().unwrap_or_default();
+                let error = v["error"].as_str().unwrap_or_default();
+                if error == "taken" || why.contains("used") || why.contains("taken") {
+                    return Err(failed(CODE_ALREADY_USED.into()));
+                }
+                return Err(failed(if why.is_empty() { "the code was not accepted".into() } else { why.to_string() }));
+            }
+            Ev::PairCode(_) => {
+                return Err(failed("this server returned a legacy code; update the server or the other device to pair securely".into()));
+            }
+            Ev::Signal(v) => {
+                let from = v["from"].as_str().unwrap_or_default().to_string();
+                let data = v["data"].clone();
+                let dtype = data["type"].as_str().unwrap_or_default().to_string();
+                if matches!(dtype.as_str(), "pake-msg" | "pake-confirm" | "pake-refused") {
+                    let partner = partner_for(
+                        pake_peer.as_deref(),
+                        &from,
+                        dtype == "pake-msg",
+                        filament_peerloop::send::ceremony::addressed_to(&data, &my_nameplate),
+                        cer.has_k(),
+                    );
+                    match partner {
+                        Partner::Ours => {}
+                        Partner::Switch => {
+                            pake_peer = Some(from.clone());
+                            cer.rearm_msg();
+                        }
+                        Partner::Ignore => continue,
+                    }
+                    pake_peer.get_or_insert_with(|| from.clone());
+                    let fps = match conn.link(&from) {
+                        Some(l) => match &l.peer {
+                            Some(p) => p.fingerprints().await,
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    let fp_ref = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+                    if dtype == "pake-msg" {
+                        host_element_received = true;
+                    }
+                    match cer.on_signal(&data, fp_ref) {
+                        Inbound::Consumed => {
+                            if agreed_secret.is_none() {
+                                if let Some(sec) = cer.secret() {
+                                    agreed_secret = Some(sec.clone());
+                                    identity_exchange_window = Some(StdInstant::now() + Duration::from_secs(5));
+                                }
+                            }
+                        }
+                        Inbound::Abort(_) => {
+                            if let Some(refusal) = cer.take_refusal() {
+                                sio.emit("signal", json!({"to": from, "data": refusal})).await.ok();
+                            }
+                            return Err(failed("the other device could not confirm the code; nothing was stored".into()));
+                        }
+                        Inbound::Ignored => {}
+                        Inbound::Reply(reply) => {
+                            sio.emit("signal", json!({"to": from, "data": reply})).await.ok();
+                        }
+                    }
+                    continue;
+                }
+                // Sealed frames after PAKE.
+                if dtype == "enrol-grant" && joined_mesh {
+                    sio.emit("signal", json!({"to": from, "data": {"type": "enrol-ack", "v": 1}})).await.ok();
+                    continue;
+                }
+                if dtype == "enrol-grant" {
+                    if let Some(k) = cer.k() {
+                        if let (Some(nh), Some(sh)) = (data.get("nonce").and_then(|x| x.as_str()), data.get("sealed").and_then(|x| x.as_str())) {
+                            if let (Ok(nb), Ok(sb)) = (hex::decode(nh), hex::decode(sh)) {
+                                if nb.len() == 12 {
+                                    let mut na = [0u8; 12];
+                                    na.copy_from_slice(&nb);
+                                    let sk = filament_id::sealing_key_from_k(k);
+                                    if let Ok(pt) = filament_id::open_sealed(&sk, &na, &sb) {
+                                        if let Ok(grant) = serde_json::from_slice::<Value>(&pt) {
+                                            enrol_settled = true;
+                                            match redeem_persist_grant(&dir, &store, &overlay, &grant) {
+                                                Ok(()) => {
+                                                    joined_mesh = true;
+                                                    joined_grant = Some(grant.clone());
+                                                    sio.emit("signal", json!({"to": from, "data": {"type": "enrol-ack", "v": 1}})).await.ok();
+                                                }
+                                                Err(e) => {
+                                                    return Err(e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if dtype == "enrol-hold" && sent_enrol_offer && !enrol_settled {
+                    got_hold = true;
+                    let until = StdInstant::now() + Duration::from_secs(300);
+                    enrol_deadline = Some(enrol_deadline.map_or(until, |dl| dl.min(until)));
+                    continue;
+                }
+                if dtype == "enrol-decline" && pake_peer.as_deref() == Some(from.as_str()) {
+                    enrol_settled = true;
+                    enrol_declined = true;
+                    continue;
+                }
+                if dtype == "enrol-offer" {
+                    // Owner-side certification of a certless peer is not part
+                    // of redeem v1: decline plainly, never certify by reflex.
+                    sio.emit("signal", json!({"to": from, "data": {"type": "enrol-decline", "v": 1}})).await.ok();
+                    continue;
+                }
+                if dtype == "identity-expose" && data["binding_type"].as_u64() != Some(0x03) {
+                    let fps = match conn.link(&from) {
+                        Some(l) => match &l.peer {
+                            Some(p) => p.fingerprints().await,
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    let own_pub = overlay.public_key_bytes().ok();
+                    let opened = match (cer.k(), fps) {
+                        (Some(k), Some((a, b))) => open_identity_expose(&data, k, Some((&a, &b)), cer.caps_canon(), cer.scope(), own_pub, filament_id::now_secs()),
+                        _ => Err("no key exchange yet"),
+                    };
+                    match opened {
+                        Ok(cert) => {
+                            peer_identity_cert = Some(cert);
+                        }
+                        Err(_) => {}
+                    }
+                    if pake_peer.as_deref() == Some(from.as_str()) {
+                        if expose_ack.is_none() {
+                            if let Some(k) = cer.k() {
+                                if let Some(of) = data["nonce"].as_str() {
+                                    expose_ack = seal_expose_ack(k, of);
+                                }
+                            }
+                        }
+                        if let Some(ack) = expose_ack.clone() {
+                            sio.emit("signal", json!({"to": from, "data": ack})).await.ok();
+                        }
+                    }
+                    continue;
+                }
+                if dtype == filament_peerloop::expose::ACK_TYPE {
+                    if let Some(k) = cer.k() {
+                        if let Some(of) = open_expose_ack(k, &data) {
+                            expose_x.on_ack(&of);
+                        }
+                    }
+                    continue;
+                }
+                conn.ensure_responder(&from, &data).await;
+                if conn.build_pending(&from) {
+                    conn.stage_signal(&v);
+                    continue;
+                }
+                conn.apply_signal(&from, data).await;
+            }
+            Ev::ChannelReady(pid, t) => {
+                let display = {
+                    let Some(link) = conn.link_mut(&pid) else { continue };
+                    link.transport = Some(t);
+                    link.presence = Presence::Ready;
+                    link.name.clone()
+                };
+                let is_pake_peer = pake_peer.as_deref() == Some(pid.as_str());
+                pake_peer.get_or_insert_with(|| pid.clone());
+                if host_element_received && !cer.has_k() && !is_pake_peer {
+                    sio.emit("signal", json!({"to": pid, "data": cer.msg_payload()})).await.ok();
+                }
+                if petname.is_none() && is_pake_peer && !display.is_empty() {
+                    petname = Some(display);
+                }
+            }
+            Ev::PeerLeft(v) => {
+                conn.on_peer_left(&v);
+            }
+            Ev::Stuck(pid, g) => { let _ = conn.on_stuck(&pid, g, "stuck").await.map_err(|e| CoreError::Io(e.to_string()))?; }
+            Ev::GraceExpired(pid, g) => { let _ = conn.on_stuck(&pid, g, "lost").await.map_err(|e| CoreError::Io(e.to_string()))?; }
+            Ev::RetryLink(pid, g) => { let _ = conn.on_retry_due(&pid, g).await.map_err(|e| CoreError::Io(e.to_string()))?; }
+            Ev::PcState(pid, st) => { conn.on_pc_state(&pid, &st).await; }
+            Ev::Control(_, v) => {
+                if v["type"].as_str() == Some("pair-keep") {
+                    return Err(failed("the other device runs a legacy pairing build; update it to pair securely".into()));
+                }
+            }
+            _ => {}
+        }
+    }
+    }.await;
+    loop_result
 }
 
 #[cfg(test)]
@@ -933,17 +1554,26 @@ mod tests {
     }
 
     #[test]
-    fn redeem_is_typed_unavailable_until_the_ceremony_lands() {
-        // Interface phase with an identity present: redeem starts a session
-        // on a core-owned thread and the poll reports the typed terminal
-        // failure (no ceremony yet, nothing written). Unknown ids fail typed.
-        let (_dir, core) = owner_core();
+    fn redeem_without_a_reachable_inviter_fails_typed() {
+        // Ceremony phase: with an identity present redeem starts a session
+        // on a core-owned thread; with the inviter's server unreachable the
+        // poll reports a typed terminal failure and nothing is committed.
+        // Unknown ids fail typed on every poll.
+        let (dir, core) = owner_core();
+        std::fs::write(
+            dir.path().join("cfg").join("config"),
+            "server http://127.0.0.1:9\n",
+        )
+        .unwrap();
         let id = core
             .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
             .expect("redeem starts a session");
         let status = core.wait_redeem(&id, 5).expect("wait returns the terminal status");
         assert_eq!(status.state, RedeemState::Failed);
-        assert!(status.failure.unwrap().contains("not available"), "typed failure reason");
+        assert!(
+            status.failure.unwrap().contains("signaling"),
+            "typed failure reason names the unreachable server"
+        );
         assert!(core.redeem_status("no-such-redeem").is_err());
         assert!(core.wait_redeem("no-such-redeem", 1).is_err());
         assert!(core.end_redeem("no-such-redeem").is_err());
