@@ -97,6 +97,13 @@ pub(crate) fn read_owner_only_file(path: &Path) -> Result<String> {
     Ok(contents)
 }
 
+/// Words read from a file or descriptor, checked as restore reads them.
+fn checked_words(raw: &str) -> Result<Zeroizing<String>> {
+    crate::phrase_quiz::checked_phrase(crate::identity_flow::recovery_words(raw)).map_err(|why| {
+        crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, why)
+    })
+}
+
 pub(crate) fn recover_identity(
     caps: &UiCapability,
     words_file: Option<PathBuf>,
@@ -105,27 +112,30 @@ pub(crate) fn recover_identity(
     if identity::UserKey::load(&crate::platform::PlatformKeyStore)?.is_some() {
         bail!("an identity already exists; recovery will not overwrite it");
     }
-    let phrase = Zeroizing::new(if let Some(path) = words_file.as_deref() {
-        read_owner_only_file(path)?
+    // The full phrase is checked (count, word list, checksum) before restore,
+    // and a refusal says which: three words checked at setup prove a copy
+    // exists, not that every word on it is right.
+    let phrase = if let Some(path) = words_file.as_deref() {
+        checked_words(&read_owner_only_file(path)?)?
     } else if let Some(fd) = words_fd {
-        read_owner_only_fd(fd)?
+        checked_words(&read_owner_only_fd(fd)?)?
     } else if caps.interactive {
         crate::codeentry::enter_alt_screen()?;
-        eprintln!("  Enter your 12 recovery words.");
-        eprintln!(
-            "  They remain visible while you correct them; this screen is cleared afterward."
-        );
-        let result = prompt_line("\n  words: ");
+        ui::critical("  Enter your 12 recovery words.");
+        ui::critical("  They remain visible while you correct them; this screen is cleared afterward.");
+        let result = (|| -> Result<Zeroizing<String>> { loop {
+            let typed = Zeroizing::new(prompt_line("\n  words: ")?);
+            match crate::phrase_quiz::checked_phrase(crate::identity_flow::recovery_words(typed.as_str())) {
+                Ok(words) => break Ok(words),
+                Err(why) => ui::critical(&format!("  {why}")),
+            }
+        } })();
         crate::codeentry::leave_alt_screen();
         result?
     } else {
         bail!("non-interactive recovery requires --words-file <path> or --words-fd <fd>");
-    });
-    let user_key =
-        identity::UserKey::restore(
-            &crate::platform::PlatformKeyStore,
-            crate::identity_flow::recovery_words(phrase.as_str()),
-        )?;
+    };
+    let user_key = identity::UserKey::restore(&crate::platform::PlatformKeyStore, phrase.as_str())?;
     certify_local_device(&user_key, &display_name())?;
     if caps.json {
         println!(

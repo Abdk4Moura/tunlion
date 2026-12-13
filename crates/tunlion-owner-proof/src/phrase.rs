@@ -33,6 +33,44 @@ const KEY_INFO: &[u8] = b"ed25519 signing key";
 
 pub const WORDS: usize = 12;
 
+/// What is wrong with typed recovery words, so a restore can say which part
+/// to look at instead of "not a valid phrase". Positions are 1-based.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhraseProblem {
+    /// Not twelve words.
+    Count(usize),
+    /// A word that is not on the word list.
+    UnknownWord(usize),
+    /// Every word is on the list, but the twelve fail the phrase's own
+    /// checksum: one is wrong or two are swapped.
+    Checksum,
+}
+
+/// Check typed words the way restore reads them (case and runs of whitespace
+/// do not matter): the count, each word against the list, then the checksum
+/// over the full phrase. `Ok` means [`RecoveryPhrase::parse`] accepts it.
+pub fn check(text: &str) -> Result<(), PhraseProblem> {
+    // Normalised exactly as `parse` reads it: one lowercase word per space.
+    let normal = Zeroizing::new(
+        text.split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    let words: Vec<&str> =
+        if normal.is_empty() { Vec::new() } else { normal.split(' ').collect() };
+    if words.len() != WORDS {
+        return Err(PhraseProblem::Count(words.len()));
+    }
+    if let Some(at) = words.iter().position(|w| Language::English.find_word(w).is_none()) {
+        return Err(PhraseProblem::UnknownWord(at + 1));
+    }
+    match RecoveryPhrase::parse(normal.as_str()) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(PhraseProblem::Checksum),
+    }
+}
+
 /// A valid 12-word phrase. Its `Debug` does not print the words.
 pub struct RecoveryPhrase {
     mnemonic: Mnemonic,
@@ -105,5 +143,38 @@ impl PhraseKey {
     /// Sign `message`, an object's signed bytes (`Signed::signing_bytes`).
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.key.sign(message).as_ref().try_into().expect("Ed25519 signature is 64 bytes")
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::{PhraseProblem, RecoveryPhrase, check};
+
+    /// Restore names the problem: count, the first unknown word, or the
+    /// checksum over the full phrase.
+    #[test]
+    fn check_names_count_word_and_checksum() {
+        let good = RecoveryPhrase::from_entropy(&[7u8; 16]);
+        let words = good.words();
+        let text = words.join(" ");
+        assert_eq!(check(&text), Ok(()));
+        assert_eq!(check(&format!("  {}  ", text.to_uppercase())), Ok(()));
+        assert_eq!(check(&words[..11].join(" ")), Err(PhraseProblem::Count(11)));
+        let mut typo = words.clone();
+        typo[4] = "notaword";
+        assert_eq!(check(&typo.join(" ")), Err(PhraseProblem::UnknownWord(5)));
+        // A real word in the wrong place: on the list, fails the checksum.
+        // Try replacements until one breaks it (15 of 16 do). Every candidate
+        // must be a BIP39 word, or `check` would stop at UnknownWord instead.
+        let broken = ["abandon", "ability", "able", "about", "above", "absent"]
+            .iter()
+            .map(|w| {
+                let mut v = words.clone();
+                v[11] = *w;
+                v.join(" ")
+            })
+            .find(|t| RecoveryPhrase::parse(t).is_err())
+            .expect("some last word fails the checksum");
+        assert_eq!(check(&broken), Err(PhraseProblem::Checksum));
     }
 }
