@@ -75,6 +75,16 @@ export class LinkHeartbeat {
     constructor(now_ms: bigint);
     probeDue(now_ms: bigint): boolean;
     rttMs(): bigint | undefined;
+    /**
+     * Gathering completed on this generation: ready again, must re-prove.
+     */
+    transportReady(now_ms: bigint): void;
+    /**
+     * ICE restart gathering on this generation: hold at Dialing (no ack-age
+     * deadlines against a path being rebuilt), mirroring the native
+     * registry's gathering branch.
+     */
+    transportRestarting(): void;
     tryProbe(nonce: bigint, now_ms: bigint): boolean;
     verdict(): string;
 }
@@ -194,6 +204,8 @@ export interface InitOutput {
     readonly linkheartbeat_tryProbe: (a: number, b: bigint, c: bigint) => number;
     readonly linkheartbeat_probeDue: (a: number, b: bigint) => number;
     readonly linkheartbeat_acknowledge: (a: number, b: bigint, c: bigint, d: bigint) => void;
+    readonly linkheartbeat_transportRestarting: (a: number) => void;
+    readonly linkheartbeat_transportReady: (a: number, b: bigint) => void;
     readonly linkheartbeat_advance: (a: number, b: number, c: bigint) => number;
     readonly linkheartbeat_verdict: (a: number) => [number, number];
     readonly linkheartbeat_rttMs: (a: number) => [number, bigint];

@@ -288,6 +288,21 @@ export class LinkHeartbeat {
         return ret[0] === 0 ? undefined : BigInt.asUintN(64, ret[1]);
     }
     /**
+     * Gathering completed on this generation: ready again, must re-prove.
+     * @param {bigint} now_ms
+     */
+    transportReady(now_ms) {
+        wasm.linkheartbeat_transportReady(this.__wbg_ptr, now_ms);
+    }
+    /**
+     * ICE restart gathering on this generation: hold at Dialing (no ack-age
+     * deadlines against a path being rebuilt), mirroring the native
+     * registry's gathering branch.
+     */
+    transportRestarting() {
+        wasm.linkheartbeat_transportRestarting(this.__wbg_ptr);
+    }
+    /**
      * @param {bigint} nonce
      * @param {bigint} now_ms
      * @returns {boolean}
