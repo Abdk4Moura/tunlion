@@ -5,7 +5,13 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      hosted_baseline:
+        description: "Dispatch only: run moved jobs on GitHub-hosted ubuntu-latest for timing at the same head"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -40,7 +46,7 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
     name: peerloop (${{ matrix.profile }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false

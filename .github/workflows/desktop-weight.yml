@@ -28,6 +28,13 @@ on:
       - "cli/src/api_types.rs"
   workflow_dispatch:
 
+    inputs:
+      hosted_baseline:
+        description: "Dispatch only: run moved jobs on GitHub-hosted ubuntu-latest for timing at the same head"
+        required: false
+        default: false
+        type: boolean
+
 env:
   TAURI_CLI_VERSION: "2.13.0"
 
@@ -41,7 +48,7 @@ concurrency:
 jobs:
   boundary:
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -126,7 +133,7 @@ jobs:
           - os: macos-latest
             triple: aarch64-apple-darwin
             bundles: app,dmg
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (matrix.os != 'ubuntu-latest') && matrix.os || ((github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

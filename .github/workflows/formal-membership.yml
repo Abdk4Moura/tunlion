@@ -28,7 +28,13 @@ on:
       - "crates/filament-peerloop/src/authkey_access.rs"
       - "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs"
       - ".github/workflows/formal-membership.yml"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      hosted_baseline:
+        description: "Dispatch only: run moved jobs on GitHub-hosted ubuntu-latest for timing at the same head"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: formal-membership-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
@@ -37,7 +43,7 @@ concurrency:
 jobs:
   ivy:
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

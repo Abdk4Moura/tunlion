@@ -20,6 +20,12 @@ on:
   # cli/ alone, so a send or receive change reached main without the browser
   # half ever being run against it (the published edge CLI is what it tests).
   workflow_dispatch:
+    inputs:
+      hosted_baseline:
+        description: "Dispatch only: run moved jobs on GitHub-hosted ubuntu-latest for timing at the same head"
+        required: false
+        default: false
+        type: boolean
   # Standing: after every edge build of main, so each CLI change on main gets
   # the browser half against the binary that was just published.
   workflow_run:
@@ -55,7 +61,7 @@ jobs:
   # and a frontend change is what can break the browser half.
   known-device:
     if: ${{ !github.event.pull_request.draft && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' && github.event_name != 'workflow_run' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -130,7 +136,7 @@ jobs:
   gates:
     # Frontend unit tests: nothing to do for a CLI-only edge build.
     if: ${{ !github.event.pull_request.draft && (github.event_name != 'workflow_run') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' && github.event_name != 'workflow_run' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
     # 40: the same-room pairing gate runs 40 real pairings.
     timeout-minutes: 40
     # The Redis registry is the multi-replica path; exercise its atomic Lua
