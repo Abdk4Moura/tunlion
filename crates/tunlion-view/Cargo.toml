@@ -1,0 +1,16 @@
+[package]
+name = "tunlion-view"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Abdk4Moura/tunlion"
+description = "The one pure view-model projection every surface renders (docs/design-view-model.md)"
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+schemars = { version = "0.8", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0.150"
+jsonschema = "0.30"
