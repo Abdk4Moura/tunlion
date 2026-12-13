@@ -1408,7 +1408,12 @@ def register(socketio, registry, poll_watch=None):
         reply = {"id": claim_id} if isinstance(claim_id, str) and _valid_id(claim_id) else {}
 
         def refuse(error, why):
-            emit("pair-error", {**reply, "error": error, "why": why})
+            # The conformance contract for a rate-limited claim is a bare
+            # slow-down (no why); the claim outcome mapping keys off error.
+            if error == "slow-down":
+                emit("pair-error", {**reply, "error": error})
+            else:
+                emit("pair-error", {**reply, "error": error, "why": why})
 
         # v2-only: claimer sends ONLY the nameplate (the password NEVER reaches
         # the server, relay-blind, gate 2). Non-v2 receives "update-required".

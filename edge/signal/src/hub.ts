@@ -1024,7 +1024,9 @@ export class SignalHub extends DurableObject<Env> {
     const data = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
     const claimId = typeof data.id === "string" && validId(data.id) ? data.id : null;
     const reply: Record<string, unknown> = claimId ? { id: claimId } : {};
-    const refuse = (error: string, why: string) => this.emitTo(sid, "pair-error", { ...reply, error, why });
+    // Bare slow-down is the conformance contract (no why field); the
+    // frontend claim mapping keys off the error alone.
+    const refuse = (error: string, why: string) => this.emitTo(sid, "pair-error", error === "slow-down" ? { ...reply, error } : { ...reply, error, why });
     if (data.v !== 2) {
       refuse(allowed ? "update-required" : "slow-down", allowed ? "update-required" : "slow-down");
       return;
