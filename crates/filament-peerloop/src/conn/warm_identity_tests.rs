@@ -10330,3 +10330,53 @@ async fn an_up_impostor_link_is_dropped_at_once_and_names_the_refusing_caller() 
         "the drop log does not name the refusing caller: {captured}"
     );
 }
+
+/// The prober tick observes verdicts itself: a process with no receive
+/// loop (the one-shot CLI sender) must still advance an adopted link to
+/// verdict Up and release the held relay, without any manual observe call.
+#[tokio::test]
+async fn prober_tick_alone_advances_verdict_and_releases_relay() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-tick-observe";
+    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
+    let mut link = direct_link(pid, "peer", "peer", serving);
+    link.generation = 7;
+    link.expected_secret = Some(("peer".into(), "secret".into()));
+    link.identity_device_pub = Some([7; 32]);
+    link.identity_state = IdentityState::Resolved;
+    link.identity_binding = BindingStrength::Proven;
+    link.trusted = false;
+    conn.links.insert(pid.into(), link);
+    conn.active = Some(pid.into());
+    conn.resil.relay_committed.insert(pid.into());
+    let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
+    let attempt = incoming.attempt_id().unwrap();
+    conn.direct_pending
+        .insert(pid.into(), direct_pending_with(attempt, ("peer", "secret")));
+    let mut probe = UpgradeProbe::armed();
+    probe.token = Some(attempt);
+    probe.auth = Some(DirectAuth::device(1, "peer", "secret"));
+    conn.resil.upgrade_probe.insert(pid.into(), probe);
+    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
+    assert!(conn.resil.upgrade_probe[pid].retiring.is_some(), "premise: relay held");
+    assert!(
+        !matches!(conn.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. }),
+        "premise: verdict not yet Up (no observe call made)"
+    );
+    for _ in 0..4 {
+        conn.tick_upgrade_prober().await;
+    }
+    assert!(
+        matches!(conn.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. }),
+        "prober tick alone never advanced the verdict to Up"
+    );
+    assert!(
+        !conn.resil.relay_committed.contains(pid),
+        "relay not released by tick-observed Up edge"
+    );
+    assert!(
+        !conn.resil.upgrade_probe.contains_key(pid),
+        "switch probe entry not cleared at release"
+    );
+}

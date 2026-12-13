@@ -901,6 +901,15 @@ impl Conn {
     /// disturbing it. Also detects a local interface change (`iface_snapshot`) and
     /// re-probes IMMEDIATELY, the "walked home onto wifi" trigger.
     pub async fn tick_upgrade_prober(&mut self) {
+        // Observe verdicts here, not only in the receive loop: processes
+        // without one (the one-shot CLI sender) never advance a registry
+        // verdict otherwise, and finish_upgrade_switch's Up edge could
+        // never fire for a link this process adopted. Intents are acted on
+        // at once (revalidated inside), so the receive loop's own observe
+        // later in the pass simply sees no unconsumed edge.
+        for intent in self.observe_heartbeats() {
+            self.act_on_redial(&intent).await;
+        }
         // Before the prober's own gates: a cooldown commitment must end even
         // in a session where the prober cannot run.
         self.lift_expired_flap_commitments();
