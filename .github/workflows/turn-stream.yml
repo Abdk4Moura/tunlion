@@ -15,6 +15,8 @@
 name: TURN stream gates
 
 on:
+  push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -38,7 +40,7 @@ on:
   workflow_dispatch: {}
 
 concurrency:
-  group: turn-stream-${{ github.ref }}
+  group: turn-stream-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 env:
@@ -46,8 +48,13 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  turn-stream:
+  changes:
     if: ${{ !github.event.pull_request.draft }}
+    uses: ./.github/workflows/changes.yml
+
+  turn-stream:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     name: turn stream gates (ubuntu, netns)
     runs-on: ubuntu-latest
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the

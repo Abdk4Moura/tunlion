@@ -46,8 +46,13 @@ fn stall_exit() -> filament_peerloop::recv::lifecycle::StallExit {
     }
 }
 
-/// CLI process adapter. Returns only after the library dispatch and its owned
-/// cleanup have completed; cancellation is translated into the CLI exit policy.
+pub(crate) enum ReceiveExit {
+    Finished,
+    Interrupted(i32),
+}
+
+/// Return to the command owner after teardown so it can release its own
+/// resources before translating an interrupt into a process exit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn recv_cmd(
     server: &str,
@@ -69,7 +74,7 @@ pub(crate) async fn recv_cmd(
     log: Arc<dyn LogSink>,
     host: Arc<dyn HostServices>,
     report: &RecvReport,
-) -> Result<()> {
+) -> Result<ReceiveExit> {
     let stop = Cancellation::default();
     let mut signals = Signals::install(stop.clone())?;
     let server = server.to_string();
@@ -169,16 +174,14 @@ pub(crate) async fn recv_cmd(
         crate::shared_defs::REMEMBER_STORED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     match outcome {
-        DriverOutcome::Returned(result) => result.map_err(map_dispatch_error),
+        DriverOutcome::Returned(result) => result.map(|()| ReceiveExit::Finished).map_err(map_dispatch_error),
         DriverOutcome::Cancelled => {
             if daemon {
                 log.say(&format!(
                     "  {} stopped serving; `tunlion up` starts again",
                     log.paint(Tone::Dim, "·")
                 ));
-                crate::file_io::remove_pidfile();
-                // The process exits without dropping the overlay, so what it
-                // registered with the OS that outlives it goes now.
+                // Withdraw OS registrations before releasing the election.
                 if let Err(e) = filament_peerloop::l3::withdraw_os_names() {
                     log.say(&format!("  device names are still registered with the system: {e}"));
                 }
@@ -188,7 +191,7 @@ pub(crate) async fn recv_cmd(
                     log.paint(Tone::Warn, "!")
                 ));
             }
-            exit_codes::interrupted_exit(signals.code());
+            Ok(ReceiveExit::Interrupted(signals.code()))
         }
     }
 }

@@ -19,6 +19,10 @@ Policy:
   (c) browser-gates.yml still runs for frontend changes and not for CLI-only
       ones; pake-wasm.yml still runs for the browser's copy of the handshake
       and for its Rust source.
+  (d) No required check carries a draft-fail guard step under its own name:
+      every required job except "not a draft" skips on drafts at job level,
+      and only "not a draft" fails on drafts. A same-named guard run can
+      start after the real ready run and shadow its result.
 """
 from __future__ import annotations
 
@@ -36,6 +40,7 @@ from ci_changes import is_browser_only, needs_core_web, needs_rust  # noqa: E402
 # Branch protection on main (gh api repos/Abdk4Moura/tunlion/branches/main/protection).
 # Keep in sync when protection changes; a name here with no job behind it fails.
 REQUIRED_CHECKS = [
+    "not a draft",
     "cargo test (linux)",
     "cargo test (windows)",
     "build (x86_64-unknown-linux-musl)",
@@ -147,6 +152,33 @@ def check(workflows: dict[str, dict]) -> list[str]:
     for fname, doc in sorted(workflows.items()):
         on = _on(doc) or {}
         jobs = doc.get("jobs") or {}
+        # (d) A draft-guard run must never cancel the ready-for-review run:
+        # when a PR is marked ready in the same second as a push, both runs
+        # start in one concurrency group and cancel-in-progress kills the
+        # ready one, leaving no full run. The group must therefore separate
+        # draft runs (keyed on pull_request.draft) from live runs.
+        conc = doc.get("concurrency")
+        if isinstance(on, dict) and "pull_request" in on and isinstance(conc, dict):
+            cancel = conc.get("cancel-in-progress", False)
+            if cancel not in (False, "false") and "pull_request.draft" not in str(conc.get("group", "")):
+                errors.append(
+                    f"{fname}: concurrency group does not separate draft from ready runs; "
+                    "a draft-guard run can cancel the ready-for-review run "
+                    "(key the group on pull_request.draft)"
+                )
+        # (e) A path-filtered pull_request workflow must also run on main:
+        # on push to main or on a schedule. Without either, a regression
+        # merged to main is never exercised there (turn-stream.yml ran on
+        # PRs only, and main never ran it at all).
+        pr_cfg = on.get("pull_request") if isinstance(on, dict) else None
+        if isinstance(pr_cfg, dict) and "paths" in pr_cfg:
+            push_cfg = on.get("push") if isinstance(on, dict) else None
+            branches = (push_cfg or {}).get("branches") or [] if isinstance(push_cfg, dict) else []
+            if "main" not in branches and "schedule" not in on:
+                errors.append(
+                    f"{fname}: pull_request is path-filtered but the workflow never runs on main "
+                    "(add a push trigger for main or a schedule)"
+                )
         browser_starts = [e for e in ("push", "pull_request") if triggers(on, e, BROWSER_DIFF)]
         for jid, job in jobs.items():
             if not isinstance(job, dict) or "uses" in job:
@@ -162,6 +194,21 @@ def check(workflows: dict[str, dict]) -> list[str]:
                         errors.append(f"{fname}:{jid}: provides required check(s) {required} but its {e} trigger has a path filter (the check would stay pending)")
                 if _is_rust_job(job) and "matrix" in (job.get("strategy") or {}) and not _steps_gated(job) and browser_starts:
                     errors.append(f"{fname}:{jid}: required matrix job must be gated per step, not per job (a job-level skip reports the unexpanded name)")
+                if isinstance(on, dict) and "pull_request" in on:
+                    # A step fails on drafts when its condition selects a
+                    # draft positively (not negated): `!...draft` steps are
+                    # skip-on-draft steps, not guards.
+                    def _on_draft(cond: str) -> bool:
+                        return bool(re.search(r"(?<!\!)github\.event\.pull_request\.draft", cond))
+                    if required == ["not a draft"]:
+                        if not any(_on_draft(str(st.get("if", ""))) for st in job.get("steps") or []):
+                            errors.append(f"{fname}:{jid}: the not-a-draft check must fail on drafts (a step gated on pull_request.draft)")
+                    else:
+                        if "!github.event.pull_request.draft" not in str(job.get("if", "")):
+                            errors.append(f"{fname}:{jid}: required check(s) {required} must skip on drafts at job level (only not-a-draft may fail on drafts)")
+                        for st in job.get("steps") or []:
+                            if _on_draft(str(st.get("if", ""))):
+                                errors.append(f"{fname}:{jid}: draft-guard step under required check name(s) {required} (a stale guard run can shadow the real result; let the job skip and not-a-draft fail instead)")
             if not _is_rust_job(job) or not browser_starts:
                 continue
             if _dispatch_only(job) or _job_gated(job) or _steps_gated(job):
@@ -278,6 +325,35 @@ def self_test() -> int:
     broken = copy.deepcopy(real)
     _on(broken["browser-gates.yml"])["pull_request"] = {"paths": ["cli/**"]}
     expect(any("browser-gates" in e for e in check(broken)), "browser-gates losing its frontend trigger is reported")
+    broken = copy.deepcopy(real)
+    broken["gates-core.yml"]["concurrency"]["group"] = "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}"
+    expect(any("draft" in e for e in check(broken)), "a concurrency group that cannot separate draft from ready runs is reported")
+    broken = copy.deepcopy(real)
+    _on(broken["turn-stream.yml"]).pop("push", None)
+    expect(any("never runs on main" in e for e in check(broken)), "a path-filtered workflow with no main trigger is reported")
+    broken = copy.deepcopy(real)
+    _on(broken["turn-stream.yml"]).pop("push", None)
+    _on(broken["turn-stream.yml"])["schedule"] = [{"cron": "23 */2 * * *"}]
+    expect(not any("never runs on main" in e for e in check(broken)), "a schedule alone satisfies the runs-on-main rule")
+    broken = copy.deepcopy(real)
+    broken["test.yml"]["jobs"]["test-linux"]["steps"].insert(
+        0, {"name": "Draft guard", "if": "${{ github.event.pull_request.draft }}", "run": "exit 1"})
+    expect(any("test-linux" in e and "draft-guard step" in e for e in check(broken)),
+           "a draft-fail step under a required check name is reported")
+    broken = copy.deepcopy(real)
+    broken["proof.yml"]["jobs"]["establishment-proof"].pop("if", None)
+    expect(any("establishment-proof" in e and "skip on drafts" in e for e in check(broken)),
+           "a required job that does not skip on drafts is reported")
+    broken = copy.deepcopy(real)
+    broken["test.yml"]["jobs"].pop("not-a-draft", None)
+    expect(any("not a draft" in e and "no job behind it" in e for e in check(broken)),
+           "a missing not-a-draft check is reported")
+    # Dedupe intact: two ready runs of one PR render the same group (the
+    # draft discriminator is the only variable part), so a newer ready push
+    # still cancels the older ready run.
+    grp = str(broken["gates-core.yml"]["concurrency"]["group"])
+    expect("pull_request.draft" in grp and grp.count("pull_request.draft") == 1,
+           "the gates-core group separates only on draft, so ready runs dedupe against each other")
 
     for f in fails:
         print(f"FAIL: {f}")

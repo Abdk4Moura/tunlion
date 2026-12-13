@@ -33,7 +33,7 @@ on:
   workflow_dispatch: {}
 
 concurrency:
-  group: mount-ci-${{ github.ref }}
+  group: mount-ci-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 jobs:

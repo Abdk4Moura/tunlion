@@ -167,33 +167,39 @@ pub(crate) fn shown(s: &str) -> String {
     out
 }
 
-/// A Unicode format character (category Cf, the ones that print nothing):
-/// zero-width space and joiners, the word joiner, invisible operators, the
-/// byte order mark, the soft hyphen, the interlinear marks and the tag
-/// characters. Bidirectional controls are dropped by [`shown`] already.
-fn is_format_char(c: char) -> bool {
-    matches!(c,
-        '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{06dd}' | '\u{070f}' | '\u{08e2}' | '\u{180e}'
-        | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{206a}'..='\u{206f}'
-        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{1bca0}'..='\u{1bca3}'
-        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-        // Variation selectors and the fillers that draw as blanks.
-        | '\u{fe00}'..='\u{fe0f}' | '\u{3164}' | '\u{115f}' | '\u{2800}')
+/// Is `c` allowed in a name inside an approval prompt? An allowlist, not a
+/// denylist: letters and digits (any script), spaces, and a short list of
+/// plain punctuation. Everything else (quote look-alikes, format and
+/// bidi controls, invisible fillers, symbols, emoji) is outside by
+/// construction, including code points assigned after this list was
+/// written -- a denylist gains a hole with each one.
+fn prompt_char_allowed(c: char) -> bool {
+    // Modifier letters that draw as prime marks (U+02B9/U+02BA) and the
+    // Hangul filler letters that draw as blanks: letters by category,
+    // quotes or nothing by eye, so they stay out explicitly.
+    !matches!(c, '\u{02b9}' | '\u{02ba}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
+        && (c.is_alphanumeric()
+            || c == ' '
+            || matches!(c, '\'' | '-' | '_' | '.' | ',' | '(' | ')' | '/' | '&' | ':' | '+' | '#' | '@' | '?'))
 }
 
-/// A mark that draws as a double quote: the plain one, the curly, low and
-/// full-width ones, the double prime and ditto marks, the Hebrew gershayim and
-/// the guillemets.
-fn is_quote_like(c: char) -> bool {
-    matches!(c, '"' | '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' | '\u{ff02}' | '\u{02ba}' | '\u{2033}' | '\u{3003}' | '\u{301d}' | '\u{301e}' | '\u{05f4}' | '\u{ab}' | '\u{bb}')
+/// The prompt cleaning of one character: itself when allowed, else the one
+/// visible replacement mark. A changed name is visible as changed (the
+/// '?'s where the exotic characters were), never silently reshaped.
+fn cleaned_prompt_char(c: char) -> char {
+    if prompt_char_allowed(c) { c } else { '?' }
 }
 
-/// A name inside a prompt a person approves on: [`shown`], then no format
-/// characters and no quote marks, so it cannot close its own quotes and add
-/// words of its own. Pure.
+/// A name inside a prompt a person approves on: every character allowlisted
+/// ([`prompt_char_allowed`]), the rest one visible mark, capped like
+/// [`shown`]. It cannot close its own quotes, draw invisible words, or
+/// smuggle a look-alike no denylist has met yet. Pure.
 pub(crate) fn prompt_name(s: &str) -> String {
-    let cleaned: String = s.chars().filter(|c| !is_format_char(*c)).map(|c| if is_quote_like(c) { '\'' } else { c }).collect();
-    shown(&cleaned)
+    let mut out: String = s.chars().map(cleaned_prompt_char).take(MAX_SHOWN).collect();
+    if s.chars().count() > MAX_SHOWN {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Who a grant is from: `everyone` (or `all`), `group:<name>`, `mesh:<hex>`,
@@ -253,8 +259,37 @@ mod tests {
     #[test]
     fn a_prompt_name_cannot_draw_its_own_quotes_or_blanks() {
         let n = prompt_name("a\u{02ba}b\u{2033}c\u{3003}d\u{301d}e\u{301e}f\u{201e}g\u{201f}h\u{05f4}i\u{ab}j\u{bb}k\"l");
-        assert_eq!(n, "a'b'c'd'e'f'g'h'i'j'k'l");
-        assert_eq!(prompt_name("x\u{fe0f}y\u{3164}z\u{115f}w\u{2800}v"), "xyzwv");
+        assert_eq!(n, "a?b?c?d?e?f?g?h?i?j?k?l", "quote look-alikes become the visible mark, never a quote");
+        assert_eq!(prompt_name("x\u{fe0f}y\u{3164}z\u{115f}w\u{2800}v"), "x?y?z?w?v", "invisible fillers become the visible mark");
+        assert_eq!(prompt_name("Alice's iPad (2) - studio.local"), "Alice's iPad (2) - studio.local", "plain names pass through unchanged");
+        assert_eq!(prompt_name("caf\u{e9} \u{1f600}"), "caf\u{e9} ?", "letters stay; a symbol becomes the mark");
+    }
+
+    /// The allowlist itself: no cleaned name, over every Unicode scalar,
+    /// contains a character outside letters, digits, spaces, the plain
+    /// punctuation list, or the replacement mark. A denylist gains a hole
+    /// with every code point the Unicode consortium assigns; an allowlist
+    /// cannot.
+    #[test]
+    fn no_cleaned_prompt_char_leaves_the_allowlist() {
+        for cp in 0..=0x10ffffu32 {
+            let Some(c) = char::from_u32(cp) else { continue };
+            let out = cleaned_prompt_char(c);
+            assert!(
+                prompt_char_allowed(out),
+                "U+{cp:04X} cleaned to {out:?}, outside the allowlist"
+            );
+        }
+        // End to end on the same scalar the loop just proved: a one-char
+        // name cleans to its mapped char or the truncation ellipsis.
+        for cp in [0u32, 0x22, 0x202e, 0x1f600, 0x41, 0x300, 0xfffd] {
+            let c = char::from_u32(cp).unwrap();
+            let cleaned = prompt_name(&c.to_string());
+            assert!(
+                cleaned.chars().all(|o| prompt_char_allowed(o)),
+                "U+{cp:04X} -> {cleaned:?}"
+            );
+        }
     }
 
     use super::*;

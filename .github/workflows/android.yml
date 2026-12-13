@@ -63,7 +63,7 @@ on:
       - ".github/workflows/android.yml"
 
 concurrency:
-  group: android-${{ github.ref }}
+  group: android-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 env:

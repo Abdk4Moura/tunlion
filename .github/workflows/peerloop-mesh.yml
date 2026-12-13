@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: peerloop-mesh-${{ github.ref }}
+  group: peerloop-mesh-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 jobs:

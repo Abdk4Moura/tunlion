@@ -30,6 +30,8 @@ on:
       - ".github/workflows/macos-utun-helper.yml"
   push:
     branches: ["ci/macos-utun-helper*"]
+  schedule:
+    - cron: '43 */2 * * *'
   workflow_dispatch:
 
 permissions:
@@ -37,7 +39,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: macos-utun-helper-${{ github.ref }}
+  group: macos-utun-helper-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 env:

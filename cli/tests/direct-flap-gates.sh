@@ -69,7 +69,9 @@ ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED="$FAILED|$1"; }
 
 pids=()
+a_pid= b_pid=
 cleanup() {
+  for p in "$a_pid" "$b_pid"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
   for p in "${pids[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
   backend_stop "${BACKEND_PID:-}"
 }
@@ -104,25 +106,29 @@ start_daemon() {
   fi
   env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$1" TUNLION_NAME="$2" \
     "${hook[@]}" \
+    TUNLION_TEST_ASSERT_EXIT_UNLOCKED=1 \
     TUNLION_DIRECT_COOLDOWN_MS=$COOLDOWN_MS \
     TUNLION_TRANSPORTS=direct,relay \
-    "$BIN" up --dir "$3" --server "$SERVER" 2>&1 | python3 -u "$WORK/stamp.py" >>"$4" &
-  pids+=($!)
+    "$BIN" up --dir "$3" --server "$SERVER" > >(python3 -u "$WORK/stamp.py" >>"$4") 2>&1 &
+  case "$2" in boxa) a_pid=$! ;; boxb) b_pid=$! ;; esac
   local i
   for i in $(seq 1 20); do
     [ -S "$1/control.sock" ] && break
     sleep 0.5
   done
-  for p in $(pgrep -f "$BIN up --dir $3" 2>/dev/null); do pids+=("$p"); done
 }
-# Gracefully stop the daemon serving drop dir $1 (SIGTERM, as a restart does).
+# Wait for the child, not for its argv to disappear. A dying thread-group
+# leader can lose its cmdline before the rest of the process has exited.
 stop_daemon() {
-  local p i
-  for p in $(pgrep -f "$BIN up --dir $1" 2>/dev/null); do kill -TERM "$p" 2>/dev/null; done
-  for i in $(seq 1 20); do
-    pgrep -f "$BIN up --dir $1" >/dev/null 2>&1 || return 0
-    sleep 0.5
-  done
+  local p rc=0
+  case "$1" in boxa) p=$a_pid ;; boxb) p=$b_pid ;; esac
+  kill -TERM "$p" 2>/dev/null || true
+  wait "$p" || rc=$?
+  case "$1" in boxa) a_pid= ;; boxb) b_pid= ;; esac
+  if [ "$rc" -ne 143 ]; then
+    echo "FAIL: $1 did not shut down cleanly (exit $rc); work: $WORK"
+    exit 1
+  fi
 }
 # $1 = phase dir: two paired config dirs under it.
 pair_dirs() {
@@ -188,11 +194,11 @@ direct_up() {  # wait (bounded) for a direct link on A's samples file $1
   return 1
 }
 direct_up "$N/linksA.txt"; sleep 8
-stop_daemon "$N/Bdrop"; start_daemon "$N/B" boxb "$N/Bdrop" "$N/upB.log"
+stop_daemon boxb; start_daemon "$N/B" boxb "$N/Bdrop" "$N/upB.log"
 sleep 2; direct_up "$N/linksA.txt"; sleep 8
-stop_daemon "$N/Bdrop"; start_daemon "$N/B" boxb "$N/Bdrop" "$N/upB.log"
+stop_daemon boxb; start_daemon "$N/B" boxb "$N/Bdrop" "$N/upB.log"
 wait "$PN"
-stop_daemon "$N/Adrop"; stop_daemon "$N/Bdrop"
+stop_daemon boxa; stop_daemon boxb
 
 # ============================================================ the flapping path
 say "flapping direct for ${DIE_UNTIL_MS} ms, cooldown ${COOLDOWN_MS} ms; B restarts inside the cooldown"
@@ -211,7 +217,7 @@ T_RESTART=""
 for _ in $(seq 1 120); do
   if grep -q "DIRECT-COOLDOWN peer=.* level=1 " "$WORK/upA.log" 2>/dev/null; then
     sleep 8
-    stop_daemon "$WORK/Bdrop"
+    stop_daemon boxb
     T_RESTART=$(date +%s.%N)
     start_daemon "$DB" boxb "$WORK/Bdrop" "$WORK/upB.log"
     break
@@ -236,8 +242,8 @@ n_strikes=$(grep -cE "direct-flap strike|DIRECT-COOLDOWN" "$N/upA.log" || true)
 n_errs=$(awk '$2 == "err"' "$N/linksA.txt" | wc -l)
 n_last=$(tail -1 "$N/linksA.txt" | cut -d' ' -f2)
 n_drops=$(cat "$N/upA.log" "$N/upB.log" | grep -c '\[test\] direct path drop' || true)
-n_restarts=$(grep -c "tunlion up" "$N/upB.log" || true)
-if [ "$n_strikes" -eq 0 ] && [ "$n_errs" -eq 0 ] && [ "$n_drops" -eq 0 ] && [ "$n_restarts" -ge 3 ] \
+n_restarts=$(grep -c 'tunlion up, [0-9][0-9]* known device' "$N/upB.log" || true)
+if [ "$n_strikes" -eq 0 ] && [ "$n_errs" -eq 0 ] && [ "$n_drops" -eq 0 ] && [ "$n_restarts" -eq 3 ] \
    && printf '%s' "$n_last" | grep -q d; then
   ok "N1 control: without the drop hook, B restarted twice inside the early window: no strike, no cooldown, A back on direct"
 else

@@ -16,12 +16,54 @@ pub(crate) fn devices_json_envelope(rows: Vec<Value>, l3: Value) -> Value {
 }
 
 
-/// The daemon's answering links, as listed: `list-warm` names only links
-/// at the manager's Up verdict (identity proven, heartbeat answering), so
-/// membership in this list is the online answer. No second ping here: one
-/// verdict, read by everyone.
 pub(super) async fn answering_links(warm: Option<Value>) -> Option<Value> {
+    let warm = warm?;
+    let names: Vec<String> = crate::warm_device_names(Some(&warm)).into_iter().collect();
+    let verdicts: Vec<(String, Result<(), String>)> = futures_util::future::join_all(names.into_iter().map(|n| async move {
+        let v = ctl::try_ping_verdict(&n).await.map(|_| ());
+        (n, v)
+    }))
+    .await;
+    Some(split_by_ping(warm, &verdicts))
+}
+
+/// The daemon's answer when it holds no link to a device's DAEMON.
+const NO_DAEMON_LINK: &str = "no warm link";
+
+/// What `list-warm` listed, sorted by what each ping said. Pure.
+///
+/// - The daemon link answered: the device is there.
+/// - `no warm link`: the daemon holds no link to that device's daemon, so the
+///   listed link reaches one of its command processes (the owner's `tunlion
+///   shell` from a laptop). list-warm lists only a link whose peer is present
+///   (`peer_present`), so the device is there.
+/// - Anything else (the daemon link stayed silent, or our daemon did not
+///   reply in time): the device is not shown there. A frozen or powered-off
+///   peer keeps a direct link "alive" until the QUIC idle timeout and the
+///   daemon stamps `lastSeen` for it meanwhile; a fresh stamp must not undo
+///   the failed ping, so the name is listed in `silent`.
+pub(crate) fn split_by_ping(mut warm: Value, verdicts: &[(String, Result<(), String>)]) -> Value {
+    let present = |r: &Result<(), String>| match r {
+        Ok(()) => true,
+        Err(e) => e == NO_DAEMON_LINK,
+    };
+    let here: std::collections::HashSet<&str> =
+        verdicts.iter().filter(|(_, r)| present(r)).map(|(n, _)| n.as_str()).collect();
+    let silent: Vec<&str> = verdicts.iter().filter(|(_, r)| !present(r)).map(|(n, _)| n.as_str()).collect();
+    if let Some(links) = warm.get_mut("links").and_then(Value::as_array_mut) {
+        links.retain(|l| l["name"].as_str().is_some_and(|n| here.contains(n)));
+    }
+    warm["silent"] = json!(silent);
     warm
+}
+
+/// The names [`split_by_ping`] found silent. Empty for a reply without them.
+pub(crate) fn silent_names(warm: Option<&Value>) -> std::collections::HashSet<String> {
+    warm.and_then(|w| w["silent"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str().map(str::to_string))
+        .collect()
 }
 
 /// The rows of `devices --json` (`data.devices`), one per stored device: what
@@ -126,9 +168,11 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
                 "lastSeen": (last_seen > 0).then_some(last_seen),
                 "address": addr,
                 "mesh": mesh,
-                // Live, not remembered: the daemon lists an Up link
-                // to it right now (device_view::presence). lastSeen
-                // above is history, never a verdict.
+                // Live, not remembered: the daemon's link
+                // to it answered a liveness ping just now,
+                // or a link from any process here saw it
+                // within PRESENCE_FRESH_SECS
+                // (device_view::presence).
                 "online": online.get(n).copied().flatten(),
                 // The held link's route: `lan`, `direct` or `relay`
                 // (null with no held link).
@@ -158,16 +202,18 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
         if by_name.contains_key(n.as_str()) {
             continue;
         }
-        let label_of = |d: &DeviceKey| labels.get(d).cloned().unwrap_or_else(|| short_key(d));
-        if let Some(d) = enrolled.iter().find(|d| label_of(d) == n) {
-            let kn = filament_peerloop::petname::key_name(d);
-            row["key"] = json!(hex::encode(d));
-            row["keyName"] = json!(kn);
+        if let Some(d) = enrolled
+            .iter()
+            .find(|d| DeviceRef::resolve(d, &labels).label == n)
+        {
+            let device = DeviceRef::resolve(d, &labels);
+            row["key"] = json!(device.key_hex());
+            row["keyName"] = json!(device.key_name);
             row["membership"] = json!({ "by": "owner" });
-            row["mesh"] = json!(crate::l3::device_host(&kn, mesh_name.as_deref()));
-            row["address"] = json!(filament_overlay::addr_from_pubkey(d).to_string());
-            row["route"] = json!(crate::warm_route_kind(warm, &kn));
-            row["lockdown"] = json!(crate::sibling_lockdown(warm, &kn));
+            row["mesh"] = json!(crate::l3::device_host(&device.key_name, mesh_name.as_deref()));
+            row["address"] = json!(filament_overlay::addr_from_pubkey(&device.key).to_string());
+            row["route"] = json!(crate::warm_route_kind(warm, &device.key_name));
+            row["lockdown"] = json!(crate::sibling_lockdown(warm, &device.key_name));
         }
     }
     arr.extend(key_member_rows(&records, warm, &labels));
@@ -211,6 +257,7 @@ fn key_member_rows(
     labels: &std::collections::HashMap<DeviceKey, String>,
 ) -> Vec<Value> {
     let here = crate::warm_device_names(warm);
+    let silent = silent_names(warm);
     let members: Vec<_> = crate::device_names::key_members_here()
         .into_iter()
         .filter(|m| {
@@ -221,11 +268,15 @@ fn key_member_rows(
     members
         .iter()
         .map(|m| {
-            let label = labels.get(&m.device).cloned().unwrap_or_else(|| short_key(&m.device));
-            let name = filament_peerloop::petname::key_name(&m.device);
-            let online = key_member_online(&name, warm.is_some(), &here);
-            let mut row = key_member_row(m, &name, online, crate::warm_device_route(warm, &name));
-            row["name"] = json!(label);
+            let device = DeviceRef::resolve(&m.device, labels);
+            let online = key_member_online(&device.key_name, warm.is_some(), &here, &silent);
+            let mut row = key_member_row(
+                m,
+                &device.key_name,
+                online,
+                crate::warm_device_route(warm, &device.key_name),
+            );
+            row["name"] = json!(device.label);
             row
         })
         .collect()
@@ -253,6 +304,48 @@ fn name_by_link(warm: Option<&Value>, device: &DeviceKey) -> Option<String> {
 pub(crate) fn short_key(device: &DeviceKey) -> String {
     let h = hex::encode(device);
     format!("key {} {}", &h[..4], &h[4..8])
+}
+
+/// One device as every surface names it: the verified label a person reads,
+/// the short key form, the full key, and the key name that addresses it.
+/// Resolved in one place so no surface formats a raw key itself or falls
+/// back to a key name as a display label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeviceRef {
+    pub key: DeviceKey,
+    pub key_name: String,
+    pub label: String,
+}
+
+impl DeviceRef {
+    pub fn resolve(
+        key: &DeviceKey,
+        labels: &std::collections::HashMap<DeviceKey, String>,
+    ) -> Self {
+        Self {
+            key: *key,
+            key_name: filament_peerloop::petname::key_name(key),
+            label: labels.get(key).cloned().unwrap_or_else(|| short_key(key)),
+        }
+    }
+
+    pub fn key_hex(&self) -> String {
+        hex::encode(self.key)
+    }
+
+    pub fn short_key(&self) -> String {
+        short_key(&self.key)
+    }
+
+    /// The JSON form: `key` is the only field carrying the full key.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "label": self.label,
+            "shortKey": self.short_key(),
+            "key": self.key_hex(),
+            "keyName": self.key_name,
+        })
+    }
 }
 
 /// The name a key member says it has, as it may be shown: the label rule
@@ -359,10 +452,11 @@ pub(crate) fn key_member_online(
     name: &str,
     daemon_answered: bool,
     here: &std::collections::HashSet<String>,
+    silent: &std::collections::HashSet<String>,
 ) -> Option<bool> {
     if here.contains(name) {
         Some(true)
-    } else if daemon_answered {
+    } else if daemon_answered || silent.contains(name) {
         Some(false)
     } else {
         None
@@ -437,7 +531,7 @@ pub(crate) fn tier_word(t: crate::fleet_ui::devices::DeviceTier) -> &'static str
 }
 
 #[cfg(test)]
-mod key_member_tests {
+mod split_by_ping_tests {
     use super::*;
 
     /// A key member's row: named as given (petname or key name), its key and
@@ -459,10 +553,10 @@ mod key_member_tests {
         assert_eq!(r["caps"], json!([]));
         assert_eq!(r["status"], json!("online"));
         let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<_>>();
-        assert_eq!(key_member_online("k", true, &set(&["k"])), Some(true));
-        assert_eq!(key_member_online("k", true, &set(&[])), Some(false));
-        assert_eq!(key_member_online("k", true, &set(&[])), Some(false));
-        assert_eq!(key_member_online("k", false, &set(&[])), None);
+        assert_eq!(key_member_online("k", true, &set(&["k"]), &set(&[])), Some(true));
+        assert_eq!(key_member_online("k", true, &set(&[]), &set(&[])), Some(false));
+        assert_eq!(key_member_online("k", true, &set(&[]), &set(&["k"])), Some(false));
+        assert_eq!(key_member_online("k", false, &set(&[]), &set(&[])), None);
     }
 
     /// Temporary key members are counted per group, not listed one by one:
@@ -489,6 +583,61 @@ mod key_member_tests {
         assert_eq!(rows.iter().filter(|r| r["ephemeral"] == json!(true)).count(), 6);
     }
 
+    fn warm(names: &[&str]) -> Value {
+        json!({ "ok": true, "links": names.iter().map(|n| json!({ "name": n, "warm": true })).collect::<Vec<_>>() })
+    }
+
+    fn kept(v: &Value) -> Vec<String> {
+        crate::warm_device_names(Some(v)).into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// An answered ping keeps the link; a link to a device's command process
+    /// (the daemon holds no link to its daemon: "no warm link") is kept too,
+    /// since list-warm lists only a present peer.
+    #[test]
+    fn answered_and_command_process_links_are_kept() {
+        let v = split_by_ping(
+            warm(&["studio", "mac"]),
+            &[("studio".into(), Ok(())), ("mac".into(), Err("no warm link".into()))],
+        );
+        assert_eq!(kept(&v), vec!["mac".to_string(), "studio".to_string()]);
+        assert!(silent_names(Some(&v)).is_empty());
+    }
+
+    /// The daemon link stayed silent (a frozen peer), or our daemon gave no
+    /// reply: the link is dropped and the name is reported silent, so a fresh
+    /// stamp cannot bring it back (device_view::presence).
+    #[test]
+    fn a_silent_link_is_dropped_and_named() {
+        let v = split_by_ping(
+            warm(&["frozen", "late", "ok"]),
+            &[
+                ("frozen".into(), Err("warm link did not answer".into())),
+                ("late".into(), Err("no reply".into())),
+                ("ok".into(), Ok(())),
+            ],
+        );
+        assert_eq!(kept(&v), vec!["ok".to_string()]);
+        let silent = silent_names(Some(&v));
+        assert!(silent.contains("frozen") && silent.contains("late") && silent.len() == 2);
+    }
+
+    /// The review case, end to end through both steps: the daemon holds a
+    /// link, its ping failed, and the device was stamped a second ago. Offline.
+    #[test]
+    fn daemon_link_present_ping_failed_fresh_stamp_is_offline() {
+        let now = 1_800_000_000;
+        let v = split_by_ping(warm(&["mac"]), &[("mac".into(), Err("warm link did not answer".into()))]);
+        let here = crate::warm_device_names(Some(&v));
+        let silent = silent_names(Some(&v));
+        assert_eq!(crate::device_view::presence(Some(&here), &silent, "mac", now - 1, now), Some(false));
+    }
+
+    #[test]
+    fn no_reply_at_all_names_nothing_silent() {
+        assert!(silent_names(None).is_empty());
+        assert!(silent_names(Some(&json!({ "ok": true, "links": [] }))).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -572,5 +721,36 @@ mod key_member_label_tests {
         // A name the link proved (its certificate's) comes first.
         let proved = json!({"links": [{"name": "lab", "key": hex::encode(a), "said": "other"}]});
         assert_eq!(name_by_link(Some(&proved), &a).as_deref(), Some("lab"));
+    }
+
+    /// The resolver is the one place a display label is chosen: a resolved
+    /// label, else the short key form, never the key name itself. The JSON
+    /// form carries the full key only in its `key` field.
+    #[test]
+    fn device_ref_resolves_one_label_and_never_a_key_name() {
+        let a = key([1, 2, 3, 4]);
+        let bare = DeviceRef::resolve(&a, &std::collections::HashMap::new());
+        assert_eq!(bare.label, short_key(&a));
+        assert_ne!(bare.label, bare.key_name);
+        assert_eq!(bare.key_name, filament_peerloop::petname::key_name(&a));
+
+        let mut labels = std::collections::HashMap::new();
+        labels.insert(a, "runner".to_string());
+        let named = DeviceRef::resolve(&a, &labels);
+        assert_eq!(named.label, "runner");
+        assert_eq!(named.short_key(), short_key(&a));
+
+        let json = named.to_json();
+        assert_eq!(json["label"], "runner");
+        assert_eq!(json["shortKey"], short_key(&a));
+        assert_eq!(json["key"], hex::encode(a));
+        assert_eq!(json["keyName"], filament_peerloop::petname::key_name(&a));
+        for field in ["label", "shortKey"] {
+            let text = json[field].as_str().expect("string field");
+            assert!(
+                !filament_peerloop::petname::is_key_name(text),
+                "{field} must never be a key name: {text}"
+            );
+        }
     }
 }

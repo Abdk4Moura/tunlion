@@ -280,6 +280,26 @@ fn own_instance_lock_held(dev: u64, ino: u64) -> bool {
     OWN_INSTANCE_LOCKS.lock().map(|v| v.contains(&(dev, ino))).unwrap_or(false)
 }
 
+/// Test-only invariant for the graceful-exit path: when the gate arms it,
+/// no instance lock this process took may still be recorded held at exit.
+/// Holds are released by `InstanceLock`'s drop, which `process::exit`
+/// skips, so a caller that exits directly would trip this.
+#[cfg(all(feature = "test-hooks", any(target_os = "linux", target_os = "android")))]
+pub(crate) fn assert_no_instance_lock_at_exit() {
+    if std::env::var("TUNLION_TEST_ASSERT_EXIT_UNLOCKED").as_deref() == Ok("1") {
+        assert!(
+            OWN_INSTANCE_LOCKS.lock().unwrap().is_empty(),
+            "graceful exit reached with an instance lock still held"
+        );
+    }
+}
+
+#[cfg(not(all(
+    feature = "test-hooks",
+    any(target_os = "linux", target_os = "android")
+)))]
+pub(crate) fn assert_no_instance_lock_at_exit() {}
+
 /// The holder of the lock on inode (`major`:`minor`, `ino`) in the text of
 /// /proc/locks, whose lines read
 /// `1: FLOCK  ADVISORY  WRITE 1234 08:02:131087 0 EOF`
@@ -454,4 +474,3 @@ impl InstanceLock {
         std::fs::read_to_string(path).ok()?.trim().parse().ok()
     }
 }
-

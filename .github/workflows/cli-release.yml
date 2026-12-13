@@ -277,12 +277,12 @@ jobs:
           } > release-notes.md
           echo "--- full body ---"
           cat release-notes.md
-      # Test the version, not the tag: "cli-v" itself contains a hyphen, so
-      # contains(github.ref_name, '-') would mark every release a prerelease.
+      # scripts/release-channel.sh owns the rule (the version is tested, not
+      # the tag: "cli-v" itself contains a hyphen).
       - name: Prerelease?
         id: pre
         run: |
-          if [[ "${GITHUB_REF_NAME#cli-v}" == *-* ]]; then
+          if [ "$(bash scripts/release-channel.sh "$GITHUB_REF_NAME")" = prerelease ]; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
           else
             echo "prerelease=false" >> "$GITHUB_OUTPUT"

@@ -191,12 +191,12 @@ jobs:
           version="${TAG#cli-v}"
           # Set the package version to the release version (source keeps 0.0.0).
           npm version "$version" --no-git-tag-version --allow-same-version
-          # A hyphenated version (0.9.5-beta.1) is a prerelease, the same rule
-          # cli-release.yml uses to mark the GitHub release. It goes to the
-          # 'beta' dist-tag (npm i tunlion@beta) and never moves 'latest'.
-          case "$version" in
-            *-*) dist_tag=beta ;;
-            *)   dist_tag=latest ;;
+          # scripts/release-channel.sh owns the prerelease rule. A
+          # prerelease goes to the 'beta' dist-tag (npm i tunlion@beta) and
+          # never moves 'latest'.
+          case "$(bash scripts/release-channel.sh "$TAG")" in
+            prerelease) dist_tag=beta ;;
+            stable)   dist_tag=latest ;;
           esac
           echo "publishing tunlion $version with dist-tag $dist_tag"
           # Trusted Publishing: npm authenticates via the OIDC id-token — no

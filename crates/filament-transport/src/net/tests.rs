@@ -229,6 +229,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
     let (_l3_in_tx, l3_in_rx) = mpsc::channel(1);
     let transport: Arc<dyn Transport> = Arc::new(DataChannelTransport {
         heartbeat: None,
+        pc: std::sync::Weak::new(),
         raw,
         source,
         drained: Arc::new(Notify::new()),

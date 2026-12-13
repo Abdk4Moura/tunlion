@@ -11,6 +11,8 @@
 name: Touch ID helper
 
 on:
+  schedule:
+    - cron: '37 */2 * * *'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -35,7 +37,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: touchid-helper-${{ github.ref }}
+  group: touchid-helper-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 jobs:

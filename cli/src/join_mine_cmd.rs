@@ -39,10 +39,20 @@ pub(crate) fn prompt_title(dev: &DeviceKey) -> String {
     title_from(dev, crate::access_target::petname_of(dev).as_deref())
 }
 
-/// [`prompt_title`] from the name already looked up. Pure.
-pub(crate) fn title_from(_dev: &DeviceKey, name: Option<&str>) -> String {
+/// [`prompt_title`] from the name already looked up. Pure. A name the
+/// prompt cleaning changed (a '?' where a look-alike or invisible
+/// character was) shows the short key beside it, so the person can
+/// recognise the actual device behind the cleaned spelling.
+pub(crate) fn title_from(dev: &DeviceKey, name: Option<&str>) -> String {
     match name.map(crate::access_target::prompt_name).filter(|n| !n.is_empty()) {
-        Some(n) => format!("Make \"{n}\" one of your devices"),
+        Some(n) => {
+            let changed = name.is_some_and(|orig| orig != n);
+            if changed {
+                format!("Make \"{n}\" ({}) one of your devices", join_mine::short(dev))
+            } else {
+                format!("Make \"{n}\" one of your devices")
+            }
+        }
         None => "Make the new device one of your devices".to_string(),
     }
 }
@@ -345,16 +355,19 @@ mod tests {
             let n = crate::access_target::prompt_name(name);
             format!("{n}")
         };
-        // Quotes, zero-width and byte-order characters are gone.
-        assert_eq!(t("work-mac\" (key 1a2b3c4d), re-adding \"work-mac"), "work-mac' (key 1a2b3c4d), re-adding 'work-mac");
-        assert_eq!(t("wor\u{200b}k\u{feff}-mac\u{2060}"), "work-mac");
-        assert_eq!(t("a\u{201c}b\u{201d}"), "a'b'");
-        // The title names it in words, never key digits; the name cannot add words.
+        // Quotes, zero-width and byte-order characters are the visible mark.
+        assert_eq!(t("work-mac\" (key 1a2b3c4d), re-adding \"work-mac"), "work-mac? (key 1a2b3c4d), re-adding ?work-mac");
+        assert_eq!(t("wor\u{200b}k\u{feff}-mac\u{2060}"), "wor?k?-mac?");
+        assert_eq!(t("a\u{201c}b\u{201d}"), "a?b?");
+        // The title names it in words; a name the cleaning changed also
+        // shows the short key beside it. The name cannot add words.
         let title = title_from(&dev, None);
         assert_eq!(title, "Make the new device one of your devices");
         let named = title_from(&dev, Some("work-mac\" (key 1a2b3c4d), re-adding \"work-mac"));
         assert_eq!(named.matches('"').count(), 2, "only the label's own quotes: {named}");
-        assert!(named.starts_with("Make \"work-mac' ") && named.ends_with("\" one of your devices"), "{named}");
+        assert!(named.starts_with("Make \"work-mac? ") && named.contains(&format!("({})", join_mine::short(&dev))) && named.ends_with(") one of your devices"), "{named}");
+        let plain = title_from(&dev, Some("work-mac"));
+        assert_eq!(plain, "Make \"work-mac\" one of your devices", "unchanged names show no key: {plain}");
         let k = join_mine::short(&dev);
         assert!(!title.contains(&k[..4]), "{title}");
         // The detail names it in words, then the key the device shows.

@@ -9,6 +9,8 @@
 name: Security key helper
 
 on:
+  schedule:
+    - cron: '31 */2 * * *'
   pull_request:
     paths:
       - "cli/fido-helper/**"
@@ -25,7 +27,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: fido-helper-${{ github.ref }}
+  group: fido-helper-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 jobs:

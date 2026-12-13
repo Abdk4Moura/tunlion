@@ -109,7 +109,7 @@ pub async fn proxy_cmd(
     server: &str,
     bind: &str,
     port: u16,
-    http_port: u16,
+    http_port: Option<u16>,
     relay: bool,
     allow_remote: bool,
 ) -> Result<()> {
@@ -142,6 +142,10 @@ pub async fn proxy_cmd(
             );
         }
     };
+    // Report (and record) the port actually bound: `--port 0` picks an
+    // ephemeral port, and saying (or recording) 0 would send every reader
+    // to a port nothing serves.
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
     // `status`, `addr` and `expose` read this to say where the proxy is and how
     // to use it; daemon.log was the only place that said so.
     crate::proxy_state::record(bind, port);
@@ -177,7 +181,7 @@ pub async fn proxy_serve(
     listener: TcpListener,
     bind: &str,
     port: u16,
-    http_port: u16,
+    http_port: Option<u16>,
     relay: bool,
     token: Arc<str>,
 ) -> Result<()> {
@@ -199,20 +203,26 @@ pub async fn proxy_serve(
     // when the warm daemon path misses), mirroring `forward`'s cold manager.
     let cold: Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<Arc<Mux>>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    // HTTP CONNECT proxy + PAC file endpoint (optional).
-    if http_port > 0 {
-        let http_listener = match TcpListener::bind((bind, http_port)).await {
+    // HTTP CONNECT proxy + PAC file endpoint (optional). `--http-port 0`
+    // binds an ephemeral port; the banner and PAC name the port actually
+    // bound, never the requested 0.
+    if let Some(requested) = http_port {
+        let http_listener = match TcpListener::bind((bind, requested)).await {
             Ok(l) => l,
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 bail!(
-                    "tunlion: {bind}:{http_port} is already in use; pick another with --http-port"
+                    "tunlion: {bind}:{requested} is already in use; pick another with --http-port"
                 );
             }
             Err(e) => {
                 return Err(anyhow::Error::new(e)
-                    .context(format!("tunlion: failed to bind {bind}:{http_port}")));
+                    .context(format!("tunlion: failed to bind {bind}:{requested}")));
             }
         };
+        let http_port = http_listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(requested);
         crate::ui::say(&format!(
             "tunlion: HTTP CONNECT proxy on {bind}:{http_port}"
         ));

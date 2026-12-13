@@ -51,10 +51,10 @@ jobs:
           # using it. (Releases are owner-created, but validate regardless.)
           echo "$TAG" | grep -qE '^cli-v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$' \
             || { echo "::error::unexpected tag format: '$TAG'"; exit 1; }
-          # A hyphenated version (cli-v0.9.5-beta.1) is a prerelease, the same
-          # rule cli-release.yml uses. winget carries stable releases only, so
-          # a prerelease opens no winget-pkgs PR and does not touch Homebrew.
-          if [[ "${TAG#cli-v}" == *-* ]]; then
+          # scripts/release-channel.sh owns the prerelease rule. winget
+          # carries stable releases only, so a prerelease opens no
+          # winget-pkgs PR and does not touch Homebrew.
+          if [ "$(bash scripts/release-channel.sh "$TAG")" = prerelease ]; then
             echo "::notice title=prerelease not submitted::$TAG is a prerelease; winget and Homebrew carry stable releases only."
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
           else

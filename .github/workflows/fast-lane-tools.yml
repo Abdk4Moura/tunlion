@@ -5,6 +5,15 @@ name: Fast lane tools
 # syntax check of the warm-pool scripts. Not a required check; the pool itself
 # runs on leases (docs/fast-test-loop.md).
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/fast_lane_plan.py'
+      - 'scripts/test_fast_lane_plan.py'
+      - 'scripts/test_warm_pool.py'
+      - 'scripts/ci_changes.py'
+      - 'scripts/warm-pool/**'
+      - '.github/workflows/fast-lane-tools.yml'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -20,7 +29,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 jobs:
