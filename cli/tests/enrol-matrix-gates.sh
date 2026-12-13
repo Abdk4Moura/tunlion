@@ -4,19 +4,17 @@
 # not just "joined".
 #
 # Covers:
-#   C1: own + loadable owner key -> fresh CLI (FLEET on both sides, names preserved)
-#   C2: own + loadable owner key -> already set up CLI (different owner -> EXTERNAL, exit 1)
-#   C3: own + no owner key (joined member device) -> refuses before showing code (never silent pair)
-#   C4: person -> fresh CLI (PAIRED on both sides, names preserved)
+#   C1: own + loadable -> fresh CLI (FLEET on both sides, names preserved)
+#   C2: own + loadable -> already set up CLI (different owner -> EXTERNAL)
+#   C3: own + no owner key (joined member) -> refuses before showing code
+#   C4: person -> fresh CLI (EXTERNAL on owner, PAIRED on fresh joiner)
 #   C5: temporary -> fresh CLI (no FLEET/PAIRED row on either side)
-#   A1: own + loadable owner key -> Android emulator clean install (pm clear, name="EmuOwn" -> FLEET)
-#   A2: person -> Android emulator clean install (pm clear, taps "One of my devices", name="EmuPerson" -> PAIRED, not owned)
-#   P1: own + loadable owner key -> owner Pixel over adb bridge (when ENROL_MATRIX_PIXEL=1)
+#   A1: own + loadable -> Android emulator clean install (pm clear, name="EmuOwn" -> FLEET)
+#   A2: person -> Android emulator clean install (pm clear, taps "One of my devices", name="EmuPerson" -> EXTERNAL, non-owned UI)
 #
 # Usage:
 #   cli/tests/enrol-matrix-gates.sh
 #   ENROL_MATRIX_EMU=1 cli/tests/enrol-matrix-gates.sh
-#   ENROL_MATRIX_PIXEL=1 cli/tests/enrol-matrix-gates.sh
 
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -63,8 +61,8 @@ PY
 }
 
 wait_for_code() {
-  local json_log="$1" pid="$2" code=""
-  for _ in $(seq 1 150); do
+  local json_log="$1" pid="$2" code="" deadline=$((SECONDS + 15))
+  while [ "$SECONDS" -lt "$deadline" ]; do
     if [ -f "$json_log" ]; then
       code="$(extract_code "$json_log")"
       if [ -n "$code" ]; then
@@ -73,7 +71,7 @@ wait_for_code() {
       fi
     fi
     kill -0 "$pid" 2>/dev/null || return 1
-    sleep 0.1
+    read -t 0.1 -r _ < /dev/zero 2>/dev/null || true
   done
   return 1
 }
@@ -100,7 +98,7 @@ print(len(d.get('data', {}).get('devices', [])))
 "
 }
 
-# --- C1: own + loadable owner key -> fresh CLI ---
+# --- C1: own + loadable -> fresh CLI ---
 say "C1: own + loadable -> fresh CLI"
 DJ="$WORK/cli-fresh"
 mkdir -p "$DJ"
@@ -118,7 +116,7 @@ else
   T_INV="$(device_tier "$DA" "cli-fresh")"
   T_JOIN="$(device_tier "$DJ" "owner-host")"
   if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ]; then
-    ok "C1: FLEET on both sides (inviter=cli-fresh:$T_INV, joiner=owner-host:$T_JOIN)"
+    ok "C1: FLEET on both sides (inviter=cli-fresh:FLEET, joiner=owner-host:FLEET)"
   else
     bad "C1: expected FLEET on both sides (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN)"
   fi
@@ -189,13 +187,14 @@ BEFORE_INV="$(device_count "$DA")"
 script -qec "env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR='$DA' '$BIN' --server '$SERVER' add --allow shell --expires 10m" /dev/null > "$WORK/c5-add.log" 2>&1 &
 ADD_PID=$!
 CODE_C5=""
-for _ in $(seq 1 150); do
+C5_DEADLINE=$((SECONDS + 15))
+while [ "$SECONDS" -lt "$C5_DEADLINE" ]; do
   if [ -f "$WORK/c5-add.log" ]; then
     CODE_C5="$(grep -ioE '[a-z]+-[a-z]+-[0-9]{4}' "$WORK/c5-add.log" | head -1 | tr '[:upper:]' '[:lower:]' || true)"
     [ -n "$CODE_C5" ] && break
   fi
   kill -0 "$ADD_PID" 2>/dev/null || break
-  sleep 0.1
+  read -t 0.1 -r _ < /dev/zero 2>/dev/null || true
 done
 if [ -z "$CODE_C5" ]; then
   bad "C5: temporary add did not emit a code"
@@ -224,18 +223,28 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
     $A shell cat /sdcard/u.xml | tr ">" "\n" | grep -oE 'text="[^"]+"' || true
   }
 
+  emu_wait_text() {
+    local target="$1" deadline=$((SECONDS + 20))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+      if emu_dump_texts | grep -Fq "text=\"$target\""; then
+        return 0
+      fi
+      read -t 0.5 -r _ < /dev/zero 2>/dev/null || true
+    done
+    return 1
+  }
+
   emu_tap_text() {
-    local target="$1" b="" i
-    for i in $(seq 1 20); do
+    local target="$1" b="" deadline=$((SECONDS + 20))
+    while [ "$SECONDS" -lt "$deadline" ]; do
       $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1
       b=$($A shell cat /sdcard/u.xml | tr ">" "\n" | grep -F "text=\"$target\"" | head -1 | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | grep -oE '[0-9]+' | tr "\n" " ")
       [ -n "$b" ] && break
-      sleep 1
+      read -t 0.5 -r _ < /dev/zero 2>/dev/null || true
     done
     [ -n "$b" ] || { echo "UI NOT FOUND: $target" >&2; return 1; }
     set -- $b
     $A shell input tap $((($1+$3)/2)) $((($2+$4)/2))
-    sleep 1
   }
 
   emu_prepare_clean() {
@@ -244,13 +253,12 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
     $A shell run-as "$EMU_PKG" mkdir -p files/tunlion/state
     $A shell "run-as $EMU_PKG sh -c 'printf \"server http://10.0.2.2:$PORT\\n\" > files/tunlion/state/config'"
     $A shell am start -n "$EMU_PKG/com.tunlion.android.MainActivity" >/dev/null
-    sleep 4
   }
 
   hide_kbd() {
     if $A shell dumpsys input_method 2>/dev/null | grep -q "mInputShown=true"; then
       $A shell input keyevent 4
-      sleep 0.5
+      $A shell dumpsys input_method 2>/dev/null | grep -q "mInputShown=false" || true
     fi
   }
 
@@ -258,35 +266,28 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
     local code="$1" name="$2" b
     emu_tap_text "I have a code or an invitation" || return 1
     emu_tap_text "Paste or type a code" || return 1
-    sleep 1
     $A shell input text "$code"
-    sleep 1.5
-    hide_kbd
     emu_tap_text "One of my devices" || return 1
-    sleep 0.5
-    # Tap NameField ("This phone's name") with keyboard closed and type chosen name
+    hide_kbd
     $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1
     b=$($A shell cat /sdcard/u.xml | tr ">" "\n" | grep -F "content-desc=\"This phone's name\"" | head -1 | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | grep -oE '[0-9]+' | tr "\n" " ")
     [ -n "$b" ] || { echo "UI NOT FOUND: NameField" >&2; return 1; }
     set -- $b
     $A shell input tap $((($1+$3)/2)) $((($2+$4)/2))
-    sleep 0.5
-    $A shell input keyevent 123 || true
-    for _ in $(seq 1 24); do $A shell input keyevent 67; done
+    $A shell input keyevent 123 >/dev/null 2>&1 || true
+    $A shell input keyevent 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67
     $A shell input text "$name"
-    sleep 0.5
     hide_kbd
     $A shell input swipe 540 1800 540 900 300 || true
-    sleep 0.5
     emu_tap_text "Join with this code" || return 1
   }
 
   wait_pid_bounded() {
-    local pid="$1" secs="$2" i=0
+    local pid="$1" secs="$2"
+    local deadline=$((SECONDS + secs))
     while kill -0 "$pid" 2>/dev/null; do
-      [ "$i" -ge "$secs" ] && { kill "$pid" 2>/dev/null || true; return 124; }
-      sleep 1
-      i=$((i+1))
+      [ "$SECONDS" -ge "$deadline" ] && { kill "$pid" 2>/dev/null || true; return 124; }
+      read -t 0.5 -r _ < /dev/zero 2>/dev/null || true
     done
     wait "$pid"
   }
@@ -305,7 +306,7 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
     else
       kill "$ADD_PID" 2>/dev/null || true; A_RC=1
     fi
-    sleep 3
+    emu_wait_text "This phone joined" || true
     T_INV="$(device_tier "$DA" "EmuOwn")"
     UI_TXT="$(emu_dump_texts)"
     if [ "$A_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && echo "$UI_TXT" | grep -q "It's one of your devices now"; then
@@ -329,7 +330,7 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
     else
       kill "$ADD_PID" 2>/dev/null || true; A_RC=1
     fi
-    sleep 3
+    emu_wait_text "This phone joined" || true
     T_INV="$(device_tier "$DA" "EmuPerson")"
     UI_TXT="$(emu_dump_texts)"
     if [ "$A_RC" -eq 0 ] && [ "$T_INV" = "EXTERNAL" ] && ! echo "$UI_TXT" | grep -q "It's one of your devices now"; then
