@@ -169,11 +169,48 @@ impl RecvIdentity for SlowIdentity {
     }
 }
 
+/// A one-shot release gate for the slow-store fake: the promotion blocks
+/// until the test releases it, bounded so a test that never reaches the
+/// promotion (or fails an assertion before releasing) cannot strand the
+/// lane worker forever — the wait times out and the promotion errors.
+struct TestGate {
+    released: Mutex<bool>,
+    cond: std::sync::Condvar,
+}
+
+impl TestGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            released: Mutex::new(false),
+            cond: std::sync::Condvar::new(),
+        })
+    }
+
+    fn wait(&self) -> anyhow::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("test gate: promotion never released within bound");
+            }
+            let (guard, _) = self.cond.wait_timeout(released, remaining).unwrap();
+            released = guard;
+        }
+        Ok(())
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.cond.notify_all();
+    }
+}
+
 /// A store whose promotion write blocks until the test releases it,
 /// like an fsync stall under load.
 struct SlowStore {
     promoted: Arc<AtomicUsize>,
-    gate: Arc<std::sync::Barrier>,
+    gate: Arc<TestGate>,
 }
 
 #[async_trait::async_trait]
@@ -222,7 +259,7 @@ impl RecvStore for SlowStore {
         _: &DeviceCert,
         _: u8,
     ) -> anyhow::Result<()> {
-        self.gate.wait();
+        self.gate.wait()?;
         self.promoted.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -261,7 +298,7 @@ async fn a_slow_store_check_never_holds_the_announce_caller() {
         cleared: cleared.clone(),
     });
     let promoted = Arc::new(AtomicUsize::new(0));
-    let gate = Arc::new(std::sync::Barrier::new(2));
+    let gate = TestGate::new();
     let store: Arc<dyn RecvStore> = Arc::new(SlowStore {
         promoted: promoted.clone(),
         gate: gate.clone(),
@@ -308,7 +345,7 @@ async fn a_slow_store_check_never_holds_the_announce_caller() {
     let exceeded = budget.finish();
     assert!(exceeded.is_none(), "queueing tripped the loop budget: {exceeded:?}");
     assert!(queued_in < std::time::Duration::from_millis(500), "queueing took {queued_in:?}");
-    gate.wait();
+    gate.release();
 
     let done = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
