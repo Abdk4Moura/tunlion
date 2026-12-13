@@ -659,7 +659,7 @@ fn the_loop_drops_an_overflowed_peer_and_watches_the_lane() {
     let text = super::source::production();
     let at = text.find("for pid in held.take_overflowed() {").expect("overflow handled");
     let body = &text[at..at + 600];
-    assert!(body.contains("conn.drop_link(&pid);") && body.contains("dropping the link to"), "{body}");
+    assert!(body.contains("conn.drop_link(&pid, crate::conn::DropReason::WedgedLink);") && body.contains("dropping the link to"), "{body}");
     assert!(text.contains("lane_watch.observe(read_lane.running_for(), held.len())"));
     assert!(text.contains("\"read_lane\": held_reads::lane_health("));
 }

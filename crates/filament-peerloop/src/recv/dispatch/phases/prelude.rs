@@ -286,7 +286,11 @@ impl RecvLoop<'_> {
                     && !l2::mux::warm_exec_live()
                     && !read_losses.backing_off(Instant::now())
                 {
-                    Duration::from_secs(2)
+                    if conn.links.values().any(|link| link.transport.is_some()) {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_secs(2)
+                    }
                 } else {
                     Duration::from_millis(100)
                 },
@@ -359,7 +363,7 @@ impl RecvLoop<'_> {
                         held_reads::PEER_HELD_MAX,
                         held_reads::PEER_HELD_BYTES / (1024 * 1024)
                     ));
-                    conn.drop_link(&pid);
+                    conn.drop_link(&pid, crate::conn::DropReason::WedgedLink);
                 }
                 ev
             }

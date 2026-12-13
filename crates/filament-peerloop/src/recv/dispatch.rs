@@ -1705,6 +1705,8 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_verified,
             #[cfg(feature = "mesh")]
+            l3_bound: HashMap::new(),
+            #[cfg(feature = "mesh")]
             l3_status,
             l3_status_json,
             #[cfg(feature = "mesh")]

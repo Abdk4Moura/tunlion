@@ -19,7 +19,6 @@
 
 use crate::conn::{warm_link_for, Conn};
 use crate::control;
-use crate::link_manager::peer_present;
 use filament_transport::net;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -478,19 +477,18 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
     for (pid, link) in conn.links.iter() {
         let entry = (|| {
             let key = crate::access_gate::peer_device_key(link);
-            let name = listed_link_name(link.verified_name.as_deref(), link.trusted, key.as_ref())?;
+            let name = listed_link_name(
+                link.verified_name.as_deref(),
+                link.trusted,
+                key.as_ref(),
+            )?;
             let transport = link.transport.as_ref()?;
             // `devices` renders "online" from this list, so a link is listed
-            // only while its peer is demonstrably there (peer_present): a relay
-            // link to a stopped or wiped peer stays `is_alive()` and kept being
-            // shown "online, last seen just now".
-            if !peer_present(
-                    transport.is_alive(),
-                    link.direct,
-                    transport.heard_ms(),
-                    transport.idle_ms(),
-                )
-            {
+            // only at the manager's Up verdict: identity proven and the
+            // heartbeat answering on this generation. An open transport
+            // alone proves nothing.
+            let verdict = conn.link_liveness(pid);
+            if !matches!(verdict, crate::link_manager::liveness::Liveness::Up { .. }) {
                 return None;
             }
             Some(json!({
@@ -498,7 +496,8 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 "warm": true,
                 "direct": link.direct,
                 "remote_addr": transport.remote_addr().map(|a| a.to_string()),
-                "rtt_ms": transport.rtt_ms(),
+                "state": "up",
+                "rtt_ms": verdict.rtt_ms(),
                 "verified": &name,
                 // The device key the link authenticated (64 hex), or null.
                 "key": key.map(hex::encode),
@@ -554,13 +553,23 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
     });
 }
 
-/// The name `list-warm` lists a link under: the petname a trusted link
-/// proved; else, for a link that proved no name, the key name of the device
+/// The name `list-warm` lists a link under: the petname a link PROVED,
+/// whether by pair proof (`trusted`, which may hold no device key) or by
+/// any other proof bound to an authenticated device key (a verified fleet
+/// hello, enrolment, a proven certificate): never gated on a pair secret
+/// alone. Else, for a link that proved no name, the key name of the device
 /// key it authenticated (a key-joined device met on an access channel). A
-/// link with neither is not listed. Pure.
-pub fn listed_link_name(verified: Option<&str>, trusted: bool, key: Option<&[u8; 32]>) -> Option<String> {
+/// name the peer merely claims for itself never lists: `verified` is set
+/// only by a proof for this peer key, and `key` only by an authenticated
+/// one. A link with neither is not listed. Pure.
+pub fn listed_link_name(
+    verified: Option<&str>,
+    trusted: bool,
+    key: Option<&[u8; 32]>,
+) -> Option<String> {
     match (verified, key) {
         (Some(n), _) if trusted => Some(n.to_string()),
+        (Some(n), Some(_)) => Some(n.to_string()),
         (None, Some(k)) => Some(crate::petname::key_name(k)),
         _ => None,
     }
@@ -1548,8 +1557,22 @@ mod listed_name_tests {
         assert_eq!(listed_link_name(Some("studio"), true, Some(&k)).as_deref(), Some("studio"));
         assert_eq!(listed_link_name(None, false, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
         assert_eq!(listed_link_name(None, true, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
-        // An untrusted link with a name and no key, or nothing at all: not listed.
+        // A proved name with an authenticated key lists under it (below);
+        // a name with neither pair trust nor an authenticated key, and a
+        // link with no proof at all, are not listed.
         assert_eq!(listed_link_name(Some("studio"), false, None), None);
+        assert_eq!(listed_link_name(None, false, None), None);
+    }
+
+    /// A fleet sibling holds no pair secret with this device, so its link is
+    /// never `trusted`; its verified hello resolved the name from the
+    /// proven certificate key, and it lists under that name. A link whose
+    /// peer merely claims a fleet name proved nothing: no verified name
+    /// and no authenticated key, so it is not listed under the claim.
+    #[test]
+    fn a_verified_fleet_sibling_lists_under_its_proved_name() {
+        let k = [0xcd; 32];
+        assert_eq!(listed_link_name(Some("build"), false, Some(&k)).as_deref(), Some("build"));
         assert_eq!(listed_link_name(None, false, None), None);
     }
 

@@ -213,6 +213,10 @@ pub(super) struct MeshState {
     pub(super) l3_seen: HashMap<String, Announce>,
     #[cfg(feature = "mesh")]
     pub(super) l3_verified: HashMap<String, [u8; 32]>,
+    /// The transport generation each verified peer's routes are bound to.
+    /// A new Up generation rebinds; cleanup for any other generation is inert.
+    #[cfg(feature = "mesh")]
+    pub(super) l3_bound: HashMap<String, u64>,
     #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
     pub(super) l3_status_json: Value,
@@ -317,6 +321,22 @@ impl RecvLoop<'_> {
     pub(super) async fn pass(&mut self) -> Result<Step> {
         self.prelude().await?;
         let (woke, from_ready, ready_view) = self.wait().await?;
+        // The verdict is produced before answering requests, even if the
+        // control socket is busy and no application messages arrive. A
+        // redial intent acts at once (revalidated there), not at the next
+        // warm-hold scan.
+        let intents = self.conn.observe_heartbeats();
+        for intent in &intents {
+            if self.conn.heartbeat_redial_is_current(intent) {
+                self.log.debug(&format!(
+                    "heartbeat: link {} needs a redial",
+                    intent.pid()
+                ));
+            }
+        }
+        for intent in intents {
+            self.conn.act_on_redial(&intent).await;
+        }
         let ev = match woke {
             Woke::Ctl(req) => {
                 self.ctl_request(req).await;
@@ -358,7 +378,7 @@ impl RecvLoop<'_> {
         self.devices_scan();
         self.reap();
         self.direct_fallback().await?;
-        self.l3_tick();
+        self.l3_tick().await;
         self.expose_reload().await;
         self.state_ping();
         self.owner_ask_push().await;

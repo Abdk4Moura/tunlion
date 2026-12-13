@@ -1,5 +1,6 @@
 use super::Conn;
 use crate::host::Tone;
+use crate::link_manager::liveness::Liveness;
 use crate::sim_rt::{SimHashMap, SimHashSet};
 use filament_transport::clock::Instant;
 use filament_transport::net::Ev;
@@ -27,12 +28,6 @@ use std::time::Duration;
 /// `Conn::digest_link_active` is the decision: direct -> transport liveness;
 /// relay/DataChannel -> peer-originated `heard_ms`; anything else -> idle.
 pub(super) const DIGEST_ABSENT_IDLE_GRACE: Duration = Duration::from_secs(30);
-
-/// "Moving enough to call the peer present" for digest retirement, in ms, for a
-/// relay/DataChannel transport that does not track peer-originated traffic.
-/// Direct QUIC does NOT use this clock (its liveness is transport-bounded); see
-/// `Conn::digest_link_active`.
-pub(super) const DIGEST_ACTIVE_MS: u64 = 3_000;
 
 /// Which signaling surface owns a link, and therefore which digest may judge
 /// its absence. A channel-introduced link is room-independent: only
@@ -397,23 +392,17 @@ impl Conn {
         gone
     }
 
-    /// Idle bound (ms) for discharging a deferred leave whose transport is
-    /// alive but silent: an ICE restart's gathering can stall frames well
-    /// past the 3s flowing threshold (C9 evidence: ~11s+ of alloc retries),
-    /// so the backstop sits at a restart budget, not a flow tick. A dead
-    /// transport discharges at once regardless of this bound.
-    const DEFERRED_REAP_IDLE_MS: u64 = 30_000;
-
     /// #28: re-check every deferred peer-left. Called on every main-loop tick
     /// (idempotent, cheap). A deferred sid is discharged when its transport
-    /// is DEAD (or gone), or when a still-alive transport has been idle past
-    /// the restart budget below: flow-idle alone at the old 3s threshold
-    /// never discharges, because an ICE restart's gathering stalls frames
-    /// for seconds on a live pc and the old reap tore such transfers down
-    /// mid-restart (C9). The budget backstop bounds the blackhole case (peer
-    /// vanished with no close, transport never dies) instead of leaking the
-    /// deferral forever. We then re-inject the ORIGINAL peer-left payload
-    /// (flagged force) so the normal Ev::PeerLeft handler runs verbatim, same
+    /// is DEAD (or gone), when the link manager's verdict is Down, or when
+    /// the link is no longer flowing: flow-idle alone at the old 3s threshold
+    /// never discharges while gathering, because an ICE restart's gathering
+    /// stalls frames for seconds on a live pc and the old reap tore such
+    /// transfers down mid-restart (C9). The Down verdict bounds the
+    /// blackhole case (peer vanished with no close, transport never dies)
+    /// instead of leaking the deferral forever. We then re-inject the
+    /// ORIGINAL peer-left payload (flagged force) so the normal handler
+    /// runs verbatim, same
     /// loop-side flush/messaging/rejoin behaviour as a non-deferred leave, with
     /// the link now correctly dropped. A sid that vanished from `links` (e.g. a
     /// supersede dropped it; drop_link already cleared its entry, but belt-and-
@@ -436,7 +425,7 @@ impl Conn {
                         // gathering ends (then dead/idle discharges apply).
                         !t.is_gathering()
                             && (t.is_dead()
-                                || t.idle_ms() >= Self::DEFERRED_REAP_IDLE_MS
+                                || self.link_liveness(sid) == Liveness::Down
                                 || !self.link_flowing(sid))
                     })
             })
@@ -551,6 +540,17 @@ impl Conn {
             self.digest.digest_deferred.remove(pid);
             return true;
         }
+        // Transport-bounded, never grace-bounded: an alive direct link
+        // survives digest absence regardless of its heartbeat verdict
+        // (unproven, a missed ack sample, or a feature set without the
+        // heartbeat lanes). Retirement waits for the transport itself to
+        // report closed, handled above.
+        if self.links.get(pid).is_some_and(|l| {
+            l.direct && l.transport.as_ref().is_some_and(|t| t.is_alive())
+        }) {
+            self.digest.digest_deferred.insert(pid.to_string(), now);
+            return false;
+        }
         if self.digest_link_active(pid) {
             // A live transport outranks a missing presence entry. Refresh the
             // clock so the grace starts if/when the link really goes quiet.
@@ -565,42 +565,17 @@ impl Conn {
         false
     }
 
-    /// Is the PEER demonstrably active on this link right now?
-    ///
-    /// Three transport shapes, deliberately:
-    ///
-    /// * **Direct QUIC** has no peer-originated `heard_ms`. Its `idle_ms` is
-    ///   stamped by our own writes too, so a quiet shell and a busy transfer are
-    ///   indistinguishable by bytes. Use the transport's own liveness instead:
-    ///   `is_alive()` (and not `is_dead()`) is the QUIC 7 s keepalive / 21 s
-    ///   idle verdict. An alive link is kept for as long as it is alive; a
-    ///   closed/dead one retires at once (see `digest_absent_retirable_at`).
-    /// * **Relay/DataChannel** keepalives are OUR writes and stamp `idle_ms`, so
-    ///   a link to a wiped or SIGSTOPped peer can read busy forever. Its
-    ///   `heard_ms` is peer-only; the shared `link_manager::relay_peer_live`
-    ///   rule bounds it, and silence still reaches the grace and retires.
-    /// * **Untracked** transports fall back to idle for compatibility.
-    ///
-    /// This is intentionally not `link_flowing` (which backs supersede/peer-left
+    /// Is the PEER demonstrably active on this link right now? The manager
+    /// verdict only: identity proven and heartbeat answering. This is
+    /// intentionally not `link_flowing` (which backs supersede/peer-left
     /// and must keep its byte-movement meaning).
     pub(super) fn digest_link_active(&self, pid: &str) -> bool {
-        let Some(l) = self.links.get(pid) else {
-            return false;
-        };
-        let Some(t) = l.transport.as_ref() else {
-            return false;
-        };
-        if t.is_dead() || !t.is_alive() {
-            return false;
-        }
-        if l.direct {
-            // Transport-bounded: no 30 s idle cutoff for a live direct link.
-            return true;
-        }
-        if let Some(peer_live) = crate::link_manager::relay_peer_live(t.heard_ms()) {
-            return peer_live;
-        }
-        t.idle_ms() < DIGEST_ACTIVE_MS
+        // The one verdict: a link is active for roster purposes only while
+        // its identity is proven and its heartbeat is answering.
+        matches!(
+            self.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        )
     }
 
     /// The sid is present again in a digest: nothing is deferred for it. The

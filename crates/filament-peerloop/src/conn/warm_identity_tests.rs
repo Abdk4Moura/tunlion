@@ -21,6 +21,9 @@ struct FakeQuic {
     /// True for the fixture where `is_alive` is false but the transport has
     /// not reported `is_dead` yet (a QUIC close before the flag latches).
     closed_not_dead: bool,
+    /// The last heartbeat nonce this end sent; the next `take_heartbeat_ack`
+    /// answers it, as a live peer's echo would.
+    beat_nonce: std::sync::Mutex<Option<u64>>,
     /// Whether this fixture reports ICE gathering in flight.
     gathering: std::sync::Mutex<bool>,
 }
@@ -42,7 +45,8 @@ impl FakeQuic {
             heard,
             dead_flag,
             closed_not_dead,
-        gathering: std::sync::Mutex::new(false),
+            beat_nonce: std::sync::Mutex::new(None),
+            gathering: std::sync::Mutex::new(false),
         })
     }
     fn live() -> Arc<Self> {
@@ -119,6 +123,20 @@ impl Transport for FakeQuic {
     fn force_close(&self) {
         self.closes.fetch_add(1, Ordering::Relaxed);
         self.alive.store(false, Ordering::Relaxed);
+    }
+    fn heartbeat_ready(&self) -> bool {
+        true
+    }
+    fn send_heartbeat(&self, nonce: u64) -> Result<()> {
+        *self.beat_nonce.lock().unwrap() = Some(nonce);
+        Ok(())
+    }
+    fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
+        let nonce = self.beat_nonce.lock().unwrap().take()?;
+        Some(filament_transport::heartbeat::HeartbeatAck {
+            nonce,
+            received_ms: filament_transport::clock::now_ms(),
+        })
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -411,6 +429,8 @@ async fn warm_reuse_rides_only_the_link_whose_far_end_is_the_daemon() {
         "sid-shell".into(),
         direct_link("sid-shell", "studio", "someone@studio", FakeQuic::flowing()),
     );
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
 
     // Neither far end has said what it is: nothing is placed, but the device
     // is linked.
@@ -466,6 +486,8 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
     let (mut conn, _far, _rx) = test_conn_with_host(host).await;
     let pid = "lan-live";
     conn.links.insert(pid.to_string(), lan_link(pid));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
 
     assert!(
         warm_link_for(&conn, "boxb").is_some(),
@@ -557,6 +579,8 @@ async fn a_link_known_only_by_its_announced_key_is_reached_by_its_key_name() {
     assert!(warm_link_for(&conn, &kn).is_none(), "no key proved yet: not reachable by any key name");
     assert_eq!(conn.link_peer_name(pid), None);
     conn.note_announced_key(pid, key);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert_eq!(warm_link_for(&conn, &kn).map(|(p, _)| p).as_deref(), Some(pid));
     assert_eq!(warm_link_for(&conn, &hex::encode(key)).map(|(p, _)| p).as_deref(), Some(pid));
     assert_eq!(conn.link_peer_name(pid).as_deref(), Some(kn.as_str()), "the reach-pong keys it by its key name");
@@ -1397,7 +1421,7 @@ async fn a_same_uid_new_sid_cannot_take_the_code_receive_slot() {
     assert!(active, "the confirmed sid could not take its own slot");
 
     // The S1 link dies and releases the slot; the same install returns on S2.
-    conn.drop_link("sid-s1");
+    conn.drop_link("sid-s1", DropReason::VerdictDown);
     assert!(conn.active.is_none());
     let active = conn
         .maybe_adopt(&json!({ "id": "sid-s2", "name": "user@s", "uid": "uid-u" }), true)
@@ -1468,7 +1492,7 @@ async fn drop_link_closes_the_direct_connection() {
     let mut l = direct_link("sid-1", "x", "user@x", t.clone());
     l.workers = vec![w.clone()];
     conn.links.insert("sid-1".into(), l);
-    conn.drop_link("sid-1");
+    conn.drop_link("sid-1", DropReason::VerdictDown);
     assert!(!conn.links.contains_key("sid-1"));
     // Not at once: a last frame written before the drop must get out first.
     assert_eq!(t.closes.load(Ordering::Relaxed), 0, "closed before the grace");
@@ -1635,6 +1659,8 @@ async fn digest_absence_defers_a_flowing_live_link() {
         "sid-old".into(),
         direct_link("sid-old", "x", "user@x", t.clone()),
     );
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     let t0 = Instant::now();
     assert!(!conn.digest_absent_retirable_at("sid-old", t0));
     assert!(!conn.digest_absent_retirable_at(
@@ -1739,6 +1765,8 @@ async fn digest_absence_keeps_an_idle_alive_direct_link_past_the_grace() {
         "sid-idle".into(),
         direct_link("sid-idle", "x", "user@x", t.clone()),
     );
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     let t0 = Instant::now();
     assert!(!conn.digest_absent_retirable_at("sid-idle", t0));
     assert!(!conn.digest_absent_retirable_at(
@@ -1757,6 +1785,31 @@ async fn digest_absence_keeps_an_idle_alive_direct_link_past_the_grace() {
         t0 + Duration::from_secs(60 * 60)
     ));
     assert!(conn.links.contains_key("sid-idle"));
+    assert_eq!(t.closes.load(Ordering::Relaxed), 0);
+}
+
+/// The transport bound does not depend on the heartbeat verdict: an alive
+/// direct link whose verdict never reached Up (no ack observed yet, a
+/// heartbeat sample missed to scheduling, a feature set without the
+/// heartbeat lanes) is still transport-bounded, never grace-retired.
+#[tokio::test]
+async fn digest_absence_keeps_an_unproven_alive_direct_link_past_the_grace() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let t = FakeQuic::live();
+    conn.links.insert(
+        "sid-idle-unproven".into(),
+        direct_link("sid-idle-unproven", "x", "user@x", t.clone()),
+    );
+    let t0 = Instant::now();
+    assert!(!conn.digest_absent_retirable_at("sid-idle-unproven", t0));
+    assert!(
+        !conn.digest_absent_retirable_at(
+            "sid-idle-unproven",
+            t0 + DIGEST_ABSENT_IDLE_GRACE
+        ),
+        "an alive direct link was retired by the digest grace before any heartbeat verdict"
+    );
+    assert!(conn.links.contains_key("sid-idle-unproven"));
     assert_eq!(t.closes.load(Ordering::Relaxed), 0);
 }
 
@@ -1785,6 +1838,8 @@ async fn digest_relay_busy_is_bounded_by_heard_not_idle() {
         "sid-relay".into(),
         relay_link("sid-relay", "x", "user@x", FakeQuic::relay_heard(2_000)),
     );
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     let t0 = Instant::now();
     assert!(!conn.digest_absent_retirable_at("sid-relay", t0));
     assert!(!conn.digest_absent_retirable_at(
@@ -2000,7 +2055,7 @@ async fn drop_link_clears_digest_deferral_and_counters() {
     assert!(conn.digest.digest_deferred.contains_key("sid-idle"));
     assert_eq!(conn.digest.room_digest_absent.get("sid-idle"), Some(&2));
 
-    conn.drop_link("sid-idle");
+    conn.drop_link("sid-idle", DropReason::VerdictDown);
     assert!(!conn.digest.digest_deferred.contains_key("sid-idle"));
     assert!(!conn.digest.room_digest_absent.contains_key("sid-idle"));
     assert!(!conn.digest.channel_digest_absent.contains_key("sid-idle"));
@@ -2362,7 +2417,7 @@ async fn a_transport_hint_is_cleared_with_its_link_or_peer() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-scoped";
     conn.direct.webrtc_only.insert(pid.to_string());
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.direct.webrtc_only.contains(pid), "drop_link kept the hint");
     conn.direct.webrtc_only.insert(pid.to_string());
     conn.on_known_peer_left(&json!({ "id": pid, "channel": "chan" }));
@@ -2461,6 +2516,7 @@ struct Rec {
     alive: AtomicBool,
     source: Option<net::SourceId>,
     attempt: net::AttemptId,
+    beat_nonce: std::sync::Mutex<Option<u64>>,
 }
 impl Rec {
     fn new(name: &'static str, log: &Arc<std::sync::Mutex<Vec<String>>>) -> Arc<Self> {
@@ -2470,6 +2526,7 @@ impl Rec {
             alive: AtomicBool::new(true),
             source: Some(net::SourceId::next()),
             attempt: net::AttemptId::next(),
+            beat_nonce: std::sync::Mutex::new(None),
         })
     }
     fn without_source(
@@ -2483,6 +2540,7 @@ impl Rec {
             alive: AtomicBool::new(true),
             source: None,
             attempt,
+            beat_nonce: std::sync::Mutex::new(None),
         })
     }
     fn with_attempt(
@@ -2496,6 +2554,7 @@ impl Rec {
             alive: AtomicBool::new(true),
             source: Some(net::SourceId::next()),
             attempt,
+            beat_nonce: std::sync::Mutex::new(None),
         })
     }
 }
@@ -2518,6 +2577,20 @@ impl Transport for Rec {
     }
     fn is_dead(&self) -> bool {
         !self.alive.load(Ordering::Relaxed)
+    }
+    fn heartbeat_ready(&self) -> bool {
+        true
+    }
+    fn send_heartbeat(&self, nonce: u64) -> Result<()> {
+        *self.beat_nonce.lock().unwrap() = Some(nonce);
+        Ok(())
+    }
+    fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
+        let nonce = self.beat_nonce.lock().unwrap().take()?;
+        Some(filament_transport::heartbeat::HeartbeatAck {
+            nonce,
+            received_ms: filament_transport::clock::now_ms(),
+        })
     }
     fn force_close(&self) {
         self.alive.store(false, Ordering::Relaxed);
@@ -3870,7 +3943,7 @@ async fn ladder_marks_end_with_their_link() {
     answering_link(&mut conn, pid).await;
     conn.builds.no_offer_once.insert(pid.to_string());
     conn.builds.detour_attempts.insert(pid.to_string(), 3);
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.builds.no_offer_once.contains(pid), "the no-offer count outlived its link");
     assert!(!conn.builds.detour_attempts.contains_key(pid), "the start rung outlived its link");
     answering_link(&mut conn, pid).await;
@@ -3880,7 +3953,7 @@ async fn ladder_marks_end_with_their_link() {
     conn.builds.detour_attempts.insert(pid.to_string(), 2);
     conn.direct_pending
         .insert(pid.to_string(), direct_pending_with(net::AttemptId::next(), ("nodeb", "00")));
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     assert_eq!(conn.builds.detour_attempts.get(pid), Some(&2), "a pending detour lost its rung");
 }
 
@@ -4170,7 +4243,7 @@ async fn dropping_a_link_cancels_a_pending_candidate() {
     let pid = "sid-drop";
     conn.builds.builds.insert(pid.to_string(), build_state(11));
     conn.note_binding(pid, ("peer".into(), "secret".into()));
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.builds.builds.contains_key(pid), "a dropped peer kept its build");
     assert!(!conn.builds.pending_bindings.contains_key(pid));
 }
@@ -4223,6 +4296,65 @@ async fn a_newer_direct_link_survives_a_released_candidate() {
             .as_ref()
             .is_some_and(|t| Arc::ptr_eq(t, &direct)),
         "the newer direct link was replaced by the released candidate"
+    );
+    assert!(conn.builds.builds.is_empty(), "the rejected candidate held its slot");
+}
+
+/// A proven, answering incumbent is never replaced by an unproven build,
+/// even from the stuck-attempt ladder (the dovm burst shape: healthy CI
+/// links dropped by apply while a rebuild landed).
+#[tokio::test]
+async fn an_up_incumbent_survives_a_released_candidate() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-up";
+    let direct: Arc<dyn Transport> = FakeQuic::flowing();
+    let mut link = direct_link(pid, "peer", "peer", direct.clone());
+    link.generation = 7;
+    conn.links.insert(pid.to_string(), link);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(
+            conn.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ),
+        "fixture: the incumbent is up"
+    );
+    conn.builds.builds.insert(pid.to_string(), build_state(42));
+    let peer = net::Peer::connect(
+        pid.to_string(),
+        conn.my_uid.clone(),
+        true,
+        Vec::new(),
+        false,
+        conn.sio.clone(),
+        conn.tx.clone(),
+        42,
+    )
+    .await
+    .expect("build a local candidate");
+    conn.builds.current_intent.insert(pid.to_string(), 42);
+    let source = peer.source();
+    conn.apply_built_peer(BuiltPeer {
+        peer_id: pid.to_string(),
+        generation: 42,
+        source,
+        peer,
+        info: json!({ "id": pid, "name": "peer" }),
+        name: "peer".to_string(),
+        uid: None,
+        carried_secret: None,
+        active_on_apply: false,
+        replace: Replace::StuckAttempt,
+        caller: std::panic::Location::caller(),
+        prior_generation: Some(7),
+    });
+    assert!(
+        conn.links[pid]
+            .transport
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, &direct)),
+        "an up incumbent was replaced by an unproven candidate"
     );
     assert!(conn.builds.builds.is_empty(), "the rejected candidate held its slot");
 }
@@ -4735,7 +4867,7 @@ async fn a_replaced_link_cannot_forward_queued_events() {
     tx.send(Ev::Control(pid.to_string(), json!({ "type": "stale" })))
         .unwrap();
     let retired_attempt = conn.links[pid].attempt;
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     conn.pump_builds();
     let forwarded: Vec<Ev> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     assert!(
@@ -5708,7 +5840,7 @@ async fn exact_drop_link_preserves_unrelated_new_state() {
             bytes: 0,
         },
     );
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     assert!(conn.direct.retired_attempts.contains_key(&old_attempt));
     assert!(conn.direct_pending.contains_key(pid));
     assert!(conn.resil.upgrade_probe.contains_key(pid));
@@ -6080,7 +6212,7 @@ async fn lan_binding_dedups_and_drives_revocation_only_for_its_device() {
 
     t.force_close();
     assert!(!conn.has_link_to("dev"), "a dead LAN link still deduped");
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.links.contains_key(pid));
     assert!(conn.links.contains_key("sid-other-device"));
     assert!(conn.links.contains_key("sid-fleet"));
@@ -6101,7 +6233,7 @@ async fn retired_lan_attempt_cannot_resurrect() {
         conn.adopt_direct(pid, t.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Adopted { .. }
     ));
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     assert!(conn.direct.retired_attempts.contains_key(&attempt));
     assert!(matches!(
         conn.adopt_direct(pid, t.clone(), filament_transport::lan::ROUTE_LAN),
@@ -6608,7 +6740,7 @@ async fn replay_precedes_real_departure_paths_and_fences_replacement() {
     assert!(!conn.on_peer_left(&json!({"id": pid})));
     assert!(matches!(conn.stage_event(rx.try_recv().unwrap()), Some((Ev::Chunk(..), _))));
     let (Ev::PeerLeft(deferred), _) = conn.stage_event(rx.try_recv().unwrap()).unwrap() else { panic!("expected staged departure") };
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     let newer = Rec::new("newer", &log);
     conn.links.insert(pid.into(), delegated_link(pid, newer));
     assert!(!conn.on_peer_left(&deferred));
@@ -6783,7 +6915,7 @@ async fn ready_after_drop_does_not_resurrect() {
         conn.adopt_direct(pid, t.clone(), "direct-quic"),
         DirectAdoption::Adopted { .. }
     ));
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.links.contains_key(pid));
     assert!(matches!(
         conn.adopt_direct(pid, t, "direct-quic"),
@@ -7264,8 +7396,8 @@ async fn a_deferred_leave_survives_a_restart_gathering_idle() {
     conn.reap_deferred();
     assert!(!conn.digest.deferred_left.contains_key(gdead_pid), "gathering over + dead discharges");
     // Gathering over on the same idle transport: flow-idle reap applies
-    // again, exactly as before this fix. (The 30s backstop bounds the
-    // env-raised flowing-threshold case; see reap_deferred.)
+    // again, exactly as before this fix. (A verdict of Down also discharges;
+    // see the last phase and reap_deferred.)
     conn.links.get_mut(pid).unwrap().transport.as_ref().unwrap().as_any()
         .downcast_ref::<FakeQuic>().unwrap().set_gathering(false);
     conn.reap_deferred();
@@ -7277,6 +7409,27 @@ async fn a_deferred_leave_survives_a_restart_gathering_idle() {
     conn.links.get_mut(done_pid).unwrap().transport = Some(FakeQuic::with_activity(10_000, None));
     conn.reap_deferred();
     assert!(!conn.digest.deferred_left.contains_key(done_pid), "idle and not gathering discharges as before");
+    // Verdict Down discharges even while the transport still reports
+    // flowing: the heartbeat manager's verdict, not an idle backstop, is
+    // the bound for a blackholed peer. The closed observation below puts
+    // this generation Down in the registry; the link's transport is the
+    // flowing fake, so neither the dead nor the flow clause can fire.
+    let vdown_pid = "sid-restart-vdown";
+    conn.links.insert(vdown_pid.into(), relay_link(vdown_pid, "peer", "peer", FakeQuic::flowing()));
+    assert!(!conn.on_peer_left(&json!({ "id": vdown_pid })));
+    let tid = conn.links.get(vdown_pid).unwrap().transport_id;
+    conn.heartbeat.observe(
+        vdown_pid,
+        tid,
+        &*FakeQuic::dead(),
+        false,
+        filament_transport::clock::now_ms(),
+    );
+    conn.reap_deferred();
+    assert!(
+        !conn.digest.deferred_left.contains_key(vdown_pid),
+        "a Down verdict discharges the deferral while the transport reports flowing"
+    );
 }
 
 /// A control the transport already READ, but the loop had not forwarded
@@ -8581,7 +8734,7 @@ async fn flap_conn() -> (Conn, tokio::net::TcpStream, mpsc::UnboundedReceiver<Ev
 fn two_early_deaths(conn: &mut Conn) {
     for (pid, lived) in [("sid-d1", 23_000), ("sid-d2", 26_000)] {
         conn.links.insert(pid.into(), mac_direct(pid, FlapQuic::lost_after(lived)));
-        conn.drop_link(pid);
+        conn.drop_link(pid, DropReason::VerdictDown);
     }
 }
 
@@ -8592,7 +8745,7 @@ fn two_early_deaths(conn: &mut Conn) {
 async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
     let (mut conn, _far, _rx) = flap_conn().await;
     conn.links.insert("sid-d1".into(), mac_direct("sid-d1", FlapQuic::lost_after(23_000)));
-    conn.drop_link("sid-d1");
+    conn.drop_link("sid-d1", DropReason::VerdictDown);
     conn.roster.insert("sid-d2".into(), mac_entry("sid-d2"));
     conn.start_direct("sid-d2", "mac", "s-mac").await;
     assert!(
@@ -8603,7 +8756,7 @@ async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
     let _ = conn.take_direct_pending("sid-d2");
 
     conn.links.insert("sid-d2".into(), mac_direct("sid-d2", FlapQuic::lost_after(26_000)));
-    conn.drop_link("sid-d2");
+    conn.drop_link("sid-d2", DropReason::VerdictDown);
     let st = conn.resil.direct_flap.get(MAC_KEY).copied().expect("no flap record");
     assert_eq!(st.level, 1, "the second early death did not start a cooldown");
 
@@ -8647,10 +8800,10 @@ async fn command_links_and_chosen_closes_never_cool_a_device() {
         let mut cli = mac_direct(&pid, FlapQuic::lost_after(20_000));
         cli.peer_daemon = false;
         conn.links.insert(pid.clone(), cli);
-        conn.drop_link(&pid);
+        conn.drop_link(&pid, DropReason::VerdictDown);
         let pid = format!("sid-q{i}");
         conn.links.insert(pid.clone(), mac_direct(&pid, FlapQuic::closed_after(4_000)));
-        conn.drop_link(&pid);
+        conn.drop_link(&pid, DropReason::VerdictDown);
     }
     assert!(conn.resil.direct_flap.get(MAC_KEY).is_none(), "a neutral end left a record");
     conn.roster.insert("sid-n".into(), mac_entry("sid-n"));
@@ -8718,6 +8871,14 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     let held = Duration::from_millis(net::upgrade_verify_ms() + 100);
     conn.resil.upgrade_probe.get_mut(pid).unwrap().verify_started = Instant::now().checked_sub(held);
     conn.judge_upgrade_standby(pid).await;
+    assert!(
+        conn.resil.relay_committed.contains(pid) && !conn.links[pid].direct,
+        "cut over on elapsed time alone, before the sustained-beat floor"
+    );
+    // Sustained samples: adoption only once the beat floor is met too.
+    for _ in 0..400 {
+        conn.judge_upgrade_standby(pid).await;
+    }
     assert!(conn.links[pid].direct, "a standby that held the window was not adopted");
     assert!(conn.links[pid].peer_daemon, "the upgrade forgot the far end is the daemon");
     assert!(Arc::ptr_eq(conn.links[pid].transport.as_ref().unwrap(), &standby_dyn));
@@ -8725,7 +8886,7 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
 
     // The upgraded path dies 25 s in: one death on probation re-cools,
     // doubled.
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     let st = conn.resil.direct_flap.get(MAC_KEY).copied().unwrap();
     assert_eq!(st.level, 2, "probation did not re-cool on one early death");
     let now = filament_transport::clock::now_ms();
@@ -8939,7 +9100,7 @@ async fn a_link_rebuilt_during_the_cooldown_gets_its_prober_back() {
     assert!(conn.resil.upgrade_probe.contains_key(pid));
     // The WebRTC link dies; the tick finds no link and no build and drops
     // the prober.
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     conn.builds.builds.remove(pid);
     conn.tick_upgrade_prober().await;
     assert!(!conn.resil.upgrade_probe.contains_key(pid), "precondition: the tick dropped the prober");
@@ -8979,7 +9140,7 @@ async fn fleet_dials_are_cooled_by_pre_hello_deaths_but_named_dials_are_not() {
         l.verified_name = None;
         l.expected_secret = None;
         conn.links.insert(pid.into(), l);
-        conn.drop_link(pid);
+        conn.drop_link(pid, DropReason::VerdictDown);
     }
     assert!(conn.resil.direct_flap.contains_key("uid:uid-mac"));
     assert!(!conn.resil.direct_flap.contains_key("name:mac"));
@@ -9006,7 +9167,7 @@ async fn a_claimed_uid_never_cools_another_named_device() {
         let mut l = mac_direct(pid, FlapQuic::lost_after(lived));
         l.uid = Some("uid-other".into());
         conn.links.insert(pid.into(), l);
-        conn.drop_link(pid);
+        conn.drop_link(pid, DropReason::VerdictDown);
     }
     assert!(conn.resil.direct_flap.contains_key("name:mac"), "the liar's own record");
     assert!(!conn.resil.direct_flap.contains_key("uid:uid-other"), "the claimed uid became a key");
@@ -9031,7 +9192,7 @@ async fn a_responder_link_for_a_committed_pid_gets_its_prober() {
     conn.start_direct(pid, "mac", "s-mac").await;
     assert!(conn.resil.flap_committed.contains(pid));
     // The link dies; the tick drops the prober with it.
-    conn.drop_link(pid);
+    conn.drop_link(pid, DropReason::VerdictDown);
     conn.builds.builds.remove(pid);
     conn.tick_upgrade_prober().await;
     assert!(!conn.resil.upgrade_probe.contains_key(pid), "precondition: the prober was dropped");
@@ -9104,7 +9265,7 @@ async fn a_departed_peer_is_not_a_strike() {
     for pid in ["sid-a1", "sid-a2", "sid-a3"] {
         conn.links.insert(pid.into(), mac_direct(pid, FlapQuic::lost_after(20_000)));
         conn.on_known_peer_left(&json!({ "id": pid, "channel": "channel-of-s-mac" }));
-        conn.drop_link(pid);
+        conn.drop_link(pid, DropReason::VerdictDown);
     }
     assert!(conn.resil.direct_flap.is_empty(), "a departure counted as a strike");
     assert!(conn.resil.departed.is_empty(), "departure marks leaked");
@@ -9688,6 +9849,8 @@ async fn warm_exec_rides_a_verified_daemon_webrtc_link_and_refuses_other_links()
     let (mut conn, _far, _rx) = test_conn().await;
     conn.links.insert("sid-daemon".into(), verified_sibling("sid-daemon"));
     conn.note_peer_caps("sid-daemon", &daemon_caps);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert!(!conn.link("sid-daemon").unwrap().direct, "fixture: a WebRTC link");
     assert_eq!(
         warm_link_for(&conn, "mac").map(|(pid, _)| pid).as_deref(),
@@ -9753,6 +9916,8 @@ async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
 
     // The hello verified on the WebRTC binding: placed.
     admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     let before = conn.transport_epoch(pid);
     assert_eq!(warm_link_for(&conn, "mac").map(|(p, _)| p).as_deref(), Some(pid));
 
@@ -9774,5 +9939,7 @@ async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
 
     // The hello verifies on the new transport: placed again.
     admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert_eq!(warm_link_for(&conn, "mac").map(|(p, _)| p).as_deref(), Some(pid));
 }

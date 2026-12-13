@@ -1,6 +1,6 @@
 use super::direct::DirectReadyCheck;
 use super::{
-    Conn, DROP_CLOSE_GRACE, DirectAdoption, DirectAuth, DirectIntent,
+    Conn, DROP_CLOSE_GRACE, DirectAdoption, DirectAuth, DirectIntent, DropReason,
 };
 use crate::handoff::{self, HandoffTransport};
 use crate::holepunch;
@@ -170,7 +170,7 @@ impl Conn {
             // answer it cannot give, only adds a stall. So do exactly what it
             // does: replace the link now (the pending is registered, so the
             // fallback reaper still has an attempt to expire).
-            self.drop_link(pid);
+            self.drop_link(pid, DropReason::PeerGone);
             return Promotion::Replaced;
         }
         if armed {
@@ -555,7 +555,7 @@ impl Conn {
             l.peer.take()
         });
         let was_active = self.is_active(pid);
-        self.drop_link(pid);
+        self.drop_link(pid, DropReason::ReplacementProven);
         if was_active {
             self.active = Some(pid.to_string());
         }
