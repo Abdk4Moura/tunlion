@@ -147,11 +147,17 @@ async function rows(page) {
     }
   };
   if (process.env.BCP_HEARTBEAT === '1') {
-    let upAt = -1;
-    for (let i = 0; i < 80 && upAt < 0; i++) {
-      upAt = logs.findIndex((line, i) => i >= daemonLogStart && /heartbeat state.*\bup\b/.test(line));
-      if (upAt < 0) await sleep(250);
-    }
+    // Condition wait on the console stream itself: resolve when the first
+    // heartbeat Up line lands (or the 20s bound passes), no polling delay.
+    const upAt = await new Promise((resolve) => {
+      const check = () => {
+        const i = logs.findIndex((line, idx) => idx >= daemonLogStart && /heartbeat state.*\bup\b/.test(line));
+        if (i >= 0) { clearTimeout(deadline); page.off('console', check); resolve(i); }
+      };
+      const deadline = setTimeout(() => { page.off('console', check); resolve(-1); }, 20000);
+      page.on('console', check);
+      check();
+    });
     if (upAt < 0) fail('link never reached heartbeat Up: ' + logs.slice(-25).join('\n'));
     await watch('idle', WATCH_MS);
     const beatLogs = logs.slice(upAt).filter((line) => /heartbeat (ACK|echo|state)/.test(line));
