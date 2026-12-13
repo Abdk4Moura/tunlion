@@ -5516,6 +5516,7 @@ async fn upgrade_adoption_discards_a_held_offer() {
         Some(("peer".into(), "secret".into())),
         None,
         Some(DirectAuth::device(1, "peer", "secret")),
+        None,
     );
     assert!(matches!(adopted, DirectAdoption::Adopted { .. }));
     assert!(!conn.direct.held_signals.contains_key(pid), "upgrade adopted but the offer stayed held");
@@ -5664,6 +5665,110 @@ async fn authorized_perform_upgrade_succeeds() {
     assert!(conn.is_active(pid));
 }
 
+/// The relay->direct upgrade carries the serving link's authenticated
+/// identity across the swap: the standby was dialed with the pair secret for
+/// this same pid and passed `check_direct_ready`, so the device key the relay
+/// link resolved is this peer's key on the new link too (downgraded to
+/// Inferred: the proof was made over the old transport). Without the carry
+/// the adopted link reads Pending/None, `peer_device_key` is `None`, and the
+/// receiver's daemon gate declines the sender's resume re-offer on the new
+/// link with NOCHAIN before identity re-resolves there (the relay-upgrade
+/// gate's missing-file shape: upgrade banner, then the file never lands).
+#[tokio::test]
+async fn upgrade_carries_authenticated_identity_across_the_swap() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-upgrade-identity";
+    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
+    let mut link = direct_link(pid, "peer", "peer", serving);
+    link.generation = 7;
+    link.expected_secret = Some(("peer".into(), "secret".into()));
+    link.identity_device_pub = Some([7; 32]);
+    link.identity_state = IdentityState::Resolved;
+    link.identity_binding = BindingStrength::Proven;
+    // A WebRTC relay link stands trusted=false (its identity rides the
+    // cert/proof, not the pair-trusted flag); the carry must still land.
+    link.trusted = false;
+    conn.links.insert(pid.into(), link);
+    conn.active = Some(pid.into());
+    conn.resil.relay_committed.insert(pid.into());
+    let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
+    let attempt = incoming.attempt_id().unwrap();
+    conn.direct_pending
+        .insert(pid.into(), direct_pending_with(attempt, ("peer", "secret")));
+    let mut probe = UpgradeProbe::armed();
+    probe.token = Some(attempt);
+    probe.auth = Some(DirectAuth::device(1, "peer", "secret"));
+    conn.resil.upgrade_probe.insert(pid.into(), probe);
+    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
+    assert!(conn.links[pid].direct, "the upgrade did not adopt the standby");
+    assert_eq!(
+        conn.authenticated_device_key(pid),
+        Some([7; 32]),
+        "the adopted link lost the serving link's authenticated device key"
+    );
+    assert_ne!(
+        conn.links[pid].identity_binding,
+        BindingStrength::Proven,
+        "the old transport's proof must not read as proven on the new transport"
+    );
+}
+
+/// When the serving (relay) link never resolved an identity, the upgrade
+/// adoption resolves it from the pair record at adopt time, synchronously:
+/// the adopted link's `verified_name` is the pair-secret-authenticated name
+/// for this pid, and resolve-at-adopt is what every other adoption path does
+/// in its ChannelReady handler. Leaving it Pending until that handler runs
+/// loses the race against the sender's resume re-offer on the new transport:
+/// the offer is dequeued first, `peer_device_key` reads `None`, and the
+/// daemon gate declines the resume with NOCHAIN (the relay-upgrade gate's
+/// missing-file shape). Resolving in `adopt_direct_transport` makes the
+/// answer independent of event-queue order.
+#[tokio::test]
+async fn upgrade_adoption_resolves_identity_from_the_record_at_adopt() {
+    let owner = filament_id::UserKey::from_seed(&[1u8; 32]).unwrap();
+    let cert =
+        filament_id::DeviceCert::certify(&owner, [0x41; 32], filament_id::now_secs(), 3600).unwrap();
+    let host = Arc::new(TestHost {
+        devices: vec![("peer".into(), "secret".into())],
+        certs: vec![("peer".to_string(), cert.clone())],
+        ..Default::default()
+    });
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-upgrade-resolve";
+    let serving: Arc<dyn Transport> = Rec::new("serving", &log);
+    let mut link = direct_link(pid, "peer", "peer", serving);
+    link.generation = 7;
+    link.expected_secret = Some(("peer".into(), "secret".into()));
+    link.trusted = false;
+    // Identity deliberately left Pending/None, as a relay link that never
+    // completed the WebRTC-path identity exchange stands.
+    conn.links.insert(pid.into(), link);
+    conn.active = Some(pid.into());
+    conn.resil.relay_committed.insert(pid.into());
+    let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
+    let attempt = incoming.attempt_id().unwrap();
+    conn.direct_pending
+        .insert(pid.into(), direct_pending_with(attempt, ("peer", "secret")));
+    let mut probe = UpgradeProbe::armed();
+    probe.token = Some(attempt);
+    probe.auth = Some(DirectAuth::device(1, "peer", "secret"));
+    conn.resil.upgrade_probe.insert(pid.into(), probe);
+    conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
+    assert!(conn.links[pid].direct, "the upgrade did not adopt the standby");
+    assert_eq!(
+        conn.authenticated_device_key(pid),
+        Some(cert.device_pub),
+        "the adopted link did not resolve the record's device key at adopt time"
+    );
+    assert_eq!(
+        conn.links[pid].identity_binding,
+        BindingStrength::Inferred,
+        "record resolution is Inferred, never Proven possession"
+    );
+}
+
 /// Upgrade adoption returns the worker key from stored DEVICE authorization,
 /// and a non-device/no-key adoption remains safe. Fresh workers are accepted
 /// only under the new primary source.
@@ -5683,6 +5788,7 @@ async fn upgrade_adoption_returns_stored_key_and_no_key_is_safe() {
         Some(("peer".into(), "secret".into())),
         None,
         Some(DirectAuth::device(1, "peer", "secret")),
+        None,
     );
     assert!(matches!(
         adopted,
@@ -5715,6 +5821,7 @@ async fn upgrade_adoption_returns_stored_key_and_no_key_is_safe() {
             None,
             None,
             Some(DirectAuth::ephemeral(2)),
+            None,
         ),
         DirectAdoption::Adopted { tkey: None, .. }
     ));

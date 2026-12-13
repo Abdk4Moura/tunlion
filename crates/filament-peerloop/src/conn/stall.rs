@@ -246,6 +246,40 @@ pub fn upgrade_principal(
     }
 }
 
+/// The serving link's identity facts, carried onto the upgrade's rebuilt
+/// link. The standby was dialed with the pair secret for this pid and passed
+/// `check_direct_ready` validation, so it is the same authenticated peer the
+/// relay link resolved; resetting identity to Pending/None (the old adopt)
+/// made `peer_device_key` read `None` on the new link, and the receiver's
+/// daemon gate then declined the sender's resume re-offer with NOCHAIN
+/// before identity re-resolved on the new transport, abandoning the file
+/// mid-upgrade. The binding is downgraded to Inferred: a Proven proof was
+/// made over the OLD transport's fingerprints and must not read as proven
+/// possession on the new one; the key itself is the same peer's either way.
+#[derive(Clone, Copy)]
+pub(super) struct CarriedIdentity {
+    device_pub: Option<[u8; 32]>,
+    announced_pub: Option<[u8; 32]>,
+    state: IdentityState,
+    binding: BindingStrength,
+    cert_expires: Option<u64>,
+}
+
+impl CarriedIdentity {
+    fn from_link(link: &Link) -> Self {
+        Self {
+            device_pub: link.identity_device_pub,
+            announced_pub: link.announced_device_pub,
+            state: link.identity_state,
+            binding: match link.identity_binding {
+                BindingStrength::Proven => BindingStrength::Inferred,
+                other => other,
+            },
+            cert_expires: link.identity_cert_expires,
+        }
+    }
+}
+
 impl Conn {
     // --- P0 (GAP-1): the bytes-moved STALL watchdog + correction ladder ------
     //
@@ -1159,6 +1193,11 @@ impl Conn {
         // an upgraded daemon link used to come back as a command link (no
         // warm placement, no warm-hold hold, no flap accounting, #892).
         let carried_far_end = self.links.get(pid).map(|l| (l.peer_daemon, l.uid.clone()));
+        // Same reason, identity edition: capture BEFORE the drop destroys the
+        // serving link, or the adopted link is born Pending/None and every
+        // gate keyed on `peer_device_key` refuses this peer until identity
+        // re-resolves on the new transport.
+        let carried_identity = self.links.get(pid).map(CarriedIdentity::from_link);
         self.drop_link(pid, DropReason::ReplacementProven);
         let adopted = self.adopt_direct_transport(
             pid,
@@ -1168,6 +1207,7 @@ impl Conn {
             known,
             carried,
             auth,
+            carried_identity,
         );
         let tkey = match adopted {
             DirectAdoption::Adopted { tkey, .. } => tkey,
@@ -1214,6 +1254,10 @@ impl Conn {
         carried: Option<(bool, PrincipalKind)>,
         // Immutable authorization captured before the probe was consumed.
         auth: Option<DirectAuth>,
+        // The serving link's identity facts (see `CarriedIdentity`): `None`
+        // keeps the fresh Pending/None birth, for callers with no serving
+        // link to carry from.
+        carried_identity: Option<CarriedIdentity>,
     ) -> DirectAdoption {
         let attempt = expected_attempt;
         let tkey = auth.as_ref().and_then(DirectAuth::transport_key);
@@ -1241,9 +1285,7 @@ impl Conn {
         let uid = info["uid"].as_str().map(|s| s.to_string());
         self.next_gen += 1;
         let generation = self.next_gen;
-        self.links.insert(
-            pid.to_string(),
-            Link {
+        let mut link = Link {
                 peer: None,
                 info,
                 name,
@@ -1265,19 +1307,58 @@ impl Conn {
                 established_at: Some(Instant::now()),
                 // Same pid, same far-end process: what it said it is stays true.
                 peer_daemon: self.links.get(pid).is_some_and(|l| l.peer_daemon),
-                identity_device_pub: None,
-                announced_device_pub: None,
+                identity_device_pub: carried_identity.as_ref().and_then(|c| c.device_pub),
+                announced_device_pub: carried_identity.as_ref().and_then(|c| c.announced_pub),
                 transport_id: crate::conn::next_transport_id(),
                 pair_proof_answered_epoch: None,
                 identity_user_pub: None,
-                identity_binding: BindingStrength::None,
-                identity_state: IdentityState::Pending,
-                identity_cert_expires: None,
+                identity_binding: carried_identity
+                    .as_ref()
+                    .map(|c| c.binding)
+                    .unwrap_or(BindingStrength::None),
+                identity_state: carried_identity
+                    .as_ref()
+                    .map(|c| c.state)
+                    .unwrap_or(IdentityState::Pending),
+                identity_cert_expires: carried_identity.as_ref().and_then(|c| c.cert_expires),
                 identity_proven_fps: None,
                 principal_kind: upgrade_principal(&carried).1,
                 host: self.host.clone(),
-            },
-        );
+        };
+        // Resolve identity from the pair record NOW, at adopt time, when the
+        // carry brought none (a serving relay link that never completed its
+        // identity exchange stands Pending/None). Every other adoption path
+        // resolves in its ChannelReady handler; doing it there loses the
+        // race against frames already arriving on the new transport (the
+        // sender's resume re-offer is dequeued before this link's
+        // ChannelReady, reads `peer_device_key == None`, and the daemon gate
+        // declines it NOCHAIN). The adopted link's verified_name is the
+        // pair-secret-authenticated name for this pid (the standby passed
+        // `check_direct_ready` above), which is exactly the name record
+        // resolution keys on; the result is Inferred, never Proven.
+        // Resolution also reads the record's principal; re-apply the upgrade
+        // carry afterwards, which is the authority for principal/trusted on
+        // this swap (the same rule the literal above applies).
+        if link.identity_device_pub.is_none() && link.identity_state == IdentityState::Pending {
+            crate::identity::resolve_peer_identity(&mut link);
+            let (_trusted, principal_kind) = upgrade_principal(&carried);
+            link.principal_kind = principal_kind;
+        }
+        // A resolved device key on this link (carried from the serving link
+        // or just resolved from the record) makes the link pair-trusted: the
+        // standby was dialed with this pid's pair secret and passed
+        // `check_direct_ready` validation, which is exactly the condition a
+        // fresh direct link to the same device is born trusted under. The
+        // serving relay link stands `trusted=false` (its identity rides
+        // cert/proof), and `peer_device_key`'s inferred path requires the
+        // trust flag, so without this the resolved key still reads `None`
+        // and the daemon gate declines the resume offer NOCHAIN. Principal
+        // kind stays the carried one either way: trust here names the
+        // pair-secret authentication of THIS transport, not owner standing.
+        if link.identity_device_pub.is_some() && link.identity_state == IdentityState::Resolved {
+            link.trusted = true;
+        }
+        self.links.insert(pid.to_string(), link);
         self.flush_pending_source(source);
         self.discard_held(pid, "the direct path was adopted");
         DirectAdoption::Adopted { attempt, tkey }
