@@ -44,13 +44,19 @@ Safety:
 - `hold` stops leasing the same way on purpose: the leases already up keep
   serving and retire at their deadlines, nothing new is requested. `drain`
   instead releases every idle lease at once. `undrain` ends either.
-- Released leases have their workflow run cancelled and their ephemeral
-  device forgotten once it is offline (same rule as release_lease.py).
+- Released leases have their workflow run cancelled. Its teardown ends the
+  ephemeral device's membership; the pool never forgets a device by name.
+- A lease worker is the full device key matched from that run's
+  lease-identity artifact to one live redemption in the CI group, never a
+  device name chosen by the join-key holder.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
+import hashlib
+import io
 import json
 import os
 import re
@@ -58,10 +64,11 @@ import signal
 import subprocess
 import sys
 import tarfile
-import io
 import threading
 import time
 import traceback
+import zipfile
+import zlib
 from pathlib import Path
 
 REPO = "Abdk4Moura/tunlion"
@@ -74,6 +81,9 @@ WENV = ["--env", "HOME=/home/runner"]
 LIVE = ("requested", "booting", "warming", "ready", "busy", "retiring", "releasing")
 SERVING = ("ready", "busy")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+DEVICE_ID_RE = re.compile(r"[0-9a-f]{16,64}")
+DEVICE_KEY_RE = re.compile(r"[0-9a-f]{64}")
+READY = f"test -f {REMOTE_ROOT}/worker.env"
 LABEL_BASE = 90000
 
 
@@ -81,27 +91,48 @@ def lease_label(host, n):
     return f"ci-worker-{host}-{LABEL_BASE + n}"
 
 
-def is_lease_label(host, name):
-    return re.fullmatch(re.escape(f"ci-worker-{host}-") + r"\d+", name) is not None
-
-# Probed on a candidate device: is this the daemon started by OUR run?
-# (Same check as appropriator-guardrails/lease_worker.py.)
-IDENTITY = r'''
-import os,json,sys
-expected=sys.argv[1]
-found=[]
-for p in os.listdir('/proc'):
-    if not p.isdigit(): continue
+def lease_device_id(blob):
+    """Read the bounded ID written by the workflow, without extracting files."""
+    if not isinstance(blob, (bytes, bytearray)) or not blob or len(blob) > 65536:
+        return None
     try:
-        cmd=open('/proc/'+p+'/cmdline','rb').read().split(b'\0')
-        if b'up' not in cmd or b'tunlion' not in cmd[0]: continue
-        env=dict(x.split(b'=',1) for x in open('/proc/'+p+'/environ','rb').read().split(b'\0') if b'=' in x)
-        if env.get(b'GITHUB_RUN_ID',b'').decode()==expected: found.append(int(p))
-    except OSError: pass
-assert len(found)==1, 'not this run'
-assert os.path.isfile('/home/runner/work/_temp/tunlion-work/worker.env'), 'not serving yet'
-print('LEASE_IDENTITY='+json.dumps({'run':expected,'daemon_pid':found[0]}))
-'''
+        with zipfile.ZipFile(io.BytesIO(bytes(blob))) as archive:
+            entries = archive.infolist()
+            if len(entries) != 1:
+                return None
+            entry = entries[0]
+            if entry.filename != "device-id" or entry.file_size > 128:
+                return None
+            with archive.open(entry, "r") as member:
+                raw = member.read(129)
+            if len(raw) > 128:
+                return None
+            device_id = raw.decode("ascii").strip().lower()
+    except (EOFError, RuntimeError, ValueError, OSError, zipfile.BadZipFile, zlib.error):
+        return None
+    return device_id if DEVICE_ID_RE.fullmatch(device_id) else None
+
+
+def redeemed_device(keys, group, device_id, now):
+    """Return the unique full device key redeemed under a live CI join key."""
+    hits = set()
+    for key in keys:
+        if not isinstance(key, dict):
+            continue
+        groups = key.get("groups")
+        if not isinstance(groups, (list, tuple, set, frozenset)) or group not in groups:
+            continue
+        if key.get("revoked") or key.get("expired"):
+            continue
+        expires = key.get("expires")
+        if expires is not None and (type(expires) not in (int, float) or expires <= now):
+            continue
+        devices = key.get("devices")
+        if not isinstance(devices, (list, tuple, set, frozenset)):
+            continue
+        hits.update(d for d in devices
+                    if isinstance(d, str) and DEVICE_KEY_RE.fullmatch(d) and d.startswith(device_id))
+    return hits.pop() if len(hits) == 1 else None
 
 
 def utcnow() -> str:
@@ -136,9 +167,39 @@ def gh_api(path, method="GET", fields=None, timeout=30):
     return json.loads(out) if out.strip() else {}
 
 
+def gh_artifact_zip(artifact_id):
+    if type(artifact_id) is not int or artifact_id <= 0:
+        return None
+    try:
+        r = subprocess.run(["gh", "api", f"repos/{REPO}/actions/artifacts/{artifact_id}/zip"],
+                           capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def local_pool_sha256(path=None):
+    return hashlib.sha256((Path(__file__) if path is None else Path(path)).read_bytes()).hexdigest()
+
+
+def main_pool_sha256():
+    content = gh_api("contents/scripts/warm-pool/pool.py?ref=main", timeout=5)
+    if (not isinstance(content, dict) or content.get("type") != "file"
+            or content.get("encoding") != "base64" or not isinstance(content.get("content"), str)):
+        raise ValueError("unexpected pool.py contents response")
+    encoded = "".join(content["content"].split())
+    if len(encoded) > 2_000_000:
+        raise ValueError("pool.py contents response is unexpectedly large")
+    raw = base64.b64decode(encoded, validate=True)
+    if content.get("size") is not None and content["size"] != len(raw):
+        raise ValueError("pool.py contents size does not match its body")
+    return hashlib.sha256(raw).hexdigest()
+
+
 class Pool:
     def __init__(self, a):
         self.a = a
+        self.ci_group = getattr(a, "ci_group", None) or os.environ.get("WARM_POOL_CI_GROUP", "ci")
         self.dir = Path(a.state_dir)
         (self.dir / "logs").mkdir(parents=True, exist_ok=True)
         (self.dir / "submit").mkdir(exist_ok=True)
@@ -624,35 +685,57 @@ class Pool:
                 r = gh_api(f"actions/runs/{run_id}")
                 if r["status"] == "completed":
                     return self.fail_provision(label, f"lease run ended before it served: {r['conclusion']}")
-                name = self.find_worker(run_id)
-                if name:
+                worker = self.find_worker(label, run_id)
+                if worker:
                     with self.lock:
-                        l["worker"] = name
+                        if any(v.get("worker") == worker for v in self.live_leases().values()):
+                            continue
+                        l["worker"] = worker
                         l["verified"] = time.time()
                         l["state"] = "warming"
                         self.save()
-                    self.event("lease_serving", lease=label, worker=name, run=run_id,
+                    self.event("lease_serving", lease=label, worker=worker, run=run_id,
                                boot_s=round(time.time() - l["requested"], 1))
                     return self.warm(label)
             time.sleep(8)
         self.fail_provision(label, "the lease never served within 15 minutes")
 
-    def find_worker(self, run_id):
-        with self.lock:
-            taken = {v.get("worker") for v in self.live_leases().values() if v.get("worker")}
-        rc, out, err = run(["tunlion", "devices", "--json"], timeout=30)
+    def find_worker(self, label, run_id):
+        # A join-key holder chooses its own name. Use only a Run-scoped
+        # artifact matched to the unique key redemption into the CI group.
+        # Malformed or transient discovery data means "not yet", never a
+        # guessed worker: provisioning retries until its own deadline.
+        try:
+            listing = gh_api(f"actions/runs/{run_id}/artifacts?per_page=100")
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return None
+        artifacts = listing.get("artifacts") if isinstance(listing, dict) else None
+        if not isinstance(artifacts, list):
+            return None
+        exact = [a for a in artifacts
+                 if isinstance(a, dict) and a.get("name") == f"lease-identity-{label}"
+                 and a.get("expired") is not True]
+        if len(exact) != 1:
+            return None
+        device_id = lease_device_id(gh_artifact_zip(exact[0].get("id")))
+        if device_id is None:
+            return None
+        rc, out, _ = run(["tunlion", "join-keys", "--json"], timeout=30)
         if rc != 0:
             return None
-        devs = json.loads(out).get("data", {}).get("devices", [])
-        env = dict(os.environ, TUNLION_NO_WARM_REUSE="1")
-        for d in devs:
-            n = d.get("name", "")
-            if not n.startswith("ci-worker-") or not d.get("online") or n in taken:
-                continue
-            rc, out, err = run(["tunlion", "exec", n, "--", "python3", "-c", IDENTITY, run_id], timeout=25, env=env)
-            if rc == 0 and "LEASE_IDENTITY=" in out:
-                return n
-        return None
+        try:
+            payload = json.loads(out)
+            keys = payload.get("keys") if isinstance(payload, dict) else None
+            if not isinstance(keys, list):
+                return None
+            worker = redeemed_device(keys, self.ci_group, device_id, time.time())
+        except (TypeError, ValueError):
+            return None
+        with self.lock:
+            if not worker or any(v.get("worker") == worker for v in self.live_leases().values()):
+                return None
+        rc, _, _ = run(["tunlion", "exec", worker, "--", "sh", "-c", READY], timeout=25)
+        return worker if rc == 0 else None
 
     def ship(self, worker):
         buf = io.BytesIO()
@@ -681,15 +764,18 @@ class Pool:
             main = heads.get("main")
         if not main:
             return self.fail_provision(label, "could not read main's head")
-        # The warm-up: the full fast lane on main. Its verdict is not posted
-        # (main gets its own job); what matters is the warm target dir.
+        # Build every fast-lane test set. Main's normal job still runs the
+        # tests and posts the verdict; admission only needs the warm target.
         wid = f"warm-{label.rsplit('-', 1)[1]}"
-        rc, out, err = run(["tunlion", "exec", w, *WENV, "--", "bash", REMOTE_BIN + "/runner.sh", "job", wid,
-                            main, main, "--all"], timeout=3600)
+        rc, out, err = run(["tunlion", "exec", w, *WENV, "--", "bash", REMOTE_BIN + "/runner.sh", "prewarm",
+                            wid, main], timeout=3600)
         res = parse_result(out)
         (self.dir / "logs" / f"{wid}-{label}.log").write_text(out + "\n--- stderr ---\n" + err)
-        if res is None or res.get("verdict") == "error":
-            return self.fail_provision(label, "warm-up job gave no result: " + (out + err).strip()[-300:])
+        if (rc != 0 or not isinstance(res, dict) or res.get("kind") != "prewarm" or res.get("id") != wid
+                or res.get("head") != main or res.get("verdict") != "pass"):
+            detail = res.get("summary") if isinstance(res, dict) else None
+            detail = detail or (out + err).strip()[-200:] or "no result"
+            return self.fail_provision(label, f"warm-up build did not pass (exec {rc}): {detail}")
         with self.lock:
             l["state"] = "ready"
             l["admitted"] = time.time()
@@ -738,18 +824,6 @@ class Pool:
                         cancelled = True
                     time.sleep(10)
                 note["run_completed"] = True
-            name = l.get("worker")
-            if name and is_lease_label(self.a.host_name, name):
-                deadline = time.time() + 180
-                while time.time() < deadline:
-                    rc, out, err = run(["tunlion", "devices", "--json"], timeout=30)
-                    devs = {d["name"]: d for d in json.loads(out).get("data", {}).get("devices", [])} if rc == 0 else None
-                    if devs is not None and (name not in devs or not devs[name].get("online")):
-                        if name in devs:
-                            run(["tunlion", "devices", "forget", "-y", name], timeout=30)
-                            note["forgot"] = name
-                        break
-                    time.sleep(10)
         except Exception as e:
             note["error"] = repr(e)[:200]
         with self.lock:
@@ -859,6 +933,9 @@ class Pool:
                 self.event("reshipped", lease=k, worker=v["worker"], ok=rc == 0)
 
     def serve(self):
+        self.s["pool_sha256"] = local_pool_sha256()
+        self.save()
+        self.event("pool_started", sha256=self.s["pool_sha256"])
         self.adopt()
         threading.Thread(target=self.poller, daemon=True).start()
         last_health = 0.0
@@ -893,9 +970,21 @@ def cmd_status(a):
         print("no pool state at", p)
         return 1
     s = json.loads(p.read_text())
+    running_hash = s.get("pool_sha256")
+    main_hash = None
+    if running_hash:
+        try:
+            main_hash = main_pool_sha256()
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+            pass
+    matches = running_hash == main_hash if running_hash and main_hash else None
     if a.json:
+        s["main_pool_sha256"] = main_hash
+        s["pool_matches_main"] = matches
         print(json.dumps(s, indent=1))
         return 0
+    version = "unknown" if matches is None else ("matches main" if matches else "DIFFERS from main")
+    print(f"pool.py version: {version} (running={running_hash or '-'}, main={main_hash or '-'})")
     now = time.time()
     print(f"mode={s.get('mode')} failures={s.get('failures')} "
           f"backoff={max(0, round((s.get('backoff_until', 0) - now) / 60, 1))}min "
