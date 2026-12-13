@@ -251,7 +251,7 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
                     CoreInviteEnd.Expired -> expired = true
                 }
             }
-            is CoreInviteResult.Failed -> failure = r.failure.message
+            is CoreInviteResult.Failed -> failure = inviteFailureReason(r.failure)
         }
     }
     Text(when (kind) {
@@ -305,6 +305,36 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
 
 private val LENGTHS = listOf("1 hour" to 3_600L, "Today" to 0L, "7 days" to 604_800L, "30 days" to 2_592_000L)
 
+/**
+ * Why a code could not be made, as one fragment for [ConnectStrings.failed].
+ * A timeout or a connection failure says just that: it never claims the
+ * code was mistyped, already used or expired, because the other side said
+ * none of those. Anything else is the core's own typed reason.
+ */
+internal fun inviteFailureReason(failure: CoreResult.Failure): String = when (failure.kind) {
+    CoreErrorKind.UNREACHABLE, CoreErrorKind.NETWORK -> "the other device did not answer in time"
+    else -> failure.message.trimEnd('.')
+}
+
+/**
+ * A spoken code at code size, breaking only at its hyphens: each piece
+ * (word or number, with its dash) never splits mid-word, however narrow
+ * the phone. Read aloud it is one code, digits spaced for the ear.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun SpokenCode(code: String, modifier: Modifier = Modifier) {
+    val tl = LocalTl.current
+    val pieces = code.split('-').filter { it.isNotEmpty() }
+    FlowRow(modifier.fillMaxWidth().semantics(mergeDescendants = true) {
+        contentDescription = "Code ${code.toList().joinToString(" ")}"
+    }, horizontalArrangement = Arrangement.Center, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        pieces.forEachIndexed { i, piece ->
+            Text(if (i == 0) piece else "-$piece", style = TlType.code, color = tl.ink, softWrap = false)
+        }
+    }
+}
+
 @Composable
 private fun CodeCard(invite: CoreInvite, kind: CoreInviteKind) {
     val tl = LocalTl.current
@@ -316,8 +346,7 @@ private fun CodeCard(invite: CoreInvite, kind: CoreInviteKind) {
         // A spoken code is read across a room; a signed invitation is too long to read, so it is
         // scanned, or copied and sent. It is a credential: never logged, shared only by the person.
         val spoken = invite.code.length <= 40
-        if (spoken) Text(invite.code, style = TlType.mono.copy(fontSize = 30.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.5.sp),
-            color = tl.ink, textAlign = TextAlign.Center, modifier = Modifier.semantics { contentDescription = "Code ${invite.code.toList().joinToString(" ")}" })
+        if (spoken) SpokenCode(invite.code)
         Text(ConnectStrings.endsIn(left), style = TlType.small, color = tl.sub)
         QrCode(invite.qr, Modifier.size(if (spoken) 196.dp else 260.dp).clip(Radii.control).background(Color.White).padding(10.dp))
         Text(if (spoken) ConnectStrings.runThere() else ConnectStrings.RUN_THERE_INVITATION, style = TlType.small, color = tl.sub, textAlign = TextAlign.Center)

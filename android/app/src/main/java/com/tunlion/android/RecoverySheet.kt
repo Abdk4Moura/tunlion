@@ -60,11 +60,11 @@ internal fun PrintSheetAction(phrase: String) {
     val context = LocalContext.current
     var asking by remember { mutableStateOf(false) }
     QuietLink(SheetStrings.PRINT, androidx.compose.ui.Modifier.fillMaxWidth()) { asking = true }
-    if (asking) AlertDialog(onDismissRequest = { asking = false },
-        title = { Text(SheetStrings.WARN_TITLE) }, text = { Text(SheetStrings.WARN) },
-        confirmButton = { TextButton(onClick = {
+    if (asking) TlConfirmDialog(SheetStrings.WARN_TITLE, SheetStrings.WARN,
+        confirmLabel = SheetStrings.GO, dismissLabel = SheetStrings.CANCEL,
+        onConfirm = {
             asking = false
             PrintHelper(context).apply { scaleMode = PrintHelper.SCALE_MODE_FIT }.printBitmap("tunlion recovery sheet", recoverySheet(phrase))
-        }) { Text(SheetStrings.GO, color = tl.ink) } },
-        dismissButton = { TextButton(onClick = { asking = false }) { Text(SheetStrings.CANCEL, color = tl.ink) } })
+        },
+        onDismiss = { asking = false })
 }
