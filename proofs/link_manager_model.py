@@ -652,8 +652,13 @@ def check_structure():
     if "peer_daemon: l.peer_daemon" not in conn_src:
         raise SystemExit("S3: the resolver does not observe Link::peer_daemon")
     # S5: the flap rule and the warm-hold hold are applied where they must be.
+    # unlink split (structural P1): `unlink` is now a thin wrapper and the
+    # recording lives in `unlink_inner`, the single body every removal
+    # funnels through. Same invariant, new locus.
     unlink = re.search(r"fn unlink\(.*?\n    }\n", conn_src, re.S)
-    if not unlink or "self.note_direct_link_end(pid)" not in unlink.group(0):
+    unlink_inner = re.search(r"fn unlink_inner\(.*?\n    }\n", conn_src, re.S)
+    unlink_bodies = "".join(m.group(0) for m in (unlink, unlink_inner) if m)
+    if not unlink_bodies or "self.note_direct_link_end(pid)" not in unlink_bodies:
         raise SystemExit("S5: unlink no longer records how a direct path ended")
     if "held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid)" not in conn_src:
         raise SystemExit("S5: warm-hold's held no longer requires verified + daemon + carrying")
