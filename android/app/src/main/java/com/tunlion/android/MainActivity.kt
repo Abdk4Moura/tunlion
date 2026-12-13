@@ -8,6 +8,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 
 class MainActivity : FragmentActivity() {
+    /** Code from a join link (https://tunlion.net/j#<code>) that opened this activity. */
+    private var openedJoinCode by mutableStateOf<String?>(null)
+
+    private fun handleJoinIntent(intent: android.content.Intent?) {
+        openedJoinCode = intent?.takeIf { it.action == android.content.Intent.ACTION_VIEW }
+            ?.data?.let { JoinEntry.linkCode(it.toString()) }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleJoinIntent(intent)
+    }
+
     private var feedbackEnabled by mutableStateOf(true)
     private var feedbackImage by mutableStateOf<android.graphics.Bitmap?>(null)
     private var capturing = false
@@ -20,6 +34,7 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         feedbackEnabled = getPreferences(MODE_PRIVATE).getBoolean("shake_feedback", true)
+        handleJoinIntent(intent)
         shake = FeedbackShake(this) { openFeedback() }
         setContent {
             val core = remember { demoCore() ?: NativeTunlionCore.get(this.applicationContext) }
@@ -31,6 +46,7 @@ class MainActivity : FragmentActivity() {
                         shake.stop()
                         if (enabled && resumed) shake.start()
                     }, onFeedback = { openFeedback() }, onSensitiveScreen = { sensitiveScreen = it },
+                    openedJoinCode = openedJoinCode,
                     demoScreen = if (core is NativeTunlionCore) null else intent.getStringExtra("tl.demo.screen"))
                 val review = remember { reviewHook((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) }
                 feedbackImage?.let { image ->

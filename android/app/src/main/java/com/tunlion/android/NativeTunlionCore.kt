@@ -164,9 +164,25 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     internal fun stopReceiver() = session.stop()
     internal fun receiverState() = session.status().engine
 
-    override suspend fun joinCode(code: String, remember: Boolean) = enrollmentUnavailable()
-    private fun enrollmentUnavailable() = CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED,
-        "Joining with a code is not available in this build. Nothing was joined.")
+    /**
+     * Redeem a spoken or linked code through the core (rendezvous, pairing
+     * proof, nearby-number confirm, then commit; see Core::redeem_join_code).
+     * The core fails typed until the ceremony lands: no identity is a plain
+     * "set this phone up first" sentence, never a terminal instruction.
+     */
+    override suspend fun joinCode(code: String, remember: Boolean): CoreResult = withContext(Dispatchers.IO) {
+        try {
+            session.redeemJoinCode(code, NativeJoinAs.TEMPORARY, null)
+            CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED,
+                "Joining with a code is not available in this build yet. Nothing was joined.")
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: CoreException.Identity) {
+            if (error.message?.contains("no identity") == true)
+                CoreResult.Failure(CoreErrorKind.NO_IDENTITY,
+                    "Set this phone up first, then enter the code again. Nothing was joined.")
+            else coreFailure(error)
+        } catch (error: CoreException) { coreFailure(error) }
+    }
 
     /** The core parses, verifies and judges expiry. This only projects its record. */
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = withContext(Dispatchers.IO) {
