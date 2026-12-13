@@ -10255,3 +10255,78 @@ async fn drop_of_older_link_keeps_newer_in_flight_build() {
         "a newer in-flight build was cancelled by the older link's drop"
     );
 }
+
+/// Security (gateU6 shape): an impostor link at verdict Up whose identity
+/// proof fails is dropped AT ONCE by the refusing caller. The refusal
+/// reason is `Refused` (immediate), so the Up-verdict gate never refuses the
+/// drop, and the teardown log names the refusing caller (the instrument
+/// gates grep for), never the forwarding entry in the manager.
+#[tokio::test]
+async fn an_up_impostor_link_is_dropped_at_once_and_names_the_refusing_caller() {
+    struct CaptureLog(Arc<std::sync::Mutex<Vec<String>>>);
+    impl crate::host::LogSink for CaptureLog {
+        fn debug(&self, line: &str) {
+            self.0.lock().unwrap().push(line.to_string());
+        }
+        fn trace(&self, _line: &str) {}
+        fn say(&self, _line: &str) {}
+        fn critical(&self, _line: &str) {}
+        fn paint(&self, _tone: crate::host::Tone, s: &str) -> String {
+            s.to_string()
+        }
+        fn glyph_ok(&self) -> &'static str {
+            "ok"
+        }
+        fn glyph_warn(&self) -> &'static str {
+            "!"
+        }
+        fn enabled(&self, _level: crate::host::Level) -> bool {
+            true
+        }
+    }
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut conn = Conn::for_command(
+        filament_transport::TransportContext::default(),
+        "http://127.0.0.1:9",
+        sio,
+        tx,
+        "zz-me".to_string(),
+        false,
+        None,
+        false,
+        false,
+        Arc::new(CaptureLog(lines.clone())),
+        Arc::new(TestHost::default()),
+    );
+    lock_ice(&conn.builds.ice_cache).cfg = Some((
+        Instant::now(),
+        net::ServerConfig {
+            ice_servers: vec![],
+            chunk_size: 16 * 1024,
+        },
+    ));
+    let pid = "sid-impostor";
+    conn.links
+        .insert(pid.into(), direct_link(pid, "mac", "user@mac", FlapQuic::healthy()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(
+            conn.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ),
+        "premise: the impostor link stands at verdict Up"
+    );
+    conn.retire_link(pid, DropReason::Refused);
+    assert!(
+        !conn.links.contains_key(pid),
+        "an Up impostor link was not dropped at once"
+    );
+    let captured = lines.lock().unwrap().join("\n");
+    assert!(
+        captured.contains(&format!("drop_link({pid}) ordered by")) && captured.contains("warm_identity_tests"),
+        "the drop log does not name the refusing caller: {captured}"
+    );
+}

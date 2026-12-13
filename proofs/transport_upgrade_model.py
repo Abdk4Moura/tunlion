@@ -788,21 +788,25 @@ if __name__ == '__main__':
     # is LATE again and every "main today" line below would be describing a
     # design the code no longer runs.
     MAIN_DESIGN = PATHSET
+    # Teardown locus note (structural P1): non-manager callers now reach the
+    # gate through `retire_link`; `start_direct_inner`'s one teardown is that
+    # entry. The invariant is unchanged - exactly one teardown, of a link
+    # already dead, and never a promotion teardown of the serving link.
     promote_teardown = re.search(
-        r"intent\s*==\s*DirectIntent::Promote\s*\{\s*self\.drop_link", body
+        r"intent\s*==\s*DirectIntent::Promote\s*\{\s*self\.(?:drop_link|retire_link)", body
     )
     if promote_teardown:
         print("\n  MAIN DESIGN DRIFTED: start_direct_inner tears the serving link")
         print("  down for a promotion again, so main is LATE, not PATHSET.")
         print("  Restore make-before-break, or re-label MAIN_DESIGN and the T4 lines.")
         sys.exit(1)
-    drops = body.count("self.drop_link(")
+    drops = body.count("self.drop_link(") + body.count("self.retire_link(")
     if drops != 1 or "if link_dead {\n            // The link is already dead" not in body:
         print("\n  MAIN DESIGN UNVERIFIABLE: start_direct_inner's only teardown")
-        print(f"  should be of an already-dead link; found {drops} drop_link calls.")
+        print(f"  should be of an already-dead link; found {drops} teardown calls.")
         sys.exit(1)
     print(f"  main design: {MAIN_DESIGN} (no promotion teardown in start_direct_inner;")
-    print("  its one drop_link is of a link already dead).")
+    print("  its one teardown (retire_link, the manager entry) is of a link already dead).")
 
     print(f"  calibration current: tree is {tree_state}, calibrated for")
     print(f"  {CALIBRATED_FOR}. Fails LOUD on drift; cleared by re-deriving and")
