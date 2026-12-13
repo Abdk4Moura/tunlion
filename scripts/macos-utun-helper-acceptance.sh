@@ -72,6 +72,22 @@ stop() { T down --yes >>"$EV/mac.log" 2>&1; sleep 2; }
 chmod 600 "$INV/mac.key"   # an artifact download is world-readable; join refuses that
 T join --invite-file "$INV/mac.key" --name "$MAC_NAME" >>"$EV/mac.log" 2>&1 || { rec join FAIL "join"; exit 1; }
 T set explicit-only on >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only on"
+# The access store must exist before any expose below can publish a grant
+# the gate honours; without it the share step is skipped and the peer is
+# dropped at the gate however the binding reads locally.
+T setup --phrase-out "$WORK/phrase.txt" --posture files --yes >>"$EV/mac.log" 2>&1 || rec setup FAIL "setup"
+# The gate's LAN rule admits only devices this store enrols, and the join
+# did not put the Linux owner in this store as an enrolment. Enrol it
+# explicitly (queue, then confirm with the setup phrase; exit 17 from
+# enrol is "queued", and a zero pending count needs no confirm).
+T enrol "$PEER_NAME" --json >>"$EV/mac.log" 2>&1; echo "enrol peer rc=$?" >>"$EV/mac.log"
+n=$(T pending --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("count", 0))' 2>/dev/null)
+if [ "${n:-0}" != "0" ]; then
+  # Not via T(): T feeds the binary /dev/null, which would starve the
+  # phrase on stdin (the names stage below calls the binary directly too).
+  env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" pending confirm --phrase-file - --yes \
+    <"$WORK/phrase.txt" >>"$EV/mac.log" 2>&1 || rec setup FAIL "enrol peer confirm"
+fi
 
 # ---- fallback: no helper ----------------------------------------------------
 [ ! -e "$PLIST" ] && [ ! -e "$SOCK" ] || rec fallback FAIL "a helper is already installed"
@@ -125,7 +141,15 @@ T status > "$EV/status-kernel.txt" 2>&1
 check handoff-status "status says overlay: kernel" grep -q "overlay: kernel" "$EV/status-kernel.txt"
 
 # Tell the peer the invitation is claimed, so it deletes the artifact.
-curl -fsS --max-time 15 -g "http://[$PEER_V6]:8766/claimed" >/dev/null 2>&1 || log "could not report the claim"
+# The peer confirms our enrolment when it sees the join land; until that
+# lands the gate drops this fetch, so retry on the observable state
+# (the fetch succeeding) for a bounded window instead of one attempt.
+claim_ok=""
+for _ in $(seq 1 30); do
+  if curl -fsS --max-time 5 -g "http://[$PEER_V6]:8766/claimed" >/dev/null 2>&1; then claim_ok=1; break; fi
+  sleep 2
+done
+[ -n "$claim_ok" ] || log "could not report the claim"
 
 # ---- outbound: curl over the overlay to the Linux peer --------------------------
 route -n get -inet6 "$PEER_V6" > "$EV/route-get-peer.txt" 2>&1
@@ -141,7 +165,7 @@ probe() { curl -fsS --max-time 20 -g "http://[$PEER_V6]:8766/probe/$MY_V6/$1" | 
 python3 -m http.server 9081 --bind 127.0.0.1 >"$EV/srv-9081.log" 2>&1 & S1=$!
 python3 -m http.server 8082 --bind :: >"$EV/srv-8082.log" 2>&1 & S2=$!
 sleep 1
-T expose 8081 --to 127.0.0.1:9081 >>"$EV/mac.log" 2>&1
+T expose 8081 --to 127.0.0.1:9081 --peer "$PEER_NAME" >>"$EV/mac.log" 2>&1
 sleep 4
 rc=$(probe 8081); [ "$rc" = 0 ] && rec inbound-allowed PASS "peer reaches exposed :8081 (curl rc 0)" || rec inbound-allowed FAIL "curl rc $rc"
 # Diagnostic only: whether a local app reaches this Mac's own overlay address.
@@ -167,47 +191,62 @@ T status --json > "$EV/status-after-denied.json" 2>&1
 # Control: the SAME listener, with only the gate's decision changed. Off,
 # the owner's fleet device may reach anything listening here.
 T set explicit-only off >>"$EV/mac.log" 2>&1
-sleep 6
-rc=$(probe 8082); [ "$rc" = 0 ] && rec inbound-control-gate-off PASS "same :8082 listener answers once explicit-only is off (curl rc 0)" || rec inbound-control-gate-off FAIL "curl rc $rc"
+# The toggle takes effect on the next `tunlion up` (the set says so), so
+# restart the daemon and wait for kernel L3 before probing, not a sleep.
+stop; start; wait_l3 kernel >/dev/null || true
+# Evidence for the gate decision at this point: who this store enrols, and
+# whether the probe's packets are dropped at the gate (drops delta) or
+# delivered and lost downstream (no delta).
+T owner list > "$EV/owner-list-gateoff.txt" 2>&1 || true
+d0=$(drops)
+rc=$(probe 8082); d1=$(drops)
+log "gate-off probe rc=$rc port-drops $d0 -> $d1"
+T status --json > "$EV/status-gateoff.json" 2>&1 || true
+[ "$rc" = 0 ] && rec inbound-control-gate-off PASS "same :8082 listener answers once explicit-only is off (curl rc 0)" || rec inbound-control-gate-off FAIL "curl rc $rc"
 T set explicit-only on >>"$EV/mac.log" 2>&1
-sleep 6
+stop; start; wait_l3 kernel >/dev/null || true
 rc=$(probe 8082); [ "$rc" != 0 ] && rec inbound-denied-again PASS "refused again once explicit-only is back on (curl rc $rc)" || rec inbound-denied-again FAIL "curl rc $rc"
 T status --json > "$EV/status-after-controls.json" 2>&1
-kill $S2 2>/dev/null
+# Reap S2 now: an unreaped kill makes bash print its Terminated notice at
+# the next command, which the 2>&1 status capture below would swallow
+# into the JSON file and break its parse.
+kill $S2 2>/dev/null; wait $S2 2>/dev/null || true
 
 # ---- names: the mesh label (from the root) and a local mesh name, by the helper -----
 MESH="cimesh$(printf '%05d' $((RANDOM % 100000)))"
-T setup --phrase-out "$WORK/phrase.txt" --posture files --yes >>"$EV/mac.log" 2>&1 || rec names-setup FAIL "setup"
+# (setup ran right after join, above, so expose could publish grants.)
 T status --json > "$EV/status-names.json" 2>&1
-LABEL=$(/usr/bin/python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("names") or {}).get("label") or "")' "$EV/status-names.json")
-[ ${#LABEL} = 10 ] && rec names-label PASS "setup gave the mesh label $LABEL, with nothing asked" || rec names-label FAIL "label '$LABEL'"
+# MLABEL, not LABEL: $LABEL is the helper's launchd label, still used by
+# the uninstall checks below (clobbering it broke `launchctl print` there).
+MLABEL=$(/usr/bin/python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("names") or {}).get("label") or "")' "$EV/status-names.json")
+[ ${#MLABEL} = 10 ] && rec names-label PASS "setup gave the mesh label $MLABEL, with nothing asked" || rec names-label FAIL "label '$MLABEL'"
 # The label alone, before any local name: names work right after setup.
-for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $LABEL\$" && break; sleep 2; done
-check names-label-registered "scutil --dns has a resolver for the label $LABEL at the responder, with no local name set" \
-  bash -c "scutil --dns | awk '/^resolver/{d=0;n=0} /domain +: $LABEL\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}'"
+for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $MLABEL\$" && break; sleep 2; done
+check names-label-registered "scutil --dns has a resolver for the label $MLABEL at the responder, with no local name set" \
+  bash -c "scutil --dns | awk '/^resolver/{d=0;n=0} /domain +: $MLABEL\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}'"
 T set mesh-name "$MESH" >>"$EV/mac.log" 2>&1 || rec names-set FAIL "set mesh-name $MESH"
 env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" pending confirm --phrase-file - --yes \
   <"$WORK/phrase.txt" >>"$EV/mac.log" 2>&1 || rec names-sign FAIL "pending confirm"
 rm -f "$WORK/phrase.txt"
 for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $MESH\$" && break; sleep 2; done
 scutil --dns > "$EV/scutil-dns.txt"
-for d in "$LABEL" "$MESH"; do
+for d in "$MLABEL" "$MESH"; do
   check "names-registered-$d" "scutil --dns has a resolver for $d at the responder" \
     bash -c "awk '/^resolver/{d=0;n=0} /domain +: $d\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}' '$EV/scutil-dns.txt'"
 done
-check names-search "b.$LABEL is a search domain (bare names); neither $LABEL nor $MESH nor b.$MESH is" \
-  bash -c "grep -Eq 'search domain.*: b\.$LABEL\$' '$EV/scutil-dns.txt' && ! grep -Eq 'search domain.*: (b\.)?$MESH\$|search domain.*: $LABEL\$' '$EV/scutil-dns.txt'"
+check names-search "b.$MLABEL is a search domain (bare names); neither $MLABEL nor $MESH nor b.$MESH is" \
+  bash -c "grep -Eq 'search domain.*: b\.$MLABEL\$' '$EV/scutil-dns.txt' && ! grep -Eq 'search domain.*: (b\.)?$MESH\$|search domain.*: $MLABEL\$' '$EV/scutil-dns.txt'"
 # ...and the last one: the host's own search domains are tried first.
-check names-search-last "b.$LABEL comes after every other search domain" \
-  bash -c "awk '/^resolver #1/{r=1;next} /^resolver/{r=0} r&&/search domain/{last=\$NF} END{exit !(last==\"b.$LABEL\")}' '$EV/scutil-dns.txt'"
+check names-search-last "b.$MLABEL comes after every other search domain" \
+  bash -c "awk '/^resolver #1/{r=1;next} /^resolver/{r=0} r&&/search domain/{last=\$NF} END{exit !(last==\"b.$MLABEL\")}' '$EV/scutil-dns.txt'"
 # This Mac's own names: resolved by the system to its own overlay address (a
 # Mac does not answer a ping to its own utun address, so it is not pinged).
-for n in "$MAC_NAME.$LABEL" "$MAC_NAME.$MESH" "$MAC_NAME"; do
+for n in "$MAC_NAME.$MLABEL" "$MAC_NAME.$MESH" "$MAC_NAME"; do
   check "names-self-$n" "the system resolves $n to this Mac's overlay address" \
     bash -c "dscacheutil -q host -a name '$n' | tee -a '$EV/names-self.txt' | grep -q 'ipv6_address: $MY_V6'"
 done
 # The Linux peer: resolved AND reached, by its bare and its full names.
-for n in "$PEER_NAME.$LABEL" "$PEER_NAME.$MESH" "$PEER_NAME"; do
+for n in "$PEER_NAME.$MLABEL" "$PEER_NAME.$MESH" "$PEER_NAME"; do
   check "names-ping-$n" "ping6 $n resolves to the peer's overlay address and answers" \
     bash -c "ping6 -c1 -i1 '$n' 2>&1 | tee -a '$EV/names-ping.txt' | grep -q 'from $PEER_V6'"
 done
@@ -271,11 +310,11 @@ out=$($HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "second session: $out" >> "
 curl -fsS --max-time 10 -g "http://[$PEER_V6]:8766/done" >/dev/null 2>&1 || log "could not reach /done"
 
 # ---- teardown of the daemon ---------------------------------------------------------
-kill $S1 2>/dev/null
+kill $S1 2>/dev/null; wait $S1 2>/dev/null || true
 stop
 check teardown-utun "down removes $UTUN" bash -c "! ifconfig -l | tr ' ' '\\n' | grep -qx '$UTUN'"
 check teardown-routes "down removes the overlay routes" bash -c "! netstat -rn | grep -q 'fdf1:1af7:c30d::/48'"
-check teardown-dns "down removes $LABEL, $MESH and b.$LABEL from the resolver" bash -c "! scutil --dns | grep -Eq 'domain.*: (b\.)?($MESH|$LABEL)\$'"
+check teardown-dns "down removes $MLABEL, $MESH and b.$MLABEL from the resolver" bash -c "! scutil --dns | grep -Eq 'domain.*: (b\.)?($MESH|$MLABEL)\$'"
 
 # ---- security: route policy, on the session the daemon gave back -------------------
 # An idle connection that never opens is closed (10 s), and frees the slot.
