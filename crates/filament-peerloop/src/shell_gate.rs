@@ -357,8 +357,8 @@ mod tests {
     }
 
     /// A temporary session's veto on a busy store: an ADMISSION refuses
-    /// (`NoChain`) while a writer holds the lock — the snapshot's outcome
-    /// is not the store's yet — while a recheck keeps its last answer
+    /// (`NoChain`) while a writer holds the lock, the snapshot's outcome
+    /// is not the store's yet, while a recheck keeps its last answer
     /// from the published snapshot.
     #[tokio::test]
     async fn the_agreement_veto_refuses_an_admission_while_busy() {

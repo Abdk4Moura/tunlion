@@ -172,7 +172,7 @@ impl RecvIdentity for SlowIdentity {
 /// A one-shot release gate for the slow-store fake: the promotion blocks
 /// until the test releases it, bounded so a test that never reaches the
 /// promotion (or fails an assertion before releasing) cannot strand the
-/// lane worker forever — the wait times out and the promotion errors.
+/// lane worker forever, the wait times out and the promotion errors.
 struct TestGate {
     released: Mutex<bool>,
     cond: std::sync::Condvar,
