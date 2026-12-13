@@ -7,8 +7,7 @@
 //! route only after three checks pass:
 //!
 //!   1. address-is-key:  addr == addr_from_pubkey(pubkey)   (no arbitrary IP)
-//!   2. channel binding: cb  == this_link.channel_binding() (no replay onto
-//!                                                            another link)
+//!   2. channel binding: cb == this_link.channel_binding() (no replay onto another link)
 //!   3. possession:      Ed25519_verify(pubkey, msg, sig)   (holds the key)
 //!
 //! Together these make route hijack, replay, and IP spoofing infeasible even for
@@ -23,7 +22,7 @@
 
 use std::net::Ipv6Addr;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use sha2::{Digest, Sha256};
 
