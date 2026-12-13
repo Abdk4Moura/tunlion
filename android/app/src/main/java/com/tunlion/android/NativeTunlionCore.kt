@@ -95,7 +95,9 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             enrollmentSupported = enrollment.state == NativeEnrollmentSupport.SUPPORTED,
             enrollmentReason = enrollment.reason,
             // CoreSession has no spoken-code enrollment surface.
-            codeEnrollmentSupported = false,
+            // Code redemption is linked in this build (Core::redeem_join_code);
+            // the typed failure, when there is one, says so on screen.
+            codeEnrollmentSupported = true,
             transfers = history.records().takeLast(20).reversed().map {
                 CoreTransfer(it.optString("file"), it.optString("direction") == "in", it.optBoolean("ok"), history.saved(it))
             })
@@ -165,23 +167,55 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     internal fun receiverState() = session.status().engine
 
     /**
-     * Redeem a spoken or linked code through the core (rendezvous, pairing
-     * proof, nearby-number confirm, then commit; see Core::redeem_join_code).
-     * The core fails typed until the ceremony lands: no identity is a plain
-     * "set this phone up first" sentence, never a terminal instruction.
+     * Redeem a spoken or linked code through the core: start the ceremony,
+     * then poll `wait_redeem` to its terminal state (the core owns the
+     * rendezvous, PAKE proof and commit; see Core::redeem_join_code).
+     * No identity fails typed with the plain set-up-first sentence.
      */
-    override suspend fun joinCode(code: String, remember: Boolean): CoreResult = withContext(Dispatchers.IO) {
-        try {
-            session.redeemJoinCode(code, NativeJoinAs.TEMPORARY, null)
-            CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED,
-                "Joining with a code is not available in this build yet. Nothing was joined.")
+    override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = withContext(Dispatchers.IO) {
+        val id = try {
+            session.redeemJoinCode(code, if (joinAs == JoinAs.OWN_DEVICE) NativeJoinAs.MINE else NativeJoinAs.TEMPORARY, null)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: CoreException.Identity) {
-            if (error.message?.contains("no identity") == true)
+            val failure = if (error.message?.contains("no identity") == true)
                 CoreResult.Failure(CoreErrorKind.NO_IDENTITY,
                     "Set this phone up first, then enter the code again. Nothing was joined.")
             else coreFailure(error)
-        } catch (error: CoreException) { coreFailure(error) }
+            return@withContext CoreJoinOutcome.Failed(failure)
+        } catch (error: CoreException) {
+            return@withContext CoreJoinOutcome.Failed(coreFailure(error))
+        }
+        try {
+            while (true) {
+                val status = session.waitRedeem(id, 5uL)
+                when (status.state) {
+                    uniffi.tunlion_core.RedeemState.COMMITTED ->
+                        return@withContext CoreJoinOutcome.Joined(
+                            ownerConsent = null,
+                            devicePub = status.result?.devicePub.orEmpty(),
+                        )
+                    uniffi.tunlion_core.RedeemState.FAILED -> {
+                        val text = status.failure ?: "Joining with the code did not finish. Nothing was joined."
+                        val kind = when {
+                            text == "This code was already used by another device." -> CoreErrorKind.DENIED
+                            text.contains("signaling") || text.contains("did not answer") -> CoreErrorKind.UNREACHABLE
+                            else -> CoreErrorKind.INTERNAL
+                        }
+                        return@withContext CoreJoinOutcome.Failed(CoreResult.Failure(kind, text))
+                    }
+                    uniffi.tunlion_core.RedeemState.ENDED ->
+                        return@withContext CoreJoinOutcome.Failed(CoreResult.Failure(
+                            CoreErrorKind.CANCELLED, "Joining was stopped. Nothing was joined."))
+                    else -> { /* Connecting/Proving: keep polling. */ }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            try { session.endRedeem(id) } catch (_: Exception) { }
+            throw cancelled
+        } catch (error: CoreException) {
+            return@withContext CoreJoinOutcome.Failed(coreFailure(error))
+        }
+        @Suppress("UNREACHABLE_CODE") throw IllegalStateException("redeem poll exited without a terminal state")
     }
 
     /** The core parses, verifies and judges expiry. This only projects its record. */

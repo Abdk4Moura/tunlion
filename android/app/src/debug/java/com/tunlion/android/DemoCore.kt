@@ -36,7 +36,7 @@ class DemoCore : TunlionCore {
     override fun discardIdentity() = Unit
     override suspend fun start(): CoreResult { running = true; return CoreResult.Success }
     override suspend fun stop(): CoreResult { running = false; return CoreResult.Success }
-    override suspend fun joinCode(code: String, remember: Boolean): CoreResult = no()
+    override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = CoreJoinOutcome.Failed(no())
     override suspend fun receiveCode(code: String): CoreResult = no()
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = InvitationPreviewResult.Failed(no())
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome = CoreJoinOutcome.Failed(no())

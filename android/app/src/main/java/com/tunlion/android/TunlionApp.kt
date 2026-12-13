@@ -512,12 +512,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     onSetUpPhone = { navigate(Screen.SETUP) })
                             }, onJoinCode = { code, name, joinAs ->
                                 requestNotifications()
-                                performJoin(joinAs) {
-                                    when (val result = core.joinCode(code, true)) {
-                                        is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
-                                        else -> CoreJoinOutcome.Joined(ownerConsent = null, devicePub = "")
-                                    }
-                                }
+                                performJoin(joinAs) { core.joinCode(code, name, joinAs) }
                             }, onJoinKey = { token, name, joinAs ->
                                 requestNotifications()
                                 performJoin(joinAs) { core.joinWithKey(token, name, joinAs) }
