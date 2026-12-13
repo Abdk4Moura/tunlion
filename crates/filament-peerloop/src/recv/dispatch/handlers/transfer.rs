@@ -382,6 +382,7 @@ impl RecvLoop<'_> {
         // stay on disk; the resume re-opens them from the saved offset
         // (no restart-from-zero). Only this peer's streams are dropped,
         // other links keep flowing.
+        let had_inbound = st.by_sid.keys().any(|(p, _)| *p == pid);
         let stale: Vec<(String, u32)> = st
             .by_sid
             .keys()
@@ -398,14 +399,17 @@ impl RecvLoop<'_> {
                 st.park(&host, inc);
             }
         }
-        // Two-party path switch: the receiver parks and stays put. It does
-        // NOT run the correction ladder unilaterally (no re-dial, no relay
-        // escalate of its own): the sender holds the transfer state and
-        // proposes the switch; this side answers as responder and accepts
+        // Two-party path switch: with an inbound transfer in flight this
+        // side is the receiver: park and stay put (no unilateral re-dial
+        // or relay escalate); the sender holds the transfer state and
+        // proposes the switch, this side answers as responder and accepts
         // the resume only when identity proves on the new path. Data the
         // sender keeps streaming into the parked sid is refused explicitly
-        // by the unknown-sid close, so both sides stay put until the
-        // sender's proposal lands.
-        let _ = &conn;
+        // by the unknown-sid close. With NO inbound transfer in flight this
+        // side is the sender (verdict-edge emission): propose via the ladder.
+        if !had_inbound {
+            let rung = conn.correct_stall(&pid).await;
+            log.debug(&format!("  outbound stall proposal for {pid}: rung {rung:?}"));
+        }
     }
 }

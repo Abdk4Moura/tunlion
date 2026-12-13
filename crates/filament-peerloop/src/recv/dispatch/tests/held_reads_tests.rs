@@ -844,8 +844,13 @@ fn inbound_stall_parks_without_unilateral_ladder() {
         .unwrap_or(tail.len());
     let body = &tail[..end];
     assert!(body.contains("st.park("), "inbound stall no longer parks: {body}");
+    // The ladder may run only on the sender side (no inbound in flight),
+    // after the park: receiver-side stalls stay put.
+    let park_at = body.find("st.park(").expect("park call");
+    let guard_at = body.find("if !had_inbound").expect("sender-side guard");
+    let ladder_at = body.find("correct_stall").expect("sender-side ladder call");
     assert!(
-        !body.contains("correct_stall"),
-        "receiver escalated unilaterally on inbound stall: {body}"
+        park_at < guard_at && guard_at < ladder_at,
+        "ladder reachable on the receiver path: {body}"
     );
 }

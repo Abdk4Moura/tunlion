@@ -484,6 +484,7 @@ async fn recv_run(
     let st = cleanup.state.insert(RecvState {
         by_sid: HashMap::new(),
         unknown_sid_last_close: HashMap::new(),
+        verdict_bad: Default::default(),
         completing: HashMap::new(),
         verify_fails: HashMap::new(),
         completed: 0usize,

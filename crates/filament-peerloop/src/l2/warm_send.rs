@@ -174,6 +174,14 @@ pub fn register(pid: &str, ids: &[String], tx: mpsc::UnboundedSender<Value>) -> 
 /// when the frame is an answer to a warm send's offer on that link: it went to
 /// that send, and the loop must not act on it. A frame for no live session is
 /// left to the loop (which ignores transfer answers it did not ask for).
+/// Whether a registered warm session rides link `pid` (this daemon forwards
+/// a sender client's transfers over it). Registration presence is the
+/// session's liveness: the route is removed when the session ends.
+pub fn has_live_session(pid: &str) -> bool {
+    let map = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    map.values().any(|s| s.pid == pid)
+}
+
 pub fn route_answer(pid: &str, v: &Value) -> bool {
     let Some(kind) = v["type"].as_str() else {
         return false;
