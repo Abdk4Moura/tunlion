@@ -692,8 +692,25 @@ impl Core {
     pub fn redeem_join_code(
         &self,
         code: &str,
+        join_as: crate::CoreJoinAs,
+        timeout: Option<u64>,
+    ) -> Result<String, CoreError> {
+        self.redeem_join_code_over(code, join_as, timeout, None, None, None)
+    }
+
+    /// `redeem_join_code` with per-call overrides for embedders that carry
+    /// their own answers (the CLI's `--server`, this device's display name
+    /// and `--relay`): `None` keeps the config-derived value, exactly as
+    /// the FFI entry behaves. Hidden: not part of the FFI surface.
+    #[doc(hidden)]
+    pub fn redeem_join_code_over(
+        &self,
+        code: &str,
         _join_as: crate::CoreJoinAs,
         _timeout: Option<u64>,
+        server_over: Option<String>,
+        display_name_over: Option<String>,
+        relay_only_over: Option<bool>,
     ) -> Result<String, CoreError> {
         crate::parse_claim_code(code)?;
         let store = DeviceStore::open(&self.dir);
@@ -722,7 +739,16 @@ impl Core {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
                 match rt {
-                    Ok(rt) => rt.block_on(run_redeem(dir.clone(), &code, _join_as, _timeout, &record)),
+                    Ok(rt) => rt.block_on(run_redeem(
+                        dir.clone(),
+                        &code,
+                        _join_as,
+                        _timeout,
+                        server_over.as_deref(),
+                        display_name_over.as_deref(),
+                        relay_only_over,
+                        &record,
+                    )),
                     Err(e) => Err(CoreError::Io(format!("redeem runtime unavailable: {e}"))),
                 }
             }));
@@ -869,6 +895,9 @@ async fn run_redeem(
     code: &str,
     _join_as: crate::CoreJoinAs,
     timeout: Option<u64>,
+    server_over: Option<&str>,
+    display_name_over: Option<&str>,
+    relay_only_over: Option<bool>,
     record: &RedeemRecord,
 ) -> Result<crate::CoreJoinResult, CoreError> {
     use filament_peerloop::conn::{AdoptSource, Conn, Presence};
@@ -889,11 +918,17 @@ async fn run_redeem(
     let store = DeviceStore::open(&dir);
     let settings = crate::host::CoreSettings::load(&dir)
         .map_err(|e| CoreError::Config(e.to_string()))?;
-    let server = crate::resolve_server(&settings)?;
-    let display_name = settings
-        .get("name")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "device".to_string());
+    let server = match server_over {
+        Some(s) => s.trim().to_string(),
+        None => crate::resolve_server(&settings)?,
+    };
+    let display_name = match display_name_over {
+        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+        _ => settings
+            .get("name")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "device".to_string()),
+    };
     let normalized = filament_pair::norm_code(code);
     let (my_nameplate, my_words) = filament_pair::split_code(&normalized);
     if my_nameplate.is_empty() || my_words.is_empty() {
@@ -949,7 +984,7 @@ async fn run_redeem(
         sio.clone(),
         tx.clone(),
         my_uid.clone(),
-        settings.relay_only(),
+        relay_only_over.unwrap_or_else(|| settings.relay_only()),
         None,
         false,
         filament_transport::direct::direct_enabled(),
@@ -1618,6 +1653,31 @@ mod tests {
         );
         let status = core.wait_redeem(&id, 5).expect("wait returns the terminal status");
         assert_eq!(status.state, RedeemState::Failed);
+    }
+
+    #[test]
+    fn redeem_server_override_reaches_the_ceremony() {
+        // Embedder override (the CLI's --server): the ceremony dials the
+        // override, not the config/default server. An unparseable override
+        // fails typed at connect, with no config server line present.
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().join("cfg")).unwrap();
+        let id = core
+            .redeem_join_code_over(
+                "brave-otter-3141",
+                crate::CoreJoinAs::Mine,
+                None,
+                Some("://not-a-server".into()),
+                None,
+                None,
+            )
+            .expect("redeem starts with an overridden server");
+        let status = core.wait_redeem(&id, 5).expect("wait returns the terminal status");
+        assert_eq!(status.state, RedeemState::Failed);
+        assert!(
+            status.failure.unwrap().contains("signaling"),
+            "override server was dialed and refused typed"
+        );
     }
 
     #[test]

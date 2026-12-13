@@ -138,6 +138,9 @@ filament-fleet = { package = "tunlion-fleet", path = "../crates/filament-fleet",
 # reduced profile that actually ships (Android, `mesh,mount-server`) already
 # had all of these on, so this changes no shipped build.
 filament-peerloop = { package = "tunlion-peerloop", path = "../crates/filament-peerloop", version = "0.2.0", default-features = false, features = ["dispatch", "mesh", "l3", "fleet", "mount-server"] }
+# The one core redeem ceremony (signaling claim -> PAKE -> commit), shared
+# with the Android app: a plain `join <code>` is a thin caller over it.
+tunlion-core = { path = "../crates/tunlion-core", version = "0.1.0", default-features = false, features = ["fleet"] }
 filament-transport = { package = "tunlion-transport", path = "../crates/filament-transport", version = "0.2.0" }
 tunlion-lan = { path = "../crates/tunlion-lan", version = "0.1.0" }
 tunlion-access = { path = "../crates/tunlion-access", version = "0.1.0" }

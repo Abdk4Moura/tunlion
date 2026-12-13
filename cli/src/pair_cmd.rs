@@ -931,6 +931,105 @@ pub(crate) async fn temporary_cmd(
     pair_with_purpose(server, None, None, None, relay, false, Vec::new(), None, true, Some((spec, lifetime)), false).await
 }
 
+/// Thin caller: a plain signaling code claim (`join <words-number>`) runs
+/// the one core redeem ceremony (`Core::redeem_join_code_over`) and renders
+/// its statuses with this CLI's pairing lines. The creator loop, `--nearby`
+/// LAN claims, internal/person enrolment and temporary access keep their
+/// own paths below: the core ceremony covers the plain claim.
+async fn claim_via_core(code: &str, server: &str, relay: bool) -> Result<()> {
+    let core = std::sync::Arc::new(
+        tunlion_core::Core::open(crate::settings::config_dir())
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+    );
+    let id = core
+        .redeem_join_code_over(
+            code,
+            tunlion_core::CoreJoinAs::Mine,
+            None,
+            Some(server.to_string()),
+            Some(crate::display_name()),
+            Some(relay),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let poll_core = core.clone();
+    let poll_id = id.clone();
+    let poll = tokio::task::spawn_blocking(move || -> Result<tunlion_core::RedeemStatus, tunlion_core::CoreError> {
+        let mut claimed_shown = false;
+        loop {
+            let status = poll_core.wait_redeem(&poll_id, 1)?;
+            match status.state {
+                tunlion_core::RedeemState::Connecting
+                | tunlion_core::RedeemState::Proving
+                | tunlion_core::RedeemState::Committed
+                | tunlion_core::RedeemState::Failed
+                | tunlion_core::RedeemState::Ended => {}
+            }
+            if status.state == tunlion_core::RedeemState::Proving && !claimed_shown {
+                claimed_shown = true;
+                ui::say(&step_line("Code claimed"));
+            }
+            match status.state {
+                tunlion_core::RedeemState::Committed
+                | tunlion_core::RedeemState::Failed
+                | tunlion_core::RedeemState::Ended => return Ok(status),
+                _ => continue,
+            }
+        }
+    });
+    let status = tokio::select! {
+        joined = poll => {
+            joined
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        }
+        _ = tokio::signal::ctrl_c() => {
+            let _ = core.end_redeem(&id);
+            crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED)
+        }
+    };
+    match status.state {
+        tunlion_core::RedeemState::Committed => {
+            let result = status
+                .result
+                .ok_or_else(|| anyhow::anyhow!("the pairing finished without a result"))?;
+            ui::say(&step_line("Verified end to end"));
+            let n = &result.name;
+            if !result.owner_name.is_empty() {
+                ui::say(&step_line(&certified_by_line(&result.owner_name)));
+                ui::say(&step_line(&enrolled_final_line(n, true)));
+                ui::say(&ui::paint(
+                    ui::Tone::Dim,
+                    &format!("  next: tunlion send <file> --to {} \u{b7} tunlion devices", crate::refusal::word(n)),
+                ));
+            } else {
+                ui::say(&format!(
+                    "  {} {} connected \u{b7} remembered on both devices",
+                    ui::paint(ui::Tone::Ok, ui::glyph_ok()),
+                    ui::paint(ui::Tone::Bold, n),
+                ));
+                ui::say(&ui::paint(
+                    ui::Tone::Dim,
+                    &format!("  saved as '{n}' \u{b7} rename any time: {}", rename_hint(n)),
+                ));
+                ui::say(&ui::paint(
+                    ui::Tone::Dim,
+                    &format!("  next: tunlion send <file> --to {}", crate::refusal::word(n)),
+                ));
+            }
+            Ok(())
+        }
+        tunlion_core::RedeemState::Failed => bail!(
+            "{}",
+            status
+                .failure
+                .unwrap_or_else(|| "Joining with the code did not finish. Nothing was joined.".into())
+        ),
+        _ => {
+            crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn pair_with_purpose(
     server: &str,
@@ -953,6 +1052,30 @@ async fn pair_with_purpose(
                 "unknown --allow value '{cap}': a pairing can allow transfer (files), mount (folders) or shell"
             );
         }
+    }
+    // THIN CALLER: a plain, well-formed signaling code claim delegates to
+    // the core redeem ceremony (the same one the Android app runs). The
+    // PAKE-stall test hook stays on the loop below, which owns that gate.
+    let plain_claim = match &code {
+        Some(c)
+            if !internal
+                && temporary_spec.is_none()
+                && !nearby
+                && word.is_none()
+                && !quick
+                && !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed)
+                && std::env::var_os("TUNLION_TEST_PAIR_STALL").is_none() =>
+        {
+            let normalized = crate::pake::norm_code(c);
+            let (np, pw) = crate::pake::split_code(&normalized);
+            !pw.is_empty()
+                && (3..=5).contains(&np.len())
+                && np.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    };
+    if plain_claim {
+        return claim_via_core(code.as_deref().unwrap(), server, relay).await;
     }
     // `add --for KIND --via code --json`: a program is there to read the code
     // (its event line) and show it to the person, so it is not refused for
