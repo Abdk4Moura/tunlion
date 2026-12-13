@@ -91,6 +91,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LM = os.path.join(ROOT, "crates", "filament-peerloop", "src", "link_manager.rs")
+LF = os.path.join(ROOT, "crates", "filament-proto", "src", "link_flap.rs")
 DC = os.path.join(ROOT, "cli", "src", "daemon_ctl.rs")
 CONN = os.path.join(ROOT, "crates", "filament-peerloop", "src", "conn.rs")
 FLEET_LINK = os.path.join(ROOT, "crates", "filament-peerloop", "src", "recv", "dispatch", "fleet_link.rs")
@@ -255,10 +256,10 @@ def check_verify(max_ticks=6):
 # ----------------------------------------------------------------- flap memory
 
 def source_const(name):
-    src = open(LM, encoding="utf-8").read()
+    src = open(LF, encoding="utf-8").read() + open(LM, encoding="utf-8").read()
     m = re.search(r"pub const " + name + r":\s*u\d+\s*=\s*([^;]+);", src)
     if not m:
-        raise SystemExit(f"S4: {name} not found in link_manager.rs; refusing to report")
+        raise SystemExit(f"S4: {name} not found in link_flap.rs or link_manager.rs; refusing to report")
     return int(eval(m.group(1).replace("_", ""), {"__builtins__": {}}))
 
 
@@ -680,6 +681,45 @@ def check_structure():
 
 
 VECTORS = os.path.join(ROOT, "proofs", "link_manager_vectors.json")
+LIVENESS_VECTORS = os.path.join(ROOT, "proofs", "link_liveness_vectors.tsv")
+
+
+def liveness_vectors():
+    # Each row is an event or batch boundary for one generation. An ACK's
+    # argument is the challenge's send second; xN is a foreign ACK for N.
+    cases = (
+        ("proof-and-ack", [(0, "probe", "-"), (1, "ack", "0"),
+                           (2, "prove", "-"), (2, "probe", "-"),
+                           (3, "ack", "2"), (4, "close", "-"),
+                           (4, "ack", "2")]),
+        ("silent-link", [(0, "prove", "-"), (0, "probe", "-"),
+                         (1, "ack", "0"), (2, "probe", "-"),
+                         (3, "ack", "x2"), (4, "probe", "-"),
+                         (6, "probe", "-"), (8, "probe", "-"),
+                         (9, "tick", "-"), (9, "ack", "6")]),
+    )
+    rows = ["# v1 case\ttime_s\tevent\targ\tstate\trtt_ms\tredial"]
+    for name, events in cases:
+        previous = ("proving", None, None)
+        identity = False
+        open_path = True
+        sent = []
+        for at, kind, arg in events:
+            ack = None
+            if kind == "prove":
+                identity = True
+            elif kind == "probe":
+                sent.append(at)
+            elif kind == "ack":
+                ack = (not arg.startswith("x"), int(arg.removeprefix("x")))
+            elif kind == "close":
+                open_path = False
+            previous, redial, _ = liveness_step(previous, at, sent, identity,
+                                                 open_path, True, ack)
+            phase, _, rtt = previous
+            rtt_ms = 1000 * rtt if phase == "up" else "-"
+            rows.append("\t".join(map(str, (name, at, kind, arg, phase, rtt_ms, int(redial)))))
+    return "\n".join(rows) + "\n"
 
 
 def vectors():
@@ -721,6 +761,9 @@ def vectors():
 
 
 def main():
+    if "--liveness-vectors" in sys.argv:
+        sys.stdout.write(liveness_vectors())
+        return 0
     if "--vectors" in sys.argv:
         sys.stdout.write(vectors())
         return 0
@@ -753,6 +796,9 @@ def main():
         raise SystemExit("vectors: proofs/link_manager_vectors.json is stale; regenerate with "
                          "python3 proofs/link_manager_model.py --vectors > proofs/link_manager_vectors.json")
     print("  vectors: proofs/link_manager_vectors.json matches the model")
+    if not os.path.exists(LIVENESS_VECTORS) or open(LIVENESS_VECTORS, encoding="utf-8").read() != liveness_vectors():
+        raise SystemExit("vectors: proofs/link_liveness_vectors.tsv is stale; regenerate with "
+                         "python3 proofs/link_manager_model.py --liveness-vectors > proofs/link_liveness_vectors.tsv")
     return 0
 
 

@@ -4360,6 +4360,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunlion-simulator"
+version = "0.1.0"
+dependencies = [
+ "tunlion-proto",
+]
+
+[[package]]
 name = "tunlion-transfer"
 version = "0.1.0"
 

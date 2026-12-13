@@ -6,6 +6,7 @@
 
 use serde_json::{json, Value};
 
+pub mod link_flap;
 pub mod link_liveness;
 pub mod link_verify;
 
