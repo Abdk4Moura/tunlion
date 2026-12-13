@@ -469,19 +469,49 @@ impl CoreSession {
         self.inner.end_join_code(&id)
     }
 
-    /// Redeem a spoken or linked join code: rendezvous, pairing proof, the
-    /// nearby number for the person to compare (the listener's answer gates
-    /// the commit), then the same result as a join by invitation or key.
-    /// Blocking; call it off the UI thread. The listener is called on a
-    /// core-owned thread; `on_nearby` blocks until it answers.
+    /// Begin redeeming a spoken or linked join code. Returns the redeem
+    /// id to poll with `redeem_status` / `wait_redeem`; the nearby number
+    /// arrives as `NearbyNumberPending` and the person answers with
+    /// `confirm_redeem` before anything is committed. Blocking only to
+    /// start; call it off the UI thread.
     pub fn redeem_join_code(
         &self,
         code: String,
         join_as: crate::CoreJoinAs,
         timeout: Option<u64>,
-        listener: Box<dyn crate::RedeemListener>,
-    ) -> Result<crate::CoreJoinResult, CoreError> {
-        self.inner.redeem_join_code(&code, join_as, timeout, listener.as_ref())
+    ) -> Result<String, CoreError> {
+        self.inner.redeem_join_code(&code, join_as, timeout)
+    }
+
+    /// Where a redemption stands, including the nearby number while it
+    /// waits for the person's answer. Reads only.
+    pub fn redeem_status(&self, id: String) -> Result<crate::RedeemStatus, CoreError> {
+        self.inner.redeem_status(&id)
+    }
+
+    /// Block until the redemption's state changes or the timeout passes,
+    /// then report it. On timeout the current status is returned.
+    pub fn wait_redeem(
+        &self,
+        id: String,
+        timeout_secs: u64,
+    ) -> Result<crate::RedeemStatus, CoreError> {
+        self.inner.wait_redeem(&id, timeout_secs)
+    }
+
+    /// Answer the nearby-number prompt. Declining aborts before any
+    /// identity or store write.
+    pub fn confirm_redeem(
+        &self,
+        id: String,
+        accepted: bool,
+    ) -> Result<crate::RedeemStatus, CoreError> {
+        self.inner.confirm_redeem(&id, accepted)
+    }
+
+    /// Abort a redemption before it commits.
+    pub fn end_redeem(&self, id: String) -> Result<crate::RedeemStatus, CoreError> {
+        self.inner.end_redeem(&id)
     }
 
     /// Check typed or scanned recovery words in full (count, word list,

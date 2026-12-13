@@ -378,23 +378,40 @@ fn is_final(state: &JoinCodeState) -> bool {
     !matches!(state, JoinCodeState::Waiting | JoinCodeState::NotListening)
 }
 
-/// Progress and consent for a code redemption, reported to the surface
-/// that owns the person. `on_nearby` blocks the redeeming thread until the
-/// person answers: the number is shown before any identity commit, and
-/// `false` declines with nothing written. Implementations must be
-/// thread-safe; calls arrive on a core-owned thread, never the UI thread.
-#[uniffi::export(callback_interface)]
-pub trait RedeemListener: Send + Sync {
+/// Where a code redemption stands. `NearbyNumberPending` carries the
+/// number in [`RedeemStatus::number`]: the person compares it with the
+/// inviter's screen and answers through `confirm_redeem`; declining
+/// aborts before any identity or store write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RedeemState {
     /// The rendezvous for the code has started.
-    fn on_connecting(&self);
-    /// The code's nearby number, for the person to compare with the other
-    /// screen. Return true only when they match; false declines.
-    fn on_nearby(&self, number: String) -> bool;
+    Connecting,
+    /// Waiting for the person to confirm the nearby number.
+    NearbyNumberPending,
     /// The number matched; proving the pairing to the inviter.
-    fn on_proving(&self);
+    Proving,
     /// The pairing committed locally.
-    fn on_committed(&self);
+    Committed,
+    /// The person declined the number. Nothing was committed.
+    Declined,
+    /// The redemption failed; `failure` says why, in the core's words.
+    Failed,
+    /// Withdrawn with `end_redeem` before it committed.
+    Ended,
 }
+
+/// One redemption's status, polled like a join code's. `number` is set
+/// only in `NearbyNumberPending`; `result` only in `Committed`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RedeemStatus {
+    pub id: String,
+    pub state: RedeemState,
+    pub number: Option<String>,
+    pub result: Option<crate::CoreJoinResult>,
+    pub failure: Option<String>,
+}
+
+const REDEEM_UNKNOWN: &str = "unknown redeem id";
 
 impl Core {
     fn owner_display_name(&self) -> String {
@@ -582,21 +599,53 @@ impl Core {
         self.join_code_status(id)
     }
 
-    /// Redeem a spoken or linked code: claim the inviter's rendezvous, prove
-    /// the pairing, compare the nearby number with the person, then commit.
-    /// Interface stub: the ceremony lands behind this signature (liveness
-    /// review of the threading model first) and fails typed until then,
-    /// emitting no progress and writing nothing.
+    /// Begin redeeming a spoken or linked code: claim the inviter's
+    /// rendezvous and prove the pairing on a core-owned thread, surfacing
+    /// the nearby number for the person to compare before anything is
+    /// committed. Returns the redeem id to poll with `redeem_status` /
+    /// `wait_redeem` and answer with `confirm_redeem`.
+    /// Interface stub: needs an existing identity (typed Identity error
+    /// otherwise, checked before any network work) and fails typed Usage
+    /// until the ceremony lands behind this signature, writing nothing.
     pub fn redeem_join_code(
         &self,
-        _code: &str,
+        code: &str,
         _join_as: crate::CoreJoinAs,
         _timeout: Option<u64>,
-        _listener: &dyn RedeemListener,
-    ) -> Result<crate::CoreJoinResult, CoreError> {
+    ) -> Result<String, CoreError> {
+        crate::parse_claim_code(code)?;
+        if self.fingerprint()?.is_none() {
+            return Err(CoreError::Identity(
+                "this phone has no identity yet; set this phone up first, then redeem the code".into(),
+            ));
+        }
         Err(CoreError::Usage(
             "redeeming a join code is not available in this build yet".into(),
         ))
+    }
+
+    /// Where a redemption stands. Reads only.
+    pub fn redeem_status(&self, _id: &str) -> Result<RedeemStatus, CoreError> {
+        Err(CoreError::Usage(REDEEM_UNKNOWN.into()))
+    }
+
+    /// Block until the redemption's state changes or `timeout_secs`
+    /// passes (at most [`MAX_WAIT_SECS`]), then report it. On timeout the
+    /// current status is returned, as `wait_join_code` does.
+    pub fn wait_redeem(&self, _id: &str, _timeout_secs: u64) -> Result<RedeemStatus, CoreError> {
+        Err(CoreError::Usage(REDEEM_UNKNOWN.into()))
+    }
+
+    /// Answer the nearby-number prompt. `accepted` false declines with
+    /// nothing committed (no identity or store write has happened yet).
+    pub fn confirm_redeem(&self, _id: &str, _accepted: bool) -> Result<RedeemStatus, CoreError> {
+        Err(CoreError::Usage(REDEEM_UNKNOWN.into()))
+    }
+
+    /// Abort a redemption before it commits. Committed redemptions are
+    /// unaffected.
+    pub fn end_redeem(&self, _id: &str) -> Result<RedeemStatus, CoreError> {
+        Err(CoreError::Usage(REDEEM_UNKNOWN.into()))
     }
 }
 
@@ -785,38 +834,33 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct RecordingListener {
-        events: std::sync::Mutex<Vec<String>>,
-    }
-
-    impl crate::RedeemListener for RecordingListener {
-        fn on_connecting(&self) {
-            self.events.lock().unwrap().push("connecting".into());
-        }
-        fn on_nearby(&self, number: String) -> bool {
-            self.events.lock().unwrap().push(format!("nearby:{number}"));
-            true
-        }
-        fn on_proving(&self) {
-            self.events.lock().unwrap().push("proving".into());
-        }
-        fn on_committed(&self) {
-            self.events.lock().unwrap().push("committed".into());
+    #[test]
+    fn redeem_without_identity_is_typed_no_identity() {
+        // Fresh phone (no identity committed): redeem must fail typed
+        // NO_IDENTITY before any network work; the UI routes to setup.
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().join("cfg")).unwrap();
+        let err = core
+            .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
+            .unwrap_err();
+        match &err {
+            CoreError::Identity(msg) => assert!(msg.contains("identity"), "{msg}"),
+            other => panic!("expected typed Identity (NO_IDENTITY), got {other:?}"),
         }
     }
 
     #[test]
     fn redeem_is_typed_unavailable_until_the_ceremony_lands() {
-        // Interface phase: no ceremony yet, so redeem fails typed and the
-        // listener hears nothing (no Nearby can precede a commit that
-        // never happens). The ceremony test replaces this when it lands.
+        // Interface phase with an identity present: no ceremony yet, so
+        // redeem fails typed Usage and no redeem session exists to poll.
         let (_dir, core) = owner_core();
-        let listener = RecordingListener::default();
         let err = core
-            .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None, &listener)
+            .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
             .unwrap_err();
         assert!(matches!(err, CoreError::Usage(_)), "{err:?}");
-        assert!(listener.events.lock().unwrap().is_empty());
+        assert!(core.redeem_status("no-such-redeem").is_err());
+        assert!(core.wait_redeem("no-such-redeem", 1).is_err());
+        assert!(core.confirm_redeem("no-such-redeem", true).is_err());
+        assert!(core.end_redeem("no-such-redeem").is_err());
     }
 }
