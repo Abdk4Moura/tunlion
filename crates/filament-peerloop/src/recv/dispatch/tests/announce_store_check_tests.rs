@@ -372,4 +372,3 @@ async fn a_slow_store_check_never_holds_the_announce_caller() {
     assert_eq!(promoted.load(Ordering::SeqCst), 1, "the promotion never ran");
     assert!(cleared.load(Ordering::SeqCst) >= 1, "the provisional was never cleared");
 }
-
