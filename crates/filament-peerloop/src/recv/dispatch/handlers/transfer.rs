@@ -373,7 +373,7 @@ impl RecvLoop<'_> {
         // DEBUG, resilience internal (inbound stall detection).
         log.debug(&log.paint(
             Tone::Warn,
-            &format!("  inbound stall: {idle_ms}ms with no data from peer, repairing link"),
+            &format!("  inbound stall: {idle_ms}ms with no data from peer, parking partial for resume"),
         ));
         // P0 partial-preservation: flush THIS peer's in-flight partials
         // to their `.part` on disk and release the in-memory handles, so
@@ -398,19 +398,14 @@ impl RecvLoop<'_> {
                 st.park(&host, inc);
             }
         }
-        match conn.correct_stall(&pid).await {
-            // Receiver has nothing to re-offer; the sender owns the offer.
-            // Rung (a) is a no-op here, wait for the sender's re-offer.
-            Rung::Resume => {}
-            Rung::Repaired => {}
-            // Rung (d) P1: the receiver re-established over the TURN relay
-            // (relay-only ICE), preserving its `.part`. The sender re-offers
-            // resume:true on the fresh relay link, the file continues from
-            // its saved offset. Nothing to do here.
-            Rung::Relayed => {}
-            // Direct rungs spent AND relay forbidden / already on relay:
-            // failed CLEANLY, partial kept on disk (message already shown).
-            Rung::Exhausted => {}
-        }
+        // Two-party path switch: the receiver parks and stays put. It does
+        // NOT run the correction ladder unilaterally (no re-dial, no relay
+        // escalate of its own): the sender holds the transfer state and
+        // proposes the switch; this side answers as responder and accepts
+        // the resume only when identity proves on the new path. Data the
+        // sender keeps streaming into the parked sid is refused explicitly
+        // by the unknown-sid close, so both sides stay put until the
+        // sender's proposal lands.
+        let _ = &conn;
     }
 }
