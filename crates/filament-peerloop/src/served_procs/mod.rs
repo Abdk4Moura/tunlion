@@ -305,13 +305,27 @@ mod tests {
     /// console exists, so CREATE_NO_WINDOW does not apply: a session root started with setsid, and a child it
     /// left running, are both found from the recorded root; a process outside
     /// it is not.
+    ///
+    /// Hermetic against the caller: this test binary may itself run inside
+    /// a served session (a CI lease through `tunlion exec`), carrying
+    /// `TUNLION_REMOTE_SESSION` and the exec leader's group and session.
+    /// The sweep then, correctly for a daemon, ends every descendant of
+    /// this process, so a direct-child outsider would be found through
+    /// this process alone. The spawns here therefore build their own
+    /// environment: neither carries the marker (the root is found through
+    /// the recorded root alone), and the outsider is orphaned (its `sh`
+    /// parent exits, reparenting it outside this process's tree) while
+    /// staying in this process's group and session, which the sweep never
+    /// matches by membership alone.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_sweep_finds_a_setsid_session_and_its_child_on_this_system() {
         use std::io::BufRead;
         use std::os::unix::process::CommandExt;
         let mut root = std::process::Command::new("/bin/sh");
-        root.args(["-c", "sleep 30 & echo $!; wait"]).stdout(std::process::Stdio::piped());
+        root.args(["-c", "sleep 30 & echo $!; wait"])
+            .env_remove(crate::shell::user_env::REMOTE_SESSION_ENV)
+            .stdout(std::process::Stdio::piped());
         // SAFETY: setsid(2) between fork and exec is async-signal-safe.
         unsafe {
             root.pre_exec(|| {
@@ -323,19 +337,25 @@ mod tests {
         let mut line = String::new();
         std::io::BufReader::new(root.stdout.take().unwrap()).read_line(&mut line).unwrap();
         let child: i32 = line.trim().parse().expect("the child's pid");
-        let mut outsider = std::process::Command::new("sleep")
-            .arg("30")
+        // The outsider: an unmarked `sleep` in this process's group and
+        // session, orphaned before the sweep so its parent chain does not
+        // run through this (possibly marked) test process.
+        let mut outsider_parent = std::process::Command::new("/bin/sh");
+        outsider_parent
+            .args(["-c", "sleep 30 & echo $!"])
             .env_remove(crate::shell::user_env::REMOTE_SESSION_ENV)
-            .spawn()
-            .expect("spawn an outsider");
+            .stdout(std::process::Stdio::piped());
+        let mut outsider_parent = outsider_parent.spawn().expect("spawn the outsider's parent");
+        let mut line = String::new();
+        std::io::BufReader::new(outsider_parent.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let outsider: i32 = line.trim().parse().expect("the outsider's pid");
+        let _ = outsider_parent.wait();
         let _guard = record_root(root.id());
         let found = sweep_targets();
-        kill(&[root.id() as i32, child]);
-        let _ = outsider.kill();
+        kill(&[root.id() as i32, child, outsider]);
         let _ = root.wait();
-        let _ = outsider.wait();
         assert!(found.contains(&(root.id() as i32)), "the recorded root: {found:?}");
         assert!(found.contains(&child), "the child it left running: {found:?}");
-        assert!(!found.contains(&(outsider.id() as i32)), "never a process outside it");
+        assert!(!found.contains(&outsider), "never a process outside it");
     }
 }
