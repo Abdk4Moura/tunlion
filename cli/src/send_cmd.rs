@@ -1268,7 +1268,7 @@ pub(crate) async fn send_cmd(
                 ui::debug(&format!(
                     "send: the local daemon's warm link ended ({why}); asking it for the repaired one"
                 ));
-                conn.drop_link(&wp, filament_peerloop::conn::DropReason::VerdictDown);
+                conn.retire_link(&wp, filament_peerloop::conn::DropReason::VerdictDown);
                 if conn.is_active(&wp) {
                     conn.active = None;
                 }
@@ -1697,7 +1697,7 @@ pub(crate) async fn send_cmd(
                 if conn.is_active(&p) {
                     conn.active = None;
                 }
-                conn.drop_link(&p, filament_peerloop::conn::DropReason::Refused);
+                conn.retire_link(&p, filament_peerloop::conn::DropReason::Refused);
                 established = false;
             }
         }
@@ -2001,7 +2001,7 @@ pub(crate) async fn send_cmd(
                             .collect();
                         for pid in stale {
                             channel_digest_absent.remove(&pid);
-                            conn.drop_link(&pid, filament_peerloop::conn::DropReason::PeerGone);
+                            conn.retire_link(&pid, filament_peerloop::conn::DropReason::PeerGone);
                         }
                         for p in &roster.channel_peers {
                             if p["channel"].as_str() != Some(channel.as_str())
@@ -2496,7 +2496,7 @@ pub(crate) async fn send_cmd(
                     if conn.is_active(&pid) {
                         conn.active = None;
                     }
-                    conn.drop_link(&pid, filament_peerloop::conn::DropReason::Refused);
+                    conn.retire_link(&pid, filament_peerloop::conn::DropReason::Refused);
                     continue;
                 }
                 conn.mark_ready(&pid, &t, false);
@@ -2580,7 +2580,7 @@ pub(crate) async fn send_cmd(
                                 "send: {pid} connected as the target; releasing the slot held by {old}, {}",
                                 if established { "whose link is gone" } else { "which never did" }
                             ));
-                            conn.drop_link(&old, filament_peerloop::conn::DropReason::ReplacementProven);
+                            conn.retire_link(&old, filament_peerloop::conn::DropReason::ReplacementProven);
                         }
                         conn.active = Some(pid.clone());
                         warm_fell_back = false;
@@ -2742,7 +2742,7 @@ pub(crate) async fn send_cmd(
                             // before this write is lost, not the send's end.
                             if let Err(e) = t.send_control(&proof).await {
                                 ui::debug(&format!("send: proving identity on {pid} failed ({e}); the link is lost"));
-                                conn.drop_link(&pid, filament_peerloop::conn::DropReason::VerdictDown);
+                                conn.retire_link(&pid, filament_peerloop::conn::DropReason::VerdictDown);
                                 if conn.is_active(&pid) {
                                     conn.active = None;
                                 }
@@ -2863,7 +2863,7 @@ pub(crate) async fn send_cmd(
                             // The warm link's death is handled at the top of the
                             // loop (repaired link, then our own); any other link
                             // goes the way a dead link does.
-                            conn.drop_link(&pid, filament_peerloop::conn::DropReason::VerdictDown);
+                            conn.retire_link(&pid, filament_peerloop::conn::DropReason::VerdictDown);
                             if conn.is_active(&pid) {
                                 conn.active = None;
                             }
@@ -2945,7 +2945,7 @@ pub(crate) async fn send_cmd(
                             if conn.is_active(&pid) {
                                 conn.active = None;
                             }
-                            conn.drop_link(&pid, filament_peerloop::conn::DropReason::Refused);
+                            conn.retire_link(&pid, filament_peerloop::conn::DropReason::Refused);
                             established = false;
                             continue;
                         }
@@ -3151,7 +3151,7 @@ pub(crate) async fn send_cmd(
                             ui::debug(&format!(
                                 "send: {pid} proved it is the target; releasing the slot held by {old}"
                             ));
-                            conn.drop_link(&old, filament_peerloop::conn::DropReason::ReplacementProven);
+                            conn.retire_link(&old, filament_peerloop::conn::DropReason::ReplacementProven);
                         }
                         conn.active = Some(pid.clone());
                         warm_fell_back = false;
@@ -3593,6 +3593,27 @@ pub(crate) async fn send_cmd(
                             }
                         }
                     }));
+                }
+                // The receiver has no stream for this sid (the link switched
+                // under the transfer): surface it at once into the stall
+                // ladder's resume instead of streaming into the void until
+                // the idle watchdog notices.
+                Some("l2-close") => {
+                    let sid = v["sid"].as_u64().unwrap_or(0) as u32;
+                    let hit = {
+                        let out = outgoing.lock().await;
+                        out.iter().any(|o| o.sid == sid && o.accepted_once && !o.done)
+                    };
+                    if hit {
+                        ui::critical(&ui::paint(
+                            ui::Tone::Warn,
+                            &format!(
+                                "  receiver has no stream {sid} (link switched under the transfer); resuming from its offset"
+                            ),
+                        ));
+                        warm_stall_since =
+                            Some(Instant::now() - (WARM_STALL_GRACE + Duration::from_secs(1)));
+                    }
                 }
                 Some("file-decline") => {
                     let holds = !use_code || conn.holds_code_authority(&pid).await;

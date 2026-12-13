@@ -23,13 +23,30 @@ struct FakeQuic {
     closed_not_dead: bool,
     /// The last heartbeat nonce this end sent; the next `take_heartbeat_ack`
     /// answers it, as a live peer's echo would.
-    beat_nonce: std::sync::Mutex<Option<u64>>,
+    beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
+    /// Set when a heartbeat ack has arrived (stamped at send), cleared on take.
+    ack_present: AtomicBool,
+    ack_notify: tokio::sync::Notify,
     /// Whether this fixture reports ICE gathering in flight.
     gathering: std::sync::Mutex<bool>,
 }
 impl FakeQuic {
     fn set_gathering(&self, gathering: bool) {
         *self.gathering.lock().unwrap() = gathering;
+    }
+    /// Await the ack-arrival event (the transport-level heartbeat ack),
+    /// mirroring how production readers stamp arrival before the loop
+    /// drains it. No polling: registers interest before checking.
+    async fn await_ack(&self) {
+        loop {
+            let notified = self.ack_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.ack_present.load(Ordering::Relaxed) {
+                return;
+            }
+            notified.await;
+        }
     }
     fn with(
         idle_ms: u64,
@@ -46,6 +63,8 @@ impl FakeQuic {
             dead_flag,
             closed_not_dead,
             beat_nonce: std::sync::Mutex::new(None),
+            ack_present: AtomicBool::new(false),
+            ack_notify: tokio::sync::Notify::new(),
             gathering: std::sync::Mutex::new(false),
         })
     }
@@ -128,14 +147,19 @@ impl Transport for FakeQuic {
         true
     }
     fn send_heartbeat(&self, nonce: u64) -> Result<()> {
-        *self.beat_nonce.lock().unwrap() = Some(nonce);
+        *self.beat_nonce.lock().unwrap() = Some((nonce, filament_transport::clock::now_ms()));
+        self.ack_present.store(true, Ordering::Relaxed);
+        self.ack_notify.notify_waiters();
         Ok(())
     }
     fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
-        let nonce = self.beat_nonce.lock().unwrap().take()?;
+        let (nonce, sent_ms) = self.beat_nonce.lock().unwrap().take()?;
+        self.ack_present.store(false, Ordering::Relaxed);
         Some(filament_transport::heartbeat::HeartbeatAck {
             nonce,
-            received_ms: filament_transport::clock::now_ms(),
+            // Arrival-stamped like a real transport reader at the send
+            // instant, whenever the loop next drains it.
+            received_ms: sent_ms,
         })
     }
     fn as_any(&self) -> &dyn std::any::Any {
@@ -2516,7 +2540,7 @@ struct Rec {
     alive: AtomicBool,
     source: Option<net::SourceId>,
     attempt: net::AttemptId,
-    beat_nonce: std::sync::Mutex<Option<u64>>,
+    beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
 }
 impl Rec {
     fn new(name: &'static str, log: &Arc<std::sync::Mutex<Vec<String>>>) -> Arc<Self> {
@@ -2582,14 +2606,14 @@ impl Transport for Rec {
         true
     }
     fn send_heartbeat(&self, nonce: u64) -> Result<()> {
-        *self.beat_nonce.lock().unwrap() = Some(nonce);
+        *self.beat_nonce.lock().unwrap() = Some((nonce, filament_transport::clock::now_ms()));
         Ok(())
     }
     fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
-        let nonce = self.beat_nonce.lock().unwrap().take()?;
+        let (nonce, sent_ms) = self.beat_nonce.lock().unwrap().take()?;
         Some(filament_transport::heartbeat::HeartbeatAck {
             nonce,
-            received_ms: filament_transport::clock::now_ms(),
+            received_ms: sent_ms,
         })
     }
     fn force_close(&self) {
@@ -4703,13 +4727,13 @@ async fn a_first_link_install_replays_only_its_own_buffered_offer() {
     );
 }
 
-/// An install that supersedes an existing link (the retry ladder's stuck
-/// rebuild) must not replay a buffered offer onto the new link: the offer
-/// was staged for the old incarnation, and replaying it re-arms a direct
-/// attempt against the link the install just put up (two dialers). The
-/// offer is dropped with the old link, as `drop_link` always did.
+/// Replay is by rule: a superseding install hands the staged offer to the
+/// driver arm like any other, and the arm declines it (no pending attempt
+/// exists for the old incarnation, and re-arm declines against the live
+/// link just installed), so no second dialer is armed. The buffered entry
+/// itself is consumed at install and never survives to replay twice.
 #[tokio::test]
-async fn an_install_that_supersedes_a_link_does_not_replay_a_buffered_offer() {
+async fn an_install_that_supersedes_a_link_replays_but_the_driver_declines_it() {
     let (mut conn, _far, mut rx) = test_conn().await;
     let pid = "sid-superseded";
     conn.builds.current_intent.insert(pid.to_string(), 8);
@@ -4724,17 +4748,25 @@ async fn an_install_that_supersedes_a_link_does_not_replay_a_buffered_offer() {
             .await;
     assert!(conn.links.contains_key(pid), "the replacement was not installed");
     assert_eq!(conn.links[pid].generation, 8, "the old link was kept");
-    assert!(offers.is_empty(), "a supersede replayed a buffered offer onto the new link");
+    assert_eq!(offers.len(), 1, "a supersede did not replay its buffered offer by rule");
     assert!(
         !conn.direct.buffered_offers.contains_key(pid),
-        "the refused offer survived the supersede and could replay later"
+        "the replayed offer survived the install and could replay twice"
+    );
+    // The driver arm declines it: no pending attempt was created for the
+    // old incarnation's offer (no second dialer against the new link).
+    conn.on_transport_offer(pid, vec!["10.0.0.2:4433".to_string()], None, None, 2);
+    assert!(
+        !conn.direct_pending.contains_key(pid),
+        "the driver armed a direct attempt from the superseded link's offer"
     );
 }
 
 /// Same pid, same uid, reconnecting while its earlier link still exists:
 /// an offer buffered under that link belongs to it (a re-emit of an offer
-/// it already answered). Installing the reconnect's candidate must not
-/// replay it, even on the NeverLive path.
+/// it already answered). Installing the reconnect's candidate replays it
+/// by rule, and the driver arm declines it (it belongs to the old link,
+/// and re-arm declines against the live replacement link).
 #[tokio::test]
 async fn a_same_uid_reconnect_does_not_replay_an_offer_buffered_under_the_old_link() {
     let (mut conn, _far, mut rx) = test_conn().await;
@@ -4759,13 +4791,18 @@ async fn a_same_uid_reconnect_does_not_replay_an_offer_buffered_under_the_old_li
         Some("uid-same".to_string()),
     )
     .await;
-    assert!(offers.is_empty(), "a same-uid reconnect replayed the old link's offer");
+    assert_eq!(offers.len(), 1, "a same-uid reconnect did not replay by rule");
     assert!(!conn.direct.buffered_offers.contains_key(pid));
+    conn.on_transport_offer(pid, vec!["10.0.0.2:4433".to_string()], None, None, 2);
+    assert!(
+        !conn.direct_pending.contains_key(pid),
+        "the driver armed a direct attempt from the old link's re-emitted offer"
+    );
 }
 
-/// An offer staged under an older build generation is stale for the
-/// candidate that installs: a newer intent owns the peer. It is dropped,
-/// never replayed, even though this is a first-link install.
+/// An offer staged under an older build generation replays by rule like
+/// any other, but the driver arm declines it: no pending attempt exists
+/// under the superseding intent, so nothing dials from the stale offer.
 #[tokio::test]
 async fn a_stale_generation_buffered_offer_is_not_replayed() {
     let (mut conn, _far, mut rx) = test_conn().await;
@@ -4778,8 +4815,13 @@ async fn a_stale_generation_buffered_offer_is_not_replayed() {
     let offers =
         install_candidate_offers(&mut conn, &mut rx, pid, 4, Replace::NeverLive, None).await;
     assert!(conn.links.contains_key(pid), "the candidate was not installed");
-    assert!(offers.is_empty(), "an offer from an older generation was replayed");
+    assert_eq!(offers.len(), 1, "a stale-generation install did not replay by rule");
     assert!(!conn.direct.buffered_offers.contains_key(pid));
+    conn.on_transport_offer(pid, vec!["10.0.0.2:4433".to_string()], None, None, 2);
+    assert!(
+        !conn.direct_pending.contains_key(pid),
+        "the driver armed a direct attempt from a stale generation's offer"
+    );
 }
 
 /// P5: a build stages ONLY its own SDP traffic. A transport-hint,
@@ -5644,6 +5686,10 @@ async fn authorized_perform_upgrade_succeeds() {
     let mut link = direct_link(pid, "peer", "peer", serving);
     link.generation = 7;
     link.expected_secret = Some(("peer".into(), "secret".into()));
+    link.identity_device_pub = Some([7; 32]);
+    link.identity_state = IdentityState::Resolved;
+    link.identity_binding = BindingStrength::Proven;
+    link.trusted = false;
     conn.links.insert(pid.into(), link);
     conn.active = Some(pid.into());
     conn.resil.relay_committed.insert(pid.into());
@@ -5659,11 +5705,22 @@ async fn authorized_perform_upgrade_succeeds() {
     assert!(!incoming.is_dead());
     assert!(conn.links[pid].direct);
     assert!(Arc::ptr_eq(conn.links[pid].transport.as_ref().unwrap(), &incoming));
-    assert!(!conn.resil.relay_committed.contains(pid));
-    assert!(!conn.resil.upgrade_probe.contains_key(pid));
+    // Order fix: the relay commitment clears only at the proven edge, and
+    // the probe entry stays while the switch is pending.
+    assert!(conn.resil.relay_committed.contains(pid));
+    assert!(conn.resil.upgrade_probe.contains_key(pid));
     assert!(!conn.direct_pending.contains_key(pid));
     assert!(conn.is_active(pid));
+    // The carried identity (Inferred after the adopt downgrade) is the
+    // release identity; heartbeat ACKs then take the verdict Up.
+    assert_eq!(conn.links[pid].identity_binding, BindingStrength::Inferred);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    conn.tick_upgrade_prober().await;
+    assert!(!conn.resil.relay_committed.contains(pid));
+    assert!(!conn.resil.upgrade_probe.contains_key(pid));
 }
+
 
 /// The relay->direct upgrade carries the serving link's authenticated
 /// identity across the swap: the standby was dialed with the pair secret for
@@ -8740,6 +8797,7 @@ struct FlapQuic {
     lost: bool,
     source: net::SourceId,
     attempt: net::AttemptId,
+    beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
 }
 impl FlapQuic {
     fn with(attempt: net::AttemptId, lived_ms: u64, lost: bool) -> Arc<Self> {
@@ -8749,6 +8807,7 @@ impl FlapQuic {
             lost,
             source: net::SourceId::next(),
             attempt,
+            beat_nonce: std::sync::Mutex::new(None),
         })
     }
     /// The network lost this path `ms` after setup (QUIC idle timeout).
@@ -8788,6 +8847,20 @@ impl Transport for FlapQuic {
     }
     fn force_close(&self) {
         self.alive.store(false, Ordering::Relaxed);
+    }
+    fn heartbeat_ready(&self) -> bool {
+        true
+    }
+    fn send_heartbeat(&self, nonce: u64) -> Result<()> {
+        *self.beat_nonce.lock().unwrap() = Some((nonce, filament_transport::clock::now_ms()));
+        Ok(())
+    }
+    fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
+        let (nonce, sent_ms) = self.beat_nonce.lock().unwrap().take()?;
+        Some(filament_transport::heartbeat::HeartbeatAck {
+            nonce,
+            received_ms: sent_ms,
+        })
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -8989,7 +9062,8 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     assert!(conn.links[pid].direct, "a standby that held the window was not adopted");
     assert!(conn.links[pid].peer_daemon, "the upgrade forgot the far end is the daemon");
     assert!(Arc::ptr_eq(conn.links[pid].transport.as_ref().unwrap(), &standby_dyn));
-    assert!(!conn.resil.relay_committed.contains(pid));
+    // The relay commitment clears only at the proven edge (release), not at adoption.
+    assert!(conn.resil.relay_committed.contains(pid));
 
     // The upgraded path dies 25 s in: one death on probation re-cools,
     // doubled.
@@ -8999,6 +9073,95 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     let now = filament_transport::clock::now_ms();
     let left = st.cooled_until_ms.unwrap().saturating_sub(now);
     assert!(left > 59 * 60_000 && left <= 60 * 60_000, "second cooldown is {left} ms, not doubled");
+}
+
+/// Order invariant for the upgrade cutover: the relay is not torn down
+/// until the adopted direct link carries an authenticated identity and has
+/// reached verdict Up. Until then the verified standby sits adopted
+/// (ChannelReady drives the loop's identity proof, and the send loop gates
+/// any re-offer on that proof by epoch), the relay transport stays held in
+/// the probe, and only that edge releases it (no timer: unproven forever
+/// leaves the session on relay, direct death rolls back to it). The
+/// release identity is the carried Inferred one (the relay link's Proven
+/// downgraded at adopt), never a fresh Proven on the new transport.
+#[tokio::test]
+async fn upgrade_holds_relay_and_reoffer_until_direct_proves_up() {
+    let (mut conn, _far, mut rx) = flap_conn().await;
+    two_early_deaths(&mut conn);
+    let pid = "sid-w";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    let serving = FlapQuic::healthy();
+    let mut l = relay_link(pid, "mac", "user@mac", serving.clone());
+    l.uid = Some("uid-mac".into());
+    l.expected_secret = Some(("mac".into(), "s-mac".into()));
+    l.peer_daemon = true;
+    // The relay link resolved this peer and proved it over the relay
+    // transport; the adopt carry downgrades that proof to Inferred.
+    l.identity_device_pub = Some([9; 32]);
+    l.identity_state = IdentityState::Resolved;
+    l.identity_binding = BindingStrength::Proven;
+    l.trusted = false;
+    conn.links.insert(pid.into(), l);
+    let until = conn.direct_cooldown_for(pid, None).expect("the device is not cooling down");
+    conn.commit_flap_cooldown(pid, until);
+    for st in conn.resil.direct_flap.values_mut() {
+        st.cooled_until_ms = Some(filament_transport::clock::now_ms());
+    }
+    conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
+    conn.tick_upgrade_prober().await;
+    let attempt = conn.direct_pending.get(pid).expect("no upgrade probe").attempt;
+    let standby = FlapQuic::with(attempt, 25_000, true);
+    {
+        let up = conn.resil.upgrade_probe.get_mut(pid).unwrap();
+        up.standby = Some(standby.clone());
+        up.standby_route = "direct-quic";
+    }
+    conn.judge_upgrade_standby(pid).await;
+    conn.judge_upgrade_standby(pid).await;
+    let held = Duration::from_millis(net::upgrade_verify_ms() + 100);
+    conn.resil.upgrade_probe.get_mut(pid).unwrap().verify_started = Instant::now().checked_sub(held);
+    for _ in 0..400 {
+        conn.judge_upgrade_standby(pid).await;
+    }
+    assert!(conn.links[pid].direct, "standby adopted into the link at perform");
+    assert!(
+        conn.resil.relay_committed.contains(pid),
+        "relay commitment cleared before the direct link proved Up"
+    );
+    assert!(
+        conn.resil.upgrade_probe[pid].retiring.is_some(),
+        "relay transport not held across the adoption"
+    );
+    while rx.try_recv().is_ok() {}
+
+    // The carried identity (Inferred after the adopt downgrade) is present
+    // from adoption; heartbeat acks land: verdict Up, and the edge releases.
+    assert_eq!(
+        conn.links[pid].identity_binding,
+        BindingStrength::Inferred,
+        "the relay proof must read Inferred, not Proven, on the new transport"
+    );
+    assert_eq!(
+        conn.authenticated_device_key(pid),
+        Some([9; 32]),
+        "carried identity not authenticated on the adopted link"
+    );
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(conn.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. }),
+        "direct verdict not Up after proof+ack"
+    );
+    conn.tick_upgrade_prober().await;
+    assert!(
+        !conn.resil.relay_committed.contains(pid),
+        "relay not released after the switch was acknowledged by proof"
+    );
+    assert!(
+        !conn.resil.upgrade_probe.contains_key(pid),
+        "switch probe entry not cleared at release"
+    );
+    let _ = &serving;
 }
 
 /// #892 warm-hold: a FleetSibling CLI link of the mac (carrying, but not the
@@ -9954,9 +10117,13 @@ async fn warm_exec_rides_a_verified_daemon_webrtc_link_and_refuses_other_links()
 
     // The positive control: the daemon's verified WebRTC link is placed.
     let (mut conn, _far, _rx) = test_conn().await;
-    conn.links.insert("sid-daemon".into(), verified_sibling("sid-daemon"));
+    let fake = FakeQuic::flowing();
+    let mut sibling = verified_sibling("sid-daemon");
+    sibling.transport = Some(fake.clone());
+    conn.links.insert("sid-daemon".into(), sibling);
     conn.note_peer_caps("sid-daemon", &daemon_caps);
     conn.observe_heartbeats();
+    fake.await_ack().await;
     conn.observe_heartbeats();
     assert!(!conn.link("sid-daemon").unwrap().direct, "fixture: a WebRTC link");
     assert_eq!(
@@ -10049,4 +10216,42 @@ async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
     conn.observe_heartbeats();
     conn.observe_heartbeats();
     assert_eq!(warm_link_for(&conn, "mac").map(|(p, _)| p).as_deref(), Some(pid));
+}
+
+/// Lifecycle fence: dropping an older link must not cancel a NEWER
+/// in-flight build for the same peer. A build ends only by its own failure
+/// or by a proven replacement installing; an unrelated teardown (a stuck
+/// ladder rung, a direct install's cleanup) cancelling it is how a relay
+/// build starved under direct churn in the relay-upgrade gate.
+#[tokio::test]
+async fn drop_of_older_link_keeps_newer_in_flight_build() {
+    use super::builds::{BuildCancel, BuildState};
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-fence";
+    let mut link = direct_link(pid, "peer", "peer", Rec::new("old", &log));
+    link.generation = 3;
+    conn.links.insert(pid.into(), link);
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    conn.builds.builds.insert(
+        pid.into(),
+        BuildState {
+            generation: 5,
+            cancel: Arc::new(BuildCancel::new()),
+            handle: tokio::spawn(async {}),
+            started: Instant::now(),
+            signals: std::collections::VecDeque::new(),
+            signal_bytes: 0,
+            early: std::collections::VecDeque::new(),
+            early_bytes: 0,
+            events_rx: std::sync::Mutex::new(rx),
+            binding: None,
+        },
+    );
+    conn.drop_link(pid, DropReason::VerdictDown);
+    assert!(!conn.links.contains_key(pid), "the old link was not dropped");
+    assert!(
+        conn.builds.builds.contains_key(pid),
+        "a newer in-flight build was cancelled by the older link's drop"
+    );
 }

@@ -84,6 +84,11 @@ pub struct RecvState {
     /// off the loop, keyed like `by_sid`. Each left `by_sid` when its
     /// completion was queued and is answered when the result comes back.
     pub completing: HashMap<(String, u32), CompletionInFlight>,
+    /// Last explicit close sent for a data chunk on an unregistered sid,
+    /// throttling the surfacing to one per (pid, sid) per few seconds:
+    /// a sender streaming into the void learns of it promptly (its stall
+    /// ladder resumes) instead of every chunk vanishing silently.
+    pub unknown_sid_last_close: HashMap<(String, u32), Instant>,
     pub verify_fails: HashMap<String, u32>,
     pub completed: usize,
     pub ever_received: bool,

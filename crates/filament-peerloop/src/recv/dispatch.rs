@@ -483,6 +483,7 @@ async fn recv_run(
     let writer_tasks = cleanup.writers.clone();
     let st = cleanup.state.insert(RecvState {
         by_sid: HashMap::new(),
+        unknown_sid_last_close: HashMap::new(),
         completing: HashMap::new(),
         verify_fails: HashMap::new(),
         completed: 0usize,

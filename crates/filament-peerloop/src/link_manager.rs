@@ -1194,11 +1194,14 @@ mod tests {
             let Ok(text) = std::fs::read_to_string(path) else { continue };
             for raw in production_text(&text).lines() {
                 let line = raw.trim();
-                if line.starts_with("//") || !line.contains(".drop_link(") {
+                if line.starts_with("//") || !(line.contains(".drop_link(") || line.contains(".retire_link(")) {
                     continue;
                 }
-                if line.contains("fn drop_link(") {
+                if line.contains("fn drop_link(") || line.contains("fn retire_link(") {
                     continue;
+                }
+                if line.contains("self.drop_link(pid, reason)") {
+                    continue; // retire_link's forwarding definition
                 }
                 sites += 1;
                 assert!(
@@ -1229,6 +1232,105 @@ mod tests {
             "TestRepro",
         ] {
             assert!(used.contains(variant), "DropReason::{variant} is in the set but no caller uses it");
+        }
+    }
+
+
+    /// Lifecycle ownership guard: `drop_link` (the gate + unlink) may be
+    /// called only from the link state machine's own modules. Every other
+    /// caller goes through `retire_link`, the manager entry that applies the
+    /// same gate, so no rule outside the verdict owner can tear a link down
+    /// (or cancel its build through unlink) on its own judgement. Scans the
+    /// CLI crate too: its call sites are outside this crate's old walk.
+    /// `TestRepro` exists only in test builds: the variant is cfg-gated and
+    /// its only production reference sits in the test-hooks repro block.
+    #[test]
+    fn drop_link_stays_inside_the_link_manager() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        fn production_text(text: &str) -> &str {
+            let mut cut = text.len();
+            let mut from = 0;
+            while let Some(rel) = text[from..].find("#[cfg(") {
+                let at = from + rel;
+                if let Some(end) = text[at..].find(")]") {
+                    let gate = &text[at..at + end];
+                    let rest = text[at + end + 2..].trim_start();
+                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
+                        cut = at;
+                    }
+                }
+                from = at + 1;
+            }
+            &text[..cut]
+        }
+        fn is_test_file(path: &std::path::Path) -> bool {
+            let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests")
+        }
+        fn inside_manager(path: &std::path::Path) -> bool {
+            let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            if parts.ends_with(&["src".to_string(), "conn.rs".to_string()]) {
+                return true;
+            }
+            if parts.ends_with(&["heartbeat.rs".to_string()])
+                && parts.windows(2).any(|w| w == ["conn", "heartbeat.rs"])
+            {
+                return true;
+            }
+            parts.iter().any(|c| c == "link_manager" || c == "link_manager.rs")
+        }
+        let mut files = Vec::new();
+        walk(&std::path::PathBuf::from("src"), &mut files);
+        walk(&std::path::PathBuf::from("../../cli/src"), &mut files);
+        assert!(files.len() > 50, "the scan found too few files (vacuous): {}", files.len());
+        let mut offenders: Vec<String> = Vec::new();
+        let mut test_repro_refs: Vec<String> = Vec::new();
+        for path in &files {
+            if is_test_file(path) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else { continue };
+            for raw in production_text(&text).lines() {
+                let line = raw.trim();
+                if line.starts_with("//") {
+                    continue;
+                }
+                if line.contains(".drop_link(")
+                    && !line.contains("fn drop_link(")
+                    && !inside_manager(path)
+                {
+                    offenders.push(format!("{}: {line}", path.display()));
+                }
+                if line.contains("DropReason::TestRepro") {
+                    test_repro_refs.push(format!("{}: {line}", path.display()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "drop_link called outside the link manager (use retire_link):\n{}",
+            offenders.join("\n")
+        );
+        let conn_text = std::fs::read_to_string("src/conn.rs").expect("conn.rs");
+        assert!(
+            conn_text.contains("#[cfg(any(test, feature = \"test-hooks\"))]"),
+            "TestRepro must be cfg(test/test-hooks) only, absent from release builds"
+        );
+        for refr in &test_repro_refs {
+            assert!(
+                refr.starts_with("src/conn.rs") || refr.contains("store_done.rs"),
+                "TestRepro referenced outside the repro block: {refr}"
+            );
         }
     }
 

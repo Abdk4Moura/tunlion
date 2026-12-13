@@ -316,13 +316,41 @@ impl RecvLoop<'_> {
                 inc.last_tick = r;
             }
         } else {
-            // Chunk arrived for unknown (pid, sid) - log instead of silently dropping.
-            // This happens during transport supersede or stall repair when old chunks
-            // arrive after the by_sid entry was removed.
+            // Chunk arrived for unknown (pid, sid). Late chunks from a
+            // superseded stream are expected here and drop silently, but a
+            // sender streaming into an unregistered sid must learn of it:
+            // answer with an explicit close for that sid (throttled per
+            // (pid, sid)) so its stall ladder resumes instead of the bytes
+            // vanishing until a timeout. Chunks for a stream that is
+            // completing off-loop are already fully received; stay silent.
             log.debug(&format!(
                 "  dropping chunk for unknown sid {sid} from {pid} ({} bytes)",
                 data.len()
             ));
+            // The upgrade-verify probe is a reserved sid whose contract is
+            // "dropped harmlessly, activity stamped" (see judge_upgrade_standby):
+            // answering it with a close would punish the prober for probing.
+            if sid != crate::limits::VERIFY_PROBE_SID
+                && !st.completing.contains_key(&(pid.clone(), sid))
+            {
+                let now = Instant::now();
+                let due = st
+                    .unknown_sid_last_close
+                    .get(&(pid.clone(), sid))
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
+                if due {
+                    st.unknown_sid_last_close.insert((pid.clone(), sid), now);
+                    if let Some(t) = conn.transport_of(&pid) {
+                        let _ = t
+                            .send_control(&json!({
+                                "type": "l2-close",
+                                "sid": sid,
+                                "err": "stream not registered on this link",
+                            }))
+                            .await;
+                    }
+                }
+            }
         }
         Ok(Step::Proceed)
     }
