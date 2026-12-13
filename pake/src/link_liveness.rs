@@ -33,6 +33,20 @@ impl LinkHeartbeat {
         self.0.record_ack(nonce, received_ms, now_ms);
     }
 
+    /// ICE restart gathering on this generation: hold at Dialing (no ack-age
+    /// deadlines against a path being rebuilt), mirroring the native
+    /// registry's gathering branch.
+    #[wasm_bindgen(js_name = transportRestarting)]
+    pub fn transport_restarting(&mut self) {
+        self.0.transport_restarting();
+    }
+
+    /// Gathering completed on this generation: ready again, must re-prove.
+    #[wasm_bindgen(js_name = transportReady)]
+    pub fn transport_ready(&mut self, now_ms: u64) {
+        self.0.transport_ready(now_ms);
+    }
+
     pub fn advance(&mut self, verified: bool, now_ms: u64) -> bool {
         self.0.identity_changed(verified, now_ms) == Transition::Redial
     }

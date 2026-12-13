@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result};
 use filament_pair::channel::HeartbeatKeys;
 use tokio::sync::mpsc;
-use webrtc::data_channel::{RTCDataChannel, data_channel_init::RTCDataChannelInit};
+use webrtc::data_channel::{
+    RTCDataChannel, data_channel_init::RTCDataChannelInit, data_channel_state::RTCDataChannelState,
+};
 use webrtc::peer_connection::RTCPeerConnection;
 
 use crate::heartbeat::{Frame, HeartbeatAck, LEN};
@@ -97,6 +99,7 @@ impl Sidecar {
                 }
                 let keys = self.keys.clone();
                 let acks = self.ack_tx.clone();
+                let chan_state = Arc::downgrade(&channel);
                 let gate = Arc::new(Gate(tokio::sync::Mutex::new(())));
                 // Neither task retains the sidecar or the parent peer connection.
                 // Closing the DataChannel ends the reader and cancels the writer.
@@ -104,24 +107,41 @@ impl Sidecar {
                     let reader = async {
                         // Oversized data may close this lane, never the main channel.
                         let mut packet = [0; PACKET_LEN];
-                        while let Ok((n, text)) = raw.read_data_channel(&mut packet).await {
-                            if n == 0 {
-                                break;
-                            }
-                            if text || n != PACKET_LEN {
-                                continue;
-                            }
-                            match keys.open(&packet).and_then(Frame::decode) {
-                                Some(Frame::Probe(nonce)) => {
-                                    let _ = out.try_send(Frame::Ack(nonce));
+                        loop {
+                            match raw.read_data_channel(&mut packet).await {
+                                Ok((0, _)) => break,
+                                Ok((n, text)) => {
+                                    if text || n != PACKET_LEN {
+                                        continue;
+                                    }
+                                    match keys.open(&packet).and_then(Frame::decode) {
+                                        Some(Frame::Probe(nonce)) => {
+                                            let _ = out.try_send(Frame::Ack(nonce));
+                                        }
+                                        Some(Frame::Ack(nonce)) => {
+                                            let _ = acks.try_send(HeartbeatAck {
+                                                nonce,
+                                                received_ms: crate::clock::now_ms(),
+                                            });
+                                        }
+                                        None => {}
+                                    }
                                 }
-                                Some(Frame::Ack(nonce)) => {
-                                    let _ = acks.try_send(HeartbeatAck {
-                                        nonce,
-                                        received_ms: crate::clock::now_ms(),
-                                    });
+                                Err(_) => {
+                                    // A transient read error while the channel
+                                    // itself is still open (an ICE restart in
+                                    // flight) must not silence the lane for
+                                    // good: retry while open, exactly as the
+                                    // application reader does. A closed channel
+                                    // still ends the reader here.
+                                    let alive = chan_state
+                                        .upgrade()
+                                        .is_some_and(|dc| dc.ready_state() != RTCDataChannelState::Closed);
+                                    if !alive {
+                                        break;
+                                    }
+                                    tokio::task::yield_now().await;
                                 }
-                                None => {}
                             }
                         }
                     };

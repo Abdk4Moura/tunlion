@@ -521,8 +521,18 @@ export class PeerLink {
     // Capture every ICE-level transition with the new state (the brief's #1).
     this.pc.oniceconnectionstatechange = () =>
       linkdiag.record('ice', { state: this.pc.iceConnectionState }, this._diagMeta())
-    this.pc.onicegatheringstatechange = () =>
+    this.pc.onicegatheringstatechange = () => {
       linkdiag.record('gather', { state: this.pc.iceGatheringState }, this._diagMeta())
+      // Feed the verdict the same gathering evidence the native registry
+      // gets: hold at Dialing through a restart instead of letting ack-age
+      // deadlines retire a transport that is still being rebuilt. Guarded
+      // so an older wasm without the binding degrades to prior behavior.
+      if (this.pc.iceGatheringState === 'gathering') {
+        this._heartbeatState?.transportRestarting?.()
+      } else if (this.pc.iceGatheringState === 'complete') {
+        this._heartbeatState?.transportReady?.(BigInt(Math.floor(performance.now())))
+      }
+    }
     this.pc.onsignalingstatechange = () =>
       linkdiag.record('signaling', { state: this.pc.signalingState }, this._diagMeta())
     this.pc.onicecandidate = (e) => {
