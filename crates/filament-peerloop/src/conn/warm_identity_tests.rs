@@ -1788,6 +1788,31 @@ async fn digest_absence_keeps_an_idle_alive_direct_link_past_the_grace() {
     assert_eq!(t.closes.load(Ordering::Relaxed), 0);
 }
 
+/// The transport bound does not depend on the heartbeat verdict: an alive
+/// direct link whose verdict never reached Up (no ack observed yet, a
+/// heartbeat sample missed to scheduling, a feature set without the
+/// heartbeat lanes) is still transport-bounded, never grace-retired.
+#[tokio::test]
+async fn digest_absence_keeps_an_unproven_alive_direct_link_past_the_grace() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let t = FakeQuic::live();
+    conn.links.insert(
+        "sid-idle-unproven".into(),
+        direct_link("sid-idle-unproven", "x", "user@x", t.clone()),
+    );
+    let t0 = Instant::now();
+    assert!(!conn.digest_absent_retirable_at("sid-idle-unproven", t0));
+    assert!(
+        !conn.digest_absent_retirable_at(
+            "sid-idle-unproven",
+            t0 + DIGEST_ABSENT_IDLE_GRACE
+        ),
+        "an alive direct link was retired by the digest grace before any heartbeat verdict"
+    );
+    assert!(conn.links.contains_key("sid-idle-unproven"));
+    assert_eq!(t.closes.load(Ordering::Relaxed), 0);
+}
+
 /// The other side of the transport bound: once QUIC reports the direct
 /// connection closed, retirement is immediate, even if `is_dead` has not
 /// latched. No half-closed zombie waits out the grace.

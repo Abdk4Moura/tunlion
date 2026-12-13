@@ -540,6 +540,17 @@ impl Conn {
             self.digest.digest_deferred.remove(pid);
             return true;
         }
+        // Transport-bounded, never grace-bounded: an alive direct link
+        // survives digest absence regardless of its heartbeat verdict
+        // (unproven, a missed ack sample, or a feature set without the
+        // heartbeat lanes). Retirement waits for the transport itself to
+        // report closed, handled above.
+        if self.links.get(pid).is_some_and(|l| {
+            l.direct && l.transport.as_ref().is_some_and(|t| t.is_alive())
+        }) {
+            self.digest.digest_deferred.insert(pid.to_string(), now);
+            return false;
+        }
         if self.digest_link_active(pid) {
             // A live transport outranks a missing presence entry. Refresh the
             // clock so the grace starts if/when the link really goes quiet.
