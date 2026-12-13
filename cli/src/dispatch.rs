@@ -92,7 +92,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) mod devices_view;
 mod gating;
-pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in};
+pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in, silent_names};
 #[cfg(test)]
 pub(crate) use devices_view::devices_json_rows_from;
 use devices_view::answering_links;
