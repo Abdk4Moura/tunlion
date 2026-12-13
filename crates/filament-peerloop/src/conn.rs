@@ -2618,12 +2618,19 @@ impl Conn {
                 let links: Vec<WarmLinkView<'_>> = self
                     .links
                     .iter()
-                    .map(|(pid, l)| WarmLinkView {
-                        pid: pid.as_str(),
-                        petname: link_petname(l),
-                        name: &l.name,
-                        live: self.has_live_transport(pid),
-                        held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid),
+                    .map(|(pid, l)| {
+                        // A link whose peer has gone silent is neither held
+                        // nor live here: dialling its sid again replaces it.
+                        let silent = crate::link_manager::peer_gone_silent(
+                            l.transport.as_ref().and_then(|t| t.heard_ms()),
+                        );
+                        WarmLinkView {
+                            pid: pid.as_str(),
+                            petname: link_petname(l),
+                            name: &l.name,
+                            live: !silent && self.has_live_transport(pid),
+                            held: !silent && l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid),
+                        }
                     })
                     .collect();
                 // Only sids presence still vouches for and the ladder has not
