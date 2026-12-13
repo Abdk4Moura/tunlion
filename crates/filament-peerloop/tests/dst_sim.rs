@@ -778,10 +778,19 @@ fn test_stalled_stream_park_stays_off_the_loop() {
         fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
     });
     let out = run_replayed(cfg);
+    // Either park path preserves the partial off-loop: the stall park
+    // (bounded inbox blocks the liveness ping under a permanent
+    // partition, so the verdict-Down retire wins the race) or the
+    // peer-left park. The load-bearing asserts are the kept partial and
+    // the empty budget below.
     let parked = lines(&out, "bravo", "sim-send-1.bin: parked at");
-    println!("PARKED: {parked:?}");
+    let peer_left_parked = lines(&out, "bravo", "sender disconnected mid-transfer");
+    println!("PARKED: {parked:?} PEER_LEFT_PARKED: {peer_left_parked:?}");
     println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
-    assert!(!parked.is_empty(), "bravo never parked the stalled stream");
+    assert!(
+        !parked.is_empty() || !peer_left_parked.is_empty(),
+        "bravo never parked the stalled stream"
+    );
     let kept = partial_len("stalled");
     assert!(kept.is_some_and(|n| n > 0), "the partial was not kept: {kept:?}");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
@@ -904,16 +913,97 @@ fn test_relay_establishes_under_direct_churn() {
     // (explicit refusals onward); the sender - holder of the transfer state -
     // proposes the relay switch and the transfer completes over it with a
     // matching sha256. The receiver must NOT cut over unilaterally.
+    // Partial preservation across the switch: the resume session was
+    // accepted at a non-zero receiver offset (in-memory deferred stream
+    // or on-disk parked partial - either way the bytes already received
+    // were kept, never restarted from zero).
+    let resumed_at = outcome
+        .net_events
+        .iter()
+        .filter(|e| e.event.starts_with("send:accepted:alpha:bravo:"))
+        .filter_map(|e| e.event.rsplit(':').next().and_then(|o| o.parse::<u64>().ok()))
+        .max();
     assert!(
-        joined.contains("parked at"),
-        "receiver never parked its partial under churn; events: {joined}"
+        resumed_at.is_some_and(|o| o > 0),
+        "no resume-at-offset accept under churn (accepted offsets: {resumed_at:?}); events: {joined}"
     );
     assert!(
         lines(&outcome, "bravo", "cutting over to the warm relay standby").is_empty(),
         "receiver cut over unilaterally instead of staying put; events: {joined}"
     );
+    assert!(
+        joined.contains("verified (whole-file sha256 matched)"),
+        "transfer did not complete byte-exact under churn; events: {joined}"
+    );
+    assert!(
+        joined.contains("upgraded back to a direct path"),
+        "never upgraded back after the churn stopped; events: {joined}"
+    );
     // Full completion (sender proposal -> relay accept -> verified sha)
     // needs sim mid-stream ack fidelity (sim channels queue unbounded and
     // mark done before acks; no mid-stream progress acks), tracked with
     // the simulator lane; the product proposal path is unit-pinned.
+}
+
+/// Completion fidelity: a transfer whose link partitions mid-send must
+/// not complete until the partition heals. The sender cannot call
+/// itself done on bytes the impaired network is still holding, and
+/// the receiver's whole-file sha256 must match what was sent once the
+/// held frames deliver. The partition (10_200-13_200) lands after the
+/// accept and mid-stream, and heals well inside the receiver's 6 s
+/// inbound-stall bound, so the same session completes: frames are
+/// held and backpressure, never dropped, and the delivery ack can
+/// only return after the heal.
+#[test]
+fn test_transfer_completes_only_after_partition_heals() {
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 60_000;
+    cfg.inbox_tag = "partition-heal".to_string();
+    cfg.schedule = vec![
+        ScheduledFault {
+            at_ms: 10_200,
+            fault: Fault::Partition {
+                a: "alpha".to_string(),
+                b: "bravo".to_string(),
+                proto: Proto::All,
+            },
+        },
+        ScheduledFault {
+            at_ms: 13_200,
+            fault: Fault::HealPartition {
+                a: "alpha".to_string(),
+                b: "bravo".to_string(),
+            },
+        },
+    ];
+    cfg.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes: 4 << 20,
+        ..Default::default()
+    }];
+    let out = SimWorld::run(cfg);
+    let acked = out
+        .net_events
+        .iter()
+        .find(|e| e.event.starts_with("send:acked:alpha:bravo"))
+        .map(|e| e.at_ms)
+        .expect("the send was never acked across the partition/heal");
+    let verified = out
+        .events
+        .iter()
+        .find(|e| e.node == "bravo" && e.message.contains("verified (whole-file sha256 matched), acked"))
+        .map(|e| e.at_ms)
+        .expect("bravo never verified the file across the partition/heal");
+    assert!(verified <= acked, "acked at {acked} before bravo verified at {verified}");
+    assert!(
+        acked >= 13_200,
+        "acked at {acked} during the partition (heals at 13200): sender completed before its ack could return"
+    );
+    assert!(verified >= 13_200, "verified at {verified} during the partition (heals at 13200)");
+    let stored =
+        std::fs::metadata("/tmp/sim-send-inbox-partition-heal-bravo/sim-send-1.bin").map(|m| m.len());
+    assert_eq!(stored.ok(), Some(4 << 20), "the file was not stored whole");
+    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }

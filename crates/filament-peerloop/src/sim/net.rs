@@ -158,7 +158,15 @@ struct SigClientState {
     tx: mpsc::UnboundedSender<Incoming>,
 }
 
+/// Capacity of each sim transport inbox, in messages. Bounded like a
+/// real transport's flow-control window: a sender parks in
+/// `send_frame`/`send_control` until the peer's reader drains, so a
+/// transfer cannot report done ahead of delivery and acks.
+const SIM_INBOX_CAP: usize = 64;
+
 enum SimWireMsg {
+    Heartbeat(u64),
+    HeartbeatAck(u64),
     Control(Value),
     Frame {
         sid: u32,
@@ -171,8 +179,8 @@ enum SimWireMsg {
 #[derive(Debug, Clone)]
 enum RaceWaiterOutcome {
     Connected {
-        tx: mpsc::UnboundedSender<SimWireMsg>,
-        rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<SimWireMsg>>>>,
+        tx: mpsc::Sender<SimWireMsg>,
+        rx: Arc<Mutex<Option<mpsc::Receiver<SimWireMsg>>>>,
         peer_sid: String,
         cb: Option<Vec<u8>>,
     },
@@ -1146,8 +1154,8 @@ impl DirectBackend for SimDirectBackend {
                 if g.drop_post_heal_reconnect {
                     return None;
                 }
-                let (a_tx, a_rx) = mpsc::unbounded_channel();
-                let (b_tx, b_rx) = mpsc::unbounded_channel();
+                let (a_tx, a_rx) = mpsc::channel(SIM_INBOX_CAP);
+                let (b_tx, b_rx) = mpsc::channel(SIM_INBOX_CAP);
                 // The TLS exporter both ends of one QUIC connection derive.
                 let cb: Option<Vec<u8>> = g.reach.then(|| {
                     (0..4).flat_map(|_| g.rng.next_u64().to_le_bytes()).collect()
@@ -1238,6 +1246,9 @@ impl DirectBackend for SimDirectBackend {
                         .or_default()
                         .push(dead.clone());
                 }
+                let ack_tx = tx.clone();
+                let beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>> =
+                    Arc::new(std::sync::Mutex::new(None));
                 let transport = Arc::new(SimTransport {
                     source,
                     attempt: Some(req.attempt),
@@ -1246,7 +1257,7 @@ impl DirectBackend for SimDirectBackend {
                     last_heard_ms: last_heard_ms.clone(),
                     last_idle_ms,
                     out_tx: tx,
-                    beat_nonce: std::sync::Mutex::new(None),
+                    beat_acks: beat_acks.clone(),
                     cb,
                     dtls: None,
                 });
@@ -1270,6 +1281,8 @@ impl DirectBackend for SimDirectBackend {
                         rx_chan,
                         ev_tx.into(),
                         true,
+                        ack_tx,
+                        beat_acks,
                     )
                     .await;
                 };
@@ -1303,38 +1316,42 @@ async fn sim_transport_reader(
     source: SourceId,
     dead: Arc<AtomicBool>,
     last_heard_ms: Arc<AtomicU64>,
-    mut rx: mpsc::UnboundedReceiver<SimWireMsg>,
+    mut rx: mpsc::Receiver<SimWireMsg>,
     ev_tx: EvSink,
     udp: bool,
+    ack_tx: mpsc::Sender<SimWireMsg>,
+    beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>>,
 ) {
-    while let Some(msg) = rx.recv().await {
-        if dead.load(Ordering::Acquire) {
-            break;
-        }
-        let delay = {
-            let mut g = net.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.is_partitioned(&my_node, &peer_node, udp) {
-                None
-            } else {
-                Some(g.one_way_delay_ms(&peer_node, &my_node, true))
-            }
-        };
-        let Some(ms) = delay else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        tokio::time::sleep(Duration::from_millis(ms)).await;
-        if dead.load(Ordering::Acquire) {
-            break;
-        }
-        last_heard_ms.store(clock::now_ms(), Ordering::Release);
+    // A message received during a partition is HELD, not dropped: a
+    // real transport buffers it (QUIC/SCTP retransmission) and the
+    // sender observes silence until the heal, exactly as the prod CLI
+    // sender does. Dropping here let sim senders complete transfers
+    // whose bytes never arrived. On close, whatever was already
+    // received (held + queued) still delivers before the reader exits:
+    // bytes in the buffer are not un-sent by a close.
+    let deliver = |msg: SimWireMsg, ev_tx: &EvSink| -> bool {
         match msg {
+            SimWireMsg::Heartbeat(nonce) => {
+                // Echo back over our own outbound channel; the far end's
+                // reader stamps arrival into its ack slot.
+                let _ = ack_tx.try_send(SimWireMsg::HeartbeatAck(nonce));
+                false
+            }
+            SimWireMsg::HeartbeatAck(nonce) => {
+                *beat_acks.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(filament_transport::heartbeat::HeartbeatAck {
+                        nonce,
+                        received_ms: clock::now_ms(),
+                    });
+                false
+            }
             SimWireMsg::Control(val) => {
                 let _ = ev_tx.send(Ev::Sourced {
                     pid: pid.clone(),
                     source,
                     inner: Box::new(Ev::Control(pid.clone(), val)),
                 });
+                false
             }
             SimWireMsg::Frame {
                 sid,
@@ -1351,11 +1368,75 @@ async fn sim_transport_reader(
                         Bytes::from(payload),
                     )),
                 });
+                false
             }
-            SimWireMsg::Close => {
-                dead.store(true, Ordering::Release);
-                break;
+            SimWireMsg::Close => true,
+        }
+    };
+    let mut held: Option<SimWireMsg> = None;
+    while let Some(msg) = match held.take() {
+        Some(m) => Some(m),
+        None => rx.recv().await,
+    } {
+        if dead.load(Ordering::Acquire) {
+            last_heard_ms.store(clock::now_ms(), Ordering::Release);
+            // A close does not teleport frames across a partition:
+            // buffered bytes deliver only once the network heals.
+            while {
+                let g = net.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.is_partitioned(&my_node, &peer_node, udp)
+            } {
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            let mut pending = vec![msg];
+            while let Ok(m) = rx.try_recv() {
+                pending.push(m);
+            }
+            for m in pending {
+                if deliver(m, &ev_tx) {
+                    break;
+                }
+            }
+            break;
+        }
+        let delay = {
+            let mut g = net.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_partitioned(&my_node, &peer_node, udp) {
+                None
+            } else {
+                Some(g.one_way_delay_ms(&peer_node, &my_node, true))
+            }
+        };
+        let Some(ms) = delay else {
+            held = Some(msg);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        if dead.load(Ordering::Acquire) {
+            last_heard_ms.store(clock::now_ms(), Ordering::Release);
+            // A close does not teleport frames across a partition:
+            // buffered bytes deliver only once the network heals.
+            while {
+                let g = net.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.is_partitioned(&my_node, &peer_node, udp)
+            } {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let mut pending = vec![msg];
+            while let Ok(m) = rx.try_recv() {
+                pending.push(m);
+            }
+            for m in pending {
+                if deliver(m, &ev_tx) {
+                    break;
+                }
+            }
+            break;
+        }
+        last_heard_ms.store(clock::now_ms(), Ordering::Release);
+        if deliver(msg, &ev_tx) {
+            break;
         }
     }
     dead.store(true, Ordering::Release);
@@ -1373,10 +1454,11 @@ struct SimTransport {
     dead: Arc<AtomicBool>,
     last_heard_ms: Arc<AtomicU64>,
     last_idle_ms: Arc<AtomicU64>,
-    out_tx: mpsc::UnboundedSender<SimWireMsg>,
-    /// The last heartbeat nonce sent on this link; the next
-    /// `take_heartbeat_ack` answers it, as the far end's echo would.
-    beat_nonce: std::sync::Mutex<Option<u64>>,
+    out_tx: mpsc::Sender<SimWireMsg>,
+    /// Heartbeat acks echoed back over the wire by the far end's reader,
+    /// stamped at arrival; `take_heartbeat_ack` pops the latest. A
+    /// partition delays the echo like any frame, so the verdict ages.
+    beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>>,
     cb: Option<Vec<u8>>,
     /// A WebRTC channel's DTLS fingerprints (ours, theirs); None for direct.
     dtls: Option<(String, String)>,
@@ -1395,6 +1477,7 @@ impl Transport for SimTransport {
         self.last_idle_ms.store(clock::now_ms(), Ordering::Release);
         self.out_tx
             .send(SimWireMsg::Control(msg.clone()))
+            .await
             .map_err(|_| anyhow!("sim peer receiver closed"))
     }
 
@@ -1409,6 +1492,7 @@ impl Transport for SimTransport {
                 offset,
                 payload: payload.to_vec(),
             })
+            .await
             .map_err(|_| anyhow!("sim peer receiver closed"))
     }
 
@@ -1440,16 +1524,16 @@ impl Transport for SimTransport {
         if self.dead.load(Ordering::Acquire) {
             anyhow::bail!("sim transport closed");
         }
-        *self.beat_nonce.lock().unwrap_or_else(|e| e.into_inner()) = Some(nonce);
+        self.last_idle_ms.store(clock::now_ms(), Ordering::Release);
+        // Over the wire like a real transport: the far end echoes it back
+        // through its reader, subject to the same partition/delay as data.
+        // Bounded inbox full drops this beat; the next probe retries.
+        let _ = self.out_tx.try_send(SimWireMsg::Heartbeat(nonce));
         Ok(())
     }
 
     fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
-        let nonce = self.beat_nonce.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-        Some(filament_transport::heartbeat::HeartbeatAck {
-            nonce,
-            received_ms: clock::now_ms(),
-        })
+        self.beat_acks.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     fn is_alive(&self) -> bool {
@@ -1474,7 +1558,7 @@ impl Transport for SimTransport {
 
     fn force_close(&self) {
         self.dead.store(true, Ordering::Release);
-        let _ = self.out_tx.send(SimWireMsg::Close);
+        let _ = self.out_tx.try_send(SimWireMsg::Close);
     }
 }
 
@@ -1501,8 +1585,8 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
         return;
     }
     g.record(format!("webrtc:open:{}<->{}", a.node, b.node));
-    let (a_tx, a_rx) = mpsc::unbounded_channel();
-    let (b_tx, b_rx) = mpsc::unbounded_channel();
+    let (a_tx, a_rx) = mpsc::channel(SIM_INBOX_CAP);
+    let (b_tx, b_rx) = mpsc::channel(SIM_INBOX_CAP);
     // Each end writes into the other's receiver and reads its own.
     let (a_node, b_node) = (a.node.clone(), b.node.clone());
     // Each end's DTLS certificate fingerprint, one pair per peer connection.
@@ -1515,6 +1599,9 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
         let dead = Arc::new(AtomicBool::new(false));
         let last_heard_ms = Arc::new(AtomicU64::new(clock::now_ms()));
         g.active_closers.entry(me.node.clone()).or_default().push(dead.clone());
+        let ack_tx = out_tx.clone();
+        let beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let transport = Arc::new(SimTransport {
             source: me.source,
             attempt: None,
@@ -1523,7 +1610,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             last_heard_ms: last_heard_ms.clone(),
             last_idle_ms: Arc::new(AtomicU64::new(clock::now_ms())),
             out_tx,
-            beat_nonce: std::sync::Mutex::new(None),
+            beat_acks: beat_acks.clone(),
             // A DataChannel exposes no RFC 5705 exporter; the fleet hello
             // binds to the link nonce instead (CONTRACT.md "Link channel binding").
             cb: None,
@@ -1548,6 +1635,8 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             rx,
             me.tx.clone(),
             false,
+            ack_tx,
+            beat_acks,
         ));
     }
 }
