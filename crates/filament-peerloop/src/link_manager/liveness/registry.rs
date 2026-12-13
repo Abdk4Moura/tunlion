@@ -51,6 +51,14 @@ impl Registry {
             state.transport_closed();
             return None;
         }
+        if transport.is_gathering() {
+            // Restart in flight on this generation: ack-age deadlines must
+            // not retire a transport that is still being rebuilt (gathering
+            // can stall well past Down). Hold at Dialing; no ack can land
+            // and no probe is owed until gathering completes.
+            state.transport_restarting();
+            return None;
+        }
         state.transport_ready(now_ms);
         if transport.heartbeat_ready() {
             state.heartbeat_supported();
@@ -119,6 +127,7 @@ mod tests {
     struct Carrier {
         sent: Mutex<Option<u64>>,
         incoming: Mutex<Option<HeartbeatAck>>,
+        gathering: Mutex<bool>,
     }
 
     #[async_trait::async_trait]
@@ -141,6 +150,9 @@ mod tests {
         fn heartbeat_ready(&self) -> bool {
             true
         }
+        fn is_gathering(&self) -> bool {
+            *self.gathering.lock().unwrap()
+        }
         fn send_heartbeat(&self, nonce: u64) -> anyhow::Result<()> {
             *self.sent.lock().unwrap() = Some(nonce);
             Ok(())
@@ -155,6 +167,7 @@ mod tests {
         let carrier = Carrier {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
+            gathering: Mutex::new(false),
         };
         let mut registry = Registry::default();
         assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
@@ -180,6 +193,7 @@ mod tests {
         let carrier = Carrier {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
+            gathering: Mutex::new(false),
         };
         let mut registry = Registry::default();
         assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
@@ -195,5 +209,55 @@ mod tests {
         assert!(!registry.redial_is_current(&intent, 2, &carrier));
         registry.retain(|_, _| false);
         assert!(!registry.redial_is_current(&intent, 1, &carrier));
+    }
+
+    /// A restart re-establishes the SAME generation: gathering can stall
+    /// frames well past the Down deadline (field evidence ~11s), and the
+    /// verdict must hold at Dialing through it - no Suspect/Down edges, no
+    /// retire - then prove Up again on the first fresh ack afterwards.
+    /// Before the registry honored gathering, the ack-age deadlines fired
+    /// mid-gathering and the incumbent was retired under its live restart.
+    #[test]
+    fn gathering_holds_the_verdict_until_proven_again() {
+        let carrier = Carrier {
+            sent: Mutex::new(None),
+            incoming: Mutex::new(None),
+            gathering: Mutex::new(false),
+        };
+        let mut registry = Registry::default();
+        assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
+        *carrier.incoming.lock().unwrap() = Some(HeartbeatAck {
+            nonce: carrier.sent.lock().unwrap().unwrap(),
+            received_ms: 20,
+        });
+        assert!(registry.observe("p", 1, &carrier, true, 20).is_none());
+        assert_eq!(registry.verdict("p", 1, &carrier), Liveness::Up { rtt_ms: 20 });
+
+        *carrier.gathering.lock().unwrap() = true;
+        for now in (1000..=12_000).step_by(1000) {
+            assert!(
+                registry.observe("p", 1, &carrier, true, now).is_none(),
+                "no retire edge while gathering (t={now}ms)"
+            );
+            assert_eq!(
+                registry.verdict("p", 1, &carrier),
+                Liveness::Dialing,
+                "verdict holds at Dialing while gathering (t={now}ms)"
+            );
+        }
+
+        *carrier.gathering.lock().unwrap() = false;
+        assert!(registry.observe("p", 1, &carrier, true, 12_000).is_none());
+        assert_eq!(
+            registry.verdict("p", 1, &carrier),
+            Liveness::Proving,
+            "gathering end alone is not Down off the pre-restart ack"
+        );
+        *carrier.incoming.lock().unwrap() = Some(HeartbeatAck {
+            nonce: carrier.sent.lock().unwrap().unwrap(),
+            received_ms: 12_020,
+        });
+        assert!(registry.observe("p", 1, &carrier, true, 12_020).is_none());
+        assert_eq!(registry.verdict("p", 1, &carrier), Liveness::Up { rtt_ms: 20 });
     }
 }

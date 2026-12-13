@@ -95,6 +95,20 @@ impl LinkLiveness {
         self.pending = [None; 2];
     }
 
+    /// The transport is re-establishing on the same generation (ICE restart
+    /// gathering): alive, but no ack can land until gathering completes.
+    /// Back to Dialing: ack-age deadlines do not run against a path that is
+    /// being rebuilt, and pre-restart challenges/acks are dead evidence, so
+    /// they are dropped. Verified identity and heartbeat support survive -
+    /// they are generation facts; the fresh ack after gathering ends is
+    /// what proves Up again.
+    pub fn transport_restarting(&mut self) {
+        self.transport = TransportStage::Dialing;
+        self.verdict = Liveness::Dialing;
+        self.last_ack = None;
+        self.pending = [None; 2];
+    }
+
     /// True only when the link owner has verified the identity bound to
     /// this generation. This does not grant authorization to use the link.
     pub fn identity_changed(&mut self, verified: bool, now_ms: u64) -> Transition {
