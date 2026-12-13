@@ -52,15 +52,70 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Skip the Rust jobs for browser-only changes (see changes.yml).
+  changes:
+    if: ${{ !github.event.pull_request.draft }}
+    uses: ./.github/workflows/changes.yml
+
+  # Build half for known-device: the exact-head release CLI by artifact.
+  # Separate job so a cold release build never eats the consumer's
+  # 20-minute gate budget. No token is present in this job, and the
+  # binary is not executed here beyond cargo's own build.
+  known-device-build:
+    needs: changes
+    if: ${{ !github.event.pull_request.draft && github.event_name != 'workflow_run' && (!cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false')) }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # Credential-free cache for PR builds: the GHA cache backend only,
+      # never the R2 tokens (PR build scripts inherit this env).
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Fall back to uncached builds if the cache backend is down
+        shell: bash
+        run: |
+          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
+            echo "::warning::sccache unavailable; building without it"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build the CLI from this checkout
+        env:
+          TUNLION_BUILD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$TUNLION_BUILD_SHA"
+          cargo build --release --locked -p tunlion --bin tunlion
+
+      - name: Upload the CLI binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: known-device-bin
+          path: target/release/tunlion
+          if-no-files-found: error
+
   # Gate 16 of cli/tests/gates.sh: a real Chromium tab consents to remember a
   # CLI sender and is then found by `send --to` with no code. gates-core runs
   # gates.sh with SKIP_BROWSER=1, so this gate ran nowhere, and it drove screens
-  # the web app no longer has. It runs here against the CLI main last
-  # published (publish-edge), downloaded and hash-checked, not built: this
-  # workflow does not start for CLI-only changes (scripts/check_ci_paths.py),
-  # and a frontend change is what can break the browser half.
+  # the web app no longer has. It runs here against the CLI built from this
+  # checkout at the exact head being tested (or, on workflow_run, the
+  # actually published edge binary against its matching source): a frontend
+  # change is what can break the browser half, and a CLI change must be
+  # gated by a binary built from that same change, never main's latest.
   known-device:
-    if: ${{ !github.event.pull_request.draft && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
+    needs: [changes, known-device-build]
+    if: ${{ !github.event.pull_request.draft && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && (github.event_name == 'workflow_run' || needs.known-device-build.result == 'success') && (!cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -69,6 +124,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Exact-head source on every event: the PR head, the workflow_run
+          # source that produced the published binary, else the triggering
+          # sha. Frontend/backend below come from this same checkout.
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -76,21 +135,40 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: The published CLI (no build)
+      - name: Download the published CLI (workflow_run only)
+        if: github.event_name == 'workflow_run'
         env:
           GH_TOKEN: ${{ github.token }}
           EDGE_RUN: ${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
+          [ -n "${EDGE_RUN:-}" ] || { echo "::error::workflow_run without an edge run id"; exit 1; }
           api="repos/${GITHUB_REPOSITORY}/actions"
-          # The edge build that started this run, else main's latest one.
-          run="${EDGE_RUN:-}"
-          [ -n "$run" ] || run=$(gh api "$api/workflows/publish-edge.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id')
-          id=$(gh api "$api/runs/${run}/artifacts" --jq '[.artifacts[] | select(.name=="tunlion-edge")][0].id')
+          id=$(gh api "$api/runs/${EDGE_RUN}/artifacts" --jq '[.artifacts[] | select(.name=="tunlion-edge")][0].id')
           gh api "$api/artifacts/${id}/zip" > "$RUNNER_TEMP/tunlion.zip"
           mkdir -p "$RUNNER_TEMP/bin" && unzip -oq "$RUNNER_TEMP/tunlion.zip" -d "$RUNNER_TEMP/bin"
           ( cd "$RUNNER_TEMP/bin" && sha256sum -c SHA256SUMS )
-          chmod +x "$RUNNER_TEMP/bin/tunlion" && "$RUNNER_TEMP/bin/tunlion" --version
+
+      - name: Download the built CLI
+        if: github.event_name != 'workflow_run'
+        uses: actions/download-artifact@v4
+        with:
+          name: known-device-bin
+          path: ${{ runner.temp }}/bin
+
+      - name: Validate the CLI binary provenance
+        env:
+          EXPECT_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECT_SHA"
+          chmod +x "$RUNNER_TEMP/bin/tunlion"
+          version="$("$RUNNER_TEMP/bin/tunlion" --version)"
+          echo "$version"
+          case "$version" in
+            *"$EXPECT_SHA"*) ;;
+            *) echo "::error::binary version '$version' does not name expected source $EXPECT_SHA"; exit 1 ;;
+          esac
           echo "TUNLION_BIN=$RUNNER_TEMP/bin/tunlion" >> "$GITHUB_ENV"
 
       - name: Backend deps
