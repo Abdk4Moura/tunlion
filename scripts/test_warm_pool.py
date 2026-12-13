@@ -10,7 +10,9 @@ shell script, nothing is compiled): a prewarm builds and runs nothing, a job
 preempts a prewarm mid-build at once, and a prewarm never waits for a job.
 """
 import argparse
+import base64
 import contextlib
+import hashlib
 import io
 import fcntl
 import json
@@ -22,6 +24,8 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
+from unittest.mock import Mock, patch
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "warm-pool"))
@@ -35,6 +39,7 @@ def args(state_dir, **kw):
     a = argparse.Namespace(state_dir=state_dir, size=3, max_leases=5, max_leases_per_day=20, max_inflight=2,
                            lease_minutes=330, replace_margin_min=35, drain_margin_min=8, stagger_min=40,
                            breaker=4, poll_s=1.5, job_timeout_s=60, lease_ref="ci/x", host_name="dvps",
+                           ci_group="ci",
                            exclude="^$", json=False, prewarm=1)
     for k, v in kw.items():
         setattr(a, k, v)
@@ -46,6 +51,17 @@ def lease(n, state="ready", **kw):
          "expires": time.time() + 3 * 3600, "last_used": n, "warm_head": OLD, "last_head": OLD}
     l.update(kw)
     return l
+
+
+USE_VALID_BLOB = object()
+
+
+def zip_bytes(entries):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        for name, data in entries:
+            archive.writestr(name, data)
+    return out.getvalue()
 
 
 class FakeRun:
@@ -438,9 +454,274 @@ class PoolModeTests(unittest.TestCase):
         self.p.lease_tick()
         self.assertEqual(len(self.provisioned), 1)
         self.assertRegex(self.provisioned[0], r"^ci-worker-dvps-9\d{4}$")
-        self.assertTrue(pool.is_lease_label("dvps", self.provisioned[0]))
-        self.assertFalse(pool.is_lease_label("other", self.provisioned[0]))
-        self.assertFalse(pool.is_lease_label("dvps", "ci-worker-dvps-x1"))
+
+
+class WorkerDiscoveryTests(unittest.TestCase):
+    LABEL = "ci-worker-dvps-90001"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.p = pool.Pool(args(self.tmp))
+        self.fake = FakeRun()
+        self.addCleanup(setattr, pool, "run", pool.run)
+        pool.run = self.fake
+        self.addCleanup(setattr, pool, "gh_api", pool.gh_api)
+        self.addCleanup(setattr, pool, "gh_artifact_zip", pool.gh_artifact_zip)
+        self.prefix = "0123456789abcdef0123"
+        self.worker = self.prefix + "f" * 44
+        now = time.time()
+        self.keys = [
+            {"groups": ["other"], "devices": [self.prefix + "a" * 44], "expires": now + 3600},
+            {"groups": ["ci"], "revoked": True, "devices": [self.prefix + "b" * 44], "expires": now + 3600},
+            {"groups": ["ci"], "expired": True, "devices": [self.prefix + "c" * 44], "expires": now + 3600},
+            {"groups": ["ci"], "devices": [self.prefix + "d" * 44], "expires": now - 1},
+            {"groups": ["ci"], "devices": ["not-a-device-key", self.worker], "expires": now + 3600},
+        ]
+
+    def discover(self, artifacts=None, blob=USE_VALID_BLOB, keys=None, ready_rc=0, join_rc=0,
+                 join_out=None, api_error=False):
+        self.fake.calls = []
+        self.artifact_ids = []
+
+        def fake_api(path, method="GET", fields=None, timeout=30):
+            self.api_path = path
+            if api_error:
+                raise RuntimeError("api unavailable")
+            if artifacts is None:
+                return {"artifacts": [{"name": f"lease-identity-{self.LABEL}", "id": 123, "expired": False}]}
+            return {"artifacts": artifacts}
+
+        def fake_zip(artifact_id):
+            self.artifact_ids.append(artifact_id)
+            return zip_bytes([("device-id", self.prefix + "\n")]) if blob is USE_VALID_BLOB else blob
+
+        pool.gh_api = fake_api
+        pool.gh_artifact_zip = fake_zip
+
+        def answer(argv):
+            if argv[:3] == ["tunlion", "join-keys", "--json"]:
+                out = join_out
+                if out is None:
+                    out = json.dumps({"keys": self.keys if keys is None else keys})
+                return join_rc, out, ""
+            if argv[:2] == ["tunlion", "exec"]:
+                return ready_rc, "", ""
+            return 0, "", ""
+
+        self.fake.answer = answer
+        return self.p.find_worker(self.LABEL, "999")
+
+    def test_lease_device_id_accepts_only_one_bounded_matching_entry(self):
+        self.assertEqual(
+            pool.lease_device_id(zip_bytes([("device-id", " ABCDEF0123456789 \n")])),
+            "abcdef0123456789")
+        bad = [
+            None,
+            b"",
+            b"not a zip",
+            zip_bytes([("other", self.prefix)]),
+            zip_bytes([("device-id", self.prefix), ("extra", "x")]),
+            zip_bytes([("device-id", self.prefix + "g")]),
+            zip_bytes([("device-id", "x" * 129)]),
+        ]
+        for blob in bad:
+            with self.subTest(blob=repr(blob)[:40]):
+                self.assertIsNone(pool.lease_device_id(blob))
+
+    def test_redeemed_device_requires_one_live_ci_match(self):
+        now = 1000.0
+        keys = [
+            {"groups": ["ci"], "devices": [self.worker], "expires": now + 10},
+            {"groups": ["ci"], "devices": [self.worker], "expires": now - 1},
+            {"groups": ["other"], "devices": [self.prefix + "a" * 44]},
+            {"groups": ["ci"], "revoked": True, "devices": [self.prefix + "b" * 44]},
+            {"groups": "ci", "devices": [self.prefix + "c" * 44]},
+        ]
+        self.assertEqual(pool.redeemed_device(keys, "ci", self.prefix, now), self.worker)
+        keys.append({"groups": ["ci"], "devices": [self.prefix + "e" * 44], "expires": now + 10})
+        self.assertIsNone(pool.redeemed_device(keys, "ci", self.prefix, now))
+
+    def test_gh_artifact_zip_validates_id_and_download_result(self):
+        completed = subprocess.CompletedProcess(["gh"], 0, stdout=b"zip-bytes", stderr=b"")
+        with patch.object(pool.subprocess, "run", return_value=completed) as run_mock:
+            self.assertEqual(pool.gh_artifact_zip(123), b"zip-bytes")
+            run_mock.assert_called_once_with(
+                ["gh", "api", f"repos/{pool.REPO}/actions/artifacts/123/zip"],
+                capture_output=True, timeout=60)
+        for artifact_id in (None, True, 0, -1, "123", 12.5):
+            with self.subTest(artifact_id=artifact_id), \
+                    patch.object(pool.subprocess, "run") as run_mock:
+                self.assertIsNone(pool.gh_artifact_zip(artifact_id))
+                run_mock.assert_not_called()
+        failures = [
+            subprocess.CompletedProcess(["gh"], 1, stdout=b"", stderr=b"no"),
+            subprocess.TimeoutExpired(cmd="gh", timeout=60),
+            OSError("gh missing"),
+        ]
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__), \
+                    patch.object(pool.subprocess, "run", side_effect=[failure]):
+                self.assertIsNone(pool.gh_artifact_zip(123))
+
+    def test_find_worker_matches_run_artifact_to_join_key_and_ready_worker(self):
+        self.assertEqual(self.discover(), self.worker)
+        self.assertEqual(self.api_path, "actions/runs/999/artifacts?per_page=100")
+        self.assertEqual(self.artifact_ids, [123])
+        self.assertEqual(self.fake.calls, [
+            ["tunlion", "join-keys", "--json"],
+            ["tunlion", "exec", self.worker, "--", "sh", "-c", pool.READY],
+        ])
+
+    def test_find_worker_fails_closed_without_exactly_one_live_artifact(self):
+        exact = {"name": f"lease-identity-{self.LABEL}", "id": 123, "expired": False}
+        cases = [
+            [],
+            [exact, dict(exact, id=124)],
+            [dict(exact, expired=True)],
+            [{"name": "lease-identity-other", "id": 123, "expired": False}],
+            {"not": "a list"},
+        ]
+        for artifacts in cases:
+            with self.subTest(artifacts=artifacts):
+                self.assertIsNone(self.discover(artifacts=artifacts))
+                self.assertEqual(self.fake.calls, [])
+        self.assertIsNone(self.discover(api_error=True))
+        self.assertEqual(self.fake.calls, [])
+
+    def test_find_worker_fails_closed_on_bad_blob_or_join_key_data(self):
+        for blob in (None, b"not zip", zip_bytes([("device-id", "not-hex")])):
+            with self.subTest(blob=repr(blob)[:40]):
+                self.assertIsNone(self.discover(blob=blob))
+                self.assertEqual(self.fake.calls, [])
+        for out in ("not json", json.dumps([]), json.dumps({"keys": {"bad": []}})):
+            with self.subTest(join_out=out):
+                self.assertIsNone(self.discover(join_out=out))
+                self.assertEqual(self.fake.calls, [["tunlion", "join-keys", "--json"]])
+        self.assertIsNone(self.discover(join_rc=1))
+        self.assertEqual(self.fake.calls, [["tunlion", "join-keys", "--json"]])
+
+    def test_find_worker_fails_closed_on_ambiguous_taken_or_unready_device(self):
+        ambiguous = self.keys + [
+            {"groups": ["ci"], "devices": [self.prefix + "e" * 44], "expires": time.time() + 3600}]
+        self.assertIsNone(self.discover(keys=ambiguous))
+        self.assertEqual(self.fake.calls, [["tunlion", "join-keys", "--json"]])
+
+        self.p.s["leases"]["other"] = lease(2, state="ready", worker=self.worker)
+        self.assertIsNone(self.discover())
+        self.assertEqual(self.fake.calls, [["tunlion", "join-keys", "--json"]])
+        del self.p.s["leases"]["other"]
+
+        self.assertIsNone(self.discover(ready_rc=1))
+        self.assertEqual(self.fake.calls[-1],
+                         ["tunlion", "exec", self.worker, "--", "sh", "-c", pool.READY])
+
+
+class PoolHashTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(setattr, pool, "gh_api", pool.gh_api)
+        self.addCleanup(setattr, pool, "main_pool_sha256", pool.main_pool_sha256)
+
+    def test_main_pool_sha256_decodes_the_main_file(self):
+        raw = b"#!/usr/bin/env python3\n"
+        encoded = base64.b64encode(raw).decode()
+        pool.gh_api = lambda path, method="GET", fields=None, timeout=30: {
+            "type": "file", "encoding": "base64", "size": len(raw),
+            "content": encoded[:8] + "\n" + encoded[8:],
+        }
+        self.assertEqual(pool.main_pool_sha256(), hashlib.sha256(raw).hexdigest())
+
+    def test_main_pool_sha256_rejects_malformed_contents(self):
+        raw = b"pool"
+        encoded = base64.b64encode(raw).decode()
+        good = {"type": "file", "encoding": "base64", "size": len(raw), "content": encoded}
+        bad = [
+            [],
+            {**good, "type": "dir"},
+            {**good, "encoding": "none"},
+            {**good, "content": None},
+            {**good, "content": "!!!"},
+            {**good, "size": len(raw) + 1},
+        ]
+        for content in bad:
+            with self.subTest(content=repr(content)[:60]):
+                pool.gh_api = lambda *a, _c=content, **kw: _c
+                with self.assertRaises(ValueError):
+                    pool.main_pool_sha256()
+
+    def test_local_pool_sha256_hashes_the_given_file(self):
+        path = pathlib.Path(self.tmp) / "pool.py"
+        path.write_bytes(b"local pool")
+        self.assertEqual(pool.local_pool_sha256(path),
+                         hashlib.sha256(b"local pool").hexdigest())
+
+    def run_status(self, running_hash, main_hash="b" * 64, fetch_fails=False, json_mode=False):
+        state = {"mode": "normal", "failures": 0, "backoff_until": 0,
+                 "requests": [], "leases": {}, "queue": []}
+        if running_hash is not None:
+            state["pool_sha256"] = running_hash
+        pathlib.Path(self.tmp, "state.json").write_text(json.dumps(state))
+        if fetch_fails:
+            def boom():
+                raise RuntimeError("api unavailable")
+            pool.main_pool_sha256 = boom
+        else:
+            pool.main_pool_sha256 = Mock(return_value=main_hash)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = pool.cmd_status(args(self.tmp, json=json_mode))
+        return rc, out.getvalue(), pool.main_pool_sha256
+
+    def test_status_reports_match_drift_and_unknown(self):
+        running = "a" * 64
+        rc, text, _ = self.run_status(running, running)
+        self.assertEqual(rc, 0)
+        self.assertIn("pool.py version: matches main", text)
+        self.assertIn(f"running={running}, main={running}", text)
+
+        rc, text, _ = self.run_status("c" * 64, running)
+        self.assertIn("pool.py version: DIFFERS from main", text)
+
+        rc, parsed, _ = self.run_status("c" * 64, running, json_mode=True)
+        data = json.loads(parsed)
+        self.assertEqual(data["main_pool_sha256"], running)
+        self.assertIs(data["pool_matches_main"], False)
+
+        rc, text, _ = self.run_status(running, fetch_fails=True)
+        self.assertIn("pool.py version: unknown", text)
+        rc, parsed, _ = self.run_status(running, fetch_fails=True, json_mode=True)
+        data = json.loads(parsed)
+        self.assertIsNone(data["main_pool_sha256"])
+        self.assertIsNone(data["pool_matches_main"])
+
+    def test_status_without_a_running_hash_does_not_fetch_main(self):
+        rc, text, fetch = self.run_status(None)
+        self.assertEqual(rc, 0)
+        self.assertIn("pool.py version: unknown", text)
+        fetch.assert_not_called()
+
+    def test_serve_records_the_running_pool_hash(self):
+        p = pool.Pool(args(self.tmp))
+        p.adopt = lambda: p.stop.set()
+        orig_thread = pool.threading.Thread
+
+        class DummyThread:
+            def __init__(self, *a, **kw):
+                pass
+
+            def start(self):
+                pass
+
+        pool.threading.Thread = DummyThread
+        self.addCleanup(setattr, pool.threading, "Thread", orig_thread)
+        p.serve()
+        expected = hashlib.sha256(pathlib.Path(pool.__file__).read_bytes()).hexdigest()
+        self.assertEqual(p.s["pool_sha256"], expected)
+        events = [json.loads(x) for x in pathlib.Path(self.tmp, "events.jsonl").read_text().splitlines()]
+        self.assertTrue(any(e.get("kind") == "pool_started" and e.get("sha256") == expected
+                            for e in events))
 
 
 class PoolHostRequiredTests(unittest.TestCase):
