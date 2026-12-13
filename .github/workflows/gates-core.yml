@@ -27,7 +27,13 @@ on:
   push:
     branches: [main]
   # Run the ratchet on demand for any ref, e.g. a diagnostic branch.
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      hosted_baseline:
+        description: "Dispatch only: run moved jobs on GitHub-hosted ubuntu-latest for timing at the same head"
+        required: false
+        default: false
+        type: boolean
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -118,6 +124,8 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -345,6 +353,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:

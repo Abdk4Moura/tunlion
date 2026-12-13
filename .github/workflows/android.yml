@@ -26,7 +26,13 @@
 name: Android
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      hosted_baseline:
+        description: "Dispatch only: run moved jobs on GitHub-hosted ubuntu-latest for timing at the same head"
+        required: false
+        default: false
+        type: boolean
   # Pull requests run this only for Android's own paths, the Core FFI crate
   # and the crates it depends on directly (crates/tunlion-core/Cargo.toml), and
   # the workspace manifests. Other CLI and crate changes are caught by the push
@@ -63,7 +69,7 @@ on:
       - ".github/workflows/android.yml"
 
 concurrency:
-  group: android-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
+  group: android-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -168,6 +174,8 @@ jobs:
             abi: x86_64
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Restore cargo-ndk
         id: ndk
         uses: actions/cache@v4
@@ -183,27 +191,27 @@ jobs:
           command -v cargo-ndk
       - name: Compile isolated reduced peerloop root
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           cargo ndk --platform 26 -t ${{ matrix.abi }} check --locked -p tunlion-peerloop --no-default-features
       - name: Compile without forward-server (mesh + mount-server on)
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           cargo ndk --platform 26 -t ${{ matrix.abi }} check --locked -p tunlion-peerloop \
             --no-default-features --features mesh,mount-server
       - name: Compile without mount-server (mesh + forward-server on)
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           cargo ndk --platform 26 -t ${{ matrix.abi }} check --locked -p tunlion-peerloop \
             --no-default-features --features mesh,forward-server
       - name: Compile dispatch only (no overlay, TUN or server backends)
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           echo "dispatch-only target=${{ matrix.target }} abi=${{ matrix.abi }} flags=--no-default-features --features dispatch"
           cargo ndk --platform 26 -t ${{ matrix.abi }} check --locked -p tunlion-peerloop \
             --no-default-features --features dispatch
       - name: Compile CLI without forward-server (mesh + mount-server on)
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           cargo ndk --platform 26 -t ${{ matrix.abi }} check --locked -p tunlion \
             --no-default-features --features mesh,mount-server
       # The host `cargo test --locked -p tunlion-peerloop` (the default
@@ -219,6 +227,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal
       - name: Check isolated library and bindgen graphs (no compilation)
@@ -242,6 +252,8 @@ jobs:
             abi: x86_64
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Restore cargo-ndk
         id: ndk
         uses: actions/cache@v4
@@ -306,7 +318,7 @@ jobs:
       - name: Build reduced Android CLI (no inbound server backends)
         working-directory: cli
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           echo "NDK: $ANDROID_NDK_HOME"
           cargo ndk --platform 26 -t ${{ matrix.abi }} build --release --locked --bin tunlion \
             --no-default-features --features mesh,mount-server
@@ -340,6 +352,8 @@ jobs:
             abi: x86_64
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Restore cargo-ndk
         id: ndk
         uses: actions/cache@v4
@@ -367,7 +381,7 @@ jobs:
           # Native artifacts and generated bindings must come from this checkout.
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           # cargo-ndk looks for Cargo.toml in the working directory, so the job
           # starts inside the crate even though the workspace root has one.
           cargo ndk --platform 26 -t ${{ matrix.abi }} build --release --locked --lib
@@ -406,6 +420,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal
       - uses: actions/cache@v4
@@ -450,6 +466,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal
       - uses: actions/cache@v4

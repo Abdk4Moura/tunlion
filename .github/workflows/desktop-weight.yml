@@ -28,6 +28,13 @@ on:
       - "cli/src/api_types.rs"
   workflow_dispatch:
 
+    inputs:
+      hosted_baseline:
+        description: "Dispatch only: run moved jobs on GitHub-hosted ubuntu-latest for timing at the same head"
+        required: false
+        default: false
+        type: boolean
+
 env:
   TAURI_CLI_VERSION: "2.13.0"
 
@@ -35,7 +42,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-weight-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
+  group: desktop-weight-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -44,6 +51,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       # The popover's text stack (Slint through fontique) links fontconfig.
       - name: fontconfig headers
@@ -129,6 +138,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.triple }}
