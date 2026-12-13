@@ -37,7 +37,7 @@ on:
         type: boolean
 
 concurrency:
-  group: formal-membership-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
+  group: formal-membership-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -47,6 +47,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           # ms-ivy ships no wheel for 3.12 or later.

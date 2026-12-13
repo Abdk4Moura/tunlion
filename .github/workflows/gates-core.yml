@@ -109,6 +109,7 @@ jobs:
     # empty and sccache stays on the Actions cache backend, as before; the
     # two backends are never on together.
     env:
+      CARGO_BUILD_JOBS: "2"
       SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
       SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
@@ -124,6 +125,8 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -339,6 +342,7 @@ jobs:
     # empty and sccache stays on the Actions cache backend, as before; the
     # two backends are never on together.
     env:
+      CARGO_BUILD_JOBS: "2"
       SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
       SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
@@ -351,6 +355,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:

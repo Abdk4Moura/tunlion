@@ -69,7 +69,7 @@ on:
       - ".github/workflows/android.yml"
 
 concurrency:
-  group: android-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
+  group: android-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -162,6 +162,8 @@ jobs:
     needs: paths
     if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.cli != 'false') }}
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    env:
+      CARGO_BUILD_JOBS: "2"
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -174,6 +176,8 @@ jobs:
             abi: x86_64
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Restore cargo-ndk
         id: ndk
         uses: actions/cache@v4
@@ -189,27 +193,27 @@ jobs:
           command -v cargo-ndk
       - name: Compile isolated reduced peerloop root
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           cargo ndk --platform 26 -t ${{ matrix.abi }} check --locked -p tunlion-peerloop --no-default-features
       - name: Compile without forward-server (mesh + mount-server on)
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           cargo ndk --platform 26 -t ${{ matrix.abi }} check --locked -p tunlion-peerloop \
             --no-default-features --features mesh,mount-server
       - name: Compile without mount-server (mesh + forward-server on)
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           cargo ndk --platform 26 -t ${{ matrix.abi }} check --locked -p tunlion-peerloop \
             --no-default-features --features mesh,forward-server
       - name: Compile dispatch only (no overlay, TUN or server backends)
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           echo "dispatch-only target=${{ matrix.target }} abi=${{ matrix.abi }} flags=--no-default-features --features dispatch"
           cargo ndk --platform 26 -t ${{ matrix.abi }} check --locked -p tunlion-peerloop \
             --no-default-features --features dispatch
       - name: Compile CLI without forward-server (mesh + mount-server on)
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           cargo ndk --platform 26 -t ${{ matrix.abi }} check --locked -p tunlion \
             --no-default-features --features mesh,mount-server
       # The host `cargo test --locked -p tunlion-peerloop` (the default
@@ -222,9 +226,13 @@ jobs:
     needs: paths
     if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.cli != 'false') }}
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    env:
+      CARGO_BUILD_JOBS: "2"
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal
       - name: Check isolated library and bindgen graphs (no compilation)
@@ -237,6 +245,8 @@ jobs:
     needs: paths
     if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.cli != 'false') }}
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    env:
+      CARGO_BUILD_JOBS: "2"
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -248,6 +258,8 @@ jobs:
             abi: x86_64
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Restore cargo-ndk
         id: ndk
         uses: actions/cache@v4
@@ -312,7 +324,7 @@ jobs:
       - name: Build reduced Android CLI (no inbound server backends)
         working-directory: cli
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           echo "NDK: $ANDROID_NDK_HOME"
           cargo ndk --platform 26 -t ${{ matrix.abi }} build --release --locked --bin tunlion \
             --no-default-features --features mesh,mount-server
@@ -335,6 +347,8 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     name: android library (${{ matrix.target }})
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    env:
+      CARGO_BUILD_JOBS: "2"
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -346,6 +360,8 @@ jobs:
             abi: x86_64
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Restore cargo-ndk
         id: ndk
         uses: actions/cache@v4
@@ -373,7 +389,7 @@ jobs:
           # Native artifacts and generated bindings must come from this checkout.
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
           # cargo-ndk looks for Cargo.toml in the working directory, so the job
           # starts inside the crate even though the workspace root has one.
           cargo ndk --platform 26 -t ${{ matrix.abi }} build --release --locked --lib
@@ -409,9 +425,13 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     name: kotlin bindings
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    env:
+      CARGO_BUILD_JOBS: "2"
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal
       - uses: actions/cache@v4
@@ -453,9 +473,13 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     name: host reference peer
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    env:
+      CARGO_BUILD_JOBS: "2"
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal
       - uses: actions/cache@v4
@@ -635,7 +659,7 @@ jobs:
     name: build
     needs: [paths, core, bindings]
     if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.app != 'false') }}
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

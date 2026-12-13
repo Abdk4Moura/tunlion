@@ -50,7 +50,7 @@ on:
     - cron: "17 3 * * 0"
 
 concurrency:
-  group: mutants-${{ github.ref }}-${{ github.event.inputs.targets }}-${{ github.event.inputs.files }}
+  group: mutants-${{ github.ref }}-${{ github.event.inputs.targets }}-${{ github.event.inputs.files }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: false
 
 env:
@@ -110,12 +110,16 @@ jobs:
     name: mutants ${{ matrix.target }} ${{ matrix.shard }}/${{ matrix.shards }}
     needs: plan
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    env:
+      CARGO_BUILD_JOBS: "2"
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

@@ -226,7 +226,7 @@ on:
         type: boolean
 
 concurrency:
-  group: gate-suite-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
+  group: gate-suite-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
@@ -378,7 +378,7 @@ jobs:
     needs: [changes, build]
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: gate suite (ubuntu, ${{ matrix.shard }})
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     # The suite now includes the Windows-follow-up gates plus slower cold fixtures;
     # keep headroom while sharded across parallel runners.
     timeout-minutes: 35
@@ -397,7 +397,7 @@ jobs:
     needs: [changes, build]
     if: ${{ !github.event.pull_request.draft && (!cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false')) }}
     name: gate suite (ubuntu, core-web)
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -469,7 +469,7 @@ jobs:
     needs: [changes, build]
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: revoke gates (ubuntu, ${{ matrix.shard }})
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
       fail-fast: false

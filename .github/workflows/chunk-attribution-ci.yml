@@ -28,9 +28,12 @@ jobs:
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
+      CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       # Only main saves: a PR-scoped entry (550 MB here) can be read by no other
       # PR and evicted main's entries from the repo's 10 GB cache.

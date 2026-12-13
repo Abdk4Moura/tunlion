@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: peerloop-mesh-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
+  group: peerloop-mesh-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -53,6 +53,7 @@ jobs:
       matrix:
         profile: [minimal, default, dispatch, mesh-nofleet]
     env:
+      CARGO_BUILD_JOBS: "2"
       # Separate jobs and target directories prevent workspace/CLI feature
       # unification from hiding a broken mesh-disabled build.
       CARGO_TARGET_DIR: target/peerloop-${{ matrix.profile }}
@@ -60,6 +61,8 @@ jobs:
       PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Compile all peerloop targets and retain source tests
         shell: bash
         run: |
