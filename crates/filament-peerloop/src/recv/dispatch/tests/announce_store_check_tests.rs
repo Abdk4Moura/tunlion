@@ -169,10 +169,11 @@ impl RecvIdentity for SlowIdentity {
     }
 }
 
-/// A store whose promotion write takes two seconds, like an fsync
-/// stall under load.
+/// A store whose promotion write blocks until the test releases it,
+/// like an fsync stall under load.
 struct SlowStore {
     promoted: Arc<AtomicUsize>,
+    gate: Arc<std::sync::Barrier>,
 }
 
 #[async_trait::async_trait]
@@ -221,7 +222,7 @@ impl RecvStore for SlowStore {
         _: &DeviceCert,
         _: u8,
     ) -> anyhow::Result<()> {
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        self.gate.wait();
         self.promoted.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -238,9 +239,9 @@ impl RecvStore for SlowStore {
 
 
 /// The announce store check runs on the priority lane: with a store
-/// whose promotion write takes two seconds (an fsync stall), queueing
-/// the check returns at once, the caller's loop-budget iteration does
-/// not trip, and the check still completes with the promotion done.
+/// whose promotion write blocks (an fsync stall), queueing the check
+/// returns at once, the caller's loop-budget iteration does not trip,
+/// and the check still completes with the promotion done once released.
 #[tokio::test]
 async fn a_slow_store_check_never_holds_the_announce_caller() {
     use crate::host::NoHost;
@@ -260,8 +261,10 @@ async fn a_slow_store_check_never_holds_the_announce_caller() {
         cleared: cleared.clone(),
     });
     let promoted = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(std::sync::Barrier::new(2));
     let store: Arc<dyn RecvStore> = Arc::new(SlowStore {
         promoted: promoted.clone(),
+        gate: gate.clone(),
     });
     let host: Arc<dyn crate::host::HostServices> = Arc::new(NoHost);
     let cache = crate::access_store::SharedAccessStore::default();
@@ -305,6 +308,7 @@ async fn a_slow_store_check_never_holds_the_announce_caller() {
     let exceeded = budget.finish();
     assert!(exceeded.is_none(), "queueing tripped the loop budget: {exceeded:?}");
     assert!(queued_in < std::time::Duration::from_millis(500), "queueing took {queued_in:?}");
+    gate.wait();
 
     let done = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -312,7 +316,7 @@ async fn a_slow_store_check_never_holds_the_announce_caller() {
             if !taken.is_empty() {
                 return taken.remove(0);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await

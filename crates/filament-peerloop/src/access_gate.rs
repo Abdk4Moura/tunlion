@@ -837,14 +837,16 @@ pub fn routes_via(
 /// cannot be read, or no trusted time: refused.
 ///
 /// Decisions read the lane-published snapshot; a cold handle opens the
-/// store once and publishes. An unreadable store refuses.
+/// store once and publishes. An unreadable store refuses. An ADMISSION
+/// additionally refuses while the store lock is held (its outcome is not
+/// in any snapshot yet) instead of answering from the last revision.
 pub fn decide_for(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
     peer: Option<DeviceKey>,
     ask: &Ask,
 ) -> Verdict {
-    decide_or_busy(host, cache, peer, ask).unwrap_or(Verdict::refused(Reason::NoChain))
+    decide_or_busy(host, cache, peer, ask, true).unwrap_or(Verdict::refused(Reason::NoChain))
 }
 
 /// A RECHECK of something already admitted, against the published
@@ -856,16 +858,18 @@ pub fn decide_for_recheck(
     peer: Option<DeviceKey>,
     ask: &Ask,
 ) -> Option<Verdict> {
-    decide_or_busy(host, cache, peer, ask).ok()
+    decide_or_busy(host, cache, peer, ask, false).ok()
 }
 
-/// `Err(Busy)` only on the cold path (no snapshot published yet) when the
-/// store was not free within `DECISION_WAIT`.
+/// `Err(Busy)` when the store was not free within `DECISION_WAIT`: on the
+/// cold path for a recheck, and on either path for an admission while a
+/// writer holds the lock (the bounded wait below decides it or refuses).
 fn decide_or_busy(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
     peer: Option<DeviceKey>,
     ask: &Ask,
+    admission: bool,
 ) -> std::result::Result<Verdict, StoreBusy> {
     let Some(peer) = peer else { return Ok(Verdict::refused(Reason::NoChain)) };
     if locally_refused(host, &peer) {
@@ -880,10 +884,18 @@ fn decide_or_busy(
     // Only a Route ask needs this host's addresses; enumerate them live.
     let own = if matches!(ask, Ask::Route(_)) { OwnAddrs::live() } else { OwnAddrs::default() };
     // Snapshot first: the lane-published revision needs no lock at all.
-    // No snapshot (or a stale one) means this handle has not published
+    // Except an admission while a writer holds the lock: its outcome is
+    // not in the snapshot yet, so the bounded wait below decides or
+    // refuses busy instead of admitting on the last revision. No
+    // snapshot (or a stale one) means this handle has not published
     // yet: open and reload here, which publishes for the next caller. In
     // the daemon that cold path is unreachable after startup.
-    if let Some(snap) = cache.decision_snapshot(&dir) {
+    let snap = if admission && !cache.lock_free(&dir) {
+        None
+    } else {
+        cache.decision_snapshot(&dir)
+    };
+    if let Some(snap) = snap {
         return Ok(decide_in_at(&snap.store, &snap.local, &self_key, &peer, ask, now, &own));
     }
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {

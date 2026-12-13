@@ -2127,7 +2127,7 @@ mod fleet_arm_wiring_tests;
 #[path = "dispatch/tests/state_ping_off_loop_tests.rs"]
 mod state_ping_off_loop_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mesh"))]
 #[path = "dispatch/tests/announce_store_check_tests.rs"]
 mod announce_store_check_tests;
 

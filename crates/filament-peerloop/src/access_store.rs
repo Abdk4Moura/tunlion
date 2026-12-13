@@ -3351,6 +3351,14 @@ impl SharedAccessStore {
         self.with_guard(guard, config_dir, f)
     }
 
+    /// Whether the store lock is free right now (a non-blocking try).
+    /// Admission decisions use this to refuse while a writer holds the
+    /// lock (its outcome is not yet in any snapshot); rechecks do not.
+    pub fn lock_free(&self, config_dir: &Path) -> bool {
+        let lock_path = config_dir.join(ACCESS_DIR).join(LOCK_FILE);
+        matches!(AccessLock::acquire_mode(&lock_path, false), Ok(Some(_)))
+    }
+
     /// The latest published decision snapshot, if it is still the store
     /// on disk: the object log's inode, length and generation must match
     /// what the snapshot was read from (another process appending makes

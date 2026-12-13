@@ -356,10 +356,12 @@ mod tests {
         assert!(scope.withdrawn(host.as_ref()), "the first recheck after the release ends it");
     }
 
-    /// A temporary session's veto on a busy store: the published snapshot
-    /// answers at once (no veto either way here), never a busy refusal.
+    /// A temporary session's veto on a busy store: an ADMISSION refuses
+    /// (`NoChain`) while a writer holds the lock — the snapshot's outcome
+    /// is not the store's yet — while a recheck keeps its last answer
+    /// from the published snapshot.
     #[tokio::test]
-    async fn the_agreement_veto_answers_from_the_snapshot_while_busy() {
+    async fn the_agreement_veto_refuses_an_admission_while_busy() {
         let rig = Rig::new();
         rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
         let host = rig.host();
@@ -369,13 +371,13 @@ mod tests {
         let held = hold_lock(&rig);
         assert_eq!(
             crate::access::agreement_veto(host.as_ref(), &cache, &rig.peer, verb),
-            None,
-            "the snapshot answers while the store is busy"
+            Some(tunlion_access::Reason::NoChain),
+            "an admission refuses on a busy store"
         );
         assert_eq!(
             crate::access::agreement_veto_or_busy(host.as_ref(), &cache, &rig.peer, verb),
             Ok(None),
-            "no busy refusal once a snapshot is published"
+            "a recheck keeps its last answer from the snapshot"
         );
         drop(held);
         assert_eq!(crate::access::agreement_veto_or_busy(host.as_ref(), &cache, &rig.peer, verb), Ok(None));
