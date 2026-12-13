@@ -13,24 +13,22 @@ with their PR; the rest are proposals for later slices.
 | Published route word | `lan` meant "admitted by the LAN module", including over the internet | `daemon_ctl::route_label` from the observed remote address (#1249) |
 | Ceremony refusal | Any error read as a refusal by elimination | Typed `CeremonyFailureKind` at the ceremony boundary (#1247) |
 
-## Role election computed three ways (E, open)
+## Role election computed three ways (E, done)
 
-`polite_role` (uid tuple, then sid) in `crates/filament-transport/src/net.rs:1357`
+`polite_role` (uid tuple, then sid) in `crates/filament-transport/src/net.rs`
 is antisymmetric by construction and tested over all tuples. Beside it,
-`polite_role_legacy` (net.rs:1378, "knowingly non-antisymmetric") is still
-called from `cli/src/l2.rs:924`, `conn/builds.rs:695`, and
-`conn/direct.rs:2484` whenever the peer uid is not yet in the roster, and
-`direct::answerer_for` (direct.rs:1659) re-derives the same comparison for
-QUIC workers, with a fourth copy in the browser (`webrtc.js`, checked by
-`polite_role_matches_browser`). The skew case is one end knowing the peer
-uid while the other does not: they run different comparisons and can both
-take the same role.
+`polite_role_legacy` ("knowingly non-antisymmetric") was still called from
+`cli/src/l2.rs`, `conn/builds.rs`, and `conn/direct.rs` whenever the peer uid
+was not yet in the roster, and `direct::answerer_for` re-derived the same
+comparison for QUIC workers, with a fourth copy in the browser
+(`webrtc.js`). The skew case is one end knowing the peer uid while the other
+does not: they run different comparisons and can both take the same role.
 
-Owner: one role function over inputs both ends provably hold (both uids once
-presence has delivered them; defer the build until then, or the negotiated
-transport role), with the legacy branch and `answerer_for` deleted. Touches
-lane-adjacent build code, so it waits for coordination with the cutover.
-Size: M.
+Owner now: `polite_role` alone. The legacy branches are deleted (Rust and
+JS); without a peer uid the build, workers, CLI dialer, and browser link all
+defer election until presence delivers the uid. `answerer_for` remains as a
+thin wrapper computing the same tuple for QUIC worker roles. Size was M;
+landed this session.
 
 ## Platform service management beyond macOS (open)
 
@@ -90,3 +88,60 @@ snapshot, and the web client, each with its own activity rule. The cutover
 publishes one verdict per generation; the view-model design
 (`docs/design-view-model.md`) makes every surface render that one verdict.
 Size: covered by the cutover plus the view-model migration.
+
+## Model-to-code mapping by substring (partially converted)
+
+The Python proof models calibrated against Rust by regex-matching source
+text (constants, function bodies, ordering). A formatting-only edit broke
+`link_manager_model.py` S5 while the property held, and a semantic change
+keeping the matched line passed silently. Inventory:
+`docs/audits/model-source-checks.md`. Converted: S1/S4 constants and the
+stall-ladder bounds (calibrated literals, Rust value assertions and the
+`model_vectors` replay guard them), S5 held expression (behavioural Rust
+tests). Retained pending trace coverage: link_manager S2/S3/S5-remainder/
+S6/S7 and the transport_upgrade GATE 0 / transition / main-design guards.
+Size: M remaining, per retained check as simulator scenarios land.
+
+## Route word from admission, not observation (fixed)
+
+`route_label` published `lan` for any LAN-admitted link, including a peer
+that reached the host over the internet, so devices showed a carrier
+phone as on the LAN. The internal admission label is still useful for
+dedup, but the published word now derives from the observed remote
+address: `lan` only when that address is on-link. Owner:
+`daemon_ctl::route_label` over `RouteFacts.remote` (#1249). Size: S, done.
+
+## Refusal inferred by elimination (fixed for LAN pairing)
+
+Any ceremony error was reported to the person as "the code was rejected",
+with a clock read undoing it only for spent budgets. Outcomes are now
+typed at the ceremony boundary (`PeerRefused` only from the peer's explicit
+frame, `ConfirmFailed` from MAC verification, delivery confirmed by
+transport ack before close). Owner: `CeremonyFailureKind` in
+`cli/src/lan_pair.rs` (#1247). The browser/server claim path still returns
+untyped abort strings; that surface belongs to the browser lane. Size: S
+per remaining ceremony surface.
+
+## Readiness inferred from socket files and sleeps (open)
+
+Several gates and commands treat a bound socket file, a pidfile, or a
+slept interval as "ready", while the loop may take seconds more to answer
+(direct-flap sampler's first sample timed out 5 s after the banner;
+up-twice retry, #1229). The daemon's ready edge (loop answered a control
+request) is class B, owned with the link-liveness lane; until it lands,
+gates wait for an actual control answer instead of file existence.
+Size: S per gate, M for the production edge.
+
+## Human output stream inferred by scrapers (open)
+
+Human `ui::say` lines go to stderr by design; data goes to stdout via
+`out_line`/JSON. Harnesses that scrape stdout for human lines read nothing
+(the durability soak grants check) and diagnose the wrong layer. Owner:
+typed `--json` outputs for anything a script reads (the soak now parses
+`grants --json`); human lines stay free-form on stderr. Size: S per site.
+
+## Role election (done above, moved here for the record)
+
+The legacy sid-only branch is deleted; deferral without a peer uid replaces
+it in builds, workers, and the CLI L2 dialer, and the browser defers with
+retained pending state. Owner: `polite_role` alone (`net.rs`, `webrtc.js`).

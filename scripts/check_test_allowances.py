@@ -71,29 +71,61 @@ def scan_diff(diff_text: str) -> list[dict]:
     current_file = None
     new_lineno = 0
     window: list[str] = []  # recent new-side lines of this file, for markers
-    removed_timeouts: dict[str, int] = {}
-    added_timeouts: list[tuple[str, int, int, int | None]] = []
+    # Timeouts are keyed by (file, job, step): a raised timeout is an
+    # increase over the base value for the SAME job or step. A timeout on
+    # a brand-new job or step has no base value and is not a raise. When
+    # a diff hunk carries no job/step header for either side, both key to
+    # (file, None, None), preserving the plain file-level comparison.
+    removed_timeouts: dict[tuple[str, str | None, str | None], int] = {}
+    added_timeouts: list[tuple[str, str | None, str | None, int, int, int | None]] = []
+    in_jobs = False
+    current_job: str | None = None
+    current_step: str | None = None
+
+    def track(body: str) -> None:
+        nonlocal in_jobs, current_job, current_step
+        if re.match(r"^jobs:\s*$", body):
+            in_jobs, current_job, current_step = True, None, None
+            return
+        if in_jobs and body[:1] not in ("", " ", "\t"):
+            in_jobs, current_job, current_step = False, None, None
+            return
+        if not in_jobs:
+            return
+        m = re.match(r"^  ([A-Za-z0-9_-]+):(?:\s|$)", body)
+        if m:
+            current_job, current_step = m.group(1), None
+            return
+        m = re.match(r"^ {6}- name:\s*(.+?)\s*$", body)
+        if m:
+            current_step = m.group(1)
 
     for raw in diff_text.splitlines():
         if raw.startswith("+++ b/"):
             current_file = raw[6:]
             window = []
+            in_jobs, current_job, current_step = False, None, None
             continue
         if raw.startswith("@@"):
             m = re.search(r"\+(\d+)", raw)
             new_lineno = int(m.group(1)) if m else 0
             window = []
+            current_step = None
             continue
         if current_file is None or raw.startswith(("---", "diff --git", "index ", "\\")):
             continue
+        body = raw[1:]
+        track(body)
+        indent = len(body) - len(body.lstrip())
+        step_key = current_step if indent >= 8 else None
         if raw.startswith("-"):
-            tm = TIMEOUT_LINE.search(raw[1:])
+            tm = TIMEOUT_LINE.search(body)
             if tm:
-                removed_timeouts[current_file] = max(
-                    removed_timeouts.get(current_file, 0), int(tm.group(1)))
+                key = (current_file, current_job, step_key)
+                removed_timeouts[key] = max(
+                    removed_timeouts.get(key, 0), int(tm.group(1)))
             continue
         is_add = raw.startswith("+")
-        body = raw[1:]
         if is_test_path(current_file):
             window.append(body)
             if is_add:
@@ -101,7 +133,8 @@ def scan_diff(diff_text: str) -> list[dict]:
                 tm = TIMEOUT_LINE.search(body)
                 if tm:
                     added_timeouts.append(
-                        (current_file, new_lineno, int(tm.group(1)), marker_near(window, idx)))
+                        (current_file, current_job, step_key,
+                         new_lineno, int(tm.group(1)), marker_near(window, idx)))
                 kind = next((k for k, rx in RULES if rx.search(body)), None)
                 if kind is None and RETRY_LOOP.search(body):
                     kind = "retry-loop"
@@ -113,9 +146,9 @@ def scan_diff(diff_text: str) -> list[dict]:
             window = window[-4:]
         new_lineno += 1
 
-    for path, lineno, minutes, issue in added_timeouts:
-        was = removed_timeouts.get(path, 0)
-        if minutes > was:
+    for path, job, step, lineno, minutes, issue in added_timeouts:
+        was = removed_timeouts.get((path, job, step))
+        if was is not None and minutes > was:
             findings.append({
                 "file": path, "line": lineno, "kind": "raised-timeout",
                 "text": f"timeout-minutes: {minutes} (was {was})",
