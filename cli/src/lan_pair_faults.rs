@@ -785,7 +785,7 @@ async fn a_bad_candidate_is_retried_then_the_right_host_succeeds() {
             // them, so the fixture host may now return and release its link.
             let _ = release_tx.send(());
         }
-        JoinCandidate::Retry(reason) => panic!("the right host was retried away: {reason}"),
+        JoinCandidate::Retry(reason) => panic!("the right host was retried away: {reason:?}"),
     }
     let host_result = tokio::time::timeout(Duration::from_secs(15), host_task)
         .await
@@ -826,7 +826,7 @@ async fn a_silent_candidate_is_bounded_and_all_invalid_errors_are_honest() {
     )
     .await;
     assert!(
-        matches!(result, JoinCandidate::Retry("ceremony timed out")),
+        matches!(result, JoinCandidate::Retry(CandidateFailure::TimedOut)),
         "a silent candidate is bounded by the remaining budget"
     );
     assert!(
@@ -834,7 +834,7 @@ async fn a_silent_candidate_is_bounded_and_all_invalid_errors_are_honest() {
         "the silent candidate consumed more than its slice"
     );
 
-    let error = join_timeout_error(1, Some("ceremony timed out"));
+    let error = join_timeout_error(1, Some(CandidateFailure::TimedOut));
     let text = error.to_string();
     assert!(text.contains("1 candidate(s) tried"), "got: {text}");
     assert!(text.contains("ceremony timed out"), "got: {text}");
@@ -846,7 +846,7 @@ async fn a_silent_candidate_is_bounded_and_all_invalid_errors_are_honest() {
 /// (dialing took the rest of it, which a slow machine does) ran out of time; it
 /// did not refuse the code. The ceremony's own deadline check used to report it
 /// as a refusal, so a slow dial printed "rejected the code" and the join's last
-/// reason read "ceremony or protocol failure" instead of "ceremony timed out".
+/// reason read as a refusal instead of "ceremony timed out".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_candidate_met_after_the_budget_is_spent_timed_out_it_did_not_refuse() {
     let _guard = lock_test_config();
@@ -862,11 +862,11 @@ async fn a_candidate_met_after_the_budget_is_spent_timed_out_it_did_not_refuse()
     )
     .await;
     assert!(
-        matches!(result, JoinCandidate::Retry("ceremony timed out")),
+        matches!(result, JoinCandidate::Retry(CandidateFailure::TimedOut)),
         "a candidate reached with no budget left timed out; it must not be called a refusal"
     );
     assert_eq!(
-        rejected_code_line("ceremony timed out", "lpa1"),
+        rejected_code_line(CandidateFailure::TimedOut, "lpa1"),
         None,
         "and nothing may tell the person their code was rejected"
     );
@@ -1049,7 +1049,7 @@ async fn a_store_failure_ends_the_join_without_another_candidate() {
         // returns and releases this connection. Keep this side open until that
         // close: dropping the last handle here can discard the host frames the
         // joiner is still reading, turning its expected store error into a
-        // ceremony or protocol failure. Production hosts hold the link through
+        // ceremony failure. Production hosts hold the link through
         // their store and post-store acknowledgement for the same reason.
         if ceremony.is_ok() {
             let _ = host.conn.closed().await;
@@ -1082,4 +1082,222 @@ async fn a_store_failure_ends_the_join_without_another_candidate() {
         .expect("the host task did not panic");
     assert!(host_result.is_ok(), "host ceremony: {:#}", host_result.err().unwrap());
     let _ = (host_service, host_dir);
+}
+
+/// A candidate that resets the connection mid-ceremony did not judge the
+/// code. The typed outcome is a transport failure: nothing may tell the
+/// person their code was rejected, and the join's last reason must not be a
+/// refusal. Before typed outcomes this was inferred as a refusal by
+/// elimination.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_candidate_that_resets_mid_ceremony_is_not_a_refusal() {
+    let _guard = lock_test_config();
+    let _cfg = ConfigDir::new("reset-candidate");
+    let mut pair = connected_pair().await;
+    pair.host.conn.close(quinn::VarInt::from_u32(7), b"reset mid-ceremony");
+    let hello = json!({"role": "joiner-test"});
+    let result = join_candidate(
+        &mut pair.peer,
+        "brave otter",
+        "3141",
+        &hello,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await;
+    let failure = match result {
+        JoinCandidate::Retry(failure) => failure,
+        JoinCandidate::Paired { .. } => panic!("a reset candidate cannot pair"),
+    };
+    assert_eq!(
+        failure,
+        CandidateFailure::Transport,
+        "a reset mid-ceremony is a transport failure, not a refusal"
+    );
+    assert_eq!(
+        rejected_code_line(failure, "lpa1"),
+        None,
+        "and nothing may tell the person their code was rejected"
+    );
+}
+
+/// A wrong-code peer is refused deterministically, by construction: a
+/// scripted host runs a real ceremony with a different code, so the
+/// joiner\'s own confirmation check fails first (its confirm frame
+/// precedes any refusal frame on the stream), and the refusal frame the
+/// joiner sends back must actually arrive — delivered and finished, not
+/// discarded by a racing close. A second scripted exchange covers the
+/// peer-refusal direction: a host that sends only the explicit
+/// `pake-refused` frame after the exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_code_host_is_a_refusal_via_its_refusal_frame() {
+    let _guard = lock_test_config();
+    let _cfg = ConfigDir::new("wrong-code-host");
+    let scope = crate::identity::IntroScope::Device.to_byte();
+
+    // Wrong-code exchange: scripted host ceremony runs concurrently with
+    // the joiner; the joiner aborts on the host confirm, and its refusal
+    // frame must reach the host.
+    {
+        let pair = connected_pair().await;
+        let LinkedPair { mut host, mut peer, _host_service, _peer_service, .. } = pair;
+        // connected_pair pre-writes a dummy pake-msg to open the stream;
+        // drain it so the exchange starts from the real frames.
+        let _ = pair_read(&mut host.recv).await;
+        let hello = json!({"role": "joiner-test"});
+        let joiner = tokio::spawn(async move {
+            join_candidate(
+                &mut peer,
+                "brave otter",
+                "3141",
+                &hello,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+        });
+        let mut cer = Ceremony::new("other-otter", "3141", pair_v2_caps(), scope);
+        let host_fp = binding(&host.keying_material, "host");
+        let joiner_fp = binding(&host.keying_material, "joiner");
+        let msg = cer.take_msg_payload().expect("host element");
+        pair_write(&mut host.send, &msg).await.expect("write host element");
+        // KEM roles are picked per ceremony: if this side decapsulates, its
+        // confirm is issuable only after the joiner confirm carrying the
+        // ciphertext. Drive the scripted ceremony like the real loop does:
+        // feed joiner frames until a confirm payload exists.
+        let fps = (host_fp.as_str(), joiner_fp.as_str());
+        let mut confirm = None;
+        let mut host_aborted = false;
+        for _ in 0..4 {
+            if let Some(c) = cer.take_confirm_payload(&host_fp, &joiner_fp) {
+                confirm = Some(c);
+                break;
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(10), pair_read(&mut host.recv))
+                .await
+                .expect("joiner frame in time")
+                .expect("joiner frame reads");
+            match cer.on_signal(&frame, Some(fps)) {
+                PakeInbound::Consumed => {}
+                PakeInbound::Abort(_) => {
+                    // This side aborted first (decapsulator reading the
+                    // encapsulator confirm): answer with the refusal
+                    // frame, finished, and let the joiner outcome below
+                    // prove delivery.
+                    host_aborted = true;
+                    break;
+                }
+                other => panic!("host script: unexpected joiner frame outcome: {other:?}"),
+            }
+        }
+        if host_aborted {
+            if let Some(refusal) = cer.take_refusal() {
+                pair_write(&mut host.send, &refusal).await.expect("write refusal frame");
+                let _ = host.send.finish();
+            }
+        } else {
+            let confirm = confirm.expect("host confirm payload");
+            pair_write(&mut host.send, &confirm).await.expect("write host confirm");
+        }
+
+        // Drain joiner frames concurrently (a real host reads promptly):
+        // the joiner\'s refusal must arrive on the finished stream and
+        // must not be discarded by its close.
+        let mut drain = if host_aborted {
+            None
+        } else {
+            let mut recv = host.recv;
+            Some(tokio::spawn(async move {
+                // Delayed reader: the refusal must survive a peer that
+                // reads 3 s late (transport ack, not a timed wait, is what
+                // lets the refuser close safely before this read).
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let mut seen = false;
+                for _ in 0..4 {
+                    match tokio::time::timeout(Duration::from_secs(5), pair_read(&mut recv)).await {
+                        Ok(Ok(frame)) => {
+                            if frame["type"] == "pake-refused" {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                seen
+            }))
+        };
+        let result = tokio::time::timeout(Duration::from_secs(15), joiner)
+            .await
+            .expect("joiner task in time")
+            .expect("joiner task did not panic");
+        let failure = match result {
+            JoinCandidate::Retry(failure) => failure,
+            JoinCandidate::Paired { .. } => panic!("a wrong-code host cannot pair"),
+        };
+        assert_eq!(failure, CandidateFailure::Refused, "seed: confirm check failed");
+        assert!(
+            rejected_code_line(failure, "lpa1").is_some(),
+            "only a real refusal may tell the person their code was rejected"
+        );
+        if let Some(drain) = drain.take() {
+            let seen = tokio::time::timeout(Duration::from_secs(10), drain)
+                .await
+                .expect("drain task in time")
+                .expect("drain task did not panic");
+            assert!(seen, "the joiner\'s refusal frame must arrive before its close");
+        }
+        // If the host aborted first it sent the refusal and the joiner
+        // reporting Refused (asserted above) is the delivery proof.
+    }
+
+    // Peer-refusal exchange: the scripted host sends the explicit
+    // `pake-refused` frame after absorbing the joiner element; the joiner
+    // must report that refusal, not a transport failure.
+    {
+        let pair = connected_pair().await;
+        let LinkedPair { mut host, mut peer, _host_service, _peer_service, .. } = pair;
+        let _ = pair_read(&mut host.recv).await;
+        let hello = json!({"role": "joiner-test"});
+        let joiner = tokio::spawn(async move {
+            join_candidate(
+                &mut peer,
+                "brave otter",
+                "3141",
+                &hello,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+        });
+        let mut cer = Ceremony::new("other-otter", "3141", pair_v2_caps(), scope);
+        let host_fp = binding(&host.keying_material, "host");
+        let joiner_fp = binding(&host.keying_material, "joiner");
+        let msg = cer.take_msg_payload().expect("host element");
+        pair_write(&mut host.send, &msg).await.expect("write host element");
+        let joiner_msg = tokio::time::timeout(Duration::from_secs(10), pair_read(&mut host.recv))
+            .await
+            .expect("joiner element in time")
+            .expect("joiner element reads");
+        let fps = (host_fp.as_str(), joiner_fp.as_str());
+        match cer.on_signal(&joiner_msg, Some(fps)) {
+            PakeInbound::Consumed => {}
+            other => panic!("host script: joiner element not consumed: {other:?}"),
+        }
+        // Send the explicit refusal frame right after absorbing the
+        // joiner element, before any host confirm: the joiner has nothing
+        // of ours to abort on, so the refusal frame is its outcome.
+        pair_write(&mut host.send, &json!({"type": "pake-refused", "v": 2, "np": "3141"}))
+            .await
+            .expect("write refusal frame");
+        let _ = host.send.finish();
+
+        let result = tokio::time::timeout(Duration::from_secs(15), joiner)
+            .await
+            .expect("joiner task in time")
+            .expect("joiner task did not panic");
+        let failure = match result {
+            JoinCandidate::Retry(failure) => failure,
+            JoinCandidate::Paired { .. } => panic!("a refusing host cannot pair"),
+        };
+        assert_eq!(failure, CandidateFailure::Refused, "seed: explicit refusal frame");
+        assert!(rejected_code_line(failure, "lpa1").is_some());
+    }
 }
