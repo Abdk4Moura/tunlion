@@ -559,6 +559,10 @@ async fn drive_over(
         .map(|secs| Instant::now() + Duration::from_secs(secs))
         .unwrap_or_else(|| Instant::now() + CLAIM_WINDOW);
     let mut last_activity = Instant::now();
+    // Sender-side path-switch proposal edges: per-peer previous verdict,
+    // so the ladder is asked once when the manager verdict enters
+    // Suspect/Down, never on a local timer here.
+    let mut prev_verdict_bad: HashMap<String, bool> = HashMap::new();
     let mut established = false;
     // Links that have PROVED the target's pairing secret back to us, with the
     // link generation they proved on. A roster channel match only says which
@@ -601,6 +605,56 @@ async fn drive_over(
                         .unwrap_or("the device")
                 )
             }));
+        }
+        if !all_done && (established || conn.active.is_some()) {
+            // Proposal trigger is the link verdict, not a local timer: when
+            // the manager verdict for the claim/active peer enters Suspect
+            // (ack silence past the suspect bound) or Down, the sender -
+            // holder of the transfer state - proposes the switch through
+            // the correction ladder. Edge-triggered per peer: one proposal
+            // per verdict entry; the receiver parks and answers, and data
+            // moves only on its resume acknowledgement.
+            let mut pids: Vec<String> = Vec::new();
+            if let Some(pid) = &pake_peer {
+                pids.push(pid.clone());
+            }
+            if let Some(pid) = &conn.active {
+                if !pids.contains(pid) {
+                    pids.push(pid.clone());
+                }
+            }
+            let mut edge_pids: Vec<String> = Vec::new();
+            for pid in &pids {
+                let bad = matches!(
+                    conn.link_liveness(pid),
+                    crate::link_manager::liveness::Liveness::Suspect
+                        | crate::link_manager::liveness::Liveness::Down
+                );
+                let prev_bad = prev_verdict_bad.get(pid).copied().unwrap_or(false);
+                if bad && !prev_bad {
+                    edge_pids.push(pid.clone());
+                }
+                prev_verdict_bad.insert(pid.clone(), bad);
+            }
+            if !edge_pids.is_empty() {
+                let mut proposed = false;
+                for pid in &edge_pids {
+                    if !matches!(
+                        conn.correct_stall(pid).await,
+                        crate::conn::Rung::Exhausted
+                    ) {
+                        proposed = true;
+                    }
+                }
+                if !proposed {
+                    let out = outgoing.lock().await;
+                    let confirmed = out.iter().filter(|o| o.acked).count();
+                    let total = out.len();
+                    return Err(SendFailure::unreachable(format!(
+                        "the receiver stopped making progress after claiming; {confirmed}/{total} file(s) confirmed"
+                    )));
+                }
+            }
         }
         if (code_used || established) && !all_done && last_activity.elapsed() >= POST_CLAIM_IDLE {
             let out = outgoing.lock().await;

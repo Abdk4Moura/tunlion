@@ -826,3 +826,31 @@ fn every_lane_job_is_named_and_the_store_lane_is_watched() {
     assert!(text.contains("store_watch.observe("), "the store lane is not watched");
     assert!(text.contains("\"store_lane\": store_watch.health("), "the store lane is not reported");
 }
+
+/// Two-party path switch: the receiver's inbound-stall handler parks the
+/// partial and stays put. It must never run the correction ladder
+/// unilaterally (no re-dial, no relay escalate of its own): the sender
+/// holds the transfer state and proposes the switch; this side answers as
+/// responder and accepts the resume when identity proves on the new path.
+#[test]
+fn inbound_stall_parks_without_unilateral_ladder() {
+    let text = super::source::production();
+    let start = text
+        .find("async fn on_transfer_stalled")
+        .expect("on_transfer_stalled handler");
+    let tail = &text[start..];
+    let end = tail
+        .find("\n    pub(in crate::recv::dispatch) async fn")
+        .unwrap_or(tail.len());
+    let body = &tail[..end];
+    assert!(body.contains("st.park("), "inbound stall no longer parks: {body}");
+    // The ladder may run only on the sender side (no inbound in flight),
+    // after the park: receiver-side stalls stay put.
+    let park_at = body.find("st.park(").expect("park call");
+    let guard_at = body.find("if !had_inbound").expect("sender-side guard");
+    let ladder_at = body.find("correct_stall").expect("sender-side ladder call");
+    assert!(
+        park_at < guard_at && guard_at < ladder_at,
+        "ladder reachable on the receiver path: {body}"
+    );
+}

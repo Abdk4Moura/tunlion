@@ -89,6 +89,9 @@ pub struct RecvState {
     /// a sender streaming into the void learns of it promptly (its stall
     /// ladder resumes) instead of every chunk vanishing silently.
     pub unknown_sid_last_close: HashMap<(String, u32), Instant>,
+    /// Links at verdict Suspect/Down as of the last stall-watch tick
+    /// (edge latch for the sender-side proposal emission).
+    pub verdict_bad: std::collections::HashSet<String>,
     pub verify_fails: HashMap<String, u32>,
     pub completed: usize,
     pub ever_received: bool,

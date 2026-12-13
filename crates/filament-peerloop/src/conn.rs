@@ -2333,9 +2333,11 @@ impl Conn {
     #[track_caller]
     pub fn drop_link(&mut self, pid: &str, reason: DropReason) {
         // The one teardown rule: a link the manager holds Up is never
-        // dropped for silence, replacement or ladder reasons. Explicit
-        // cuts, proven replacements, stall teardowns and test repros are
-        // immediate; everything else needs the verdict below Up.
+        // dropped for silence, replacement or ladder reasons. The immediate
+        // set (see `DropReason::immediate`) is exactly Refused (security
+        // refusals, impostors, identity-mismatch drops), OwnerCut and
+        // ReplacementProven, plus the test-only repro; everything else needs
+        // the verdict below Up.
         if !reason.immediate()
             && matches!(
                 self.link_liveness(pid),
@@ -2358,6 +2360,7 @@ impl Conn {
     /// same one-teardown gate as `drop_link`. The source-scan guard
     /// (`drop_link_stays_inside_the_link_manager`) keeps direct `drop_link`
     /// calls inside the state machine's own modules.
+    #[track_caller]
     pub fn retire_link(&mut self, pid: &str, reason: DropReason) {
         self.drop_link(pid, reason);
     }
@@ -2465,6 +2468,7 @@ impl Conn {
     /// link's event stream is returned too; dropping it discards what is
     /// queued on it.
     #[track_caller]
+    #[track_caller]
     fn unlink(&mut self, pid: &str) -> (Option<Link>, Option<LinkEvents>) {
         self.unlink_inner(pid, true)
     }
@@ -2472,6 +2476,7 @@ impl Conn {
     /// `cancel_builds=false` is the install path: the completing build is
     /// installing as the proven replacement, so removing the old link must
     /// not cancel any other in-flight build for this peer.
+    #[track_caller]
     fn unlink_inner(
         &mut self,
         pid: &str,
