@@ -916,12 +916,11 @@ async fn bring_up_to_known_in_span(
                 let polite = match uid.as_deref() {
                     Some(peer_uid) => net::polite_role(&my_uid, peer_uid, &mine, &pid)?,
                     None => {
-                        let source = if peer_present {
-                            "presence"
-                        } else {
-                            "absent-roster"
-                        };
-                        net::polite_role_legacy(&my_uid, None, &mine, &pid, source, peer_present)?
+                        // No shared ordering inputs yet: defer like the
+                        // missing-local-sid case above; presence re-pushes
+                        // the candidate with its uid.
+                        crate::ui::debug(&format!("role election deferred for {pid}: peer uid unavailable"));
+                        continue;
                     }
                 };
                 generation += 1;

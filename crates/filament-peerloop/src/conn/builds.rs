@@ -673,7 +673,6 @@ impl Conn {
             self.retire_build(&peer_id);
         }
         let uid = info["uid"].as_str().map(|s| s.to_string());
-        let peer_present = self.roster.contains_key(&peer_id);
         let name = info["name"].as_str().unwrap_or("peer").to_string();
         // An offer held during the direct attempt makes this build its
         // responder: the peer already offered, so answering it is the only role
@@ -691,15 +690,15 @@ impl Conn {
             None => match uid.as_deref() {
                 Some(uid) => net::polite_role(&self.my_uid, uid, &self.my_id, &peer_id)?,
                 None => {
-                    let source = if peer_present { "presence" } else { "absent-roster" };
-                    net::polite_role_legacy(
-                        &self.my_uid,
-                        None,
-                        &self.my_id,
-                        &peer_id,
-                        source,
-                        peer_present,
-                    )?
+                    // No shared ordering inputs yet: both ends must elect
+                    // from the same (uid, sid) tuple, and this end does not
+                    // know the peer uid. Deferring costs one tick; electing
+                    // from sid alone can take the same role as a uid-aware
+                    // peer. The next presence/warm tick retries with the uid.
+                    self.log.debug(&format!(
+                        "tunlion: role election deferred for {peer_id}: peer uid unavailable"
+                    ));
+                    return Ok(None);
                 }
             },
         };
