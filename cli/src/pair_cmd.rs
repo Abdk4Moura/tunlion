@@ -2250,7 +2250,8 @@ async fn pair_with_purpose(
                 let mut id = [0u8; 16];
                 if plain_pair && getrandom::getrandom(&mut id).is_ok() {
                     let code_state = PairCode::new(id, Instant::now());
-                    ui::say(&format!("  nearby: {}  (compare with the other screen)", code_state.label()));
+                    // No nearby number is shown (owner ruling): the PAKE
+                    // code authenticates; there is nothing to compare.
                     match crate::lan_pair::spawn_host(code_state.clone(), my_words.clone(), my_nameplate.clone()).await {
                         Ok(h) => lan_host = Some(h),
                         Err(e) => ui::debug(&format!("lan pairing unavailable: {e:#}")),

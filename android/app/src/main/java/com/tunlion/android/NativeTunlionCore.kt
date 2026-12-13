@@ -172,11 +172,13 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
      * rendezvous, PAKE proof and commit; see Core::redeem_join_code).
      * Joining IS setup: a phone with no identity yet gets its device key
      * created by the core as the join's first step, so nothing here ever
-     * sends the person away to set up and come back.
+     * sends the person away to set up and come back. The name the person
+     * chose for this phone rides along as the proposed name the inviter
+     * files this device under.
      */
     override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = withContext(Dispatchers.IO) {
         val id = try {
-            session.redeemJoinCode(code, if (joinAs == JoinAs.OWN_DEVICE) NativeJoinAs.MINE else NativeJoinAs.TEMPORARY, null)
+            session.redeemJoinCode(code, if (joinAs == JoinAs.OWN_DEVICE) NativeJoinAs.MINE else NativeJoinAs.TEMPORARY, null, name.trim().takeIf { it.isNotEmpty() })
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: CoreException) {
             return@withContext CoreJoinOutcome.Failed(coreFailure(error))

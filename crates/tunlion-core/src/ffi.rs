@@ -469,20 +469,23 @@ impl CoreSession {
         self.inner.end_join_code(&id)
     }
 
-    /// Begin redeeming a spoken or linked join code. Returns the redeem
-    /// id to poll with `redeem_status` / `wait_redeem` until it commits
-    /// or fails typed. Blocking only to start; call it off the UI thread.
+    /// Begin redeeming a spoken or linked join code. `name` is the name
+    /// the person chose for this device at join time: it is the proposed
+    /// name the inviter files this device under. Returns the redeem id
+    /// to poll with `redeem_status` / `wait_redeem` until it commits or
+    /// fails typed. Blocking only to start; call it off the UI thread.
     pub fn redeem_join_code(
         &self,
         code: String,
         join_as: crate::CoreJoinAs,
         timeout: Option<u64>,
+        name: Option<String>,
     ) -> Result<String, CoreError> {
-        self.inner.redeem_join_code(&code, join_as, timeout)
+        self.inner
+            .redeem_join_code_over(&code, join_as, timeout, None, name, None)
     }
 
-    /// Where a redemption stands, including the nearby number while it
-    /// waits for the person's answer. Reads only.
+    /// Where a redemption stands. Reads only.
     pub fn redeem_status(&self, id: String) -> Result<crate::RedeemStatus, CoreError> {
         self.inner.redeem_status(&id)
     }

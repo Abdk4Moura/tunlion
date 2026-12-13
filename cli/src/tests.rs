@@ -5741,3 +5741,19 @@ fn the_menu_offers_lockdown_off_for_a_locked_own_device() {
     );
     assert!(crate::dispatch::lockdown_off_actions(None).is_empty());
 }
+
+/// Owner report (Pixel fc80f873): choosing "Another device I own" on a
+/// joined-only inviter (certificate file present, no owner key) silently
+/// became a plain pairing. The choice must refuse loudly before any code,
+/// while an owner here, or a blank device whose identity will bootstrap,
+/// may proceed as an own-device add.
+#[test]
+fn own_device_choice_refuses_loudly_on_a_joined_only_device() {
+    assert!(crate::dispatch::own_device_choice(true, true).is_ok(), "owner key here certifies");
+    assert!(crate::dispatch::own_device_choice(true, false).is_ok());
+    assert!(crate::dispatch::own_device_choice(false, false).is_ok(), "blank device bootstraps its identity");
+    let err = crate::dispatch::own_device_choice(false, true)
+        .expect_err("joined-only inviter must refuse, never silently pair");
+    assert!(err.contains("no owner key"), "refusal names why: {err}");
+    assert!(err.contains("tunlion add"), "refusal names where to run it: {err}");
+}

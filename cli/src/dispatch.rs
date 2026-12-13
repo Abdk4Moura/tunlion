@@ -99,6 +99,27 @@ use devices_view::answering_links;
 pub(crate) use gating::json_supported;
 use gating::state_check_exempt;
 
+/// Whether picking "Another device I own" on THIS device can be honoured:
+/// it holds the owner key, or it holds no joined certificate file yet (the
+/// ceremony bootstraps its identity on first use). A joined-only device
+/// refuses loudly instead of silently pairing: the inviter's choice
+/// decides, and this device cannot honour it. The joined test is the
+/// certificate FILE, never `local_device_cert()`, which mints a self-cert
+/// on demand and would refuse even a blank device that could bootstrap.
+/// Pure.
+pub(crate) fn own_device_choice(owner_here: bool, joined_cert_file: bool) -> Result<(), String> {
+    if owner_here || !joined_cert_file {
+        Ok(())
+    } else {
+        Err(
+            "This device cannot make another device one of yours: it holds no owner key \
+             (it joined through another device). Run `tunlion add` on the device that \
+             holds your owner key, and choose Another device I own there."
+                .to_string(),
+        )
+    }
+}
+
 /// The menu's "Turn lockdown off on <device>" entries: one per own device
 /// whose last word was that it is locked down. Pure.
 pub(crate) fn lockdown_off_actions(warm: Option<&serde_json::Value>) -> Vec<(String, String)> {
@@ -1357,10 +1378,19 @@ pub(crate) async fn async_main() -> Result<()> {
                     // holds no owner key to enrol with, so it keeps the ordinary
                     // pair it always had here.
                     Some(0) => {
+                        // The inviter's choice decides, so it must be
+                        // honoured or refused out loud: a joined-only
+                        // device (certificate file, no owner key) cannot
+                        // certify, and silently pairing instead is the
+                        // downgrade the owner hit on his Mac. The joined
+                        // test is the cert FILE: `local_device_cert()` mints
+                        // a self-cert on demand and would also refuse a
+                        // blank device that could still bootstrap here.
                         let owner = identity::UserKey::load(&crate::platform::PlatformKeyStore)?.is_some();
-                        if owner || local_device_cert().is_none() {
-                            for_ = Some("device".to_string());
-                        }
+                        own_device_choice(owner, local_device_cert_path().exists()).map_err(|msg| {
+                            crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, msg)
+                        })?;
+                        for_ = Some("device".to_string());
                     }
                     Some(1) => for_ = Some("person".to_string()),
                     Some(_) => {

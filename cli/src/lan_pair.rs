@@ -724,7 +724,7 @@ pub async fn host_standalone(words: String, nameplate: String) -> Result<()> {
     let full = format!("{words}-{nameplate}");
     ui::say("");
     ui::say(&format!("      {}", ui::paint(ui::Tone::Brand, &full.to_uppercase())));
-    ui::say(&format!("  nearby: {}  (compare with the other screen)", code.label()));
+    // No nearby number is shown (owner ruling): the PAKE code authenticates.
     ui::say(&ui::paint(ui::Tone::Dim, "  waiting for the other device... Ctrl-C cancels"));
 
     let (pair_tx, mut pair_rx) = mpsc::channel::<PairLink>(2);
