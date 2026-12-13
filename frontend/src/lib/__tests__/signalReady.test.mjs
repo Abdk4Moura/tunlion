@@ -44,6 +44,19 @@ if (mod) {
     const a = { nameplate: '2718', claim: true }; current = a
     check('a claim after ready is sent once, never queued', (await claimOnce(gate, a, opts(a, sent, { onQueued: () => { queued += 1 } }))) === 'sent' && sent.join() === '2718' && queued === 0)
   }
+  // A disconnect between acquiring the ready signal and sending must not
+  // enqueue a Socket.IO packet that can be flushed before the next join.
+  {
+    const gate = signalGate(); const sent = []; const sig = sigOf(sent)
+    gate.opened(sig)
+    const a = { nameplate: '1111', claim: true }; current = a
+    const p = claimOnce(gate, a, opts(a, sent))
+    gate.closed?.(sig)
+    await tick()
+    check('a second socket starts with no joined room and sends no claim', sent.length === 0 && !gate.ready)
+    gate.opened(sig)
+    check('the next welcome releases the pending claim once', (await p) === 'sent' && sent.join() === '1111')
+  }
   // A queued attempt that was replaced or timed out sends nothing.
   {
     const gate = signalGate(); const sent = []

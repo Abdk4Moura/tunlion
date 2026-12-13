@@ -34,6 +34,7 @@ import socket
 import threading
 import time as _time
 from collections import deque
+from hashlib import sha256
 
 from flask import request
 from flask_socketio import emit, join_room, leave_room
@@ -44,6 +45,7 @@ import ratelimit
 # WORDS locally (spec S2.0), the server allocates/matches only the numeric
 # nameplate (the password NEVER reaches the server). The v1 word-minting path
 # has been removed (Decision #1: v2-only cutover).
+_PAIR_TTL = 600
 
 
 # Test-only adversary (gate P): drop named SERVER->CLIENT pushes so a client's
@@ -164,6 +166,7 @@ class _MemRegistry:
         # Retired generations are (token, gen) -> expiry, globally bounded.
         self._sessions = {}
         self._sid_token = {}
+        self._pairs = {}
         self._retired = {}
         self._retired_order = deque()
         self._next_prune = 0.0
@@ -460,22 +463,32 @@ class _MemRegistry:
         return affected  # channel -> remaining sids to notify
 
     # -- one-time pairing codes (#11) --
-    def pair_create(self, code, sid, ttl=600):
-        pairs = getattr(self, "_pairs", None)
-        if pairs is None:
-            pairs = self._pairs = {}
-        if code in pairs:
-            return False
-        pairs[code] = sid
-        return True
+    def pair_create(self, code, sid, ttl=_PAIR_TTL):
+        with self._lock:
+            now = _time.monotonic()
+            entry = self._pairs.get(code)
+            if entry and entry[0] > now:
+                return False
+            self._pairs[code] = (now + ttl, sid, None, None)
+            return True
 
-    def pair_claim(self, code):
-        return getattr(self, "_pairs", {}).pop(code, None)
-
-    def peek_pair(self, code):
-        """Telemetry only: (exists, creator, creator_alive) without consuming."""
-        creator = getattr(self, "_pairs", {}).get(code)
-        return (creator is not None, creator, creator in self._m)
+    def pair_claim(self, code, owner, allowed=True):
+        with self._lock:
+            entry = self._pairs.get(code)
+            if entry and entry[0] > _time.monotonic():
+                _, creator, winner, room = entry
+                if room and owner and owner == winner:
+                    return "replay", creator, room
+                if not allowed:
+                    return "slow-down", None, None
+                if room:
+                    return "already-used", None, None
+                room = self.room_of(creator)
+                if not room or not self._alive(creator):
+                    return "sender-gone", None, None
+                self._pairs[code] = (_time.monotonic() + _PAIR_TTL, creator, owner, room)
+                return "matched", creator, room
+            return ("unknown" if allowed else "slow-down"), None, None
 
 
 class _RedisRegistry:
@@ -778,22 +791,38 @@ class _RedisRegistry:
         self.r.delete(self._sck(sid))
         return affected
 
-    # -- one-time pairing codes (#11): SET NX EX to create, GETDEL to consume
-    # atomically — a code can be claimed exactly once, ever.
-    def pair_create(self, code, sid, ttl=600):
-        return bool(self.r.set(f"filament:pair:{code}", sid, nx=True, ex=ttl))
+    # Keep the allocation format compatible with older relays. A claim moves
+    # it to an expiring receipt, reserving the nameplate and
+    # retaining the original result. Both operations are atomic across replicas.
+    def pair_create(self, code, sid, ttl=_PAIR_TTL):
+        return bool(self.r.eval("""
+            if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+            return redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2])
+        """, 2, f"filament:pair:{code}", f"filament:pair-receipt:{code}", sid, ttl))
 
-    def peek_pair(self, code):
-        """Telemetry only: (exists, creator, creator_alive) without consuming."""
-        creator = self.r.get(f"filament:pair:{code}")
-        return (creator is not None, creator, bool(creator and self.r.exists(self._lk(creator))))
-
-    def pair_claim(self, code):
-        creator = self.r.getdel(f"filament:pair:{code}")
-        # Don't match against a creator whose connection is already dead.
-        if creator and not self.r.exists(self._lk(creator)):
-            return None
-        return creator
+    def pair_claim(self, code, owner, allowed=True):
+        result = self.r.eval("""
+            local receipt = redis.call('GET', KEYS[2])
+            if receipt then
+                local match = cjson.decode(receipt)
+                if ARGV[1] ~= '' and ARGV[1] == match[1] then
+                    return {'replay', match[2], match[3]}
+                end
+            end
+            if ARGV[2] == '0' then return {'slow-down'} end
+            if receipt then return {'already-used'} end
+            local creator = redis.call('GET', KEYS[1])
+            if not creator then return {'unknown'} end
+            local room = redis.call('GET', ARGV[3] .. creator)
+            if not room or redis.call('EXISTS', ARGV[4] .. creator) == 0 then
+                return {'sender-gone'}
+            end
+            redis.call('SET', KEYS[2], cjson.encode({ARGV[1], creator, room}), 'EX', ARGV[5])
+            redis.call('DEL', KEYS[1])
+            return {'matched', creator, room}
+        """, 2, f"filament:pair:{code}", f"filament:pair-receipt:{code}",
+            owner or "", int(allowed), self._sk(""), self._lk(""), _PAIR_TTL)
+        return tuple((result + [None, None])[:3])
 
     def peers_in(self, room, exclude=None):
         import json
@@ -1247,7 +1276,7 @@ def register(socketio, registry, poll_watch=None):
         # room someone arrived. With the Redis message queue these reach peers
         # on every instance. `token` goes ONLY to the joining socket -- it is
         # the device ownership secret and must never ride a broadcast roster.
-        welcome = {"id": sid, "peers": peers, "gen": gen}
+        welcome = {"id": sid, "room": room, "peers": peers, "gen": gen}
         if token:
             welcome["token"] = token
         _push("welcome", welcome)
@@ -1285,7 +1314,7 @@ def register(socketio, registry, poll_watch=None):
             registry.refresh([sid])
             peers = [p for p in registry.peers_in(room, exclude=sid) if _sid_alive(p["id"])]
             _tel("join-dup", sid=sid, uid=uid, room=room, peers=len(peers))
-            welcome = {"id": sid, "peers": peers, "gen": effective_gen}
+            welcome = {"id": sid, "room": room, "peers": peers, "gen": effective_gen}
             if owner_token:
                 welcome["token"] = owner_token
             _push("welcome", welcome)
@@ -1293,7 +1322,6 @@ def register(socketio, registry, poll_watch=None):
         _do_join(sid, room, name, uid, effective_gen, owner_token)
 
     # -- one-time pairing (#11): say the code aloud; it works exactly once. --
-    PAIR_TTL = 600  # unclaimed codes evaporate after 10 minutes
 
     # Claim rate limit: 21.8 bits of code entropy only holds if nobody can
     # sweep the space. 5 attempts/min per connection (and per client IP, so
@@ -1362,51 +1390,55 @@ def register(socketio, registry, poll_watch=None):
             # a buggy/malicious client cannot park words server-side.
             emit("pair-error", {"error": "bad-nameplate"})
             return
-        if registry.pair_create(nameplate, sid, ttl=PAIR_TTL):
+        if registry.pair_create(nameplate, sid):
             # NO words echoed; the creator shows its OWN minted full code.
             _tel("pair-create", sid=sid, nameplate=nameplate, v=2,
                  in_room=bool(registry.room_of(sid)), leased=registry.meta(sid) is not None)
-            emit("pair-ok", {"nameplate": nameplate, "ttl": PAIR_TTL, "v": 2})
+            emit("pair-ok", {"nameplate": nameplate, "ttl": _PAIR_TTL, "v": 2})
             return
         # Collision: the client re-mints a fresh nameplate and retries.
         emit("pair-error", {"error": "taken"})
 
     @socketio.on("pair-claim")
     def on_pair_claim(data=None):
-        if not _claim_allowed(request.sid):
-            emit("pair-error", {"error": "slow-down"})
-            return
-        data = data or {}
+        sid = request.sid
+        allowed = _claim_allowed(sid)
+        data = data if isinstance(data, dict) else {}
+        claim_id = data.get("id")
+        reply = {"id": claim_id} if isinstance(claim_id, str) and _valid_id(claim_id) else {}
+
+        def refuse(error, why):
+            emit("pair-error", {**reply, "error": error, "why": why})
+
         # v2-only: claimer sends ONLY the nameplate (the password NEVER reaches
         # the server, relay-blind, gate 2). Non-v2 receives "update-required".
         if data.get("v") != 2:
-            emit("pair-error", {"error": "update-required", "why": "this server requires v2 (PAKE handshake); update your client"})
+            refuse("update-required" if allowed else "slow-down", "update-required" if allowed else "slow-down")
             return
         code = _norm_code(data.get("nameplate"))
         if not _NAMEPLATE_RE.match(code):
-            emit("pair-error", {"error": "invalid", "why": "bad-nameplate"})
+            refuse("invalid" if allowed else "slow-down", "bad-nameplate" if allowed else "slow-down")
             return
-        existed, peek_creator, creator_alive = registry.peek_pair(code) if code else (False, None, False)
-        creator = registry.pair_claim(code) if code else None
-        room = registry.room_of(creator) if creator else None
+        owner = None
+        if claim_id is not None:
+            token, gen = data.get("token"), data.get("gen")
+            if not (reply and isinstance(token, str) and len(token) <= 512 and _valid_id(gen)
+                    and registry.holds_session(token, gen, sid) and registry.room_of(sid)):
+                refuse("invalid" if allowed else "slow-down", "not-joined" if allowed else "slow-down")
+                return
+            # Use the authenticated page generation plus its attempt ID, not
+            # the transient socket ID, and never store a raw session token here.
+            owner = sha256(f"{token}\0{gen}\0{claim_id}".encode()).hexdigest()
+        outcome, creator, room = registry.pair_claim(code, owner, allowed)
         if not room:
-            # The smoking-gun cases, now distinguishable: code never existed /
-            # expired, vs creator known but its liveness lease lapsed (zombie
-            # phone tab), vs creator alive but roomless.
-            _tel("pair-claim-fail", sid=request.sid, code=code, existed=existed,
-                 creator=peek_creator, creator_alive=creator_alive)
-            # Tell the claimer WHICH failure this was (additive field — old
-            # clients ignore it): a code whose creator is gone reads very
-            # differently from a typo'd/expired one.
-            why = "sender-gone" if existed and peek_creator else "unknown"
-            emit("pair-error", {"error": "invalid", "why": why})
+            _tel("pair-claim-fail", sid=sid, code=code, why=outcome)
+            refuse("slow-down" if outcome == "slow-down" else "invalid", outcome)
             return
-        _tel("pair-claim-ok", sid=request.sid, code=code, creator=creator, room=room)
-        # Code BURNED (atomic claim). Pairing is ADDITIVE: the claimer joins the
-        # creator's CURRENT room — the creator never moves, keeps seeing nearby
-        # devices, and can mint another code to admit another person.
-        emit("pair-used", {"code": code}, to=creator)  # clear the displayed code
-        emit("pair-matched", {"room": room})  # claimer crosses over
+        _tel("pair-claim-ok" if outcome == "matched" else "pair-claim-replay",
+             sid=sid, code=code, creator=creator, room=room)
+        if outcome == "matched":
+            emit("pair-used", {"code": code}, to=creator)
+        emit("pair-matched", {**reply, "room": room})
 
     # -- persistent-pair presence (C12). The client subscribes with channel
     # ids derived from E2E-shared pair secrets (sha256, hex). The server never

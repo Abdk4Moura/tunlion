@@ -827,7 +827,8 @@ export function useTunlion() {
       })
       sessionRef.current = session
 
-      sig.on('welcome', ({ id, peers: existing }) => {
+      sig.on('welcome', ({ id, room: joinedRoom, peers: existing }) => {
+        if (joinedRoom && joinedRoom !== roomIdRef.current) return
         // Idempotent: also fires on every reconnect AND every room switch
         // (and the rejoin belt adds a second one). Tear down stale ROOM links
         // and rebuild from the fresh roster, but keep channel-introduced
@@ -1043,7 +1044,10 @@ export function useTunlion() {
       })
       // One-time pairing (#11): the server matched us with the code's other
       // party; the code is burned; move both into the private room.
-      sig.on('pair-matched', ({ room }) => {
+      sig.on('pair-matched', ({ room, id }) => {
+        const attempt = pendingPakeRef.current
+        if (!attempt?.claim || attempt.matched || (id != null && id !== attempt.id)) return
+        attempt.matched = true
         log.debug('pair matched, joining room')
         setRoomCode(null)
         // Re-join even when `room` is the one we are in (same network): a CLI
@@ -1058,20 +1062,12 @@ export function useTunlion() {
         setRoomCode(null)
         setRoomScope((s) => (s === 'code' ? prevScopeRef.current || 'auto' : s))
       })
-      sig.on('pair-error', ({ error, why }) => {
+      sig.on('pair-error', ({ error, why, id }) => {
+        const attempt = pendingPakeRef.current
+        if (id != null && (!attempt?.claim || attempt.matched || id !== attempt.id)) return
         log.warn('pairing failed:', error, why || '')
-        // Only translate CLAIM failures (we typed a code) into user-facing
-        // status. A create-side collision ('taken') is handled by generateCode's
-        // own retry and must not flash an error here.
-        if (error === 'invalid') {
-          if (why === 'bad-nameplate') {
-            setPairStatus('that code is not valid. Check it and re-enter it (a full code looks like brave-otter-ruby-3141)')
-          } else if (why === 'sender-gone') {
-            setPairStatus('the other device left before you paired. Ask them to create a fresh code, then try again')
-          } else {
-            // 'unknown': never existed / expired / already used.
-            setPairStatus('that code did not work. It may be mistyped, expired, or already used. Ask for a fresh code and try again.')
-          }
+        if (attempt?.claim && (id != null || !attempt.matched) && ['invalid', 'slow-down', 'update-required'].includes(error)) {
+          failPairingRef.current?.({ kind: 'claim', outcome: error === 'invalid' ? why : error }, 'claim-refused')
         } else if (error === 'slow-down') {
           setPairStatus('too many attempts. Wait a moment and try again')
         }
@@ -1089,7 +1085,10 @@ export function useTunlion() {
         // the rejoin is automatic, so it's not a user-actionable warning.
         if (up) log.info('socket connected')
         else log.debug('socket disconnected (auto-reconnecting)')
-        if (!up) telFlush()
+        if (!up) {
+          gateRef.current.closed(sig)
+          telFlush()
+        }
         setConnected(up)
         connectedRef.current = up
         if (up) {
@@ -1188,6 +1187,7 @@ export function useTunlion() {
   // waiting for it), so a missing one is a bug that throws, never a no-op.
   const rejoin = useCallback((newRoomId, scope) => {
     const sig = sigRef.current
+    gateRef.current.closed(sig)
     linksRef.current.forEach((l) => l.close())
     linksRef.current.clear()
     setPeers([])
@@ -1450,7 +1450,7 @@ export function useTunlion() {
     claimOnce(gateRef.current, attempt, {
       isCurrent: () => pendingPakeRef.current === attempt,
       onQueued: () => { setPairStatus('connecting'); tel('pair-claim-queued', {}) },
-      send: (sig) => { sig.pairClaimV2(attempt.nameplate); setPairStatus('pairing') },
+      send: (sig) => { sig.pairClaimV2(attempt.nameplate, attempt.id); setPairStatus('pairing') },
     }).then((outcome) => {
       if (pendingPakeRef.current !== attempt) return
       if (outcome === 'unreached') failPairing(UNREACHED, 'no-signalling')
@@ -1464,7 +1464,6 @@ export function useTunlion() {
     if (!clean) return
     // L1-a (PAKE v2): parse the typed code CLIENT-SIDE; send ONLY the nameplate
     // to the server. The password (words) feeds SPAKE2 and never leaves here.
-    setPairStatus(null) // clear any stale failure from a previous attempt
     await pakeReady()
     pakeReadyRef.current = true
     // Parse with the SHARED WASM normCode/splitCode (via parseSpokenCode) so the
@@ -1489,7 +1488,9 @@ export function useTunlion() {
       setPairStatus('that does not look like a full code. Type the whole thing, e.g. brave-otter-3141')
       return
     }
-    const attempt = { nameplate, password, claim: true }
+    const active = pendingPakeRef.current
+    if (active?.claim && !active.ephemeral && active.nameplate === nameplate && active.password === password) return
+    const attempt = { nameplate, password, claim: true, id: crypto.randomUUID() }
     pendingPakeRef.current = attempt
     armPairTimeout(60000)
     claimWhenReady(attempt)
@@ -1505,7 +1506,6 @@ export function useTunlion() {
   const receiveWithCode = useCallback(async (code) => {
     const clean = String(code).trim()
     if (!clean) return
-    setPairStatus(null)
     await pakeReady()
     pakeReadyRef.current = true
     // Parse with the SHARED WASM normCode/splitCode so {nameplate, password} is
@@ -1522,7 +1522,9 @@ export function useTunlion() {
     }
     // `ephemeral:true` is the only difference from pairWithCode: the agreed
     // secret authenticates this transfer and is then discarded (never stored).
-    const attempt = { nameplate, password, ephemeral: true, claim: true }
+    const active = pendingPakeRef.current
+    if (active?.claim && active.ephemeral && active.nameplate === nameplate && active.password === password) return
+    const attempt = { nameplate, password, ephemeral: true, claim: true, id: crypto.randomUUID() }
     pendingPakeRef.current = attempt
     armPairTimeout(60000)
     claimWhenReady(attempt)

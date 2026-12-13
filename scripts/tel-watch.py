@@ -97,7 +97,8 @@ def handle(ev, o):
         p["claimed_ts"] = ts
         p["resolved"] = False
     elif ev == "pair-claim-fail":
-        emit(f"claimfail:{sid}:{ts}", f"D7 pair-claim-fail sid={sid[-6:]} code={o.get('code')} existed={o.get('existed')} creator_alive={o.get('creator_alive')}")
+        why = o.get("why") or f"existed={o.get('existed')} creator_alive={o.get('creator_alive')}"
+        emit(f"claimfail:{sid}:{ts}", f"D7 pair-claim-fail sid={sid[-6:]} code={o.get('code')} {why}")
     elif ev == "disconnect":
         s = sids.get(sid)
         if s:
