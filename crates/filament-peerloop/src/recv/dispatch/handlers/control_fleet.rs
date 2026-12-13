@@ -1013,8 +1013,6 @@ impl RecvLoop<'_> {
                 ref l3,
                 #[cfg(feature = "mesh")]
                 ref mut l3_seen,
-                #[cfg(feature = "mesh")]
-                ref mut l3_verified,
                 ..
             },
             reads: StoreReads {
@@ -1161,17 +1159,17 @@ impl RecvLoop<'_> {
                                     anchor.clone(),
                                 );
                                 priority_lane.write("l3-announce check", move || {
-                                    let outcome = announce_store_check(
-                                        &store,
-                                        &identity,
-                                        &host,
-                                        &access_cache,
-                                        anchor2.as_deref(),
-                                        &who2,
-                                        &ann2.pubkey,
+                                    let outcome = announce_store_check(AnnounceCheck {
+                                        store: &store,
+                                        identity: &identity,
+                                        host: &host,
+                                        access_cache: &access_cache,
+                                        anchor: anchor2.as_deref(),
+                                        who: &who2,
+                                        pubkey: &ann2.pubkey,
                                         idev,
-                                        &advertised,
-                                    );
+                                        advertised: &advertised,
+                                    });
                                     StoreDone::L3AnnounceChecked(L3AnnounceChecked {
                                         pid: pid2,
                                         transport_id,
@@ -1308,18 +1306,24 @@ impl RecvLoop<'_> {
 /// check, the provisional promotion write, and the route-grant decision.
 /// Inline, the promotion's locked devices.json backup+fsync write parked
 /// the loop for 1.2-12 s under load. Pure apart from the store calls.
+/// The inputs of one announce store check, bundled so the check
+/// itself stays a plain fn (and clippy's argument count stays honest).
 #[cfg(feature = "mesh")]
-pub(in crate::recv::dispatch) fn announce_store_check(
-    store: &Arc<dyn crate::recv::ports::RecvStore>,
-    identity: &Arc<dyn crate::recv::ports::RecvIdentity>,
-    host: &Arc<dyn crate::host::HostServices>,
-    access_cache: &crate::access_store::SharedAccessStore,
-    anchor: Option<&str>,
-    who: &str,
-    pubkey: &[u8; 32],
-    idev: Option<[u8; 32]>,
-    advertised: &[String],
-) -> L3AnnounceOutcome {
+pub(in crate::recv::dispatch) struct AnnounceCheck<'a> {
+    pub(in crate::recv::dispatch) store: &'a Arc<dyn crate::recv::ports::RecvStore>,
+    pub(in crate::recv::dispatch) identity: &'a Arc<dyn crate::recv::ports::RecvIdentity>,
+    pub(in crate::recv::dispatch) host: &'a Arc<dyn crate::host::HostServices>,
+    pub(in crate::recv::dispatch) access_cache: &'a crate::access_store::SharedAccessStore,
+    pub(in crate::recv::dispatch) anchor: Option<&'a str>,
+    pub(in crate::recv::dispatch) who: &'a str,
+    pub(in crate::recv::dispatch) pubkey: &'a [u8; 32],
+    pub(in crate::recv::dispatch) idev: Option<[u8; 32]>,
+    pub(in crate::recv::dispatch) advertised: &'a [String],
+}
+
+#[cfg(feature = "mesh")]
+pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) -> L3AnnounceOutcome {
+    let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, advertised } = check;
     // Pinned-certificate and provisional-identity steps exist only for a
     // link that proved a petname; an unproved link's announce key is
     // self-certifying and selects no record.
@@ -1416,13 +1420,7 @@ pub(in crate::recv::dispatch) fn record_verified_announce_if(
 #[cfg(all(test, feature = "mesh"))]
 mod tests {
     use super::*;
-    use filament_id::DeviceCert;
-    use crate::recv::ports::{RecvIdentity, RecvStore};
 
-    fn fail() -> ! {
-        panic!("this test capability was not expected to be called")
-    }
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A key-joined runner that calls itself after a paired device: its
     /// presence name selects no record (no pinned-certificate refusal, no

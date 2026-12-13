@@ -420,9 +420,9 @@ fn agreement_veto_inner(
     };
     if let Some(snap) = snap {
         let ask = use_ask(verb.unwrap_or(Verb::Files));
-        match decide_in(&snap.store, &snap.local, &me, peer, &ask, now).reason {
-            r @ (Reason::Freeze | Reason::FailClosed) => return Ok(Some(r)),
-            _ => {}
+        let reason = decide_in(&snap.store, &snap.local, &me, peer, &ask, now).reason;
+        if matches!(reason, Reason::Freeze | Reason::FailClosed) {
+            return Ok(Some(reason));
         }
         if let Some(verb) = verb {
             if decide_in(&snap.store, &snap.local, &me, &me, &use_ask(verb), now).reason == Reason::Never {

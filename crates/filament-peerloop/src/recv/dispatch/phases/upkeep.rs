@@ -1187,7 +1187,7 @@ impl RecvLoop<'_> {
                                     &pid,
                                     &name,
                                     ip.into(),
-                                    Some(v4.into()),
+                                    Some(v4),
                                     Some(pubkey),
                                     t,
                                 )

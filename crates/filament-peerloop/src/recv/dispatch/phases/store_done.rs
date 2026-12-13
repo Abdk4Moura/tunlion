@@ -176,7 +176,7 @@ impl RecvLoop<'_> {
                                     &pid,
                                     &l3_name,
                                     ip.into(),
-                                    Some(v4.into()),
+                                    Some(v4),
                                     Some(ann.pubkey),
                                     transport.clone(),
                                 )

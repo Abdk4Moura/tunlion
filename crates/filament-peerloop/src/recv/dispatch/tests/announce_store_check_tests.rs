@@ -318,16 +318,18 @@ async fn a_slow_store_check_never_holds_the_announce_caller() {
     let (store2, identity2, host2, cache2) =
         (store.clone(), identity.clone(), host.clone(), cache.clone());
     lane.write("l3-announce check", move || {
-        let outcome = super::handlers::announce_store_check(
-            &store2,
-            &identity2,
-            &host2,
-            &cache2,
-            Some("boxa"),
-            "boxa",
-            &pubkey,
-            None,
-            &[],
+        let outcome = super::handlers::control_fleet::announce_store_check(
+            super::handlers::control_fleet::AnnounceCheck {
+                store: &store2,
+                identity: &identity2,
+                host: &host2,
+                access_cache: &cache2,
+                anchor: Some("boxa"),
+                who: "boxa",
+                pubkey: &pubkey,
+                idev: None,
+                advertised: &[],
+            },
         );
         StoreDone::L3AnnounceChecked(L3AnnounceChecked {
             pid: "p".to_string(),
