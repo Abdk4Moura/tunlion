@@ -1502,24 +1502,14 @@ async fn recv_run(
     let safety_probe_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let denied_history_rate: HashMap<[u8; 32], Instant> = HashMap::new();
 
-    // The single linearized readiness edge: published exactly once, immediately
-    // before dispatch, after every required initialization. It is deliberately
-    // distinct from the console banner (printed before Conn/sector setup) and
-    // from optional post-dispatch work. Nothing awaited and optional may sit
-    // between this edge and entering the loop. The systemd notifier and the
-    // `up --detach` ready marker consume this one edge, so they cannot disagree
-    // about when the daemon was ready. No-op for a one-shot receive, which has
-    // transfer-completion semantics instead of an "engine is serving" edge.
-    if daemon {
-        readiness.publish(|| {
-            // systemd Type=notify: announce readiness once the serving loop is
-            // about to run. No-op when not run under systemd.
-            ports.daemon.sdnotify_ready();
-            ports.daemon.sdnotify_status("up - serving");
-            // The same edge for `up --detach`, which has no systemd to tell it.
-            ports.daemon.mark_daemon_ready();
-        });
-    }
+    // The readiness edge is published by the loop itself, after it answers
+    // a control request or turns its first full pass (see
+    // RecvLoop::publish_ready_edge): sd_notify, the ready marker and the
+    // detach ready pipe then all mean "the loop demonstrably answers",
+    // never "it is about to run". A detach parent sends the first control
+    // probe itself; service and foreground launches publish on the first
+    // turned pass. No-op for a one-shot receive, which has
+    // transfer-completion semantics instead.
 
     // Optional mount restoration is NOT a readiness gate. It starts after the
     // ready edge and after dispatch, reports degraded status on failure, and is
@@ -1571,6 +1561,7 @@ async fn recv_run(
         pty_bindings,
         parked_opens,
         sender_exhausted,
+        readiness: readiness.clone(),
         run: RunArgs {
             server,
             code,

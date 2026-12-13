@@ -47,6 +47,25 @@ use tokio::sync::mpsc;
 /// How long the daemon waits for the peer's `exec-open-ack`. The cold path uses
 /// the same 10 s bound.
 const EXEC_ACK_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a warm exec waits in the daemon for a live link's key proof to
+/// land (the proving-to-proven transition), before it answers a plain
+/// no-warm-path miss and the client falls back cold. The bound sits inside
+/// the client's own 15 s reply deadline, so expiry is still answered, never
+/// a silent hang. Nothing was sent to the peer while waiting, so the cold
+/// fallback cannot run the command twice.
+pub const PROOF_WAIT: Duration = Duration::from_secs(10);
+
+/// A warm exec held in the daemon until the link it may ride proves its
+/// key. The loop's ctl-ready phase re-drives it on the transition (or
+/// refuses it at `deadline`); the request's socket stays open throughout,
+/// so the client simply waits for its one reply.
+#[cfg(unix)]
+pub struct PendingWarmExec {
+    pub peer: String,
+    pub req: crate::control::Req,
+    pub deadline: filament_transport::clock::Instant,
+}
 /// How long a delivered `exec-close` may wait for announced tail bytes. Same
 /// bound as the cold path's drain.
 const EXEC_TAIL_DRAIN: Duration = Duration::from_secs(3);
@@ -61,7 +80,7 @@ const EXEC_PEER_SILENT: Duration = Duration::from_secs(12);
 /// spawns the session: waiting for the peer's ack must never block the daemon's
 /// single receive loop.
 pub async fn handle_warm_exec(
-    conn: &Conn,
+    conn: &mut Conn,
     muxes: &mut MuxMap,
     tx: &mpsc::UnboundedSender<filament_transport::net::Ev>,
     probes: &crate::daemon_ctl::LivenessProbes,
@@ -80,14 +99,21 @@ pub async fn handle_warm_exec(
     };
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         crate::daemon_ctl::log_warm_miss(conn, &peer);
-        // A link that may be this peer is still proving its key: say so, and
-        // the client asks again shortly instead of giving up (nothing was
-        // sent, so asking again is safe).
-        if crate::conn::proof_in_flight(conn, filament_transport::clock::Instant::now()) {
-            req.reject(crate::conn::WARM_MISS_PROVING).await;
-        } else {
-            req.reject("no warm path: no live link to that peer").await;
+        // A live daemon link may be this peer, still proving its key: hold
+        // the request in the daemon until that proof lands (the loop
+        // re-drives it on the transition), instead of making the client
+        // ask again on a guess. Nothing was sent, so the eventual plain
+        // miss still falls back cold safely.
+        #[cfg(unix)]
+        if crate::conn::proving_candidate(conn) {
+            conn.builds.pending_warm_execs.push(PendingWarmExec {
+                peer: peer.clone(),
+                req,
+                deadline: filament_transport::clock::Instant::now() + PROOF_WAIT,
+            });
+            return;
         }
+        req.reject("no warm path: no live link to that peer").await;
         return;
     };
     conn.log.debug(&format!(

@@ -44,9 +44,20 @@ impl RecvLoop<'_> {
             let mut expire = Vec::new();
             let mut stale = Vec::new();
             parked_opens.retain(|p| {
-                let live = conn
-                    .link(&p.pid)
-                    .map(|l| (l.identity_binding, l.identity_device_pub, l.generation));
+                // A provisionally proven link (verified, durable record not
+                // yet landed) does not fire a parked open: it reads as
+                // Inferred here until the write confirms it, so a failed
+                // write never served an open on a grant that went away.
+                let live = conn.link(&p.pid).map(|l| {
+                    let binding = if l.identity_binding == cap::BindingStrength::Proven
+                        && !l.identity_confirmed
+                    {
+                        cap::BindingStrength::Inferred
+                    } else {
+                        l.identity_binding
+                    };
+                    (binding, l.identity_device_pub, l.generation)
+                });
                 match sweep_arm(p.device_pub, p.generation, live, now, p.deadline) {
                     // The re-driven handler re-gathers everything fresh, so
                     // a revoke during the hold denies there.

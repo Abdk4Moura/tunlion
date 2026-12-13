@@ -12,6 +12,7 @@ pub(crate) mod names_facts;
 mod locks;
 pub(crate) use locks::assert_no_instance_lock_at_exit;
 mod process;
+pub(crate) mod ready_pipe;
 mod service;
 #[cfg(target_os = "macos")]
 mod utun_helper;
@@ -960,7 +961,18 @@ fn no_console_flags() -> Option<u32> {
     hwnd.is_null().then_some(CREATE_NO_WINDOW)
 }
 
-pub fn spawn_detached(exe: &Path, args: &[&str], log: &Path) -> Result<std::process::Child> {
+/// The fd the ready-pipe write end is dup2'd onto in the child (Unix), named
+/// to it in `TUNLION_READY_FD`. Above the stdio trio the spawn has already
+/// claimed, below any fd the log file could hold.
+#[cfg(unix)]
+const READY_PIPE_FD: i32 = 9;
+
+pub fn spawn_detached(
+    exe: &Path,
+    args: &[&str],
+    log: &Path,
+    ready: Option<ready_pipe::ReadyPipeWriter>,
+) -> Result<std::process::Child> {
     // Name the path in every failure: a HOME that does not exist used to print
     // only "No such file or directory (os error 2)", which names nothing.
     if let Some(parent) = log.parent() {
@@ -982,9 +994,20 @@ pub fn spawn_detached(exe: &Path, args: &[&str], log: &Path) -> Result<std::proc
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        let ready_fd = ready.as_ref().map(|w| w.unix_fd());
+        if ready_fd.is_some() {
+            cmd.env("TUNLION_READY_FD", READY_PIPE_FD.to_string());
+        }
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 libc::setsid();
+                // Hand the ready pipe to the child on a fixed fd; dup2
+                // clears close-on-exec on the target.
+                if let Some(fd) = ready_fd {
+                    if fd != READY_PIPE_FD {
+                        libc::dup2(fd, READY_PIPE_FD);
+                    }
+                }
                 Ok(())
             });
         }
@@ -995,8 +1018,15 @@ pub fn spawn_detached(exe: &Path, args: &[&str], log: &Path) -> Result<std::proc
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         const DETACHED_PROCESS: u32 = 0x00000008;
         cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        // The ready event was made inheritable in `ready_pipe`; passing its
+        // value by environment is how the child names the same handle.
+        if let Some(w) = &ready {
+            cmd.env("TUNLION_READY_EVENT", w.windows_handle().to_string());
+        }
         stop_std_handle_inheritance();
     }
+    #[cfg(not(any(unix, windows)))]
+    let _ = &ready;
     #[cfg(not(any(unix, windows)))]
     {
         anyhow::bail!("detached spawn is not supported on this platform");
@@ -1692,7 +1722,7 @@ mod detach_inheritance_tests {
         if let Ok(log) = std::env::var(MIDDLE_ENV) {
             let ping = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()))
                 .join("System32\\PING.EXE");
-            let child = super::spawn_detached(&ping, &["-n", "60", "127.0.0.1"], std::path::Path::new(&log))
+            let child = super::spawn_detached(&ping, &["-n", "60", "127.0.0.1"], std::path::Path::new(&log), None)
                 .expect("spawn_detached");
             crate::outln!("GRANDCHILD={}", child.id());
             return;

@@ -1286,7 +1286,7 @@ pub(crate) fn mesh_enrolment(
 }
 
 /// How long `up --detach` re-watches a daemon it has just called detached.
-const DETACH_SETTLE: Duration = Duration::from_millis(400);
+
 
 /// May `up --detach` say the daemon it spawned is running? Only while the
 /// child has not exited, the pidfile names it, and no `down` has run since it
@@ -1330,28 +1330,46 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
     // For the startup-death message below: a `down` that ran after this
     // moment is the likely reason a fresh daemon died by a signal.
     let spawned_at = std::time::SystemTime::now();
-    let mut child = crate::platform::spawn_detached(&exe, &args, &log_path)?;
+    // The ready pipe: the daemon signals it at its ready edge (its loop has
+    // answered a control request), and this parent blocks on that read --
+    // the deadline is the only bound, never a poll over the pidfile, the
+    // ready marker or the socket's presence. None of those proved the loop
+    // answers anything, which is how `up --detach` used to exit 0 for a
+    // daemon a following `up` then met with "not responding" (exit 15).
+    let (ready_writer, ready_reader) = crate::platform::ready_pipe::ready_pipe()
+        .map_err(|e| anyhow::anyhow!("cannot create the daemon ready pipe: {e}"))?;
+    let mut child = crate::platform::spawn_detached(&exe, &args, &log_path, Some(ready_writer))?;
     let pid = child.id();
-    // "ok daemon detached" used to mean only "a pidfile appeared", and `up`
-    // writes its pidfile before it has done anything, so a daemon that died a
-    // moment later (no network, a bad --dir) was reported as running and this
-    // exited 0. Wait, bounded, for the daemon to say it is SERVING (the ready
-    // marker it writes beside sd_notify READY=1, or its control socket), or to
-    // exit, whichever comes first.
-    let deadline = std::time::Instant::now() + DETACH_READY_WAIT;
-    let outcome = loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            break DetachOutcome::Exited(status.code());
+    // Send the daemon its first control request, which its loop answers at
+    // the ready edge the pipe below waits on. Connecting retries only
+    // until the socket is bound (the same deadline bounds it); readiness
+    // itself is the pipe signal, never the connect or the reply.
+    #[cfg(unix)]
+    {
+        let path = crate::ctl::control_sock_path();
+        let deadline = std::time::Instant::now() + DETACH_READY_WAIT;
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while std::time::Instant::now() < deadline {
+                if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&path) {
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    if s.write_all(b"{\"op\":\"cap-status\"}\n").is_ok() {
+                        let mut buf = [0u8; 8192];
+                        let _ = s.read(&mut buf);
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+    }
+    let outcome = if ready_reader.wait_ready(DETACH_READY_WAIT) {
+        DetachOutcome::Ready
+    } else {
+        match child.try_wait() {
+            Ok(Some(status)) => DetachOutcome::Exited(status.code()),
+            _ => DetachOutcome::NotReadyYet,
         }
-        if crate::file_io::ready_marker_pid() == Some(pid)
-            || (crate::ctl::daemon_present().await && daemon_alive() == Some(pid))
-        {
-            break DetachOutcome::Ready;
-        }
-        if std::time::Instant::now() >= deadline {
-            break DetachOutcome::NotReadyYet;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     };
     // Re-check before claiming "serving": a `down` racing this start can stop
     // the daemon after it signalled ready (the ready marker outlives it), and
@@ -1406,13 +1424,14 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
                 pidfile().display(),
                 log_path.display()
             ));
-            // Verify AFTER the sentence too. A daemon told to stop shuts down
-            // gracefully, so for a moment it is still alive with its pidfile in
-            // place: `up --detach` and `down` half a second apart printed
-            // "stopped (pid N)" and "detached (pid N)" and both exited 0 with
-            // nothing running. A claim that stopped being true while it was
-            // printed is corrected, and the exit says so.
-            std::thread::sleep(DETACH_SETTLE);
+            // Verify AFTER the sentence too, at once (no settle sleep: the
+            // ready edge already proved the loop answers). A daemon told to
+            // stop shuts down gracefully, so for a moment it is still alive
+            // with its pidfile in place: `up --detach` and `down` half a
+            // second apart printed "stopped (pid N)" and "detached (pid N)"
+            // and both exited 0 with nothing running. A claim that stopped
+            // being true while it was printed is corrected, and the exit
+            // says so.
             if !may_claim_detached(
                 child.try_wait().ok().flatten().is_none(),
                 daemon_alive() == Some(pid),

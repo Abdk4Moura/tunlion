@@ -140,6 +140,7 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 ref priority_lane,
+                ref access_cache,
                 ..
             },
             ..
@@ -155,13 +156,14 @@ impl RecvLoop<'_> {
             ));
             return Ok(Step::NextPass);
         }
-        // The check is on the loop and writes nothing. The
-        // provisional identity record (a tmp write, an fsync and
-        // a rename) is a durable
-        // write: off the loop, in order, on the priority lane, so it never
-        // waits behind the store lane's gossip and LAN work. The link is
-        // marked proven, and a held ChannelReady released, only
-        // when the write is done (the store-lane stretch).
+        // The check is on the loop and writes nothing. A verified proof
+        // marks the link proven here at once (fail-closed principal, held
+        // work still held): routing by the proven key no longer waits on
+        // the durable write. The provisional identity record (a tmp write,
+        // an fsync and a rename) follows off the loop, in order, on the
+        // priority lane; when it lands the principal is confirmed and held
+        // work released, and when it fails the link is un-proven again
+        // (see store_done's IdentityExposed).
         // A link-bound (0x03) proof signs this link's DTLS fingerprints.
         // Another version's proof: no proof of ours can come from it. A
         // one-shot receive ends with this as a refusal (prelude).
@@ -180,12 +182,25 @@ impl RecvLoop<'_> {
         {
             let nonce = identity_nonces.get(&pid).map(|(n, _, _)| *n);
             exposing.insert(pid.clone());
-            let (identity, pid) = (ports.identity.clone(), pid.clone());
             // A link-bound proof holds only on these fingerprints.
             let proven_fps = if v["binding_type"].as_u64() == Some(0x03) { fps.clone() } else { None };
+            // Proven on the loop now, unless the device is cut (then
+            // nothing is released or routed for it, as before). The prior
+            // identity rides along so a failed durable write un-proves
+            // exactly.
+            let prior = conn
+                .link(&pid)
+                .map(crate::recv::identity::PriorIdentity::capture)
+                .unwrap_or_else(crate::recv::identity::PriorIdentity::none);
+            if !access_cache.is_peer_cut(&cert.device_pub) {
+                if let Some(l) = conn.link_mut(&pid) {
+                    crate::recv::identity::mark_link_proven_provisional(l, &cert, proven_fps.clone());
+                }
+            }
+            let (identity, pid) = (ports.identity.clone(), pid.clone());
             priority_lane.write("identity proof", move || {
                 let record = identity.record_exposed_identity(&pid, &cert);
-                StoreDone::IdentityExposed { pid, nonce, cert, record, fps: proven_fps }
+                StoreDone::IdentityExposed { pid, nonce, cert, record, fps: proven_fps, prior }
             });
         }
         Ok(Step::Proceed)

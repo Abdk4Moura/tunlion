@@ -742,7 +742,7 @@ pub async fn handle_warm_req(
 
 #[cfg(unix)]
 pub async fn handle_warm_req(
-    conn: &Conn,
+    conn: &mut Conn,
     l2_muxes: &mut crate::l2::MuxMap,
     warm_ptys: &WarmPtys,
     probes: &LivenessProbes,

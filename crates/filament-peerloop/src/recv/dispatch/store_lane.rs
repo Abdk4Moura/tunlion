@@ -80,6 +80,9 @@ pub(super) enum StoreDone {
         record: ExposeRecord,
         /// The DTLS fingerprints of the link the proof was checked on.
         fps: Option<(String, String)>,
+        /// The link's identity before the proof was provisionally applied,
+        /// restored if the durable write failed.
+        prior: crate::recv::identity::PriorIdentity,
     },
     /// The completion sweep finalized a stream whose sender left before
     /// `file-end` (`finalize_incoming`): whether it was stored.

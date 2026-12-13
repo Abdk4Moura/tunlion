@@ -456,6 +456,12 @@ pub struct BuildPipeline {
     /// starts at that count, so direct, WebRTC, stuck, direct again is one
     /// ladder bounded by MAX_ATTEMPTS.
     pub(super) detour_attempts: SimHashMap<String, u32>,
+    /// Warm exec requests waiting for a live daemon link to prove its key
+    /// (the proving-to-proven transition), held by the loop off its event
+    /// path and re-driven by the ctl-ready phase. Unix-only, like the
+    /// control socket that carries them.
+    #[cfg(unix)]
+    pub(crate) pending_warm_execs: Vec<crate::l2::warm_exec::PendingWarmExec>,
 }
 
 impl BuildPipeline {
@@ -479,6 +485,8 @@ impl BuildPipeline {
             sdp_heard: SimHashSet::default(),
             no_offer_once: SimHashSet::default(),
             detour_attempts: SimHashMap::default(),
+            #[cfg(unix)]
+            pending_warm_execs: Vec::new(),
         }
     }
 }
@@ -1389,6 +1397,7 @@ impl Conn {
                 identity_cert_expires: None,
                 identity_proven_fps: None,
                 principal_kind: PrincipalKind::OwnerDevice,
+                identity_confirmed: false,
                 host: self.host.clone(),
             },
         );

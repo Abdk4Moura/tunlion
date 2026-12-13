@@ -1248,6 +1248,7 @@ impl Conn {
                 identity_cert_expires: None,
                 identity_proven_fps: None,
                 principal_kind: upgrade_principal(&carried).1,
+                identity_confirmed: false,
                 host: self.host.clone(),
             },
         );

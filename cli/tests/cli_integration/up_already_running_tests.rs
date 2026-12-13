@@ -58,27 +58,16 @@ fn up_over_a_running_daemon_exits_16_and_does_not_follow_its_log() {
     // daemon's settings. (With flags given, a platform that cannot read the
     // daemon's settings, Windows, answers 10, "flags not applied".)
     //
-    // `up --detach` returns when the daemon has started, not when its loop
-    // answers. On a loaded machine a fresh daemon can take longer than the
-    // second `up` waits for an answer, and that `up` then says 15 ("running but
-    // not responding"), which is right for a daemon that does not answer and
-    // says nothing about this test's subject. Only that exit is retried, for up
-    // to a minute; every other result, and the last one, is judged below.
-    let mut tries = 0;
-    let (code, out, err) = loop {
-        tries += 1;
-        let r = run(&dir, &["up"], Duration::from_secs(30));
-        if r.0 == Some(15) && t0.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(500));
-            continue;
-        }
-        break r;
-    };
+    // `up --detach` returns only once the daemon's loop has answered a
+    // control request (its ready edge, signalled on the inherited ready
+    // pipe), so this following `up` is answered by that same loop at once:
+    // exit 16 every time, no retry. A 15 here is the bug this test pins.
+    let (code, out, err) = run(&dir, &["up"], Duration::from_secs(30));
     let took = t0.elapsed();
     let _ = run(&dir, &["down", "--yes"], Duration::from_secs(60));
     let _ = std::fs::remove_dir_all(&dir);
 
-    assert_eq!(code, Some(16), "a second `up` must exit 16, not follow the log (took {took:?}, {tries} tries)\nstdout: {out}\nstderr: {err}");
+    assert_eq!(code, Some(16), "a second `up` must exit 16 at once, not follow the log and not 15 (took {took:?})\nstdout: {out}\nstderr: {err}");
     assert!(err.contains("a daemon is already running (pid "), "{err}");
     assert!(err.contains("tunlion status") && err.contains("tunlion down --yes") && err.contains("tunlion logs -f"), "{err}");
     assert!(!err.contains("following its log"), "{err}");

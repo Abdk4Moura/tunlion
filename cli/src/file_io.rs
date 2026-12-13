@@ -89,11 +89,6 @@ pub(crate) fn mark_daemon_ready() {
     );
 }
 
-/// The pid recorded in the ready marker, if any.
-pub(crate) fn ready_marker_pid() -> Option<u32> {
-    std::fs::read_to_string(ready_marker()).ok()?.trim().parse().ok()
-}
-
 /// Parse a pidfile: the pid on the first line, and (legacy format only) the
 /// executable path on the second.
 pub(crate) fn parse_pidfile(raw: &str) -> Option<(u32, Option<PathBuf>)> {
