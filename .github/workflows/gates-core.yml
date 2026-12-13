@@ -63,36 +63,33 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
-  # ONE QUEUE WAIT, PARALLEL GATES, ONE VERDICT. This used to run everything in
+  # PARALLEL GATES, ONE VERDICT. This used to run everything in
   # series: a debug test-hooks build (~2.7 min), the release test-hooks build
   # inside gates.sh (~6-7 min, single-threaded fat LTO), gate 0's cargo test
   # (~2 min), gates 1-T4 (~6.3 min), then identity-expose, send-warm,
   # fleet-send-serverless and direct-flap (~6.7 min): ~25 minutes, the floor
   # for every PR's wait. Now:
   #
-  #   this job     builds the release test-hooks binary once (or restores it
+  #   core-shards  builds the release test-hooks binary once (or restores it
   #                from the cache when the sources are unchanged), runs the
   #                four core shards of gates.sh (cli/tests/gates-shards.txt) AT
-  #                THE SAME TIME on this runner, then applies the unchanged
-  #                gates-ratchet.sh to every shard's log joined in suite order
+  #                THE SAME TIME on this runner
   #   unit         gate 0 (cargo test), then identity-expose, send-warm and
   #                fleet-send-serverless, the order the serial job ran them
   #   direct-flap  direct-flap gates
   #
-  # unit and direct-flap need nothing from this job and start with it, so the
-  # workflow waits for a runner once rather than once per stage (the account's
-  # runners are often saturated). This job waits for both at the end and fails
-  # unless both passed, so its verdict still covers every gate it used to.
+  # All three start after classification. The ratchet joins their results on
+  # a light runner, without holding a hosted slot while the other jobs run.
   #
   # Isolation of concurrent shards: each has its own backend port (GATES_PORT),
   # HOME, work dir and config dirs; the fixed-port fixtures (8078 relay backend,
   # coturn 3478, 8079) belong to gates that only core-1 runs; and the gates that
   # bind this host's fixed LAN ports (up/add/join) hold GATES_LAN_LOCK, so as in
   # a serial run no two of them overlap (see gates.sh, THE LAN LOCK).
-  ratchet:
+  core-shards:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
-    name: deterministic core ratchet
+    name: core gates (parallel shards)
     runs-on: ubuntu-latest
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
@@ -220,6 +217,8 @@ jobs:
           set -uo pipefail
           export TUNLION_GATE_BIN="$GITHUB_WORKSPACE/.gate-bin/tunlion"
           export GATES_LAN_LOCK="$RUNNER_TEMP/gates-lan.lock"
+          logs="$RUNNER_TEMP/parallel-logs"
+          mkdir -p "$logs"
           shards=$(bash cli/tests/gates-shards.sh names | grep -vx unit)
           port=8077; pids=(); names=()
           for s in $shards; do
@@ -227,7 +226,7 @@ jobs:
             ids="$(bash cli/tests/gates-shards.sh ids "$s")"
             echo "shard $s: port $port, gates $ids"
             ( cd cli && HOME="$d/home" GATES_PORT=$port GATES_ONLY="$ids" \
-                exec bash tests/gates.sh --with-relay ) >"$RUNNER_TEMP/gates-$s.log" 2>&1 &
+                exec bash tests/gates.sh --with-relay ) >"$logs/gates-$s.log" 2>&1 &
             pids+=($!); names+=("$s"); port=$((port + 100))
           done
           t0=$(date +%s)
@@ -236,7 +235,7 @@ jobs:
             echo "shard ${names[$i]}: exit $rc after $(( $(date +%s) - t0 ))s"
           done
           for s in $shards; do
-            echo "::group::shard $s"; cat "$RUNNER_TEMP/gates-$s.log"; echo "::endgroup::"
+            echo "::group::shard $s"; cat "$logs/gates-$s.log"; echo "::endgroup::"
           done
 
       - name: Loop budget verdict
@@ -251,40 +250,43 @@ jobs:
           fi
           echo "no daemon loop iteration over budget"
 
-      # unit and direct-flap started with this job; by now they have usually
-      # finished. Waiting here keeps one verdict for every gate.
-      - name: Wait for the unit and direct-flap jobs
-        id: side
+      - name: Preserve the parallel shard logs
         if: ${{ !cancelled() }}
-        shell: bash
+        uses: actions/upload-artifact@v4
+        with:
+          name: gates-log-parallel
+          path: ${{ runner.temp }}/parallel-logs/gates-*.log
+          if-no-files-found: error
+
+  ratchet:
+    needs: [changes, core-shards, unit, direct-flap]
+    if: ${{ !github.event.pull_request.draft && !cancelled() && needs.changes.outputs.rust != 'false' }}
+    name: deterministic core ratchet
+    # Keep the verdict off the owner's Mac. Use the same build-1 light pool
+    # as classification when enabled, and hosted Ubuntu for forks or fallback.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && contains(fromJSON(vars.CLASSIFY_RUNS_ON || '[]'), 'build-1') && fromJSON('["self-hosted","build-1"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require each gate job to pass
+        if: ${{ !cancelled() }}
         env:
-          GH_TOKEN: ${{ github.token }}
+          PARALLEL: ${{ needs.core-shards.result }}
+          UNIT: ${{ needs.unit.result }}
+          DIRECT_FLAP: ${{ needs.direct-flap.result }}
+        shell: bash
         run: |
-          set -uo pipefail
-          want=("core gates (unit + pairing)" "core gates (direct-flap)")
-          polls=0
-          while :; do
-            polls=$((polls + 1))
-            js=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" 2>/dev/null) || { sleep 15; continue; }
-            pending=0; bad=""
-            for n in "${want[@]}"; do
-              st=$(jq -r --arg n "$n" '[.jobs[] | select(.name == $n)][0] | "\(.status) \(.conclusion)"' <<<"$js")
-              case "$st" in
-                "completed success") ;;
-                "null null")
-                  # A renamed job would otherwise be waited for until the
-                  # 90-minute ceiling.
-                  [ $polls -lt 40 ] || { echo "::error::no job named '$n' in this run"; exit 1; }
-                  pending=1 ;;
-                completed*) bad="$bad [$n: ${st#completed }]" ;;
-                *) pending=1 ;;
-              esac
-            done
-            [ $pending -eq 0 ] && break
-            sleep 15
-          done
-          if [ -n "$bad" ]; then echo "::error::not every gate job passed:$bad"; exit 1; fi
-          echo "unit + pairing and direct-flap passed"
+          if [[ "$PARALLEL" != success || "$UNIT" != success || "$DIRECT_FLAP" != success ]]; then
+            echo "::error::gate job results: parallel=$PARALLEL unit=$UNIT direct-flap=$DIRECT_FLAP"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: gates-log-parallel
+          path: ${{ runner.temp }}/parallel-logs
 
       - uses: actions/download-artifact@v4
         if: ${{ !cancelled() }}
@@ -299,24 +301,25 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          : > /tmp/gates.log
+          combined="$RUNNER_TEMP/gates.log"
+          : > "$combined"
           for s in $(bash cli/tests/gates-shards.sh names); do
-            f="$RUNNER_TEMP/gates-$s.log"
+            f="$RUNNER_TEMP/parallel-logs/gates-$s.log"
             [ "$s" = unit ] && f="$RUNNER_TEMP/unit-log/gates-unit.log"
-            if [ -f "$f" ]; then cat "$f" >> /tmp/gates.log; else echo "::error::shard $s produced no log"; fi
+            if [ -f "$f" ]; then cat "$f" >> "$combined"; else echo "::error::shard $s produced no log"; fi
           done
-          wc -l /tmp/gates.log
+          wc -l "$combined"
 
       - name: Ratchet
         if: ${{ !cancelled() }}
-        run: bash cli/tests/gates-ratchet.sh /tmp/gates.log
+        run: bash cli/tests/gates-ratchet.sh "$RUNNER_TEMP/gates.log"
 
       - name: Preserve the run log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: gates-core-log
-          path: /tmp/gates.log
+          path: ${{ runner.temp }}/gates.log
           if-no-files-found: warn
 
   unit:
