@@ -2287,7 +2287,10 @@ async fn pair_with_purpose(
                 }
                 ui::say("  Enter this code there. Keep this window open.");
                 if interactive_allowed() {
-                    ui::say(&ui::qr_or_text(&full, 6));
+                    // The QR holds the join LINK (code in the fragment, so it
+                    // never reaches a server log); the bare code stays printed
+                    // above for typing aloud.
+                    ui::say(&ui::qr_or_text(&format!("https://tunlion.net/j#{full}"), 6));
                 }
                 // The HOW question was skipped to get here in one step, so its
                 // other answer is offered here instead: the file path was once
