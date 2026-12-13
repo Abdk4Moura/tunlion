@@ -126,9 +126,12 @@ pub struct TunlionFs {
 
 impl TunlionFs {
     pub fn new(client: MountClient) -> Self {
-        // The mount protocol is v2+. A v1 client reaching here is a programming
+        // The mount protocol is v2+. A client without v2 caps is a programming
         // error; fail fast rather than silently return empty data.
-        assert!(client.binary_frames, "TunlionFs requires a v2 MountClient");
+        assert!(
+            client.caps.protocol_version >= 2,
+            "TunlionFs requires a v2 MountClient"
+        );
         let case_sensitive = client.caps.case_sensitive;
         TunlionFs {
             client: Mutex::new(client),

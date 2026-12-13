@@ -140,7 +140,7 @@ mod escape_tests {
 
     fn test_caps() -> crate::mount_proto::MountCaps {
         crate::mount_proto::MountCaps {
-            protocol_version: 1, case_sensitive: false,
+            protocol_version: 2, case_sensitive: false,
             max_path_len: 4096, max_component_len: 255,
             max_read_size: 65536, max_write_size: 65536,
             forbidden_bytes: vec![b'<', b'>', b':', b'"', b'/', b'\\', b'|', b'?', b'*'],
