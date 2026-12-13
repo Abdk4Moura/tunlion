@@ -7371,8 +7371,8 @@ async fn a_deferred_leave_survives_a_restart_gathering_idle() {
     conn.reap_deferred();
     assert!(!conn.digest.deferred_left.contains_key(gdead_pid), "gathering over + dead discharges");
     // Gathering over on the same idle transport: flow-idle reap applies
-    // again, exactly as before this fix. (The 30s backstop bounds the
-    // env-raised flowing-threshold case; see reap_deferred.)
+    // again, exactly as before this fix. (A verdict of Down also discharges;
+    // see the last phase and reap_deferred.)
     conn.links.get_mut(pid).unwrap().transport.as_ref().unwrap().as_any()
         .downcast_ref::<FakeQuic>().unwrap().set_gathering(false);
     conn.reap_deferred();
@@ -7384,6 +7384,27 @@ async fn a_deferred_leave_survives_a_restart_gathering_idle() {
     conn.links.get_mut(done_pid).unwrap().transport = Some(FakeQuic::with_activity(10_000, None));
     conn.reap_deferred();
     assert!(!conn.digest.deferred_left.contains_key(done_pid), "idle and not gathering discharges as before");
+    // Verdict Down discharges even while the transport still reports
+    // flowing: the heartbeat manager's verdict, not an idle backstop, is
+    // the bound for a blackholed peer. The closed observation below puts
+    // this generation Down in the registry; the link's transport is the
+    // flowing fake, so neither the dead nor the flow clause can fire.
+    let vdown_pid = "sid-restart-vdown";
+    conn.links.insert(vdown_pid.into(), relay_link(vdown_pid, "peer", "peer", FakeQuic::flowing()));
+    assert!(!conn.on_peer_left(&json!({ "id": vdown_pid })));
+    let tid = conn.links.get(vdown_pid).unwrap().transport_id;
+    conn.heartbeat.observe(
+        vdown_pid,
+        tid,
+        &*FakeQuic::dead(),
+        false,
+        filament_transport::clock::now_ms(),
+    );
+    conn.reap_deferred();
+    assert!(
+        !conn.digest.deferred_left.contains_key(vdown_pid),
+        "a Down verdict discharges the deferral while the transport reports flowing"
+    );
 }
 
 /// A control the transport already READ, but the loop had not forwarded

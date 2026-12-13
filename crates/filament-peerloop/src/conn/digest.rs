@@ -1,5 +1,6 @@
 use super::Conn;
 use crate::host::Tone;
+use crate::link_manager::liveness::Liveness;
 use crate::sim_rt::{SimHashMap, SimHashSet};
 use filament_transport::clock::Instant;
 use filament_transport::net::Ev;
@@ -391,23 +392,17 @@ impl Conn {
         gone
     }
 
-    /// Idle bound (ms) for discharging a deferred leave whose transport is
-    /// alive but silent: an ICE restart's gathering can stall frames well
-    /// past the 3s flowing threshold (C9 evidence: ~11s+ of alloc retries),
-    /// so the backstop sits at a restart budget, not a flow tick. A dead
-    /// transport discharges at once regardless of this bound.
-    const DEFERRED_REAP_IDLE_MS: u64 = 30_000;
-
     /// #28: re-check every deferred peer-left. Called on every main-loop tick
     /// (idempotent, cheap). A deferred sid is discharged when its transport
-    /// is DEAD (or gone), or when a still-alive transport has been idle past
-    /// the restart budget below: flow-idle alone at the old 3s threshold
-    /// never discharges, because an ICE restart's gathering stalls frames
-    /// for seconds on a live pc and the old reap tore such transfers down
-    /// mid-restart (C9). The budget backstop bounds the blackhole case (peer
-    /// vanished with no close, transport never dies) instead of leaking the
-    /// deferral forever. We then re-inject the ORIGINAL peer-left payload
-    /// (flagged force) so the normal Ev::PeerLeft handler runs verbatim, same
+    /// is DEAD (or gone), when the link manager's verdict is Down, or when
+    /// the link is no longer flowing: flow-idle alone at the old 3s threshold
+    /// never discharges while gathering, because an ICE restart's gathering
+    /// stalls frames for seconds on a live pc and the old reap tore such
+    /// transfers down mid-restart (C9). The Down verdict bounds the
+    /// blackhole case (peer vanished with no close, transport never dies)
+    /// instead of leaking the deferral forever. We then re-inject the
+    /// ORIGINAL peer-left payload (flagged force) so the normal handler
+    /// runs verbatim, same
     /// loop-side flush/messaging/rejoin behaviour as a non-deferred leave, with
     /// the link now correctly dropped. A sid that vanished from `links` (e.g. a
     /// supersede dropped it; drop_link already cleared its entry, but belt-and-
@@ -430,7 +425,7 @@ impl Conn {
                         // gathering ends (then dead/idle discharges apply).
                         !t.is_gathering()
                             && (t.is_dead()
-                                || t.idle_ms() >= Self::DEFERRED_REAP_IDLE_MS
+                                || self.link_liveness(sid) == Liveness::Down
                                 || !self.link_flowing(sid))
                     })
             })
