@@ -57,33 +57,103 @@ impl SecretFile {
         Ok(())
     }
 
-    /// Atomic write: write to temp file, fsync, then rename over original.
-    /// This prevents data loss on ENOSPC/crash - either old file or new file,
-    /// never a truncated/empty file.
-    fn write_raw(path: &Path, data: &[u8]) -> io::Result<()> {
+    /// Create-with-only-if-absent write: exactly one concurrent caller wins
+    /// and lands its bytes; losers learn `Ok(false)` and the winner's bytes
+    /// stay. This is the mint primitive for first-use key creation, where
+    /// last-rename-wins would let two callers enroll different keys than
+    /// the one left on disk. Returns `Ok(true)` when this call wrote.
+    pub fn write_new(path: impl AsRef<Path>, data: &[u8]) -> io::Result<bool> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            create_private_dir_all(parent)?;
+        }
+        let temp = Self::write_temp(path, data)?;
+        match std::fs::hard_link(&temp, path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&temp);
+                Self::fsync_parent(path)?;
+                Self::restrict(path)?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&temp);
+                Ok(false)
+            }
+            Err(_) => {
+                // Filesystem without hard links: fall back to a
+                // check-then-rename. The window is the best this
+                // filesystem offers; the existence check still honours
+                // an already-landed winner in the common case.
+                if path.exists() {
+                    let _ = std::fs::remove_file(&temp);
+                    return Ok(false);
+                }
+                match std::fs::rename(&temp, path) {
+                    Ok(()) => {
+                        Self::fsync_parent(path)?;
+                        Self::restrict(path)?;
+                        Ok(true)
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&temp);
+                        if path.exists() {
+                            Ok(false)
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Write `data` to a uniquely named temp beside `path`, fsynced.
+    /// Uniqueness is load-bearing: temp names keyed on pid alone collide
+    /// for concurrent writers in one process, whose renames then steal
+    /// each other's temp and fail.
+    fn write_temp(path: &Path, data: &[u8]) -> io::Result<std::path::PathBuf> {
+        static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = path.parent().unwrap_or(std::path::Path::new("."));
-        let temp = dir.join(format!("{}.tmp.{}", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp = dir.join(format!(
+            "{}.tmp.{}.{}.{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id(),
+            nanos,
+            TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         // Write to temp file. ANY failure from here on removes the temp: a write
         // that hit ENOSPC used to leave `config.tmp.<pid>` (and the same for
         // armed.json, devices.json) behind forever, eating the very space whose
         // absence caused the failure.
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
         {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let written = opts.open(&temp).and_then(|mut f| {
-                f.write_all(data)?;
-                f.sync_all()
-            });
-            if let Err(e) = written {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let written = opts.open(&temp).and_then(|mut f| {
+            f.write_all(data)?;
+            f.sync_all()
+        });
+        match written {
+            Ok(()) => Ok(temp),
+            Err(e) => {
                 let _ = std::fs::remove_file(&temp);
-                return Err(e);
+                Err(e)
             }
         }
+    }
+
+    /// Atomic write: write to temp file, fsync, then rename over original.
+    /// This prevents data loss on ENOSPC/crash - either old file or new file,
+    /// never a truncated/empty file.
+    fn write_raw(path: &Path, data: &[u8]) -> io::Result<()> {
+        let temp = Self::write_temp(path, data)?;
         // Atomic rename over original.
         //
         // WINDOWS NEEDS A RETRY and POSIX does not. On POSIX rename(2) onto an
@@ -110,7 +180,7 @@ impl SecretFile {
             }
         }
         let _ = std::fs::remove_file(&temp);
-        return Err(last);
+        Err(last)
     }
 
     /// Best-effort parent-directory fsync, for crash durability of the rename.

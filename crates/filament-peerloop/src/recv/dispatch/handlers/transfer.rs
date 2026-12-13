@@ -316,13 +316,41 @@ impl RecvLoop<'_> {
                 inc.last_tick = r;
             }
         } else {
-            // Chunk arrived for unknown (pid, sid) - log instead of silently dropping.
-            // This happens during transport supersede or stall repair when old chunks
-            // arrive after the by_sid entry was removed.
+            // Chunk arrived for unknown (pid, sid). Late chunks from a
+            // superseded stream are expected here and drop silently, but a
+            // sender streaming into an unregistered sid must learn of it:
+            // answer with an explicit close for that sid (throttled per
+            // (pid, sid)) so its stall ladder resumes instead of the bytes
+            // vanishing until a timeout. Chunks for a stream that is
+            // completing off-loop are already fully received; stay silent.
             log.debug(&format!(
                 "  dropping chunk for unknown sid {sid} from {pid} ({} bytes)",
                 data.len()
             ));
+            // The upgrade-verify probe is a reserved sid whose contract is
+            // "dropped harmlessly, activity stamped" (see judge_upgrade_standby):
+            // answering it with a close would punish the prober for probing.
+            if sid != crate::limits::VERIFY_PROBE_SID
+                && !st.completing.contains_key(&(pid.clone(), sid))
+            {
+                let now = Instant::now();
+                let due = st
+                    .unknown_sid_last_close
+                    .get(&(pid.clone(), sid))
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
+                if due {
+                    st.unknown_sid_last_close.insert((pid.clone(), sid), now);
+                    if let Some(t) = conn.transport_of(&pid) {
+                        let _ = t
+                            .send_control(&json!({
+                                "type": "l2-close",
+                                "sid": sid,
+                                "err": "stream not registered on this link",
+                            }))
+                            .await;
+                    }
+                }
+            }
         }
         Ok(Step::Proceed)
     }
@@ -345,7 +373,7 @@ impl RecvLoop<'_> {
         // DEBUG, resilience internal (inbound stall detection).
         log.debug(&log.paint(
             Tone::Warn,
-            &format!("  inbound stall: {idle_ms}ms with no data from peer, repairing link"),
+            &format!("  inbound stall: {idle_ms}ms with no data from peer, parking partial for resume"),
         ));
         // P0 partial-preservation: flush THIS peer's in-flight partials
         // to their `.part` on disk and release the in-memory handles, so
@@ -354,6 +382,7 @@ impl RecvLoop<'_> {
         // stay on disk; the resume re-opens them from the saved offset
         // (no restart-from-zero). Only this peer's streams are dropped,
         // other links keep flowing.
+        let had_inbound = st.by_sid.keys().any(|(p, _)| *p == pid);
         let stale: Vec<(String, u32)> = st
             .by_sid
             .keys()
@@ -370,19 +399,17 @@ impl RecvLoop<'_> {
                 st.park(&host, inc);
             }
         }
-        match conn.correct_stall(&pid).await {
-            // Receiver has nothing to re-offer; the sender owns the offer.
-            // Rung (a) is a no-op here, wait for the sender's re-offer.
-            Rung::Resume => {}
-            Rung::Repaired => {}
-            // Rung (d) P1: the receiver re-established over the TURN relay
-            // (relay-only ICE), preserving its `.part`. The sender re-offers
-            // resume:true on the fresh relay link, the file continues from
-            // its saved offset. Nothing to do here.
-            Rung::Relayed => {}
-            // Direct rungs spent AND relay forbidden / already on relay:
-            // failed CLEANLY, partial kept on disk (message already shown).
-            Rung::Exhausted => {}
+        // Two-party path switch: with an inbound transfer in flight this
+        // side is the receiver: park and stay put (no unilateral re-dial
+        // or relay escalate); the sender holds the transfer state and
+        // proposes the switch, this side answers as responder and accepts
+        // the resume only when identity proves on the new path. Data the
+        // sender keeps streaming into the parked sid is refused explicitly
+        // by the unknown-sid close. With NO inbound transfer in flight this
+        // side is the sender (verdict-edge emission): propose via the ladder.
+        if !had_inbound {
+            let rung = conn.correct_stall(&pid).await;
+            log.debug(&format!("  outbound stall proposal for {pid}: rung {rung:?}"));
         }
     }
 }

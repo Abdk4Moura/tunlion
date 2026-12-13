@@ -2074,3 +2074,45 @@ fn a_read_snapshot_answers_only_inside_its_scope() {
     assert!(with_read_snapshot(&snap, || store.fleet_rv()).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Concurrent first-use mints of the overlay key (engine-start identity
+/// service vs a commit-time mint on a fresh dir) must converge on ONE
+/// persistent key: every caller succeeds and agrees, and the file on disk
+/// is that key. Before the mint serialized on create-if-absent, same-process
+/// writers shared one temp path and the loser's rename failed (or landed
+/// a different key than the winner enrolled).
+#[test]
+fn concurrent_overlay_mints_converge_on_one_persistent_key() {
+    for round in 0..5 {
+        let root = std::env::temp_dir().join(format!(
+            "fil-overlay-mint-{}-{round}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("overlay.ed25519");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    OverlayKey::new(path).public_key_bytes()
+                })
+            })
+            .collect();
+        let keys: Vec<_> = workers
+            .into_iter()
+            .map(|w| w.join().unwrap().expect("every concurrent mint succeeds"))
+            .collect();
+        assert!(
+            keys.iter().all(|k| *k == keys[0]),
+            "round {round}: all minters agree on one key"
+        );
+        let persisted = OverlayKey::new(&path).public_key_bytes().unwrap();
+        assert_eq!(persisted, keys[0], "round {round}: enrolled key is the persisted key");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -512,8 +512,9 @@ pub trait RawMode: Send {}
 /// What cleanup achieved for the owned stdin reader. `Detached` is a real
 /// outcome, never a success: a future Core must not publish fully-stopped with
 /// a live reader thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StdinOutcome {
+    #[default]
     NotStarted,
     Joined,
     /// An adapter deliberately keeps a process-lifetime reader that the engine
@@ -521,12 +522,6 @@ pub enum StdinOutcome {
     /// remains external, never "joined".
     External(&'static str),
     Detached(&'static str),
-}
-
-impl Default for StdinOutcome {
-    fn default() -> Self {
-        Self::NotStarted
-    }
 }
 
 /// An owned stdin reader. `join` reports the structured outcome; an adapter

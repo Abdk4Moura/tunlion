@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "postbuild": "cp ../scripts/install.sh dist/install || true; cp ../scripts/install.ps1 dist/install.ps1 || true",
+    "postbuild": "cp ../scripts/install.sh dist/install || true; cp ../scripts/install.ps1 dist/install.ps1 || true; mkdir -p dist/.well-known && cp public/.well-known/assetlinks.json dist/.well-known/assetlinks.json || true",
     "preview": "vite preview"
   },
   "dependencies": {

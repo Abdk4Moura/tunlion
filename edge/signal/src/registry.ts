@@ -89,6 +89,7 @@ const SCHEMA = [
      name TEXT NOT NULL, uid TEXT, gen TEXT)`,
   `CREATE TABLE IF NOT EXISTS subs (ch TEXT NOT NULL, sid TEXT NOT NULL, PRIMARY KEY (ch, sid))`,
   `CREATE TABLE IF NOT EXISTS pairs (code TEXT PRIMARY KEY, sid TEXT NOT NULL, exp REAL NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS pair_receipts (code TEXT PRIMARY KEY, creator TEXT NOT NULL, owner TEXT NOT NULL, room TEXT NOT NULL, exp REAL NOT NULL)`,
 ];
 
 function token24(): string {
@@ -630,18 +631,41 @@ export class Registry {
     return [creator !== null, creator, creator !== null && this.alive(creator)];
   }
 
-  /** Atomic consume (a code is claimable once). A dead creator matches nobody. */
-  pairClaim(code: string): string | null {
+  /**
+   * Atomic claim with a bounded receipt (mirrors the Python relay): only a
+   * live creator with a room consumes the allocation; the winning attempt
+   * (owner = its authenticated attempt identity) can replay its match,
+   * independent claims read "already-used", unknown/expired read "unknown".
+   * Returns [outcome, creator, room].
+   */
+  pairClaim(code: string, owner: string | null, allowed: boolean, ttl = 600): [string, string | null, string | null] {
+    const now = this.now();
+    const rec = this.sql.exec("SELECT creator, owner, room, exp FROM pair_receipts WHERE code = ?", code).toArray()[0];
+    if (rec && (rec.exp as number) > now) {
+      if (owner && owner === rec.owner) return ["replay", rec.creator as string, rec.room as string];
+      if (!allowed) return ["slow-down", null, null];
+      return ["already-used", null, null];
+    }
+    if (rec) this.sql.exec("DELETE FROM pair_receipts WHERE code = ?", code);
+    if (!allowed) return ["slow-down", null, null];
     const r = this.sql.exec("SELECT sid, exp FROM pairs WHERE code = ?", code).toArray()[0];
-    if (!r) return null;
-    this.sql.exec("DELETE FROM pairs WHERE code = ?", code);
-    if ((r.exp as number) <= this.now()) return null;
+    if (!r) return ["unknown", null, null];
+    if ((r.exp as number) <= now) {
+      this.sql.exec("DELETE FROM pairs WHERE code = ?", code);
+      return ["unknown", null, null];
+    }
     const creator = r.sid as string;
-    return this.alive(creator) ? creator : null;
+    const room = this.roomOf(creator);
+    if (!room || !this.alive(creator)) return ["sender-gone", null, null];
+    this.sql.exec("INSERT INTO pair_receipts (code, creator, owner, room, exp) VALUES (?, ?, ?, ?, ?)",
+      code, creator, owner || "", room, now + ttl);
+    this.sql.exec("DELETE FROM pairs WHERE code = ?", code);
+    return ["matched", creator, room];
   }
 
   sweepPairs() {
     this.sql.exec("DELETE FROM pairs WHERE exp <= ?", this.now());
+    this.sql.exec("DELETE FROM pair_receipts WHERE exp <= ?", this.now());
   }
 
   /** Counts for /__hub/stats (no ids). */

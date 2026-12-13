@@ -661,7 +661,7 @@ pub fn reach_result(name: &str, v: Option<&Value>, waited_secs: u64) -> (i32, St
 
 /// The link a code joins with (what Copy link copies and the QR holds).
 pub fn code_link(code: &str) -> String {
-    format!("https://tunlion.autumated.com/#code={code}")
+    format!("https://tunlion.net/j#{code}")
 }
 
 /// Why a join key was not made, in words, with the way forward (C4: a
@@ -1681,6 +1681,17 @@ pub fn rename_args(old: &str, new: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The copied link and the QR hold the join link: the code rides in the
+    /// fragment of the /j route, so it never reaches a server log, and the
+    /// phone's camera resolves it to the app (or the web join page).
+    #[test]
+    fn code_link_is_the_join_link_with_the_code_in_the_fragment() {
+        assert_eq!(
+            code_link("brave-otter-3141"),
+            "https://tunlion.net/j#brave-otter-3141"
+        );
+    }
 
     /// Another device's words are drawn only once control, bidi and
     /// zero-width characters are gone (the core's claimed_name rule).

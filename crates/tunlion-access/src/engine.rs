@@ -357,7 +357,7 @@ impl<'a> Engine<'a> {
         let ds: Vec<&Decl> =
             self.decls.iter().filter(|d| d.key == *c && signer_live(d) && self.removal_keeps(d)).collect();
         let by_phrase = |d: &Decl| d.signer.as_ref().is_none_or(|s| self.r3.contains(s));
-        let phrase: Vec<&Decl> = ds.iter().copied().filter(|d| by_phrase(*d)).collect();
+        let phrase: Vec<&Decl> = ds.iter().copied().filter(|d| by_phrase(d)).collect();
         let agree = |set: &[&Decl]| set.iter().all(|d| (d.rank, d.holder.as_ref()) == (set[0].rank, set[0].holder.as_ref()));
         if !phrase.is_empty() {
             return agree(phrase.as_slice()).then(|| Decided { rank: phrase[0].rank, holder: phrase[0].holder.clone(), admitters: None });
@@ -574,7 +574,7 @@ impl<'a> Engine<'a> {
             })
         };
         let (f1, rem1) = self.cuts_by(&s1);
-        let f1: BTreeSet<Id> = f1.into_iter().filter(|f| !unfrozen(*f)).map(|f| f.device.clone()).collect();
+        let f1: BTreeSet<Id> = f1.into_iter().filter(|f| !unfrozen(f)).map(|f| f.device.clone()).collect();
         let frozen: BTreeSet<Id> = f3.iter().chain(&f2).chain(&f1).cloned().collect();
         let removed: BTreeSet<Id> = rem3.iter().chain(&rem2).chain(&rem1).cloned().collect();
         self.cut = frozen.union(&removed).cloned().collect();
@@ -911,7 +911,7 @@ impl<'a> Engine<'a> {
 
     // --- grants ---
 
-    fn from_matches(&self, frm: &Grantee, s: &str) -> bool {
+    fn grantee_matches(&self, frm: &Grantee, s: &str) -> bool {
         match frm {
             Grantee::Device(d) => d == s,
             Grantee::Group(g) => self.groups(s).contains(g),
@@ -1097,7 +1097,7 @@ impl<'a> Engine<'a> {
         self.objs.iter().filter_map(move |o| match o {
             Object::Grant(g)
                 if self.verb_matches(&g.verb, ask, t)
-                    && self.from_matches(&g.from, s)
+                    && self.grantee_matches(&g.from, s)
                     && self.to_matches(&g.target, t, svc)
                     && self.signer_may(&g.signer, t)
                     && self.intro_held(g) =>
@@ -1348,7 +1348,7 @@ impl<'a> Engine<'a> {
         self.objs.iter().any(|o| match o {
             Object::Grant(g) => {
                 matches!(&g.verb, GrantVerb::Route(p) if p.len <= prefix.len && p.contains(prefix.addr))
-                    && self.from_matches(&g.from, s)
+                    && self.grantee_matches(&g.from, s)
                     && self.to_matches(&g.target, t, None)
                     && self.signer_may(&g.signer, t)
                     && self.intro_held(g)

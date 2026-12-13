@@ -61,6 +61,20 @@ import { UpgradeProber } from '../net/resilience/upgradeProber.js'
 
 const rlog = log.scope('rtc')
 
+// ICE candidate flush bounds: a candidate whose ufrag generation has been
+// retired by a newer remote description is pruned, and a permanently
+// failing candidate is dropped after a bounded number of attempts.
+const MAX_CANDIDATE_ATTEMPTS = 3
+function ufragOfSdp(sdp) {
+  const m = /a=ice-ufrag:(\S+)/.exec(sdp || '')
+  return m ? m[1] : null
+}
+function candidateUfrag(c) {
+  if (c?.usernameFragment) return c.usernameFragment
+  const m = /ufrag (\S+)/.exec(c?.candidate || '')
+  return m ? m[1] : null
+}
+
 // P4: bound the whole-file re-fetch so a genuinely-corrupt payload fails CLEANLY
 // instead of looping forever; the partial is kept, the transfer stays resumable.
 const MAX_VERIFY_FAILS = 2
@@ -443,6 +457,10 @@ export class PeerLink {
     this.pcTag = 1 + Math.floor(Math.random() * 2 ** 52)
     this._remotePc = null
     this._pendingCandidates = [] // candidates that arrived before the remote description
+    this._remoteUfrag = null // ufrag of the currently applied remote description
+    this._retiredUfrags = new Set() // ufrags rotated past by a newer remote description
+    this._candidateTries = new WeakMap() // candidate -> failed add attempts
+    this._flushChain = null // single-flight chain serializing candidate flushes
 
     this.transfers = new Map() // id -> transfer state (mirrored to the UI)
     this._outgoingFiles = new Map() // id -> { file, sid } streaming on THIS link
@@ -521,8 +539,18 @@ export class PeerLink {
     // Capture every ICE-level transition with the new state (the brief's #1).
     this.pc.oniceconnectionstatechange = () =>
       linkdiag.record('ice', { state: this.pc.iceConnectionState }, this._diagMeta())
-    this.pc.onicegatheringstatechange = () =>
+    this.pc.onicegatheringstatechange = () => {
       linkdiag.record('gather', { state: this.pc.iceGatheringState }, this._diagMeta())
+      // Feed the verdict the same gathering evidence the native registry
+      // gets: hold at Dialing through a restart instead of letting ack-age
+      // deadlines retire a transport that is still being rebuilt. Guarded
+      // so an older wasm without the binding degrades to prior behavior.
+      if (this.pc.iceGatheringState === 'gathering') {
+        this._heartbeatState?.transportRestarting?.()
+      } else if (this.pc.iceGatheringState === 'complete') {
+        this._heartbeatState?.transportReady?.(BigInt(Math.floor(performance.now())))
+      }
+    }
     this.pc.onsignalingstatechange = () =>
       linkdiag.record('signaling', { state: this.pc.signalingState }, this._diagMeta())
     this.pc.onicecandidate = (e) => {
@@ -644,38 +672,61 @@ export class PeerLink {
         this.onRotated()
         return
       }
+      const prevUfrag = this._remoteUfrag || ufragOfSdp(this.pc.remoteDescription?.sdp)
       await this.pc.setRemoteDescription(description) // polite peer rolls back implicitly on a glare
       if (origin.action === 'record') this._remotePc = data.pc
+      const newUfrag = ufragOfSdp(this.pc.remoteDescription?.sdp)
+      if (newUfrag) {
+        if (prevUfrag && newUfrag !== prevUfrag) (this._retiredUfrags ||= new Set()).add(prevUfrag)
+        this._remoteUfrag = newUfrag
+      }
       await this._flushCandidates()
       if (description.type === 'offer') {
         const answer = await this.pc.createAnswer() // explicit, for older Safari
         await this.pc.setLocalDescription(answer)
         this.sendSignal({ type: 'description', uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
       }
+      this._maybeStartKex()
     } else if (data.type === 'candidate') {
-      // Hold candidates until there's a remote description to attach them to.
-      if (!this.pc.remoteDescription) {
-        this._pendingCandidates.push(data.candidate)
-        return
-      }
-      try {
-        await this.pc.addIceCandidate(data.candidate)
-      } catch (err) {
-        if (!this._ignoreOffer) rlog.warn('addIceCandidate failed', this.id.slice(-6), err)
-      }
+      // Hold candidates until there's a remote description to attach them to,
+      // and flush through the same pending queue afterwards so a rejected
+      // add is retried on the next flush instead of being dropped.
+      this._pendingCandidates.push(data.candidate)
+      if (!this.pc.remoteDescription) return
+      await this._flushCandidates()
     }
   }
 
-  async _flushCandidates() {
+  _flushCandidates() {
+    const run = () => this._flushCandidatesNow()
+    this._flushChain = (this._flushChain || Promise.resolve()).then(run, run)
+    return this._flushChain
+  }
+
+  async _flushCandidatesNow() {
     const pending = this._pendingCandidates
     this._pendingCandidates = []
+    const failed = []
+    const retired = this._retiredUfrags || new Set()
     for (const c of pending) {
+      const uf = candidateUfrag(c)
+      if (uf && retired.has(uf)) continue // stale generation: prune instead of retrying forever
       try {
         await this.pc.addIceCandidate(c)
+        this._candidateTries?.delete(c)
       } catch (err) {
-        rlog.warn('queued candidate failed', this.id.slice(-6), err)
+        const tries = (this._candidateTries ||= new WeakMap())
+        const n = (tries.get(c) || 0) + 1
+        tries.set(c, n)
+        if (n >= MAX_CANDIDATE_ATTEMPTS) {
+          if (!this._ignoreOffer) rlog.warn('dropping candidate after repeated failures', this.id.slice(-6), err)
+          continue
+        }
+        if (!this._ignoreOffer) rlog.warn('queued candidate failed, keeping it pending', this.id.slice(-6), err)
+        failed.push(c)
       }
     }
+    if (failed.length) this._pendingCandidates = [...failed, ...this._pendingCandidates]
   }
 
   // Inspect the ICE stats to learn which path the connection actually took:
@@ -770,7 +821,7 @@ export class PeerLink {
     channel.binaryType = 'arraybuffer'
     channel.bufferedAmountLowThreshold = this.chunkSize
     channel.onopen = () => {
-      rlog.debug('channel open, starting the link key exchange', this.id.slice(-6), channel.label)
+      rlog.debug('channel open', this.id.slice(-6), channel.label)
       this._startKex(channel)
     }
     channel.onmessage = (e) => {
@@ -788,31 +839,44 @@ export class PeerLink {
       this._drainWaiters = []
       waiters.forEach((r) => r())
     }
+    if (channel.readyState === 'open') this._startKex(channel)
   }
 
   _startKex(channel) {
+    if (this._closed || this._kexDeadline || channel !== this._raw) return
     // The deadline runs from the channel opening, not from the module loading:
     // a module that never loads must not leave the link waiting forever.
-    clearTimeout(this._kexDeadline)
-    this._kexDeadline = setTimeout(
-      () => this._refuseLink(`the other device did not answer the ML-KEM-768 link key exchange within ${KEX_DEADLINE_MS / 1000}s`),
-      KEX_DEADLINE_MS,
-    )
+    this._kexDeadline = setTimeout(() => {
+      const reason = this._dtlsFingerprints()
+        ? `the other device did not answer the ML-KEM-768 link key exchange within ${KEX_DEADLINE_MS / 1000}s`
+        : 'could not connect: both DTLS fingerprints were not available before link setup ended'
+      this._refuseLink(reason, 'transport')
+    }, KEX_DEADLINE_MS)
+    this._maybeStartKex()
+  }
+
+  _maybeStartKex() {
+    const channel = this._raw
+    if (this._closed || !this._kexDeadline || this._kexStarting || channel?.readyState !== 'open') return
+    // Native SCTP can report open while the async SDP operation is still
+    // publishing the answer to JS. Neither event alone authorizes KEX.
+    if (this.pc.signalingState !== 'stable') return
+    const fps = this._dtlsFingerprints()
+    if (!fps) return
+    this._kexStarting = true
     this.loadKex().then(
       (api) => {
         if (this._closed || channel !== this._raw) {
           rlog.debug('link key exchange not started: link closed or channel replaced', this.id.slice(-6))
           return
         }
-        const fps = this._dtlsFingerprints()
-        if (!fps) return this._refuseLink('the channel opened before both DTLS fingerprints were known')
         try {
           this._kex = new ChannelKex({
             api,
             offerer: !this.polite, // the impolite side created the channel
             fps,
             send: (bytes) => channel.send(bytes),
-            onKeyed: (keys) => this._onKeyed(channel, keys),
+            onKeyed: (keys) => this._onKeyed(channel, keys, api.LinkHeartbeat),
             onRefused: (line) => this._refuseLink(line),
           })
           this._kex.start()
@@ -829,22 +893,56 @@ export class PeerLink {
     )
   }
 
-  _onKeyed(channel, keys) {
+  _onKeyed(channel, keys, LinkHeartbeat) {
     if (this._closed || channel !== this._raw) return
     if (this._keys) return this._refuseLink('the other device opened a second data channel on a connection that already has one')
     clearTimeout(this._kexDeadline)
     this._keys = keys
     this.channel = channel
-    if (typeof keys.sealHeartbeat === 'function' && typeof keys.openHeartbeat === 'function') {
-      this._heartbeat = new HeartbeatLane(keys, (nonce, receivedMs) => this.onHeartbeatAck?.(nonce, receivedMs), (frame) => this._sendHeartbeat(frame))
+    if (LinkHeartbeat && typeof keys.sealHeartbeat === 'function' && typeof keys.openHeartbeat === 'function') {
+      const state = new LinkHeartbeat(BigInt(Math.floor(performance.now())))
+      this._heartbeat = new HeartbeatLane(keys, (nonce, receivedMs) => {
+        state.acknowledge(nonce, BigInt(Math.floor(receivedMs)), BigInt(Math.floor(performance.now())))
+        rlog.debug('heartbeat ACK', this.id.slice(-6))
+      }, () => rlog.debug('heartbeat echo', this.id.slice(-6)), (frame) => this._sendHeartbeat(frame))
       // The capability is sent from noteProof(), not here: a temporary
       // link's host refuses any control outside its session vocabulary,
       // and at keyed time this link may yet become one.
+      this._heartbeatTimer = setInterval(() => {
+        const now = BigInt(Math.floor(performance.now()))
+        if (this._heartbeat.channel?.readyState === 'open') {
+          state.heartbeatSupported()
+          if (state.probeDue(now)) {
+            const [nonce] = crypto.getRandomValues(new BigUint64Array(1))
+            if (state.tryProbe(nonce, now)) this._heartbeat.send(0, nonce)
+          }
+        }
+        const redial = state.advance(!!this._verified, now)
+        const verdict = state.verdict()
+        if (verdict !== this._linkLiveness) {
+          rlog.debug('heartbeat state', this.id.slice(-6), verdict)
+          // The verdict is the status: up is ready, suspect is away
+          // (warn, not dead), down is failed, still proving connects.
+          // Unverified links can never verdict Up (no proof path exists
+          // for them), so keyed-and-open IS their ready; the verdict still
+          // drives away/failed from here (suspect/down arms above).
+          this.onStatus(
+            verdict === 'up' ? 'ready'
+            : verdict === 'suspect' ? 'away'
+            : verdict === 'down' ? 'failed'
+            : this._verified ? 'connecting' : 'ready',
+          )
+        }
+        this._linkLiveness = verdict
+        this._heartbeatRtt = state.rttMs()
+        if (redial) this.onHeartbeatSuspect?.()
+      }, 250)
+      this._heartbeatState = state
     }
     rlog.debug('link keyed', this.id.slice(-6))
     linkdiag.record('action', { what: 'keyed' }, this._diagMeta())
     clearTimeout(this._watchdog) // established, watchdog stands down (#8)
-    this.onStatus('ready')
+    if (!this._heartbeatState) this.onStatus('ready')
     this.onChannelOpen() // the hook re-offers any paused sends to this peer
     // C30 ph3: tell this peer our truth every ~10s, transfers we hold,
     // whether we verified them, whether our tab is hidden. One-sided
@@ -867,12 +965,12 @@ export class PeerLink {
 
   // The link key exchange refused this link: say why, then end it. Nothing was
   // sent on it but the exchange.
-  _refuseLink(line) {
+  _refuseLink(line, kind = 'protocol') {
     if (this._refusal || this._closed) return
     this._refusal = line
     rlog.error('link refused', this.id.slice(-6), line)
     linkdiag.record('action', { what: 'refused', reason: line }, this._diagMeta())
-    this.onRefused(line)
+    this.onRefused(line, kind)
     this.close()
   }
 
@@ -1103,12 +1201,12 @@ export class PeerLink {
         return
       case CTRL.BACK:
         this._awayUntil = 0
-        this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
+        if (!this._heartbeatState) this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
         return
       default:
         if (this._awayUntil) {
           this._awayUntil = 0 // any real traffic means they're back
-          this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
+          if (!this._heartbeatState) this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
         }
     }
     switch (msg.type) {
@@ -1477,7 +1575,10 @@ export class PeerLink {
   // created them). Returns whether the frame went out.
   _sendHeartbeat(frame) {
     try {
-      const channel = this._heartbeatChannel
+      // The lane's own channel, creator or polite-attached alike: the
+      // impolite creator's channel never passes through _setChannel, so
+      // _heartbeatChannel alone would drop every frame it sends.
+      const channel = this._heartbeat?.channel || this._heartbeatChannel
       if (channel) channel.send(this._keys.sealHeartbeat(frame))
       return !!channel
     } catch { return false }
@@ -1586,6 +1687,8 @@ export class PeerLink {
     this._kex?.cancel()
     clearTimeout(this._kexDeadline)
     this._heartbeat?.close()
+    clearInterval(this._heartbeatTimer)
+    this._heartbeatState?.free()
     try { (this.channel || this._raw)?.close() } catch {}
     try { this.pc.close() } catch {}
   }

@@ -822,10 +822,10 @@ mod tests {
         let owner = filament_id::UserKey::generate(&crate::recv::store::DeviceStore::open(dir.path()).keystore()).unwrap();
         let other = filament_id::UserKey::generate(&crate::recv::store::DeviceStore::open(other_dir.path()).keystore()).unwrap();
         let mint = |signer: &filament_id::UserKey| {
-            filament_cap::ephemeral::Invitation::mint(
-                signer.keypair(), [9u8; 32], vec!["transfer".into()], NOW + 3600, 600,
-                filament_cap::ephemeral::Reuse::Once, false, "alpha".into(), Vec::new(),
-            )
+            filament_cap::ephemeral::Invitation::mint(filament_cap::ephemeral::MintParams {
+                owner_uk: signer.keypair(), enroll_private_key: [9u8; 32], caps: vec!["transfer".into()], expires: NOW + 3600, max_offline: 600,
+                reuse: filament_cap::ephemeral::Reuse::Once, ephemeral: false, owner_name: "alpha".into(), routes: Vec::new(),
+            })
             .unwrap()
         };
         let owner_dev = [2u8; 32];

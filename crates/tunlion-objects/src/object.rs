@@ -107,6 +107,10 @@ impl Prefix {
     pub fn len(&self) -> u8 {
         self.len
     }
+    /// Whether this is a zero-length (/0) prefix.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 /// What a grant allows. A route grant carries its prefix.

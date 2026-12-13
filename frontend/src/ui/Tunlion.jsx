@@ -488,7 +488,7 @@ function CodeBox({ state, onPairWithCode, onReceiveWithCode, initialCode, openEn
 // The minted code, shown big while it waits to be claimed.
 function CodeCard({ code, onDone, T, narrow, toast }) {
   const lower = String(code || '').toLowerCase()
-  const link = (typeof window !== 'undefined' ? window.location.origin : 'https://tunlion.autumated.com') + '/#' + lower
+  const link = (typeof window !== 'undefined' ? window.location.origin : 'https://tunlion.net') + '/j#' + lower
   const copy = (text, msg) => {
     try {
       navigator.clipboard.writeText(text).then(() => toast(msg), () => toast('Copy did not work here. Select the code and copy it.'))
@@ -502,7 +502,7 @@ function CodeCard({ code, onDone, T, narrow, toast }) {
       </div>
       <span data-testid="room-code" style={{ font: '600 ' + (narrow ? 22 : 28) + 'px ' + FONT_MONO, letterSpacing: '.02em', wordBreak: 'break-all', userSelect: 'all' }}>{lower}</span>
       <span style={{ fontSize: 13.5, color: T.sub, lineHeight: 1.45 }}>
-        Say it aloud or send the link. They enter it on tunlion.autumated.com, then you can swap files. The code works once.
+        Say it aloud or send the link. They open it, then you can swap files. The code works once.
       </span>
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
         <Btn small T={T} narrow={narrow} onClick={() => copy(lower, 'Code copied')}>Copy code</Btn>

@@ -84,6 +84,15 @@ function measureReady({ honorHint, delayMs }) {
         sendSignal: (data) => route('browser', data),
         onStatus: () => {},
       })
+      // The fake CLI is the heartbeat channel creator: its answers go out
+      // on the lane's own channel (PeerLink._sendHeartbeat only knows the
+      // channel the polite side attached).
+      const cliLink = cli
+      cli._sendHeartbeat = (frame) => {
+        const ch = cliLink._heartbeat?.channel
+        if (!ch || ch.readyState !== 'open') return false
+        try { ch.send(cliLink._keys.sealHeartbeat(frame)); return true } catch { return false }
+      }
       while (toCli.length) cli.enqueueSignal(toCli.shift())
     }
 
@@ -109,6 +118,10 @@ function measureReady({ honorHint, delayMs }) {
       },
       // A refused link never reports ready: say why instead of timing out.
       onRefused: (line) => finish({ error: `browser link refused: ${line}` }),
+      // Cutover ready semantics: Up needs a verified proof (noteProof) and
+      // a heartbeat ACK. Simulate the hook's proof-ok once keyed; the fake
+      // CLI above answers probes on the heartbeat lane it creates.
+      onChannelOpen: () => { try { browser.noteProof() } catch (e) {} },
     })
     while (toBrowser.length) browser.enqueueSignal(toBrowser.shift())
 

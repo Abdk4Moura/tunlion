@@ -71,7 +71,7 @@ pub enum Outcome {
     Refused(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct PeerState {
     /// OUR challenge nonce for this link, for transports with no RFC-5705
     /// exporter. Per peer: a nonce is only meaningful against the link it was
@@ -87,12 +87,6 @@ struct PeerState {
     rechallenged: bool,
     /// When this peer stops holding the target slot if it has not proved itself.
     deadline: Option<Instant>,
-}
-
-impl Default for PeerState {
-    fn default() -> Self {
-        Self { bind_ours: None, proved: None, wrong: false, rechallenged: false, deadline: None }
-    }
 }
 
 /// Per-process fleet handshake state, keyed by peer id.

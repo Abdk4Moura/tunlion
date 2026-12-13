@@ -1,5 +1,5 @@
 use super::direct::DirectReadyCheck;
-use super::{Conn, DirectAdoption, DirectAuth, Link, MAX_ATTEMPTS, PendingSource, Presence};
+use super::{Conn, DirectAdoption, DirectAuth, DropReason, Link, MAX_ATTEMPTS, PendingSource, Presence};
 use crate::host::Tone;
 use crate::limits::{STALL_MAX_REPAIRS, VERIFY_PROBE_SID};
 use crate::resilience;
@@ -173,6 +173,11 @@ pub struct UpgradeProbe {
     /// the standby's `idle_ms()` floor observed so far in the verify window, used
     /// to require SUSTAINED progress (it must keep moving, not just connect).
     pub verify_last_idle: u64,
+    /// successful verify beats accumulated in the current window; the
+    /// cutover requires MIN_VERIFY_BEATS sustained samples, not elapsed
+    /// time alone (elapsed races loop cadence and upgrades a standby that
+    /// dies after its first few KB before the freeze is ever sampled).
+    pub verify_beats: u32,
     /// Authorization token of the current standby, captured at readiness.
     pub token: Option<net::AttemptId>,
     /// Immutable authorization snapshot copied from the probe's DirectPending.
@@ -183,6 +188,26 @@ pub struct UpgradeProbe {
     /// This end committed only to answer the peer's probe (UPGRADE-JOIN);
     /// a failed probe un-commits it (`mark_probe_failed`).
     pub joined: bool,
+    /// The pre-upgrade relay transport+peer, held alive while the adopted
+    /// direct link proves itself (authenticated identity + verdict Up). The relay
+    /// is released only once the switch is announced on that proof; if the
+    /// direct dies first, these fields restore the relay link as it was.
+    pub retiring: Option<RetiringLink>,
+}
+
+/// The relay link as it was before the direct adoption, kept so the switch
+/// can complete (release) or roll back (restore) on the proven edge.
+pub struct RetiringLink {
+    pub transport: Option<Arc<dyn Transport>>,
+    pub peer: Option<Arc<net::Peer>>,
+    pub direct: bool,
+    pub direct_route: String,
+    pub transport_id: u64,
+    pub generation: u32,
+    pub source: net::SourceId,
+    pub attempt: Option<net::AttemptId>,
+    pub identity_binding: filament_cap::capability::BindingStrength,
+    pub identity_state: filament_cap::capability::IdentityState,
 }
 
 impl UpgradeProbe {
@@ -194,10 +219,12 @@ impl UpgradeProbe {
             standby_route: "direct-quic",
             verify_started: None,
             verify_last_idle: u64::MAX,
+            verify_beats: 0,
             token: None,
             auth: None,
             deferred: false,
             joined: false,
+            retiring: None,
         }
     }
 }
@@ -237,6 +264,40 @@ pub fn upgrade_principal(
     match carried {
         Some((trusted, kind)) => (*trusted, kind.clone()),
         None => (true, PrincipalKind::OwnerDevice),
+    }
+}
+
+/// The serving link's identity facts, carried onto the upgrade's rebuilt
+/// link. The standby was dialed with the pair secret for this pid and passed
+/// `check_direct_ready` validation, so it is the same authenticated peer the
+/// relay link resolved; resetting identity to Pending/None (the old adopt)
+/// made `peer_device_key` read `None` on the new link, and the receiver's
+/// daemon gate then declined the sender's resume re-offer with NOCHAIN
+/// before identity re-resolved on the new transport, abandoning the file
+/// mid-upgrade. The binding is downgraded to Inferred: a Proven proof was
+/// made over the OLD transport's fingerprints and must not read as proven
+/// possession on the new one; the key itself is the same peer's either way.
+#[derive(Clone, Copy)]
+pub(super) struct CarriedIdentity {
+    device_pub: Option<[u8; 32]>,
+    announced_pub: Option<[u8; 32]>,
+    state: IdentityState,
+    binding: BindingStrength,
+    cert_expires: Option<u64>,
+}
+
+impl CarriedIdentity {
+    fn from_link(link: &Link) -> Self {
+        Self {
+            device_pub: link.identity_device_pub,
+            announced_pub: link.announced_device_pub,
+            state: link.identity_state,
+            binding: match link.identity_binding {
+                BindingStrength::Proven => BindingStrength::Inferred,
+                other => other,
+            },
+            cert_expires: link.identity_cert_expires,
+        }
     }
 }
 
@@ -674,7 +735,7 @@ impl Conn {
             let known = l.expected_secret.clone();
             let info = l.info.clone();
             let was_active = self.is_active(pid);
-            self.drop_link(pid); // tears down the wedged transport (frees the port)
+            self.retire_link(pid, DropReason::StallTeardown); // gate-refused while verdict Up: candidate then builds alongside
             if let Some((name, secret)) = known {
                 self.start_direct(pid, &name, &secret).await;
                 if was_active {
@@ -690,7 +751,7 @@ impl Conn {
                 if was_active {
                     self.note_active(pid);
                 }
-                if let Err(e) = self.establish_as(info, None).await {
+                if let Err(e) = self.establish_as(info, Some(false)).await {
                     self.log.debug(&format!("  WebRTC fallback for {pid} failed: {e}"));
                 }
             }
@@ -729,12 +790,15 @@ impl Conn {
         let info = l.info.clone();
         let known = l.expected_secret.clone();
         let was_active = self.is_active(pid);
-        // Tear down the wedged (direct) transport, then re-establish over WebRTC
-        // relay-only. We deliberately do NOT re-arm the direct-QUIC dial here even
-        // if a secret is known: direct is what just failed, and relay is a WebRTC
-        // path, so we go straight to `establish` (relay-only ICE). The metadata is
-        // captured AFTER the drop: drop_link cancels a build and clears it.
-        self.drop_link(pid);
+        // Retire the wedged incumbent through the manager gate, then
+        // re-establish over WebRTC relay-only. StallTeardown is not immediate
+        // any more: against a verdict-Up link the retire is refused and the
+        // relay builds alongside as a candidate, switching only when it
+        // installs proven. We deliberately do NOT re-arm the direct-QUIC dial
+        // here even if a secret is known: direct is what just failed, and
+        // relay is a WebRTC path, so we go straight to `establish`
+        // (relay-only ICE).
+        self.retire_link(pid, DropReason::StallTeardown);
         if let Some((name, secret)) = &known {
             self.note_binding(pid, (name.clone(), secret.clone()));
         }
@@ -748,7 +812,7 @@ impl Conn {
         // Carry the proven identity into the fresh relay link so the post-channel
         // pair-proof still binds to the same device (set after establish creates
         // the Link below).
-        if let Err(e) = self.establish_as(info, None).await {
+        if let Err(e) = self.establish_as(info, Some(false)).await {
             self.log.debug(&format!("  relay-only re-establish for {pid} failed: {e}"));
         }
         // Honest, loud: the user must know this session is now on a relay.
@@ -820,6 +884,7 @@ impl Conn {
         up.standby = None;
         up.verify_started = None;
         up.verify_last_idle = u64::MAX;
+        up.verify_beats = 0;
         // Backoff: first failure → first_ms; then double toward steady_ms (cap).
         let first = net::upgrade_first_ms();
         let steady = net::upgrade_steady_ms();
@@ -839,6 +904,20 @@ impl Conn {
         // Before the prober's own gates: a cooldown commitment must end even
         // in a session where the prober cannot run.
         self.lift_expired_flap_commitments();
+        // Adopted-but-unannounced upgrades complete or roll back on the
+        // proven edge here, ahead of every prober gate: the relay is held
+        // in the probe and must be released or restored regardless of
+        // whether further probing is enabled.
+        let pending_switches: Vec<String> = self
+            .resil
+            .upgrade_probe
+            .iter()
+            .filter(|(_, u)| u.retiring.is_some())
+            .map(|(p, _)| p.clone())
+            .collect();
+        for pid in pending_switches {
+            self.finish_upgrade_switch(&pid).await;
+        }
         if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
             return;
         }
@@ -883,6 +962,9 @@ impl Conn {
             }
             if !self.links.contains_key(&pid) {
                 continue; // the relay link is still being built
+            }
+            if self.resil.upgrade_probe.get(&pid).is_some_and(|u| u.retiring.is_some()) {
+                continue; // switch adopted, awaiting the proven edge (finish_upgrade_switch ran above)
             }
             // VERIFYING: a standby connected, judge it before scheduling anything.
             let verifying = self
@@ -1005,12 +1087,25 @@ impl Conn {
         let Some(up) = self.resil.upgrade_probe.get_mut(pid) else {
             return;
         };
-        use crate::link_manager::{VerifyAction, decide_upgrade_verify};
+        use crate::link_manager::{VerifyAction, decide_upgrade_verify, MIN_VERIFY_BEATS};
         let elapsed_ms = up.verify_started.map(|t| t.elapsed().as_millis() as u64);
-        match decide_upgrade_verify(elapsed_ms, beat_ok, idle, verify_idle_ms, verify_ms) {
+        if beat_ok && elapsed_ms.is_some() {
+            up.verify_beats = up.verify_beats.saturating_add(1);
+        }
+        let beats_ok = up.verify_beats;
+        match decide_upgrade_verify(
+            elapsed_ms,
+            beat_ok,
+            idle,
+            verify_idle_ms,
+            verify_ms,
+            beats_ok,
+            MIN_VERIFY_BEATS,
+        ) {
             VerifyAction::StartWindow => {
                 up.verify_started = Some(Instant::now());
                 up.verify_last_idle = idle;
+                up.verify_beats = u32::from(beat_ok);
                 self.log.debug(&format!(
                     "tunlion: UPGRADE-VERIFY peer={pid}: direct standby connected, \
                      it must hold {verify_ms} ms before the cutover"
@@ -1037,8 +1132,15 @@ impl Conn {
         }
         up.verify_last_idle = up.verify_last_idle.min(idle);
         // Sustained: moved data continuously for the whole verify window → upgrade.
-        if decide_upgrade_verify(elapsed_ms, beat_ok, idle, verify_idle_ms, verify_ms)
-            == VerifyAction::Upgrade
+        if decide_upgrade_verify(
+            elapsed_ms,
+            beat_ok,
+            idle,
+            verify_idle_ms,
+            verify_ms,
+            beats_ok,
+            MIN_VERIFY_BEATS,
+        ) == VerifyAction::Upgrade
         {
             let t = standby;
             let route = self
@@ -1058,6 +1160,25 @@ impl Conn {
     /// link/transport is dropped), and re-offer any unfinished transfers
     /// (resume:true) on the new direct path. Honest + loud, mirroring the relay
     /// banner: the user is told they're back on a direct path.
+/// Release a held relay transport+peer after the switch was acknowledged:
+/// mark the peer closed and close both after the usual drop grace, so
+/// frames already queued on the relay are read, never discarded mid-flight.
+fn release_retiring(retiring: RetiringLink) {
+    if let Some(p) = retiring.peer {
+        p.mark_closed();
+        tokio::spawn(async move {
+            tokio::time::sleep(crate::conn::DROP_CLOSE_GRACE).await;
+            p.close().await;
+        });
+    }
+    if let Some(t) = retiring.transport {
+        tokio::spawn(async move {
+            tokio::time::sleep(crate::conn::DROP_CLOSE_GRACE).await;
+            t.force_close();
+        });
+    }
+}
+
     pub(super) async fn perform_upgrade(&mut self, pid: &str, t: Arc<dyn Transport>, route: &'static str) {
         let was_active = self.is_active(pid);
         let known = self.links.get(pid).and_then(|l| l.expected_secret.clone());
@@ -1113,26 +1234,47 @@ impl Conn {
             t.force_close();
             return;
         }
-        // Clear the relay commitment FIRST so the new direct link isn't treated as
-        // a known-bad path and so a future stall can escalate cleanly again.
-        self.resil.relay_committed.remove(pid);
+        // The relay commitment clears only at RELEASE (the proven edge in
+        // finish_upgrade_switch): until then this session is still relay's,
+        // and the commitment is what keeps the tick loop from treating the
+        // adopted link as already switched. The flap commitment and
+        // relay-only gate clear now so the adopted direct path is not
+        // treated as a known-bad path and a future stall escalates cleanly.
         self.resil.flap_committed.remove(pid);
         self.relay_only = false;
-        self.resil.upgrade_probe.remove(pid);
         // Transfer the matching producer; never raw-remove another pending.
         let _ = self.take_pending_for_adoption(pid, expected_attempt);
-        // Swap the verified direct transport into the link, dropping the relay
-        // link/transport (drop_link tears down the WebRTC peer). adopt the new
-        // transport via the same direct-link shape adopt_direct builds, but reusing
-        // the existing identity so the session is preserved across the swap.
-        // Same pid, same far-end process: what it said it is (its daemon
-        // caps) and its install uid stay true across the swap. Captured
-        // BEFORE the drop: `adopt_direct_transport` reads `peer_daemon` off
-        // the link it is replacing, which `drop_link` has already removed, so
-        // an upgraded daemon link used to come back as a command link (no
-        // warm placement, no warm-hold hold, no flap accounting, #892).
+        // Swap the verified direct transport into the link WITHOUT tearing
+        // down the relay yet: the relay transport+peer are taken out of the
+        // link and held in the probe until the direct link proves itself
+        // (authenticated identity + verdict Up, see finish_upgrade_switch). Only
+        // then is the switch announced (ChannelReady re-offer) and the relay
+        // released; if the direct dies first, the tick restores this
+        // snapshot and the session stays on relay. Same pid, same far-end
+        // process: what it said it is (its daemon caps) and its install uid
+        // stay true across the swap. Captured BEFORE the take:
+        // `adopt_direct_transport` reads `peer_daemon` off the link it is
+        // replacing, which `drop_link` used to remove first, so an upgraded
+        // daemon link used to come back as a command link (no warm
+        // placement, no warm-hold hold, no flap accounting, #892).
         let carried_far_end = self.links.get(pid).map(|l| (l.peer_daemon, l.uid.clone()));
-        self.drop_link(pid);
+        // Same reason, identity edition: capture BEFORE the take destroys the
+        // serving link's fields, or the adopted link is born Pending/None and
+        // every gate keyed on `peer_device_key` refuses this peer until
+        // identity re-resolves on the new transport.
+        let carried_identity = self.links.get(pid).map(CarriedIdentity::from_link);
+        let retiring = self.links.get_mut(pid).map(|l| RetiringLink {
+            transport: l.transport.take(),
+            peer: l.peer.take(),
+            direct: l.direct,
+            direct_route: l.direct_route.clone(),
+            transport_id: l.transport_id,
+            generation: l.generation,
+            source: l.source,
+            attempt: l.attempt,
+            identity_binding: l.identity_binding,
+            identity_state: l.identity_state,
+        });
         let adopted = self.adopt_direct_transport(
             pid,
             t.clone(),
@@ -1141,12 +1283,30 @@ impl Conn {
             known,
             carried,
             auth,
+            carried_identity,
         );
         let tkey = match adopted {
             DirectAdoption::Adopted { tkey, .. } => tkey,
-            DirectAdoption::Duplicate => return,
-            DirectAdoption::Rejected => return,
+            DirectAdoption::Duplicate | DirectAdoption::Rejected => {
+                if let (Some(ret), Some(l)) = (retiring, self.links.get_mut(pid)) {
+                    l.transport = ret.transport;
+                    l.peer = ret.peer;
+                    l.direct = ret.direct;
+                    l.direct_route = ret.direct_route;
+                    l.transport_id = ret.transport_id;
+                    l.generation = ret.generation;
+                    l.source = ret.source;
+                    l.attempt = ret.attempt;
+                    l.identity_binding = ret.identity_binding;
+                    l.identity_state = ret.identity_state;
+                }
+                return;
+            }
         };
+        if let Some(up) = self.resil.upgrade_probe.get_mut(pid) {
+            up.standby = None;
+            up.retiring = retiring;
+        }
         if let (Some((daemon, uid)), Some(l)) = (carried_far_end, self.links.get_mut(pid)) {
             l.peer_daemon |= daemon;
             if l.uid.is_none() {
@@ -1159,14 +1319,92 @@ impl Conn {
         if was_active {
             self.active = Some(pid.to_string());
         }
-        // CRITICAL, P5's value-prop line: relay released, back on a direct path.
+        // ChannelReady NOW, as before: the loop's ready handling is what
+        // drives identity proof on the adopted link, and the send loop
+        // already gates any re-offer on that proof (proven_send by epoch).
+        // What changes is only the relay's lifetime: it stays held in the
+        // probe until the proven edge (finish_upgrade_switch), never torn
+        // down at adoption with unacked data in flight.
+        self.log.debug(&format!(
+            "tunlion: UPGRADE-ADOPTED peer={pid}: direct standby adopted, relay held until proven edge"
+        ));
+        let _ = self.tx.send(Ev::sourced_channel_ready(pid.to_string(), t));
+    }
+
+    /// Complete or roll back an adopted upgrade whose direct link has not
+    /// yet been announced. Runs on the prober tick before any probe gates:
+    ///   - direct dead before proving: restore the relay snapshot into the
+    ///     link, re-emit ChannelReady on it, back off (`mark_probe_failed`);
+    ///   - authenticated identity present and verdict Up: announce the switch
+    ///     (ChannelReady drives the resume re-offer at the receiver-acked
+    ///     offset), then release the relay;
+    ///   - otherwise keep waiting (no timer anywhere in this path).
+    async fn finish_upgrade_switch(&mut self, pid: &str) {
+        let Some(retiring) = self
+            .resil
+            .upgrade_probe
+            .get_mut(pid)
+            .and_then(|up| up.retiring.take())
+        else {
+            return;
+        };
+        let Some(link) = self.links.get(pid) else {
+            Self::release_retiring(retiring);
+            self.resil.upgrade_probe.remove(pid);
+            return;
+        };
+        let direct_t = link.transport.clone();
+        let direct_dead = direct_t
+            .as_ref()
+            .is_none_or(|t| t.is_dead() || !t.is_alive());
+        if direct_dead {
+            if let Some(l) = self.links.get_mut(pid) {
+                l.transport = retiring.transport.clone();
+                l.peer = retiring.peer.clone();
+                l.direct = retiring.direct;
+                l.direct_route = retiring.direct_route.clone();
+                l.transport_id = retiring.transport_id;
+                l.generation = retiring.generation;
+                l.source = retiring.source;
+                l.attempt = retiring.attempt;
+                l.identity_binding = retiring.identity_binding;
+                l.identity_state = retiring.identity_state;
+            }
+            if let Some(t) = &retiring.transport {
+                let _ = self.tx.send(Ev::sourced_channel_ready(pid.to_string(), t.clone()));
+            }
+            self.mark_probe_failed(pid);
+            return;
+        }
+        // The release edge is the adopted link's authenticated identity plus
+        // verdict Up, NOT `BindingStrength::Proven`: the carry downgrades the
+        // relay link's proof to Inferred by design (the proof was made over
+        // the old transport), and record resolution at adopt is likewise
+        // Inferred. Requiring Proven here would never fire on a real upgrade,
+        // leaving the relay held forever. `authenticated_device_key` is the
+        // one rule every gate reads (proven here, or inferred from the pair
+        // record on this pair-trusted transport), and verdict Up additionally
+        // requires fresh heartbeat ACKs on the new transport.
+        let identity_present = self.authenticated_device_key(pid).is_some();
+        let up = matches!(
+            self.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        );
+        if !(identity_present && up) {
+            if let Some(u) = self.resil.upgrade_probe.get_mut(pid) {
+                u.retiring = Some(retiring);
+            }
+            return;
+        }
+        let route = link.direct_route.clone();
+        let _ = direct_t;
+        self.resil.relay_committed.remove(pid);
+        Self::release_retiring(retiring);
         self.log.critical(&self.log.paint(
             Tone::Ok,
             &format!("  upgraded back to a direct path (route: {route}), relay released"),
         ));
-        // Re-offer unfinished transfers on the new direct transport (resume:true);
-        // the ChannelReady re-emit drives the same path for the send loop.
-        let _ = self.tx.send(Ev::sourced_channel_ready(pid.to_string(), t));
+        self.resil.upgrade_probe.remove(pid);
     }
 
     /// P5 (GAP-6): build the post-upgrade DIRECT link from a verified standby
@@ -1187,6 +1425,10 @@ impl Conn {
         carried: Option<(bool, PrincipalKind)>,
         // Immutable authorization captured before the probe was consumed.
         auth: Option<DirectAuth>,
+        // The serving link's identity facts (see `CarriedIdentity`): `None`
+        // keeps the fresh Pending/None birth, for callers with no serving
+        // link to carry from.
+        carried_identity: Option<CarriedIdentity>,
     ) -> DirectAdoption {
         let attempt = expected_attempt;
         let tkey = auth.as_ref().and_then(DirectAuth::transport_key);
@@ -1214,9 +1456,7 @@ impl Conn {
         let uid = info["uid"].as_str().map(|s| s.to_string());
         self.next_gen += 1;
         let generation = self.next_gen;
-        self.links.insert(
-            pid.to_string(),
-            Link {
+        let mut link = Link {
                 peer: None,
                 info,
                 name,
@@ -1238,19 +1478,58 @@ impl Conn {
                 established_at: Some(Instant::now()),
                 // Same pid, same far-end process: what it said it is stays true.
                 peer_daemon: self.links.get(pid).is_some_and(|l| l.peer_daemon),
-                identity_device_pub: None,
-                announced_device_pub: None,
+                identity_device_pub: carried_identity.as_ref().and_then(|c| c.device_pub),
+                announced_device_pub: carried_identity.as_ref().and_then(|c| c.announced_pub),
                 transport_id: crate::conn::next_transport_id(),
                 pair_proof_answered_epoch: None,
                 identity_user_pub: None,
-                identity_binding: BindingStrength::None,
-                identity_state: IdentityState::Pending,
-                identity_cert_expires: None,
+                identity_binding: carried_identity
+                    .as_ref()
+                    .map(|c| c.binding)
+                    .unwrap_or(BindingStrength::None),
+                identity_state: carried_identity
+                    .as_ref()
+                    .map(|c| c.state)
+                    .unwrap_or(IdentityState::Pending),
+                identity_cert_expires: carried_identity.as_ref().and_then(|c| c.cert_expires),
                 identity_proven_fps: None,
                 principal_kind: upgrade_principal(&carried).1,
                 host: self.host.clone(),
-            },
-        );
+            };
+        // Resolve identity from the pair record NOW, at adopt time, when the
+        // carry brought none (a serving relay link that never completed its
+        // identity exchange stands Pending/None). Every other adoption path
+        // resolves in its ChannelReady handler; doing it there loses the
+        // race against frames already arriving on the new transport (the
+        // sender's resume re-offer is dequeued before this link's
+        // ChannelReady, reads `peer_device_key == None`, and the daemon gate
+        // declines it NOCHAIN). The adopted link's verified_name is the
+        // pair-secret-authenticated name for this pid (the standby passed
+        // `check_direct_ready` above), which is exactly the name record
+        // resolution keys on; the result is Inferred, never Proven.
+        // Resolution also reads the record's principal; re-apply the upgrade
+        // carry afterwards, which is the authority for principal/trusted on
+        // this swap (the same rule the literal above applies).
+        if link.identity_device_pub.is_none() && link.identity_state == IdentityState::Pending {
+            crate::identity::resolve_peer_identity(&mut link);
+            let (_trusted, principal_kind) = upgrade_principal(&carried);
+            link.principal_kind = principal_kind;
+        }
+        // A resolved device key on this link (carried from the serving link
+        // or just resolved from the record) makes the link pair-trusted: the
+        // standby was dialed with this pid's pair secret and passed
+        // `check_direct_ready` validation, which is exactly the condition a
+        // fresh direct link to the same device is born trusted under. The
+        // serving relay link stands `trusted=false` (its identity rides
+        // cert/proof), and `peer_device_key`'s inferred path requires the
+        // trust flag, so without this the resolved key still reads `None`
+        // and the daemon gate declines the resume offer NOCHAIN. Principal
+        // kind stays the carried one either way: trust here names the
+        // pair-secret authentication of THIS transport, not owner standing.
+        if link.identity_device_pub.is_some() && link.identity_state == IdentityState::Resolved {
+            link.trusted = true;
+        }
+        self.links.insert(pid.to_string(), link);
         self.flush_pending_source(source);
         self.discard_held(pid, "the direct path was adopted");
         DirectAdoption::Adopted { attempt, tkey }
@@ -1413,6 +1692,7 @@ impl Conn {
         up.standby_route = route;
         up.verify_started = None; // judge_upgrade_standby stamps it on first look
         up.verify_last_idle = u64::MAX;
+        up.verify_beats = 0;
         // DEBUG, resilience internal (upgrade verify window opening).
         self.log.debug(&self.log.paint(
             Tone::Dim,

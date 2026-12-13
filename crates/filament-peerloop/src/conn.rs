@@ -45,6 +45,7 @@
 mod builds;
 mod digest;
 mod direct;
+mod heartbeat;
 mod promote;
 mod source_routing;
 mod stall;
@@ -181,7 +182,7 @@ const REFUSAL_ACK_BUDGET: Duration = DROP_CLOSE_GRACE;
 /// Close what a dropped link owned. Never awaited in the event loop (F8):
 /// the WebRTC peer is marked and closed on a task, the direct transports after
 /// a short grace.
-fn close_dropped_link(old: Link) {
+pub(super) fn close_dropped_link(old: Link) {
     // Never await close in the event loop (F8): mark + spawn.
     if let Some(p) = old.peer.clone() {
         p.mark_closed();
@@ -882,6 +883,51 @@ impl WarmSettings {
 pub use crate::link_manager::{WarmDecision, WarmLinkView, WarmRosterView, warm_decide};
 
 
+/// Why a link is being dropped. Closed set: every `drop_link` caller
+/// names its reason, and the verdict gate in `drop_link` refuses the
+/// non-immediate ones against a link held Up. A source scan pins the set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropReason {
+    /// Admission refused, duplicate, or unverified-link eviction.
+    Refused,
+    /// Owner cut-off, revocation, or membership end.
+    OwnerCut,
+    /// The manager verdict is Down (closed or heartbeat-silent link).
+    VerdictDown,
+    /// A proven replacement takes over; the incumbent retires after it.
+    ReplacementProven,
+    /// A build/rebuild replaces a non-Up incumbent.
+    Replaced,
+    /// The stuck-attempt ladder ended (exhausted, departed, no offer).
+    StuckLadder,
+    /// A stream or control path wedged on a non-Up link.
+    WedgedLink,
+    /// The stall watchdog proved the data path wedged; teardown frees it.
+    StallTeardown,
+    /// Signaling departure: peer-left, digest absence, peer-initiated move.
+    PeerGone,
+    /// Test-hooks premature-close repro only. Absent from release builds.
+    #[cfg(any(test, feature = "test-hooks"))]
+    TestRepro,
+}
+
+impl DropReason {
+    /// Reasons that may drop even a heartbeat-live link, immediately. The
+    /// set is closed at exactly three: a security refusal, an owner cut, and
+    /// a proven replacement. Everything else (stall teardown included) needs
+    /// the verdict below Up, so a wedged-but-heartbeat-live link is replaced
+    /// by a candidate built alongside, never torn down on ladder judgement.
+    pub fn immediate(self) -> bool {
+        let base = matches!(
+            self,
+            DropReason::Refused | DropReason::OwnerCut | DropReason::ReplacementProven
+        );
+        #[cfg(any(test, feature = "test-hooks"))]
+        let base = base || matches!(self, DropReason::TestRepro);
+        base
+    }
+}
+
 pub struct Conn {
     pub transport_context: filament_transport::TransportContext,
     pub server: String,
@@ -892,6 +938,7 @@ pub struct Conn {
     pub relay_only: bool,
     pub to_filter: Option<String>,
     pub links: SimHashMap<String, Link>,
+    heartbeat: crate::link_manager::liveness::Registry,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1379,12 +1426,22 @@ fn with_link_observations<R>(
             identity_known: l.trusted || l.identity_binding == BindingStrength::Proven,
             lan_device_name: lan_device_name.as_deref(),
             has_transport: l.transport.is_some(),
-            alive: l
-                .transport
-                .as_ref()
-                .is_some_and(|t| t.is_alive() && !t.is_dead()),
+            // Placement reads the manager verdict: Up only. An Up link's
+            // last ACK is younger than the suspect bound, inside the
+            // relay stale window, so its observed idle is 0.
+            alive: matches!(
+                conn.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            ),
             direct: l.direct,
-            idle_ms: l.transport.as_ref().map_or(u64::MAX, |t| t.idle_ms()),
+            idle_ms: if matches!(
+                conn.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            ) {
+                0
+            } else {
+                l.transport.as_ref().map_or(u64::MAX, |t| t.idle_ms())
+            },
             age_ms: l.established_at.map(|t| t.elapsed().as_millis() as u64),
             peer_daemon: l.peer_daemon,
             device_key: crate::access_gate::peer_device_key(l),
@@ -1429,6 +1486,7 @@ impl Conn {
             relay_only,
             to_filter,
             links: SimHashMap::default(),
+            heartbeat: crate::link_manager::liveness::Registry::default(),
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,
@@ -1958,7 +2016,7 @@ impl Conn {
                 .links
                 .get(&old_sid)
                 .and_then(|l| l.expected_secret.clone());
-            self.drop_link(&old_sid);
+            self.drop_link(&old_sid, DropReason::Replaced);
             if let Some((name, secret)) = &secret {
                 self.note_binding(&peer_id, (name.clone(), secret.clone()));
             }
@@ -2048,7 +2106,7 @@ impl Conn {
             if active_deferred {
                 if let Some(old) = self.active.clone() {
                     if old != peer_id {
-                        self.drop_link(&old);
+                        self.drop_link(&old, DropReason::PeerGone);
                     }
                 }
             }
@@ -2273,12 +2331,38 @@ impl Conn {
     /// missing. This is that instrument: no runtime cost, and it cannot drift
     /// from the call sites the way a manual audit does.
     #[track_caller]
-    pub fn drop_link(&mut self, pid: &str) {
+    pub fn drop_link(&mut self, pid: &str, reason: DropReason) {
+        // The one teardown rule: a link the manager holds Up is never
+        // dropped for silence, replacement or ladder reasons. The immediate
+        // set (see `DropReason::immediate`) is exactly Refused (security
+        // refusals, impostors, identity-mismatch drops), OwnerCut and
+        // ReplacementProven, plus the test-only repro; everything else needs
+        // the verdict below Up.
+        if !reason.immediate()
+            && matches!(
+                self.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            )
+        {
+            self.log.debug(&format!(
+                "drop_link refused for {pid}: verdict is Up (reason {reason:?})"
+            ));
+            return;
+        }
         // The link's queued events are discarded with its stream.
         let (old, _events) = self.unlink(pid);
         if let Some(old) = old {
             close_dropped_link(old);
         }
+    }
+
+    /// Manager entry for callers outside the link state machine: applies the
+    /// same one-teardown gate as `drop_link`. The source-scan guard
+    /// (`drop_link_stays_inside_the_link_manager`) keeps direct `drop_link`
+    /// calls inside the state machine's own modules.
+    #[track_caller]
+    pub fn retire_link(&mut self, pid: &str, reason: DropReason) {
+        self.drop_link(pid, reason);
     }
 
     /// Drop a link cut by a revocation, delivering `frame` (the
@@ -2384,15 +2468,45 @@ impl Conn {
     /// link's event stream is returned too; dropping it discards what is
     /// queued on it.
     #[track_caller]
+    #[track_caller]
     fn unlink(&mut self, pid: &str) -> (Option<Link>, Option<LinkEvents>) {
+        self.unlink_inner(pid, true)
+    }
+
+    /// `cancel_builds=false` is the install path: the completing build is
+    /// installing as the proven replacement, so removing the old link must
+    /// not cancel any other in-flight build for this peer.
+    #[track_caller]
+    fn unlink_inner(
+        &mut self,
+        pid: &str,
+        cancel_builds: bool,
+    ) -> (Option<Link>, Option<LinkEvents>) {
         // #892: every link leaves through here, so this is where a direct
         // path's end is counted (early loss, proof, or nothing).
         self.note_direct_link_end(pid);
         self.lan_hello_answered.remove(pid);
         self.lan_dialed.remove(pid);
-        // A drop is an invalidation: a candidate still building for this peer
-        // must not publish after the link it was replacing is gone.
-        self.cancel_build(pid);
+        // A drop invalidates the build that produced the dying link, never a
+        // NEWER in-flight build: a build ends only by its own failure or by
+        // a proven replacement installing, not by an unrelated teardown.
+        if cancel_builds {
+            let link_gen = self.links.get(pid).map(|l| l.generation);
+            let newer_in_flight = link_gen.is_some_and(|g| {
+                self.builds
+                    .builds
+                    .get(pid)
+                    .is_some_and(|st| st.generation > g)
+                    || self
+                        .builds
+                        .build_deferred
+                        .get(pid)
+                        .is_some_and(|(plan, _)| plan.generation > g)
+            });
+            if !newer_in_flight {
+                self.cancel_build(pid);
+            }
+        }
         let link_attempt = self.links.get(pid).and_then(|link| link.attempt);
         if let Some(attempt) = link_attempt {
             // The adopted producer is already terminal; a queued duplicate ready
@@ -2622,8 +2736,18 @@ impl Conn {
                         pid: pid.as_str(),
                         petname: link_petname(l),
                         name: &l.name,
-                        live: self.has_live_transport(pid),
-                        held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid),
+                        live: self.has_live_transport(pid)
+                            && !matches!(
+                                self.link_liveness(pid),
+                                crate::link_manager::liveness::Liveness::Suspect
+                                    | crate::link_manager::liveness::Liveness::Down
+                            ),
+                        held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid)
+                            && !matches!(
+                                self.link_liveness(pid),
+                                crate::link_manager::liveness::Liveness::Suspect
+                                    | crate::link_manager::liveness::Liveness::Down
+                            ),
                     })
                     .collect();
                 // Only sids presence still vouches for and the ladder has not
@@ -3090,19 +3214,37 @@ impl Conn {
         let Some(pid) = v["id"].as_str().map(str::to_string) else {
             return false;
         };
+        // A forced reap discharge must not discard frames still in flight
+        // on the dying transport (a receiver's final delivery-ack above
+        // all): take the peer out first and close it only after the drop
+        // grace, exactly as retire_serving_link does for a promotion.
+        // The transport itself already closes on that grace inside
+        // close_dropped_link; the peer was closed at once there.
+        let grace_peer = if v["__fil_force_drop"].as_bool() == Some(true) {
+            self.links.get_mut(&pid).and_then(|l| l.peer.take())
+        } else {
+            None
+        };
         if matches!(
             self.link(&pid).map(|l| &l.principal_kind),
             Some(PrincipalKind::Delegated { .. })
         ) {
             let name = self.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
-            self.drop_link(&pid);
+            self.drop_link(&pid, DropReason::OwnerCut);
+            if let Some(peer) = grace_peer {
+                tokio::spawn(async move {
+                    tokio::time::sleep(DROP_CLOSE_GRACE).await;
+                    peer.mark_closed();
+                    peer.close().await;
+                });
+            }
             self.log.debug(&format!(
                 "ephemeral device {name} disconnected, enrollment revoked"
             ));
             return false;
         }
         let was_active = self.is_active(&pid);
-        self.drop_link(&pid);
+        self.drop_link(&pid, DropReason::OwnerCut);
         if was_active {
             // C21: informed waits, a peer that declared `brb` gets its
             // promised window (plus slack); an unannounced vanish gets the
@@ -3115,6 +3257,13 @@ impl Conn {
                 _ => self.host.rejoin_unwarned(),
             };
             self.rejoin.waiting_rejoin = Some(Instant::now());
+        }
+        if let Some(peer) = grace_peer {
+            tokio::spawn(async move {
+                tokio::time::sleep(DROP_CLOSE_GRACE).await;
+                peer.mark_closed();
+                peer.close().await;
+            });
         }
         was_active
     }
@@ -3228,7 +3377,7 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: FRESH-RESPONDER peer={from}: offer from a new peer connection, rebuilding the responder"
             ));
-            self.drop_link(from);
+            self.drop_link(from, DropReason::Replaced);
             if let Err(e) = self.ensure_responder(from, &data).await {
                 self.log.trace(&format!("signal: fresh responder failed: {e} (recovering)"));
                 return;
@@ -3248,7 +3397,7 @@ impl Conn {
         match peer.handle_signal(data).await {
             Ok(net::SignalOutcome::Handled) => {}
             Ok(net::SignalOutcome::Glare(offer)) => {
-                self.drop_link(from);
+                self.drop_link(from, DropReason::Replaced);
                 if let Err(e) = self.ensure_responder(from, &offer).await {
                     self.log.trace(&format!("signal: glare rebuild failed: {e} (recovering)"));
                     return;

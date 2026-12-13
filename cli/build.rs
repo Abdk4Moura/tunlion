@@ -82,10 +82,10 @@ fn main() {
         watch_if_exists(&head);
     }
     // The loose file backing the currently checked-out ref, if any.
-    if let Some(symref) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        if let Some(ref_path) = git(&["rev-parse", "--git-path", &symref]) {
-            watch_if_exists(&ref_path);
-        }
+    if let Some(symref) = git(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(ref_path) = git(&["rev-parse", "--git-path", &symref])
+    {
+        watch_if_exists(&ref_path);
     }
     // packed-refs lives in the common dir; covers the packed-ref case.
     if let Some(packed) = git(&["rev-parse", "--git-path", "packed-refs"]) {
@@ -111,19 +111,19 @@ fn main() {
     // (cli/macos/touchid/build.sh). A macOS build without it has no Touch ID.
     println!("cargo:rustc-check-cfg=cfg(touchid_ci)");
     println!("cargo:rerun-if-env-changed=TUNLION_TOUCHID_HELPER");
-    if os == "macos" {
-        if let Ok(helper) = std::env::var("TUNLION_TOUCHID_HELPER") {
-            println!("cargo:rerun-if-changed={helper}");
-            let bytes = std::fs::read(&helper).unwrap_or_else(|e| panic!("TUNLION_TOUCHID_HELPER {helper}: {e}"));
-            let covered = touchid_digest::covered_bytes(&bytes)
-                .unwrap_or_else(|e| panic!("TUNLION_TOUCHID_HELPER {helper}: {e}"));
-            use sha2::Digest as _;
-            let mut h = sha2::Sha256::new();
-            h.update(touchid_digest::DIGEST_DOMAIN);
-            h.update(&covered);
-            let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            println!("cargo:rustc-env=TUNLION_TOUCHID_DIGEST={hex}");
-        }
+    if os == "macos"
+        && let Ok(helper) = std::env::var("TUNLION_TOUCHID_HELPER")
+    {
+        println!("cargo:rerun-if-changed={helper}");
+        let bytes = std::fs::read(&helper).unwrap_or_else(|e| panic!("TUNLION_TOUCHID_HELPER {helper}: {e}"));
+        let covered = touchid_digest::covered_bytes(&bytes)
+            .unwrap_or_else(|e| panic!("TUNLION_TOUCHID_HELPER {helper}: {e}"));
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        h.update(touchid_digest::DIGEST_DOMAIN);
+        h.update(&covered);
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        println!("cargo:rustc-env=TUNLION_TOUCHID_DIGEST={hex}");
     }
 
     // The security key helper this binary may run (src/platform/fido.rs),
@@ -131,17 +131,17 @@ fn main() {
     // (cli/fido-helper). A Linux or macOS build without it has no security
     // key support: it never runs an unchecked helper.
     println!("cargo:rerun-if-env-changed=TUNLION_FIDO_HELPER");
-    if matches!(os.as_str(), "linux" | "macos") {
-        if let Some(helper) = std::env::var("TUNLION_FIDO_HELPER").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty()) {
-            println!("cargo:rerun-if-changed={helper}");
-            let bytes = std::fs::read(&helper).unwrap_or_else(|e| panic!("TUNLION_FIDO_HELPER {helper}: {e}"));
-            let covered = fido_digest::covered_bytes(&bytes).unwrap_or_else(|e| panic!("TUNLION_FIDO_HELPER {helper}: {e}"));
-            use sha2::Digest as _;
-            let mut h = sha2::Sha256::new();
-            h.update(fido_digest::DIGEST_DOMAIN);
-            h.update(&covered);
-            let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            println!("cargo:rustc-env=TUNLION_FIDO_DIGEST={hex}");
-        }
+    if matches!(os.as_str(), "linux" | "macos")
+        && let Some(helper) = std::env::var("TUNLION_FIDO_HELPER").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty())
+    {
+        println!("cargo:rerun-if-changed={helper}");
+        let bytes = std::fs::read(&helper).unwrap_or_else(|e| panic!("TUNLION_FIDO_HELPER {helper}: {e}"));
+        let covered = fido_digest::covered_bytes(&bytes).unwrap_or_else(|e| panic!("TUNLION_FIDO_HELPER {helper}: {e}"));
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        h.update(fido_digest::DIGEST_DOMAIN);
+        h.update(&covered);
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        println!("cargo:rustc-env=TUNLION_FIDO_DIGEST={hex}");
     }
 }
