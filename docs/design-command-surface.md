@@ -125,25 +125,18 @@ MORE  (run `tunlion <cmd> --help`)
 
 New user meets: 4 positional forms + 6 everyday verbs = **~6–8, not 24**.
 
-## Backward-compat / deprecation
+## Renames
 
-Nothing is deleted. Every renamed verb becomes a `#[command(hide = true)]` alias that
-still runs, prints one dim stderr line teaching the new form (reusing the `↳` token),
-and exits with the same status it always did:
+A renamed verb changes at once. There are no hidden aliases and no deprecation
+switch: the old name exits with an error whose message points at the new one (a
+did-you-mean line), and no environment variable changes that. Scripts are
+updated, not kept working through a shim (R2).
 
-```
-note: `tunlion netcat` is now `tunlion reach`. Same behavior.
-↳ tunlion reach laptop:5432
-```
-
-Rules: **stderr only** (stdout stays script-clean), **once per invocation**,
-suppressible with `TUNLION_NO_DEPRECATION=1`, **never changes exit code or output**,
-`--json` consumers never see it. Aliases live the whole 0.x line; earliest removal is a
-1.0 major with a migration note.
-
-Alias map: `ssh→shell`, `pty→shell`, `netcat→reach`, `dial→reach`, `proxy→reach --socks`,
-`unexpose→expose --off`, `unmount→mount --off`, `get→set`, `unset→set --unset`,
-`ping→status`, `introduce→devices vouch`, `serve-tun→net serve-tun`.
+One hidden command is the live advisory `depart`: a joined device tells its
+owner it is shutting down so the owner frees its slot now. It is not a renamed
+verb and never appears in help. The one other hidden entry is the one-release
+`netcat` transport shim, which `forward --stdio` replaces; it is not a renamed
+verb either.
 
 ## What must NOT be simplified (guard against over-merging)
 
