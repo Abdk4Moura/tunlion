@@ -26,6 +26,16 @@ pub const REPLIES_PER_SEC: u32 = 50;
 /// The same (peer, address) is reported at most once in this window.
 pub const FOUND_GAP_MS: u64 = 10_000;
 
+/// The two clocks every entry point takes: monotonic milliseconds
+/// (rate windows, dedupe) and unix seconds (wire presence/expiry).
+/// Bundled so entry-point signatures stay one argument shorter; the
+/// adapter reads both once per packet, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clock {
+    pub now_ms: u64,
+    pub unix: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
     /// The discovery port, [`DISCOVERY_PORT`].
@@ -332,7 +342,8 @@ impl Engine {
         Some(Action::Found { peer, addr, how })
     }
 
-    fn on_beacon(&mut self, now_ms: u64, unix: u64, src: SocketAddr, b: &Beacon, how: How, allowed: bool, rng: &mut dyn FnMut(&mut [u8])) -> Vec<Action> {
+    fn on_beacon(&mut self, clock: Clock, src: SocketAddr, b: &Beacon, how: How, allowed: bool, rng: &mut dyn FnMut(&mut [u8])) -> Vec<Action> {
+        let Clock { now_ms, unix } = clock;
         let mut out = Vec::new();
         match b.kind {
             Kind::Query => {
@@ -386,14 +397,14 @@ impl Engine {
     /// never answered.
     pub fn on_datagram(
         &mut self,
-        now_ms: u64,
-        unix: u64,
+        clock: Clock,
         chan: Channel,
         src: SocketAddr,
         data: &[u8],
         allowed: bool,
         rng: &mut dyn FnMut(&mut [u8]),
     ) -> Vec<Action> {
+        let Clock { now_ms, unix } = clock;
         self.stats.received += 1;
         match chan {
             Channel::Beacon => {
@@ -401,7 +412,7 @@ impl Engine {
                     self.stats.ignored += 1;
                     return Vec::new();
                 };
-                self.on_beacon(now_ms, unix, src, &b, How::Beacon, allowed, rng)
+                self.on_beacon(clock, src, &b, How::Beacon, allowed, rng)
             }
             Channel::Mdns => match mdns::parse(data) {
                 mdns::Parsed::Query => {
@@ -419,7 +430,7 @@ impl Engine {
                     for raw in bs {
                         if let Some(b) = Beacon::decode(&raw) {
                             if b.kind != Kind::Query {
-                                out.extend(self.on_beacon(now_ms, unix, src, &b, How::Mdns, allowed, rng));
+                                out.extend(self.on_beacon(clock, src, &b, How::Mdns, allowed, rng));
                             }
                         }
                     }
@@ -443,17 +454,17 @@ mod pairing_tests {
         let mut id = [0u8; 16];
         id[0] = 1;
         let beacon = wire::pairing(id, [5; 12], 47821).encode();
-        let first = e.on_datagram(0, 1_800_000_000, Channel::Beacon, src, &beacon, true, &mut |b| b.fill(7));
+        let first = e.on_datagram(Clock { now_ms: 0, unix: 1_800_000_000 }, Channel::Beacon, src, &beacon, true, &mut |b| b.fill(7));
         assert_eq!(first.len(), 1);
-        let again = e.on_datagram(100, 1_800_000_000, Channel::Beacon, src, &beacon, true, &mut |b| b.fill(7));
+        let again = e.on_datagram(Clock { now_ms: 100, unix: 1_800_000_000 }, Channel::Beacon, src, &beacon, true, &mut |b| b.fill(7));
         assert!(again.is_empty(), "same id within 2 s is deduped");
-        let denied = e.on_datagram(3_000, 1_800_000_000, Channel::Beacon, src, &beacon, false, &mut |b| b.fill(7));
+        let denied = e.on_datagram(Clock { now_ms: 3_000, unix: 1_800_000_000 }, Channel::Beacon, src, &beacon, false, &mut |b| b.fill(7));
         assert!(denied.is_empty(), "a disallowed source never reaches the caller");
         for i in 0..700u16 {
             let mut fresh = [0u8; 16];
             fresh[0..2].copy_from_slice(&i.to_be_bytes());
             let b = wire::pairing(fresh, [6; 12], 47821).encode();
-            let _ = e.on_datagram(10_000 + i as u64 * 3_000, 1_800_000_000, Channel::Beacon, src, &b, true, &mut |b| b.fill(7));
+            let _ = e.on_datagram(Clock { now_ms: 10_000 + i as u64 * 3_000, unix: 1_800_000_000 }, Channel::Beacon, src, &b, true, &mut |b| b.fill(7));
         }
         assert!(e.pairing_seen.len() <= 512, "the dedupe map has a hard cap");
     }

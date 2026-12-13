@@ -345,7 +345,7 @@ impl MeshRoster {
         v.extend_from_slice(&self.epoch.to_le_bytes());
         v.extend_from_slice(&self.valid_until.to_le_bytes());
         let mut devs: Vec<&RosterDevice> = self.devices.iter().collect();
-        devs.sort_by(|a, b| a.device_pub.cmp(&b.device_pub));
+        devs.sort_by_key(|d| d.device_pub);
         for d in devs {
             v.extend_from_slice(&d.device_pub);
             let name = d.petname.as_bytes();
@@ -1244,7 +1244,7 @@ mod tests {
         let fp_c = "SHA-256 EE:FF";
         let (lo_ab, hi_ab) = sort_fps(fp_a, fp_b);
         let (lo_ac, hi_ac) = sort_fps(fp_a, fp_c);
-        let (lo, hi) = (lo_ab, hi_ab);
+        let (lo, _hi) = (lo_ab, hi_ab);
         let (send_dir, _) = filament_pair::confirm_dirs(fp_a, lo);
         let mac_ab_vec = confirm_mac(&k, send_dir, lo_ab, hi_ab, &caps, scope);
         let mac_ac_vec = confirm_mac(&k, send_dir, lo_ac, hi_ac, &caps, scope);

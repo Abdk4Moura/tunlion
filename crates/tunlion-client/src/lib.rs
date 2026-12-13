@@ -494,14 +494,14 @@ mod imp {
             (v["ok"].as_bool() == Some(true)).then_some(v)
         }
 
-        /// Arm the local daemon for enrollment: tell it an auth key is outstanding.
-        /// key_id = enroll_pub hex for dedup, expiry = absolute unix seconds.
-        ///
-        /// REMOVED (#205/#211): arming no longer goes through IPC at all. The mint
-        /// writes armed.json directly and the daemon's per-tick arm-gate reads it,
-        /// so this function (and the Arm ReqKind, and the ArmOutcome enum) are gone.
-        /// The #211 ready-banner work (serve_at's ready oneshot) stays: that is
-        /// about the banner meaning "serving", not about arming.
+        // Arm the local daemon for enrollment: tell it an auth key is outstanding.
+        // key_id = enroll_pub hex for dedup, expiry = absolute unix seconds.
+        //
+        // REMOVED (#205/#211): arming no longer goes through IPC at all. The mint
+        // writes armed.json directly and the daemon's per-tick arm-gate reads it,
+        // so this function (and the Arm ReqKind, and the ArmOutcome enum) are gone.
+        // The #211 ready-banner work (serve_at's ready oneshot) stays: that is
+        // about the banner meaning "serving", not about arming.
 
         /// Ask the running daemon to re-read `expose.json` and reconcile its overlay
         /// listeners (used by `tunlion expose`/`unexpose`). Returns the daemon reply
