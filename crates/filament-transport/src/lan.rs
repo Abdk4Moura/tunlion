@@ -1205,7 +1205,9 @@ impl LanService {
                     let actions = {
                         let mut g = shared.lock().unwrap();
                         let allowed = allowed_from(&g.ifaces, src.ip());
-                        g.engine.on_datagram(now_ms(), unix_now(), chan, src, &buf[..n], allowed, &mut rng)
+let now_ms = now_ms();
+                        let unix = unix_now();
+                        g.engine.on_datagram(tunlion_lan::engine::Clock { now_ms, unix }, chan, src, &buf[..n], allowed, &mut rng)
                     };
                     for a in actions {
                         match a {
