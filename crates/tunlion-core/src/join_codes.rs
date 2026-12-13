@@ -1325,12 +1325,15 @@ async fn run_redeem(
                     link.presence = Presence::Ready;
                     link.name.clone()
                 };
-                let is_pake_peer = pake_peer.as_deref() == Some(pid.as_str());
+                let was_pake_peer = pake_peer.as_deref() == Some(pid.as_str());
                 pake_peer.get_or_insert_with(|| pid.clone());
-                if host_element_received && !cer.has_k() && !is_pake_peer {
+                if host_element_received && !cer.has_k() && !was_pake_peer {
                     sio.emit("signal", json!({"to": pid, "data": cer.msg_payload()})).await.ok();
                 }
-                if petname.is_none() && is_pake_peer && !display.is_empty() {
+                // Settle petname after the insert above (as the CLI does):
+                // the first ChannelReady for the partner is also the moment
+                // it becomes pake_peer, and the commit gate needs the name.
+                if petname.is_none() && pake_peer.as_deref() == Some(pid.as_str()) && !display.is_empty() {
                     petname = Some(display);
                 }
             }
