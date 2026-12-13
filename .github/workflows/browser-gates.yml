@@ -61,7 +61,7 @@ jobs:
   # and a frontend change is what can break the browser half.
   known-device:
     if: ${{ !github.event.pull_request.draft && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' && github.event_name != 'workflow_run' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read

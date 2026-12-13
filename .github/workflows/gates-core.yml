@@ -99,7 +99,7 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: deterministic core ratchet
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -109,7 +109,6 @@ jobs:
     # empty and sccache stays on the Actions cache backend, as before; the
     # two backends are never on together.
     env:
-      CARGO_BUILD_JOBS: "2"
       SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
       SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
@@ -332,7 +331,7 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: core gates (unit + pairing)
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -342,7 +341,6 @@ jobs:
     # empty and sccache stays on the Actions cache backend, as before; the
     # two backends are never on together.
     env:
-      CARGO_BUILD_JOBS: "2"
       SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
       SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}

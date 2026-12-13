@@ -48,9 +48,7 @@ concurrency:
 jobs:
   boundary:
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
-    env:
-      CARGO_BUILD_JOBS: "2"
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -137,9 +135,7 @@ jobs:
           - os: macos-latest
             triple: aarch64-apple-darwin
             bundles: app,dmg
-    runs-on: ${{ (matrix.os != 'ubuntu-latest') && matrix.os || ((github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest') }}
-    env:
-      CARGO_BUILD_JOBS: "2"
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
