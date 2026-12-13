@@ -156,6 +156,21 @@ fn auth_key_canonical_bytes(k: &AuthKey) -> Vec<u8> {
     b
 }
 
+/// The inputs of [`AuthKey::mint_with_bounds`], bundled so the mint
+/// signature stays one argument. Fields are exactly the former
+/// positional parameters, in order, with identical semantics.
+pub struct MintWithBoundsParams<'a> {
+    pub owner_uk: &'a Ed25519KeyPair,
+    pub enroll_pub: [u8; 32],
+    pub caps: Vec<String>,
+    pub audience: Vec<[u8; 32]>,
+    pub ttl_secs: u64,
+    pub reuse: Reuse,
+    pub tag: String,
+    pub max_offline: u64,
+    pub ephemeral: bool,
+}
+
 impl AuthKey {
     /// Mint a new auth key signed by the owner's user key.
     /// Caps are normalized (lowercase, sorted, deduped) at construction.
@@ -170,24 +185,36 @@ impl AuthKey {
         reuse: Reuse,
         tag: String,
     ) -> Result<Self> {
-        Self::mint_with_bounds(owner_uk, enroll_pub, caps, audience, ttl_secs, reuse, tag, MAX_TTL_SECS, true)
+        Self::mint_with_bounds(MintWithBoundsParams {
+            owner_uk,
+            enroll_pub,
+            caps,
+            audience,
+            ttl_secs,
+            reuse,
+            tag,
+            max_offline: MAX_TTL_SECS,
+            ephemeral: true,
+        })
     }
+
 
     /// Like `mint`, but with an explicit signed `max_offline` CEILING (seconds)
     /// and the persistence choice. Local policy may only tighten the budget, and
     /// nothing may exceed the signed ceiling. `ephemeral: false` is the
     /// persistent form (a durable, budget-governed device).
-    pub fn mint_with_bounds(
-        owner_uk: &Ed25519KeyPair,
-        enroll_pub: [u8; 32],
-        caps: Vec<String>,
-        audience: Vec<[u8; 32]>,
-        ttl_secs: u64,
-        reuse: Reuse,
-        tag: String,
-        max_offline: u64,
-        ephemeral: bool,
-    ) -> Result<Self> {
+    pub fn mint_with_bounds(params: MintWithBoundsParams<'_>) -> Result<Self> {
+        let MintWithBoundsParams {
+            owner_uk,
+            enroll_pub,
+            caps,
+            audience,
+            ttl_secs,
+            reuse,
+            tag,
+            max_offline,
+            ephemeral,
+        } = params;
         let caps: Vec<String> = caps
             .iter()
             .map(|cap| super::capability::canonical_capability(cap))
@@ -569,22 +596,39 @@ fn inv_field_fixed_len() -> usize {
     1 + 8 + 1 + 4 + 4 + 1 + 1 + 2
 }
 
+/// The inputs of [`Invitation::mint`], bundled so the mint signature
+/// stays one argument. Fields are exactly the former positional
+/// parameters, in order, with identical semantics.
+pub struct MintParams<'a> {
+    pub owner_uk: &'a Ed25519KeyPair,
+    pub enroll_private_key: [u8; 32],
+    pub caps: Vec<String>,
+    pub expires: u64,
+    pub max_offline: u64,
+    pub reuse: Reuse,
+    pub ephemeral: bool,
+    pub owner_name: String,
+    pub routes: Vec<String>,
+}
+
 impl Invitation {
+
     /// Mint a compact invitation. `enroll_private_key` is the SEED the joiner
     /// must possess; the public half is derived from it and is what the
     /// signature binds and the verifier learns. `owner_uk` signs the signed
     /// prefix (fields + derived public key).
-    pub fn mint(
-        owner_uk: &Ed25519KeyPair,
-        enroll_private_key: [u8; 32],
-        caps: Vec<String>,
-        expires: u64,
-        max_offline: u64,
-        reuse: Reuse,
-        ephemeral: bool,
-        owner_name: String,
-        routes: Vec<String>,
-    ) -> Result<Self> {
+    pub fn mint(params: MintParams<'_>) -> Result<Self> {
+        let MintParams {
+            owner_uk,
+            enroll_private_key,
+            caps,
+            expires,
+            max_offline,
+            reuse,
+            ephemeral,
+            owner_name,
+            routes,
+        } = params;
         let caps = caps.iter().map(|c| canonical_invitation_capability(c)).collect::<Result<Vec<_>>>()?;
         // A route ceiling MUST name its prefixes, and prefixes without the
         // capability are meaningless. Before this, `route` in a ceiling carried
@@ -1463,17 +1507,17 @@ mod tests {
         let rng = SystemRandom::new();
         let mut seed = [0u8; 32];
         rng.fill(&mut seed).unwrap();
-        Invitation::mint(
-            owner,
-            seed,
-            vec!["transfer".into(), "mount".into()],
-            1_800_000_000,
-            30 * 24 * 3600,
-            Reuse::Once,
-            false,
-            "alice".into(),
-            Vec::new(),
-        )
+        Invitation::mint(MintParams {
+            owner_uk: owner,
+            enroll_private_key: seed,
+            caps: vec!["transfer".into(), "mount".into()],
+            expires: 1_800_000_000,
+            max_offline: 30 * 24 * 3600,
+            reuse: Reuse::Once,
+            ephemeral: false,
+            owner_name: "alice".into(),
+            routes: Vec::new(),
+        })
         .unwrap()
     }
 
@@ -2132,7 +2176,7 @@ mod tests {
         let owner = gen_keypair();
         let enroll_kp = gen_keypair();
         let enroll_pub: [u8; 32] = enroll_kp.public_key().as_ref().try_into().unwrap();
-        let ak = AuthKey::mint_with_bounds(&owner, enroll_pub, vec!["transfer".into()], vec![], 3600, Reuse::Once, "join".into(), 3 * 86400, false).unwrap();
+        let ak = AuthKey::mint_with_bounds(MintWithBoundsParams { owner_uk: &owner, enroll_pub, caps: vec!["transfer".into()], audience: vec![], ttl_secs: 3600, reuse: Reuse::Once, tag: "join".into(), max_offline: 3 * 86400, ephemeral: false }).unwrap();
         assert_eq!(ak.max_offline, 3 * 86400);
         assert!(!ak.ephemeral);
         let round = AuthKey::from_json(&ak.to_json()).unwrap();
@@ -2277,10 +2321,10 @@ mod route_ceiling_tests {
         s
     }
     fn mint(caps: Vec<String>, routes: Vec<String>) -> Result<Invitation> {
-        Invitation::mint(
-            &owner(), seed(), caps, 1_800_000_000, 86400,
-            Reuse::Once, false, "alice".into(), routes,
-        )
+        Invitation::mint(MintParams {
+            owner_uk: &owner(), enroll_private_key: seed(), caps, expires: 1_800_000_000, max_offline: 86400,
+            reuse: Reuse::Once, ephemeral: false, owner_name: "alice".into(), routes,
+        })
     }
 
     /// The whole point: a ceiling that cannot say WHICH prefix is not a scope,
@@ -2323,10 +2367,10 @@ mod route_ceiling_tests {
     fn widening_the_prefixes_breaks_the_signature() {
         let o = owner();
         let owner_pub: [u8; 32] = o.public_key().as_ref().try_into().unwrap();
-        let inv = Invitation::mint(
-            &o, seed(), vec!["route".into()], 1_800_000_000, 86400,
-            Reuse::Once, false, "alice".into(), vec!["10.66.0.0/24".into()],
-        )
+        let inv = Invitation::mint(MintParams {
+            owner_uk: &o, enroll_private_key: seed(), caps: vec!["route".into()], expires: 1_800_000_000, max_offline: 86400,
+            reuse: Reuse::Once, ephemeral: false, owner_name: "alice".into(), routes: vec!["10.66.0.0/24".into()],
+        })
         .unwrap();
         assert!(inv.verify_against_owner(&owner_pub), "honest invitation verifies");
 
@@ -2344,10 +2388,10 @@ mod route_ceiling_tests {
     fn the_auth_key_carries_the_scope_not_a_bare_route() {
         let o = owner();
         let owner_pub: [u8; 32] = o.public_key().as_ref().try_into().unwrap();
-        let inv = Invitation::mint(
-            &o, seed(), vec!["route".into()], 1_800_000_000, 86400,
-            Reuse::Once, false, "alice".into(), vec!["10.66.0.0/24".into()],
-        )
+        let inv = Invitation::mint(MintParams {
+            owner_uk: &o, enroll_private_key: seed(), caps: vec!["route".into()], expires: 1_800_000_000, max_offline: 86400,
+            reuse: Reuse::Once, ephemeral: false, owner_name: "alice".into(), routes: vec!["10.66.0.0/24".into()],
+        })
         .unwrap();
         let ak = inv.to_auth_key(&owner_pub);
         assert!(ak.caps.contains(&"route:10.66.0.0/24".to_string()), "caps: {:?}", ak.caps);
@@ -2409,17 +2453,17 @@ mod owned_enrollment_state_tests {
         let rng = SystemRandom::new();
         let mut seed = [0u8; 32];
         rng.fill(&mut seed).unwrap();
-        Invitation::mint(
-            owner,
-            seed,
-            vec!["transfer".into(), "mount".into()],
-            1_800_000_000,
-            30 * 24 * 3600,
-            Reuse::Once,
-            false,
-            "alice".into(),
-            Vec::new(),
-        )
+        Invitation::mint(MintParams {
+            owner_uk: owner,
+            enroll_private_key: seed,
+            caps: vec!["transfer".into(), "mount".into()],
+            expires: 1_800_000_000,
+            max_offline: 30 * 24 * 3600,
+            reuse: Reuse::Once,
+            ephemeral: false,
+            owner_name: "alice".into(),
+            routes: Vec::new(),
+        })
         .unwrap()
     }
 
@@ -2493,17 +2537,17 @@ mod owned_enrollment_state_tests {
     #[test]
     fn a_route_ceiling_has_one_scoped_spelling() {
         let owner = gen_keypair();
-        let inv = Invitation::mint(
-            &owner,
-            [7u8; 32],
-            vec!["transfer".into(), "route".into()],
-            1_800_000_000,
-            600,
-            Reuse::Once,
-            false,
-            "alice".into(),
-            vec!["10.2.0.0/16".into(), "fd00::/64".into()],
-        )
+        let inv = Invitation::mint(MintParams {
+            owner_uk: &owner,
+            enroll_private_key: [7u8; 32],
+            caps: vec!["transfer".into(), "route".into()],
+            expires: 1_800_000_000,
+            max_offline: 600,
+            reuse: Reuse::Once,
+            ephemeral: false,
+            owner_name: "alice".into(),
+            routes: vec!["10.2.0.0/16".into(), "fd00::/64".into()],
+        })
         .unwrap();
         assert_eq!(inv.caps, vec!["transfer".to_string(), "route".to_string()]);
         assert_eq!(
@@ -2520,17 +2564,17 @@ mod owned_enrollment_state_tests {
     #[test]
     fn an_invitation_ceiling_accepts_the_released_capability_aliases() {
         let owner = gen_keypair();
-        let inv = Invitation::mint(
-            &owner,
-            [8u8; 32],
-            vec!["send".into(), "write".into(), "all-ports".into()],
-            1_800_000_000,
-            600,
-            Reuse::Once,
-            false,
-            "alice".into(),
-            Vec::new(),
-        )
+        let inv = Invitation::mint(MintParams {
+            owner_uk: &owner,
+            enroll_private_key: [8u8; 32],
+            caps: vec!["send".into(), "write".into(), "all-ports".into()],
+            expires: 1_800_000_000,
+            max_offline: 600,
+            reuse: Reuse::Once,
+            ephemeral: false,
+            owner_name: "alice".into(),
+            routes: Vec::new(),
+        })
         .unwrap();
         assert_eq!(
             inv.caps,
@@ -2551,7 +2595,7 @@ mod kind_tests {
     }
 
     fn mint(o: &Ed25519KeyPair, ephemeral: bool) -> Invitation {
-        Invitation::mint(o, [3u8; 32], vec!["transfer".into()], 4_000_000_000, 600, Reuse::Once, ephemeral, "alpha".into(), Vec::new())
+        Invitation::mint(MintParams { owner_uk: o, enroll_private_key: [3u8; 32], caps: vec!["transfer".into()], expires: 4_000_000_000, max_offline: 600, reuse: Reuse::Once, ephemeral, owner_name: "alpha".into(), routes: Vec::new() })
             .unwrap()
     }
 

@@ -3962,17 +3962,17 @@ fn invitation_v2_roundtrips_without_argv_parsing() {
     ring::rand::SecureRandom::fill(&rng, &mut seed).unwrap();
     let owner_seed = [7u8; 32];
     let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&owner_seed).unwrap();
-    let inv = Invitation::mint(
-        &owner,
-        seed,
-        vec!["transfer".to_string()],
-        1_800_000_000,
-        86400,
-        Reuse::Once,
-        false,
-        "alice".into(),
-        Vec::new(),
-    )
+    let inv = Invitation::mint(filament_cap::ephemeral::MintParams {
+        owner_uk: &owner,
+        enroll_private_key: seed,
+        caps: vec!["transfer".to_string()],
+        expires: 1_800_000_000,
+        max_offline: 86400,
+        reuse: Reuse::Once,
+        ephemeral: false,
+        owner_name: "alice".into(),
+        routes: Vec::new(),
+    })
     .unwrap();
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(inv.to_token());
     let token = format!("filament-invite:v2:{b64}");
