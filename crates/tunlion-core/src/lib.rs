@@ -512,6 +512,9 @@ pub struct Core {
     engine_seq: AtomicU64,
     /// The join codes this Core made or was asked about (join_codes.rs).
     join_codes: join_codes::JoinCodes,
+    /// Code redemptions in flight on this Core (join_codes.rs). In-memory
+    /// only, like join codes: no durable state until a redemption commits.
+    redeems: join_codes::Redeems,
     /// The running daemon engine's in-process control channel (`probe`).
     control: ControlSlot,
 }
@@ -770,6 +773,7 @@ impl Core {
             send_job: Mutex::new(None),
             engine_seq: AtomicU64::new(0),
             join_codes: join_codes::JoinCodes::default(),
+            redeems: join_codes::Redeems::default(),
             control: ControlSlot::default(),
         })
     }

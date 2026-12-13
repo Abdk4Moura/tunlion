@@ -232,6 +232,58 @@ pub(crate) struct Tracked {
 #[derive(Default)]
 pub(crate) struct JoinCodes(Mutex<HashMap<String, Tracked>>);
 
+/// One in-flight redemption: its polled status plus the cancel flag the
+/// ceremony thread checks between steps. In-memory only until commit.
+pub(crate) struct RedeemRecord {
+    status: Mutex<RedeemStatus>,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl RedeemRecord {
+    fn new(id: String) -> Self {
+        Self {
+            status: Mutex::new(RedeemStatus {
+                id,
+                state: RedeemState::Connecting,
+                result: None,
+                failure: None,
+            }),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn snapshot(&self) -> RedeemStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    fn set(&self, state: RedeemState, failure: Option<String>) {
+        let mut status = self.status.lock().unwrap();
+        status.state = state;
+        status.failure = failure;
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Redemptions this Core has started and not yet forgotten (join_codes.rs
+/// sessions, like `JoinCodes`): poll targets for `wait_redeem`.
+#[derive(Default)]
+pub(crate) struct Redeems(pub(crate) Mutex<HashMap<String, std::sync::Arc<RedeemRecord>>>);
+
+impl Redeems {
+    fn insert(&self, record: std::sync::Arc<RedeemRecord>) {
+        self.0.lock().unwrap().insert(record.snapshot().id, record);
+    }
+
+    fn get(&self, id: &str) -> Option<std::sync::Arc<RedeemRecord>> {
+        self.0.lock().unwrap().get(id).cloned()
+    }
+}
+
+static REDEEM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 const NO_OWNER: &str = "This device has no owner identity, so it cannot bring anyone in. Create or restore your identity first. Nothing was made.";
 const ONE_USE: &str = "A code for one device or one person is used once. Choose An unattended device to let more than one device join. Nothing was made.";
 const UNKNOWN_CODE: &str = "No code with that id can be followed here: it ended, or it was never made on this device.";
@@ -601,9 +653,10 @@ impl Core {
     /// code authenticates; there is no nearby number to compare), then
     /// commit. Returns the redeem id to poll with `redeem_status` /
     /// `wait_redeem` until it commits or fails typed.
-    /// Interface stub: needs an existing identity (typed Identity error
-    /// otherwise, checked before any network work) and fails typed Usage
-    /// until the ceremony lands behind this signature, writing nothing.
+    /// Needs an existing identity (typed Identity error otherwise,
+    /// checked before any network work; this phone never mints one here).
+    /// Session skeleton: the worker currently resolves to the same typed
+    /// failure the stub returned, until the ceremony lands behind it.
     pub fn redeem_join_code(
         &self,
         code: &str,
@@ -616,27 +669,66 @@ impl Core {
                 "this phone has no identity yet; set this phone up first, then redeem the code".into(),
             ));
         }
-        Err(CoreError::Usage(
-            "redeeming a join code is not available in this build yet".into(),
-        ))
+        let seq = REDEEM_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!("redeem-{}-{seq:x}", nanos % 0xFFFF_FFFF_FFFF_FFFF);
+        let record = std::sync::Arc::new(RedeemRecord::new(id.clone()));
+        self.redeems.insert(std::sync::Arc::clone(&record));
+        std::thread::spawn(move || {
+            if record.is_cancelled() {
+                record.set(RedeemState::Ended, None);
+            } else {
+                record.set(
+                    RedeemState::Failed,
+                    Some("redeeming a join code is not available in this build yet".into()),
+                );
+            }
+        });
+        Ok(id)
     }
 
     /// Where a redemption stands. Reads only.
-    pub fn redeem_status(&self, _id: &str) -> Result<RedeemStatus, CoreError> {
-        Err(CoreError::Usage(REDEEM_UNKNOWN.into()))
+    pub fn redeem_status(&self, id: &str) -> Result<RedeemStatus, CoreError> {
+        self.redeems
+            .get(id)
+            .map(|record| record.snapshot())
+            .ok_or_else(|| CoreError::Usage(REDEEM_UNKNOWN.into()))
     }
 
-    /// Block until the redemption's state changes or `timeout_secs`
-    /// passes (at most [`MAX_WAIT_SECS`]), then report it. On timeout the
-    /// current status is returned, as `wait_join_code` does.
-    pub fn wait_redeem(&self, _id: &str, _timeout_secs: u64) -> Result<RedeemStatus, CoreError> {
-        Err(CoreError::Usage(REDEEM_UNKNOWN.into()))
+    /// Block until the redemption reaches a terminal state or
+    /// `timeout_secs` passes (at most [`MAX_WAIT_SECS`]), then report it.
+    /// On timeout the current status is returned, as `wait_join_code` does.
+    pub fn wait_redeem(&self, id: &str, timeout_secs: u64) -> Result<RedeemStatus, CoreError> {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.min(MAX_WAIT_SECS));
+        loop {
+            let status = self.redeem_status(id)?;
+            if matches!(status.state, RedeemState::Committed | RedeemState::Failed | RedeemState::Ended)
+                || Instant::now() >= deadline
+            {
+                return Ok(status);
+            }
+            std::thread::sleep(POLL);
+        }
     }
 
     /// Abort a redemption before it commits. Committed redemptions are
     /// unaffected.
-    pub fn end_redeem(&self, _id: &str) -> Result<RedeemStatus, CoreError> {
-        Err(CoreError::Usage(REDEEM_UNKNOWN.into()))
+    pub fn end_redeem(&self, id: &str) -> Result<RedeemStatus, CoreError> {
+        let record = self
+            .redeems
+            .get(id)
+            .ok_or_else(|| CoreError::Usage(REDEEM_UNKNOWN.into()))?;
+        record.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut status = record.status.lock().unwrap();
+            if !matches!(status.state, RedeemState::Committed) {
+                status.state = RedeemState::Ended;
+            }
+        }
+        Ok(record.snapshot())
     }
 }
 
@@ -842,13 +934,16 @@ mod tests {
 
     #[test]
     fn redeem_is_typed_unavailable_until_the_ceremony_lands() {
-        // Interface phase with an identity present: no ceremony yet, so
-        // redeem fails typed Usage and no redeem session exists to poll.
+        // Interface phase with an identity present: redeem starts a session
+        // on a core-owned thread and the poll reports the typed terminal
+        // failure (no ceremony yet, nothing written). Unknown ids fail typed.
         let (_dir, core) = owner_core();
-        let err = core
+        let id = core
             .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
-            .unwrap_err();
-        assert!(matches!(err, CoreError::Usage(_)), "{err:?}");
+            .expect("redeem starts a session");
+        let status = core.wait_redeem(&id, 5).expect("wait returns the terminal status");
+        assert_eq!(status.state, RedeemState::Failed);
+        assert!(status.failure.unwrap().contains("not available"), "typed failure reason");
         assert!(core.redeem_status("no-such-redeem").is_err());
         assert!(core.wait_redeem("no-such-redeem", 1).is_err());
         assert!(core.end_redeem("no-such-redeem").is_err());
