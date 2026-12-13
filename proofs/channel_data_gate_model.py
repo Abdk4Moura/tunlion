@@ -72,6 +72,10 @@ Mutants (each must be caught):
   rekey-on-second-channel    an end that already verified its peer accepts a
                              second channel and keys it (with whoever opened
                              it), keeping the link verified         -> P4
+  heartbeat-before-key       an end sends a heartbeat probe plain on the
+                             sidecar channel before the primary link is
+                             keyed (the sidecar's keys derive from the
+                             primary binding, so no frame may precede it) -> P1
 
 The second channel: the active-DL attacker may open another channel to an end
 at any time (`offer2`, its own encapsulation key). The design admits one
@@ -102,6 +106,7 @@ MUTANTS = (
     "unauthenticated-KEM",
     "key-not-bound-to-channel",
     "rekey-on-second-channel",
+    "heartbeat-before-key",
 )
 # How many messages an active attacker may make up. Three is the fewest the
 # man in the middle of P4 needs (its own offer to one end, its own ciphertext
@@ -188,6 +193,11 @@ def end_steps(e, ends, frm, to, mut, adv):
         return out
     if mut == "data-before-key" and st[PH] in ("open", "wait") and not st[SDA]:
         out.append((setf(setf(st, SDA, True), SBK, True), [("plain", ("data", e))], "early data"))
+    if mut == "heartbeat-before-key" and st[PH] in ("open", "wait"):
+        # The sidecar negotiates only over the keyed primary channel and its
+        # frames are MACed with keys derived from the primary binding; a
+        # probe sent before that keying is exactly this move.
+        out.append((setf(st, SBK, True), [("plain", ("heartbeat", e))], "early heartbeat"))
     if st[PH] == "open" and e == "O":
         out.append((setf(setf(st, PH, "wait"), EK, ("ek", "O")), [("offer", ("ek", "O"))], "offer"))
     if st[PH] in ("open", "wait") and not to[e]:
@@ -454,6 +464,7 @@ def main():
         "unauthenticated-KEM": "P4",
         "key-not-bound-to-channel": "P5",
         "rekey-on-second-channel": "P4",
+        "heartbeat-before-key": "P1",
     }
     for m in MUTANTS:
         bad = run(m)

@@ -115,6 +115,30 @@ async fn within(mut f: impl FnMut() -> bool, ms: u64) -> bool {
     f()
 }
 
+#[tokio::test]
+async fn primary_datagram_reader_echoes_heartbeat_without_consuming_ip() {
+    let ((a_conn, a_send, a_recv), (b_conn, b_send, b_recv)) = connected_pair().await;
+    let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let a = make_transport("b".into(), a_conn, a_send, a_recv, a_tx, false, None, true, None);
+    let b = make_transport("a".into(), b_conn, b_send, b_recv, b_tx, true, None, true, None);
+    assert!(b.take_heartbeat_ack().is_none()); // start the shared receive lane
+    let ip = [0x45; 20];
+    a.send_datagram(&ip).expect("send IP");
+    a.send_heartbeat(42).expect("send probe");
+    let mut echoed = None;
+    assert!(within(|| {
+        echoed = a.take_heartbeat_ack();
+        echoed.is_some()
+    }, 2_000).await, "probe was not echoed while the IP queue was undrained");
+    assert_eq!(echoed.unwrap().nonce, 42);
+    let packet = tokio::time::timeout(std::time::Duration::from_secs(2), b.recv_datagram())
+        .await
+        .expect("IP receive timed out")
+        .expect("IP receive closed");
+    assert_eq!(packet.as_ref(), ip);
+}
+
 /// A peer that stays connected but stops reading must not freeze every
 /// other write on the link. Before the bound, the data writer parked on flow
 /// control holding the send lock, and a control send (what the daemon's event
