@@ -511,8 +511,8 @@ fn pubkey_from_seed(seed: &[u8; 32]) -> [u8; 32] {
     pubkey
 }
 
-/// Fixed field region (everything before the variable owner name): version,
-/// issuer fp, caps, expiry, budget, reuse, ephemeral, name length.
+// Fixed field region (everything before the variable owner name): version,
+// issuer fp, caps, expiry, budget, reuse, ephemeral, name length.
 
 /// Encode the route prefixes of a v3 invitation.
 ///
@@ -1274,6 +1274,7 @@ pub fn burn_auth_key(enroll_pub: &[u8; 32], reuse: &Reuse) -> Result<()> {
 
 /// Like [`burn_auth_key`] but takes an explicit now so tests can advance time
 /// without sleeping.
+#[cfg(test)]
 pub(crate) fn burn_auth_key_at(
     enroll_pub: &[u8; 32],
     reuse: &Reuse,
@@ -2143,7 +2144,7 @@ mod tests {
         assert!(forged.verify_sig_and_expiry().is_err(), "tampered max_offline must fail signature");
         // Local tightening never exceeds the signed ceiling.
         assert_eq!(ak.max_offline.min(7 * 86400), 3 * 86400, "min(ceiling, tighter policy) must stay at the ceiling when tighter is larger");
-        assert_eq!(ak.max_offline.min(1 * 86400), 1 * 86400, "a tighter policy may lower the budget");
+        assert_eq!(ak.max_offline.min(86400), 86400, "a tighter policy may lower the budget");
     }
 
     #[test]
@@ -2295,7 +2296,7 @@ mod route_ceiling_tests {
 
     #[test]
     fn prefixes_without_the_capability_are_refused() {
-        assert!(matches!(mint(vec!["transfer".into()], vec!["10.0.0.0/8".into()]), Err(_)));
+        assert!(mint(vec!["transfer".into()], vec!["10.0.0.0/8".into()]).is_err());
     }
 
     /// The prefixes must survive the round trip, or the scope is decorative.
