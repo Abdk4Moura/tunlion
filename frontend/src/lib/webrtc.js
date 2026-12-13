@@ -869,11 +869,14 @@ export class PeerLink {
           rlog.debug('heartbeat state', this.id.slice(-6), verdict)
           // The verdict is the status: up is ready, suspect is away
           // (warn, not dead), down is failed, still proving connects.
+          // Unverified links can never verdict Up (no proof path exists
+          // for them), so keyed-and-open IS their ready; the verdict still
+          // drives away/failed from here (suspect/down arms above).
           this.onStatus(
             verdict === 'up' ? 'ready'
             : verdict === 'suspect' ? 'away'
             : verdict === 'down' ? 'failed'
-            : 'connecting',
+            : this._verified ? 'connecting' : 'ready',
           )
         }
         this._linkLiveness = verdict
