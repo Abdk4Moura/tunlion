@@ -3,9 +3,23 @@
     "relation": ["delegate_permission/common.handle_all_urls"],
     "target": {
       "namespace": "android_app",
+      "package_name": "com.tunlion.android.uxdebug",
+      "sha256_cert_fingerprints": [
+        "15:3E:9C:F4:49:AC:51:6D:93:D5:F2:23:DE:88:86:F6:82:C3:B1:EA:3F:E6:43:A3:0C:79:93:56:65:DA:37:01",
+        "E6:72:57:75:41:B4:51:E3:07:E6:C1:0B:BB:DC:74:D1:87:10:AF:AC:C6:FD:98:6D:2A:88:15:2B:E2:5C:0B:7F",
+        "F1:20:EA:53:CF:CF:51:7F:96:75:E8:57:DB:4E:0A:69:A4:C4:3C:59:4C:26:44:22:4D:8B:10:43:85:D2:49:D1"
+      ]
+    }
+  },
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
       "package_name": "com.tunlion.android",
       "sha256_cert_fingerprints": [
-        "REPLACE_WITH_OWNER_ANDROID_SIGNING_SHA256_FINGERPRINT"
+        "15:3E:9C:F4:49:AC:51:6D:93:D5:F2:23:DE:88:86:F6:82:C3:B1:EA:3F:E6:43:A3:0C:79:93:56:65:DA:37:01",
+        "E6:72:57:75:41:B4:51:E3:07:E6:C1:0B:BB:DC:74:D1:87:10:AF:AC:C6:FD:98:6D:2A:88:15:2B:E2:5C:0B:7F",
+        "F1:20:EA:53:CF:CF:51:7F:96:75:E8:57:DB:4E:0A:69:A4:C4:3C:59:4C:26:44:22:4D:8B:10:43:85:D2:49:D1"
       ]
     }
   }
