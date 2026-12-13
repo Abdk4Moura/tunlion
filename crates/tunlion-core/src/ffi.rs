@@ -482,7 +482,7 @@ impl CoreSession {
         name: Option<String>,
     ) -> Result<String, CoreError> {
         self.inner
-            .redeem_join_code_over(&code, join_as, timeout, None, name, None)
+            .redeem_join_code_over(&code, join_as, timeout, None, name, None, None)
     }
 
     /// Where a redemption stands. Reads only.

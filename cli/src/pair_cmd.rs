@@ -933,10 +933,12 @@ pub(crate) async fn temporary_cmd(
 
 /// Thin caller: a plain signaling code claim (`join <words-number>`) runs
 /// the one core redeem ceremony (`Core::redeem_join_code_over`) and renders
-/// its statuses with this CLI's pairing lines. The creator loop, `--nearby`
-/// LAN claims, internal/person enrolment and temporary access keep their
-/// own paths below: the core ceremony covers the plain claim.
-async fn claim_via_core(code: &str, server: &str, relay: bool) -> Result<()> {
+/// its statuses with this CLI's pairing lines. Gated behind
+/// `TUNLION_CORE_REDEEM=1` until `temporary_session` moves into `tunlion-core`
+/// (a temporary access code is indistinguishable from a pairing code until
+/// the inviter's `pake-msg` arrives with a temporary binding).
+#[allow(dead_code)]
+async fn claim_via_core(code: &str, server: &str, relay: bool, petname: Option<String>) -> Result<()> {
     let core = std::sync::Arc::new(
         tunlion_core::Core::open(crate::settings::config_dir())
             .map_err(|e| anyhow::anyhow!("{e}"))?,
@@ -949,6 +951,7 @@ async fn claim_via_core(code: &str, server: &str, relay: bool) -> Result<()> {
             Some(server.to_string()),
             Some(crate::display_name()),
             Some(relay),
+            petname,
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let poll_core = core.clone();
@@ -957,6 +960,9 @@ async fn claim_via_core(code: &str, server: &str, relay: bool) -> Result<()> {
         let mut claimed_shown = false;
         loop {
             let status = poll_core.wait_redeem(&poll_id, 1)?;
+            for line in poll_core.drain_redeem_debug(&poll_id) {
+                ui::debug(&line);
+            }
             match status.state {
                 tunlion_core::RedeemState::Connecting
                 | tunlion_core::RedeemState::Proving
@@ -1053,12 +1059,15 @@ async fn pair_with_purpose(
             );
         }
     }
-    // THIN CALLER: a plain, well-formed signaling code claim delegates to
-    // the core redeem ceremony (the same one the Android app runs). The
-    // PAKE-stall test hook stays on the loop below, which owns that gate.
+    // Follow-up: CLI `join <words-number>` stays on `pair_with_purpose` until
+    // `temporary_session` moves into `tunlion-core`, because a temporary access
+    // code is indistinguishable from a pairing code until the inviter's first
+    // `pake-msg` arrives with a temporary binding. Android + `Core::redeem_join_code`
+    // stay on the core path; `TUNLION_CORE_REDEEM=1` exercises the CLI thin caller.
     let plain_claim = match &code {
         Some(c)
-            if !internal
+            if std::env::var_os("TUNLION_CORE_REDEEM").is_some()
+                && !internal
                 && temporary_spec.is_none()
                 && !nearby
                 && word.is_none()
@@ -1075,7 +1084,7 @@ async fn pair_with_purpose(
         _ => false,
     };
     if plain_claim {
-        return claim_via_core(code.as_deref().unwrap(), server, relay).await;
+        return claim_via_core(code.as_deref().unwrap(), server, relay, name).await;
     }
     // `add --for KIND --via code --json`: a program is there to read the code
     // (its event line) and show it to the person, so it is not refused for

@@ -255,7 +255,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             navigate(Screen.CONSENT)
                         }
                         try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
-                        if (question == null) { joinedAs = joinAs; joinedDone = true }
+                        if (question == null) { joinedAs = if (result.owned) joinAs else null; joinedDone = true }
                     }
                     is CoreJoinOutcome.AwaitingApproval -> {
                         approval = result.approval

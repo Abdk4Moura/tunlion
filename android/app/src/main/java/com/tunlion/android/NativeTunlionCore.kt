@@ -191,6 +191,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
                         return@withContext CoreJoinOutcome.Joined(
                             ownerConsent = null,
                             devicePub = status.result?.devicePub.orEmpty(),
+                            owned = !status.result?.ownerName.isNullOrEmpty(),
                         )
                     uniffi.tunlion_core.RedeemState.FAILED -> {
                         val text = status.failure ?: "Joining with the code did not finish. Nothing was joined."

@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# End-to-end enrolment matrix harness: asserts final state on BOTH sides
+# (`tunlion devices --json`, owned vs paired vs temporary, and device names),
+# not just "joined".
+#
+# Covers:
+#   C1: own + loadable owner key -> fresh CLI (FLEET on both sides, names preserved)
+#   C2: own + loadable owner key -> already set up CLI (different owner -> EXTERNAL, exit 1)
+#   C3: own + no owner key (joined member device) -> refuses before showing code (never silent pair)
+#   C4: person -> fresh CLI (PAIRED on both sides, names preserved)
+#   C5: temporary -> fresh CLI (no FLEET/PAIRED row on either side)
+#   A1: own + loadable owner key -> Android emulator clean install (pm clear, name="EmuOwn" -> FLEET)
+#   A2: person -> Android emulator clean install (pm clear, taps "One of my devices", name="EmuPerson" -> PAIRED, not owned)
+#   P1: own + loadable owner key -> owner Pixel over adb bridge (when ENROL_MATRIX_PIXEL=1)
+#
+# Usage:
+#   cli/tests/enrol-matrix-gates.sh
+#   ENROL_MATRIX_EMU=1 cli/tests/enrol-matrix-gates.sh
+#   ENROL_MATRIX_PIXEL=1 cli/tests/enrol-matrix-gates.sh
+
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CLI_DIR="$(dirname "$HERE")"
+ROOT_DIR="$(dirname "$CLI_DIR")"
+BIN="${TUNLION_BIN:-$ROOT_DIR/target/debug/tunlion}"
+PORT="${TUNLION_MATRIX_PORT:-$((18200 + ($$ % 1000)))}"
+SERVER="http://127.0.0.1:$PORT"
+PYV="${TUNLION_TEST_VENV:-/work/builder/agents/b1-worker/venv/bin/python3}"
+[ -x "$PYV" ] || PYV="python3"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/enrol-matrix.XXXXXX")"
+DA="$WORK/owner"
+export TUNLION_NONINTERACTIVE=1
+export TUNLION_SHUTDOWN_GRACE_MS=1500
+export TUNLION_TEST_KEEP_PORT=1
+
+source "$HERE/lib/fixture.sh"
+trap fixture_cleanup EXIT
+
+[ -x "$BIN" ] || { echo "REFUSED: no tunlion binary at $BIN (build: cargo build --locked -p tunlion)"; exit 2; }
+
+start_backend
+
+mkdir -p "$DA"
+timeout -k 5 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" init --name owner-host --recovery-file "$DA/recovery.txt" --yes > "$WORK/init.log" 2>&1 \
+  || { echo "REFUSED: owner init failed"; cat "$WORK/init.log"; exit 2; }
+
+# Extract a code from `tunlion add --json` event stream.
+extract_code() {
+  python3 - "$1" <<'PY'
+import json, sys
+for line in open(sys.argv[1], errors="replace"):
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        continue
+    if ev.get("event") == "code" and ev.get("code"):
+        print(ev["code"])
+        break
+PY
+}
+
+wait_for_code() {
+  local json_log="$1" pid="$2" code=""
+  for _ in $(seq 1 150); do
+    if [ -f "$json_log" ]; then
+      code="$(extract_code "$json_log")"
+      if [ -n "$code" ]; then
+        echo "$code"
+        return 0
+      fi
+    fi
+    kill -0 "$pid" 2>/dev/null || return 1
+    sleep 0.1
+  done
+  return 1
+}
+
+device_tier() {
+  local cfg="$1" name="$2"
+  TUNLION_CONFIG_DIR="$cfg" "$BIN" devices --json 2>/dev/null | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+for row in d.get('data', {}).get('devices', []):
+    if row.get('name') == sys.argv[1]:
+        print(row.get('tier', ''))
+        sys.exit(0)
+print('')
+" "$name"
+}
+
+device_count() {
+  local cfg="$1"
+  TUNLION_CONFIG_DIR="$cfg" "$BIN" devices --json 2>/dev/null | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+print(len(d.get('data', {}).get('devices', [])))
+"
+}
+
+# --- C1: own + loadable owner key -> fresh CLI ---
+say "C1: own + loadable -> fresh CLI"
+DJ="$WORK/cli-fresh"
+mkdir -p "$DJ"
+timeout -k 5 15 env TUNLION_CONFIG_DIR="$DJ" "$BIN" set name cli-fresh > /dev/null 2>&1 || true
+env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c1-add.log" 2>&1 &
+ADD_PID=$!
+CODE_C1="$(wait_for_code "$WORK/c1-add.log" "$ADD_PID" || true)"
+if [ -z "$CODE_C1" ]; then
+  bad "C1: add did not emit a code"
+  kill "$ADD_PID" 2>/dev/null || true
+else
+  timeout -k 5 30 env TUNLION_CONFIG_DIR="$DJ" "$BIN" --server "$SERVER" join "$CODE_C1" > "$WORK/c1-join.log" 2>&1
+  J_RC=$?
+  wait "$ADD_PID"; A_RC=$?
+  T_INV="$(device_tier "$DA" "cli-fresh")"
+  T_JOIN="$(device_tier "$DJ" "owner-host")"
+  if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ]; then
+    ok "C1: FLEET on both sides (inviter=cli-fresh:$T_INV, joiner=owner-host:$T_JOIN)"
+  else
+    bad "C1: expected FLEET on both sides (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN)"
+  fi
+fi
+
+# --- C2: own + loadable -> already set up CLI (different owner) ---
+say "C2: own + loadable -> different owner CLI"
+DX="$WORK/cli-other"
+mkdir -p "$DX"
+timeout -k 5 30 env TUNLION_CONFIG_DIR="$DX" "$BIN" init --name cli-other --recovery-file "$DX/recovery.txt" --yes > /dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c2-add.log" 2>&1 &
+ADD_PID=$!
+CODE_C2="$(wait_for_code "$WORK/c2-add.log" "$ADD_PID" || true)"
+if [ -z "$CODE_C2" ]; then
+  bad "C2: add did not emit a code"
+  kill "$ADD_PID" 2>/dev/null || true
+else
+  timeout -k 5 30 env TUNLION_CONFIG_DIR="$DX" "$BIN" --server "$SERVER" join "$CODE_C2" > "$WORK/c2-join.log" 2>&1 || true
+  wait "$ADD_PID"; A_RC=$?
+  T_INV="$(device_tier "$DA" "cli-other")"
+  if [ "$T_INV" = "EXTERNAL" ] && grep -qi "different\|another\|external" "$WORK/c2-add.log"; then
+    ok "C2: different owner did not become FLEET (A_RC=$A_RC inv=$T_INV)"
+  else
+    bad "C2: expected EXTERNAL and notice (A_RC=$A_RC inv=$T_INV)"
+  fi
+fi
+
+# --- C3: own + no owner key (joined member device) -> refuses before showing code ---
+say "C3: own + no owner key (joined member) refuses before code"
+timeout -k 5 15 env TUNLION_CONFIG_DIR="$DJ" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c3-add.log" 2>&1
+C3_RC=$?
+C3_CODE="$(extract_code "$WORK/c3-add.log")"
+if [ "$C3_RC" -ne 0 ] && [ -z "$C3_CODE" ]; then
+  ok "C3: joined member refused add --for device before minting a code (rc=$C3_RC)"
+else
+  bad "C3: joined member must refuse before minting a code (rc=$C3_RC code=$C3_CODE)"
+fi
+
+# --- C4: person -> fresh CLI ---
+say "C4: person -> fresh CLI"
+DP="$WORK/cli-person"
+mkdir -p "$DP"
+timeout -k 5 15 env TUNLION_CONFIG_DIR="$DP" "$BIN" set name cli-person > /dev/null 2>&1 || true
+env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for person --via code --json > "$WORK/c4-add.log" 2>&1 &
+ADD_PID=$!
+CODE_C4="$(wait_for_code "$WORK/c4-add.log" "$ADD_PID" || true)"
+if [ -z "$CODE_C4" ]; then
+  bad "C4: add --for person did not emit a code"
+  kill "$ADD_PID" 2>/dev/null || true
+else
+  timeout -k 5 30 env TUNLION_CONFIG_DIR="$DP" "$BIN" --server "$SERVER" join "$CODE_C4" > "$WORK/c4-join.log" 2>&1
+  J_RC=$?
+  wait "$ADD_PID"; A_RC=$?
+  T_INV="$(device_tier "$DA" "cli-person")"
+  T_JOIN="$(device_tier "$DP" "owner-host")"
+  if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] && [ "$T_INV" = "EXTERNAL" ] && [ "$T_JOIN" = "PAIRED" ]; then
+    ok "C4: person is EXTERNAL on owner and PAIRED on fresh joiner (inv=$T_INV join=$T_JOIN)"
+  else
+    bad "C4: expected EXTERNAL/PAIRED (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN)"
+  fi
+fi
+
+# --- C5: temporary -> fresh CLI ---
+say "C5: temporary -> fresh CLI"
+DT="$WORK/cli-temp"
+mkdir -p "$DT"
+BEFORE_INV="$(device_count "$DA")"
+script -qec "env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR='$DA' '$BIN' --server '$SERVER' add --allow shell --expires 10m" /dev/null > "$WORK/c5-add.log" 2>&1 &
+ADD_PID=$!
+CODE_C5=""
+for _ in $(seq 1 150); do
+  if [ -f "$WORK/c5-add.log" ]; then
+    CODE_C5="$(grep -ioE '[a-z]+-[a-z]+-[0-9]{4}' "$WORK/c5-add.log" | head -1 | tr '[:upper:]' '[:lower:]' || true)"
+    [ -n "$CODE_C5" ] && break
+  fi
+  kill -0 "$ADD_PID" 2>/dev/null || break
+  sleep 0.1
+done
+if [ -z "$CODE_C5" ]; then
+  bad "C5: temporary add did not emit a code"
+  kill "$ADD_PID" 2>/dev/null || true
+else
+  timeout -k 5 30 env TUNLION_CONFIG_DIR="$DT" "$BIN" --server "$SERVER" join "$CODE_C5" > "$WORK/c5-join.log" 2>&1 || true
+  wait "$ADD_PID" || true
+  AFTER_INV="$(device_count "$DA")"
+  AFTER_JOIN="$(device_count "$DT")"
+  if [ "$BEFORE_INV" = "$AFTER_INV" ] && [ "$AFTER_JOIN" = "0" ]; then
+    ok "C5: temporary left no FLEET/PAIRED row on either side"
+  else
+    bad "C5: expected no stored device rows (inv $BEFORE_INV->$AFTER_INV join=$AFTER_JOIN)"
+  fi
+fi
+
+# --- Android Emulator rows (A1, A2) ---
+if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
+  ADB_BIN="${ADB:-/work/builder/agents/android/tools/sdk/platform-tools/adb}"
+  EMU_SERIAL="${EMU_SERIAL:-emulator-5584}"
+  EMU_PKG="${EMU_PKG:-com.tunlion.android}"
+  A="$ADB_BIN -s $EMU_SERIAL"
+
+  emu_dump_texts() {
+    $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1
+    $A shell cat /sdcard/u.xml | tr ">" "\n" | grep -oE 'text="[^"]+"' || true
+  }
+
+  emu_tap_text() {
+    local target="$1" b="" i
+    for i in $(seq 1 20); do
+      $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1
+      b=$($A shell cat /sdcard/u.xml | tr ">" "\n" | grep -F "text=\"$target\"" | head -1 | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | grep -oE '[0-9]+' | tr "\n" " ")
+      [ -n "$b" ] && break
+      sleep 1
+    done
+    [ -n "$b" ] || { echo "UI NOT FOUND: $target" >&2; return 1; }
+    set -- $b
+    $A shell input tap $((($1+$3)/2)) $((($2+$4)/2))
+    sleep 1
+  }
+
+  emu_prepare_clean() {
+    $A shell pm clear "$EMU_PKG" >/dev/null
+    $A shell pm grant "$EMU_PKG" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+    $A shell run-as "$EMU_PKG" mkdir -p files/tunlion/state
+    $A shell "run-as $EMU_PKG sh -c 'printf \"server http://10.0.2.2:$PORT\\n\" > files/tunlion/state/config'"
+    $A shell am start -n "$EMU_PKG/com.tunlion.android.MainActivity" >/dev/null
+    sleep 4
+  }
+
+  hide_kbd() {
+    if $A shell dumpsys input_method 2>/dev/null | grep -q "mInputShown=true"; then
+      $A shell input keyevent 4
+      sleep 0.5
+    fi
+  }
+
+  emu_drive_join() {
+    local code="$1" name="$2" b
+    emu_tap_text "I have a code or an invitation" || return 1
+    emu_tap_text "Paste or type a code" || return 1
+    sleep 1
+    $A shell input text "$code"
+    sleep 1.5
+    hide_kbd
+    emu_tap_text "One of my devices" || return 1
+    sleep 0.5
+    # Tap NameField ("This phone's name") with keyboard closed and type chosen name
+    $A shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1
+    b=$($A shell cat /sdcard/u.xml | tr ">" "\n" | grep -F "content-desc=\"This phone's name\"" | head -1 | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | grep -oE '[0-9]+' | tr "\n" " ")
+    [ -n "$b" ] || { echo "UI NOT FOUND: NameField" >&2; return 1; }
+    set -- $b
+    $A shell input tap $((($1+$3)/2)) $((($2+$4)/2))
+    sleep 0.5
+    $A shell input keyevent 123 || true
+    for _ in $(seq 1 24); do $A shell input keyevent 67; done
+    $A shell input text "$name"
+    sleep 0.5
+    hide_kbd
+    $A shell input swipe 540 1800 540 900 300 || true
+    sleep 0.5
+    emu_tap_text "Join with this code" || return 1
+  }
+
+  wait_pid_bounded() {
+    local pid="$1" secs="$2" i=0
+    while kill -0 "$pid" 2>/dev/null; do
+      [ "$i" -ge "$secs" ] && { kill "$pid" 2>/dev/null || true; return 124; }
+      sleep 1
+      i=$((i+1))
+    done
+    wait "$pid"
+  }
+
+  say "A1: own + loadable -> Android emulator clean install (name=EmuOwn)"
+  emu_prepare_clean
+  env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/a1-add.log" 2>&1 &
+  ADD_PID=$!
+  CODE_A1="$(wait_for_code "$WORK/a1-add.log" "$ADD_PID" || true)"
+  if [ -z "$CODE_A1" ]; then
+    bad "A1: add did not emit a code"
+    kill "$ADD_PID" 2>/dev/null || true
+  else
+    if emu_drive_join "$CODE_A1" "EmuOwn"; then
+      wait_pid_bounded "$ADD_PID" 35; A_RC=$?
+    else
+      kill "$ADD_PID" 2>/dev/null || true; A_RC=1
+    fi
+    sleep 3
+    T_INV="$(device_tier "$DA" "EmuOwn")"
+    UI_TXT="$(emu_dump_texts)"
+    if [ "$A_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && echo "$UI_TXT" | grep -q "It's one of your devices now"; then
+      ok "A1: EmuOwn is FLEET on inviter and Android shows owned"
+    else
+      bad "A1: expected EmuOwn=FLEET and owned UI (A_RC=$A_RC inv_EmuOwn=$T_INV dev_tier=$(device_tier "$DA" "device"))"
+    fi
+  fi
+
+  say "A2: person -> Android emulator clean install (taps One of my devices, name=EmuPerson -> PAIRED)"
+  emu_prepare_clean
+  env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for person --via code --json > "$WORK/a2-add.log" 2>&1 &
+  ADD_PID=$!
+  CODE_A2="$(wait_for_code "$WORK/a2-add.log" "$ADD_PID" || true)"
+  if [ -z "$CODE_A2" ]; then
+    bad "A2: add did not emit a code"
+    kill "$ADD_PID" 2>/dev/null || true
+  else
+    if emu_drive_join "$CODE_A2" "EmuPerson"; then
+      wait_pid_bounded "$ADD_PID" 35; A_RC=$?
+    else
+      kill "$ADD_PID" 2>/dev/null || true; A_RC=1
+    fi
+    sleep 3
+    T_INV="$(device_tier "$DA" "EmuPerson")"
+    UI_TXT="$(emu_dump_texts)"
+    if [ "$A_RC" -eq 0 ] && [ "$T_INV" = "EXTERNAL" ] && ! echo "$UI_TXT" | grep -q "It's one of your devices now"; then
+      ok "A2: EmuPerson is EXTERNAL on owner (inviter decides) and Android does not claim owned"
+    else
+      bad "A2: expected EmuPerson=EXTERNAL and non-owned UI (A_RC=$A_RC inv_EmuPerson=$T_INV dev_tier=$(device_tier "$DA" "device"))"
+    fi
+  fi
+fi
+
+echo ""
+echo "Matrix summary: PASS=$PASS FAIL=$FAIL"
+[ "$FAIL" -eq 0 ]

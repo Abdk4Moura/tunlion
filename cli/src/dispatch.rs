@@ -108,8 +108,34 @@ use gating::state_check_exempt;
 /// on demand and would refuse even a blank device that could bootstrap.
 /// Pure.
 pub(crate) fn own_device_choice(owner_here: bool, joined_cert_file: bool) -> Result<(), String> {
+    own_device_choice_for(owner_here, joined_cert_file, false, &[])
+}
+
+/// Authority-aware check for "Another device I own": distinguishes a Touch ID
+/// only device, an owner key held on another named device, and a joined-only
+/// device with no owner key anywhere. Pure.
+pub(crate) fn own_device_choice_for(
+    owner_here: bool,
+    joined_cert_file: bool,
+    has_touchid: bool,
+    holders: &[String],
+) -> Result<(), String> {
     if owner_here || !joined_cert_file {
         Ok(())
+    } else if has_touchid {
+        Err(
+            "This device cannot make another device one of yours: certifying a new device \
+             requires the root owner key, and this device only holds a Touch ID key (which \
+             approves mesh changes on existing certified devices). Run `tunlion add` on the \
+             device that holds your owner key, and choose Another device I own there."
+                .to_string(),
+        )
+    } else if !holders.is_empty() {
+        let list = crate::owner_proof::and_list(holders);
+        Err(format!(
+            "This device cannot make another device one of yours: your owner key is on {list}, \
+             not here. Run `tunlion add` on {list}, and choose Another device I own there."
+        ))
     } else {
         Err(
             "This device cannot make another device one of yours: it holds no owner key \
@@ -1387,7 +1413,13 @@ pub(crate) async fn async_main() -> Result<()> {
                         // a self-cert on demand and would also refuse a
                         // blank device that could still bootstrap here.
                         let owner = identity::UserKey::load(&crate::platform::PlatformKeyStore)?.is_some();
-                        own_device_choice(owner, local_device_cert_path().exists()).map_err(|msg| {
+                        let config_dir = crate::settings::config_dir();
+                        let has_touchid = crate::touchid::paths(&config_dir).sealed.is_file();
+                        let holders = match crate::own_device::owner_key_at(&config_dir) {
+                            Some(crate::own_device::OwnerKeyAt::Elsewhere(hs)) => hs,
+                            _ => Vec::new(),
+                        };
+                        own_device_choice_for(owner, local_device_cert_path().exists(), has_touchid, &holders).map_err(|msg| {
                             crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, msg)
                         })?;
                         for_ = Some("device".to_string());

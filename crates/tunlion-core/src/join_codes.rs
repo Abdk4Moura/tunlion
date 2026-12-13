@@ -237,6 +237,7 @@ pub(crate) struct JoinCodes(Mutex<HashMap<String, Tracked>>);
 pub(crate) struct RedeemRecord {
     status: Mutex<RedeemStatus>,
     cancelled: std::sync::atomic::AtomicBool,
+    debug_lines: Mutex<Vec<String>>,
 }
 
 impl RedeemRecord {
@@ -249,7 +250,16 @@ impl RedeemRecord {
                 failure: None,
             }),
             cancelled: std::sync::atomic::AtomicBool::new(false),
+            debug_lines: Mutex::new(Vec::new()),
         }
+    }
+
+    fn push_debug(&self, line: impl Into<String>) {
+        self.debug_lines.lock().unwrap().push(line.into());
+    }
+
+    fn drain_debug(&self) -> Vec<String> {
+        std::mem::take(&mut *self.debug_lines.lock().unwrap())
     }
 
     fn snapshot(&self) -> RedeemStatus {
@@ -695,14 +705,27 @@ impl Core {
         join_as: crate::CoreJoinAs,
         timeout: Option<u64>,
     ) -> Result<String, CoreError> {
-        self.redeem_join_code_over(code, join_as, timeout, None, None, None)
+        self.redeem_join_code_over(code, join_as, timeout, None, None, None, None)
     }
 
     /// `redeem_join_code` with per-call overrides for embedders that carry
-    /// their own answers (the CLI's `--server`, this device's display name
-    /// and `--relay`): `None` keeps the config-derived value, exactly as
-    /// the FFI entry behaves. Hidden: not part of the FFI surface.
+    /// their own answers (the CLI's `--server`, this device's display name,
+    /// `--relay`, and `--name` petname): `None` keeps the config-derived value,
+    /// exactly as the FFI entry behaves. Hidden: not part of the FFI surface.
     #[doc(hidden)]
+    pub fn drain_redeem_debug(&self, id: &str) -> Vec<String> {
+        self.redeems
+            .get(id)
+            .map(|r| r.drain_debug())
+            .unwrap_or_default()
+    }
+
+    /// `redeem_join_code` with per-call overrides for embedders that carry
+    /// their own answers (the CLI's `--server`, this device's display name,
+    /// `--relay`, and `--name` petname): `None` keeps the config-derived value,
+    /// exactly as the FFI entry behaves. Hidden: not part of the FFI surface.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub fn redeem_join_code_over(
         &self,
         code: &str,
@@ -711,6 +734,7 @@ impl Core {
         server_over: Option<String>,
         display_name_over: Option<String>,
         relay_only_over: Option<bool>,
+        petname_over: Option<String>,
     ) -> Result<String, CoreError> {
         crate::parse_claim_code(code)?;
         let store = DeviceStore::open(&self.dir);
@@ -747,6 +771,7 @@ impl Core {
                         server_over.as_deref(),
                         display_name_over.as_deref(),
                         relay_only_over,
+                        petname_over.as_deref(),
                         &record,
                     )),
                     Err(e) => Err(CoreError::Io(format!("redeem runtime unavailable: {e}"))),
@@ -890,6 +915,39 @@ fn redeem_persist_grant(
 /// (and any enrolment grant) through the same store writes the CLI makes.
 /// Runs on the redeem worker thread's runtime; cancellation is checked
 /// between steps and before every store write.
+fn expose_unmet_sentence(unmet: &filament_peerloop::expose::Unmet, peer: &str) -> String {
+    use filament_peerloop::expose::Unmet;
+    match unmet {
+        Unmet::CertMissing => format!(
+            "pairing did not finish: {peer} said it would send its device certificate, and it never arrived. Nothing was stored; run the pairing again with a FRESH code"
+        ),
+        Unmet::CertRefused(why) => format!(
+            "pairing REFUSED: {peer}'s device certificate did not verify ({why}). Nothing was stored; ask for a FRESH code"
+        ),
+        Unmet::NotAcknowledged => format!(
+            "pairing did not finish: {peer} never confirmed it received this device's certificate. Nothing was stored here; run the pairing again with a FRESH code"
+        ),
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn drop_identity_expose() -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SENT: AtomicUsize = AtomicUsize::new(0);
+    let n = SENT.fetch_add(1, Ordering::Relaxed);
+    match std::env::var("TUNLION_TEST_DROP_IDENTITY_EXPOSE").ok().as_deref() {
+        Some("all") => true,
+        Some(v) => v.parse::<usize>().is_ok_and(|drop| n < drop),
+        None => false,
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn drop_identity_expose() -> bool {
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_redeem(
     dir: PathBuf,
     code: &str,
@@ -898,6 +956,7 @@ async fn run_redeem(
     server_over: Option<&str>,
     display_name_over: Option<&str>,
     relay_only_over: Option<bool>,
+    petname_over: Option<&str>,
     record: &RedeemRecord,
 ) -> Result<crate::CoreJoinResult, CoreError> {
     use filament_peerloop::conn::{AdoptSource, Conn, Presence};
@@ -1002,7 +1061,10 @@ async fn run_redeem(
     let mut ceremony_deadline: Option<StdInstant> = None;
     let mut host_element_received = false;
     let mut pake_peer: Option<String> = None;
-    let mut petname: Option<String> = None;
+    let mut petname: Option<String> = petname_over
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut peer_identity_cert: Option<filament_id::DeviceCert> = None;
     let mut agreed_secret: Option<String> = None;
     let mut enrol_settled = false;
@@ -1067,7 +1129,7 @@ async fn run_redeem(
                 };
                 if !awaiting_enrolment {
                     if let Some(unmet) = expose_x.unmet(cer.peer_acks_expose(), cer.peer_will_expose()) {
-                        return Err(failed(format!("the other device did not share its identity ({unmet:?})")));
+                        return Err(failed(expose_unmet_sentence(&unmet, &n)));
                     }
                     if cancelled() {
                         return Err(CoreError::Cancelled);
@@ -1134,11 +1196,18 @@ async fn run_redeem(
                 "the other device did not answer in time".into(),
             ));
         }
-        if let Some(dl) = ceremony_deadline {
-            if now >= dl && agreed_secret.is_none() {
-                return Err(CoreError::Unreachable(
-                    "the other device did not answer in time".into(),
-                ));
+        if let Some(dl) = ceremony_deadline.filter(|_| !got_hold) {
+            if now >= dl {
+                if agreed_secret.is_some() {
+                    if let Some(unmet) = expose_x.unmet(cer.peer_acks_expose(), cer.peer_will_expose()) {
+                        let who = petname.as_deref().unwrap_or("the other device");
+                        return Err(failed(expose_unmet_sentence(&unmet, who)));
+                    }
+                } else {
+                    return Err(CoreError::Unreachable(
+                        "the other device did not answer in time".into(),
+                    ));
+                }
             }
         }
 
@@ -1182,7 +1251,11 @@ async fn run_redeem(
             }
             let peer_acks = cer.peer_acks_expose();
             if let Some(payload) = expose_x.take_due(now, peer_acks) {
-                sio.emit("signal", json!({"to": pid, "data": payload})).await.ok();
+                if drop_identity_expose() {
+                    record.push_debug(format!("pair: identity-expose to {pid} dropped by the test hook"));
+                } else {
+                    sio.emit("signal", json!({"to": pid, "data": payload})).await.ok();
+                }
             }
         }
 
@@ -1277,9 +1350,12 @@ async fn run_redeem(
                                 }
                             }
                         }
-                        Inbound::Abort(_) => {
+                        Inbound::Abort(why) => {
                             if let Some(refusal) = cer.take_refusal() {
                                 sio.emit("signal", json!({"to": from, "data": refusal})).await.ok();
+                            }
+                            if why.contains("update both devices") {
+                                return Err(failed(why));
                             }
                             return Err(failed("the other device could not confirm the code; nothing was stored".into()));
                         }
@@ -1386,6 +1462,7 @@ async fn run_redeem(
                         if let Some(k) = cer.k() {
                             if let Some(of) = open_expose_ack(k, &data) {
                                 expose_x.on_ack(&of);
+                                record.push_debug(format!("pair: identity-expose acknowledged by {from}"));
                             }
                         }
                     }
@@ -1668,6 +1745,7 @@ mod tests {
                 crate::CoreJoinAs::Mine,
                 None,
                 Some("://not-a-server".into()),
+                None,
                 None,
                 None,
             )

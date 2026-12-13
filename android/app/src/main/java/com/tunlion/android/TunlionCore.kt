@@ -496,7 +496,7 @@ data class CoreJoinApproval(val number: Int, val deviceShort: String, val expire
     val state: CoreApprovalState, val line: String)
 
 sealed interface CoreJoinOutcome {
-    data class Joined(val ownerConsent: String?, val devicePub: String) : CoreJoinOutcome
+    data class Joined(val ownerConsent: String?, val devicePub: String, val owned: Boolean = true) : CoreJoinOutcome
     /** Joined as a temporary member, asking to be one of the owner's devices: waiting on the owner. */
     data class AwaitingApproval(val devicePub: String, val approval: CoreJoinApproval) : CoreJoinOutcome
     data class Failed(val failure: CoreResult.Failure) : CoreJoinOutcome
