@@ -691,7 +691,7 @@ mod tests {
         assert_eq!(devices[1].relationship, DeviceRelationship::Temporary);
         assert_eq!(devices[1].actions[1].state, AccessState::Blocked);
         assert!(!format!("{devices:?}").contains("must-not-cross-ffi"));
-        assert!(!root.path().join("identity.ed25519").exists());
+        assert!(!root.path().join("access").exists());
         assert!(!root.path().join("overlay.ed25519").exists());
     }
 
@@ -707,9 +707,9 @@ mod tests {
     fn expired_personal_device_keeps_relationship_but_not_access() {
         let root = tempfile::tempdir().unwrap();
         let store = DeviceStore::open(root.path());
-        store.ensure_identity_on_mutation().unwrap();
-        let owner = filament_id::UserKey::load(&store.keystore()).unwrap().unwrap();
-        let cert = DeviceCert::certify(&owner, [7; 32], 1, 1).unwrap();
+        crate::owner_key::bootstrap_registry(root.path()).unwrap();
+        let owner = crate::owner_key::load_owner_device_signer(root.path()).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [7; 32], 1, 1).unwrap();
         let record = json!({"name":"old-laptop", "deviceCert":cert.to_json()});
         let device = project(&record, &store, 3).unwrap();
         assert_eq!(device.relationship, DeviceRelationship::Fleet);

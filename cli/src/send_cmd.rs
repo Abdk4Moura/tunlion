@@ -33,7 +33,6 @@ use crate::interactive_allowed;
 use crate::interactive_requested;
 use crate::is_self_uid;
 use crate::link_nonce;
-use crate::load_owner_key;
 use crate::maybe_hint_local_wedge;
 use crate::mk_uid;
 use crate::next_ev;
@@ -313,7 +312,8 @@ pub(crate) async fn send_cmd(
                 .map(|name| {
                     let relation = device_cert_for(name)
                         .and_then(|cert| {
-                            load_owner_key().map(|owner| cert.user_pub == owner.public_key_bytes())
+                            tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
+                                .map(|owner| cert.user_pub == owner)
                         })
                         .map(|mine| if mine { "MY DEVICE" } else { "EXTERNAL" })
                         .unwrap_or("PAIRED");

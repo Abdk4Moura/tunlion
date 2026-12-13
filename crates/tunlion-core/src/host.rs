@@ -10,7 +10,7 @@
 //! decided by the access engine like everywhere else.
 
 use async_trait::async_trait;
-use filament_id::{now_secs, DeviceCert, UserKey};
+use filament_id::{now_secs, DeviceCert};
 use filament_peerloop::conn::Conn;
 use filament_peerloop::control::Req;
 use filament_peerloop::daemon_ctl::LivenessProbes;
@@ -262,7 +262,7 @@ impl HostServices for CoreHost {
 
 
     fn persisted_principal_for_cert(&self, cert: &DeviceCert) -> PersistedPrincipal {
-        let owner = self.store.owner_pub_from_keystore();
+        let owner = self.store.owner_pub_from_registry();
         let (kind, not_after, max_offline, last_seen) = self
             .store
             .persisted_principal_for_cert(cert, owner.as_ref());
@@ -300,8 +300,8 @@ impl HostServices for CoreHost {
         self.settings.bool(key)
     }
 
-    fn user_key(&self) -> Option<UserKey> {
-        UserKey::load(&self.store.keystore()).ok().flatten()
+    fn owner_pub(&self) -> Option<[u8; 32]> {
+        crate::owner_key::owner_pub(&self.root)
     }
 
     fn create_inbox_dir(&self, dir: &Path) -> std::io::Result<()> {
@@ -349,7 +349,7 @@ impl HostServices for CoreHost {
     }
 
     fn roster_snapshot_json(&self) -> Option<String> {
-        let owner = self.user_key()?;
+        let owner = crate::owner_key::load_owner_device_signer(&self.root).ok()?;
         let self_pub = self.overlay.public_key_bytes().ok();
         let ttl = self.settings.u64("roster.ttl").unwrap_or(15 * 60);
         let (blob, _) = filament_peerloop::recv::roster::mint_roster(

@@ -80,11 +80,11 @@ fi
 say "A: add bootstraps once without an identity setup wizard"
 DA_="$WORK/a"; mkdir -p "$DA_"
 t "$DA_" add z --out "$WORK/z-first-inv.txt" --yes >"$WORK/a1.log" 2>&1; ra=$?
-cp "$DA_/identity.ed25519" "$WORK/a-identity-before" 2>/dev/null
+cp "$DA_/access/owner-device.pkcs8" "$WORK/a-identity-before" 2>/dev/null
 t "$DA_" add z --out "$WORK/z-inv.txt" --yes >"$WORK/a2.log" 2>&1; ra2=$?
 echo "## add z rc=$ra, add z --out rc=$ra2"; cat "$WORK/a1.log"
 if [ "$ra" = 0 ] && [ "$ra2" = 0 ] \
-    && cmp -s "$DA_/identity.ed25519" "$WORK/a-identity-before" \
+    && cmp -s "$DA_/access/owner-device.pkcs8" "$WORK/a-identity-before" \
     && [ -e "$WORK/z-first-inv.txt" ] && [ -e "$WORK/z-inv.txt" ]; then
   ok "A: add bootstraps securely and repeated add preserves the identity"
 else

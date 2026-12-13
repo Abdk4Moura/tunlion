@@ -53,7 +53,6 @@ use crate::invite_path_for;
 use crate::join_cmd;
 use crate::l2;
 use crate::l3;
-use crate::load_owner_key;
 use crate::local_device_cert;
 use crate::local_device_cert_path;
 use crate::membership::{depart_cmd, introduce_cmd};
@@ -113,7 +112,7 @@ use gating::state_check_exempt;
 pub(crate) fn own_device_choice_for_authority(auth: &tunlion_core::OwnerAuthority) -> Result<(), String> {
     use tunlion_core::OwnerAuthority as A;
     match auth {
-        A::LegacyUserKey | A::OwnerDevice | A::PasskeyHere | A::Bootstrap => Ok(()),
+        A::OwnerDevice | A::PasskeyHere | A::Bootstrap => Ok(()),
         A::Elsewhere(holders) => {
             let list = crate::owner_proof::and_list(holders);
             Err(format!(
@@ -375,7 +374,7 @@ pub(crate) async fn async_main() -> Result<()> {
         } else {
             format!("TUNLION  /  {devices}")
         };
-        let owner = identity::UserKey::load(&crate::platform::PlatformKeyStore)?.is_some();
+        let owner = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir()).is_some();
         let joined = !owner && local_device_cert().is_some();
         // Connect to signaling while the person reads the menu, so a pairing
         // code is ready the moment they ask for one (see preconnect.rs).
@@ -1059,8 +1058,8 @@ pub(crate) async fn async_main() -> Result<()> {
                     // refusing the machine for already having an identity.
                     // A keyless device gets the answer every read-only verb
                     // gives: no identity yet, exit 9 (exit_codes::NoIdentity).
-                    let key = identity::UserKey::load(&crate::platform::PlatformKeyStore)?;
-                    match key {
+                    let owner_pub = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir());
+                    match owner_pub {
                         None => {
                             if let Ok(raw) = std::fs::read_to_string(local_device_cert_path()) {
                                 if let Ok(record) = serde_json::from_str::<Value>(&raw) {
@@ -1147,8 +1146,9 @@ pub(crate) async fn async_main() -> Result<()> {
                                 return Err(crate::identity_flow::no_identity(ui_caps.json));
                             }
                         }
-                        Some(uk) => {
-                            let uk_pub = uk.public_key_bytes();
+                        Some(uk_pub) => {
+                            let fp = hex::encode(&uk_pub[..4]);
+                            let pub_hex = hex::encode(uk_pub);
                             let certified = certified_device_names(&uk_pub);
                             if ui_caps.json {
                                 let devices = certified
@@ -1170,9 +1170,9 @@ pub(crate) async fn async_main() -> Result<()> {
                                         // device and the window call it.
                                         "name": crate::display_name(),
                                         "configured": true,
-                                        "identity": uk.fingerprint(),
-                                        "fingerprint": uk.fingerprint(),
-                                        "publicKey": uk.public_key_hex(),
+                                        "identity": fp,
+                                        "fingerprint": fp,
+                                        "publicKey": pub_hex,
                                         "role": "owner",
                                         "holdsOwnerSigningKey": true,
                                         "devices": devices,
@@ -1182,11 +1182,11 @@ pub(crate) async fn async_main() -> Result<()> {
                             }
                             crate::outln!(
                                 "  user fingerprint: {}",
-                                ui::paint(ui::Tone::Bold, &uk.fingerprint())
+                                ui::paint(ui::Tone::Bold, &fp)
                             );
                             crate::outln!(
                                 "  public key:       {}",
-                                ui::paint(ui::Tone::Dim, &uk.public_key_hex())
+                                ui::paint(ui::Tone::Dim, &pub_hex)
                             );
                             let mut found = 0usize;
                             for (name, cert) in certified {
@@ -1794,7 +1794,7 @@ pub(crate) async fn async_main() -> Result<()> {
                             &entries,
                             pending_request_count(pending.as_ref()),
                             roster_heading,
-                            load_owner_key().is_some(),
+                            tunlion_core::owner_key::owner_pub(&crate::settings::config_dir()).is_some(),
                             w,
                         );
                         // Outstanding invitations, beside the devices they may

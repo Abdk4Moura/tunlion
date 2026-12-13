@@ -190,7 +190,7 @@ pub fn accept_renewal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use filament_id::UserKey;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
     const DEV: [u8; 32] = [7u8; 32];
     const OTHER: [u8; 32] = [9u8; 32];
@@ -277,14 +277,14 @@ mod tests {
         assert!(renewal_due(&cert, 5));
     }
 
-    fn pair(uk: &UserKey, issued: u64, ttl: u64) -> DeviceCert {
-        DeviceCert::certify(uk, DEV, issued, ttl).unwrap()
+    fn pair(uk: &ring::signature::Ed25519KeyPair, issued: u64, ttl: u64) -> DeviceCert {
+        DeviceCert::certify_with(uk, DEV, issued, ttl).unwrap()
     }
 
     /// Deterministic and in-memory: these tests are about the decision rules,
     /// so they must not depend on a config dir or a process-global env var.
-    fn key(seed: u8) -> UserKey {
-        UserKey::from_seed(&[seed; 32]).unwrap()
+    fn key(seed: u8) -> ring::signature::Ed25519KeyPair {
+        ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
     }
 
     /// The bound renewal exists to enforce must not be widened BY renewing.
@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn a_longer_certificate_from_the_same_owner_is_accepted() {
         let uk = key(1);
-        let owner = uk.public_key_bytes();
+        let owner = uk.public_key().as_ref().try_into().unwrap();
         let old = pair(&uk, 1_000, 1_000);
         let new = pair(&uk, 1_500, 1_000);
         accept_renewal(&old, &new, &owner, 1_600).expect("same owner, later expiry");
@@ -404,9 +404,9 @@ mod tests {
     #[test]
     fn renewal_may_not_change_the_device_key() {
         let uk = key(1);
-        let owner = uk.public_key_bytes();
+        let owner = uk.public_key().as_ref().try_into().unwrap();
         let old = pair(&uk, 1_000, 1_000);
-        let new = DeviceCert::certify(&uk, OTHER, 1_500, 1_000).unwrap();
+        let new = DeviceCert::certify_with(&uk, OTHER, 1_500, 1_000).unwrap();
         assert!(accept_renewal(&old, &new, &owner, 1_600).is_err());
     }
 
@@ -415,7 +415,7 @@ mod tests {
     fn a_stranger_cannot_renew_our_certificate() {
         let mine = key(2);
         let attacker = key(3);
-        let owner = mine.public_key_bytes();
+        let owner = mine.public_key().as_ref().try_into().unwrap();
         let old = pair(&mine, 1_000, 1_000);
         let forged = pair(&attacker, 1_500, 1_000);
         assert!(accept_renewal(&old, &forged, &owner, 1_600).is_err());
@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn an_older_certificate_cannot_replace_a_newer_one() {
         let uk = key(1);
-        let owner = uk.public_key_bytes();
+        let owner = uk.public_key().as_ref().try_into().unwrap();
         let new = pair(&uk, 1_500, 1_000);
         let old = pair(&uk, 1_000, 1_000);
         assert!(accept_renewal(&new, &old, &owner, 1_600).is_err());

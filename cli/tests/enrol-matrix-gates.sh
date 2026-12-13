@@ -171,7 +171,8 @@ for line in open(sys.argv[1], errors="replace"):
     except ValueError:
         continue
     err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
-    if ev.get("ok") is False and err.get("code") == "usage" and err.get("exit") == 2 and "no owner key" in err.get("message", "").lower():
+    msg = err.get("message", "").lower()
+    if ev.get("ok") is False and err.get("code") == "usage" and err.get("exit") == 2 and ("no owner key" in msg or "your owner key is on" in msg):
         print("OK")
         sys.exit(0)
 sys.exit(1)
@@ -239,31 +240,36 @@ else
   fi
 fi
 
-# --- C6: owner-device registry key only (no legacy identity/user-key) -> fresh CLI ---
-say "C6: owner-device key in registry (empty legacy user-key) -> fresh CLI"
+# --- C6: owner-Mac-shaped fixture (access/owner-device.pkcs8 + identity/device-cert.json only) -> fresh CLI ---
+say "C6: owner-Mac-shaped fixture (registry only, identity/ has only device-cert.json) -> fresh CLI"
 DO="$WORK/owner-registry-only"
 DJ2="$WORK/cli-mesh-joiner"
 mkdir -p "$DO" "$DJ2"
 timeout -k 5 30 env TUNLION_CONFIG_DIR="$DO" "$BIN" init --name owner-mesh --recovery-file "$DO/recovery.txt" --yes > /dev/null 2>&1
-rm -f "$DO/identity/user-key"
+cp "$DJ/identity/device-cert.json" "$DO/identity/device-cert.json"
 timeout -k 5 15 env TUNLION_CONFIG_DIR="$DJ2" "$BIN" set name cli-mesh-joiner > /dev/null 2>&1 || true
 : > "$WORK/c6-add.log"
+T_C6_START=$(date +%s%3N)
 env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c6-add.log" 2>&1 &
 ADD_PID=$!
 CODE_C6="$(wait_for_code "$WORK/c6-add.log" "$ADD_PID" || true)"
+T_C6_CODE=$(date +%s%3N)
 if [ -z "$CODE_C6" ]; then
-  bad "C6: add --for device with owner-device registry key did not emit a code"
+  bad "C6: add --for device with owner-device registry key did not emit a code: $(cat "$WORK/c6-add.log" 2>/dev/null)"
   kill "$ADD_PID" 2>/dev/null || true
 else
   timeout -k 5 30 env TUNLION_CONFIG_DIR="$DJ2" "$BIN" --server "$SERVER" join "$CODE_C6" > "$WORK/c6-join.log" 2>&1
   J_RC=$?
   wait "$ADD_PID"; A_RC=$?
+  T_C6_DONE=$(date +%s%3N)
   T_INV="$(device_tier "$DO" "cli-mesh-joiner")"
   T_JOIN="$(device_tier "$DJ2" "owner-mesh")"
-  if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ]; then
-    ok "C6: FLEET on both sides with owner-device registry key only (inv=$T_INV join=$T_JOIN)"
+  ID_FILES="$(ls -1 "$DO/identity" 2>/dev/null | tr '\n' ' ')"
+  if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ] \
+     && [ -f "$DO/access/owner-device.pkcs8" ] && [ "$ID_FILES" = "device-cert.json " ]; then
+    ok "C6: FLEET on both sides with owner-Mac fixture (code=$((T_C6_CODE - T_C6_START))ms total=$((T_C6_DONE - T_C6_START))ms inv=$T_INV join=$T_JOIN)"
   else
-    bad "C6: expected FLEET on both sides (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN)"
+    bad "C6: expected FLEET on both sides and identity/=[device-cert.json] (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN id_files='$ID_FILES')"
   fi
 fi
 
@@ -371,28 +377,49 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
   say "A1: own + loadable -> Android emulator clean install (name=EmuOwn)"
   emu_prepare_clean
   : > "$WORK/a1-add.log"
+  T_A1_START=$(date +%s%3N)
   env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/a1-add.log" 2>&1 &
   ADD_PID=$!
   CODE_A1="$(wait_for_code "$WORK/a1-add.log" "$ADD_PID" || true)"
+  T_A1_CODE=$(date +%s%3N)
   if [ -z "$CODE_A1" ]; then
     bad "A1: add did not emit a code"
     kill "$ADD_PID" 2>/dev/null || true
   else
     if emu_drive_join "$CODE_A1" "EmuOwn"; then
+      T_A1_TAPPED=$(date +%s%3N)
       wait_pid_bounded "$ADD_PID" 35; A_RC=$?
+      T_A1_ENROLLED=$(date +%s%3N)
     else
+      T_A1_TAPPED=$(date +%s%3N)
+      T_A1_ENROLLED=$T_A1_TAPPED
       kill "$ADD_PID" 2>/dev/null || true; A_RC=1
     fi
     UI_JOINED=0
     if emu_wait_text "This phone joined"; then
       UI_JOINED=1
     fi
+    T_A1_VERIFIED=$(date +%s%3N)
     T_INV="$(device_tier "$DA" "EmuOwn")"
     UI_TXT="$(emu_dump_texts)"
-    if [ "$A_RC" -eq 0 ] && [ "$UI_JOINED" -eq 1 ] && [ "$T_INV" = "FLEET" ] && echo "$UI_TXT" | grep -q "It's one of your devices now"; then
-      ok "A1: EmuOwn is FLEET on inviter and Android shows owned"
+    UI_HOME_FLEET=0
+    if [ "$UI_JOINED" -eq 1 ] && emu_tap_text "Done"; then
+      if emu_wait_text "owner-host"; then
+        UI_HOME_FLEET=1
+      elif emu_tap_text "1 offline" && emu_wait_text "owner-host"; then
+        UI_HOME_FLEET=1
+      fi
+      HOME_TXT="$(emu_dump_texts)"
+      if echo "$HOME_TXT" | grep -q 'text="Paired"'; then
+        UI_HOME_FLEET=0
+      fi
+    fi
+    T_A1_HOME=$(date +%s%3N)
+    say "A1 timings: code_shown=$((T_A1_CODE - T_A1_START))ms enrolled=$((T_A1_ENROLLED - T_A1_TAPPED))ms ui_joined=$((T_A1_VERIFIED - T_A1_TAPPED))ms home=$((T_A1_HOME - T_A1_VERIFIED))ms"
+    if [ "$A_RC" -eq 0 ] && [ "$UI_JOINED" -eq 1 ] && [ "$UI_HOME_FLEET" -eq 1 ] && [ "$T_INV" = "FLEET" ] && echo "$UI_TXT" | grep -q "It's one of your devices now"; then
+      ok "A1: EmuOwn is FLEET on inviter, Android shows owned, and Home lists owner-host under Your devices"
     else
-      bad "A1: expected EmuOwn=FLEET and owned UI (A_RC=$A_RC ui_joined=$UI_JOINED inv_EmuOwn=$T_INV dev_tier=$(device_tier "$DA" "device"))"
+      bad "A1: expected EmuOwn=FLEET, owned UI, and Home owner-host (A_RC=$A_RC ui_joined=$UI_JOINED home_fleet=$UI_HOME_FLEET inv_EmuOwn=$T_INV dev_tier=$(device_tier "$DA" "device"))"
     fi
   fi
 

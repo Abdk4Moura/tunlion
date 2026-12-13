@@ -42,7 +42,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
 
     // Keep the preview's existing identity directory. Never migrate or replace keys.
     private val root = File(context.filesDir, "tunlion")
-    private val config = if (File(root, "identity.ed25519").exists() || File(root, "identity/device-cert.json").exists()) root else File(root, "state")
+    private val config = if (File(root, "access").exists() || File(root, "identity/device-cert.json").exists()) root else File(root, "state")
     private val inbox = File(config, "inbox").apply { mkdirs() }
     private val session by lazy { CoreSession.open(config.absolutePath).also { it.setOwnerSigner(ChipSigner()) } }
     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)

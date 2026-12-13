@@ -669,7 +669,7 @@ fn the_config_dir_is_tunlion_and_never_the_filament_dir() {
     let home = work.join("home");
     let other = home.join(".config").join("filament");
     std::fs::create_dir_all(&other).unwrap();
-    std::fs::write(other.join("identity.ed25519"), b"filament's key").unwrap();
+    std::fs::write(other.join("access/owner-device.pkcs8"), b"filament's key").unwrap();
 
     let _guard = crate::tests::lock_test_config();
     let old_home = std::env::var_os("HOME");
@@ -695,7 +695,7 @@ fn the_config_dir_is_tunlion_and_never_the_filament_dir() {
     assert!(!names.iter().any(|n| n == "filament"), "config dir is filament's: {dir:?}");
     assert_ne!(dir, other);
     assert_eq!(
-        std::fs::read(other.join("identity.ed25519")).unwrap(),
+        std::fs::read(other.join("access/owner-device.pkcs8")).unwrap(),
         b"filament's key",
         "filament's config must be left exactly as it was"
     );

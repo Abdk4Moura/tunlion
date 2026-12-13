@@ -13,7 +13,6 @@ use crate::delegated_device_state;
 use crate::devices_store::devices_upsert_atomic;
 use crate::fleet_ui;
 use crate::identity;
-use crate::load_owner_key;
 use crate::local_device_cert;
 use crate::ui;
 use crate::warm_device_names;
@@ -339,13 +338,12 @@ pub(crate) fn remaining_span(secs: u64) -> String {
 /// under). A device whose cert chains to THIS key is fleet, not external; so
 /// a spoke stops filing its owner under "other people". Used by `devices`.
 pub(crate) fn same_owner_key() -> Option<[u8; 32]> {
-    load_owner_key()
-        .map(|key| key.public_key_bytes())
-        .or_else(|| local_device_cert().map(|c| c.user_pub))
+    tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
+        .or_else(|| local_device_cert().filter(|c| !c.is_self_cert()).map(|c| c.user_pub))
         // Display only: after this device's own access ended its certificate
         // no longer verifies, and the owner it joined was relabelled
         // "EXTERNAL / other people". It is still that owner.
-        .or_else(|| own_cert_ignoring_expiry().map(|c| c.user_pub))
+        .or_else(|| own_cert_ignoring_expiry().filter(|c| !c.is_self_cert()).map(|c| c.user_pub))
 }
 
 /// This device's own certificate as stored, WITHOUT the expiry check: for
@@ -509,7 +507,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     let same_owner = same_owner_key();
     // This device joined someone and its own access has ended: the rows of
     // that owner's devices say so instead of listing what it may no longer do.
-    let own_ended = if load_owner_key().is_none() {
+    let own_ended = if tunlion_core::owner_key::owner_pub(&crate::settings::config_dir()).is_none() {
         own_cert_ignoring_expiry().filter(|c| c.expires <= identity::now_secs())
     } else {
         None
@@ -620,7 +618,10 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             let sibling_pub = record
                 .filter(|r| r["secret"].as_str().is_none_or(str::is_empty))
                 .and(cert.as_ref())
-                .filter(|c| same_owner.as_ref() == Some(&c.user_pub) && load_owner_key().is_none())
+                .filter(|c| {
+                    same_owner.as_ref() == Some(&c.user_pub)
+                        && tunlion_core::owner_key::owner_pub(&config_dir).is_none()
+                })
                 .map(|c| c.device_pub);
             // The row's verdict, as `doctor` gives one: the worst state, in
             // a word and a severity, and a few plain words of detail. What it

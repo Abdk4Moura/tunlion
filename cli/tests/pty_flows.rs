@@ -500,7 +500,7 @@ fn temporary_access_cancel_and_failed_connect_do_not_remember_device() {
         // the activation marker on this side.
         assert!(!screen.contains("Sharing with"), "drafting reached running access:\n{}", tail(&screen));
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
-        for entry in ["identity.ed25519", "identity/device-cert.json", "devices.json", "capabilities.json"] {
+        for entry in ["access/owner-device.pkcs8", "identity/device-cert.json", "devices.json", "capabilities.json"] {
             assert!(!dir.join(entry).exists(), "drafting wrote {entry}");
         }
         if !activate { assert!(!dir.join("overlay.ed25519").exists(), "cancel created transport keys"); }
@@ -690,7 +690,7 @@ fn temporary_service_pairing_uses_real_transport_and_end_closes_the_socket() {
     for label in ["temporary-live-host", "temporary-live-recipient"] {
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
         assert!(dir.join("overlay.ed25519").exists(), "confirmed mutation did not persist the internal device key");
-        for file in ["devices.json", "identity.ed25519", "identity/device-cert.json", "armed.json", "capabilities.json", "up.pid"] {
+        for file in ["devices.json", "access/owner-device.pkcs8", "identity/device-cert.json", "armed.json", "capabilities.json", "up.pid"] {
             assert!(!dir.join(file).exists(), "temporary access wrote standing state: {file}");
         }
     }
@@ -875,7 +875,7 @@ fn temporary_service_revisions_remove_only_the_selected_resource_and_require_acc
     assert!(host.wait_for("peer acknowledged", 15), "host did not receive the teardown receipt:\n{}", tail(&host.text()));
     for label in ["temporary-revision-host", "temporary-revision-recipient"] {
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
-        for file in ["devices.json", "identity.ed25519", "identity/device-cert.json", "armed.json"] { assert!(!dir.join(file).exists(), "temporary revision wrote {file}"); }
+        for file in ["devices.json", "access/owner-device.pkcs8", "identity/device-cert.json", "armed.json"] { assert!(!dir.join(file).exists(), "temporary revision wrote {file}"); }
     }
     eprintln!("REAL MULTI-SERVICE REVISION PASS: both ports used; removal closes one while retained stream lives; addition waits for signed review acceptance; End received");
 }
@@ -898,7 +898,7 @@ fn declining_a_temporary_service_offer_never_activates_a_listener_or_contact() {
     assert!(!recipient.text().contains("\u{2713} Connected \u{b7}"));
     for label in ["temporary-decline-host", "temporary-decline-recipient"] {
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
-        for file in ["devices.json", "identity.ed25519", "identity/device-cert.json", "armed.json"] { assert!(!dir.join(file).exists(), "decline wrote {file}"); }
+        for file in ["devices.json", "access/owner-device.pkcs8", "identity/device-cert.json", "armed.json"] { assert!(!dir.join(file).exists(), "decline wrote {file}"); }
     }
 }
 
@@ -941,7 +941,7 @@ fn ending_while_a_revised_scope_is_being_reviewed_cancels_the_review_and_closes_
     assert!(!recipient.text()[after_end..].contains("\u{2713} Connected \u{b7}"));
     for label in ["temporary-review-end-host", "temporary-review-end-recipient"] {
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
-        for file in ["devices.json", "identity.ed25519", "identity/device-cert.json", "armed.json"] {
+        for file in ["devices.json", "access/owner-device.pkcs8", "identity/device-cert.json", "armed.json"] {
             assert!(!dir.join(file).exists(), "review/End race wrote standing state: {file}");
         }
     }
@@ -1044,7 +1044,7 @@ fn temporary_folder_browse_binary_read_and_download_use_the_scoped_real_endpoint
     assert!(recipient.wait_for_from(at, "Temporary access ended", 15), "HOST:\n{}\nRECIPIENT:\n{}", tail(&host.text()), tail(&recipient.text()));
     assert!(host.wait_for("peer acknowledged", 15), "{}", tail(&host.text()));
     for dir in [&host_dir, &recipient_dir] {
-        for file in ["devices.json", "identity.ed25519", "identity/device-cert.json", "armed.json"] { assert!(!dir.join(file).exists(), "folder access wrote standing state: {file}"); }
+        for file in ["devices.json", "access/owner-device.pkcs8", "identity/device-cert.json", "armed.json"] { assert!(!dir.join(file).exists(), "folder access wrote standing state: {file}"); }
     }
     eprintln!("REAL FOLDER DOWNLOAD PASS: authenticated RO browse, binary/empty reads and exact private no-clobber publication, symlink escape refused, acknowledged End; no mount claim");
 }
@@ -1081,7 +1081,7 @@ fn temporary_shell_pty_io_resize_and_end_teardown_are_scoped_and_never_use_stand
     for label in ["temporary-shell-host", "temporary-shell-recipient"] {
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
         assert!(dir.join("overlay.ed25519").exists(), "confirmed temporary mutation did not persist the internal key");
-        for file in ["devices.json", "identity.ed25519", "identity/device-cert.json", "armed.json", "capabilities.json", "up.pid"] {
+        for file in ["devices.json", "access/owner-device.pkcs8", "identity/device-cert.json", "armed.json", "capabilities.json", "up.pid"] {
             assert!(!dir.join(file).exists(), "temporary shell wrote standing state: {file}");
         }
     }
@@ -1133,7 +1133,7 @@ fn removing_shell_from_the_live_scope_ends_the_remote_pty_without_a_standing_ses
     assert!(host.wait_for("peer acknowledged", 20), "{}", tail(&host.text()));
     for label in ["temporary-shell-remove-host", "temporary-shell-remove-recipient"] {
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
-        for file in ["devices.json", "identity.ed25519", "identity/device-cert.json", "armed.json", "exec.groups"] {
+        for file in ["devices.json", "access/owner-device.pkcs8", "identity/device-cert.json", "armed.json", "exec.groups"] {
             assert!(!dir.join(file).exists(), "removed temporary shell left standing state: {file}");
         }
     }
@@ -1170,7 +1170,7 @@ fn temporary_shell_expiry_tears_down_the_pty_and_the_agreement() {
     assert!(host.wait_for("peer acknowledged", 25), "expiry did not close the agreement:\n{}", tail(&host.text()));
     for label in ["temporary-shell-expiry-host", "temporary-shell-expiry-recipient"] {
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
-        for file in ["devices.json", "identity.ed25519", "identity/device-cert.json", "armed.json", "exec.groups"] {
+        for file in ["devices.json", "access/owner-device.pkcs8", "identity/device-cert.json", "armed.json", "exec.groups"] {
             assert!(!dir.join(file).exists(), "expired temporary shell left standing state: {file}");
         }
     }

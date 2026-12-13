@@ -165,10 +165,7 @@ pub(crate) fn up_needs_identity() -> Option<anyhow::Error> {
 /// Reads only. `join` refuses a device for which this is true, which is why
 /// nothing that merely LOOKS at the identity may make it true.
 pub(crate) fn has_identity() -> bool {
-    identity::UserKey::load(&crate::platform::PlatformKeyStore)
-        .ok()
-        .flatten()
-        .is_some()
+    filament_peerloop::access_store::PersistentAccessStore::has_files(&settings::config_dir())
         || local_device_cert_path().exists()
 }
 
@@ -221,56 +218,30 @@ pub(crate) fn no_identity(json: bool) -> anyhow::Error {
 /// a stored device cert, install the service, or touch anything outside the
 /// config dir. `local_device_cert()` mints the self-cert on demand, so an
 /// implicit identity pairs the same as an `init`ed one.
-pub(crate) fn ensure_user_key(json: bool) -> Result<identity::UserKey> {
-    let (key, created) = ensure_user_key_inner()?;
-    if created && !json {
-        ui::say(&format!(
-            "  created your identity at {}  (tunlion id to see it)",
-            settings::config_dir().display()
-        ));
-    }
-    Ok(key)
-}
-
-/// `(key, created)`: the bool is what the tests count. Two concurrent first
-/// commands must yield ONE identity, so creation happens under an exclusive
-/// lock on a sidecar in the config dir (the key file itself is written by
-/// temp + rename, so a lock on its inode would be replaced out from under a
-/// holder; same reasoning as `DevicesFileLock`), and the load is repeated
-/// under the lock. The seed is written by `SecretFile` (0600, atomic).
-pub(crate) fn ensure_user_key_inner() -> Result<(identity::UserKey, bool)> {
-    let store = crate::platform::PlatformKeyStore;
-    if let Some(key) = identity::UserKey::load(&store)? {
-        return Ok((key, false));
-    }
-    // A joined device holds a certificate from another owner and, by design,
-    // no owner signing key. Minting one here would turn it into a second
-    // owner behind the user's back; `join` refuses a device that has a key
-    // for the same reason from the other side.
-    if local_device_cert_path().exists() {
-        bail!(
-            "this is a joined device: it holds no owner signing key, so it cannot sign this. \
-             Run the command on the owner's machine."
-        );
-    }
-    if implicit_init_disabled() {
-        bail!("no identity. Run `tunlion init` first");
-    }
+pub(crate) fn ensure_owner_device_signer(_json: bool) -> Result<ring::signature::Ed25519KeyPair> {
     let dir = settings::config_dir();
-    if !dir.exists() {
-        crate::platform::create_private_dir_all(&dir)
-            .with_context(|| format!("create config dir {}", dir.display()))?;
-        crate::platform::tighten_new_dir(&dir);
+    match tunlion_core::owner_key::owner_authority(&dir) {
+        tunlion_core::OwnerAuthority::OwnerDevice => {
+            tunlion_core::owner_key::load_owner_device_signer(&dir).map_err(|e| anyhow::anyhow!("{e}"))
+        }
+        tunlion_core::OwnerAuthority::PasskeyHere => {
+            bail!(
+                "this device only holds a Touch ID / passkey owner key; \
+                 minting an invitation file requires an owner-device key \
+                 (use `tunlion add --for device --via code` or add an owner-device key via `tunlion owner`)"
+            );
+        }
+        tunlion_core::OwnerAuthority::Bootstrap => {
+            bail!("no identity. Run `tunlion init` first");
+        }
+        ref auth => {
+            let msg = match crate::dispatch::own_device_choice_for_authority(auth) {
+                Err(msg) => msg,
+                Ok(()) => "this device holds no owner-device signing key".to_string(),
+            };
+            bail!("{msg}");
+        }
     }
-    let _lock = crate::platform::DevicesFileLock::acquire_at(&dir.join("identity.lock"))?;
-    if let Some(key) = identity::UserKey::load(&store)? {
-        return Ok((key, false));
-    }
-    // Recoverable form (seed + phrase), not a bare pkcs8: the phrase is not
-    // shown now (nothing worth recovering yet) but must exist for the first
-    // verb that creates something worth losing to show it.
-    let key = identity::PendingIdentity::generate()?.commit(&store)?;
-    Ok((key, true))
 }
 
 fn confirm_recovery_phrase(words: &[&str], phrase: &str) -> Result<()> {
@@ -374,7 +345,7 @@ pub(crate) fn resolve_init_inbox(
 /// Why `init` must not run here, or None when it may.
 ///
 /// Init MINTS an identity. It used to look only for the owner key
-/// (`identity.ed25519`), and a JOINED device has none: it holds a device
+/// registry (`access/`), and a JOINED device has none: it holds a device
 /// certificate (`identity/device-cert.json`) signed by someone else's key. So a
 /// scripted `init --name x --recovery-file f -y` on a joined device, daemon
 /// running, printed "identity created ... Setup complete", made the device an
@@ -436,8 +407,7 @@ fn joined_owner_fingerprint() -> Option<String> {
     Some(fp)
 }
 
-/// The 8-hex fingerprint of an owner public key, as `UserKey::fingerprint`
-/// and `id` render it. Pure.
+/// The 8-hex fingerprint of an owner public key, as `id` renders it. Pure.
 pub(crate) fn owner_fingerprint_of(user_pub: &[u8; 32]) -> String {
     hex::encode(user_pub).chars().take(8).collect()
 }
@@ -453,11 +423,11 @@ pub(crate) async fn init_experience(
     background: bool,
     no_background: bool,
 ) -> Result<()> {
-    let store = crate::platform::PlatformKeyStore;
+    let cfg = settings::config_dir();
     // Refusals first, before any flag check: init never replaces an identity.
     if let Some(why) = init_refusal(
         crate::daemon_alive(),
-        identity::UserKey::load(&store)?.map(|k| k.fingerprint()),
+        tunlion_core::owner_key::owner_pub(&cfg).map(|p| hex::encode(&p[..4])),
         joined_owner_fingerprint(),
     ) {
         bail!("{why}");
@@ -515,45 +485,30 @@ pub(crate) async fn init_experience(
         crate::platform::Paths::home_dir_known().is_some(),
         config_fallback,
     )?;
-    let pending = identity::PendingIdentity::generate()?;
-    let phrase = Zeroizing::new(pending.mnemonic().to_string());
-    let words = pending.mnemonic().words().collect::<Vec<_>>();
+    let gen_phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate()?;
+    let words: Vec<&str> = gen_phrase.words().to_vec();
+    let phrase = Zeroizing::new(words.join(" "));
 
-    // ORDER MATTERS. The identity is persisted (atomically) FIRST and the
-    // recovery phrase written SECOND, and a failed phrase write takes the
-    // identity back out. The reverse order left an orphan phrase file on a
-    // read-only HOME: the phrase was written, the identity commit failed, and the
-    // file on disk recovered an identity that never existed. The interactive path
-    // only shows the phrase (nothing to clean up), so it confirms first as before.
     let interactive_phrase = recovery_file.is_none() && recovery_fd.is_none();
     if interactive_phrase {
         confirm_recovery_phrase(&words, phrase.as_str())?;
     }
-    let user_key = pending.commit(&store)?;
     if !interactive_phrase {
         let exported = match (recovery_file.as_deref(), recovery_fd) {
             (Some(path), _) => write_owner_only_file(path, phrase.as_str()),
             (None, Some(fd)) => write_owner_only_fd(fd, phrase.as_str()),
             (None, None) => Ok(()),
         };
-        if let Err(e) = exported {
-            // No identity without its way back: undo the commit.
-            let key_path = identity::user_key_path(&store);
-            let undone = std::fs::remove_file(&key_path).is_ok();
-            return Err(e.context(if undone {
-                "could not export the recovery phrase, so the identity was NOT created".to_string()
-            } else {
-                format!(
-                    "could not export the recovery phrase, and could not remove the new identity at {}; delete it before running init again",
-                    key_path.display()
-                )
-            }));
-        }
+        exported.context("could not export the recovery phrase, so the identity was NOT created")?;
     }
+    tunlion_core::owner_key::bootstrap_registry_with_phrase(&cfg, phrase.as_str())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let signer = tunlion_core::owner_key::load_owner_device_signer(&cfg)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     config_set("name", &device_name)?;
     config_set("dir", &inbox.display().to_string())?;
     crate::platform::create_inbox_dir(&inbox)?;
-    certify_local_device(&user_key, &device_name)?;
+    certify_local_device(&signer, &device_name)?;
     // The identity is saved: say so now, and say it is DONE. Everything after
     // this line is optional, and a first-time user dropped into a password
     // prompt with no word that setup had finished could not tell which part of
@@ -660,7 +615,7 @@ pub(crate) async fn init_experience(
             serde_json::to_string_pretty(&json!({
                 "ok": true,
                 "verb": "init",
-                "identity": user_key.fingerprint(),
+                "identity": tunlion_core::owner_key::owner_pub(&cfg).map(|p| hex::encode(&p[..4])).unwrap_or_default(),
                 "role": "owner",
                 "device": device_name,
                 "inbox": inbox,
@@ -907,8 +862,8 @@ pub(crate) async fn join_cmd(
     // Invitation material already read (the guided accept prompt).
     material: Option<Zeroizing<String>>,
 ) -> Result<()> {
-    if let Some(existing) = identity::UserKey::load(&crate::platform::PlatformKeyStore)? {
-        bail!("{}", join_refusal_with_identity(&existing.fingerprint()));
+    if let Some(pub_bytes) = tunlion_core::owner_key::owner_pub(&settings::config_dir()) {
+        bail!("{}", join_refusal_with_identity(&hex::encode(&pub_bytes[..4])));
     }
     if local_device_cert_path().exists() {
         bail!("{}", join_refusal_already_joined());
@@ -1037,29 +992,16 @@ mod recovery_qr_tests {
         let qr = format!("{RECOVERY_QR_PREFIX}{WORDS}");
         assert_eq!(recovery_words(&qr), WORDS);
         assert_eq!(recovery_words(&format!("{qr}\n")), WORDS);
-        // And the stripped words really restore (same identity as the bare
-        // phrase; the golden value lives in filament-id).
-        let dir = std::env::temp_dir().join(format!("recovery-qr-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        struct Store(std::path::PathBuf);
-        impl crate::identity::KeyStore for Store {
-            fn write_secret(&self, path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-                std::fs::write(path, data)
-            }
-            fn read(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-                std::fs::read(path)
-            }
-            fn config_path(&self, relative: &str) -> std::path::PathBuf {
-                self.0.join(relative)
-            }
-        }
-        let key = crate::identity::UserKey::restore(&Store(dir.clone()), recovery_words(&qr)).unwrap();
-        assert_eq!(
-            key.public_key_hex(),
-            "2562276a8902accb0bff0b4f09bc8014bf10639be6734fb4c2ceda9594964205"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        // And the stripped words really restore to the same registry identity as the bare phrase.
+        let expected = tunlion_owner_proof::phrase::RecoveryPhrase::parse(WORDS)
+            .unwrap()
+            .signing_key()
+            .public_key();
+        let restored = tunlion_owner_proof::phrase::RecoveryPhrase::parse(recovery_words(&qr))
+            .unwrap()
+            .signing_key()
+            .public_key();
+        assert_eq!(restored, expected);
     }
 
     /// Pinned by the SHA-256 of the original prefix
@@ -1265,7 +1207,7 @@ mod first_run_tests {
             .expect("the id arm must exist")
             .1;
         let arm = arm.split("\n        Cmd::").next().unwrap_or(arm);
-        assert!(!arm.contains("ensure_user_key"), "`tunlion id` must not create an identity");
+        assert!(!arm.contains("bootstrap_registry"), "`tunlion id` must not create an identity");
         assert!(arm.contains("no_identity("), "`tunlion id` answers no_identity instead");
     }
 }

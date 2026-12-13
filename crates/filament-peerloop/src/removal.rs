@@ -655,7 +655,7 @@ impl DeviceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use filament_id::UserKey;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
     use serde_json::json;
     use std::path::Path;
 
@@ -836,8 +836,8 @@ mod tests {
     fn cut_off_keeps_the_record() {
         let root = TestRoot::new("cut");
         let store = root.store();
-        let owner_key = UserKey::from_seed(&[0x33u8; 32]).unwrap();
-        let owner = owner_key.public_key_bytes();
+        let owner_key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x33u8; 32]).unwrap();
+        let owner = owner_key.public_key().as_ref().try_into().unwrap();
         let cert = cert(0x11, owner, 1_000);
         write_devices(root.path(), &[record("beta", &cert, false)]);
         let plan = plan_removal(

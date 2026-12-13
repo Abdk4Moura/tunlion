@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use filament_cap::ephemeral::Reuse;
-use filament_id::UserKey;
+use filament_id::DeviceCert;
 use filament_peerloop::access_store::{is_owner_enrolled, now_utc_secs, PersistentAccessStore};
 use filament_peerloop::invitation::{self as policy, InvitationKind, InvitationRequest};
 use filament_peerloop::recv::store::{record_is_ephemeral, DeviceStore};
@@ -539,15 +539,13 @@ impl Core {
     /// bounded); call it off the UI thread.
     pub fn make_join_code(&self, kind: JoinCodeKind, request: JoinCodeRequest) -> Result<JoinCode, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let owner = UserKey::load(&store.keystore())
-            .map_err(|e| CoreError::Identity(format!("{e:#}")))?
-            .ok_or_else(|| CoreError::Identity(NO_OWNER.into()))?;
+        let owner = crate::owner_key::load_owner_device_signer(&self.dir)?;
         let request = policy_request(kind, &request, self.owner_display_name())?;
         // Every refusal of the request comes before the receiver starts.
         policy::preview_request(&request, filament_id::now_secs()).map_err(usage)?;
         self.ensure_listening()?;
         let before = device_pubs(&store);
-        let minted = policy::mint_armed(&store, owner.keypair(), &request, filament_id::now_secs()).map_err(usage)?;
+        let minted = policy::mint_armed(&store, &owner, &request, filament_id::now_secs()).map_err(usage)?;
         let key_id = hex::encode(minted.invitation.enroll_pub);
         let id = key_id.get(..12).unwrap_or(&key_id).to_string();
         let total = reuse_total(&minted.preview.reuse);
@@ -881,29 +879,7 @@ fn redeem_persist_grant(
             "this device already holds a certificate; refusing to overwrite it".into(),
         ));
     }
-    if grant.get("device_cert").is_some_and(|v| !v.is_null()) {
-        let cert = filament_id::DeviceCert::from_json(&grant["device_cert"])
-            .ok_or_else(|| CoreError::Refused("the enrolment carried no certificate".into()))?;
-        if cert.device_pub != our_pub {
-            return Err(CoreError::Refused(
-                "the certificate names a different device; refusing it".into(),
-            ));
-        }
-        cert.verify(filament_id::now_secs())
-            .map_err(|e| CoreError::Refused(format!("the certificate does not verify: {e}")))?;
-        let owner_name = filament_peerloop::own_enrol::claimed_name(
-            grant["owner_name"].as_str().unwrap_or("owner"),
-        );
-        secret_write::SecretFile::write_str(
-            &path,
-            &serde_json::to_string_pretty(&serde_json::json!({
-                "name": owner_name,
-                "cert": cert.to_json(),
-            }))
-            .map_err(|e| CoreError::Io(e.to_string()))?,
-        )
-        .map_err(|e| CoreError::Io(e.to_string()))?;
-    } else if let Some(arr) = grant.get("mesh_frames").and_then(|v| v.as_array()) {
+    if let Some(arr) = grant.get("mesh_frames").and_then(|v| v.as_array()) {
         use base64::Engine as _;
         let root_hex = grant["root"]
             .as_str()
@@ -1669,7 +1645,7 @@ mod tests {
         let core = Core::open(dir.path().join("cfg")).unwrap();
         assert_eq!(core.make_join_code(JoinCodeKind::OwnDevice, req()), Err(CoreError::Identity(NO_OWNER.into())));
         assert!(core.invitations().unwrap().is_empty());
-        assert!(!core.config_dir().join("identity.ed25519").exists(), "no identity is minted on the way");
+        assert!(!core.config_dir().join("access").exists(), "no identity is minted on the way");
     }
 
     #[test]
@@ -1689,9 +1665,9 @@ mod tests {
         // receiver: the status reads the same files.
         let (_dir, core) = owner_core();
         let store = DeviceStore::open(core.config_dir());
-        let owner = UserKey::load(&store.keystore()).unwrap().unwrap();
+        let owner = crate::owner_key::load_owner_device_signer(core.config_dir()).unwrap();
         let r = policy_request(JoinCodeKind::Person, &req(), "ada".into()).unwrap();
-        let minted = policy::mint_armed(&store, owner.keypair(), &r, filament_id::now_secs()).unwrap();
+        let minted = policy::mint_armed(&store, &owner, &r, filament_id::now_secs()).unwrap();
         let id = hex::encode(minted.invitation.enroll_pub)[..12].to_string();
         let status = core.join_code_status(&id).unwrap();
         assert_eq!((status.kind, status.uses, status.joined.len()), (JoinCodeKind::Person, 0, 0));
@@ -1709,14 +1685,14 @@ mod tests {
         // one of the owner's devices; a person's never is.
         let (_dir, core) = owner_core();
         let store = DeviceStore::open(core.config_dir());
-        let owner = UserKey::load(&store.keystore()).unwrap().unwrap();
+        let owner = crate::owner_key::load_owner_device_signer(core.config_dir()).unwrap();
         for (kind, person, ephemeral) in [
             (JoinCodeKind::OwnDevice, false, false),
             (JoinCodeKind::Person, true, false),
             (JoinCodeKind::JoinKey, false, true),
         ] {
             let r = policy_request(kind, &req(), "ada".into()).unwrap();
-            let token = policy::mint_armed(&store, owner.keypair(), &r, filament_id::now_secs()).unwrap().token_text();
+            let token = policy::mint_armed(&store, &owner, &r, filament_id::now_secs()).unwrap().token_text();
             let invitation = filament_cap::ephemeral::parse_invitation(&token).unwrap();
             assert_eq!((invitation.person, invitation.ephemeral), (person, ephemeral), "{kind:?}");
             assert_eq!(invitation.owner_name, "ada");

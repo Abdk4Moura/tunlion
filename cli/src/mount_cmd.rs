@@ -14,7 +14,6 @@ use crate::default_mount_point;
 use crate::device_view::device_cert_for;
 use crate::devices_store::devices_load;
 use crate::interactive_requested;
-use crate::load_owner_key;
 use crate::mount_proto;
 use crate::principal_ceiling_for;
 use crate::prompt_line;
@@ -97,7 +96,6 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
 /// A writer that adds a file to the config dir must add it here, or `reset`
 /// stops being the clean slate it says it is. Lock sidecars come last.
 pub(crate) const RESET_STATE: &[(&str, &str)] = &[
-    ("identity.ed25519", "user identity key"),
     ("identity", "local device certificate (identity/)"),
     ("overlay.ed25519", "overlay key"),
     ("overlay.announce-seq", "overlay announce sequence"),
@@ -265,7 +263,8 @@ pub(crate) fn resolve_mount_plan(
             .map(|(name, _)| {
                 let relation = device_cert_for(name)
                     .and_then(|cert| {
-                        load_owner_key().map(|owner| cert.user_pub == owner.public_key_bytes())
+                        tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
+                            .map(|owner| cert.user_pub == owner)
                     })
                     .map(|mine| if mine { "MY DEVICE" } else { "EXTERNAL" })
                     .unwrap_or("PAIRED");

@@ -145,7 +145,7 @@ open_items=$(find "$WORK/cfg-umask" \( -type d -perm /077 \) -o \( -type f -perm
 nfiles=$(find "$DU" -type f 2>/dev/null | wc -l)
 echo "## files under config: $nfiles"
 find "$WORK/cfg-umask" -exec stat -c '    %a %n' {} \; 2>/dev/null | head -40
-if [ -n "$open_items" ] || [ "$nfiles" -lt 3 ] || [ ! -f "$DU/identity.ed25519" ]; then
+if [ -n "$open_items" ] || [ "$nfiles" -lt 3 ] || [ ! -f "$DU/access/owner-device.pkcs8" ]; then
   bad "gateU: state readable or writable by others under umask 0000: $(echo $open_items)"
 else
   ok "gateU: under umask 0000 every config dir is 0700 and every file 0600 ($nfiles files)"
@@ -409,7 +409,7 @@ RO="$WORK/rohome"; mkdir -p "$RO"; chmod 555 "$RO"
 outI=$(env TUNLION_CONFIG_DIR="$RO/tunlion" "$BIN" init --name ro --recovery-file "$WORK/ro-rec.txt" --yes 2>&1); rcI=$?
 chmod 755 "$RO"
 echo "## init rc=$rcI"; echo "$outI" | tail -3 | sed 's/^/    /'
-if [ "$rcI" != "0" ] && [ ! -e "$WORK/ro-rec.txt" ] && [ ! -e "$RO/tunlion/identity.ed25519" ]; then
+if [ "$rcI" != "0" ] && [ ! -e "$WORK/ro-rec.txt" ] && [ ! -e "$RO/tunlion/access/owner-device.pkcs8" ]; then
   ok "gateI: failed init wrote neither an identity nor an orphan recovery phrase"
 else
   bad "gateI: init on a read-only parent (rc=$rcI, phrase file left: $([ -e "$WORK/ro-rec.txt" ] && echo yes || echo no))"

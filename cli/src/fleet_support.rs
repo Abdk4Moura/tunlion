@@ -16,7 +16,6 @@ use crate::devices_store::devices_path;
 use crate::display_name;
 use crate::fleet;
 use crate::identity;
-use crate::load_owner_key;
 use crate::platform;
 use crate::recv_files::{IncomingFile, RecvReport, finalize_incoming};
 use crate::session;

@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
-use filament_id::{DeviceCert, UserKey};
+use filament_id::DeviceCert;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::Value;
 
 /// A fixed issue time in the past and a long validity, so a certificate is
@@ -102,7 +103,7 @@ impl SimFleetMember {
 /// The fleet: its secret, its owner and its roster of members.
 pub struct SimFleet {
     rv: String,
-    owner: UserKey,
+    owner: Ed25519KeyPair,
     owner_pub: [u8; 32],
     /// The member that holds the owner signing key (a primary), if any.
     primary: Option<String>,
@@ -123,13 +124,14 @@ impl SimFleet {
         primary: Option<&str>,
         due: &[String],
     ) -> Result<Arc<Self>> {
-        let owner = UserKey::from_seed(&seed_bytes(seed, "owner"))?;
+        let owner = Ed25519KeyPair::from_seed_unchecked(&seed_bytes(seed, "owner"))
+            .map_err(|_| anyhow!("bad owner seed"))?;
         let rv = hex::encode(seed_bytes(seed, "rv"));
         let mut members = BTreeMap::new();
         for name in names {
             let pkcs8 = ed25519_pkcs8_v2(&seed_bytes(seed, &format!("device:{name}")))?;
             let overlay = filament_overlay::Identity::from_pkcs8(&pkcs8)?;
-            let cert = DeviceCert::certify(&owner, overlay.pubkey(), CERT_ISSUED, CERT_TTL)?;
+            let cert = DeviceCert::certify_with(&owner, overlay.pubkey(), CERT_ISSUED, CERT_TTL)?;
             members.insert(
                 name.clone(),
                 Arc::new(SimFleetMember {
@@ -141,7 +143,7 @@ impl SimFleet {
         }
         Ok(Arc::new(Self {
             rv,
-            owner_pub: owner.public_key_bytes(),
+            owner_pub: owner.public_key().as_ref().try_into().unwrap(),
             owner,
             primary: primary.map(str::to_string),
             members,
@@ -165,7 +167,7 @@ impl SimFleet {
         let m = self.members.values().find(|m| &m.device_pub() == device_pub)?;
         let current = m.cert();
         let ttl = current.expires.saturating_sub(CERT_ISSUED) + RENEWAL_STEP;
-        DeviceCert::certify(&self.owner, *device_pub, CERT_ISSUED, ttl).ok()
+        DeviceCert::certify_with(&self.owner, *device_pub, CERT_ISSUED, ttl).ok()
     }
 
     pub fn rv(&self) -> &str {

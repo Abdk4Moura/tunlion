@@ -22,7 +22,7 @@ impl DevicesFileLock {
     }
 
     /// The same exclusive lock on an arbitrary sidecar (the identity mint in
-    /// `identity_flow::ensure_user_key_inner` uses `identity.lock`).
+    /// `identity_flow::bootstrap_registry_with_phrase` uses `identity.lock`).
     pub fn acquire_at(path: &Path) -> anyhow::Result<Self> {
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).create(true).truncate(false);
