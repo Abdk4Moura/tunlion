@@ -8,5 +8,7 @@
 #![allow(unused_imports)]
 
 pub(crate) use filament_peerloop::send::ceremony::{
-    Ceremony, Inbound, Partner, addressed_to, b64_decode, b64_encode, pair_v2_caps, partner_for,
+    Ceremony, Inbound, Partner, addressed_to, b64_decode, b64_encode, build_enrol_offer,
+    build_identity_expose, open_enrol_offer, open_expose_ack, open_identity_expose, pair_v2_caps,
+    partner_for, seal_expose_ack,
 };

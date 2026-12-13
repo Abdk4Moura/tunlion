@@ -13,7 +13,10 @@
 //! are no cfg branches here.
 use crate::conn::{AdoptSource, Conn, Presence};
 use crate::net::{self, Ev};
-use crate::pake_ceremony::{Ceremony, Inbound as PakeInbound, pair_v2_caps};
+use crate::pake_ceremony::{
+    Ceremony, Inbound as PakeInbound, build_enrol_offer, build_identity_expose, open_enrol_offer,
+    open_expose_ack, open_identity_expose, pair_v2_caps, seal_expose_ack,
+};
 use crate::pair_code::{Begin, Carrier as PairCarrier, PairCode};
 use crate::{
     cancelled, codeentry, devices_path, devices_store_v2,
@@ -233,39 +236,6 @@ const ENROL_OFFER_RESEND: Duration = Duration::from_millis(1000);
 /// key exchange, for a certless device's offer before saying it did not come.
 const ENROL_OFFER_WAIT: Duration = Duration::from_secs(20);
 
-/// The sealed `enrol-offer` a certless device sends: its device key, proven by
-/// a signature over this ceremony's confirmation MAC (so it cannot be replayed
-/// into another ceremony), sealed under the PAKE key. `sign` signs with the
-/// device key. Pure over its inputs.
-pub(crate) fn build_enrol_offer(
-    k: &[u8],
-    my_fp: &str,
-    their_fp: &str,
-    caps_canon: &str,
-    scope: u8,
-    device_pub: [u8; 32],
-    name: &str,
-    sign: &dyn Fn(&[u8]) -> Option<[u8; 64]>,
-) -> Option<Value> {
-    let cmv: [u8; 32] = crate::pake::our_confirm(k, my_fp, their_fp, caps_canon, scope).try_into().ok()?;
-    let pmsg = identity::possession_msg(
-        0x01,
-        &cmv,
-        scope,
-        &identity::caps_digest(caps_canon),
-        &[0u8; 32],
-        &device_pub,
-        &[0u8; 32],
-    );
-    let psig = sign(&pmsg)?;
-    let inner = json!({
-        "device_pub": hex::encode(device_pub),
-        "possession_sig": hex::encode(psig),
-        "name": name,
-    });
-    let (n, sealed) = identity::seal_plaintext(&identity::sealing_key_from_k(k), inner.to_string().as_bytes()).ok()?;
-    Some(json!({"type": "enrol-offer", "v": 1, "hold": true, "nonce": hex::encode(n), "sealed": hex::encode(sealed)}))
-}
 
 /// What a finished pairing did about "one of my devices", from either side.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -630,161 +600,10 @@ pub(crate) fn enrol_offer_decision(i: EnrolOfferInputs) -> EnrolOfferDecision {
     EnrolOfferDecision::Ask
 }
 
-/// Open a certless device's sealed `enrol-offer` and check that it proves
-/// possession of the key it offers, bound to THIS ceremony (the confirmation
-/// MAC over K and both link fingerprints). Returns the proven device key.
-/// Refuses our own key (a reflection) and fails closed when our own key is
-/// unknown. Pure over its inputs.
-pub(crate) fn open_enrol_offer(
-    k: &[u8],
-    my_fp: &str,
-    their_fp: &str,
-    caps_canon: &str,
-    scope: u8,
-    data: &Value,
-    own_device_pub: Option<[u8; 32]>,
-) -> Option<[u8; 32]> {
-    let nonce = hex::decode(data.get("nonce")?.as_str()?).ok()?;
-    let sealed = hex::decode(data.get("sealed")?.as_str()?).ok()?;
-    let nonce: [u8; 12] = nonce.try_into().ok()?;
-    let pt = identity::open_sealed(&identity::sealing_key_from_k(k), &nonce, &sealed).ok()?;
-    let inner: Value = serde_json::from_slice(&pt).ok()?;
-    let dpub: [u8; 32] = hex::decode(inner.get("device_pub")?.as_str()?).ok()?.try_into().ok()?;
-    let sig: [u8; 64] = hex::decode(inner.get("possession_sig")?.as_str()?).ok()?.try_into().ok()?;
-    let (lo, hi) = crate::pake::sort_fps(my_fp, their_fp);
-    let (_send, expect_dir) = crate::pake::confirm_dirs(my_fp, lo);
-    let expected: [u8; 32] = crate::pake::confirm_mac(k, expect_dir, lo, hi, caps_canon, scope).try_into().ok()?;
-    let msg = identity::possession_msg(
-        0x01,
-        &expected,
-        scope,
-        &identity::caps_digest(caps_canon),
-        &[0u8; 32],
-        &dpub,
-        &[0u8; 32],
-    );
-    identity::verify_possession_sig(&dpub, &msg, &sig).ok()?;
-    match own_device_pub {
-        Some(own) if own != dpub => Some(dpub),
-        _ => None,
-    }
-}
 
-/// Open a peer's sealed `identity-expose` and check everything it claims: the
-/// seal (only this ceremony's K opens it), the certificate's own signature and
-/// lifetime, the possession signature over this session's confirmation MAC,
-/// and that it is not our own device key reflected back. `Err` names the check
-/// that refused it. Pure: the caller supplies the link's fingerprints and our
-/// device key (`None` when it could not be read, which refuses).
-pub(crate) fn open_identity_expose(
-    data: &Value,
-    k: &[u8],
-    fps: Option<(&str, &str)>,
-    caps_canon: &str,
-    scope: u8,
-    own_dpub: Option<[u8; 32]>,
-    now: u64,
-) -> std::result::Result<identity::DeviceCert, &'static str> {
-    let nonce = data["nonce"].as_str().and_then(|h| hex::decode(h).ok()).ok_or("nonce missing")?;
-    let nonce: [u8; 12] = nonce.as_slice().try_into().map_err(|_| "nonce is not 12 bytes")?;
-    let sealed = data["sealed"].as_str().and_then(|h| hex::decode(h).ok()).ok_or("sealed body missing")?;
-    let plain = identity::open_sealed(&identity::sealing_key_from_k(k), &nonce, &sealed)
-        .map_err(|_| "seal does not open under this ceremony's key")?;
-    let inner: Value = serde_json::from_slice(&plain).map_err(|_| "sealed body is not JSON")?;
-    let cert = identity::DeviceCert::from_json(&inner["cert"]).ok_or("no certificate in it")?;
-    cert.verify(now).map_err(|_| "certificate does not verify")?;
-    let sig = inner["possession_sig"].as_str().and_then(|h| hex::decode(h).ok()).ok_or("possession signature missing")?;
-    let sig: [u8; 64] = sig.as_slice().try_into().map_err(|_| "possession signature is not 64 bytes")?;
-    // Session-bound: the MAC binds K, both DTLS fingerprints, caps and scope.
-    let (my_fp, their_fp) = fps.ok_or("this link's fingerprints are not known")?;
-    let (lo, hi) = crate::pake::sort_fps(my_fp, their_fp);
-    let (_send, expect_dir) = crate::pake::confirm_dirs(my_fp, lo);
-    let mac = crate::pake::confirm_mac(k, expect_dir, lo, hi, caps_canon, scope);
-    let cmv: [u8; 32] = mac.as_slice().try_into().map_err(|_| "confirmation MAC is not 32 bytes")?;
-    // Reconstruct cert_hash locally from parsed cert fields (never hash a
-    // sender-framed blob). For the PAKE path receiver_device_pub MUST be zeros.
-    let msg = identity::possession_msg(
-        0x01,
-        &cmv,
-        scope,
-        &identity::caps_digest(caps_canon),
-        &identity::cert_hash(&cert),
-        &cert.device_pub,
-        &[0u8; 32],
-    );
-    identity::verify_possession_sig(&cert.device_pub, &msg, &sig)
-        .map_err(|_| "possession signature does not verify for this session")?;
-    // Anti-reflection, narrowed to device_pub (#41). LOAD-BEARING on this 0x01
-    // (PAKE) path: receiver_device_pub is zeroed in the possession message, so
-    // message binding does NOT carry the receiver identity, and THIS comparison
-    // is the only thing preventing a reflection. Do not remove it as redundant.
-    // A same-owner fleet device has a DIFFERENT device_pub under the same user
-    // key, so it is correctly admitted. Fail closed without our own key.
-    match own_dpub {
-        Some(own) if own == cert.device_pub => Err("it is this device's own key, reflected back"),
-        Some(_) => Ok(cert),
-        None => Err("this device's own key could not be read, so a reflection cannot be ruled out"),
-    }
-}
 
-/// Our sealed `identity-expose`: this device's certificate and a possession
-/// signature over this ceremony's confirmation MAC, sealed under the PAKE key.
-/// `sign` signs with the device key. Pure over its inputs; the caller builds it
-/// once and every copy it sends is these bytes.
-pub(crate) fn build_identity_expose(
-    k: &[u8],
-    my_fp: &str,
-    their_fp: &str,
-    caps_canon: &str,
-    scope: u8,
-    cert: &identity::DeviceCert,
-    sign: &dyn Fn(&[u8]) -> Option<[u8; 64]>,
-) -> Option<Value> {
-    let cmv: [u8; 32] = crate::pake::our_confirm(k, my_fp, their_fp, caps_canon, scope).try_into().ok()?;
-    let dpub = cert.device_pub;
-    let pmsg = identity::possession_msg(
-        0x01,
-        &cmv,
-        scope,
-        &identity::caps_digest(caps_canon),
-        &identity::cert_hash(cert),
-        &dpub,
-        &[0u8; 32],
-    );
-    let psig = sign(&pmsg)?;
-    let inner = json!({"cert": cert.to_json(), "possession_sig": hex::encode(psig), "device_pub": hex::encode(dpub)});
-    let (n, sealed) = identity::seal_plaintext(&identity::sealing_key_from_k(k), inner.to_string().as_bytes()).ok()?;
-    Some(json!({"type": "identity-expose", "v": 2, "nonce": hex::encode(n), "sealed": hex::encode(sealed)}))
-}
 
-// PROTOCOL LITERAL: frozen, do not rename (sealed body of identity-expose-ack).
-const EXPOSE_ACK_PLAIN: &str = "tunlion-identity-expose-ack-v1:";
 
-/// The acknowledgement of the peer's `identity-expose` whose nonce is `of`,
-/// sealed under this ceremony's key so only the peer can read it and the
-/// server cannot make one up. Built once per pairing.
-pub(crate) fn seal_expose_ack(k: &[u8], of: &str) -> Option<Value> {
-    let (n, sealed) = identity::seal_plaintext(
-        &identity::sealing_key_from_k(k),
-        format!("{EXPOSE_ACK_PLAIN}{of}").as_bytes(),
-    )
-    .ok()?;
-    Some(json!({
-        "type": filament_peerloop::expose::ACK_TYPE,
-        "v": 1,
-        "nonce": hex::encode(n),
-        "sealed": hex::encode(sealed),
-    }))
-}
-
-/// Open an `identity-expose-ack`: the nonce of the frame it acknowledges, or
-/// `None` when it does not open under this ceremony's key.
-pub(crate) fn open_expose_ack(k: &[u8], data: &Value) -> Option<String> {
-    let nonce: [u8; 12] = hex::decode(data["nonce"].as_str()?).ok()?.as_slice().try_into().ok()?;
-    let sealed = hex::decode(data["sealed"].as_str()?).ok()?;
-    let plain = identity::open_sealed(&identity::sealing_key_from_k(k), &nonce, &sealed).ok()?;
-    String::from_utf8(plain).ok()?.strip_prefix(EXPOSE_ACK_PLAIN).map(str::to_string)
-}
 
 /// A refusal from [`open_identity_expose`] as the exchange sees it: the two
 /// that only mean "not yet" are checked again on a later copy; every other
