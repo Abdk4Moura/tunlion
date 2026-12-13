@@ -331,9 +331,25 @@ impl RecvLoop<'_> {
             // between the check and the write.
             let devices = crate::recv::store::DeviceStore::open(&config_dir);
             let res = devices.with_identity_lock(|devices| {
+                let inviter = crate::own_enrol::recorded_inviter(&config_dir);
+                // "Holds an owner key" means a DIFFERENT owner's: the loaded
+                // key compared with the inviter's fleet user. A phone
+                // restored from this owner's phrase holds exactly that key
+                // and adopts; a phone holding some other owner's key (for
+                // example a random implicit-identity key) does not, even
+                // when a later join wrote it a certificate from this owner.
+                let loaded_pub = filament_id::UserKey::load(&devices.keystore())
+                    .ok()
+                    .flatten()
+                    .map(|k| k.public_key_bytes());
+                let owner_here = match (loaded_pub, inviter) {
+                    (Some(p), Some(inv)) => p != inv.fleet_user,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
                 let adoption = crate::own_enrol::Adoption {
-                    owner_here: filament_id::UserKey::load(&devices.keystore()).ok().flatten().is_some(),
-                    inviter: crate::own_enrol::recorded_inviter(&config_dir),
+                    owner_here,
+                    inviter,
                     own_fleet_user: devices.local_device_cert(Some(&self_key), "").map(|c| c.user_pub),
                     sender,
                     sender_fleet_user,
