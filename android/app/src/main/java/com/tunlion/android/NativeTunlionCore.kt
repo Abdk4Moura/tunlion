@@ -195,12 +195,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
                         )
                     uniffi.tunlion_core.RedeemState.FAILED -> {
                         val text = status.failure ?: "Joining with the code did not finish. Nothing was joined."
-                        val kind = when {
-                            text == "This code was already used by another device." -> CoreErrorKind.DENIED
-                            text.contains("signaling") || text.contains("did not answer") -> CoreErrorKind.UNREACHABLE
-                            else -> CoreErrorKind.INTERNAL
-                        }
-                        return@withContext CoreJoinOutcome.Failed(CoreResult.Failure(kind, text))
+                        return@withContext CoreJoinOutcome.Failed(CoreResult.Failure(mapFailureKind(status.failureKind), text))
                     }
                     uniffi.tunlion_core.RedeemState.ENDED ->
                         return@withContext CoreJoinOutcome.Failed(CoreResult.Failure(
@@ -517,6 +512,19 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         try { session.ownerFreezeDevice(deviceKey) }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (error: CoreException) { coreFailure(error).message }
+    }
+
+    private fun mapFailureKind(kind: uniffi.tunlion_core.CoreErrorKind?): CoreErrorKind = when (kind) {
+        uniffi.tunlion_core.CoreErrorKind.USAGE -> CoreErrorKind.INVALID_INPUT
+        uniffi.tunlion_core.CoreErrorKind.UNREACHABLE -> CoreErrorKind.UNREACHABLE
+        uniffi.tunlion_core.CoreErrorKind.REFUSED -> CoreErrorKind.DENIED
+        uniffi.tunlion_core.CoreErrorKind.PARTIAL -> CoreErrorKind.PARTIAL
+        uniffi.tunlion_core.CoreErrorKind.CANCELLED -> CoreErrorKind.CANCELLED
+        uniffi.tunlion_core.CoreErrorKind.IO -> CoreErrorKind.LOCAL_RESOURCE
+        uniffi.tunlion_core.CoreErrorKind.IDENTITY -> CoreErrorKind.NO_IDENTITY
+        uniffi.tunlion_core.CoreErrorKind.CONFIG,
+        uniffi.tunlion_core.CoreErrorKind.INTERNAL,
+        null -> CoreErrorKind.INTERNAL
     }
 
     private fun coreFailure(error: CoreException): CoreResult.Failure {

@@ -738,6 +738,45 @@ pub enum CoreError {
     Stop(String),
 }
 
+/// Structured error classification for [`CoreError`], surfaced on polled
+/// status records (such as [`RedeemStatus`]) without string-matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CoreErrorKind {
+    Io,
+    Identity,
+    Config,
+    Usage,
+    Unreachable,
+    Refused,
+    Partial,
+    Cancelled,
+    Internal,
+}
+
+impl CoreError {
+    pub fn kind(&self) -> CoreErrorKind {
+        match self {
+            Self::Io(_) => CoreErrorKind::Io,
+            Self::Identity(_) => CoreErrorKind::Identity,
+            Self::Config(_) => CoreErrorKind::Config,
+            Self::Usage(_) => CoreErrorKind::Usage,
+            Self::Unreachable(_) => CoreErrorKind::Unreachable,
+            Self::Refused(_) => CoreErrorKind::Refused,
+            Self::Partial(_) => CoreErrorKind::Partial,
+            Self::Cancelled => CoreErrorKind::Cancelled,
+            Self::PhraseMismatch
+            | Self::AlreadyExists
+            | Self::EngineLease
+            | Self::EngineAlreadyRunning
+            | Self::EngineStopping
+            | Self::EngineNotStopped
+            | Self::EngineNotJoined
+            | Self::Engine(_)
+            | Self::Stop(_) => CoreErrorKind::Internal,
+        }
+    }
+}
+
 // DirStore removed along with KeyStore.
 
 impl Core {
