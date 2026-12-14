@@ -62,7 +62,7 @@ impl Controls {
                             if stopped.load(Ordering::Acquire) { return Ok(()); }
                             match response.recv_timeout(Duration::from_millis(100)) {
                                 Ok(Ok(())) => break,
-                                Ok(Err(error)) => { ui::say(&format!("  Shared terminal unavailable: {}", crate::access_ui::terminal_label(&error))); break; }
+                                Ok(Err(error)) => { crate::render::folder_shared_terminal_unavailable(&crate::access_ui::terminal_label(&error)); break; }
                                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
                                 Err(_) => return Ok(()),
                             }
@@ -81,7 +81,7 @@ impl Controls {
                     let Some(input) = crate::access_ui::live_line("relative path [. for folder root]: ", &stopped)? else { continue; };
                     let relative = match relative_path(if input.trim().is_empty() { "." } else { &input }) {
                         Ok(path) => path,
-                        Err(error) => { ui::say(&format!("  {error}")); continue; }
+                        Err(error) => { crate::render::indented_line(&error.to_string()); continue; }
                     };
                     let operation = match action {
                         0 => Operation::Browse,
@@ -90,7 +90,7 @@ impl Controls {
                             let Some(directory) = crate::access_ui::live_line("existing local destination directory [.]: ", &stopped)? else { continue; };
                             let directory = PathBuf::from(if directory.trim().is_empty() { "." } else { directory.trim() });
                             let Some(default_name) = relative.file_name().and_then(|name| name.to_str()) else {
-                                ui::say("  Choose one regular file to download."); continue;
+                                crate::render::line("  Choose one regular file to download."); continue;
                             };
                             let Some(name) = crate::access_ui::live_line(&format!("local filename [{default_name}]: "), &stopped)? else { continue; };
                             Operation::Download { directory, name: if name.trim().is_empty() { default_name.to_string() } else { name.trim().to_string() } }
@@ -102,7 +102,7 @@ impl Controls {
                         if stopped.load(Ordering::Acquire) { return Ok(()); }
                         match response.recv_timeout(Duration::from_millis(100)) {
                             Ok(Ok(output)) => { show(folder, output)?; break; }
-                            Ok(Err(error)) => { ui::say(&format!("  Folder unavailable: {}", crate::access_ui::terminal_label(&error))); break; }
+                            Ok(Err(error)) => { crate::render::folder_unavailable(&crate::access_ui::terminal_label(&error)); break; }
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
                             Err(_) => return Ok(()),
                         }
@@ -136,28 +136,35 @@ fn show(folder: &FolderAccess, output: Output) -> Result<()> {
         return Ok(());
     }
     let name = folder.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.id.clone());
-    ui::say(&format!("  \u{2713} Folder {} \u{b7} {}", crate::access_ui::terminal_label(&name),
-        if folder.mode == filament_peerloop::access::FolderMode::ReadOnly { "read-only" } else { "read & write" }));
+    crate::render::folder_header(
+        &crate::access_ui::terminal_label(&name),
+        folder.mode == filament_peerloop::access::FolderMode::ReadOnly,
+    );
     match output {
         Output::Listing(entries) => {
-            ui::say(&format!("  Folder entries ({}):", entries.len()));
+            let mut rows = Vec::with_capacity(entries.len());
             for entry in entries {
                 let name = mount_proto::path_decode(&entry.name).map_err(|_| anyhow!("invalid folder entry name"))?;
-                ui::say(&format!("    {} · {} bytes", crate::access_ui::terminal_label(&name.to_string_lossy()), entry.stat.size));
+                rows.push((crate::access_ui::terminal_label(&name.to_string_lossy()), entry.stat.size));
             }
+            crate::render::folder_listing(&rows);
         }
         Output::Preview { bytes, size } => {
             use sha2::Digest;
-            ui::say(&format!("  Read preview: {} of {size} bytes · SHA-256 {}", bytes.len(), hex::encode(sha2::Sha256::digest(&bytes))));
+            let sha_hex = hex::encode(sha2::Sha256::digest(&bytes));
             let escaped = bytes.iter().flat_map(|byte| std::ascii::escape_default(*byte)).map(char::from).collect::<String>();
-            ui::say(&format!("  {escaped}"));
+            crate::render::folder_preview(bytes.len(), size, &sha_hex, &escaped);
         }
         Output::Downloaded(published) => {
-            ui::say(&format!("  Download complete: {} · {} bytes · local SHA-256 {}", crate::access_ui::terminal_label(&published.path.display().to_string()), published.bytes, hex::encode(published.sha256)));
+            crate::render::folder_downloaded(
+                &crate::access_ui::terminal_label(&published.path.display().to_string()),
+                published.bytes,
+                &hex::encode(published.sha256),
+            );
         }
         Output::DurabilityUnknown(_) => unreachable!(),
     }
-    ui::say("  OS mount and device-name DNS integration are unavailable; this is not a mounted folder.");
+    crate::render::folder_unmounted_note();
     Ok(())
 }
 
