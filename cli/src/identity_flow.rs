@@ -222,18 +222,18 @@ pub(crate) fn no_identity(json: bool) -> anyhow::Error {
 /// implicit identity pairs the same as an `init`ed one.
 pub(crate) fn ensure_owner_device_signer(_json: bool) -> Result<ring::signature::Ed25519KeyPair> {
     let dir = settings::config_dir();
-    match tunlion_core::owner_key::owner_authority(&dir) {
-        tunlion_core::OwnerAuthority::OwnerDevice => {
-            tunlion_core::owner_key::load_owner_device_signer(&dir).map_err(|e| anyhow::anyhow!("{e}"))
+    match filament_peerloop::owner_authority::owner_authority(&dir) {
+        filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice => {
+            filament_peerloop::owner_authority::load_owner_device_signer(&dir).map_err(|e| anyhow::anyhow!("{e}"))
         }
-        tunlion_core::OwnerAuthority::PasskeyHere => {
+        filament_peerloop::owner_authority::OwnerAuthority::PasskeyHere => {
             bail!(
                 "this device only holds a Touch ID / passkey owner key; \
                  minting an invitation file requires an owner-device key \
                  (use `tunlion add --for device --via code` or add an owner-device key via `tunlion owner`)"
             );
         }
-        tunlion_core::OwnerAuthority::Bootstrap => {
+        filament_peerloop::owner_authority::OwnerAuthority::Bootstrap => {
             bail!("no identity. Run `tunlion init` first");
         }
         ref auth => {
@@ -429,7 +429,7 @@ pub(crate) async fn init_experience(
     // Refusals first, before any flag check: init never replaces an identity.
     if let Some(why) = init_refusal(
         crate::daemon_alive(),
-        tunlion_core::owner_key::owner_pub(&cfg).map(|p| hex::encode(&p[..4])),
+        filament_peerloop::owner_authority::owner_pub(&cfg).map(|p| hex::encode(&p[..4])),
         joined_owner_fingerprint(),
     ) {
         bail!("{why}");
@@ -505,7 +505,7 @@ pub(crate) async fn init_experience(
     }
     tunlion_core::owner_key::bootstrap_registry_with_phrase(&cfg, phrase.as_str())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let signer = tunlion_core::owner_key::load_owner_device_signer(&cfg)
+    let signer = filament_peerloop::owner_authority::load_owner_device_signer(&cfg)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     config_set("name", &device_name)?;
     config_set("dir", &inbox.display().to_string())?;
@@ -617,7 +617,7 @@ pub(crate) async fn init_experience(
             serde_json::to_string_pretty(&json!({
                 "ok": true,
                 "verb": "init",
-                "identity": tunlion_core::owner_key::owner_pub(&cfg).map(|p| hex::encode(&p[..4])).unwrap_or_default(),
+                "identity": filament_peerloop::owner_authority::owner_pub(&cfg).map(|p| hex::encode(&p[..4])).unwrap_or_default(),
                 "role": "owner",
                 "device": device_name,
                 "inbox": inbox,
@@ -864,7 +864,7 @@ pub(crate) async fn join_cmd(
     // Invitation material already read (the guided accept prompt).
     material: Option<Zeroizing<String>>,
 ) -> Result<()> {
-    if let Some(pub_bytes) = tunlion_core::owner_key::owner_pub(&settings::config_dir()) {
+    if let Some(pub_bytes) = filament_peerloop::owner_authority::owner_pub(&settings::config_dir()) {
         bail!("{}", join_refusal_with_identity(&hex::encode(&pub_bytes[..4])));
     }
     if local_device_cert_path().exists() {

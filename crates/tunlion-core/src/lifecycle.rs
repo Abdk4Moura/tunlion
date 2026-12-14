@@ -337,7 +337,7 @@ mod tests {
     fn enrolled(root: &Path) -> (Core, ring::signature::Ed25519KeyPair) {
         let core = Core::open(root).unwrap();
         crate::owner_key::bootstrap_registry(root).unwrap();
-        let owner = crate::owner_key::load_owner_device_signer(root).unwrap();
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(root).unwrap();
         (core, owner)
     }
 

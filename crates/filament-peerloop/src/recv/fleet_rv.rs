@@ -98,7 +98,7 @@ impl FleetService {
     /// Our owner key: the keystore's user key, else the issuer key in our own
     /// device certificate. Same precedence as the old host path.
     pub fn owner_pub(&self) -> Option<[u8; 32]> {
-        self.store.owner_pub_from_registry().or_else(|| {
+        crate::owner_authority::owner_pub(self.store.root()).or_else(|| {
             local_device_cert(&self.store, &self.overlay, &self.display_name)
                 .map(|cert| cert.user_pub)
         })

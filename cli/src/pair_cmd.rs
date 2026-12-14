@@ -179,7 +179,7 @@ pub(crate) fn names_own_device(records: &[Value], who: &str, owner_pub: &[u8; 32
 /// `add --for person --name <who>` where <who> is already one of this
 /// identity's devices: the refusal, or None when it is not.
 pub(crate) fn person_names_own_device(who: &str) -> Option<String> {
-    let owner = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
+    let owner = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
         .or_else(|| local_device_cert().map(|c| c.user_pub))?;
     let records = crate::devices_store::store().devices_records();
     names_own_device(&records, who, &owner).then(|| person_own_device_msg(who))
@@ -702,8 +702,8 @@ fn seal_mesh_enrol_grant(
     let until = enrol_ttl.map(|ttl| filament_peerloop::access_store::now_utc_secs().saturating_add(ttl));
     let mut auth = crate::cli_def::OwnerAuthArgs::default();
     if matches!(
-        tunlion_core::owner_key::owner_authority(&config_dir),
-        tunlion_core::OwnerAuthority::OwnerDevice
+        filament_peerloop::owner_authority::owner_authority(&config_dir),
+        filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice
     ) {
         auth.owner_device = true;
     }
@@ -742,7 +742,7 @@ fn seal_mesh_enrol_grant(
         "mesh_frames": mesh_frames,
         "root": root,
     });
-    if let Ok(owner_kp) = tunlion_core::owner_key::load_owner_device_signer(&config_dir) {
+    if let Ok(owner_kp) = filament_peerloop::owner_authority::load_owner_device_signer(&config_dir) {
         let now = identity::now_secs();
         let ttl = enrol_ttl.unwrap_or(identity::CERT_TTL_SECS);
         let device_cert = identity::DeviceCert::certify_with(&owner_kp, dpub, now, ttl)
@@ -771,13 +771,13 @@ fn seal_mesh_enrol_grant(
 }
 
 fn owner_authority_here() -> bool {
-    tunlion_core::owner_authority(&crate::settings::config_dir()).can_enrol_own_device()
+    filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir()).can_enrol_own_device()
 }
 
 fn existing_owner_authority_here() -> bool {
     matches!(
-        tunlion_core::owner_authority(&crate::settings::config_dir()),
-        tunlion_core::OwnerAuthority::OwnerDevice | tunlion_core::OwnerAuthority::PasskeyHere
+        filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir()),
+        filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice | filament_peerloop::owner_authority::OwnerAuthority::PasskeyHere
     )
 }
 
@@ -1290,14 +1290,14 @@ async fn pair_with_purpose(
             let requested = if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
             crate::enrollment_review::show(identity::enrollment::Relationship::OwnDevice, &requested);
         }
-        match tunlion_core::owner_key::owner_authority(&crate::settings::config_dir()) {
-            tunlion_core::OwnerAuthority::Bootstrap => {
+        match filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir()) {
+            filament_peerloop::owner_authority::OwnerAuthority::Bootstrap => {
                 let _ = crate::identity_flow::ensure_owner_device_signer(
                     FOR_PROGRAM.load(std::sync::atomic::Ordering::Relaxed),
                 )?;
             }
-            tunlion_core::OwnerAuthority::OwnerDevice
-            | tunlion_core::OwnerAuthority::PasskeyHere => {}
+            filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice
+            | filament_peerloop::owner_authority::OwnerAuthority::PasskeyHere => {}
             ref auth => {
                 crate::dispatch::own_device_choice_for_authority(auth)
                     .map_err(|msg| anyhow::anyhow!(msg))?;
@@ -1830,7 +1830,7 @@ async fn pair_with_purpose(
                         let same_person = peer_identity_cert
                             .as_ref()
                             .and_then(|cert| {
-                                tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
+                                filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
                                     .map(|owner| owner == cert.user_pub)
                             })
                             .unwrap_or(false);
@@ -1849,7 +1849,7 @@ async fn pair_with_purpose(
                         // recorded with the certificate it was issued (and an
                         // `--expires` bound), not the self-certificate it showed.
                         peer_identity_cert = if let Some((dpub, _)) = &issued_mesh_enrol {
-                            tunlion_core::owner_key::load_owner_device_signer(&crate::settings::config_dir())
+                            filament_peerloop::owner_authority::load_owner_device_signer(&crate::settings::config_dir())
                                 .ok()
                                 .and_then(|kp| {
                                     identity::DeviceCert::certify_with(

@@ -4400,8 +4400,8 @@ fn registry_identity_is_minted_once_and_never_on_joined_device() {
     let _guard = lock_test_config();
     let dir = td("u1-race");
     let _first = tunlion_core::owner_key::bootstrap_registry(&dir).expect("bootstrap");
-    let owner_pub = tunlion_core::owner_key::owner_pub(&dir).expect("owner_pub");
-    let signer = tunlion_core::owner_key::load_owner_device_signer(&dir).expect("signer");
+    let owner_pub = filament_peerloop::owner_authority::owner_pub(&dir).expect("owner_pub");
+    let signer = filament_peerloop::owner_authority::load_owner_device_signer(&dir).expect("signer");
     assert!(dir.join("access/owner-device.pkcs8").exists());
     assert_eq!(ring::signature::KeyPair::public_key(&signer).as_ref(), &owner_pub);
 
@@ -5697,7 +5697,7 @@ fn the_menu_offers_lockdown_off_for_a_locked_own_device() {
 /// may proceed as an own-device add.
 #[test]
 fn own_device_choice_refuses_loudly_on_a_joined_only_device() {
-    use tunlion_core::OwnerAuthority as A;
+    use filament_peerloop::owner_authority::OwnerAuthority as A;
     assert!(crate::dispatch::own_device_choice_for_authority(&A::OwnerDevice).is_ok(), "owner-device key held here enrols");
     assert!(crate::dispatch::own_device_choice_for_authority(&A::PasskeyHere).is_ok(), "Touch ID / passkey held here enrols");
     assert!(crate::dispatch::own_device_choice_for_authority(&A::Bootstrap).is_ok(), "blank device bootstraps");

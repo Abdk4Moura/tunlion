@@ -1150,7 +1150,7 @@ impl DeviceStore {
     /// or unparseable refuses (and is reported, see
     /// [`DeviceStore::delisted_siblings_problem`]).
     pub fn delisted_sibling_tombstoned(&self, device_pub: &[u8; 32]) -> bool {
-        if self.owner_pub_from_registry().is_some() {
+        if crate::owner_authority::owner_pub(&self.root).is_some() {
             return false;
         }
         // No owner key here, so the owner this device answers to is its own
@@ -1324,7 +1324,7 @@ impl DeviceStore {
         let Some(cert) = DeviceCert::from_json(&record["deviceCert"]) else {
             return false;
         };
-        if self.owner_pub_from_registry().is_some() {
+        if crate::owner_authority::owner_pub(&self.root).is_some() {
             return false;
         }
         let Some(owner) = self.owner_pub_for_resources(None) else {
@@ -1345,7 +1345,7 @@ impl DeviceStore {
     /// deliberately not consulted: it is still the owner's latest statement,
     /// and a listing can only narrow.
     pub fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
-        if self.owner_pub_from_registry().is_some() {
+        if crate::owner_authority::owner_pub(&self.root).is_some() {
             return true;
         }
         let Some(owner) = self.owner_pub_for_resources(None) else {
@@ -1388,7 +1388,7 @@ impl DeviceStore {
         if self.devices_find_by_device_pub(device_pub).is_some() {
             return true;
         }
-        if self.owner_pub_from_registry().is_some() {
+        if crate::owner_authority::owner_pub(&self.root).is_some() {
             return false;
         }
         self.joined_owner_pub()
@@ -1474,7 +1474,7 @@ impl DeviceStore {
         // we hold a roster from it (no roster means we cannot tell a delisted
         // sibling from one we simply have not heard about, so nothing is
         // pruned for delisting). Read outside the devices lock.
-        let sibling_owner = if self.owner_pub_from_registry().is_none() {
+        let sibling_owner = if crate::owner_authority::owner_pub(&self.root).is_none() {
             self.owner_pub_for_resources(None)
         } else {
             None
@@ -1814,7 +1814,7 @@ impl DeviceStore {
     /// registry if this device holds one, else the issuer key in its own
     /// certificate or the rooted access store.
     pub fn owner_pub_for_resources(&self, local_device_pub: Option<&[u8; 32]>) -> Option<[u8; 32]> {
-        if let Some(pub_bytes) = self.owner_pub_from_registry() {
+        if let Some(pub_bytes) = crate::owner_authority::owner_pub(&self.root) {
             return Some(pub_bytes);
         }
         if let Some(cert) = local_device_pub.and_then(|p| self.own_cert_ignoring_expiry(p)) {
@@ -1836,114 +1836,6 @@ impl DeviceStore {
         None
     }
 
-    /// The mesh owner key from the owner-key registry, only when this device
-    /// holds a live owner signer (`owner-device.pkcs8` or macOS Touch ID).
-    pub fn owner_pub_from_registry(&self) -> Option<[u8; 32]> {
-        use ring::signature::KeyPair as _;
-        if !crate::access_store::PersistentAccessStore::has_files(&self.root) {
-            return None;
-        }
-        let ps = crate::access_store::PersistentAccessStore::open(&self.root).ok()?;
-        let self_dev = OverlayKey::new(self.root.join("overlay.ed25519"))
-            .public_key_bytes()
-            .ok()?;
-        let now = crate::access_store::effective_now(
-            crate::access_store::now_utc_secs(),
-            ps.store(),
-            Some(&self_dev),
-            ps.local_state(),
-        );
-        let b = crate::access_store::bridge_store(
-            ps.store(),
-            Some(&self_dev),
-            ps.local_state(),
-            Default::default(),
-            Default::default(),
-            Vec::new(),
-            now,
-        );
-        let engine = tunlion_access::Engine::new(
-            &b.objects,
-            &b.local,
-            &b.world,
-            now.min(i64::MAX as u64) as i64,
-        );
-        let me_id = crate::access_store::device_id(&self_dev);
-        let mut device_signer_pub: Option<[u8; 32]> = None;
-        let mut fallback_ed25519: Option<[u8; 32]> = None;
-        let mut has_passkey_signer = false;
-        for (_, s) in ps.store().iter() {
-            if let tunlion_objects::Object::Genesis { cred }
-            | tunlion_objects::Object::CredAdd { cred } = &s.object
-            {
-                let (live, declared) = engine.credential(&crate::access_store::cred_id(&cred.key));
-                if !live {
-                    continue;
-                }
-                if fallback_ed25519.is_none()
-                    && matches!(
-                        cred.kind,
-                        tunlion_objects::CredKind::Device | tunlion_objects::CredKind::Phrase
-                    )
-                {
-                    fallback_ed25519 = cred.key.device_key();
-                }
-                if declared.and_then(|(_, h)| h).as_deref() != Some(me_id.as_str()) {
-                    continue;
-                }
-                match cred.kind {
-                    tunlion_objects::CredKind::Device => {
-                        let Ok(bytes) =
-                            std::fs::read(self.root.join("access").join("owner-device.pkcs8"))
-                        else {
-                            continue;
-                        };
-                        let Ok(kp) = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes) else {
-                            continue;
-                        };
-                        let Ok(pub_bytes): Result<[u8; 32], _> =
-                            kp.public_key().as_ref().try_into()
-                        else {
-                            continue;
-                        };
-                        if cred.key == tunlion_objects::PublicKey::ed25519(pub_bytes) {
-                            device_signer_pub = Some(pub_bytes);
-                        }
-                    }
-                    tunlion_objects::CredKind::Passkey if cfg!(target_os = "macos") => {
-                        let access = self.root.join("access");
-                        if !access.join("touchid-key.bin").is_file() {
-                            continue;
-                        }
-                        let Ok(raw) = std::fs::read_to_string(access.join("touchid-key.pub"))
-                        else {
-                            continue;
-                        };
-                        let Ok(bytes) = hex::decode(raw.trim()) else {
-                            continue;
-                        };
-                        if bytes.len() == 33
-                            && cred.key
-                                == (tunlion_objects::PublicKey {
-                                    alg: tunlion_objects::Alg::P256,
-                                    key: bytes,
-                                })
-                        {
-                            has_passkey_signer = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        device_signer_pub.or_else(|| {
-            if has_passkey_signer {
-                fallback_ed25519
-            } else {
-                None
-            }
-        })
-    }
 
     /// Whether this instance has an identity at all: a rooted access store
     /// or a local certificate record.

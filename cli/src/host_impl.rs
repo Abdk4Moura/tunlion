@@ -154,7 +154,7 @@ impl HostServices for CliHost {
         }
     }
     fn owner_pub(&self) -> Option<[u8; 32]> {
-        tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
+        filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
     }
     fn create_inbox_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
         crate::platform::create_inbox_dir(dir)
@@ -187,7 +187,7 @@ impl HostServices for CliHost {
         crate::channel_of(secret)
     }
     fn roster_snapshot_json(&self) -> Option<String> {
-        let owner = tunlion_core::owner_key::load_owner_device_signer(&crate::settings::config_dir()).ok()?;
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&crate::settings::config_dir()).ok()?;
         let now = crate::identity::now_secs();
         let (blob, _changed) = crate::roster::mint_roster(&owner, now).ok()?;
         serde_json::to_string(&blob).ok()

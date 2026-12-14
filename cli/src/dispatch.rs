@@ -107,10 +107,10 @@ use gating::state_check_exempt;
 /// on demand and would refuse even a blank device that could bootstrap.
 /// Pure.
 /// Whether picking "Another device I own" on THIS device can be honoured,
-/// using the single `tunlion_core::OwnerAuthority` from the owner-key registry.
+/// using the single `filament_peerloop::owner_authority::OwnerAuthority` from the owner-key registry.
 /// Pure.
-pub(crate) fn own_device_choice_for_authority(auth: &tunlion_core::OwnerAuthority) -> Result<(), String> {
-    use tunlion_core::OwnerAuthority as A;
+pub(crate) fn own_device_choice_for_authority(auth: &filament_peerloop::owner_authority::OwnerAuthority) -> Result<(), String> {
+    use filament_peerloop::owner_authority::OwnerAuthority as A;
     match auth {
         A::OwnerDevice | A::PasskeyHere | A::Bootstrap => Ok(()),
         A::Elsewhere(holders) => {
@@ -374,7 +374,7 @@ pub(crate) async fn async_main() -> Result<()> {
         } else {
             format!("TUNLION  /  {devices}")
         };
-        let owner = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir()).is_some();
+        let owner = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_some();
         let joined = !owner && local_device_cert().is_some();
         // Connect to signaling while the person reads the menu, so a pairing
         // code is ready the moment they ask for one (see preconnect.rs).
@@ -1058,7 +1058,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // refusing the machine for already having an identity.
                     // A keyless device gets the answer every read-only verb
                     // gives: no identity yet, exit 9 (exit_codes::NoIdentity).
-                    let owner_pub = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir());
+                    let owner_pub = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir());
                     match owner_pub {
                         None => {
                             if let Ok(raw) = std::fs::read_to_string(local_device_cert_path()) {
@@ -1388,7 +1388,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // holds no owner key to enrol with, so it keeps the ordinary
                     // pair it always had here.
                     Some(0) => {
-                        let auth = tunlion_core::owner_authority(&crate::settings::config_dir());
+                        let auth = filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir());
                         own_device_choice_for_authority(&auth).map_err(|msg| {
                             crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, msg)
                         })?;
@@ -1579,7 +1579,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
                 let internal = kind == "device";
                 if internal {
-                    let auth = tunlion_core::owner_authority(&crate::settings::config_dir());
+                    let auth = filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir());
                     own_device_choice_for_authority(&auth).map_err(|msg| {
                         crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, msg)
                     })?;
@@ -1789,7 +1789,7 @@ pub(crate) async fn async_main() -> Result<()> {
                             &entries,
                             pending_request_count(pending.as_ref()),
                             roster_heading,
-                            tunlion_core::owner_key::owner_pub(&crate::settings::config_dir()).is_some(),
+                            filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_some(),
                             w,
                         );
                         // Outstanding invitations, beside the devices they may

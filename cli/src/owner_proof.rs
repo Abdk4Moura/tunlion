@@ -4995,8 +4995,7 @@ fn nothing_queued_here(config_dir: &Path) -> Vec<String> {
     if unenrolled.is_empty() {
         return Vec::new();
     }
-    let key = crate::own_device::owner_key_at(config_dir)
-        .unwrap_or(crate::own_device::OwnerKeyAt::Elsewhere(Vec::new()));
+    let key = filament_peerloop::owner_authority::owner_authority(config_dir);
     crate::own_device::nothing_queued_lines(&unenrolled, &key)
 }
 

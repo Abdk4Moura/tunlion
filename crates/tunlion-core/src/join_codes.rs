@@ -542,7 +542,7 @@ impl Core {
     /// bounded); call it off the UI thread.
     pub fn make_join_code(&self, kind: JoinCodeKind, request: JoinCodeRequest) -> Result<JoinCode, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let owner = crate::owner_key::load_owner_device_signer(&self.dir)?;
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.dir)?;
         let request = policy_request(kind, &request, self.owner_display_name())?;
         // Every refusal of the request comes before the receiver starts.
         policy::preview_request(&request, filament_id::now_secs()).map_err(usage)?;
@@ -887,8 +887,8 @@ fn redeem_persist_grant(
         .public_key_bytes()
         .map_err(|e| CoreError::Identity(format!("cannot read this device's key: {e}")))?;
     let has_owner_authority = !matches!(
-        crate::owner_key::owner_authority(dir),
-        crate::OwnerAuthority::None | crate::OwnerAuthority::Bootstrap
+        filament_peerloop::owner_authority::owner_authority(dir),
+        filament_peerloop::owner_authority::OwnerAuthority::None | filament_peerloop::owner_authority::OwnerAuthority::Bootstrap
     );
     if has_owner_authority {
         return Err(CoreError::Refused(
@@ -1082,8 +1082,8 @@ async fn run_redeem(
     let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
     let local_cert = redeem_expose_cert(&dir, &store);
     let has_owner_authority = !matches!(
-        crate::owner_key::owner_authority(&dir),
-        crate::OwnerAuthority::None | crate::OwnerAuthority::Bootstrap
+        filament_peerloop::owner_authority::owner_authority(&dir),
+        filament_peerloop::owner_authority::OwnerAuthority::None | filament_peerloop::owner_authority::OwnerAuthority::Bootstrap
     );
     let certless_at_start = local_cert.is_none()
         || !store.local_device_cert_path().is_file()
@@ -1724,7 +1724,7 @@ mod tests {
         // receiver: the status reads the same files.
         let (_dir, core) = owner_core();
         let store = DeviceStore::open(core.config_dir());
-        let owner = crate::owner_key::load_owner_device_signer(core.config_dir()).unwrap();
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(core.config_dir()).unwrap();
         let r = policy_request(JoinCodeKind::Person, &req(), "ada".into()).unwrap();
         let minted = policy::mint_armed(&store, &owner, &r, filament_id::now_secs()).unwrap();
         let id = hex::encode(minted.invitation.enroll_pub)[..12].to_string();
@@ -1744,7 +1744,7 @@ mod tests {
         // one of the owner's devices; a person's never is.
         let (_dir, core) = owner_core();
         let store = DeviceStore::open(core.config_dir());
-        let owner = crate::owner_key::load_owner_device_signer(core.config_dir()).unwrap();
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(core.config_dir()).unwrap();
         for (kind, person, ephemeral) in [
             (JoinCodeKind::OwnDevice, false, false),
             (JoinCodeKind::Person, true, false),

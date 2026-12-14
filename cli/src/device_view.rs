@@ -338,7 +338,7 @@ pub(crate) fn remaining_span(secs: u64) -> String {
 /// under). A device whose cert chains to THIS key is fleet, not external; so
 /// a spoke stops filing its owner under "other people". Used by `devices`.
 pub(crate) fn same_owner_key() -> Option<[u8; 32]> {
-    tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
+    filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
         .or_else(|| local_device_cert().filter(|c| !c.is_self_cert()).map(|c| c.user_pub))
         // Display only: after this device's own access ended its certificate
         // no longer verifies, and the owner it joined was relabelled
@@ -507,7 +507,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     let same_owner = same_owner_key();
     // This device joined someone and its own access has ended: the rows of
     // that owner's devices say so instead of listing what it may no longer do.
-    let own_ended = if tunlion_core::owner_key::owner_pub(&crate::settings::config_dir()).is_none() {
+    let own_ended = if filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_none() {
         own_cert_ignoring_expiry().filter(|c| c.expires <= identity::now_secs())
     } else {
         None
@@ -620,7 +620,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 .and(cert.as_ref())
                 .filter(|c| {
                     same_owner.as_ref() == Some(&c.user_pub)
-                        && tunlion_core::owner_key::owner_pub(&config_dir).is_none()
+                        && filament_peerloop::owner_authority::owner_pub(&config_dir).is_none()
                 })
                 .map(|c| c.device_pub);
             // The row's verdict, as `doctor` gives one: the worst state, in

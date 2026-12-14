@@ -262,7 +262,7 @@ impl HostServices for CoreHost {
 
 
     fn persisted_principal_for_cert(&self, cert: &DeviceCert) -> PersistedPrincipal {
-        let owner = self.store.owner_pub_from_registry();
+        let owner = filament_peerloop::owner_authority::owner_pub(self.store.root());
         let (kind, not_after, max_offline, last_seen) = self
             .store
             .persisted_principal_for_cert(cert, owner.as_ref());
@@ -301,7 +301,7 @@ impl HostServices for CoreHost {
     }
 
     fn owner_pub(&self) -> Option<[u8; 32]> {
-        crate::owner_key::owner_pub(&self.root)
+        filament_peerloop::owner_authority::owner_pub(&self.root)
     }
 
     fn create_inbox_dir(&self, dir: &Path) -> std::io::Result<()> {
@@ -349,7 +349,7 @@ impl HostServices for CoreHost {
     }
 
     fn roster_snapshot_json(&self) -> Option<String> {
-        let owner = crate::owner_key::load_owner_device_signer(&self.root).ok()?;
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.root).ok()?;
         let self_pub = self.overlay.public_key_bytes().ok();
         let ttl = self.settings.u64("roster.ttl").unwrap_or(15 * 60);
         let (blob, _) = filament_peerloop::recv::roster::mint_roster(

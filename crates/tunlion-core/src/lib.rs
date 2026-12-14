@@ -34,7 +34,7 @@ pub use owner_ask::{
     OwnerAsks,
 };
 pub use owner_key::{
-    owner_authority, EnrolReceipt, OwnerAuthority, OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus,
+    EnrolReceipt, OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus,
     OwnerPrompt, OwnerSignError, OwnerSigner, PHONE_CHIP_LABEL,
 };
 pub use devices::{
@@ -794,7 +794,7 @@ impl Core {
 
     /// The owner root fingerprint, if this device holds live owner authority in the registry.
     pub fn fingerprint(&self) -> Result<Option<String>, CoreError> {
-        Ok(owner_key::root_fingerprint(&self.dir).map(|p| hex::encode(&p[..4])))
+        Ok(filament_peerloop::owner_authority::root_fingerprint(&self.dir).map(|p| hex::encode(&p[..4])))
     }
 
     pub fn status(&self) -> Result<Status, CoreError> {
@@ -2164,7 +2164,7 @@ mod tests {
 
         let owner_dir = tempfile::tempdir().unwrap();
         crate::owner_key::bootstrap_registry(owner_dir.path()).unwrap();
-        let owner = crate::owner_key::load_owner_device_signer(owner_dir.path()).unwrap();
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(owner_dir.path()).unwrap();
         let cert = DeviceCert::certify_with(&owner, [9u8; 32], filament_id::now_secs(), filament_id::CERT_TTL_SECS).unwrap();
         DeviceStore::open(dir.path())
             .write_local_device_cert_record(&serde_json::json!({ "name": "phone", "cert": cert.to_json() }))
@@ -3234,7 +3234,7 @@ mod tests {
                     assert!(boot_res.is_ok(), "round {round}: bootstrap must win");
                     assert!(fp.is_some() && fp.as_deref() != Some(pending_fp.as_str()));
                     assert!(PersistentAccessStore::exists(&dir));
-                    assert!(owner_key::load_owner_device_signer(&dir).is_ok());
+                    assert!(filament_peerloop::owner_authority::load_owner_device_signer(&dir).is_ok());
                 }
             }
         }
@@ -3708,7 +3708,7 @@ mod tests {
         std::fs::write(core.dir.join("config"),"").unwrap();
         std::fs::create_dir_all(core.dir.join("access")).unwrap();
         std::fs::write(core.dir.join("access").join("objects.bin"),b"corrupt existing store").unwrap();
-        assert_eq!(crate::owner_key::owner_authority(&core.dir), crate::owner_key::OwnerAuthority::None);
+        assert_eq!(filament_peerloop::owner_authority::owner_authority(&core.dir), filament_peerloop::owner_authority::OwnerAuthority::None);
         assert_eq!(std::fs::read(core.dir.join("access").join("objects.bin")).unwrap(),b"corrupt existing store");
     }
 
@@ -3725,5 +3725,16 @@ mod tests {
             Some(fingerprint.as_str())
         );
         assert_eq!(again.status().unwrap().engine, EngineState::NotLinked);
+    }
+}
+
+impl From<filament_peerloop::owner_authority::OwnerSignerError> for CoreError {
+    fn from(e: filament_peerloop::owner_authority::OwnerSignerError) -> Self {
+        use filament_peerloop::owner_authority::OwnerSignerError as E;
+        match e {
+            E::Io(s) => CoreError::Io(s),
+            E::Identity(s) => CoreError::Identity(s),
+            E::Refused(s) => CoreError::Refused(s),
+        }
     }
 }

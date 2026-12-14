@@ -122,7 +122,7 @@ pub(crate) fn recover_identity(
     let words = crate::identity_flow::recovery_words(phrase.as_str());
     let root = tunlion_core::owner_key::recover_registry_with_phrase(&cfg, &words)?;
     let fp = hex::encode(&root[..4]);
-    let signer = tunlion_core::owner_key::load_owner_device_signer(&cfg)?;
+    let signer = filament_peerloop::owner_authority::load_owner_device_signer(&cfg)?;
     certify_local_device(&signer, &display_name())?;
     if caps.json {
         println!(

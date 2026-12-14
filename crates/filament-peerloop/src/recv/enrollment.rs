@@ -109,17 +109,17 @@ impl EnrollmentService {
             }
         };
 
-        let Some(owner_pub) = self.store.owner_pub_from_registry() else {
-            self.deny(&t, "enrollment denied").await;
-            return;
+        let owner_kp = match crate::owner_authority::load_owner_device_signer(self.store.root()) {
+            Ok(kp) => kp,
+            Err(e) => {
+                self.log.debug(&format!("enrollment denied: {e}"));
+                self.deny(&t, "enrollment denied").await;
+                return;
+            }
         };
-        let Ok(pkcs8) = std::fs::read(self.store.root().join("access").join("owner-device.pkcs8")) else {
-            self.deny(&t, "enrollment denied").await;
-            return;
-        };
-        let Ok(owner_kp) = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8) else {
-            self.deny(&t, "enrollment denied").await;
-            return;
+        let owner_pub: [u8; 32] = {
+            use ring::signature::KeyPair as _;
+            owner_kp.public_key().as_ref().try_into().expect("ed25519 public key is 32 bytes")
         };
         let verifier_pub = match self.overlay.public_key_bytes() {
             Ok(pk) => pk,
@@ -202,17 +202,17 @@ impl EnrollmentService {
             self.deny(&t, "enrollment denied").await;
             return;
         };
-        let Some(owner_pub) = self.store.owner_pub_from_registry() else {
-            self.deny(&t, "enrollment denied").await;
-            return;
+        let owner_kp = match crate::owner_authority::load_owner_device_signer(self.store.root()) {
+            Ok(kp) => kp,
+            Err(e) => {
+                self.log.debug(&format!("enrollment denied: {e}"));
+                self.deny(&t, "enrollment denied").await;
+                return;
+            }
         };
-        let Ok(pkcs8) = std::fs::read(self.store.root().join("access").join("owner-device.pkcs8")) else {
-            self.deny(&t, "enrollment denied").await;
-            return;
-        };
-        let Ok(owner_kp) = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8) else {
-            self.deny(&t, "enrollment denied").await;
-            return;
+        let owner_pub: [u8; 32] = {
+            use ring::signature::KeyPair as _;
+            owner_kp.public_key().as_ref().try_into().expect("ed25519 public key is 32 bytes")
         };
         let verifier_pub = match self.overlay.public_key_bytes() {
             Ok(pk) => pk,
@@ -883,7 +883,7 @@ mod tests {
         assert_eq!(name, "beta");
         assert_eq!(store.device_name().as_deref(), Some("beta"));
         assert!(store.local_device_cert_path().exists());
-        assert!(store.owner_pub_from_registry().is_none());
+        assert!(crate::owner_authority::owner_pub(store.root()).is_none());
         let records = store.devices_records();
         assert_eq!(records.len(), 1);
         assert_eq!(

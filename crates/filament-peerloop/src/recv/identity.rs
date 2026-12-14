@@ -255,7 +255,7 @@ impl IdentityService {
         let _ = self
             .store
             .store_provisional_identity(&format!("peer-{pid}"), cert);
-        let own_user_pub = self.store.owner_pub_from_registry();
+        let own_user_pub = crate::owner_authority::owner_pub(self.store.root());
         let (principal_kind, not_after, max_offline, last_seen) = self
             .store
             .persisted_principal_for_cert(cert, own_user_pub.as_ref());
@@ -403,7 +403,7 @@ impl IdentityService {
     /// Ask a peer to renew our certificate, if it is time and we are a fleet
     /// member. Cheap and idempotent.
     pub async fn maybe_request_cert_renewal(&self, conn: &Conn, pid: &str) {
-        if self.store.owner_pub_from_registry().is_some() {
+        if crate::owner_authority::owner_pub(self.store.root()).is_some() {
             return;
         }
         let Some(cert) = self.local_device_cert() else {
@@ -447,18 +447,12 @@ impl IdentityService {
     /// result, so the ack never goes out before the write.
     pub fn renew_device_cert(&self, device_pub: &[u8; 32]) -> CertRenewal {
         let device_pub = *device_pub;
-        let Some(_) = self.store.owner_pub_from_registry() else {
-            self.log
-                .debug("  cert renewal declined: this device holds no owner signing key");
-            return CertRenewal::Refused;
-        };
-        let owner_kp = std::fs::read(self.store.root().join("access").join("owner-device.pkcs8"))
-            .ok()
-            .and_then(|b| ring::signature::Ed25519KeyPair::from_pkcs8(&b).ok());
-        let Some(owner_kp) = owner_kp else {
-            self.log
-                .debug("  cert renewal declined: no owner-device keypair available to sign");
-            return CertRenewal::Refused;
+        let owner_kp = match crate::owner_authority::load_owner_device_signer(self.store.root()) {
+            Ok(kp) => kp,
+            Err(e) => {
+                self.log.debug(&format!("  cert renewal declined: {e}"));
+                return CertRenewal::Refused;
+            }
         };
         let standing = self.renewal_standing_for(&device_pub);
         match renewal::owner_decides(&standing, device_pub) {
@@ -505,7 +499,7 @@ impl IdentityService {
                         );
                     }
                 }
-                let own_user_pub = self.store.owner_pub_from_registry();
+                let own_user_pub = crate::owner_authority::owner_pub(self.store.root());
                 let (_, not_after, max_offline, last_seen) = self
                     .store
                     .persisted_principal_for_cert(&fresh, own_user_pub.as_ref());
@@ -564,7 +558,7 @@ impl IdentityService {
     /// it stops. Only on a joined device (no owner key here) whose local
     /// certificate record says it joined with a runner invitation.
     pub fn ephemeral_depart_frame(&self) -> Option<Value> {
-        if self.store.owner_pub_from_registry().is_some() {
+        if crate::owner_authority::owner_pub(self.store.root()).is_some() {
             return None;
         }
         let record = self.store.local_device_cert_record()?;

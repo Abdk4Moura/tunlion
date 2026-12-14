@@ -708,7 +708,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = DeviceStore::open(root.path());
         crate::owner_key::bootstrap_registry(root.path()).unwrap();
-        let owner = crate::owner_key::load_owner_device_signer(root.path()).unwrap();
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(root.path()).unwrap();
         let cert = DeviceCert::certify_with(&owner, [7; 32], 1, 1).unwrap();
         let record = json!({"name":"old-laptop", "deviceCert":cert.to_json()});
         let device = project(&record, &store, 3).unwrap();

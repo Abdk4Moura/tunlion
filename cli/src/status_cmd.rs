@@ -53,7 +53,7 @@ pub(crate) fn tour_cmd() -> Result<()> {
         )),
     }
     let n = devices_load().len();
-    let owner_fp = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
+    let owner_fp = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
         .map(|p| hex::encode(&p[..4]));
     ui::say(&format!("  {n} device{}", if n == 1 { "" } else { "s" }));
     match owner_fp {
@@ -104,7 +104,7 @@ pub(crate) fn tour_cmd() -> Result<()> {
 /// key), "joined-device" (`id --json`'s spelling) or null. `identity` used to be
 /// a fingerprint on one device and the string "joined" on another.
 pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> (Value, Value) {
-    match tunlion_core::owner_key::owner_pub(&crate::settings::config_dir()) {
+    match filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()) {
         Some(pub_bytes) => (json!(owner_fingerprint(&pub_bytes)), json!("owner")),
         None => match local_device_cert() {
             Some(cert) => (json!(owner_fingerprint(&cert.user_pub)), json!("joined-device")),

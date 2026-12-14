@@ -312,7 +312,7 @@ pub(crate) async fn send_cmd(
                 .map(|name| {
                     let relation = device_cert_for(name)
                         .and_then(|cert| {
-                            tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
+                            filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
                                 .map(|owner| cert.user_pub == owner)
                         })
                         .map(|mine| if mine { "MY DEVICE" } else { "EXTERNAL" })

@@ -31,7 +31,7 @@ pub(crate) fn persisted_principal_for_cert(
     Option<u64>,
     Option<u64>,
 ) {
-    let own_user_pub = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir());
+    let own_user_pub = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir());
     crate::devices_store::store().persisted_principal_for_cert(cert, own_user_pub.as_ref())
 }
 

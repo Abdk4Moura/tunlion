@@ -278,8 +278,8 @@ pub(crate) async fn add_for_cmd(
     // Your own device is enrolled with owner proof when it joins. Say now,
     // before the code, when that proof is on another device.
     if kind == "device" && !caps.json {
-        if let Some(crate::own_device::OwnerKeyAt::Elsewhere(holders)) =
-            crate::own_device::owner_key_at(&crate::settings::config_dir())
+        if let filament_peerloop::owner_authority::OwnerAuthority::Elsewhere(holders) =
+            filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir())
         {
             ui::say(&crate::own_device::needs_owner_device_line(&holders));
         }

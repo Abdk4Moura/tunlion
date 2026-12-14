@@ -323,7 +323,7 @@ impl Core {
         request: CoreInvitationInput,
     ) -> Result<Vec<u8>, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let owner = crate::owner_key::load_owner_device_signer(&self.dir)?;
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.dir)?;
         let request = input_to_policy(request)?;
         let minted = policy::mint_armed(&store, &owner, &request, filament_id::now_secs())
             .map_err(|e| CoreError::Usage(format!("{e:#}")))?;
