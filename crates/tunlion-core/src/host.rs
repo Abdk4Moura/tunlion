@@ -1093,7 +1093,7 @@ mod tests {
             dir.clone(),
             DeviceStore::open(&dir),
             CoreSettings::default(),
-            OverlayKey::new(dir.join("overlay.ed25519")),
+            OverlayKey::new(dir.join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)),
         )
     }
 
@@ -1103,7 +1103,7 @@ mod tests {
     #[test]
     fn the_core_host_signs_and_names_itself_with_the_device_key() {
         let h = host();
-        let path = h.config_dir().join("overlay.ed25519");
+        let path = h.config_dir().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE);
         assert_eq!(h.device_pubkey_bytes(), None);
         assert!(h.device_sign_bytes(b"m").is_err());
         assert!(!path.exists(), "asking for the key must not create it");
@@ -1141,14 +1141,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         std::fs::write(
-            root.join("devices.json"),
+            root.join(filament_peerloop::recv::store::DEVICES_FILE),
             r#"[{"name":"a","secret":"s-a"}]"#,
         )
         .unwrap();
         let daemon = CoreDaemon::new(
             root.clone(),
             DeviceStore::open(&root),
-            OverlayKey::new(root.join("overlay.ed25519")),
+            OverlayKey::new(root.join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)),
         );
         assert!(
             daemon.revocation_snapshot().is_some(),

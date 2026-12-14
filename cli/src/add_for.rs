@@ -1008,7 +1008,7 @@ mod reuse_tests {
         ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d.join("used-invitations.json")
+        d.join(crate::invite_burn::USED_INVITATIONS_FILE)
     }
 
     #[test]

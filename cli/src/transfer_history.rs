@@ -263,13 +263,13 @@ mod tests {
                 SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
             )));
             std::fs::create_dir(&dir.0).unwrap();
-            let history = dir.0.join("transfers.json");
+            let history = filament_peerloop::recv::store::TransferStore::open(&dir.0).path();
             crate::platform::SecretFile::write_str(&history, "[]").unwrap();
             // Hold the same stable sidecar used by a cooperating writer. The
             // worker must wait BEFORE loading history. While it waits, publish
             // our outcome; its subsequent append must preserve both records.
             let lock = crate::platform::DevicesFileLock::acquire_at(
-                &dir.0.join("transfers.json.lock"),
+                &history.with_extension("json.lock"),
             ).unwrap();
             let mut writer = Writer(crate::platform::command(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "transfer_history::tests::history_writer_child"])

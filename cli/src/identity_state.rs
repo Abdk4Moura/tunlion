@@ -643,8 +643,10 @@ mod forgotten_admission_tests {
         let key = [0x5bu8; 32];
         let hex = hex::encode(key);
         let now = crate::identity::now_secs();
+        let devices_file = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
+        let rev_file = filament_peerloop::recv::store::RevocationStore::open(&dir).path();
         std::fs::write(
-            dir.join("devices.json"),
+            &devices_file,
             serde_json::to_string(&serde_json::json!([
                 {"name": "guest", "deviceCert": {"devicePub": hex}, "caps": []},
             ]))
@@ -652,7 +654,7 @@ mod forgotten_admission_tests {
         )
         .unwrap();
         std::fs::write(
-            dir.join(crate::fleet_support::KEY_REVOCATIONS_FILE),
+            &rev_file,
             serde_json::to_string(&serde_json::json!([
                 {"devicePub": hex, "certExpires": now + 3600, "revokedAt": now, "name": "guest"},
             ]))
@@ -668,9 +670,9 @@ mod forgotten_admission_tests {
 
         // A device revoked in place: the record stays,
         // marked certRevoked, and no key block is written.
-        std::fs::remove_file(dir.join(crate::fleet_support::KEY_REVOCATIONS_FILE)).unwrap();
+        std::fs::remove_file(&rev_file).unwrap();
         std::fs::write(
-            dir.join("devices.json"),
+            &devices_file,
             serde_json::to_string(&serde_json::json!([
                 {
                     "name": "guest",

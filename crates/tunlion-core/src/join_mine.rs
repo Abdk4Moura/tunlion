@@ -267,7 +267,7 @@ mod tests {
             "seed" => {
                 let (asker_dir, phone_dir) = (PathBuf::from(env("TL_ASKER_DIR")), PathBuf::from(env("TL_PHONE_DIR")));
                 let dev = |dir: &Path| {
-                    filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519")).public_key_bytes().unwrap()
+                    filament_peerloop::recv::store::OverlayKey::new(dir.join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap()
                 };
                 let (asker, phone) = (dev(&asker_dir), dev(&phone_dir));
                 let phrase = RecoveryPhrase::generate().unwrap();

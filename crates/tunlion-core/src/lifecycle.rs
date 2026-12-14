@@ -344,7 +344,7 @@ mod tests {
     fn write_record(root: &Path, record: Value) {
         let store = DeviceStore::open(root);
         std::fs::write(
-            store.devices_path(),
+            store.root().join(filament_peerloop::recv::store::DEVICES_FILE),
             serde_json::to_string(&json!([record])).unwrap(),
         )
         .unwrap();
@@ -352,7 +352,7 @@ mod tests {
 
     fn read_records(root: &Path) -> Vec<Value> {
         serde_json::from_str(
-            &std::fs::read_to_string(DeviceStore::open(root).devices_path()).unwrap(),
+            &std::fs::read_to_string(root.join(filament_peerloop::recv::store::DEVICES_FILE)).unwrap(),
         )
         .unwrap()
     }
@@ -378,7 +378,7 @@ mod tests {
         assert_eq!(receipt.sessions, SessionsSummary::EndsOnRecheck);
         assert!(read_records(root.path()).is_empty());
         let keys: Value = serde_json::from_str(
-            &std::fs::read_to_string(root.path().join("revoked-keys.json")).unwrap(),
+            &std::fs::read_to_string(root.path().join(filament_peerloop::recv::store::KEY_REVOCATIONS_FILE)).unwrap(),
         )
         .unwrap();
         assert_eq!(keys.as_array().unwrap().len(), 1);
@@ -402,7 +402,7 @@ mod tests {
         let records = read_records(root.path());
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["certRevoked"], json!(true));
-        assert!(!root.path().join("revoked-keys.json").exists());
+        assert!(!root.path().join(filament_peerloop::recv::store::KEY_REVOCATIONS_FILE).exists());
     }
 
     #[test]
@@ -428,7 +428,7 @@ mod tests {
         assert!(receipt.local_only);
         assert!(read_records(root.path()).is_empty());
         let keys: Value = serde_json::from_str(
-            &std::fs::read_to_string(root.path().join("revoked-keys.json")).unwrap(),
+            &std::fs::read_to_string(root.path().join(filament_peerloop::recv::store::KEY_REVOCATIONS_FILE)).unwrap(),
         )
         .unwrap();
         assert!(keys.as_array().unwrap().is_empty());
@@ -475,7 +475,7 @@ mod tests {
         assert_eq!(not_held.outcome, CapabilityOutcome::NotHeld);
         // The rejected edits wrote nothing.
         assert!(read_records(root.path())[0].get("caps").is_none());
-        assert!(!root.path().join("caps.json").exists());
+        assert!(!root.path().join(filament_peerloop::access_store::LEGACY_CAPS_FILE).exists());
 
         let policy = core.device_policy("guest").unwrap();
         assert_eq!(policy.enrollment.kind, EnrollmentKind::Delegated);

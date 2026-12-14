@@ -2219,7 +2219,7 @@ mod instance_context_tests {
         let membership = root.join("membership");
         let peer_membership = root.join("membership-peer");
         let context = crate::TransportContext::new(
-            Some(root.join("signaling-dns.json")),
+            Some(crate::net::signaling_dns_cache_path(&root)),
             move |key, peer| {
                 setting_reads.setting.fetch_add(1, Ordering::Relaxed);
                 read_config(if peer.is_some() { &peer_config } else { &config }, key)

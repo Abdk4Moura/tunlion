@@ -338,7 +338,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = filament_peerloop::recv::store::DeviceStore::open(&dir);
-        let d = store.devices_path();
+        let d = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
         assert_eq!(store.revocation_snapshot(), Some((String::new(), String::new())), "absent is empty");
         std::fs::write(&d, "[{\"name\":\"a\",\"secret\":\"s\"}]").unwrap();
         assert!(store.revocation_snapshot().is_some());

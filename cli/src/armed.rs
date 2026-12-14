@@ -186,10 +186,10 @@ mod armed_lifecycle_tests {
             "arming is per invitation and per expiry: reading it again, after a claim would have happened, must not consume it"
         );
         // The entry carries no count, so a claim has nothing to decrement.
-        let raw = std::fs::read_to_string(dir.join("armed.json")).unwrap();
+        let raw = std::fs::read_to_string(super::ArmedStore::open(&dir).armed_path()).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert!(v[0].get("uses").is_none(), "no use count lives in armed.json");
-        assert!(v[0].get("used").is_none(), "no used flag lives in armed.json");
+        assert!(v[0].get("uses").is_none(), "no use count lives in armed store");
+        assert!(v[0].get("used").is_none(), "no used flag lives in armed store");
         unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -858,7 +858,7 @@ mod tests {
         assert_eq!(preview.requested_capabilities, vec!["transfer".to_string()]);
         assert_eq!(preview.relationship, EnrollmentRelationship::OwnDevice);
         assert!(preview.max_uses == Some(1));
-        assert!(!root.path().join("armed.json").exists());
+        assert!(!root.path().join(filament_peerloop::recv::store::ARMED_FILE).exists());
         assert!(!root.path().join("access").exists());
     }
 

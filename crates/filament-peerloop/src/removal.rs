@@ -711,14 +711,14 @@ mod tests {
 
     fn write_devices(root: &Path, records: &[Value]) {
         std::fs::write(
-            root.join("devices.json"),
+            root.join(crate::recv::store::DEVICES_FILE),
             serde_json::to_string_pretty(&json!(records)).unwrap(),
         )
         .unwrap();
     }
 
     fn read_devices(root: &Path) -> Vec<Value> {
-        serde_json::from_str(&std::fs::read_to_string(root.join("devices.json")).unwrap()).unwrap()
+        serde_json::from_str(&std::fs::read_to_string(root.join(crate::recv::store::DEVICES_FILE)).unwrap()).unwrap()
     }
 
     fn key_entries(root: &Path) -> Vec<Value> {
@@ -948,7 +948,7 @@ mod tests {
         let store = root.store();
         let owner = [0x22u8; 32];
         let cert = cert(0x11, [0x22u8; 32], 1_000);
-        std::fs::write(root.path().join("devices.json"), "{not json").unwrap();
+        std::fs::write(root.path().join(crate::recv::store::DEVICES_FILE), "{not json").unwrap();
         let plan = plan_removal(
             &record("beta", &cert, false),
             Some(&cert),
@@ -957,9 +957,9 @@ mod tests {
             100,
         );
         let error = store.apply_removal(&plan).unwrap_err();
-        assert!(error.to_string().contains("devices.json"), "{error}");
+        assert!(error.to_string().contains(crate::recv::store::DEVICES_FILE), "{error}");
         assert_eq!(
-            std::fs::read_to_string(root.path().join("devices.json")).unwrap(),
+            std::fs::read_to_string(root.path().join(crate::recv::store::DEVICES_FILE)).unwrap(),
             "{not json",
             "a corrupt store is never written over"
         );
@@ -970,13 +970,13 @@ mod tests {
 
         // A corrupt key list also fails closed, and leaves the record in place.
         std::fs::write(
-            root.path().join("devices.json"),
+            root.path().join(crate::recv::store::DEVICES_FILE),
             serde_json::to_string(&json!([record("beta", &cert, false)])).unwrap(),
         )
         .unwrap();
         std::fs::write(root.path().join(KEY_REVOCATIONS_FILE), "{not json").unwrap();
         let error = store.apply_removal(&plan).unwrap_err();
-        assert!(error.to_string().contains("revoked-keys.json"), "{error}");
+        assert!(error.to_string().contains(KEY_REVOCATIONS_FILE), "{error}");
         assert_eq!(read_devices(root.path()).len(), 1);
     }
 

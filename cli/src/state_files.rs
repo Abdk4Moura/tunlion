@@ -35,15 +35,18 @@ pub(crate) enum Shape {
     KeyValue,
 }
 
+/// Legacy capability store file name, kept in the manifest for corrupt-state checks.
+pub(crate) use filament_peerloop::access_store::LEGACY_CAPS_FILE as CAPS_FILE;
+
 /// The files checked, relative to the config directory.
 pub(crate) const FILES: [(&str, Shape); 7] = [
-    ("devices.json", Shape::JsonArray),
-    ("revoked-keys.json", Shape::JsonArray),
+    (filament_peerloop::recv::store::DEVICES_FILE, Shape::JsonArray),
+    (filament_peerloop::recv::store::KEY_REVOCATIONS_FILE, Shape::JsonArray),
     // On a joined device: removed fleet siblings whose revocation is kept.
     ("delisted-siblings.json", Shape::JsonArray),
-    ("used-invitations.json", Shape::JsonArray),
+    (filament_peerloop::recv::store::USED_INVITATIONS_FILE, Shape::JsonArray),
     // The signed capability store: grants and their revocations.
-    ("caps.json", Shape::JsonArray),
+    (CAPS_FILE, Shape::JsonArray),
     ("peerconf", Shape::JsonObject),
     ("config", Shape::KeyValue),
 ];
