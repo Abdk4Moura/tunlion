@@ -541,6 +541,9 @@ impl Core {
     /// is off, so the code can be claimed. Blocking (the receiver's start is
     /// bounded); call it off the UI thread.
     pub fn make_join_code(&self, kind: JoinCodeKind, request: JoinCodeRequest) -> Result<JoinCode, CoreError> {
+        if !crate::owner_key::owner_authority(&self.dir).holds_authority_here() {
+            return Err(CoreError::Identity(NO_OWNER.into()));
+        }
         let store = DeviceStore::open(&self.dir);
         let owner = crate::owner_key::load_owner_device_signer(&self.dir)?;
         let request = policy_request(kind, &request, self.owner_display_name())?;
@@ -886,10 +889,7 @@ fn redeem_persist_grant(
     let our_pub = overlay
         .public_key_bytes()
         .map_err(|e| CoreError::Identity(format!("cannot read this device's key: {e}")))?;
-    let has_owner_authority = !matches!(
-        crate::owner_key::owner_authority(dir),
-        crate::OwnerAuthority::None | crate::OwnerAuthority::Bootstrap
-    );
+    let has_owner_authority = crate::owner_key::owner_authority(dir).holds_authority_here();
     if has_owner_authority {
         return Err(CoreError::Refused(
             "this device already holds a certificate; refusing to overwrite it".into(),
@@ -1081,10 +1081,7 @@ async fn run_redeem(
 
     let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
     let local_cert = redeem_expose_cert(&dir, &store);
-    let has_owner_authority = !matches!(
-        crate::owner_key::owner_authority(&dir),
-        crate::OwnerAuthority::None | crate::OwnerAuthority::Bootstrap
-    );
+    let has_owner_authority = crate::owner_key::owner_authority(&dir).holds_authority_here();
     let certless_at_start = local_cert.is_none()
         || !store.local_device_cert_path().is_file()
         || !has_owner_authority;

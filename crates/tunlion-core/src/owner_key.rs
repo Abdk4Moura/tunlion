@@ -253,6 +253,12 @@ impl OwnerAuthority {
     pub fn can_enrol_own_device(&self) -> bool {
         matches!(self, Self::OwnerDevice | Self::PasskeyHere | Self::Bootstrap)
     }
+
+    /// Whether this device already holds live owner authority locally
+    /// (excluding `Bootstrap`, `Elsewhere`, and `None`).
+    pub fn holds_authority_here(&self) -> bool {
+        matches!(self, Self::OwnerDevice | Self::PasskeyHere)
+    }
 }
 
 fn owner_device_signer_matches(dir: &Path, expected: &tunlion_objects::PublicKey) -> bool {

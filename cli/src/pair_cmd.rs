@@ -778,10 +778,7 @@ fn owner_authority_here() -> bool {
 }
 
 fn existing_owner_authority_here() -> bool {
-    matches!(
-        tunlion_core::owner_authority(&crate::settings::config_dir()),
-        tunlion_core::OwnerAuthority::OwnerDevice | tunlion_core::OwnerAuthority::PasskeyHere
-    )
+    tunlion_core::owner_authority(&crate::settings::config_dir()).holds_authority_here()
 }
 
 /// The final line of a pairing that made the peer one of your devices: on the
