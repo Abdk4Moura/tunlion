@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# tl-build [options] [cargo build args...]
+#
+# Shared iteration build for agents and real-device test candidates.
+# Uses [profile.fuzz] by default (opt-level 2, no LTO, 256 codegen units,
+# incremental=true, line-tables-only) in a warm per-worktree target dir,
+# with mold on Linux and SCCACHE_ALLOW_INCREMENTAL=1.
+# Release builds remain reserved for shipped artifacts only.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: tl-build [options] [cargo build args...]
+
+Options:
+  --profile <name>    Cargo profile (default: $TL_BUILD_PROFILE or fuzz)
+  --release           Use the release profile (shipped artifacts only)
+  --worktree <dir>    Worktree root (default: git top-level or PWD)
+  --jobs <n>          CARGO_BUILD_JOBS (default: $CARGO_BUILD_JOBS or 4)
+  --no-linker         Do not add mold linker flags on Linux
+  --cross-check       Run cargo check for aarch64-apple-darwin and x86_64-pc-windows-msvc
+  -h, --help          Show this help
+
+All other arguments are forwarded to `cargo build`. If no package/target is
+specified (-p/--package/--workspace/--manifest-path), defaults to
+`-p tunlion --bin tunlion`.
+EOF
+}
+
+PROFILE="${TL_BUILD_PROFILE:-fuzz}"
+WT=""
+JOBS="${CARGO_BUILD_JOBS:-${TL_BUILD_JOBS:-4}}"
+USE_LINKER=1
+CROSS_CHECK=0
+CARGO_ARGS=()
+HAS_PKG=0
+HAS_LOCKED=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile)
+      PROFILE="${2:?--profile requires a value}"
+      shift 2
+      ;;
+    --profile=*)
+      PROFILE="${1#--profile=}"
+      shift
+      ;;
+    --release)
+      PROFILE="release"
+      shift
+      ;;
+    --worktree)
+      WT="${2:?--worktree requires a directory}"
+      shift 2
+      ;;
+    --worktree=*)
+      WT="${1#--worktree=}"
+      shift
+      ;;
+    --jobs|-j)
+      JOBS="${2:?--jobs requires a number}"
+      shift 2
+      ;;
+    --jobs=*)
+      JOBS="${1#--jobs=}"
+      shift
+      ;;
+    --no-linker)
+      USE_LINKER=0
+      shift
+      ;;
+    --cross-check)
+      CROSS_CHECK=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -p|--package|--workspace|--manifest-path)
+      HAS_PKG=1
+      CARGO_ARGS+=("$1")
+      if [ "$1" != "--workspace" ] && [ $# -gt 1 ]; then
+        CARGO_ARGS+=("$2")
+        shift
+      fi
+      shift
+      ;;
+    --package=*|--manifest-path=*)
+      HAS_PKG=1
+      CARGO_ARGS+=("$1")
+      shift
+      ;;
+    --locked|--offline)
+      HAS_LOCKED=1
+      CARGO_ARGS+=("$1")
+      shift
+      ;;
+    --)
+      shift
+      CARGO_ARGS+=("$@")
+      break
+      ;;
+    *)
+      CARGO_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ -z "$WT" ]; then
+  WT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+fi
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WT/target}"
+export CARGO_BUILD_JOBS="$JOBS"
+
+if [ "$CROSS_CHECK" -eq 1 ]; then
+  unset CARGO_INCREMENTAL
+  if [ -x /work/builder/.local/bin/zig-cc-darwin-arm64 ] && [ -x /work/builder/.local/bin/zig-ar ]; then
+    export CC_aarch64_apple_darwin=/work/builder/.local/bin/zig-cc-darwin-arm64
+    export AR_aarch64_apple_darwin=/work/builder/.local/bin/zig-ar
+  fi
+  if [ -x /work/builder/.local/bin/zig-cc-win-msvc ] && [ -x /work/builder/.local/bin/zig-lib ]; then
+    export CC_x86_64_pc_windows_msvc=/work/builder/.local/bin/zig-cc-win-msvc
+    export AR_x86_64_pc_windows_msvc=/work/builder/.local/bin/zig-lib
+  fi
+  pkg_args=()
+  if [ "$HAS_PKG" -eq 1 ]; then
+    pkg_args=("${CARGO_ARGS[@]}")
+  else
+    mapfile -t pkgs < <(python3 - "$WT" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+diff = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "origin/main...HEAD"],
+                      capture_output=True, text=True).stdout.splitlines()
+diff += subprocess.run(["git", "-C", str(root), "diff", "--name-only"],
+                       capture_output=True, text=True).stdout.splitlines()
+meta = json.loads(subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                                 cwd=root, capture_output=True, text=True, check=True).stdout)
+ws = set(meta["workspace_members"])
+dirs = []
+for p in meta["packages"]:
+    if p["id"] in ws:
+        rel = Path(p["manifest_path"]).parent.relative_to(root).as_posix()
+        dirs.append((rel, p["name"]))
+dirs.sort(key=lambda x: -len(x[0]))
+hit = set()
+for path in diff:
+    if path in ("Cargo.toml", "Cargo.lock"):
+        hit = {name for _, name in dirs}
+        break
+    for rel, name in dirs:
+        if path == rel or path.startswith(rel + "/"):
+            hit.add(name)
+            break
+for name in sorted(hit):
+    print(name)
+PY
+    )
+    if [ "${#pkgs[@]}" -eq 0 ]; then
+      pkg_args=(--workspace)
+    else
+      for p in "${pkgs[@]}"; do pkg_args+=(-p "$p"); done
+    fi
+    [ "$HAS_LOCKED" -eq 0 ] && pkg_args+=(--locked)
+  fi
+  t0=$(date +%s)
+  for target in aarch64-apple-darwin x86_64-pc-windows-msvc; do
+    echo "tl-build: cross-check $target (${pkg_args[*]})" >&2
+    (cd "$WT" && cargo check "${pkg_args[@]}" --target "$target") || exit $?
+  done
+  elapsed=$(( $(date +%s) - t0 ))
+  echo "tl-build: cross-check PASS target_dir=$CARGO_TARGET_DIR jobs=$CARGO_BUILD_JOBS elapsed=${elapsed}s" >&2
+  exit 0
+fi
+
+if [ "$PROFILE" != "release" ]; then
+  export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
+  wrapper="${RUSTC_WRAPPER:-}"
+  if [ "${wrapper##*/}" = "sccache" ] || [ "${wrapper##*/}" = "sccache-basedirs" ] || command -v sccache >/dev/null 2>&1; then
+    export SCCACHE_ALLOW_INCREMENTAL="${SCCACHE_ALLOW_INCREMENTAL:-1}"
+  fi
+fi
+
+if [ "$USE_LINKER" -eq 1 ] && [ "$(uname -s)" = "Linux" ]; then
+  if command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+    case " ${RUSTFLAGS:-} " in
+      *"-fuse-ld=mold"*|*"--ld-path="*) ;;
+      *) export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" ;;
+    esac
+  fi
+fi
+
+CMD=(cargo build --profile "$PROFILE")
+if [ "$HAS_LOCKED" -eq 0 ]; then
+  CMD+=(--locked)
+fi
+if [ "$HAS_PKG" -eq 0 ]; then
+  CMD+=(-p tunlion --bin tunlion)
+fi
+CMD+=(${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"})
+
+t0=$(date +%s)
+(cd "$WT" && "${CMD[@]}")
+rc=$?
+elapsed=$(( $(date +%s) - t0 ))
+
+out_dir="$PROFILE"
+[ "$PROFILE" = "dev" ] && out_dir="debug"
+echo "tl-build: profile=$PROFILE target_dir=$CARGO_TARGET_DIR/$out_dir jobs=$CARGO_BUILD_JOBS elapsed=${elapsed}s" >&2
+exit "$rc"
