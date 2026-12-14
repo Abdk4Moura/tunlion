@@ -302,7 +302,9 @@ impl EnrollmentService {
                     .link(&pid)
                     .map(|link| link.name.clone())
                     .unwrap_or_else(|| "joined-device".to_string());
-                if let Some(chosen) = self.store.invitee_name(&hex::encode(enroll_pub)) {
+                if let Some(chosen) =
+            crate::recv::store::ArmedStore::open(self.store.root()).invitee_name(&hex::encode(enroll_pub))
+        {
                     if chosen != requested_name {
                         self.log.say(&format!(
                             "  a device that calls itself '{requested_name}' joined with the invitation you made for '{chosen}'; it is listed as '{chosen}'"
@@ -312,7 +314,9 @@ impl EnrollmentService {
                 }
 
                 let prior = self.store.devices_find_by_device_pub(&device_pub);
-                if self.store.device_key_revoked(&device_pub, now_secs()) {
+                if crate::recv::store::RevocationStore::open(self.store.root())
+            .device_key_revoked(&device_pub, now_secs())
+        {
                     self.log.debug(&format!(
                         "enroll response refused: device {pid} holds a revoked key"
                     ));
@@ -433,7 +437,8 @@ impl EnrollmentService {
                     self.deny(&t, "enrollment denied").await;
                     return;
                 }
-                let invited_kind = self.store.invitee_kind(&hex::encode(enroll_pub));
+                let invited_kind =
+                    crate::recv::store::ArmedStore::open(self.store.root()).invitee_kind(&hex::encode(enroll_pub));
                 // The invited kind, recorded positively. The owner-proof offer
                 // for your own device (`tunlion pending`) trusts only a
                 // "device" record, so a failed write offers nothing.
@@ -700,7 +705,7 @@ pub fn persist_join_ack(
         // adds only locally signed objects, and this grant toward the inviter
         // is a fixed default, never taken from anything the inviter or owner
         // signed (the invitation's capabilities are not read here).
-        let key = crate::recv::store::OverlayKey::new(store.root().join("overlay.ed25519"));
+        let key = store.overlay_key();
         if key.path().exists() && key.public_key_bytes().ok() == Some(*overlay_pub) {
             crate::access_gate::introduce_as(store.root(), &key, owner_cert.device_pub, expires, &[tunlion_access::Verb::Files])
                 .map_err(|e| anyhow::anyhow!("could not record the introduction in the access store: {e}"))?;

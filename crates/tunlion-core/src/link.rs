@@ -305,7 +305,7 @@ mod tests {
             dir.clone(),
             DeviceStore::open(&dir),
             crate::host::CoreSettings::default(),
-            filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519")),
+            filament_peerloop::recv::store::OverlayKey::in_dir(&dir),
         )
         .with_control(slot.clone());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

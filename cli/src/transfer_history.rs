@@ -69,7 +69,7 @@ pub(crate) fn appended(mut existing: Vec<Value>, records: &[Record]) -> Vec<Valu
 
 /// Every stored record, oldest first.
 pub(crate) fn load() -> Vec<Value> {
-    crate::devices_store::store().transfers_load()
+    filament_peerloop::recv::store::TransferStore::open(crate::platform::Paths::config_dir()).load()
 }
 
 /// Record finished transfers. Best-effort: history never fails a transfer.
@@ -87,7 +87,8 @@ pub(crate) fn append_values(values: Vec<Value>) {
         return;
     }
     let _g = LOCK.lock();
-    crate::devices_store::store().transfers_append_values(values);
+    filament_peerloop::recv::store::TransferStore::open(crate::platform::Paths::config_dir())
+        .append_values(values);
 }
 
 /// Records for a send that failed before any file was offered (its source
@@ -310,7 +311,7 @@ mod tests {
             };
             assert!(status.success(), "{mode} writer failed: {status}");
             assert_eq!(
-                filament_peerloop::recv::store::DeviceStore::open(&dir.0).transfers_load(),
+                filament_peerloop::recv::store::TransferStore::open(&dir.0).load(),
                 vec![rec(1).to_json(), rec(2).to_json()],
                 "{mode}: writer completed while sidecar held: {premature:?}; lost an outcome",
             );

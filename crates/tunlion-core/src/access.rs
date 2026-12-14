@@ -26,7 +26,7 @@ impl Core {
         if claim_expires_at<=now || matches!(lifetime,Lifetime::ExpiresAt(at) if at<=now){return Err(AccessError::Expired.into());}
         let store=DeviceStore::open(&self.dir);
         super::ensure_identity_unless_key_joined(&self.dir,&store)?;
-        let key=OverlayKey::new(self.dir.join("overlay.ed25519"));
+        let key=OverlayKey::in_dir(&self.dir);
         let local=key.public_key_bytes().map_err(super::id_err)?;
         let binding=filament_peerloop::send::ceremony::TemporaryBinding::new(local,&spec,lifetime,claim_expires_at)?;
         let settings=super::host::CoreSettings::load(&self.dir).map_err(super::io_err)?;
@@ -55,7 +55,7 @@ impl Core {
     fn begin_access(&self,connection:AuthenticatedAccessConnection,draft:Option<AccessOfferDraft>)->Result<AccessHandle,AccessApiError>{
         let mut claim=StartClaim::acquire(self)?;
         let (parts,lease)=self.prepare_send()?;
-        let key=OverlayKey::new(self.dir.join("overlay.ed25519"));
+        let key=OverlayKey::in_dir(&self.dir);
         let names=parts.ports.host.devices_load().into_iter().map(|(name,_)|name).collect();
         let (dispatch,access)=AccessDispatch::new(connection,key,parts.ports.host,draft,names)?;
         let observer=access.observer();let generation=claim.generation();

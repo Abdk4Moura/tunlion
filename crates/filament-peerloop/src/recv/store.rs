@@ -52,12 +52,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod invitations;
 mod records;
+mod revocations;
+mod roster;
+mod transfers;
 
 pub use invitations::{
     admit_invitation_use, invitation_ledger_at, invitation_withdrawn_at, record_invitation_use_at,
-    withdraw_invitation_at, ArmedInvitation, InvitationLedgerEntry, InvitationRefusal,
+    withdraw_invitation_at, ArmedInvitation, ArmedStore, InvitationLedgerEntry, InvitationRefusal,
     USED_INVITATIONS_FILE, USED_INVITATIONS_LOCK_FILE, WITHDRAWN_WIRE_REASON,
 };
+pub use revocations::{KEY_REVOCATIONS_FILE, KEY_REVOCATIONS_LOCK_FILE, RevocationStore};
+pub use roster::{ROSTER_FILE, RosterStore};
+pub use transfers::{MAX_TRANSFERS_RECORDS, TRANSFERS_FILE, TransferStore};
 pub use records::{
     effective_principal_deadline, ephemeral_record_ended, free_device_name,
     insert_new_peer_record, place_joined_owner, principal_from_records, record_is_ephemeral,
@@ -70,16 +76,6 @@ pub use records::{
 pub const DEVICES_FILE: &str = "devices.json";
 /// The cross-process lock sidecar used for `devices.json` writes.
 pub const DEVICES_LOCK_FILE: &str = "devices.json.lock";
-/// The key-revocation block's file name, relative to the root.
-///
-/// PROVENANCE IS PART OF THE FORMAT: an entry here means "FORGOTTEN", and
-/// nothing else. It is written only by the removal service's Forget mode and
-/// lifted by an explicit re-add or `promote`. Every peer-facing path reads a
-/// hit as "not recognized", on admission and mid-session alike.
-pub const KEY_REVOCATIONS_FILE: &str = "revoked-keys.json";
-/// The cross-process lock sidecar used for the `revoked-keys.json`
-/// read/modify/write.
-pub const KEY_REVOCATIONS_LOCK_FILE: &str = "revoked-keys.json.lock";
 /// On a JOINED device: the keys of fleet siblings whose index record the sweep
 /// removed because the owner's roster stopped listing them. Removing the record
 /// must not remove the revocation it carried, so each removal leaves an entry
@@ -180,13 +176,24 @@ pub struct OverlayKey {
     path: PathBuf,
 }
 
+/// The overlay key file name, relative to the config root.
+pub const OVERLAY_KEY_FILE: &str = "overlay.ed25519";
+
 impl OverlayKey {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
 
+    pub fn in_dir(dir: &Path) -> Self {
+        Self::new(dir.join(OVERLAY_KEY_FILE))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn into_path(self) -> PathBuf {
+        self.path
     }
 
     /// Load the PKCS8 bytes, generating and persisting the key on first use.
@@ -258,6 +265,10 @@ impl CorruptStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn into_path(self) -> PathBuf {
+        self.path
     }
 
     /// The full refusal, including how to recover.
@@ -648,6 +659,10 @@ impl DeviceStore {
             .map(|lock| CoreLease { _lock: lock }))
     }
 
+    pub fn overlay_key(&self) -> OverlayKey {
+        OverlayKey::in_dir(&self.root)
+    }
+
     pub fn devices_path(&self) -> PathBuf {
         self.root.join(DEVICES_FILE)
     }
@@ -671,7 +686,7 @@ impl DeviceStore {
         {
             return None;
         }
-        let revoked = read_or_empty(&self.key_revocations_path())?;
+        let revoked = read_or_empty(&RevocationStore::open(&self.root).path())?;
         Some((devices, revoked))
     }
 
@@ -759,51 +774,55 @@ impl DeviceStore {
         backup: JsonArrayBackup,
         f: impl FnOnce(&mut Vec<Value>) -> Result<(T, bool)>,
     ) -> Result<T> {
-        if let Some(dir) = path.parent() {
-            create_private_dir_all(dir)
-                .with_context(|| format!("create config dir {}", dir.display()))?;
-        }
-        let _lock = StoreLock::acquire(lock_path)
-            .with_context(|| format!("lock {}", lock_path.display()))?;
-        let mut arr = read_json_array_checked(path, label)?;
-        // Secrets held before the mutation, for the Devices backup rule
-        // below: the backup only has to change when a secret leaves.
-        let prev_secrets: Vec<String> = if backup == JsonArrayBackup::Devices {
-            arr.iter()
-                .filter_map(|d| d["secret"].as_str().map(str::to_string))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let (out, changed) = f(&mut arr)?;
-        if changed {
-            match backup {
-                JsonArrayBackup::Plain => keep_backup(path),
-                JsonArrayBackup::Devices => {
-                    // Skip the backup rewrite (two fsyncs under the lock)
-                    // when no secret was removed and a backup already
-                    // exists: its secret set is a subset of the current
-                    // one, which is all the recovery invariant needs
-                    // ("the backup never holds a removed secret"). Stamp
-                    // and counter writes -- the hot path under this lock --
-                    // therefore sync the main file only, instead of
-                    // convoying every writer behind a second fsync pair.
-                    let next_secrets: std::collections::HashSet<&str> = arr
-                        .iter()
-                        .filter_map(|d| d["secret"].as_str())
-                        .collect();
-                    let removed_any =
-                        prev_secrets.iter().any(|s| !next_secrets.contains(s.as_str()));
-                    if removed_any || !backup_path(path).exists() {
-                        keep_devices_backup(path, &arr);
-                    }
+        with_json_array_mut_at(&self.root, path, lock_path, label, backup, f)
+    }
+}
+
+pub(super) fn with_json_array_mut_at<T>(
+    _root: &Path,
+    path: &Path,
+    lock_path: &Path,
+    label: &str,
+    backup: JsonArrayBackup,
+    f: impl FnOnce(&mut Vec<Value>) -> Result<(T, bool)>,
+) -> Result<T> {
+    if let Some(dir) = path.parent() {
+        create_private_dir_all(dir)
+            .with_context(|| format!("create config dir {}", dir.display()))?;
+    }
+    let _lock = StoreLock::acquire(lock_path)
+        .with_context(|| format!("lock {}", lock_path.display()))?;
+    let mut arr = read_json_array_checked(path, label)?;
+    let prev_secrets: Vec<String> = if backup == JsonArrayBackup::Devices {
+        arr.iter()
+            .filter_map(|d| d["secret"].as_str().map(str::to_string))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (out, changed) = f(&mut arr)?;
+    if changed {
+        match backup {
+            JsonArrayBackup::Plain => keep_backup(path),
+            JsonArrayBackup::Devices => {
+                let next_secrets: std::collections::HashSet<&str> = arr
+                    .iter()
+                    .filter_map(|d| d["secret"].as_str())
+                    .collect();
+                let removed_any =
+                    prev_secrets.iter().any(|s| !next_secrets.contains(s.as_str()));
+                if removed_any || !backup_path(path).exists() {
+                    keep_devices_backup(path, &arr);
                 }
             }
-            secret_write::SecretFile::write_str(path, &serde_json::to_string_pretty(&arr)?)
-                .with_context(|| format!("atomic write {label}"))?;
         }
-        Ok(out)
+        secret_write::SecretFile::write_str(path, &serde_json::to_string_pretty(&arr)?)
+            .with_context(|| format!("atomic write {label}"))?;
     }
+    Ok(out)
+}
+
+impl DeviceStore {
 
     /// Lock, read, mutate, and atomically write `devices.json`. The
     /// read-modify-write is atomic across processes via the lock sidecar, so a
@@ -830,29 +849,6 @@ impl DeviceStore {
         read_json_array_checked(&self.devices_path(), "devices.json")
     }
 
-    /// The key-revocation entries, fail-closed: absent is empty, unreadable or
-    /// unparseable is an error.
-    pub fn key_revocation_entries(&self) -> Result<Vec<Value>> {
-        read_json_array_checked(&self.key_revocations_path(), "revoked-keys.json")
-    }
-
-    /// Lock, read, mutate and atomically write `revoked-keys.json`. The
-    /// closure returns the facts it lifted and whether the file changed; an
-    /// empty lift therefore does not create or rewrite the file. A corrupt
-    /// list is an error and is never written over.
-    pub(crate) fn with_key_revocations_mut<T>(
-        &self,
-        f: impl FnOnce(&mut Vec<Value>) -> Result<(T, bool)>,
-    ) -> Result<T> {
-        self.with_json_array_mut(
-            &self.key_revocations_path(),
-            &self.root.join(KEY_REVOCATIONS_LOCK_FILE),
-            "revoked-keys.json",
-            JsonArrayBackup::Plain,
-            f,
-        )
-    }
-
     /// The protocol rendezvous derivation shared by pairing and fleet. Pure.
     pub fn channel_of(secret: &str) -> String {
         channel_of(secret)
@@ -864,8 +860,8 @@ impl DeviceStore {
     pub fn read_snapshot_paths(&self) -> Vec<PathBuf> {
         vec![
             self.devices_path(),
-            self.key_revocations_path(),
-            self.root.join("roster.json"),
+            RevocationStore::open(&self.root).path(),
+            RosterStore::open(&self.root).path(),
             self.local_device_cert_path(),
             self.config_path(),
             self.root.join("fleet.rv"),
@@ -891,70 +887,6 @@ impl DeviceStore {
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
             .unwrap_or_default()
-    }
-
-    /// The transfer history file path.
-    pub fn transfers_path(&self) -> PathBuf {
-        self.root.join("transfers.json")
-    }
-
-    /// Read all recorded transfers, oldest first. Tolerant: returns empty when
-    /// absent or unreadable.
-    pub fn transfers_load(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.transfers_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
-    }
-
-    /// Append already-shaped transfer records, keeping the newest 200. Best-effort.
-    pub fn transfers_append_values(&self, values: Vec<Value>) {
-        if values.is_empty() {
-            return;
-        }
-        if create_private_dir_all(&self.root).is_err() {
-            return;
-        }
-        let path = self.transfers_path();
-        let Ok(_lock) = StoreLock::acquire(&path.with_extension("json.lock")) else {
-            return;
-        };
-        let mut all = self.transfers_load();
-        all.extend(values);
-        if all.len() > 200 {
-            let drop = all.len() - 200;
-            all.drain(..drop);
-        }
-        if let Ok(body) = serde_json::to_string(&Value::Array(all)) {
-            let _ = secret_write::SecretFile::write_str(&path, &body);
-        }
-    }
-
-    /// Persist a receiver completion fact, not a file-existence observation.
-    /// Uses the same bounded JSON schema and stable writer sidecar as CLI
-    /// history. A corrupt journal is preserved and reported, never overwritten.
-    pub fn record_received_file(&self, record: &ReceivedFileRecord) -> io::Result<()> {
-        create_private_dir_all(&self.root)?;
-        let path = self.transfers_path();
-        let _lock = StoreLock::acquire(&path.with_extension("json.lock"))?;
-        let mut rows: Vec<Value> = match std::fs::read(&path) {
-            Ok(raw) => serde_json::from_slice(&raw)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        rows.push(json!({
-            "time": record.time, "direction": "in", "peer": record.peer,
-            "file": record.file, "stored": record.stored, "bytes": record.bytes,
-            "sha256": record.sha256, "ok": record.ok,
-        }));
-        if rows.len() > 200 {
-            rows.drain(..rows.len() - 200);
-        }
-        let body = serde_json::to_string(&rows)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        secret_write::SecretFile::write_str(&path, &body)
     }
 
     /// `(name, secret)` pairs for records that have a pair secret. A record
@@ -1026,50 +958,13 @@ impl DeviceStore {
     }
 
 
-    /// The key revocations at `revoked-keys.json`, fail-closed: absent is
-    /// empty, unreadable or unparseable is an error.
-    pub fn key_revocations_path(&self) -> PathBuf {
-        self.root.join(KEY_REVOCATIONS_FILE)
-    }
-
-    fn load_key_revocations(&self) -> std::result::Result<Vec<Value>, ()> {
-        crate::test_hooks::trace_store_read("load_key_revocations");
-        let path = self.key_revocations_path();
-        if let Some(read) = snapshot_read(&path) {
-            return match read {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-                Err(_) => Err(()),
-                Ok(raw) => serde_json::from_str::<Vec<Value>>(&raw).map_err(|_| ()),
-            };
-        }
-        match std::fs::metadata(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => return Err(()),
-            Ok(_) => {}
-        }
-        let raw = std::fs::read_to_string(&path).map_err(|_| ())?;
-        serde_json::from_str::<Vec<Value>>(&raw).map_err(|_| ())
-    }
-
-    /// Is this device key revoked by the separate key list, at `now`?
-    pub fn device_key_revoked(&self, device_pub: &[u8; 32], now: u64) -> bool {
-        let key = hex::encode(device_pub);
-        match self.load_key_revocations() {
-            Ok(entries) => entries.iter().any(|e| {
-                e["devicePub"].as_str() == Some(key.as_str())
-                    && e["certExpires"].as_u64().map_or(true, |exp| exp > now)
-            }),
-            Err(()) => true,
-        }
-    }
-
     /// The store half of `device_cert_revoked`, with the same fail-closed
     /// reading: an absent store means no records; an existing but unreadable or
     /// unparseable store is treated as revoked, never as "nothing". The
     /// separate key list is consulted first.
     pub fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
         crate::test_hooks::trace_store_read("device_cert_revoked");
-        if self.device_key_revoked(device_pub, now_secs()) {
+        if RevocationStore::open(&self.root).device_key_revoked(device_pub, now_secs()) {
             return true;
         }
         let p = self.devices_path();
@@ -1399,7 +1294,7 @@ impl DeviceStore {
     /// `device_pub`? A missing, unreadable or foreign-owner roster lists no one.
     pub fn owner_roster_lists(&self, device_pub: &[u8; 32], owner: &[u8; 32]) -> bool {
         crate::test_hooks::trace_store_read("owner_roster_lists");
-        let Ok(raw) = read_store_text(&self.root.join("roster.json")) else {
+        let Ok(raw) = RosterStore::open(&self.root).read_text() else {
             return false;
         };
         let Ok(r) = serde_json::from_str::<Value>(&raw) else {
@@ -1549,7 +1444,8 @@ impl DeviceStore {
     /// Do we hold a roster signed by `owner` at all?
     fn owner_roster_held(&self, owner: &[u8; 32]) -> bool {
         crate::test_hooks::trace_store_read("owner_roster_held");
-        read_store_text(&self.root.join("roster.json"))
+        RosterStore::open(&self.root)
+            .read_text()
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .is_some_and(|r| r["owner_pub"].as_str() == Some(hex::encode(owner).as_str()))

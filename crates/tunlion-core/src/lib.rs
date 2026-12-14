@@ -1252,7 +1252,7 @@ impl Core {
                 .map(|d| d.subsec_nanos())
                 .unwrap_or(0)
         );
-        let overlay = OverlayKey::new(self.dir.join("overlay.ed25519"));
+        let overlay = OverlayKey::in_dir(&self.dir);
         let log: Arc<dyn LogSink> = crate::engine_log::engine_log(&self.dir);
         let settle_ms = settings
             .u64("gate.settle_ms")
@@ -1275,7 +1275,7 @@ impl Core {
         let settings_for_peer = settings.clone();
         let settings_for_membership = settings.clone();
         let transport_context = TransportContext::new(
-            Some(self.dir.join("signaling-dns.json")),
+            Some(filament_transport::net::signaling_dns_cache_path(&self.dir)),
             move |key, peer| settings_for_peer.setting(key, peer),
             move |peer| settings_for_membership.membership(peer),
         );
@@ -1325,7 +1325,7 @@ impl Core {
                 .unwrap_or(0)
         );
         let consent_token = new_consent_token()?;
-        let overlay = OverlayKey::new(self.dir.join("overlay.ed25519"));
+        let overlay = OverlayKey::in_dir(&self.dir);
         let log: Arc<dyn LogSink> = crate::engine_log::engine_log(&self.dir);
         let settle_ms = settings
             .u64("gate.settle_ms")
@@ -1369,7 +1369,7 @@ impl Core {
         let settings_for_peer = settings.clone();
         let settings_for_membership = settings.clone();
         let transport_context = TransportContext::new(
-            Some(self.dir.join("signaling-dns.json")),
+            Some(filament_transport::net::signaling_dns_cache_path(&self.dir)),
             move |key, peer| settings_for_peer.setting(key, peer),
             move |peer| settings_for_membership.membership(peer),
         );

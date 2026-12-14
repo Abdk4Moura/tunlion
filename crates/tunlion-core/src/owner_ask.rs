@@ -150,7 +150,7 @@ pub mod lines {
 }
 
 fn me(dir: &Path) -> Result<(filament_peerloop::recv::store::OverlayKey, DeviceKey), CoreError> {
-    let key = filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
+    let key = filament_peerloop::recv::store::OverlayKey::in_dir(dir);
     let me = key.public_key_bytes().map_err(|_| CoreError::Identity("this phone has no device key yet".into()))?;
     Ok((key, me))
 }

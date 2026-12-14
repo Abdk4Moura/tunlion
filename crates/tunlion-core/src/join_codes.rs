@@ -400,7 +400,7 @@ fn owner_proof(dir: &Path, kind: JoinCodeKind, device_pub: &str) -> OwnerProofSt
     ) else {
         return OwnerProofStep::NeedsOwnerProof;
     };
-    let me = existing_device_key(&dir.join("overlay.ed25519")).and_then(|k| k.public_key_bytes().ok());
+    let me = existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path()).and_then(|k| k.public_key_bytes().ok());
     if is_owner_enrolled(ps.store(), me.as_ref(), ps.local_state(), &dev, now_utc_secs()) {
         OwnerProofStep::Enrolled
     } else {
@@ -587,7 +587,9 @@ impl Core {
         }
         let store = DeviceStore::open(&self.dir);
         let now = filament_id::now_secs();
-        let armed = store.armed_invitations(now).unwrap_or_default();
+        let armed = filament_peerloop::recv::store::ArmedStore::open(store.root())
+            .armed_invitations(now)
+            .unwrap_or_default();
         let entry = armed
             .iter()
             .find(|e| e.key_id.get(..12) == Some(id))
@@ -742,7 +744,7 @@ impl Core {
         store
             .with_identity_lock(|_s| {
                 filament_peerloop::recv::store::OverlayKey::new(
-                    self.dir.join("overlay.ed25519"),
+                    filament_peerloop::recv::store::OverlayKey::in_dir(&self.dir).into_path(),
                 )
                 .public_key_bytes()
                 .map(|b| b.to_vec())
@@ -863,7 +865,7 @@ fn redeem_expose_cert(dir: &Path, store: &DeviceStore) -> Option<filament_id::De
             }
         }
     }
-    let kp = filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"))
+    let kp = filament_peerloop::recv::store::OverlayKey::in_dir(dir)
         .keypair()
         .ok()?;
     filament_id::DeviceCert::self_certify(
@@ -1061,7 +1063,7 @@ async fn run_redeem(
     let settings_peer = settings.clone();
     let settings_membership = settings.clone();
     let transport_context = filament_transport::TransportContext::new(
-        Some(dir.join("signaling-dns.json")),
+        Some(filament_transport::net::signaling_dns_cache_path(&dir)),
         move |key, peer| settings_peer.setting(key, peer),
         move |peer| settings_membership.membership(peer),
     );
@@ -1079,7 +1081,7 @@ async fn run_redeem(
     sess.emit(&sio, "join", json!({ "room": solo, "name": display_name, "uid": my_uid })).await;
     sio.emit("pair-claim", json!({ "nameplate": my_nameplate, "v": 2 })).await.ok();
 
-    let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
+    let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(&dir);
     let local_cert = redeem_expose_cert(&dir, &store);
     let has_owner_authority = !matches!(
         filament_peerloop::owner_authority::owner_authority(&dir),

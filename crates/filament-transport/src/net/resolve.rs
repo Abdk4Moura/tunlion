@@ -2,6 +2,13 @@
 //! per-context address cache, and the `/api/config` and `/api/room` fetches.
 
 use super::*;
+use std::path::{Path, PathBuf};
+
+pub const SIGNALING_DNS_CACHE_FILE: &str = "signaling-dns.json";
+
+pub fn signaling_dns_cache_path(root: &Path) -> PathBuf {
+    root.join(SIGNALING_DNS_CACHE_FILE)
+}
 
 // ----------------------------------------------------------- DNS happy-eyes --
 //
@@ -507,6 +514,7 @@ mod context_cache_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+use std::path::{Path, PathBuf};
 
     #[test]
     fn host_port_parses_scheme_defaults_and_explicit() {

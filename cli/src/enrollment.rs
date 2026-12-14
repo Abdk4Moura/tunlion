@@ -64,7 +64,7 @@ pub(crate) async fn enroll_cmd(
 
     let transport_context = crate::transport_context::for_root(&crate::settings::config_dir())?;
     let overlay = filament_peerloop::recv::store::OverlayKey::new(
-        crate::platform::Paths::config_path("overlay.ed25519"),
+        crate::overlay::key_path(),
     );
     let cancel = filament_peerloop::driver::Cancellation::default();
     {

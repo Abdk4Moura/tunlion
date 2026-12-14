@@ -62,7 +62,7 @@ pub fn remember_received(
         let _ = store.devices_remove(&stored);
         anyhow::bail!("could not record the device key: {e}");
     }
-    let overlay = OverlayKey::new(config_dir.join("overlay.ed25519"));
+    let overlay = OverlayKey::in_dir(config_dir);
     match crate::access_gate::introduce_as(
         config_dir,
         &overlay,

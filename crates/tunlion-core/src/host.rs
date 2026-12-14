@@ -315,7 +315,9 @@ impl HostServices for CoreHost {
     fn record_received_file(&self, record: &filament_peerloop::recv::store::ReceivedFileRecord) {
         // History is best-effort, like the CLI adapter. The verified completion
         // summary remains the synchronous receipt if the journal cannot write.
-        if let Err(error) = self.store.record_received_file(record) {
+        if let Err(error) = filament_peerloop::recv::store::TransferStore::open(self.store.root())
+            .record_received_file(record)
+        {
             eprintln!("receive history could not be persisted: {error}");
         }
     }
@@ -396,7 +398,10 @@ impl HostServices for CoreHost {
 
     fn cert_forgotten_for(&self, device_pub: Option<&[u8; 32]>) -> bool {
         device_pub
-            .map(|p| self.store.device_key_revoked(p, now_secs()))
+            .map(|p| {
+                filament_peerloop::recv::store::RevocationStore::open(self.store.root())
+                    .device_key_revoked(p, now_secs())
+            })
             .unwrap_or(false)
     }
 
@@ -446,7 +451,9 @@ impl HostServices for CoreHost {
         let idev = idev?;
         // The forget block first: `device_cert_revoked` folds it in, and a
         // forgotten device must read "not recognized", not "device revoked".
-        if self.store.device_key_revoked(idev, now_secs()) {
+        if filament_peerloop::recv::store::RevocationStore::open(self.store.root())
+            .device_key_revoked(idev, now_secs())
+        {
             return Some(LiveCut {
                 cause: LiveCutCause::Forgotten,
                 expires_at: None,
@@ -850,7 +857,8 @@ impl filament_peerloop::recv::ports::RevocationReads for CoreRevocationReads {
         self.0.prune_held(held)
     }
     fn key_listed(&self, device_pub: &[u8; 32]) -> bool {
-        self.0.device_key_revoked(device_pub, now_secs())
+        filament_peerloop::recv::store::RevocationStore::open(self.0.root())
+            .device_key_revoked(device_pub, now_secs())
     }
 }
 
@@ -965,7 +973,7 @@ impl RecvDaemon for CoreDaemon {
         filament_cap::ephemeral::enroll_channel(public_key)
     }
     fn is_armed(&self) -> bool {
-        self.store.is_armed()
+        filament_peerloop::recv::store::ArmedStore::open(self.store.root()).is_armed()
     }
     fn verify_and_store_roster(
         &self,

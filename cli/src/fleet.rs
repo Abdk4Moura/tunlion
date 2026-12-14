@@ -14,7 +14,7 @@ fn service() -> filament_peerloop::recv::fleet_rv::FleetService {
     filament_peerloop::recv::fleet_rv::FleetService::new(
         crate::devices_store::store(),
         filament_peerloop::recv::store::OverlayKey::new(
-            crate::platform::Paths::config_path("overlay.ed25519"),
+            crate::overlay::key_path(),
         ),
         crate::platform::Paths::config_path("overlay.announce-seq"),
         crate::display_name(),

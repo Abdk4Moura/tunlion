@@ -123,7 +123,7 @@ pub struct JoinAskCard {
 pub const QUESTION: &str = "Which number does it show?";
 
 fn open_view(dir: &Path) -> Result<(PersistentAccessStore, tunlion_objects::DeviceKey), CoreError> {
-    let me = filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"))
+    let me = filament_peerloop::recv::store::OverlayKey::in_dir(dir)
         .public_key_bytes()
         .map_err(|e| CoreError::Identity(format!("this device's key: {e}")))?;
     if !PersistentAccessStore::has_files(dir) {

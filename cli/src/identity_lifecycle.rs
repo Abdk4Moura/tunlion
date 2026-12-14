@@ -39,7 +39,7 @@ pub(crate) use filament_peerloop::recv::identity::VOUCH_CERT_SCOPE;
 pub(crate) fn service_with_log(log: Arc<dyn LogSink>) -> IdentityService {
     IdentityService::new(
         crate::devices_store::store(),
-        OverlayKey::new(crate::platform::Paths::config_path("overlay.ed25519")),
+        crate::overlay::key(),
         crate::display_name(),
         crate::identity_state::gate_settle_ms(),
         log,

@@ -1385,6 +1385,7 @@ impl Transport for DataChannelTransport {
 }
 
 mod resolve;
+pub use resolve::{SIGNALING_DNS_CACHE_FILE, signaling_dns_cache_path};
 mod signaling;
 use resolve::{host_port_from_url, resolve_warm};
 pub use resolve::{fetch_auto_room, fetch_config, http_get_json, is_stun_only, ServerConfig};

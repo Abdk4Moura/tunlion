@@ -1269,7 +1269,7 @@ pub(crate) fn mesh_enrolment(
     filament_peerloop::recv::enrollment::build_enrolment(
         &crate::devices_store::store(),
         &filament_peerloop::recv::store::OverlayKey::new(
-            crate::platform::Paths::config_path("overlay.ed25519"),
+            crate::overlay::key_path(),
         ),
         &crate::display_name(),
         owner_key,

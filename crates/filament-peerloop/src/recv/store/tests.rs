@@ -111,7 +111,7 @@ mod receive_history_tests {
     #[test]
     fn verified_receive_facts_are_bounded_and_preserve_stored_name_and_digest() {
         let root = TestRoot::new();
-        let store = DeviceStore::open(root.path());
+        let store = TransferStore::open(root.path());
         assert!(!root.path().join("transfers.json").exists());
         for index in 0..201 { store.record_received_file(&receipt(index)).unwrap(); }
         let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(root.path().join("transfers.json")).unwrap()).unwrap();
@@ -129,7 +129,7 @@ mod receive_history_tests {
         let root = TestRoot::new();
         let path = root.path().join("transfers.json");
         std::fs::write(&path, "[").unwrap();
-        assert!(DeviceStore::open(root.path()).record_received_file(&receipt(1)).is_err());
+        assert!(TransferStore::open(root.path()).record_received_file(&receipt(1)).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[");
     }
 
@@ -422,8 +422,8 @@ mod store_guards {
             json!([{"key_id": "aa".repeat(32), "expires": future}]).to_string(),
         )
         .unwrap();
-        let store_a = DeviceStore::open(&a);
-        let store_b = DeviceStore::open(&b);
+        let store_a = ArmedStore::open(&a);
+        let store_b = ArmedStore::open(&b);
         assert!(store_a.is_armed());
         assert!(!store_b.is_armed());
 
@@ -1924,8 +1924,9 @@ mod forget_admission_precedence {
             .unwrap(),
         )
         .unwrap();
+        let revocations = RevocationStore::open(&root);
         std::fs::write(
-            store.key_revocations_path(),
+            revocations.path(),
             serde_json::to_string(&json!([
                 {"devicePub": hex::encode(key), "certExpires": now + 3600, "revokedAt": now, "name": "guest"},
             ]))
@@ -1933,7 +1934,7 @@ mod forget_admission_precedence {
         )
         .unwrap();
 
-        let forgotten = store.device_key_revoked(&key, now);
+        let forgotten = revocations.device_key_revoked(&key, now);
         let revoked = store.device_cert_revoked(&key);
         assert!(forgotten, "the block names the key");
         assert!(
@@ -1943,7 +1944,7 @@ mod forget_admission_precedence {
 
         // A device revoked in place: the record stays, marked
         // certRevoked, and no block is written. That is still a revocation.
-        std::fs::remove_file(store.key_revocations_path()).unwrap();
+        std::fs::remove_file(revocations.path()).unwrap();
         std::fs::write(
             store.devices_path(),
             serde_json::to_string(&json!([
@@ -1957,7 +1958,7 @@ mod forget_admission_precedence {
             .unwrap(),
         )
         .unwrap();
-        let forgotten = store.device_key_revoked(&key, now);
+        let forgotten = revocations.device_key_revoked(&key, now);
         let revoked = store.device_cert_revoked(&key);
         assert!(!forgotten, "no block was written");
         assert!(revoked, "the kept record is marked revoked");
@@ -2040,7 +2041,7 @@ mod invitation_store_tests {
     #[test]
     fn arm_list_disarm_and_expiry_share_one_locked_store() {
         let root = TestRoot::new();
-        let store = DeviceStore::open(root.0.clone());
+        let store = ArmedStore::open(root.0.clone());
         let now = cap_now_secs();
         store
             .arm_invitation(armed("aa", "beta", now + 1_000), now)
@@ -2070,7 +2071,7 @@ mod invitation_store_tests {
     #[test]
     fn a_corrupt_armed_file_is_reported_and_not_replaced() {
         let root = TestRoot::new();
-        let store = DeviceStore::open(root.0.clone());
+        let store = ArmedStore::open(root.0.clone());
         std::fs::write(root.0.join("armed.json"), "{").unwrap();
         assert!(store.armed_invitations(100).is_err());
         assert!(store.arm_invitation(armed("aa", "beta", 1_000), 100).is_err());

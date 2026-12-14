@@ -637,7 +637,7 @@ impl Core {
             .try_acquire_engine_lease()
             .map_err(|e| CoreError::Engine(format!("engine lease: {e}")))?
             .ok_or(CoreError::EngineLease)?;
-        let overlay = OverlayKey::new(self.dir.join("overlay.ed25519"));
+        let overlay = OverlayKey::in_dir(&self.dir);
         let log: Arc<dyn LogSink> = Arc::new(NoLog);
         let host: Arc<dyn HostServices> = Arc::new(CoreHost::new(
             self.dir.clone(),
@@ -648,7 +648,7 @@ impl Core {
         let settings_for_peer = settings.clone();
         let settings_for_membership = settings.clone();
         let transport_context = TransportContext::new(
-            Some(self.dir.join("signaling-dns.json")),
+            Some(filament_transport::net::signaling_dns_cache_path(&self.dir)),
             move |key, peer| settings_for_peer.setting(key, peer),
             move |peer| settings_for_membership.membership(peer),
         );

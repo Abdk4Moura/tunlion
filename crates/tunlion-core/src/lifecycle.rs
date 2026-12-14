@@ -267,7 +267,7 @@ impl Core {
             .ok_or_else(|| CoreError::Usage(format!("'{device}' has no device key to grant to")))?;
         let verb = filament_peerloop::access_gate::verb_of_request(capability)
             .ok_or_else(|| CoreError::Usage(format!("'{capability}' cannot be granted")))?;
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(self.dir.join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(&self.dir);
         let self_key = overlay.public_key_bytes().map_err(|e| CoreError::Config(e.to_string()))?;
         let keypair = overlay.keypair().map_err(|e| CoreError::Config(e.to_string()))?;
         let sign = |m: &[u8]| -> Result<[u8; 64], String> {
@@ -311,8 +311,8 @@ impl Core {
 }
 
 fn key_block_named(store: &DeviceStore, name: &str) -> Result<bool, CoreError> {
-    Ok(store
-        .key_revocation_entries()
+    Ok(filament_peerloop::recv::store::RevocationStore::open(store.root())
+        .entries()
         .map_err(crate::store_err)?
         .iter()
         .any(|entry| {

@@ -347,7 +347,7 @@ pub fn mint_armed(
         invitation
     };
     let token = invitation.to_token();
-    store.arm_invitation(
+    crate::recv::store::ArmedStore::open(store.root()).arm_invitation(
         ArmedInvitation {
             key_id: hex::encode(invitation.enroll_pub),
             expires: preview.expires,
@@ -476,7 +476,9 @@ fn outstanding_from(
 /// Every invitation that can still be claimed on this device, oldest first.
 pub fn outstanding(store: &DeviceStore, now: u64) -> Vec<Outstanding> {
     let ledger = store.invitation_ledger(now);
-    let entries = store.armed_invitations(now).unwrap_or_default();
+    let entries = crate::recv::store::ArmedStore::open(store.root())
+        .armed_invitations(now)
+        .unwrap_or_default();
     outstanding_from(&entries, &ledger, now)
 }
 
@@ -750,7 +752,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         withdraw(&store, &listed[0], now + 1).unwrap();
         assert!(outstanding(&store, now + 2).is_empty());
-        assert!(store.is_armed(), "the receiver must answer a late claimer");
+        assert!(crate::recv::store::ArmedStore::open(store.root()).is_armed(), "the receiver must answer a late claimer");
         assert_eq!(
             store.record_invitation_use(
                 &hex::encode(minted.invitation.enroll_pub),
