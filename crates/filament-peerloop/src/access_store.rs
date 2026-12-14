@@ -15,6 +15,9 @@
 //!   append-only log (`<config_dir>/access/objects.log`) and local device state
 //!   in `<config_dir>/access/local.json`, serialized by an exclusive lock.
 
+/// Legacy capability store file name, kept only for corrupt-state checks and cleanup assertions.
+pub const LEGACY_CAPS_FILE: &str = "caps.json";
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};

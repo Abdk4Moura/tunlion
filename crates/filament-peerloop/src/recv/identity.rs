@@ -1040,7 +1040,7 @@ mod tests {
     #[test]
     fn a_device_without_an_owner_proves_its_key_only_on_the_link() {
         let root = std::env::temp_dir().join(format!("fil-id-self-{}-{}", std::process::id(), line!()));
-        let key = OverlayKey::new(root.join("overlay.ed25519"));
+        let key = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         let kp = key.keypair().unwrap();
         let cert = DeviceCert::self_certify(&kp, now_secs(), SELF_CERT_TTL_SECS).unwrap();
         assert!(cert.is_self_cert() && cert.verify(now_secs()).is_ok());
@@ -1141,7 +1141,7 @@ mod tests {
     async fn an_ownerless_device_proves_its_key_only_on_the_link() {
         let root = tmp("ownerless");
         let svc = service(&root, Arc::new(VecLog::new()));
-        let me = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let me = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let v = answer(&svc, Some(LINK)).await;
         assert_eq!(v["type"], "identity-expose");
         assert_eq!(v["binding_type"], 0x03);
@@ -1164,7 +1164,7 @@ mod tests {
     async fn a_remember_takes_a_proof_only_from_the_code_confirmed_link() {
         let root = tmp("remember-authority");
         let svc = service(&root, Arc::new(VecLog::new()));
-        let me = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let me = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let v = answer(&svc, Some(LINK)).await;
         let cert = check_remember_expose(true, &v, &NONCE, Some(CHALLENGER), Some(LINK)).expect("the confirmed link");
         assert_eq!(cert.device_pub, me);
@@ -1198,7 +1198,7 @@ mod tests {
         let mut ps = crate::access_store::PersistentAccessStore::open(root).unwrap();
         ps.set_root(tunlion_objects::owner_fingerprint(&phrase_pk)).unwrap();
         ps.insert_signed(&signed).unwrap();
-        let self_dev = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let self_dev = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
         ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
         let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
@@ -1240,7 +1240,7 @@ mod tests {
         // Joined: a certificate from another owner, no owner key here.
         let root = tmp("joined");
         let store = DeviceStore::open(&root);
-        let me = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let me = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let other = tmp("joined-owner");
         let owner = write_owner_genesis(&other);
         let joined = DeviceCert::certify_with(&owner, me, now_secs(), 3600).unwrap();
@@ -1264,7 +1264,7 @@ mod tests {
         let _owner = write_owner_genesis(&root);
         let svc = service(&root, Arc::new(VecLog::new()));
         let cert = svc.local_device_cert().unwrap();
-        let key = OverlayKey::new(root.join("overlay.ed25519"));
+        let key = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         let mut other = expose_answer(&NONCE, &cert, &key.sign(&possession_message(&NONCE, &cert, &CHALLENGER)).unwrap());
         other["binding_type"] = json!(0x02);
         assert_eq!(
@@ -1703,7 +1703,7 @@ mod tests {
     fn service(root: &std::path::Path, log: Arc<VecLog>) -> IdentityService {
         IdentityService::new(
             DeviceStore::open(root),
-            OverlayKey::new(root.join("overlay.ed25519")),
+            OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)),
             "test-device",
             0,
             log,

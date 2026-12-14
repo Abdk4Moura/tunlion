@@ -17,7 +17,7 @@ fn stale_provisional_identities_are_collected_and_fresh_ones_kept() {
     write("peer-old", now - PROVISIONAL_TTL_SECS - 1);
     write("peer-older", 1);
     write("peer-fresh", now - 5);
-    std::fs::write(dir.join("devices.json"), b"[]").unwrap();
+    std::fs::write(dir.join(DEVICES_FILE), b"[]").unwrap();
     assert_eq!(sweep_stale_provisional(&dir, now), 2);
     assert!(
         dir.join("provisional_peer-fresh.json").exists(),
@@ -25,7 +25,7 @@ fn stale_provisional_identities_are_collected_and_fresh_ones_kept() {
     );
     assert!(!dir.join("provisional_peer-old.json").exists());
     assert!(
-        dir.join("devices.json").exists(),
+        dir.join(DEVICES_FILE).exists(),
         "only provisional records are swept"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -112,22 +112,22 @@ mod receive_history_tests {
     fn verified_receive_facts_are_bounded_and_preserve_stored_name_and_digest() {
         let root = TestRoot::new();
         let store = TransferStore::open(root.path());
-        assert!(!root.path().join("transfers.json").exists());
+        assert!(!root.path().join(TRANSFERS_FILE).exists());
         for index in 0..201 { store.record_received_file(&receipt(index)).unwrap(); }
-        let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(root.path().join("transfers.json")).unwrap()).unwrap();
+        let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(root.path().join(TRANSFERS_FILE)).unwrap()).unwrap();
         assert_eq!(rows.len(), 200);
         assert_eq!(rows[0]["time"], 1);
         assert_eq!(rows[199]["stored"], "/inbox/offered.1.txt");
         assert_eq!(rows[199]["sha256"], "ab".repeat(32));
         assert_eq!(rows[199]["bytes"], 42);
         assert_eq!(rows[199]["direction"], "in");
-        assert!(!root.path().join("overlay.ed25519").exists());
+        assert!(!root.path().join(OVERLAY_KEY_FILE).exists());
     }
 
     #[test]
     fn corrupt_history_is_preserved_and_error_is_not_a_successful_receipt() {
         let root = TestRoot::new();
-        let path = root.path().join("transfers.json");
+        let path = root.path().join(TRANSFERS_FILE);
         std::fs::write(&path, "[").unwrap();
         assert!(TransferStore::open(root.path()).record_received_file(&receipt(1)).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[");
@@ -148,7 +148,7 @@ mod receive_history_tests {
         assert!(held.is_empty());
 
         std::fs::write(
-            root.path().join("devices.json"),
+            root.path().join(DEVICES_FILE),
             r#"[{"name":"a","secret":"s-a"}]"#,
         )
         .unwrap();
@@ -164,7 +164,7 @@ mod receive_history_tests {
         // A rename of the same secret follows the current name; it is not a
         // removal and must not leave the old name authorizing the new record.
         std::fs::write(
-            root.path().join("devices.json"),
+            root.path().join(DEVICES_FILE),
             r#"[{"name":"renamed","secret":"s-a"}]"#,
         )
         .unwrap();
@@ -172,7 +172,7 @@ mod receive_history_tests {
         assert!(store.prune_held(&mut held).is_empty());
         assert_eq!(held, vec![("renamed".to_string(), "s-a".to_string())]);
 
-        std::fs::write(root.path().join("devices.json"), "not-json").unwrap();
+        std::fs::write(root.path().join(DEVICES_FILE), "not-json").unwrap();
         let mut held = vec![("a".into(), "s-a".into())];
         assert_eq!(store.revocation_snapshot(), None);
         assert!(store.prune_held(&mut held).is_empty());
@@ -418,7 +418,7 @@ mod store_guards {
         std::fs::create_dir_all(&b).unwrap();
         let future = cap_now_secs() + 600;
         std::fs::write(
-            a.join("armed.json"),
+            a.join(ARMED_FILE),
             json!([{"key_id": "aa".repeat(32), "expires": future}]).to_string(),
         )
         .unwrap();
@@ -428,7 +428,7 @@ mod store_guards {
         assert!(!store_b.is_armed());
 
         std::fs::write(
-            a.join("armed.json"),
+            a.join(ARMED_FILE),
             json!([{"expires": future}]).to_string(),
         )
         .unwrap();
@@ -437,7 +437,7 @@ mod store_guards {
             "an entry without a key id is not armed"
         );
         std::fs::write(
-            a.join("armed.json"),
+            a.join(ARMED_FILE),
             json!([{"key_id": "aa".repeat(32), "expires": cap_now_secs() - 1}]).to_string(),
         )
         .unwrap();
@@ -1242,7 +1242,7 @@ mod sibling_roster_revocation {
             .map(|d| json!({"device_pub": hex::encode(d), "petname": "x"}))
             .collect();
         std::fs::write(
-            j.root.join("roster.json"),
+            j.root.join(ROSTER_FILE),
             serde_json::to_string(&json!({
                 "owner_pub": hex::encode(owner_pub),
                 "epoch": 3, "valid_until": 1, "received_at": 0,
@@ -1350,7 +1350,7 @@ mod sibling_roster_revocation {
         let mut ps = crate::access_store::PersistentAccessStore::open(root).unwrap();
         ps.set_root(tunlion_objects::owner_fingerprint(&phrase_pk)).unwrap();
         ps.insert_signed(&signed).unwrap();
-        let self_dev = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let self_dev = OverlayKey::new(root.join(OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
         ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
         let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
@@ -1713,7 +1713,7 @@ mod sibling_roster_revocation {
     #[test]
     fn the_roster_file_name_matches_the_roster_module() {
         #[cfg(feature = "dispatch")]
-        assert_eq!(crate::recv::roster::ROSTER_FILE, "roster.json");
+        assert_eq!(crate::recv::roster::ROSTER_FILE, ROSTER_FILE);
     }
 }
 
@@ -1757,7 +1757,7 @@ mod ephemeral_records {
             let mut ps = crate::access_store::PersistentAccessStore::open(&root).unwrap();
             ps.set_root(tunlion_objects::owner_fingerprint(&phrase_pk)).unwrap();
             ps.insert_signed(&signed).unwrap();
-            let self_dev = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+            let self_dev = OverlayKey::new(root.join(OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
             let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
             ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
             let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
@@ -2072,10 +2072,10 @@ mod invitation_store_tests {
     fn a_corrupt_armed_file_is_reported_and_not_replaced() {
         let root = TestRoot::new();
         let store = ArmedStore::open(root.0.clone());
-        std::fs::write(root.0.join("armed.json"), "{").unwrap();
+        std::fs::write(root.0.join(ARMED_FILE), "{").unwrap();
         assert!(store.armed_invitations(100).is_err());
         assert!(store.arm_invitation(armed("aa", "beta", 1_000), 100).is_err());
-        assert_eq!(std::fs::read_to_string(root.0.join("armed.json")).unwrap(), "{");
+        assert_eq!(std::fs::read_to_string(root.0.join(ARMED_FILE)).unwrap(), "{");
     }
 
     #[test]
@@ -2139,7 +2139,7 @@ fn concurrent_overlay_mints_converge_on_one_persistent_key() {
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("overlay.ed25519");
+        let path = root.join(OVERLAY_KEY_FILE);
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
         let workers: Vec<_> = (0..8)
             .map(|_| {

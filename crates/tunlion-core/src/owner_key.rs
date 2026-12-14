@@ -1035,7 +1035,7 @@ mod tests {
     /// A phone joined to a mesh rooted at `phrase`, enrolled by it.
     fn joined_phone(phrase: &RecoveryPhrase) -> (tempfile::TempDir, DeviceKey) {
         let dir = tempfile::tempdir().unwrap();
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
         let sk = phrase.signing_key();
         let pk = sk.public_key();
@@ -1182,7 +1182,7 @@ mod tests {
     /// owner-key status is eligible (NotSetUp) before any enrolment.
     fn phrase_committed_phone() -> (tempfile::TempDir, DeviceKey, String) {
         let dir = tempfile::tempdir().unwrap();
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
         let core = crate::Core::open(dir.path()).unwrap();
         let pending = core.begin_identity().unwrap();
@@ -1214,7 +1214,7 @@ mod tests {
     #[test]
     fn a_mistyped_confirmation_commits_no_identity_and_no_root() {
         let dir = tempfile::tempdir().unwrap();
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let _me: DeviceKey = overlay.public_key_bytes().unwrap();
         let core = crate::Core::open(dir.path()).unwrap();
         let pending = core.begin_identity().unwrap();
@@ -1253,12 +1253,12 @@ mod tests {
     #[test]
     fn a_fresh_directory_commits_rooted_without_a_precreated_overlay() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!dir.path().join("overlay.ed25519").exists());
+        assert!(!dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE).exists());
         let core = crate::Core::open(dir.path()).unwrap();
         let pending = core.begin_identity().unwrap();
         let words = pending.phrase();
         core.commit_identity(pending, &words).unwrap();
-        let me = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"))
+        let me = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE))
             .public_key_bytes()
             .unwrap();
         assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NotSetUp);
@@ -1278,7 +1278,7 @@ mod tests {
         // committing a new identity here must refuse BEFORE writing the
         // user key, so begin_identity stays usable and nothing is taken over.
         let dir = tempfile::tempdir().unwrap();
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
         let other = RecoveryPhrase::generate().unwrap();
         let sk = other.signing_key();
@@ -1307,7 +1307,7 @@ mod tests {
         // must refuse at the locked preflight (user key already present)
         // BEFORE any bootstrap write: exactly one Genesis, the winner's.
         let dir = tempfile::tempdir().unwrap();
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let _me: DeviceKey = overlay.public_key_bytes().unwrap();
         let core = crate::Core::open(dir.path()).unwrap();
         let first = core.begin_identity().unwrap();
@@ -1334,7 +1334,7 @@ mod tests {
         // access root: commit refuses at the locked preflight and writes
         // no Genesis -- the bootstrap cannot take over a joined device.
         let dir = tempfile::tempdir().unwrap();
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
         let store = filament_peerloop::recv::store::DeviceStore::open(dir.path());
         let other = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
@@ -1457,7 +1457,7 @@ mod tests {
     #[test]
     fn a_restored_phone_adopts_the_existing_root_through_adopt() {
         let dir = tempfile::tempdir().unwrap();
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
         let owner = RecoveryPhrase::generate().unwrap();
         let owner_words = words(&owner);
@@ -1532,7 +1532,7 @@ mod tests {
     #[test]
     fn a_crashed_bootstrap_is_completed_by_restore() {
         let dir = tempfile::tempdir().unwrap();
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
         let owner = RecoveryPhrase::generate().unwrap();
         let owner_words = words(&owner);
@@ -1571,7 +1571,7 @@ mod tests {
     #[test]
     fn racing_commits_produce_exactly_one_root() {
         let dir = tempfile::tempdir().unwrap();
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let _me: DeviceKey = overlay.public_key_bytes().unwrap();
         let core = std::sync::Arc::new(crate::Core::open(dir.path()).unwrap());
         let p1 = core.begin_identity().unwrap();
@@ -1615,7 +1615,7 @@ mod tests {
     #[test]
     fn a_phone_outside_a_mesh_cannot_set_one_up() {
         let dir = tempfile::tempdir().unwrap();
-        let _ = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519")).public_key_bytes();
+        let _ = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)).public_key_bytes();
         assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NoMesh);
         let chip = SoftChip::new(7);
         let phrase = RecoveryPhrase::generate().unwrap();
@@ -1639,7 +1639,7 @@ mod tests {
         enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
         let sk = phrase.signing_key();
         let by_owner = |o: Object| Signed::sign(o, sk.public_key(), |m| sk.sign(m).to_vec());
-        let phone_kp = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519")).keypair().unwrap();
+        let phone_kp = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)).keypair().unwrap();
         let rng = ring::rand::SystemRandom::new();
         let ed = || Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
         let by_ed = |kp: &Ed25519KeyPair, o: Object| {
@@ -1736,7 +1736,7 @@ mod tests {
         let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
         let cert = filament_id::DeviceCert::certify_with(&owner, laptop, filament_id::now_secs(), 86_400).unwrap();
         std::fs::write(
-            dir.path().join("devices.json"),
+            dir.path().join(filament_peerloop::recv::store::DEVICES_FILE),
             serde_json::json!([{"name": "laptop\u{202E}", "deviceCert": cert.to_json()}]).to_string(),
         )
         .unwrap();
@@ -1774,7 +1774,7 @@ mod tests {
 
         // Add a joined device cert (empty legacy user-key) -> None.
         let store = filament_peerloop::recv::store::DeviceStore::open(dir.path());
-        let ok_dev = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let ok_dev = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let me = ok_dev.public_key_bytes().unwrap();
         let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
         let cert = filament_id::DeviceCert::certify_with(&owner, me, filament_id::now_secs(), 86_400).unwrap();

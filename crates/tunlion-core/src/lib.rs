@@ -3199,7 +3199,7 @@ mod tests {
                 std::thread::spawn(move || {
                     b.wait();
                     let result = owner_key::bootstrap_registry(&dir2);
-                    let key = OverlayKey::new(dir2.join("overlay.ed25519"))
+                    let key = OverlayKey::new(dir2.join(filament_peerloop::recv::store::OVERLAY_KEY_FILE))
                         .public_key_bytes()
                         .unwrap();
                     (result, key)
@@ -3207,7 +3207,7 @@ mod tests {
             };
             let commit_res = commit_thread.join().unwrap();
             let (boot_res, boot_pub) = boot_thread.join().unwrap();
-            let final_pub = OverlayKey::new(dir.join("overlay.ed25519"))
+            let final_pub = OverlayKey::new(dir.join(filament_peerloop::recv::store::OVERLAY_KEY_FILE))
                 .public_key_bytes()
                 .unwrap();
             assert_eq!(

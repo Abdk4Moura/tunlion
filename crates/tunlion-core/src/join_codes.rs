@@ -1785,7 +1785,7 @@ mod tests {
         )
         .unwrap();
         assert!(core.fingerprint().unwrap().is_none());
-        let overlay_path = dir.path().join("cfg").join("overlay.ed25519");
+        let overlay_path = dir.path().join("cfg").join(filament_peerloop::recv::store::OVERLAY_KEY_FILE);
         assert!(!overlay_path.exists(), "no device key before redeem");
         let id = core
             .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
@@ -1893,7 +1893,7 @@ mod tests {
     fn redeem_persist_grant_refuses_mesh_grant_when_cert_already_exists() {
         let dir = tempfile::tempdir().unwrap();
         let store = DeviceStore::open(dir.path());
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let _ = overlay.public_key_bytes().unwrap();
         std::fs::create_dir_all(store.local_device_cert_path().parent().unwrap()).unwrap();
         std::fs::write(store.local_device_cert_path(), "{}").unwrap();

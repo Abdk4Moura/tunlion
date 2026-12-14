@@ -652,7 +652,7 @@ mod tests {
         assert_eq!(core.probe("ghost".to_string()).unwrap(), LinkProbe::NotRunning);
         assert_eq!(core.device_facts("ghost".to_string()).unwrap(), None);
         assert_eq!(core.status().unwrap().engine, crate::EngineState::NotLinked);
-        assert!(!core.inner.config_dir().join("devices.json").exists());
+        assert!(!core.inner.config_dir().join(filament_peerloop::recv::store::DEVICES_FILE).exists());
     }
 }
 

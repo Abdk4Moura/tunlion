@@ -352,7 +352,7 @@ mod tests {
             sig: [0; 64],
         };
         std::fs::write(
-            root.path().join("devices.json"),
+            root.path().join(filament_peerloop::recv::store::DEVICES_FILE),
             json!([
                 {
                     "name": "beta",

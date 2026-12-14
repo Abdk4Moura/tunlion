@@ -156,7 +156,7 @@ mod tests {
     fn service(root: &Path) -> FleetService {
         FleetService::new(
             DeviceStore::open(root),
-            OverlayKey::new(root.join("overlay.ed25519")),
+            OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)),
             root.join("overlay.announce-seq"),
             "test-device",
             Vec::new(),
@@ -197,7 +197,7 @@ mod tests {
         let mut ps = crate::access_store::PersistentAccessStore::open(&root).unwrap();
         ps.set_root(tunlion_objects::owner_fingerprint(&phrase_pk)).unwrap();
         ps.insert_signed(&signed).unwrap();
-        let self_dev = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let self_dev = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
         ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
         let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
@@ -220,7 +220,7 @@ mod tests {
         let store = DeviceStore::open(&root);
         let service = FleetService::new(
             store,
-            OverlayKey::new(root.join("overlay.ed25519")),
+            OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)),
             root.join("overlay.announce-seq"),
             "test-device",
             Vec::new(),
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn owner_pub_falls_back_to_the_local_certificate_issuer() {
         let root = temp("owner-cert");
-        let overlay = OverlayKey::new(root.join("overlay.ed25519"));
+        let overlay = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         let overlay_pub = overlay.public_key_bytes().unwrap();
         let user = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[11u8; 32]).unwrap();
         let now = filament_id::now_secs();
@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn make_hello_binds_the_route_set_to_the_link_channel() {
         let root = temp("hello");
-        let overlay = OverlayKey::new(root.join("overlay.ed25519"));
+        let overlay = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         let overlay_pub = overlay.public_key_bytes().unwrap();
         let user = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[12u8; 32]).unwrap();
         let now = filament_id::now_secs();

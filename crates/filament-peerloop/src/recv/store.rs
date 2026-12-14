@@ -58,8 +58,9 @@ mod transfers;
 
 pub use invitations::{
     admit_invitation_use, invitation_ledger_at, invitation_withdrawn_at, record_invitation_use_at,
-    withdraw_invitation_at, ArmedInvitation, ArmedStore, InvitationLedgerEntry, InvitationRefusal,
-    USED_INVITATIONS_FILE, USED_INVITATIONS_LOCK_FILE, WITHDRAWN_WIRE_REASON,
+    withdraw_invitation_at, ARMED_FILE, ARMED_LOCK_FILE, ArmedInvitation, ArmedStore,
+    InvitationLedgerEntry, InvitationRefusal, USED_INVITATIONS_FILE, USED_INVITATIONS_LOCK_FILE,
+    WITHDRAWN_WIRE_REASON,
 };
 pub use revocations::{KEY_REVOCATIONS_FILE, KEY_REVOCATIONS_LOCK_FILE, RevocationStore};
 pub use roster::{ROSTER_FILE, RosterStore};

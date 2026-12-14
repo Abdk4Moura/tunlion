@@ -146,7 +146,7 @@ mod tests {
         let store = DeviceStore::open(core.config_dir());
         let owner = store.local_cert_owner().expect("this device is certified");
         assert_eq!(hex::encode(owner), OWNER);
-        let me = OverlayKey::new(core.config_dir().join("overlay.ed25519")).public_key_bytes().unwrap();
+        let me = OverlayKey::new(core.config_dir().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let raw = std::fs::read_to_string(store.local_device_cert_path()).unwrap();
         let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let cert = filament_id::DeviceCert::from_json(&record["cert"]).unwrap();

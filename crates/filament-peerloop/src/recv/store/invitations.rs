@@ -304,6 +304,11 @@ pub fn invitation_ledger_at(
 }
 
 
+/// The armed-invitations file name, relative to the config root.
+pub const ARMED_FILE: &str = "armed.json";
+/// The cross-process lock sidecar for `armed.json`.
+pub const ARMED_LOCK_FILE: &str = "armed.json.lock";
+
 /// Explicit-root store owning `armed.json` and `armed.json.lock`.
 #[derive(Clone, Debug)]
 pub struct ArmedStore {
@@ -316,11 +321,11 @@ impl ArmedStore {
     }
 
     pub fn armed_path(&self) -> PathBuf {
-        self.root.join("armed.json")
+        self.root.join(ARMED_FILE)
     }
 
     fn armed_lock_path(&self) -> PathBuf {
-        self.root.join("armed.json.lock")
+        self.root.join(ARMED_LOCK_FILE)
     }
 
     /// Record an outstanding invitation in `armed.json`. The whole

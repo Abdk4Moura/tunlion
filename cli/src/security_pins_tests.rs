@@ -45,7 +45,11 @@ fn with_cfg<T>(f: impl FnOnce(&Path) -> T) -> T {
 }
 
 fn write_devices(dir: &Path, v: Value) {
-    std::fs::write(dir.join("devices.json"), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    std::fs::write(
+        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
+        serde_json::to_string_pretty(&v).unwrap(),
+    )
+    .unwrap();
 }
 
 fn rand32() -> [u8; 32] {
@@ -94,7 +98,7 @@ fn name_pinned_by_other_names_only_a_different_key_under_that_name() {
 #[test]
 fn unreadable_devices_store_is_not_overwritten() {
     with_cfg(|dir| {
-        let p = dir.join("devices.json");
+        let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
         let garbage = vec![0xffu8, 0xfe, 0x00, 0x7b];
         std::fs::write(&p, &garbage).unwrap();
         let r = crate::devices_store::with_devices_mut(|arr| {

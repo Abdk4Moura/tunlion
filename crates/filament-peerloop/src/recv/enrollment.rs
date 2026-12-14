@@ -832,7 +832,7 @@ mod tests {
     /// A joiner's config dir holding its device key, and that key.
     fn joiner_root(label: &str) -> (std::path::PathBuf, [u8; 32]) {
         let root = temp_root(label);
-        let key = crate::recv::store::OverlayKey::new(root.join("overlay.ed25519"));
+        let key = crate::recv::store::OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         let public = key.public_key_bytes().unwrap();
         (root, public)
     }
@@ -882,7 +882,7 @@ mod tests {
     #[test]
     fn a_join_ack_stores_the_signed_ceiling_and_writes_the_cert_last() {
         let (joiner_pub, invitation, ack, owner_cert, _owner_pub, root) = join_fixture("good");
-        let key_before = std::fs::read(root.join("overlay.ed25519")).unwrap();
+        let key_before = std::fs::read(root.join(crate::recv::store::OVERLAY_KEY_FILE)).unwrap();
         let store = DeviceStore::open(&root);
         let name = persist_join_ack(&store, &joiner_pub, &invitation, &ack).unwrap();
         assert_eq!(name, "beta");
@@ -906,7 +906,7 @@ mod tests {
         assert!(files.allowed, "{files:?}");
         assert_eq!(files.until, Some(invitation.expires));
         assert!(!ask(tunlion_access::Verb::Shell).allowed);
-        assert_eq!(std::fs::read(root.join("overlay.ed25519")).unwrap(), key_before, "the join keeps this device's key");
+        assert_eq!(std::fs::read(root.join(crate::recv::store::OVERLAY_KEY_FILE)).unwrap(), key_before, "the join keeps this device's key");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1019,7 +1019,7 @@ mod tests {
         use tunlion_access::Verb;
         let root = temp_root("inviter");
         let store = DeviceStore::open(&root);
-        let overlay = OverlayKey::new(root.join("overlay.ed25519"));
+        let overlay = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         let me = overlay.public_key_bytes().unwrap();
         let joiner = [4u8; 32];
         let end = now_utc_secs() + 3600;
@@ -1052,7 +1052,7 @@ mod tests {
         let root = temp_root("inviter-fail");
         let store = DeviceStore::open(&root);
         store.devices_store_new("beta", &"cd".repeat(32), None).unwrap();
-        let unsigned = OverlayKey::new(root.join("overlay.ed25519"));
+        let unsigned = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         assert!(introduce_joiner(&store, &unsigned, "beta", joiner, end, &caps).is_err());
         assert!(store.devices_records().is_empty(), "the joiner's record is removed");
         let _ = std::fs::remove_dir_all(&root);
@@ -1146,7 +1146,7 @@ mod tests {
             let mut ps = crate::access_store::PersistentAccessStore::open(&owner_root).unwrap();
             ps.set_root(tunlion_objects::owner_fingerprint(&phrase_pk)).unwrap();
             ps.insert_signed(&genesis_signed).unwrap();
-            let self_dev = OverlayKey::new(owner_root.join("overlay.ed25519")).public_key_bytes().unwrap();
+            let self_dev = OverlayKey::new(owner_root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
             let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
             ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
             let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };

@@ -25,21 +25,16 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         if path.is_dir() {
             collect_rs_files(&path, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name == "tests.rs" || name.ends_with("_tests.rs") || name == "lan_pair_faults.rs" {
-                continue;
-            }
             out.push(path);
         }
     }
 }
 
-/// Collect string literals or identifiers from `tokens`, skipping `#[cfg(test)]` items.
-fn collect_prod_tokens(tokens: TokenStream, lits: &mut Vec<String>, idents: &mut Vec<String>) {
+/// Collect string literals and identifiers from `tokens`, skipping doc comments.
+fn collect_all_tokens(tokens: TokenStream, lits: &mut Vec<String>, idents: &mut Vec<String>) {
     let mut iter = tokens.into_iter().peekable();
     while let Some(tok) = iter.next() {
-        // Detect `#[...]` or `#![...]` attributes: skip `#[cfg(test)]` + its item,
-        // and skip attribute bodies (such as `#[doc = "..."]` / `#![doc = "..."]`).
+        // Skip `#[doc = "..."]` and `#![doc = "..."]` attribute bodies.
         if let TokenTree::Punct(p) = &tok {
             if p.as_char() == '#' {
                 if let Some(TokenTree::Punct(bang)) = iter.peek() {
@@ -48,12 +43,8 @@ fn collect_prod_tokens(tokens: TokenStream, lits: &mut Vec<String>, idents: &mut
                     }
                 }
                 if let Some(TokenTree::Group(g)) = iter.peek() {
-                    if g.delimiter() == Delimiter::Bracket {
-                        let is_test = is_cfg_test(g.stream());
+                    if g.delimiter() == Delimiter::Bracket && is_doc_attr(g.stream()) {
                         iter.next();
-                        if is_test {
-                            skip_next_item(&mut iter);
-                        }
                         continue;
                     }
                 }
@@ -70,38 +61,15 @@ fn collect_prod_tokens(tokens: TokenStream, lits: &mut Vec<String>, idents: &mut
                 idents.push(id.to_string());
             }
             TokenTree::Group(g) => {
-                collect_prod_tokens(g.stream(), lits, idents);
+                collect_all_tokens(g.stream(), lits, idents);
             }
             _ => {}
         }
     }
 }
 
-fn is_cfg_test(stream: TokenStream) -> bool {
-    let toks: Vec<TokenTree> = stream.into_iter().collect();
-    if toks.len() == 2 {
-        if let (TokenTree::Ident(cfg), TokenTree::Group(inner)) = (&toks[0], &toks[1]) {
-            if cfg == "cfg" && inner.delimiter() == Delimiter::Parenthesis {
-                let inner_toks: Vec<TokenTree> = inner.stream().into_iter().collect();
-                if inner_toks.len() == 1 {
-                    if let TokenTree::Ident(id) = &inner_toks[0] {
-                        return id == "test";
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-fn skip_next_item(iter: &mut std::iter::Peekable<proc_macro2::token_stream::IntoIter>) {
-    while let Some(tok) = iter.next() {
-        match tok {
-            TokenTree::Punct(p) if p.as_char() == ';' => break,
-            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => break,
-            _ => {}
-        }
-    }
+fn is_doc_attr(stream: TokenStream) -> bool {
+    matches!(stream.into_iter().next(), Some(TokenTree::Ident(id)) if id == "doc")
 }
 
 fn scan_prod_files(mut check: impl FnMut(&str, &[String], &[String]) -> bool) -> Vec<String> {
@@ -132,7 +100,7 @@ fn scan_prod_files(mut check: impl FnMut(&str, &[String], &[String]) -> bool) ->
             continue;
         };
         let (mut lits, mut idents) = (Vec::new(), Vec::new());
-        collect_prod_tokens(stream, &mut lits, &mut idents);
+        collect_all_tokens(stream, &mut lits, &mut idents);
         if check(&rel, &lits, &idents) {
             violations.push(rel);
         }
@@ -166,10 +134,7 @@ fn devices_json_has_one_owner() {
         "devices.json",
         &[
             "crates/filament-peerloop/src/recv/store.rs",
-            "cli/src/devices_store.rs",
             "cli/src/state_files.rs",
-            "cli/src/mount_cmd.rs",
-            "cli/src/platform/mod.rs",
         ],
     );
 }
@@ -180,6 +145,7 @@ fn devices_path_has_no_external_callers() {
         "devices_path",
         &[
             "crates/filament-peerloop/src/recv/store.rs",
+            "crates/filament-peerloop/src/recv/store/tests.rs",
             "cli/src/devices_store.rs",
         ],
     );
@@ -202,8 +168,7 @@ fn armed_json_has_one_owner() {
         "armed.json",
         &[
             "crates/filament-peerloop/src/recv/store/invitations.rs",
-            "cli/src/mount_cmd.rs",
-            "cli/src/platform/control.rs",
+            "cli/src/state_files.rs",
         ],
     );
 }
@@ -214,7 +179,7 @@ fn roster_json_has_one_owner() {
         "roster.json",
         &[
             "crates/filament-peerloop/src/recv/store/roster.rs",
-            "cli/src/mount_cmd.rs",
+            "cli/src/state_files.rs",
         ],
     );
 }
@@ -225,7 +190,7 @@ fn transfers_json_has_one_owner() {
         "transfers.json",
         &[
             "crates/filament-peerloop/src/recv/store/transfers.rs",
-            "cli/src/mount_cmd.rs",
+            "cli/src/state_files.rs",
         ],
     );
 }
@@ -237,8 +202,6 @@ fn caps_json_has_one_owner() {
         &[
             "crates/filament-peerloop/src/access_store.rs",
             "cli/src/state_files.rs",
-            "cli/src/mount_cmd.rs",
-            "cli/src/platform/mod.rs",
         ],
     );
 }

@@ -63,7 +63,7 @@ fn mesh(ephemeral: bool) -> Mesh {
     let phrase = RecoveryPhrase::generate().unwrap();
     let (mac_kp, mac) = gen();
     let joiner_dir = Dir::new();
-    let joiner = crate::recv::store::OverlayKey::new(joiner_dir.path().join("overlay.ed25519")).public_key_bytes().unwrap();
+    let joiner = crate::recv::store::OverlayKey::new(joiner_dir.path().join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
     let (ak_kp, ak_pub) = gen();
     let key_id: KeyId = [0x31; 8];
     let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &joiner, 1, 50)).as_ref().try_into().unwrap();
@@ -155,7 +155,7 @@ fn a_decline_leaves_it_temporary_and_closes_the_ask() {
     // ask it signs anyway is neither listed nor approvable.
     let e = file(m.joiner_dir.path(), NOW + 10).unwrap_err().to_string();
     assert!(e.contains("declined this device"), "{e}");
-    let jk = crate::recv::store::OverlayKey::new(m.joiner_dir.path().join("overlay.ed25519")).keypair().unwrap();
+    let jk = crate::recv::store::OverlayKey::new(m.joiner_dir.path().join(crate::recv::store::OVERLAY_KEY_FILE)).keypair().unwrap();
     let again = sign_ask(m.joiner, NOW + 20, &|b| jk.sign(b).as_ref().to_vec()).unwrap();
     insert(&m, &again);
     assert_eq!(judged(&m, &again.hash(), NOW + 20), Some(AskState::Declined));
@@ -168,7 +168,7 @@ fn a_decline_leaves_it_temporary_and_closes_the_ask() {
 
     let m = mesh(false);
     let filed = file(m.joiner_dir.path(), NOW).unwrap();
-    let jk = crate::recv::store::OverlayKey::new(m.joiner_dir.path().join("overlay.ed25519")).keypair().unwrap();
+    let jk = crate::recv::store::OverlayKey::new(m.joiner_dir.path().join(crate::recv::store::OVERLAY_KEY_FILE)).keypair().unwrap();
     insert(&m, &by_device(&jk, Object::Answer { request: filed.ask, scope: None }));
     assert_eq!(judged(&m, &filed.ask, NOW), Some(AskState::Closed), "the asker's own answer withdraws");
 }
@@ -198,7 +198,7 @@ fn an_ask_counts_only_for_its_own_signer() {
     let for_joiner = AskPayload::Object(Box::new(Object::Enrol { device: m.joiner, until: None }));
     let forged = by_device(&other_kp, Object::OwnerAsk { at: NOW, nonce: [1; 16], ask: for_joiner });
     assert_eq!(subject(&forged), None, "another device asking for the joiner");
-    let jk = crate::recv::store::OverlayKey::new(m.joiner_dir.path().join("overlay.ed25519")).keypair().unwrap();
+    let jk = crate::recv::store::OverlayKey::new(m.joiner_dir.path().join(crate::recv::store::OVERLAY_KEY_FILE)).keypair().unwrap();
     let bounded = AskPayload::Object(Box::new(Object::Enrol { device: m.joiner, until: Some(5_000) }));
     assert_eq!(subject(&by_device(&jk, Object::OwnerAsk { at: NOW, nonce: [2; 16], ask: bounded })), None);
     let freeze = AskPayload::Object(Box::new(Object::Freeze { device: m.mac }));
@@ -256,7 +256,7 @@ fn gossip_carries_a_join_ask_only_between_the_joiner_and_owner_devices() {
     let raw2 = vec![lone_ask.encode()];
     assert_eq!(filter_gossip_incoming_objects(mac_ps.store(), GossipPeerScope::KeyJoined(lone), &raw2, false, NOW, &v).len(), 0);
     // An ask dated beyond the receiver's clock plus SKEW is not taken.
-    let jk = crate::recv::store::OverlayKey::new(m.joiner_dir.path().join("overlay.ed25519")).keypair().unwrap();
+    let jk = crate::recv::store::OverlayKey::new(m.joiner_dir.path().join(crate::recv::store::OVERLAY_KEY_FILE)).keypair().unwrap();
     let ahead = sign_ask(m.joiner, NOW + SKEW + 60, &|b| jk.sign(b).as_ref().to_vec()).unwrap();
     let raw3 = vec![ahead.encode()];
     assert_eq!(filter_gossip_incoming_objects(mac_ps.store(), GossipPeerScope::KeyJoined(m.joiner), &raw3, false, NOW, &v).len(), 0);

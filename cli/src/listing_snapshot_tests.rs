@@ -80,7 +80,11 @@ fn fixture(dir: &std::path::Path) {
     // Heard from the mesh just now, so outsiders are not paused.
     ps.record_heard(now).unwrap();
     ps.mark_setup_complete_and_activate(&me).unwrap();
-    std::fs::write(crate::devices_store::devices_path(), serde_json::to_string_pretty(&records).unwrap()).unwrap();
+    std::fs::write(
+        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
+        serde_json::to_string_pretty(&records).unwrap(),
+    )
+    .unwrap();
 }
 
 /// Inside a scope the listing reads `devices.json` and the access store
@@ -101,7 +105,7 @@ fn a_listing_reads_the_stores_once_and_says_the_same() {
     let (first, second) = Listing::new().run(|| {
         let first = crate::dispatch::devices_json_rows_from(&all, None);
         std::fs::remove_dir_all(dir.join("access")).unwrap();
-        std::fs::remove_file(crate::devices_store::devices_path()).unwrap();
+        std::fs::remove_file(dir.join(filament_peerloop::recv::store::DEVICES_FILE)).unwrap();
         (first, crate::dispatch::devices_json_rows_from(&all, None))
     });
     assert_eq!(first, plain, "the snapshot answers as the stores do");

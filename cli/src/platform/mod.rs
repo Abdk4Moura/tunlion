@@ -525,11 +525,11 @@ pub(super) fn passwd_home() -> Option<PathBuf> {
 pub(super) fn repair_sensitive_permissions_in(dir: &Path) -> std::io::Result<usize> {
     let mut repaired = 0;
     for name in [
-        "caps.json",
-        "devices.json",
+        crate::state_files::CAPS_FILE,
+        filament_peerloop::recv::store::DEVICES_FILE,
         "device.id",
         "peerconf",
-        "overlay.ed25519",
+        filament_peerloop::recv::store::OVERLAY_KEY_FILE,
         "diag.jsonl",
     ] {
         let path = dir.join(name);

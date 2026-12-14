@@ -53,15 +53,16 @@ impl ConfigDir {
 
     fn write_devices(&self, records: &Value) {
         std::fs::write(
-            self.path.join("devices.json"),
+            self.path.join(filament_peerloop::recv::store::DEVICES_FILE),
             serde_json::to_string_pretty(records).unwrap(),
         )
         .unwrap();
     }
 
     fn devices(&self) -> Vec<Value> {
-        let raw = std::fs::read_to_string(self.path.join("devices.json")).unwrap_or_else(|_| "[]".into());
-        serde_json::from_str(&raw).expect("devices.json stays a JSON list")
+        filament_peerloop::recv::store::DeviceStore::open(&self.path)
+            .devices_snapshot()
+            .expect("device store stays a JSON list")
     }
 
     fn record<'a>(&self, records: &'a [Value], name: &str) -> Option<&'a Value> {
@@ -427,7 +428,7 @@ fn a_missing_pair_used_token_cannot_reach_the_real_store() {
         "got: {error}"
     );
     assert!(
-        !cfg.path().join("devices.json").exists(),
+        !cfg.path().join(filament_peerloop::recv::store::DEVICES_FILE).exists(),
         "the store closure must not have run"
     );
 
@@ -1018,7 +1019,7 @@ async fn join_loop_retries_a_bad_notice_and_persists_the_right_host() {
 async fn a_store_failure_ends_the_join_without_another_candidate() {
     let _guard = lock_test_config();
     let cfg = ConfigDir::new("store-failure");
-    std::fs::write(cfg.path().join("devices.json"), "not a JSON list")
+    std::fs::write(cfg.path().join(filament_peerloop::recv::store::DEVICES_FILE), "not a JSON list")
         .expect("seed an unreadable device store");
 
     let host_dir = unique_dir("store-failure-host");
@@ -1070,7 +1071,7 @@ async fn a_store_failure_ends_the_join_without_another_candidate() {
         .await
         .expect_err("a store failure must not report success");
     assert!(
-        error.to_string().contains("devices.json") && error.to_string().contains("cannot be parsed"),
+        error.to_string().contains(filament_peerloop::recv::store::DEVICES_FILE) && error.to_string().contains("cannot be parsed"),
         "got: {error}"
     );
     assert!(
