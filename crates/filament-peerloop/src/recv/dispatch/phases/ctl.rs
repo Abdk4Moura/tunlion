@@ -10,6 +10,8 @@ impl RecvLoop<'_> {
             #[cfg(unix)]
             ref log,
             #[cfg(unix)]
+            ref cleanup,
+            #[cfg(unix)]
             ref host,
             ref mut ports,
             ref mut conn,
@@ -493,6 +495,7 @@ impl RecvLoop<'_> {
                 } else if matches!(&req.kind, ReqKind::CapStatus) {
                     req.reply(&json!({
                         "ok": true,
+                        "loop_tick": cleanup.watchdog.tick_count(),
                         // The signaling link as the serving loop sees it, so
                         // `status` and `doctor` can tell a daemon that answers
                         // here but is off the server (or keeps dropping) from a

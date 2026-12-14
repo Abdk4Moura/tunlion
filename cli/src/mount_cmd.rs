@@ -129,13 +129,11 @@ pub(crate) const RESET_STATE: &[(&str, &str)] = &[
     ("up.log", "daemon session log"),
     ("daemon.log", "daemon console log"),
     ("up.pid", "daemon pidfile"),
-    // The daemon's other run-state: its executable record, its readiness
-    // marker, its single-instance lock and the local proxy's token. A reset
-    // that left these behind was not a clean slate (the hostile-env test
-    // found up.ready, up.exe and proxy.token surviving `reset -y`).
+    // The daemon's other run-state: its executable record, its single-instance
+    // lock and the local proxy's token. A reset that left these behind was
+    // not a clean slate.
     ("up.exe", "daemon executable record"),
     ("up.version", "daemon build record"),
-    ("up.ready", "daemon readiness marker"),
     ("up.lock", "daemon single-instance lock"),
     // The inbox the last daemon served (written by `up`; status and doctor
     // read it). `reset -y` said "clean slate" and kept it.
@@ -512,7 +510,6 @@ mod reset_tests {
             "up.pid",
             "up.exe",
             "up.version",
-            "up.ready",
             "up.lock",
             "up.inbox",
             "exec.groups",

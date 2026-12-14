@@ -415,15 +415,25 @@ pub struct DaemonStatus {
     pub running: bool,
     pub responding: bool,
     pub pid: Option<u32>,
+    /// Canonical health state from `status --json` (`"serving"`, `"starting"`,
+    /// `"stalled_loop"`, `"not_running"`).
+    pub health: Option<String>,
     /// From #850: the build the running daemon reports. None from an older
     /// daemon that does not report one.
     pub info: Option<api_types::DaemonInfo>,
 }
 
 impl DaemonStatus {
-    /// Usable: running and answering. This is the only test the app uses.
+    /// Usable: serving according to `daemon_health` (`health == "serving"`).
     pub fn up(&self) -> bool {
-        self.running && self.responding
+        match self.health.as_deref() {
+            Some(h) => h == "serving",
+            None => self.running && self.responding,
+        }
+    }
+
+    pub fn is_stalled(&self) -> bool {
+        self.health.as_deref() == Some("stalled_loop")
     }
 
     /// Why the attached daemon should be restarted on the bundled binary,
@@ -449,6 +459,7 @@ pub fn parse_status(v: &serde_json::Value) -> DaemonStatus {
         running: d.get("running").and_then(|x| x.as_bool()).unwrap_or(false),
         responding: d.get("responding").and_then(|x| x.as_bool()).unwrap_or(false),
         pid: d.get("pid").and_then(|x| x.as_u64()).map(|p| p as u32),
+        health: d.get("health").and_then(|x| x.as_str()).map(str::to_string),
         info: d.get("daemon").and_then(|x| serde_json::from_value(x.clone()).ok()),
     }
 }
@@ -787,7 +798,7 @@ mod tests {
 
     #[test]
     fn an_old_or_replaced_daemon_is_named_plainly() {
-        let mut s = DaemonStatus { running: true, responding: true, pid: Some(1), info: None };
+        let mut s = DaemonStatus { running: true, responding: true, pid: Some(1), health: Some("serving".into()), info: None };
         assert!(s.outdated().unwrap().contains("older"));
         s.info = Some(api_types::DaemonInfo {
             api_version: API_VERSION,

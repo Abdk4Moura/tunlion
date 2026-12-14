@@ -327,7 +327,7 @@ fn process_exit_only_in_entry() {
         if !rel.starts_with("cli/src/") {
             return false;
         }
-        if matches!(rel, "cli/src/exit_codes.rs" | "cli/src/status_cmd.rs") {
+        if rel == "cli/src/exit_codes.rs" {
             return false;
         }
         idents.windows(2).any(|w| w[0] == "process" && w[1] == "exit")
@@ -335,5 +335,35 @@ fn process_exit_only_in_entry() {
     assert!(
         violations.is_empty(),
         "cli/src files outside exit_codes.rs call process::exit: {violations:#?}"
+    );
+}
+
+#[test]
+fn daemon_health_single_owner() {
+    let marker_violations = scan_prod_files(|_, prod, idents| {
+        prod.iter().any(|l| l.contains("\"up.ready\""))
+            || idents
+                .iter()
+                .any(|id| id == "ready_marker" || id == "ready_marker_pid")
+    });
+    assert!(
+        marker_violations.is_empty(),
+        "up.ready marker file must not be used (use inherited ready pipe): {marker_violations:#?}"
+    );
+
+    let status_violations = scan_prod_files(|rel, _, idents| {
+        if rel != "cli/src/status_cmd.rs" {
+            return false;
+        }
+        idents.iter().any(|id| {
+            matches!(
+                id.as_str(),
+                "daemon_responds" | "process_stopped" | "election_holder" | "pidfile_is_young"
+            )
+        })
+    });
+    assert!(
+        status_violations.is_empty(),
+        "status_cmd.rs must query daemon health only through daemon_health::check(): {status_violations:#?}"
     );
 }

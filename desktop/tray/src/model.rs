@@ -342,7 +342,7 @@ mod tests {
     use tunlion_desktop_common::api_types::{Ask, DeviceCounts, EndingSoon};
 
     fn up() -> DaemonStatus {
-        DaemonStatus { running: true, responding: true, pid: Some(7), info: None }
+        DaemonStatus { running: true, responding: true, pid: Some(7), health: Some("serving".into()), info: None }
     }
 
     fn labels(items: &[Item]) -> Vec<String> {
