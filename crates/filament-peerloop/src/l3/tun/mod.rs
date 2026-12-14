@@ -197,7 +197,31 @@ mod macos;
 // tested) everywhere; the socket and utun shell is macOS-only.
 pub mod utun_helper;
 #[cfg(target_os = "macos")]
-pub use macos::{add_addr, add_route, del_route, ensure_net_admin_for_l3, l3_blocker, l3_grant_pending, set_mesh_dns, KernelTun};
+pub use macos::{add_addr, add_addr_async, add_route, add_route_async, del_route, del_route_async, ensure_net_admin_for_l3, l3_blocker, l3_grant_pending, set_mesh_dns, KernelTun};
+
+#[cfg(not(target_os = "macos"))]
+pub async fn add_route_async(cidr: &str, dev: &str) -> anyhow::Result<()> {
+    let (cidr, dev) = (cidr.to_string(), dev.to_string());
+    tokio::task::spawn_blocking(move || add_route(&cidr, &dev))
+        .await
+        .map_err(|e| anyhow::anyhow!("route task failed: {e}"))?
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn del_route_async(cidr: &str, dev: &str) -> anyhow::Result<()> {
+    let (cidr, dev) = (cidr.to_string(), dev.to_string());
+    tokio::task::spawn_blocking(move || del_route(&cidr, &dev))
+        .await
+        .map_err(|e| anyhow::anyhow!("route task failed: {e}"))?
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn add_addr_async(cidr: &str, dev: &str) -> anyhow::Result<()> {
+    let (cidr, dev) = (cidr.to_string(), dev.to_string());
+    tokio::task::spawn_blocking(move || add_addr(&cidr, &dev))
+        .await
+        .map_err(|e| anyhow::anyhow!("addr task failed: {e}"))?
+}
 
 #[cfg(target_os = "android")]
 mod android;

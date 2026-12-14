@@ -218,6 +218,19 @@ pub fn add_route(cidr: &str, dev: &str) -> Result<()> {
     route(true, cidr, dev)
 }
 
+/// Non-blocking `add_route`: goes through the helper's dedicated blocking
+/// worker channel (or `spawn_blocking` when root) so async event loops never
+/// stall on helper socket I/O.
+pub async fn add_route_async(cidr: &str, dev: &str) -> Result<()> {
+    if !is_root() {
+        return utun_helper::client().request(format!("route add {cidr}")).await;
+    }
+    let (cidr, dev) = (cidr.to_string(), dev.to_string());
+    tokio::task::spawn_blocking(move || route(true, &cidr, &dev))
+        .await
+        .map_err(|e| anyhow::anyhow!("route task failed: {e}"))?
+}
+
 /// Route the mesh label and the local mesh name (at most two domains; empty
 /// withdraws) to the device-name responder, through the network helper when
 /// not root.
@@ -241,6 +254,17 @@ pub fn del_route(cidr: &str, dev: &str) -> Result<()> {
         return utun_helper::client_request(&format!("route del {cidr}"));
     }
     route(false, cidr, dev)
+}
+
+/// Non-blocking `del_route` via the helper's dedicated worker channel.
+pub async fn del_route_async(cidr: &str, dev: &str) -> Result<()> {
+    if !is_root() {
+        return utun_helper::client().request(format!("route del {cidr}")).await;
+    }
+    let (cidr, dev) = (cidr.to_string(), dev.to_string());
+    tokio::task::spawn_blocking(move || route(false, &cidr, &dev))
+        .await
+        .map_err(|e| anyhow::anyhow!("route task failed: {e}"))?
 }
 
 /// Add or delete the route `cidr` on `dev`. Needs root.
@@ -278,6 +302,17 @@ pub fn add_addr(cidr: &str, dev: &str) -> Result<()> {
         return utun_helper::client_request(&format!("addr {cidr}"));
     }
     alias(cidr, dev)
+}
+
+/// Non-blocking `add_addr` via the helper's dedicated worker channel.
+pub async fn add_addr_async(cidr: &str, dev: &str) -> Result<()> {
+    if !is_root() {
+        return utun_helper::client().request(format!("addr {cidr}")).await;
+    }
+    let (cidr, dev) = (cidr.to_string(), dev.to_string());
+    tokio::task::spawn_blocking(move || alias(&cidr, &dev))
+        .await
+        .map_err(|e| anyhow::anyhow!("addr task failed: {e}"))?
 }
 
 /// The root half of `add_addr`.

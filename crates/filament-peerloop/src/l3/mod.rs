@@ -354,7 +354,7 @@ pub struct L3 {
     /// reconciliation can withdraw one that is no longer advertised. Tracked
     /// rather than re-read from the kernel so tunlion only ever deletes routes
     /// it created, and never a route the operator put there.
-    kernel_subnets: Mutex<std::collections::HashSet<String>>,
+    kernel_subnets: Arc<Mutex<std::collections::HashSet<String>>>,
     /// The active exit-route install plan, or a plan awaiting successful teardown.
     exit_route_state: Mutex<Option<ExitRouteState>>,
     /// Highest announce sequence ACCEPTED from each peer identity, so a stale
@@ -588,7 +588,7 @@ impl L3 {
             readers: Mutex::new(HashMap::new()),
             by_pid: Mutex::new(HashMap::new()),
             identity,
-            kernel_subnets: Mutex::new(std::collections::HashSet::new()),
+            kernel_subnets: Arc::new(Mutex::new(std::collections::HashSet::new())),
             exit_route_state: Mutex::new(None),
             seen_seq: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
@@ -1201,18 +1201,47 @@ impl L3 {
         self.sync_exit_route(&live_defaults).await;
         let desired: std::collections::HashSet<String> =
             subnets.into_iter().map(|(n, l)| format!("{n}/{l}")).collect();
-        let mut installed = self.kernel_subnets.lock().await;
-        // The device's real name: macOS assigns `utunN`, not `tunlion0`.
         let dev = self.tun.name().to_string();
-        for (operation, cidr, error) in reconcile_installed_routes(
-            &mut installed,
-            &desired,
-            |cidr| tun::add_route(cidr, &dev).map_err(|e| e.to_string()),
-            |cidr| tun::del_route(cidr, &dev).map_err(|e| e.to_string()),
-        ) {
-            let verb = if operation == "add" { "install" } else { "withdraw" };
-            self.log.debug(&format!("  could not {verb} route {cidr}: {error}"));
-        }
+        self.sync_kernel_subnets_with(
+            desired,
+            move |cidr| {
+                let dev = dev.clone();
+                async move { tun::add_route_async(&cidr, &dev).await.map_err(|e| e.to_string()) }
+            },
+            {
+                let dev = self.tun.name().to_string();
+                move |cidr| {
+                    let dev = dev.clone();
+                    async move { tun::del_route_async(&cidr, &dev).await.map_err(|e| e.to_string()) }
+                }
+            },
+        );
+    }
+
+    /// Reconcile `kernel_subnets` off the event loop so blocking helper I/O
+    /// never stalls `RecvLoop` or `status` queries.
+    fn sync_kernel_subnets_with<A, AF, D, DF>(
+        &self,
+        desired: std::collections::HashSet<String>,
+        mut add: A,
+        mut del: D,
+    ) where
+        A: FnMut(String) -> AF + Send + 'static,
+        AF: std::future::Future<Output = std::result::Result<(), String>> + Send,
+        D: FnMut(String) -> DF + Send + 'static,
+        DF: std::future::Future<Output = std::result::Result<(), String>> + Send,
+    {
+        let installed = Arc::clone(&self.kernel_subnets);
+        let log = Arc::clone(&self.log);
+        tokio::spawn(async move {
+            let mut installed = installed.lock().await;
+            for (operation, cidr, error) in
+                reconcile_installed_routes_async(&mut installed, &desired, &mut add, &mut del).await
+            {
+                let verb = if operation == "add" { "install" } else { "withdraw" };
+                log.debug(&format!("  could not {verb} route {cidr}: {error}"));
+            }
+        });
     }
 
     /// Retract every route a link (by pid) installed and abort its pump. NOT called
@@ -1630,6 +1659,40 @@ fn dest_ip(pkt: &[u8]) -> Option<IpAddr> {
 /// State changes only after a successful OS operation: particularly, a failed
 /// delete remains tracked so a later reconciliation retries rather than silently
 /// forgetting a route that may still be present in the kernel.
+async fn reconcile_installed_routes_async<A, AF, D, DF>(
+    installed: &mut std::collections::HashSet<String>,
+    desired: &std::collections::HashSet<String>,
+    add: &mut A,
+    del: &mut D,
+) -> Vec<(&'static str, String, String)>
+where
+    A: FnMut(String) -> AF,
+    AF: std::future::Future<Output = std::result::Result<(), String>>,
+    D: FnMut(String) -> DF,
+    DF: std::future::Future<Output = std::result::Result<(), String>>,
+{
+    let mut errors = Vec::new();
+    let to_remove: Vec<String> = installed.difference(desired).cloned().collect();
+    for cidr in to_remove {
+        match del(cidr.clone()).await {
+            Ok(()) => {
+                installed.remove(&cidr);
+            }
+            Err(e) => errors.push(("del", cidr, e)),
+        }
+    }
+    let to_add: Vec<String> = desired.difference(installed).cloned().collect();
+    for cidr in to_add {
+        match add(cidr.clone()).await {
+            Ok(()) => {
+                installed.insert(cidr);
+            }
+            Err(e) => errors.push(("add", cidr, e)),
+        }
+    }
+    errors
+}
+
 fn reconcile_installed_routes<A, D>(
     installed: &mut std::collections::HashSet<String>,
     desired: &std::collections::HashSet<String>,
@@ -2220,7 +2283,7 @@ mod tests {
             readers: tokio::sync::Mutex::new(HashMap::new()),
             by_pid: tokio::sync::Mutex::new(HashMap::new()),
             identity: None,
-            kernel_subnets: tokio::sync::Mutex::new(std::collections::HashSet::new()),
+            kernel_subnets: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             exit_route_state: tokio::sync::Mutex::new(None),
             seen_seq: Mutex::new(HashMap::new()),
             names: tokio::sync::Mutex::new(HashMap::new()),
@@ -2330,6 +2393,69 @@ mod tests {
             assert_eq!(pid, "new");
             assert!(Arc::ptr_eq(&transport, &replacement));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_add_route_helper_does_not_stall_loop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let started = Arc::new(AtomicBool::new(false));
+        let started_worker = Arc::clone(&started);
+        let helper = Arc::new(super::tun::utun_helper::HelperClient::spawn_with(move |op| {
+            if let super::tun::utun_helper::HelperOp::Request { req, reply } = op {
+                if req.starts_with("route add ") {
+                    started_worker.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                let _ = reply.send(Ok(()));
+            }
+        }));
+
+        let l3 = test_l3();
+        let desired: std::collections::HashSet<String> = ["10.99.0.0/24".to_string()].into_iter().collect();
+
+        // Status probe on the same single-threaded runtime: must keep answering
+        // within 200ms even while the 5s add_route helper block is in flight.
+        let status_task = tokio::spawn(async {
+            let t0 = Instant::now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            t0.elapsed()
+        });
+
+        let helper_c = Arc::clone(&helper);
+        let t0 = Instant::now();
+        l3.sync_kernel_subnets_with(
+            desired,
+            move |cidr| {
+                let helper = Arc::clone(&helper_c);
+                async move {
+                    helper
+                        .request(format!("route add {cidr}"))
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            },
+            |_| async { Ok(()) },
+        );
+        let loop_elapsed = t0.elapsed();
+
+        let status_elapsed = tokio::time::timeout(Duration::from_millis(200), status_task)
+            .await
+            .expect("status stalled behind 5s add_route helper")
+            .expect("status task panicked");
+        assert!(
+            loop_elapsed < Duration::from_millis(200),
+            "event loop stalled for {loop_elapsed:?} on 5s add_route helper"
+        );
+        assert!(
+            status_elapsed < Duration::from_millis(200),
+            "status probe delayed {status_elapsed:?}"
+        );
+        // Confirm the helper worker actually entered the 5s block.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(started.load(Ordering::Acquire), "fake helper add_route never ran");
     }
 
     #[test]
