@@ -2298,4 +2298,142 @@ process.stdout.write('ok\n');
             .unwrap();
         assert_eq!(sent, 20);
     }
+
+    struct TestTransport {
+        controls: Mutex<Vec<Value>>,
+    }
+    impl TestTransport {
+        fn new() -> Self { Self { controls: Mutex::new(Vec::new()) } }
+        fn controls(&self) -> Vec<Value> { self.controls.lock().unwrap().clone() }
+    }
+    #[async_trait::async_trait]
+    impl Transport for TestTransport {
+        async fn send_control(&self, msg: &Value) -> anyhow::Result<()> {
+            self.controls.lock().unwrap().push(msg.clone());
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        async fn flush(&self) -> anyhow::Result<()> { Ok(()) }
+        fn max_payload(&self) -> usize { 8192 }
+        fn is_alive(&self) -> bool { true }
+        fn is_dead(&self) -> bool { false }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+    struct NoExec;
+    impl ExecProcess for NoExec {
+        fn resolve_program(&self, _: &str) -> Option<PathBuf> { None }
+        fn daemon_environment(&self) -> Vec<(String, String)> { Vec::new() }
+        fn account_environment(&self) -> std::result::Result<Vec<(String, String)>, String> { Ok(Vec::new()) }
+        fn user_context(&self, _: Option<&str>) -> std::result::Result<ExecUserContext, String> { Err("unused".into()) }
+        fn user_drop_argv(&self, _: &Path, _: &[String], _: &str) -> std::result::Result<Vec<String>, String> { Err("unused".into()) }
+        fn spawn(&self, _: ExecSpawnSpec) -> std::result::Result<Box<dyn ExecChild>, String> { Err("unused".into()) }
+    }
+
+    #[tokio::test]
+    async fn pre_registry_device_grant_mismatch_refuses_exec_explicitly() {
+        use ring::signature::KeyPair as _;
+        let dir = std::env::temp_dir().join(format!("fil-exec-pre-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mac_overlay = crate::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
+        let mac_pub = mac_overlay.public_key_bytes().unwrap();
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let phrase_sk = phrase.signing_key();
+        let phrase_pk = phrase_sk.public_key();
+        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let dev_kp = ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+        let dev_pub: [u8; 32] = dev_kp.public_key().as_ref().try_into().unwrap();
+        let mut ps = crate::access_store::PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&phrase_pk)).unwrap();
+        let by_phrase = |o: tunlion_objects::Object| {
+            tunlion_objects::Signed::sign(o, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())
+        };
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::Genesis {
+            cred: tunlion_objects::Credential {
+                kind: tunlion_objects::CredKind::Phrase,
+                key: phrase_pk.clone(),
+                label: "recovery-phrase".into(),
+                held_on: None,
+            },
+        })).unwrap();
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::Mesh { window: 3600, until: None })).unwrap();
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::Enrol { device: mac_pub, until: None })).unwrap();
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::CredAdd {
+            cred: tunlion_objects::Credential {
+                kind: tunlion_objects::CredKind::Device,
+                key: tunlion_objects::PublicKey::ed25519(dev_pub),
+                label: "owner-device".into(),
+                held_on: Some(mac_pub),
+            },
+        })).unwrap();
+        ps.mark_setup_complete_and_activate(&mac_pub).unwrap();
+        std::fs::write(dir.join("access").join("owner-device.pkcs8"), doc.as_ref()).unwrap();
+
+        let dovm_pub = [0x33u8; 32];
+        let t = Arc::new(TestTransport::new());
+        struct ExecTestHost {
+            dir: PathBuf,
+            mac_pub: [u8; 32],
+        }
+        impl crate::host::HostServices for ExecTestHost {
+            fn config_dir(&self) -> PathBuf { self.dir.clone() }
+            fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.mac_pub) }
+            fn now_secs(&self) -> u64 { filament_id::now_secs() }
+            fn settings_get_str(&self, k: &str) -> Option<String> { crate::host::NoHost.settings_get_str(k) }
+            fn devices_load(&self) -> Vec<(String, String)> { crate::host::NoHost.devices_load() }
+            fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
+            fn rejoin_unwarned(&self) -> std::time::Duration { crate::host::NoHost.rejoin_unwarned() }
+            fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
+            fn relay_forbidden(&self) -> bool { false }
+            fn channel_of(&self, s: &str) -> String { crate::host::NoHost.channel_of(s) }
+            fn roster_snapshot_json(&self) -> Option<String> { None }
+            fn fleet_rv_present(&self) -> bool { false }
+        }
+        let host: Arc<dyn crate::host::HostServices> = Arc::new(ExecTestHost { dir: dir.clone(), mac_pub });
+        let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some(dev_pub), Some(dovm_pub));
+        link.transport = Some(t.clone());
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host, link).await;
+        let pid = crate::shell_gate::link_fixture::PID.to_string();
+        let sid = crate::l2::L2_SID_BASE | 1;
+        let open = json!({
+            "type": "exec-open",
+            "sid": sid,
+            "err_sid": crate::l2::L2_SID_BASE | 2,
+            "argv": ["true"],
+        });
+        let mut muxes = HashMap::new();
+        let mut parked = Vec::new();
+        let proc_exec: Arc<dyn ExecProcess> = Arc::new(NoExec);
+        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, proc_exec).await;
+        assert!(!opened);
+        assert!(parked.is_empty(), "proven peer must not park silently");
+        let controls = t.controls();
+        let close = controls.iter().find(|v| v["type"] == "l2-close" && v["sid"] == sid)
+            .unwrap_or_else(|| panic!("expected explicit l2-close refusal, got {controls:?}"));
+        assert!(!close["err"].as_str().unwrap_or("").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_exec_open_with_valid_sid_refuses_explicitly() {
+        let host: Arc<dyn crate::host::HostServices> = Arc::new(crate::host::NoHost);
+        let t = Arc::new(TestTransport::new());
+        let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some([0x11; 32]), Some([0x22; 32]));
+        link.transport = Some(t.clone());
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host, link).await;
+        let pid = crate::shell_gate::link_fixture::PID.to_string();
+        let sid = crate::l2::L2_SID_BASE | 3;
+        let bad_open = json!({ "type": "exec-open", "sid": sid });
+        let mut muxes = HashMap::new();
+        let mut parked = Vec::new();
+        let proc_exec: Arc<dyn ExecProcess> = Arc::new(NoExec);
+        let opened = handle_exec_open(&mut conn, &pid, &bad_open, &None, &mut muxes, true, &mut parked, proc_exec).await;
+        assert!(!opened);
+        let controls = t.controls();
+        assert!(
+            controls.iter().any(|v| v["type"] == "l2-close" && v["sid"] == sid && !v["err"].as_str().unwrap_or("").is_empty()),
+            "malformed exec-open with valid sid must send explicit l2-close, got {controls:?}"
+        );
+    }
 }

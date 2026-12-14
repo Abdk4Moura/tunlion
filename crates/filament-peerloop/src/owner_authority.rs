@@ -37,6 +37,12 @@ impl OwnerAuthority {
     pub fn can_enrol_own_device(&self) -> bool {
         matches!(self, Self::OwnerDevice | Self::PasskeyHere | Self::Bootstrap)
     }
+
+    /// Whether this device currently holds a live owner credential here
+    /// (excluding `Bootstrap`, `Elsewhere`, and `None`).
+    pub fn holds_authority_here(&self) -> bool {
+        matches!(self, Self::OwnerDevice | Self::PasskeyHere)
+    }
 }
 
 /// Errors returned when loading the local owner-device signer or opening the

@@ -775,10 +775,7 @@ fn owner_authority_here() -> bool {
 }
 
 fn existing_owner_authority_here() -> bool {
-    matches!(
-        filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir()),
-        filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice | filament_peerloop::owner_authority::OwnerAuthority::PasskeyHere
-    )
+    filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir()).holds_authority_here()
 }
 
 /// The final line of a pairing that made the peer one of your devices: on the
@@ -2157,7 +2154,7 @@ async fn pair_with_purpose(
                                 ui::json_out(&json!({ "ok": true, "verb": "add", "name": n, "outcome": w }));
                             }
                         }
-                        if expose_x.should_linger() {
+                        if expose_x.should_linger() && issued_mesh_enrol.is_none() {
                             // We acknowledged the peer's certificate, and that
                             // acknowledgement may be lost: answer re-sent copies
                             // until the peer leaves or stops sending.

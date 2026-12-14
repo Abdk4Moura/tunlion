@@ -249,6 +249,7 @@ impl RedeemRecord {
                 state: RedeemState::Connecting,
                 result: None,
                 failure: None,
+                failure_kind: None,
             }),
             notify: std::sync::Condvar::new(),
             cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -268,10 +269,16 @@ impl RedeemRecord {
         self.status.lock().unwrap().clone()
     }
 
-    fn set(&self, state: RedeemState, failure: Option<String>) {
+    fn set(
+        &self,
+        state: RedeemState,
+        failure: Option<String>,
+        failure_kind: Option<crate::CoreErrorKind>,
+    ) {
         let mut status = self.status.lock().unwrap();
         status.state = state;
         status.failure = failure;
+        status.failure_kind = failure_kind;
         self.notify.notify_all();
     }
 
@@ -468,6 +475,7 @@ pub struct RedeemStatus {
     pub state: RedeemState,
     pub result: Option<crate::CoreJoinResult>,
     pub failure: Option<String>,
+    pub failure_kind: Option<crate::CoreErrorKind>,
 }
 
 /// The joiner-side sentence when the inviter says the code is spent.
@@ -541,6 +549,9 @@ impl Core {
     /// is off, so the code can be claimed. Blocking (the receiver's start is
     /// bounded); call it off the UI thread.
     pub fn make_join_code(&self, kind: JoinCodeKind, request: JoinCodeRequest) -> Result<JoinCode, CoreError> {
+        if !filament_peerloop::owner_authority::owner_authority(&self.dir).holds_authority_here() {
+            return Err(CoreError::Identity(NO_OWNER.into()));
+        }
         let store = DeviceStore::open(&self.dir);
         let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.dir)?;
         let request = policy_request(kind, &request, self.owner_display_name())?;
@@ -781,7 +792,7 @@ impl Core {
                 }
             }));
             if record.is_cancelled() {
-                record.set(RedeemState::Ended, None);
+                record.set(RedeemState::Ended, None, None);
                 return;
             }
             match outcome {
@@ -790,12 +801,18 @@ impl Core {
                     status.state = RedeemState::Committed;
                     status.result = Some(result);
                     status.failure = None;
+                    status.failure_kind = None;
                     record.notify.notify_all();
                 }
-                Ok(Err(e)) => record.set(RedeemState::Failed, Some(e.to_string())),
+                Ok(Err(CoreError::Cancelled)) => record.set(RedeemState::Ended, None, None),
+                Ok(Err(e)) => {
+                    let kind = e.kind();
+                    record.set(RedeemState::Failed, Some(e.to_string()), Some(kind));
+                }
                 Err(_) => record.set(
                     RedeemState::Failed,
                     Some("redeeming the code could not finish".into()),
+                    Some(crate::CoreErrorKind::Internal),
                 ),
             }
         });
@@ -888,10 +905,7 @@ fn redeem_persist_grant(
     let our_pub = overlay
         .public_key_bytes()
         .map_err(|e| CoreError::Identity(format!("cannot read this device's key: {e}")))?;
-    let has_owner_authority = !matches!(
-        filament_peerloop::owner_authority::owner_authority(dir),
-        filament_peerloop::owner_authority::OwnerAuthority::None | filament_peerloop::owner_authority::OwnerAuthority::Bootstrap
-    );
+    let has_owner_authority = filament_peerloop::owner_authority::owner_authority(dir).holds_authority_here();
     if has_owner_authority {
         return Err(CoreError::Refused(
             "this device already holds a certificate; refusing to overwrite it".into(),
@@ -1083,10 +1097,7 @@ async fn run_redeem(
 
     let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(&dir);
     let local_cert = redeem_expose_cert(&dir, &store);
-    let has_owner_authority = !matches!(
-        filament_peerloop::owner_authority::owner_authority(&dir),
-        filament_peerloop::owner_authority::OwnerAuthority::None | filament_peerloop::owner_authority::OwnerAuthority::Bootstrap
-    );
+    let has_owner_authority = filament_peerloop::owner_authority::owner_authority(&dir).holds_authority_here();
     let certless_at_start = local_cert.is_none()
         || !store.local_device_cert_path().is_file()
         || !has_owner_authority;
@@ -1245,6 +1256,7 @@ async fn run_redeem(
                         .public_key_bytes()
                         .map(|b| hex::encode(b))
                         .unwrap_or_default();
+                    let _ = sio.disconnect().await;
                     return Ok(crate::CoreJoinResult {
                         name: n,
                         owner_name,
@@ -1363,7 +1375,7 @@ async fn run_redeem(
             Ev::PairMatched(v) => {
                 let room = v["room"].as_str().unwrap_or_default().to_string();
                 ceremony_deadline.get_or_insert_with(|| StdInstant::now() + ceremony_budget);
-                record.set(RedeemState::Proving, None);
+                record.set(RedeemState::Proving, None, None);
                 sess.room = Some(room.clone());
                 sess.touch();
                 sess.emit(&sio, "join", json!({ "room": room, "name": display_name, "uid": my_uid })).await;
