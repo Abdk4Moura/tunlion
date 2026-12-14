@@ -86,7 +86,7 @@ fn daemon_is_found_by_executable_and_an_unrelated_pid_is_rejected() {
     // starts without an identity. With nothing paired and no identity, `up`
     // now refuses with exit 9 (it would serve no one), before any pidfile.
     std::fs::write(
-        cfg.join("devices.json"),
+        cfg.join(filament_peerloop::recv::store::DEVICES_FILE),
         format!(r#"[{{"name":"peer","secret":"{}"}}]"#, "ab".repeat(32)),
     )
     .unwrap();

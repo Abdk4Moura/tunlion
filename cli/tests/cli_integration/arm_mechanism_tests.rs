@@ -41,7 +41,7 @@ fn mint_writes_the_armed_store_without_a_daemon() {
 
     // The armed store must hold the key. This is the assertion that used to be
     // "the daemon was reachable over IPC"; now it is "the file was written".
-    let armed = dir.join("armed.json");
+    let armed = dir.join(filament_peerloop::recv::store::ARMED_FILE);
     let raw = std::fs::read_to_string(&armed).expect("armed.json must exist after a mint");
     let v: serde_json::Value = serde_json::from_str(&raw).expect("armed.json must be valid JSON");
     let arr = v.as_array().expect("armed.json must be an array");

@@ -38,7 +38,7 @@ fn store_with_unreachable_peer(dir: &std::path::Path, secret_byte: char) -> Stri
         "[{{\"name\":\"{name}\",\"secret\":\"{}\",\"v\":2}}]",
         secret_byte.to_string().repeat(64)
     );
-    std::fs::write(dir.join("devices.json"), record).expect("seed devices.json");
+    std::fs::write(dir.join(filament_peerloop::recv::store::DEVICES_FILE), record).expect("seed devices.json");
     name.to_string()
 }
 

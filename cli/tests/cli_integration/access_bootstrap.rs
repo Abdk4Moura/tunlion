@@ -40,7 +40,7 @@ fn add_bootstraps_once_without_init_or_name_wizard() {
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(original, std::fs::read(&identity).unwrap(), "add replaced existing identity");
     assert!(!store.0.join("up.pid").exists(), "noninteractive add started a daemon");
-    assert!(!store.0.join("devices.json").exists(), "issuing invitation remembered a device");
+    assert!(!store.0.join(filament_peerloop::recv::store::DEVICES_FILE).exists(), "issuing invitation remembered a device");
     #[cfg(unix)] {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(identity).unwrap().permissions().mode() & 0o777, 0o600);
