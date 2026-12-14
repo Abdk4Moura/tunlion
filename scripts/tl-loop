@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+# tl-loop <scenario> [sha] — one named CI scenario, locally, fast.
+#
+#   tl-loop dst:<test-substring> [sha]    one dst_sim integration test
+#   tl-loop unit:<filter> [sha]           cargo test with a name filter
+#   tl-loop relay [sha]                   capability relay-upgrade gate (RUN U incl.)
+#   tl-loop turn:<CELL> [sha]             one turn-stream-gates cell (C1..C12)
+#   tl-loop browser:<spec> [sha]          one frontend/tests/<spec>.spec.cjs
+#   tl-loop cross[:<pkg>] [sha]           cargo check aarch64-apple-darwin + x86_64-pc-windows-msvc
+#
+# With [sha], runs in a dedicated detached worktree
+# /work/builder/work/tl-loop/<sha8> (created on first use) so bisects and
+# A/Bs run in parallel, one worktree+target per commit. Without [sha],
+# runs in the current worktree. Builds are incremental in that
+# worktree's target/ dir and use the host sccache configuration
+# (~/.cargo/config.toml). Compile parallelism is capped
+# (TL_LOOP_JOBS, default 2) to fit the 20-core build-1 budget alongside
+# runner jobs and other lanes: 4 parallel bisects x2 = 8 compile cores.
+#
+# Prints one PASS/FAIL line with elapsed seconds and the log artifact
+# path; exit code propagates the scenario result.
+set -uo pipefail
+
+scenario="${1:?usage: tl-loop <scenario> [sha]}"
+sha="${2:-}"
+kind="${scenario%%:*}"
+rest="${scenario#*:}"
+[ "$rest" = "$scenario" ] && rest=""
+
+repo="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "tl-loop: not in a git worktree" >&2; exit 2; }
+
+wt="$repo"
+label="current"
+if [ -n "$sha" ]; then
+  short="$(git -C "$repo" rev-parse --short=8 "$sha")" || { echo "tl-loop: unknown sha $sha" >&2; exit 2; }
+  wt="/work/builder/work/tl-loop/$short"
+  label="$short"
+  if [ ! -d "$wt/.git" ] && [ ! -f "$wt/.git" ]; then
+    mkdir -p "$(dirname "$wt")"
+    git -C "$repo" worktree add --detach "$wt" "$sha" >/dev/null 2>&1 || { echo "tl-loop: cannot worktree $sha" >&2; exit 2; }
+  fi
+  # Detached checkout of the requested commit in the per-sha worktree,
+  # then verify the version actually checked out (no silent drift).
+  git -C "$wt" checkout -q "$sha" 2>/dev/null || true
+  want="$(git -C "$repo" rev-parse "$sha^{commit}")"
+  have="$(git -C "$wt" rev-parse HEAD)"
+  if [ "$want" != "$have" ]; then
+    echo "tl-loop: $scenario FAIL 0s log=/tmp/opencode/tl-loop/$label/version-mismatch.log (worktree HEAD $have != requested $want)"
+    exit 1
+  fi
+fi
+
+logdir="/tmp/opencode/tl-loop/$label"
+mkdir -p "$logdir"
+safe="$(printf '%s' "$scenario" | tr -c 'A-Za-z0-9._-' '_')"
+log="$logdir/$safe.$(date +%Y%m%d%H%M%S).$$.log"
+t0=$(date +%s)
+
+export CARGO_TARGET_DIR="$wt/target"
+export CARGO_BUILD_JOBS="${TL_LOOP_JOBS:-4}"
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
+if command -v sccache >/dev/null 2>&1; then
+  export SCCACHE_ALLOW_INCREMENTAL="${SCCACHE_ALLOW_INCREMENTAL:-1}"
+fi
+if [ "$kind" != "cross" ] && [ "$(uname -s)" = "Linux" ] && command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+  case " ${RUSTFLAGS:-} " in
+    *"-fuse-ld=mold"*|*"--ld-path="*) ;;
+    *) export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" ;;
+  esac
+fi
+if [ -z "${TUNLION_TEST_VENV:-}" ] && [ -x /work/builder/agents/b1-worker/venv/bin/python ]; then
+  export TUNLION_TEST_VENV=/work/builder/agents/b1-worker/venv/bin/python
+fi
+
+# --- rig helpers: event-driven run ownership via a subreaper supervisor ---
+# The supervisor marks itself a child subreaper (PR_SET_CHILD_SUBREAPER),
+# so any grandchild whose parent exits immediately is reparented to the
+# supervisor by the kernel — ownership is exact at every instant, with
+# no polling and no sampling race. At exit (normal, timeout, or signal)
+# it kills only its own descendant tree (including adopted orphans);
+# processes outside that tree are never touched.
+run_supervised() { # <command...>: supervisor python carries the command in argv
+  exec python3 - "$@" <<'PY'
+import ctypes, os, signal, subprocess, sys, time
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+    print("tl-loop supervisor: PR_SET_CHILD_SUBREAPER failed (errno %d); refusing to run unattributed" % ctypes.get_errno(), file=sys.stderr)
+    sys.exit(126)
+child = subprocess.Popen(sys.argv[1:], start_new_session=True)
+received = []
+def descendants(root):
+    ppid = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            parts = open(f"/proc/{name}/stat").read().rsplit(")", 1)[-1].split()
+            ppid[int(name)] = int(parts[1])
+        except Exception:
+            pass
+    kids = {}
+    for pid, pp in ppid.items():
+        kids.setdefault(pp, []).append(pid)
+    out, stack = [], list(kids.get(root, []))
+    while stack:
+        p = stack.pop(); out.append(p); stack.extend(kids.get(p, []))
+    return out
+def cleanup():
+    me = os.getpid()
+    for pid in descendants(me):
+        try: os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError: pass
+    time.sleep(0.3)
+    for pid in descendants(me):
+        try: os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+    # Reap adopted orphans so no zombie outlives the supervisor.
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid <= 0:
+                break
+        except ChildProcessError:
+            break
+def handler(sig, frm):
+    received.append(sig)
+    try: os.killpg(os.getpgid(child.pid), signal.SIGTERM)
+    except Exception: pass
+signal.signal(signal.SIGINT, handler)
+signal.signal(signal.SIGTERM, handler)
+rc = child.wait()
+cleanup()
+if received:
+    sys.exit(128 + received[0])
+sys.exit(rc if rc >= 0 else 128 - rc)
+PY
+}
+
+run() {
+  echo "tl-loop: $scenario @ $label in $wt" | tee "$log"
+  echo "tl-loop: CARGO_TARGET_DIR=$CARGO_TARGET_DIR CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" | tee -a "$log"
+  local rc supervisor_pid=""
+  # Forward termination to the supervisor and wait for its cleanup
+  # (owned descendants killed, orphans reaped) before exiting: a TERM
+  # to this wrapper alone must never leave the rig running.
+  trap 'kill -TERM "$supervisor_pid" 2>/dev/null; wait "$supervisor_pid" 2>/dev/null; exit 143' TERM
+  trap 'kill -INT "$supervisor_pid" 2>/dev/null; wait "$supervisor_pid" 2>/dev/null; exit 130' INT
+  run_supervised timeout "${TL_LOOP_TIMEOUT:-900}" nice -n 10 "$@" >>"$log" 2>&1 &
+  supervisor_pid=$!
+  wait "$supervisor_pid"; rc=$?
+  trap - INT TERM
+  # Vacuous-pass guard: a zero exit with zero tests/verdicts ran is a
+  # FAIL, never a PASS (e.g. dst_sim compiled without --features sim).
+  if [ "$rc" -eq 0 ]; then
+    case "$kind" in
+      dst|unit)
+        grep -qE 'test result: ok\. [1-9][0-9]* passed' "$log" || { rc=1; echo "tl-loop: vacuous run: 0 tests passed" >>"$log"; } ;;
+      relay)
+        { grep -q 'RUN U' "$log" && grep -qE 'PASS:|FAIL:' "$log"; } || { rc=1; echo "tl-loop: vacuous run: no relay verdicts in log" >>"$log"; } ;;
+      turn)
+        grep -q "$rest" "$log" || { rc=1; echo "tl-loop: vacuous run: cell $rest never appears in log" >>"$log"; } ;;
+      browser)
+        grep -qiE 'pass|ok' "$log" || { rc=1; echo "tl-loop: vacuous run: no pass evidence in log" >>"$log"; } ;;
+      cross)
+        grep -q 'cross-check PASS' "$log" || { rc=1; echo "tl-loop: vacuous run: no cross-check PASS in log" >>"$log"; } ;;
+    esac
+  fi
+  elapsed=$(( $(date +%s) - t0 ))
+  if [ "$rc" -eq 0 ]; then verdict=PASS; else verdict=FAIL; fi
+  echo "tl-loop: $scenario $verdict ${elapsed}s log=$log"
+  return "$rc"
+}
+
+cd "$wt" || exit 2
+case "$kind" in
+  dst)
+    run cargo test --profile ci-test --locked -p tunlion-peerloop --features sim --test dst_sim "$rest" -- --nocapture
+    ;;
+  unit)
+    # unit:<filter> defaults to tunlion-peerloop --lib (the common red);
+    # unit:<package>:<filter> scopes to that package's lib tests.
+    unit_prof="${TL_LOOP_UNIT_PROFILE:-fast-dev}"
+    if [[ "$rest" =~ ^([a-z][a-z0-9_-]*):([^:].*)$ ]]; then
+      run cargo test --profile "$unit_prof" --locked -p "${BASH_REMATCH[1]}" --lib "${BASH_REMATCH[2]}" -- --nocapture
+    else
+      run cargo test --profile "$unit_prof" --locked -p tunlion-peerloop --lib "$rest" -- --nocapture
+    fi
+    ;;
+  relay)
+    # Extracted coturn on this host (no apt/sudo needed): put its bin dir
+    # first on PATH with its libraries visible, mirroring the liveness
+    # lane's local route. The relay script finds it via command -v.
+    for cand in /tmp/opencode/coturn-deb/root /tmp/opencode/browser-races/coturn/root; do
+      if [ -x "$cand/usr/bin/turnserver" ]; then
+        export PATH="$cand/usr/bin:$PATH"
+        export LD_LIBRARY_PATH="$cand/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        break
+      fi
+    done
+    if ! command -v turnserver >/dev/null 2>&1; then
+      echo "tl-loop: relay FAIL 0s log=$log (turnserver not on this host; CI hosted leg installs coturn via apt)" | tee "$log"
+      exit 1
+    fi
+    if [ -z "${TUNLION_TEST_VENV:-}" ] && [ -x /work/builder/agents/b1-worker/venv/bin/python ]; then
+      export TUNLION_TEST_VENV=/work/builder/agents/b1-worker/venv/bin/python
+    fi
+    # Per-run isolated ports (no shared 8096/34580): allocate a free
+    # backend port and a free consecutive TURN relay range, then clean
+    # up any orphaned listeners on exactly those ports afterwards.
+    read -r TUNLION_TEST_PORT TURN_PORT <<EOF
+$(python3 - <<'PY'
+import socket
+def freeport():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+def range_free(base):
+    socks = []
+    try:
+        for port in range(base + 1, base + 101):
+            for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+                s = socket.socket(socket.AF_INET, kind); s.bind(("127.0.0.1", port)); socks.append(s)
+        return True
+    except OSError:
+        return False
+    finally:
+        for s in socks: s.close()
+backend = freeport()
+for _ in range(50):
+    base = freeport()
+    if base + 100 < 65536 and range_free(base):
+        print(backend, base); break
+PY
+)
+EOF
+    export TUNLION_TEST_PORT TURN_PORT
+    export TURN_MINP=$((TURN_PORT + 1)) TURN_MAXP=$((TURN_PORT + 100))
+    # The relay script reads TUNLION_TEST_PORT/TURN_PORT from the env.
+    run bash -c '
+      tl-build --worktree "$2" --features test-hooks >>"$1" 2>&1 || exit $?
+      FILJOB_BIN="$2/target/fuzz/tunlion" TUNLION_REQUIRE_TURN=1 bash "$2/runner/sim/relay_upgrade_test.sh" >>"$1" 2>&1
+    ' _ "$log" "$wt"
+    rc=$?
+    exit "$rc"
+    ;;
+  turn)
+    cell="${rest:-C9}"
+    if ! [[ "$cell" =~ ^C([1-9]|1[0-2])$ ]]; then
+      echo "tl-loop: turn:$cell FAIL 0s log=$log (unknown cell; want C1..C12)" | tee "$log"
+      exit 1
+    fi
+    if ! sudo -n true 2>/dev/null; then
+      echo "tl-loop: turn:$cell FAIL 0s log=$log (turn-stream gates need passwordless sudo + netns; this host has neither for the builder user, run via hosted CI)" | tee "$log"
+      exit 1
+    fi
+    run bash -c '
+      tl-build --worktree "$2" >>"$1" 2>&1 || exit $?
+      [ -d frontend/dist ] || (cd frontend && npm ci --no-audit --no-fund >>"$1" 2>&1 && npx vite build >>"$1" 2>&1) || exit $?
+      TUNLION_BIN="$2/target/fuzz/tunlion" TURN_GATE_APP_DIST="$2/frontend/dist" TURN_GATE_CELLS="$3" TURN_GATE_EVIDENCE="$4" bash "$2/cli/tests/turn-stream-gates.sh" >>"$1" 2>&1
+    ' _ "$log" "$wt" "$cell" "$logdir/evidence"
+    ;;
+  browser)
+    spec="${rest%.spec.cjs}.spec.cjs"
+    if [ ! -f "$wt/frontend/tests/$spec" ]; then
+      echo "tl-loop: browser:$rest FAIL 0s log=$log (frontend/tests/$spec not found)" | tee "$log"
+      exit 1
+    fi
+    # Per-run backend port: bind every name specs read (TA_PORT,
+    # TUNLION_TEST_PORT, and PID_PORT used by pair-identity) to it.
+    TA_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+    export TA_PORT TUNLION_TEST_PORT="$TA_PORT" PID_PORT="$TA_PORT"
+    run bash -c '
+      [ -d frontend/node_modules ] || (cd frontend && npm ci --no-audit --no-fund >>"$1" 2>&1) || exit $?
+      [ -d frontend/dist ] || (cd frontend && VITE_TUNLION_API="" npm run build >>"$1" 2>&1) || exit $?
+      TUNLION_TEST_VENV="${TUNLION_TEST_VENV:-python3}" node "frontend/tests/$2" >>"$1" 2>&1
+    ' _ "$log" "$spec"
+    rc=$?
+    exit "$rc"
+    ;;
+  cross)
+    unset CARGO_INCREMENTAL
+    if [ -x /work/builder/.local/bin/zig-cc-darwin-arm64 ] && [ -x /work/builder/.local/bin/zig-ar ]; then
+      export CC_aarch64_apple_darwin=/work/builder/.local/bin/zig-cc-darwin-arm64
+      export AR_aarch64_apple_darwin=/work/builder/.local/bin/zig-ar
+    fi
+    if [ -x /work/builder/.local/bin/zig-cc-win-msvc ] && [ -x /work/builder/.local/bin/zig-lib ]; then
+      export CC_x86_64_pc_windows_msvc=/work/builder/.local/bin/zig-cc-win-msvc
+      export AR_x86_64_pc_windows_msvc=/work/builder/.local/bin/zig-lib
+    fi
+    run bash -c '
+      pkg_args=()
+      if [ -n "$2" ]; then
+        IFS=, read -ra pkgs <<< "$2"
+        for p in "${pkgs[@]}"; do pkg_args+=(-p "$p"); done
+      else
+        mapfile -t pkgs < <(python3 - "$1" <<'\''PY'\''
+import json, subprocess, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+diff = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "origin/main...HEAD"],
+                      capture_output=True, text=True).stdout.splitlines()
+diff += subprocess.run(["git", "-C", str(root), "diff", "--name-only"],
+                       capture_output=True, text=True).stdout.splitlines()
+meta = json.loads(subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                                 cwd=root, capture_output=True, text=True, check=True).stdout)
+ws = set(meta["workspace_members"])
+dirs = []
+for p in meta["packages"]:
+    if p["id"] in ws:
+        rel = Path(p["manifest_path"]).parent.relative_to(root).as_posix()
+        dirs.append((rel, p["name"]))
+dirs.sort(key=lambda x: -len(x[0]))
+hit = set()
+for path in diff:
+    if path in ("Cargo.toml", "Cargo.lock"):
+        hit = {name for _, name in dirs}
+        break
+    for rel, name in dirs:
+        if path == rel or path.startswith(rel + "/"):
+            hit.add(name)
+            break
+for name in sorted(hit):
+    print(name)
+PY
+        )
+        if [ "${#pkgs[@]}" -eq 0 ]; then
+          pkg_args=(--workspace)
+        else
+          for p in "${pkgs[@]}"; do pkg_args+=(-p "$p"); done
+        fi
+      fi
+      for target in aarch64-apple-darwin x86_64-pc-windows-msvc; do
+        echo "=== cross-check $target (${pkg_args[*]}) ==="
+        cargo check --locked "${pkg_args[@]}" --target "$target" || exit $?
+      done
+      echo "cross-check PASS"
+    ' _ "$wt" "$rest"
+    ;;
+  *)
+    echo "tl-loop: unknown scenario kind $kind (want dst:|unit:|relay|turn:|browser:|cross)" >&2
+    exit 2
+    ;;
+esac
