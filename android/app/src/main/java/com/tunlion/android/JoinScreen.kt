@@ -68,7 +68,12 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
     /** Whether this phone is reachable now: the owner's approval reaches it only then. */
     available: Boolean = true, onMakeAvailable: () -> Unit = {},
     /** Capture tests start the field with text and a choice; the app never does. */
-    initialText: String = "", initialJoinAs: JoinAs? = null) {
+    initialText: String = "", initialJoinAs: JoinAs? = null,
+    /**
+     * Connect: the same field under Connect's title, and, while the field is empty, Connect's
+     * other way (show a code for another device) in place of the file row. Takes the file picker.
+     */
+    connectTail: (@Composable (pickFile: () -> Unit) -> Unit)? = null) {
     val tl = LocalTl.current
     if (waitingForApproval) { WaitingForApproval(approval, available, busy, onMakeAvailable, onWaitingDone); return }
     val context = LocalContext.current
@@ -110,8 +115,12 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
     LaunchedEffect(whole) { if (whole) tick(view, strong = true) }
 
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
-        Text(JoinStrings.TITLE, style = TlType.display, color = tl.ink, modifier = Modifier.semantics { heading() })
-        Text(JoinStrings.SUB, style = TlType.body, color = tl.sub)
+        if (connectTail != null) {
+            Text(ConnectStrings.TITLE, style = TlType.display, color = tl.ink, modifier = Modifier.semantics { heading() })
+        } else {
+            Text(JoinStrings.TITLE, style = TlType.display, color = tl.ink, modifier = Modifier.semantics { heading() })
+            Text(JoinStrings.SUB, style = TlType.body, color = tl.sub)
+        }
     }
 
     val hint: Hint = when {
@@ -174,23 +183,26 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
     when {
         invitation != null && invitationsSupported -> InvitationReview(core, invitation, deviceName, busy, onJoin = onJoinInvitation)
         invitation != null -> unsupportedReason?.let { Details(it) }
-        input is JoinEntry.Input.JoinKey -> {
+        input is JoinEntry.Input.JoinKey && core.canJoinWithKey -> {
             if (choosing) JoinAsChoice(joinAs, enabled = !busy) { joinAs = it }
             NameField(name, { name = it }, enabled = !busy)
-            PrimaryButton(JoinStrings.JOIN_KEY, busy, enabled = core.canJoinWithKey && (!choosing || joinAs != null)) { joinKey(input.token) }
+            PrimaryButton(JoinStrings.JOIN_KEY, busy, enabled = !choosing || joinAs != null) { joinKey(input.token) }
         }
-        input is JoinEntry.Input.PairingCode -> {
+        input is JoinEntry.Input.PairingCode && codeSupported -> {
             if (choosing) JoinAsChoice(joinAs, enabled = !busy) { joinAs = it }
             NameField(name, { name = it }, enabled = !busy)
             PrimaryButton(JoinStrings.JOIN_CODE, busy, enabled = submitCode != null && (!choosing || joinAs != null), onClick = ::joinCode)
         }
+        // What the field holds can't join here (its hint says why): nothing more to offer, no dead button.
+        input is JoinEntry.Input.JoinKey || input is JoinEntry.Input.PairingCode -> Unit
+        connectTail != null -> connectTail { picker.launch(arrayOf("*/*")) }
         else -> {
-            PrimaryButton(JoinStrings.JOIN_CODE, busy, enabled = false) { }
-            OrRule()
-            Column(Modifier.fillMaxWidth().panel()) {
-                IntentRow(Icons.Outlined.FileOpen, JoinStrings.FILE,
-                    if (invitationsSupported) JoinStrings.FILE_SUB else JoinStrings.INVITATION_OFF,
-                    enabled = invitationsSupported && !busy) { picker.launch(arrayOf("*/*")) }
+            // Only a way that works in this build is shown.
+            if (invitationsSupported) {
+                OrRule()
+                Column(Modifier.fillMaxWidth().panel()) {
+                    IntentRow(Icons.Outlined.FileOpen, JoinStrings.FILE, JoinStrings.FILE_SUB, enabled = !busy) { picker.launch(arrayOf("*/*")) }
+                }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(horizontal = 4.dp)) {
                 Icon(Icons.Outlined.QrCode2, null, Modifier.size(18.dp).padding(top = 1.dp), tint = tl.sub)
@@ -264,8 +276,10 @@ internal fun CodeField(text: String, onValue: (String) -> Unit, held: String?, h
                 }
                 Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                     when {
-                        held != null || text.isNotEmpty() -> IconButton(onClick = onClear, enabled = enabled) {
-                            Icon(Icons.Outlined.Close, JoinStrings.CLEAR, tint = tl.sub)
+                        held != null || text.isNotEmpty() -> Box(Modifier.size(44.dp).clip(Radii.control)
+                            .clickable(enabled = enabled, role = androidx.compose.ui.semantics.Role.Button, onClick = onClear)
+                            .semantics { contentDescription = JoinStrings.CLEAR }, contentAlignment = Alignment.Center) {
+                            Icon(Icons.Outlined.Close, null, tint = tl.sub)
                         }
                     }
                 }
@@ -301,8 +315,16 @@ private fun indication() = androidx.compose.foundation.LocalIndication.current
 @Composable
 private fun CodePieces(text: String, focused: Boolean) {
     val tl = LocalTl.current
-    val ghost = text.isEmpty()
-    val pieces = if (ghost) JoinEntry.pieces(JoinEntry.EXAMPLE) else JoinEntry.pieces(text)
+    // Empty: plain words, never a drawn example (a ghosted code reads as already filled in).
+    if (text.isEmpty()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (focused) Caret(true, Modifier.padding(end = 4.dp))
+            Text(ConnectStrings.FIELD_LABEL, style = TlType.body.copy(fontSize = 17.sp), color = tl.sub)
+        }
+        return
+    }
+    val ghost = false
+    val pieces = JoinEntry.pieces(text)
     // After two words and a dash, the number is next: four empty slots say so.
     val words = pieces.count { !it.number && it.text.isNotEmpty() }
     val expectNumber = !ghost && text.endsWith("-") && words >= 2
@@ -406,13 +428,16 @@ internal fun HintLine(hint: Hint) {
 @Composable
 private fun QuietButton(text: String, enabled: Boolean, onClick: () -> Unit) {
     val tl = LocalTl.current
-    OutlinedButton(onClick = onClick, enabled = enabled, shape = Radii.control, border = BorderStroke(1.dp, tl.rule),
-        modifier = Modifier.heightIn(min = 48.dp)) { Text(text, color = tl.ink) }
+    Box(Modifier.heightIn(min = 48.dp).clip(Radii.control).border(1.dp, tl.rule, Radii.control)
+        .clickable(enabled = enabled, role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
+        .padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+        Text(text, style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = if (enabled) tl.ink else tl.sub)
+    }
 }
 
 /** "or", between two hairlines: the field above, the other ways in below. */
 @Composable
-private fun OrRule() {
+internal fun OrRule() {
     val tl = LocalTl.current
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         HorizontalDivider(Modifier.weight(1f), color = tl.rule)
@@ -481,14 +506,14 @@ internal fun JoinAsChoice(selected: JoinAs?, enabled: Boolean, locked: Boolean =
         Text(if (locked) JoinStrings.SET_BY_INVITATION else JoinStrings.JOIN_AS, style = TlType.small, color = tl.sub,
             modifier = Modifier.padding(start = 4.dp))
         Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            JoinAsCard(JoinStrings.AS_MINE, JoinStrings.AS_MINE_SUB, selected == JoinAs.OWN_DEVICE, enabled, locked) { onSelect(JoinAs.OWN_DEVICE) }
-            JoinAsCard(JoinStrings.AS_TEMP, JoinStrings.AS_TEMP_SUB, selected == JoinAs.TEMPORARY, enabled, locked) { onSelect(JoinAs.TEMPORARY) }
+            JoinAsCard(Icons.Outlined.Devices, JoinStrings.AS_MINE, JoinStrings.AS_MINE_SUB, selected == JoinAs.OWN_DEVICE, enabled, locked) { onSelect(JoinAs.OWN_DEVICE) }
+            JoinAsCard(Icons.Outlined.Schedule, JoinStrings.AS_TEMP, JoinStrings.AS_TEMP_SUB, selected == JoinAs.TEMPORARY, enabled, locked) { onSelect(JoinAs.TEMPORARY) }
         }
     }
 }
 
 @Composable
-private fun JoinAsCard(title: String, sub: String, on: Boolean, enabled: Boolean, locked: Boolean, onClick: () -> Unit) {
+private fun JoinAsCard(icon: ImageVector, title: String, sub: String, on: Boolean, enabled: Boolean, locked: Boolean, onClick: () -> Unit) {
     val tl = LocalTl.current
     val view = LocalView.current
     val border by animateColorAsState(if (on) tl.ink else tl.rule, tween(160), label = "as-border")
@@ -502,15 +527,20 @@ private fun JoinAsCard(title: String, sub: String, on: Boolean, enabled: Boolean
         .heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp)
         .alpha(if (locked && !on) 0.45f else 1f),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        // The radio mark: a ring, and an ink dot that springs in when chosen.
-        Box(Modifier.size(20.dp).border(1.5.dp, if (on) tl.ink else tl.sub, androidx.compose.foundation.shape.CircleShape),
+        // The intent row's face: a soft tile with the kind's icon, filled ink when chosen.
+        Box(Modifier.size(40.dp).clip(Radii.control).background(if (on) tl.ink else tl.soft, Radii.control),
             contentAlignment = Alignment.Center) {
-            Box(Modifier.size(10.dp).graphicsLayer { scaleX = dot; scaleY = dot }
-                .background(tl.ink, androidx.compose.foundation.shape.CircleShape))
+            Icon(icon, null, tint = if (on) tl.inv else tl.ink, modifier = Modifier.size(21.dp))
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = tl.ink)
             Text(sub, style = TlType.small, color = tl.sub)
+        }
+        // The chosen mark at the right: a ring, and an ink dot that springs in when chosen.
+        Box(Modifier.size(20.dp).border(1.5.dp, if (on) tl.ink else tl.sub, androidx.compose.foundation.shape.CircleShape),
+            contentAlignment = Alignment.Center) {
+            Box(Modifier.size(10.dp).graphicsLayer { scaleX = dot; scaleY = dot }
+                .background(tl.ink, androidx.compose.foundation.shape.CircleShape))
         }
     }
 }

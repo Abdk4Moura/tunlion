@@ -8,7 +8,8 @@
 //! Tests that read the process-global config dir hold `lock_test_config` for
 //! their whole body, like every other such test in this crate.
 
-use crate::identity::{self, DeviceCert, UserKey};
+use crate::identity::{self, DeviceCert};
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,12 +55,12 @@ fn rand32() -> [u8; 32] {
     b
 }
 
-fn user() -> UserKey {
-    UserKey::from_seed(&rand32()).unwrap()
+fn user() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&rand32()).unwrap()
 }
 
-fn cert(u: &UserKey, device: [u8; 32]) -> DeviceCert {
-    DeviceCert::certify(u, device, identity::now_secs(), identity::CERT_TTL_SECS).unwrap()
+fn cert(u: &Ed25519KeyPair, device: [u8; 32]) -> DeviceCert {
+    DeviceCert::certify_with(u, device, identity::now_secs(), identity::CERT_TTL_SECS).unwrap()
 }
 
 // ---------------------------------------------------------------------------

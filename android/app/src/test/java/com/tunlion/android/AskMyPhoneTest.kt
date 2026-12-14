@@ -176,7 +176,7 @@ private object NoCore : TunlionCore {
     override fun discardIdentity() = no()
     override suspend fun start() = no()
     override suspend fun stop() = no()
-    override suspend fun joinCode(code: String, remember: Boolean) = no()
+    override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = no()
     override suspend fun receiveCode(code: String) = no()
     override suspend fun previewInvitation(bytes: ByteArray) = no()
     override suspend fun joinInvitation(bytes: ByteArray, name: String) = no()

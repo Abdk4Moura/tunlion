@@ -469,6 +469,42 @@ impl CoreSession {
         self.inner.end_join_code(&id)
     }
 
+    /// Begin redeeming a spoken or linked join code. `name` is the name
+    /// the person chose for this device at join time: it is the proposed
+    /// name the inviter files this device under. Returns the redeem id
+    /// to poll with `redeem_status` / `wait_redeem` until it commits or
+    /// fails typed. Blocking only to start; call it off the UI thread.
+    pub fn redeem_join_code(
+        &self,
+        code: String,
+        join_as: crate::CoreJoinAs,
+        timeout: Option<u64>,
+        name: Option<String>,
+    ) -> Result<String, CoreError> {
+        self.inner
+            .redeem_join_code_over(&code, join_as, timeout, None, name, None, None)
+    }
+
+    /// Where a redemption stands. Reads only.
+    pub fn redeem_status(&self, id: String) -> Result<crate::RedeemStatus, CoreError> {
+        self.inner.redeem_status(&id)
+    }
+
+    /// Block until the redemption's state changes or the timeout passes,
+    /// then report it. On timeout the current status is returned.
+    pub fn wait_redeem(
+        &self,
+        id: String,
+        timeout_secs: u64,
+    ) -> Result<crate::RedeemStatus, CoreError> {
+        self.inner.wait_redeem(&id, timeout_secs)
+    }
+
+    /// Abort a redemption before it commits.
+    pub fn end_redeem(&self, id: String) -> Result<crate::RedeemStatus, CoreError> {
+        self.inner.end_redeem(&id)
+    }
+
     /// Check typed or scanned recovery words in full (count, word list,
     /// checksum) without restoring. Writes nothing.
     pub fn check_recovery_phrase(&self, words: String) -> crate::RecoveryPhraseCheck {

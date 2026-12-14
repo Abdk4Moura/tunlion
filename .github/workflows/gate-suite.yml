@@ -217,10 +217,16 @@ on:
   # test.yml so the two do not queue their heavy jobs together).
   schedule:
     - cron: "47 */2 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      hosted_baseline:
+        description: "Dispatch only: run moved jobs on GitHub-hosted ubuntu-latest for timing at the same head"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
-  group: gate-suite-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
+  group: gate-suite-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:

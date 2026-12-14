@@ -36,10 +36,23 @@
         </provider>
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Join links: every QR encodes https://tunlion.net/j#<code> (code in
+                 the fragment, never sent to a server). The phone camera opens
+                 this activity; the code feeds the same join path as typed words. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="tunlion.net"
+                    android:pathPrefix="/j" />
             </intent-filter>
         </activity>
     </application>

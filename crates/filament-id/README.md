@@ -10,9 +10,7 @@ This is the identity layer of
 
 ## What's inside
 
-- **`UserKey`** — the root of your identity. `generate` / load via a `KeyStore`
-  (you provide the platform key storage; the crate is storage-agnostic).
-- **`DeviceCert`** — a user-key-signed statement binding a device public key (and
+- **`DeviceCert`** — an owner-signed statement binding a device public key (and
   its capabilities and expiry) to your user identity, with an injective canonical
   encoding and offline `verify`.
 - **Possession proofs** — the message construction a device signs to prove it

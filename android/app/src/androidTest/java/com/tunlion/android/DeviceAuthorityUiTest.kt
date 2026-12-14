@@ -41,14 +41,13 @@ class DeviceAuthorityUiTest {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true))
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Connect a device or share access").performClick()
-        compose.onNodeWithText("I have a code or an invitation").performScrollTo().performClick()
         compose.onNodeWithText(JoinStrings.EMPTY_HINT).assertExists()
-        compose.onNodeWithText(JoinStrings.FILE).performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText(JoinStrings.INVITATION_OFF).performScrollTo().assertExists()
-        compose.onNodeWithText(JoinStrings.JOIN_CODE).performScrollTo().assertIsNotEnabled()
+        // A way that can't work in this build is not shown at all.
+        compose.onNodeWithText(ConnectStrings.MORE).performScrollTo().performClick()
+        compose.onNodeWithText(JoinStrings.FILE).assertDoesNotExist()
         compose.onNodeWithTag("join-field").performTextInput("Brave Otter 3141")
         compose.onNodeWithText(JoinTextStrings.CODE_NOT_YET).assertExists()
-        compose.onNodeWithText(JoinStrings.JOIN_CODE).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText(JoinStrings.JOIN_CODE).assertDoesNotExist()
         // A pasted invitation is recognised, and this build says it can't open it.
         compose.onNodeWithTag("join-field").performTextClearance()
         compose.onNodeWithTag("join-field").performTextInput("filament-invite:v2:opaque")
@@ -60,8 +59,7 @@ class DeviceAuthorityUiTest {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, enrollmentSupported = true))
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Connect a device or share access").performClick()
-        compose.onNodeWithText("I have a code or an invitation").performScrollTo().performClick()
-        compose.onNodeWithText(JoinStrings.JOIN_CODE).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText(ConnectStrings.MORE).performScrollTo().performClick()
         compose.onNodeWithText(JoinStrings.FILE).performScrollTo().assertIsEnabled()
         // No bytes have been previewed, so nothing can be joined.
         compose.onNodeWithText(JoinStrings.JOIN).assertDoesNotExist()
@@ -91,7 +89,6 @@ class DeviceAuthorityUiTest {
         open(core)
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Connect a device or share access").performClick()
-        compose.onNodeWithText("I have a code or an invitation").performScrollTo().performClick()
         compose.onNodeWithTag("join-field").performTextInput(key)
         compose.onNodeWithText(JoinStrings.KEY_READY).assertExists()
         // The key is never drawn, only what it is and its length.
@@ -107,7 +104,6 @@ class DeviceAuthorityUiTest {
         open(core)
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Connect a device or share access").performClick()
-        compose.onNodeWithText("I have a code or an invitation").performScrollTo().performClick()
         compose.onNodeWithTag("join-field").performTextInput("tlk_fG94cPF6QuesCJLeFYz1ghNdA2NFxhkM")
         // The choice is offered, nothing preselected: Join waits for it.
         compose.onNodeWithText(JoinStrings.JOIN_KEY).performScrollTo().assertIsNotEnabled()
@@ -208,10 +204,82 @@ class DeviceAuthorityUiTest {
             "Stored facts only, not remote acknowledgment.", false, false,
             relationship = CoreRelationship.PAIRED)
         open(CoreStatus(identityLoaded = true, fingerprint = null, engineLinked = true, devices = listOf(peer)))
-        compose.onNodeWithText("This phone joined through another device. It holds no owner key.").assertExists()
+        compose.onNodeWithText(RoleStrings.JOINED_NO_KEY).assertExists()
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Change settings").performClick()
-        compose.onNodeWithText("Joined; no owner key on this phone").assertExists()
+        compose.onNodeWithText(RoleStrings.SETTING_JOINED).assertExists()
+    }
+
+    // The owner's Pixel: joined through another device, with its chip key registered as an owner key.
+    @Test fun joinedPhoneWithAChipOwnerKeySaysItHoldsOne() {
+        open(OwnerKeyCore(joinedStatus(), CoreOwnerKeyState.READY))
+        compose.waitUntil(5_000) { compose.onAllNodesWithText(RoleStrings.JOINED_KEY).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText(RoleStrings.JOINED_NO_KEY).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Actions").performClick()
+        compose.onNodeWithText("Connect a device or share access").performClick()
+        // No dead button: one row says this phone approves, and where codes are made.
+        compose.onNodeWithText(ConnectStrings.SHOW).assertDoesNotExist()
+        compose.onNodeWithText(ConnectStrings.APPROVE_TITLE).performScrollTo().assertExists()
+        compose.onNodeWithText(ConnectStrings.WHY_APPROVE).performScrollTo().assertExists()
+    }
+
+    @Test fun joinedPhoneWithoutAnOwnerKeyOffersToSetOneUp() {
+        open(OwnerKeyCore(joinedStatus(), CoreOwnerKeyState.NOT_SET_UP))
+        compose.waitUntil(5_000) { compose.onAllNodesWithText(RoleStrings.JOINED_NO_KEY).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Actions").performClick()
+        compose.onNodeWithText("Connect a device or share access").performClick()
+        compose.onNodeWithText(ConnectStrings.SHOW).assertDoesNotExist()
+        compose.onNodeWithText(ConnectStrings.WHY_JOINED).performScrollTo().assertExists()
+        compose.onNodeWithText(ConnectStrings.SET_UP_KEY).performScrollTo().assertExists()
+    }
+
+    @Test fun anOwnerPhoneWithCodesShowsTheWholeQuestion() {
+        open(OwnerKeyCore(deviceStatus(), CoreOwnerKeyState.NOT_SET_UP, invite = true))
+        compose.onNodeWithContentDescription("Actions").performClick()
+        compose.onNodeWithText("Connect a device or share access").performClick()
+        compose.onNodeWithTag("why-no-code").assertDoesNotExist()
+        compose.onNodeWithText(ConnectStrings.SHOW).performScrollTo().assertIsEnabled().performClick()
+        compose.onNodeWithText(ConnectStrings.WHOSE).assertExists()
+        compose.onNodeWithText(ConnectStrings.THEIRS).performClick()
+        compose.onNodeWithText(ConnectStrings.UNTIL).assertExists()
+    }
+
+    /** Every way in to join this phone lands on the one field, never anything older. */
+    @Test fun everyJoinEntryPointLandsOnTheOneField() {
+        fun landed() {
+            compose.onNodeWithTag("join-field").assertExists()
+            compose.onNodeWithText("A code", substring = false).assertDoesNotExist()
+            compose.onNodeWithText("For your reference only", substring = true).assertDoesNotExist()
+        }
+        // First run.
+        val fresh = OwnerKeyCore(CoreStatus(statusLoaded = true), CoreOwnerKeyState.NO_MESH)
+        compose.setContent { TunlionTheme { TunlionApp(fresh, false, {}, {}, {}) } }
+        compose.onNodeWithText(OnboardingStrings.JOIN).performScrollTo().performClick()
+        landed()
+        // First run, then Set up, then "I already have a code".
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithText(OnboardingStrings.SETUP).performScrollTo().performClick()
+        compose.onNodeWithText(OnboardingStrings.HAVE_CODE).performScrollTo().performClick()
+        landed()
+    }
+
+    @Test fun joinedPhoneMenuEntriesLandOnTheOneField() {
+        open(OwnerKeyCore(joinedStatus(), CoreOwnerKeyState.READY))
+        compose.onNodeWithContentDescription("Actions").performClick()
+        compose.onNodeWithText("I have a code or an invitation").performClick()
+        compose.onNodeWithTag("join-field").assertExists()
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithContentDescription("Actions").performClick()
+        compose.onNodeWithText("Connect a device or share access").performClick()
+        compose.onNodeWithTag("join-field").assertExists()
+    }
+
+    @Test fun anOpenedInvitationFileLandsOnTheOneField() {
+        val core = InvitationCore(InvitationPreviewResult.Previewed(preview(expired = false)))
+        compose.setContent { TunlionTheme { TunlionApp(core, false, {}, {}, {}, openedInvitation = "filament-invite:v2:x".toByteArray()) } }
+        compose.onNodeWithText(OnboardingStrings.JOIN).performScrollTo().performClick()
+        compose.onNodeWithTag("join-field").assertExists()
+        compose.onNodeWithTag("invitation-preview").assertExists()
     }
 
     @Test fun unknownRemotePermissionDoesNotBecomeSendAuthority() {
@@ -229,11 +297,34 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithTag("policy-SEND").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Send files to this device").assertExists()
         compose.onNodeWithText("Send a file").assertDoesNotExist()
-        compose.onNodeWithText("Availability unknown").assertExists()
+        compose.onNodeWithText("Not reached yet").assertExists()
         compose.onNodeWithText("Try sending a file").performScrollTo().performClick()
         compose.onNodeWithText("Try sending to Stored laptop").assertExists()
         compose.onNodeWithText("Remote permission is unknown, not granted. The receiver will decide whether to accept this attempt.").assertExists()
         compose.onNodeWithText("Try sending files").performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test fun detailsNeverShowTheFullDeviceKey() {
+        // A fake key shaped like a real one (64 hex chars), never a real secret:
+        // the device page must not put it in front of a person, folded or not.
+        val key = "ab".repeat(32)
+        val peer = CoreDevice("peer-key", "Stored laptop", null, null,
+            "Stored facts only, not remote acknowledgment.", false, false,
+            relationship = CoreRelationship.PAIRED,
+            actions = listOf(
+                CoreAction(CoreActionKind.SEND, CoreAccessState.UNKNOWN, "Remote receiver authorization is not observed")))
+        val policy = CoreDevicePolicy(
+            name = peer.name, deviceKey = key, relationship = CoreRelationship.PAIRED,
+            expires = null, revoked = false,
+            enrollment = CoreEnrollment(CoreEnrollmentKind.PAIRED, emptyList(), null),
+            delivery = CoreDelivery(CoreDeliveryKind.NOT_TRACKED, null),
+            actions = listOf(CoreActionPolicy(CoreActionKind.SEND, CoreAccessState.UNKNOWN,
+                CorePolicySource.RECORD, "Remote receiver authorization is not observed")),
+        )
+        open(DeviceCore(deviceStatus(peer), mapOf("Stored laptop" to policy)))
+        compose.onNodeWithText("Stored laptop").performClick()
+        compose.onNodeWithText("Details").performScrollTo().performClick()
+        compose.onAllNodesWithText(key, substring = true).assertCountEquals(0)
     }
 
     @Test fun deviceListShowsRelationshipAndEveryActionState() {
@@ -257,8 +348,8 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText("UNKNOWN").performScrollTo().assertExists()
         compose.onNodeWithText("UNAVAILABLE").performScrollTo().assertExists()
         // The removal actions are wired to the core now: both are offered.
-        compose.onNodeWithText("Cut this device off").performScrollTo().assertIsEnabled()
-        compose.onNodeWithText("Forget this device").performScrollTo().assertIsEnabled()
+        compose.onNodeWithText("Cut this device off…").performScrollTo().assertIsEnabled()
+        compose.onNodeWithText("Forget this device…").performScrollTo().assertIsEnabled()
     }
 
     @Test fun pendingChipIsItsOwnStateAndNeverRenderedAsAvailable() {
@@ -301,7 +392,7 @@ class DeviceAuthorityUiTest {
         open(core)
         compose.onNodeWithText("Stored laptop").performScrollTo().performClick()
         compose.onNodeWithText("Details").performScrollTo().performClick()
-        compose.onNodeWithText("Forget this device").performScrollTo().performClick()
+        compose.onNodeWithText("Forget this device…").performScrollTo().performClick()
         // Nothing is called before the person confirms.
         assertNull("Forget must not run before confirmation", core.forgotten)
         compose.onNodeWithText("Forget Stored laptop?").assertExists()
@@ -323,7 +414,7 @@ class DeviceAuthorityUiTest {
         open(core)
         compose.onNodeWithText("Rented phone").performScrollTo().performClick()
         compose.onNodeWithText("Details").performScrollTo().performClick()
-        compose.onNodeWithText("Cut this device off").performScrollTo().performClick()
+        compose.onNodeWithText("Cut this device off…").performScrollTo().performClick()
         assertNull(core.forgotten)
         compose.onNodeWithText("Cut off Rented phone?").assertExists()
         compose.onNodeWithText("This phone keeps the record and marks the device revoked. The device is refused when it next checks in. An active session is not ended by this call.").assertExists()
@@ -379,7 +470,7 @@ private abstract class FakeCore : TunlionCore {
     override fun discardIdentity() = Unit
     override suspend fun start(): CoreResult = unsupported()
     override suspend fun stop(): CoreResult = unsupported()
-    override suspend fun joinCode(code: String, remember: Boolean): CoreResult = unsupported()
+    override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = unsupported()
     override suspend fun receiveCode(code: String): CoreResult = unsupported()
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = unsupported()
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome = unsupported()
@@ -391,6 +482,17 @@ private abstract class FakeCore : TunlionCore {
     override suspend fun grantCapability(device: String, action: CoreActionKind): CoreCapabilityResult = unsupported()
     override suspend fun revokeCapability(device: String, action: CoreActionKind): CoreCapabilityResult = unsupported()
     override suspend fun sendFiles(deviceId: String?, files: List<Uri>, onCode: (String) -> Unit): CoreResult = unsupported()
+}
+
+private fun joinedStatus() = CoreStatus(statusLoaded = true, identityLoaded = true, fingerprint = null,
+    membership = CoreMembership.JOINED, engineLinked = true, deviceName = "Pixel test")
+
+/** A snapshot plus the core's owner-key word, and whether this phone can make codes. */
+private class OwnerKeyCore(private val snapshot: CoreStatus, private val key: CoreOwnerKeyState,
+    private val invite: Boolean = false) : FakeCore() {
+    override fun status() = snapshot.copy(statusLoaded = true)
+    override suspend fun ownerKey() = key
+    override val canInvite: Boolean get() = invite
 }
 
 private class SnapshotCore(private val snapshot: CoreStatus) : FakeCore() {

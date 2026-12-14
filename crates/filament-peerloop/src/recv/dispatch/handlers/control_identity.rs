@@ -546,8 +546,8 @@ impl RecvLoop<'_> {
         // what the next sync carries, so an owner at the cap must
         // not lose enrollment by enrolling one more device.
         let enroll = host
-            .user_key()
-            .map(|uk| ports.identity.enroll_channel(&uk.public_key_bytes()))
+            .owner_pub()
+            .map(|pub_bytes| ports.identity.enroll_channel(&pub_bytes))
             .filter(|ek| sess.channels.contains(ek));
         sess.channels = crate::session::subscription_order(
             enroll,

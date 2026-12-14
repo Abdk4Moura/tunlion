@@ -106,7 +106,7 @@ fi
 # ---------------------------------------------------------------- J2 local state
 if [ -f "$DG/identity/device-cert.json" ] \
    && grep -qx 'name guest' "$DG/config" 2>/dev/null \
-   && [ ! -f "$DG/identity.ed25519" ]; then
+   && [ ! -f "$DG/access/owner-device.pkcs8" ]; then
   ok "J2: joiner wrote the local certificate and name, and minted no owner key"
 else
   echo "## guest files:"; find "$DG" -maxdepth 2 -type f -printf '%P\n' 2>/dev/null | sort

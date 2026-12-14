@@ -398,8 +398,7 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     // device this one has on record, by a plain name.
     // The key on record for that name: only from a certificate this owner
     // signed, never a self-cert (#1099).
-    let owner = crate::load_owner_key()
-        .map(|k| k.public_key_bytes())
+    let owner = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
         .or_else(|| crate::identity_flow::local_device_cert().map(|c| c.user_pub));
     let recorded = verified_record_key(
         crate::device_view::device_cert_for(device).as_ref(),
@@ -640,13 +639,13 @@ mod tests {
     fn the_record_key_comes_only_from_a_verified_certificate() {
         use ring::signature::KeyPair;
         let now = crate::identity::now_secs();
-        let owner = crate::identity::UserKey::from_seed(&[1; 32]).unwrap();
-        let other = crate::identity::UserKey::from_seed(&[2; 32]).unwrap();
-        let owner_pub = owner.public_key_bytes();
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
+        let other = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[2; 32]).unwrap();
+        let owner_pub = owner.public_key().as_ref().try_into().unwrap();
         let device = [7u8; 32];
-        let mine = filament_id::DeviceCert::certify(&owner, device, now, 3600).unwrap();
+        let mine = filament_id::DeviceCert::certify_with(&owner, device, now, 3600).unwrap();
         assert_eq!(verified_record_key(Some(&mine), Some(&owner_pub), now), Some(device));
-        let theirs = filament_id::DeviceCert::certify(&other, device, now, 3600).unwrap();
+        let theirs = filament_id::DeviceCert::certify_with(&other, device, now, 3600).unwrap();
         assert_eq!(verified_record_key(Some(&theirs), Some(&owner_pub), now), None, "another owner's certificate");
         let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[5; 32]).unwrap();
         let selfish = filament_id::DeviceCert::self_certify(&kp, now, 3600).unwrap();

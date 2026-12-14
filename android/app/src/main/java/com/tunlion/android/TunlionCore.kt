@@ -12,7 +12,15 @@ interface TunlionCore {
     fun discardIdentity()
     suspend fun start(): CoreResult
     suspend fun stop(): CoreResult
-    suspend fun joinCode(code: String, remember: Boolean): CoreResult
+    /**
+     * Redeem a spoken or linked pairing code through the core: rendezvous,
+     * pairing proof, then commit. [name] is the name this phone proposes
+     * for itself where the ceremony asks; [joinAs] is the person's choice
+     * at join time (null where the credential decides).
+     */
+    suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome =
+        CoreJoinOutcome.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED,
+            "Joining with a code is not available in this build yet. Nothing was joined."))
     suspend fun receiveCode(code: String): CoreResult
     /** Ask the shared core to read an invitation. Kotlin never parses or validates the bytes. */
     suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult
@@ -82,6 +90,8 @@ interface TunlionCore {
         CoreInviteResult.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this phone can't make codes yet"))
     /** Wait until the current code is used, or ends. */
     suspend fun waitInvite(): CoreInviteEnd = CoreInviteEnd.Expired
+    /** Take the current code back so it can never be claimed (Stop sharing). Who joined keeps their access. */
+    suspend fun endInvite() = Unit
     /** Where this phone's security chip stands as an owner key. The core decides; local read only. */
     suspend fun ownerKey(): CoreOwnerKeyState = CoreOwnerKeyState.UNAVAILABLE
     /**
@@ -263,7 +273,59 @@ data class CoreTransfer(val name: String, val incoming: Boolean, val verified: B
 data class CoreSendReport(val files: List<CoreSentFile>, val target: String? = null) : java.io.Serializable
 data class CoreSentFile(val name: String, val delivered: Boolean, val storedName: String?) : java.io.Serializable
 
-/** Rendering projection of one core `DeviceAccess` record. It evaluates no authority. */
+/**
+ * One device's link state, exactly as the core reports it. The UI projects
+ * these states and never computes "online" itself: a state exists only
+ * where the core named it. [Online.route] and [Online.latencyMs] are null
+ * whenever the core snapshot did not report them.
+ */
+sealed interface LinkState {
+    /** Reachable now. [route] is the core's route token, [latencyMs] its last round trip. */
+    data class Online(val route: String?, val latencyMs: Long?) : LinkState
+    /** A first link is being established. */
+    data object Connecting : LinkState
+    /** A link that was up is being re-established. Calm, not an error. */
+    data object Reconnecting : LinkState
+    /** Not reachable. [seenText] is how long ago it was last seen, in words, when the core knows. */
+    data class Offline(val seenText: String) : LinkState
+    /** The core has not reached this device yet: unknown, never guessed offline. */
+    data object NotReachedYet : LinkState
+}
+
+/** What the core reported about one device's presence, projected without inventing a fact. */
+internal fun linkFromPresence(online: Boolean?, route: String?, latencyMs: Long?): LinkState = when (online) {
+    true -> LinkState.Online(route, latencyMs)
+    false -> LinkState.Offline("")
+    null -> LinkState.NotReachedYet
+}
+
+/** The route word for a status line, or null when the engine named no route the designs use. */
+internal fun routeWordForStatus(route: String?): String? = when {
+    route == null -> null
+    route == "lan" || route == "local network" || route == "local" -> "local network"
+    route == "relay" || route == "relayed" -> "relayed"
+    route == "direct" || route.startsWith("direct") -> "direct"
+    else -> null
+}
+
+/** One device's state in the design's words: `online · relayed · 98 ms`, `offline · seen 3 hours ago`. */
+internal fun linkText(link: LinkState): String = when (link) {
+    is LinkState.Online -> listOfNotNull("online", routeWordForStatus(link.route),
+        link.latencyMs?.let { "$it ms" }).joinToString(" · ")
+    LinkState.Connecting -> "connecting"
+    LinkState.Reconnecting -> "reconnecting"
+    is LinkState.Offline -> if (link.seenText.isBlank()) "offline" else "offline · seen ${link.seenText}"
+    LinkState.NotReachedYet -> "not reached yet"
+}
+
+/** The same state spoken as a sentence fragment, for TalkBack labels. */
+internal fun linkSpoken(link: LinkState): String = linkText(link).replace(" · ", ", ")
+
+/**
+ * Rendering projection of one core `DeviceAccess` record. It evaluates no authority.
+ * [online] and [route] stay for the callers that still read the raw core
+ * fields; everything a person reads comes from [link].
+ */
 @androidx.compose.runtime.Immutable
 data class CoreDevice(
     val id: String,
@@ -277,6 +339,7 @@ data class CoreDevice(
     val expiry: String? = null,
     val revoked: Boolean = false,
     val actions: List<CoreAction> = emptyList(),
+    val link: LinkState = linkFromPresence(online, route, null),
 ) : java.io.Serializable {
     // An explicit attempt is not a claim that the remote receiver authorized us.
     val canAttemptSend: Boolean get() = actions.any { it.kind == CoreActionKind.SEND && it.state == CoreAccessState.UNKNOWN }
@@ -433,7 +496,7 @@ data class CoreJoinApproval(val number: Int, val deviceShort: String, val expire
     val state: CoreApprovalState, val line: String)
 
 sealed interface CoreJoinOutcome {
-    data class Joined(val ownerConsent: String?, val devicePub: String) : CoreJoinOutcome
+    data class Joined(val ownerConsent: String?, val devicePub: String, val owned: Boolean = true) : CoreJoinOutcome
     /** Joined as a temporary member, asking to be one of the owner's devices: waiting on the owner. */
     data class AwaitingApproval(val devicePub: String, val approval: CoreJoinApproval) : CoreJoinOutcome
     data class Failed(val failure: CoreResult.Failure) : CoreJoinOutcome
@@ -460,6 +523,21 @@ enum class CoreErrorKind {
     INTERNAL,
     UNKNOWN_DEVICE, DENIED, UNREACHABLE, NETWORK, PARTIAL, NO_IDENTITY, LOCAL_RESOURCE, CANCELLED,
 }
+
+/**
+ * The one honest line for a typed failure. A timeout or a connection
+ * failure is its own message: it never claims the code was mistyped,
+ * already used or expired, because the other side said none of those.
+ * Every other kind keeps the core's own words: a refusal, a bad input or
+ * a missing device is a fact the core typed, and only it may say so.
+ * [nothingHappened] ends the sentence: what this attempt did not do.
+ */
+internal fun honestFailureLine(failure: CoreResult.Failure, nothingHappened: String): String =
+    when (failure.kind) {
+        CoreErrorKind.UNREACHABLE, CoreErrorKind.NETWORK ->
+            "The other device did not answer in time. ${nothingHappened.trimEnd('.')}. Check that it is on and online, then try again."
+        else -> failure.message
+    }
 
 /** A join's owner question still waiting, with the join it belongs to. */
 data class CorePendingConsent(val devicePub: String, val question: String)

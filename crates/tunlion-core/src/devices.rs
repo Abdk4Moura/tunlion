@@ -220,7 +220,7 @@ impl Core {
     pub fn devices(&self) -> Result<Vec<DeviceAccess>, CoreError> {
         let store = DeviceStore::open(&self.dir);
         let records = store.devices_snapshot().map_err(crate::store_err)?;
-        let granted = engine_grants(&self.dir);
+        let (granted, enrolled) = engine_access(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         let now = filament_id::now_secs();
         let profile = ProfileFacts::reduced();
@@ -230,7 +230,7 @@ impl Core {
         records
             .iter()
             .map(|record| {
-                project_with(record, &store, owner, &granted, now, &profile)
+                project_with(record, &store, owner, &granted, &enrolled, now, &profile)
                     .map(access_from_policy)
                     .map(|mut access| {
                         if is_live(&access, &live) {
@@ -252,13 +252,14 @@ impl Core {
             .iter()
             .find(|record| record["name"].as_str() == Some(name))
             .ok_or_else(|| CoreError::Usage(format!("no known device named '{name}'")))?;
-        let granted = engine_grants(&self.dir);
+        let (granted, enrolled) = engine_access(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         project_with(
             record,
             &store,
             owner,
             &granted,
+            &enrolled,
             filament_id::now_secs(),
             &ProfileFacts::reduced(),
         )
@@ -268,8 +269,16 @@ impl Core {
 #[cfg(test)]
 fn project(record: &Value, store: &DeviceStore, now: u64) -> Result<DeviceAccess, CoreError> {
     let owner = store.owner_pub_for_resources(None);
-    project_with(record, store, owner, &|_: &[u8; 32], _: &str| false, now, &ProfileFacts::reduced())
-        .map(access_from_policy)
+    project_with(
+        record,
+        store,
+        owner,
+        &|_: &[u8; 32], _: &str| false,
+        &|_: &[u8; 32]| false,
+        now,
+        &ProfileFacts::reduced(),
+    )
+    .map(access_from_policy)
 }
 
 fn project_with(
@@ -277,6 +286,7 @@ fn project_with(
     store: &DeviceStore,
     owner: Option<[u8; 32]>,
     granted: &dyn Fn(&[u8; 32], &str) -> bool,
+    enrolled: &dyn Fn(&[u8; 32]) -> bool,
     now: u64,
     profile: &ProfileFacts,
 ) -> Result<DevicePolicy, CoreError> {
@@ -298,9 +308,10 @@ fn project_with(
         DeviceRelationship::Temporary
     // Verify historical issuer provenance separately from current permission:
     // an expired personal device remains personal, but access below is blocked.
-    } else if cert
+    } else if (cert
         .as_ref()
         .is_some_and(|cert| cert.verify(0).is_ok() && Some(cert.user_pub) == owner)
+        || key.as_ref().is_some_and(enrolled))
         && record["invitedAs"].as_str() != Some("person")
     {
         DeviceRelationship::Fleet
@@ -603,21 +614,30 @@ pub(crate) fn delegated_ceiling(record: &Value) -> Vec<String> {
 /// gate read one source.
 /// The access engine's "may this key do this here" over the store in `dir`.
 /// No store, no device key, or an unreadable store: nothing is held.
-fn engine_grants(dir: &std::path::Path) -> impl Fn(&[u8; 32], &str) -> bool {
+fn engine_access(
+    dir: &std::path::Path,
+) -> (impl Fn(&[u8; 32], &str) -> bool, impl Fn(&[u8; 32]) -> bool) {
     use filament_peerloop::access_store::PersistentAccessStore;
-    let opened = PersistentAccessStore::has_files(dir)
-        .then(|| PersistentAccessStore::open(dir).ok())
-        .flatten();
+    use std::sync::Arc;
+    let opened = Arc::new(
+        PersistentAccessStore::has_files(dir)
+            .then(|| PersistentAccessStore::open(dir).ok())
+            .flatten(),
+    );
     // Read the key only when there is a store to ask: inspection must never
     // create this device's identity.
     let self_key = opened
         .as_ref()
+        .as_ref()
         .and_then(|_| crate::host::existing_device_key(&dir.join("overlay.ed25519")))
         .and_then(|k| k.public_key_bytes().ok());
-    move |subject: &[u8; 32], capability: &str| {
-        let (Some(ps), Some(me), Some(verb)) =
-            (opened.as_ref(), self_key.as_ref(), filament_peerloop::access_gate::verb_of_request(capability))
-        else {
+    let opened_for_grants = Arc::clone(&opened);
+    let grants = move |subject: &[u8; 32], capability: &str| {
+        let (Some(ps), Some(me), Some(verb)) = (
+            opened_for_grants.as_ref().as_ref(),
+            self_key.as_ref(),
+            filament_peerloop::access_gate::verb_of_request(capability),
+        ) else {
             return false;
         };
         filament_peerloop::access_gate::decide_in(
@@ -629,7 +649,20 @@ fn engine_grants(dir: &std::path::Path) -> impl Fn(&[u8; 32], &str) -> bool {
             filament_id::now_secs(),
         )
         .allowed
-    }
+    };
+    let enrolled = move |subject: &[u8; 32]| {
+        let Some(ps) = opened.as_ref().as_ref() else {
+            return false;
+        };
+        filament_peerloop::access_store::is_owner_enrolled(
+            ps.store(),
+            self_key.as_ref(),
+            ps.local_state(),
+            subject,
+            filament_id::now_secs(),
+        )
+    };
+    (grants, enrolled)
 }
 
 
@@ -658,7 +691,7 @@ mod tests {
         assert_eq!(devices[1].relationship, DeviceRelationship::Temporary);
         assert_eq!(devices[1].actions[1].state, AccessState::Blocked);
         assert!(!format!("{devices:?}").contains("must-not-cross-ffi"));
-        assert!(!root.path().join("identity.ed25519").exists());
+        assert!(!root.path().join("access").exists());
         assert!(!root.path().join("overlay.ed25519").exists());
     }
 
@@ -674,9 +707,9 @@ mod tests {
     fn expired_personal_device_keeps_relationship_but_not_access() {
         let root = tempfile::tempdir().unwrap();
         let store = DeviceStore::open(root.path());
-        store.ensure_identity_on_mutation().unwrap();
-        let owner = filament_id::UserKey::load(&store.keystore()).unwrap().unwrap();
-        let cert = DeviceCert::certify(&owner, [7; 32], 1, 1).unwrap();
+        crate::owner_key::bootstrap_registry(root.path()).unwrap();
+        let owner = crate::owner_key::load_owner_device_signer(root.path()).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [7; 32], 1, 1).unwrap();
         let record = json!({"name":"old-laptop", "deviceCert":cert.to_json()});
         let device = project(&record, &store, 3).unwrap();
         assert_eq!(device.relationship, DeviceRelationship::Fleet);
@@ -704,7 +737,7 @@ mod tests {
         };
         // The access engine allows this key a shell here.
         let granted = |k: &[u8; 32], c: &str| *k == [7u8; 32] && c == "shell";
-        let policy = project_with(&record, &store, None, &granted, 10, &profile).unwrap();
+        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, 10, &profile).unwrap();
         let terminal = &policy.actions[2];
         assert_eq!(terminal.action, ActionKind::Terminal);
         assert_eq!(terminal.state, AccessState::Pending);
@@ -731,6 +764,7 @@ mod tests {
             &store,
             None,
             &|_: &[u8; 32], _: &str| false,
+            &|_: &[u8; 32]| false,
             10,
             &ProfileFacts::reduced(),
         )

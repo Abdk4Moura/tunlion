@@ -80,9 +80,10 @@ impl Drop for ConfigDir {
 }
 
 fn valid_cert() -> crate::identity::DeviceCert {
-    let key = crate::identity::UserKey::generate(&crate::platform::PlatformKeyStore)
-        .expect("a fresh test identity key");
-    crate::identity::DeviceCert::certify(&key, [0x11; 32], crate::identity::now_secs(), 3_600)
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    crate::identity::DeviceCert::certify_with(&key, [0x11; 32], crate::identity::now_secs(), 3_600)
         .expect("a valid test certificate")
 }
 

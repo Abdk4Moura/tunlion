@@ -8,6 +8,7 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -15,7 +16,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
@@ -44,26 +47,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun TunlionTheme(content: @Composable () -> Unit) = TlTheme(content)
 
-@Composable
-private fun LegacyTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val scheme = if (dark) darkColorScheme(
-        primary = Color(0xFFE36927), onPrimary = Color(0xFF141412),
-        background = Color(0xFF141412), onBackground = Color(0xFFF2EFE6),
-        surface = Color(0xFF1D1C1A), onSurface = Color(0xFFF2EFE6),
-        surfaceVariant = Color(0xFF26251F), onSurfaceVariant = Color(0xFFA29E94),
-        outline = Color(0xFF33312D), error = Color(0xFFF58A8B),
-    ) else lightColorScheme(
-        primary = Color(0xFFD55C13), onPrimary = Color.White,
-        background = Color(0xFFF7F6F2), onBackground = Color(0xFF1D1C1A),
-        surface = Color.White, onSurface = Color(0xFF1D1C1A),
-        surfaceVariant = Color(0xFFEFEDE6), onSurfaceVariant = Color(0xFF5D5A53),
-        outline = Color(0xFFDEDAD0), error = Color(0xFFAF3B43),
-    )
-    MaterialTheme(colorScheme = scheme, content = content)
-}
-
-private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT, CONNECT, INVITE, OWNER_KEY }
+private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT, CONNECT, INVITE, OWNER_KEY, WHOSE }
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -74,6 +58,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
      * picker). No caller passes it yet: opening an invitation file with tunlion is not wired up.
      */
     openedInvitation: ByteArray? = null,
+    /** Code carried by a join link (https://tunlion.net/j#<code>) that opened the app. */
+    openedJoinCode: String? = null,
     /** Debug demo only: open one screen with sample data for design review (MainActivity passes it only in demo mode). */
     demoScreen: String? = null) {
     val navigation = rememberNavController()
@@ -100,8 +86,15 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var joinedDone by rememberSaveable { mutableStateOf(false) }
     var joinedAs by rememberSaveable { mutableStateOf<JoinAs?>(null) }
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
-    // This phone's security chip as an owner key: the core's word, read when Settings opens.
-    var ownerKey by remember { mutableStateOf(CoreOwnerKeyState.UNAVAILABLE) }
+    var inviteLength by rememberSaveable { mutableStateOf<Long?>(null) }
+    // This phone's security chip as an owner key: the core's word (a live owner credential in this
+    // phone's mesh store is READY). Null until the core answers, so nothing is claimed before it does.
+    var ownerKey by remember { mutableStateOf<CoreOwnerKeyState?>(null) }
+    LaunchedEffect(status.statusLoaded, status.identityLoaded, status.fingerprint, status.membership, status.devices.size) {
+        if (status.statusLoaded) ownerKey = try { core.ownerKey() }
+            catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { CoreOwnerKeyState.UNAVAILABLE }
+    }
+    val role = phoneRole(status, ownerKey)
     // While an ask to be one of the owner's devices waits, read where it stands every few seconds
     // (local). Approved goes to the joined state; any other end stays on the card with its line.
     // An ask still waiting from before (the app was closed or left the card): pick it up again.
@@ -123,6 +116,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             if (now != null && now.state != CoreApprovalState.WAITING) break
         }
     }
+    // A join link opened the app: land on the join screen with its code filled.
+    LaunchedEffect(openedJoinCode) {
+        if (openedJoinCode != null) navigation.navigate(Screen.PAIR.name) { launchSingleTop = true }
+    }
     LaunchedEffect(demoScreen) {
         when (demoScreen) {
             "consent" -> core.demoConsentQuestion?.let { sample ->
@@ -137,8 +134,17 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             "join" -> navigation.navigate(Screen.PAIR.name)
             "joined" -> { joinedAs = JoinAs.OWN_DEVICE; joinedDone = true; navigation.navigate(Screen.PAIR.name) }
             "invite" -> { inviteKind = CoreInviteKind.OWN_DEVICE; navigation.navigate(Screen.INVITE.name) }
+            "whose" -> navigation.navigate(Screen.WHOSE.name)
             "settings" -> navigation.navigate(Screen.SETTINGS.name)
             "owner-key" -> navigation.navigate(Screen.OWNER_KEY.name)
+            "device" -> {
+                selectedDevice = status.devices.firstOrNull { it.name == "nas" } ?: status.devices.firstOrNull()
+                navigation.navigate(Screen.DEVICE.name)
+            }
+            "device-offline" -> {
+                selectedDevice = status.devices.firstOrNull { it.name == "old-desktop" } ?: status.devices.firstOrNull()
+                navigation.navigate(Screen.DEVICE.name)
+            }
         }
     }
     val scope = rememberCoroutineScope()
@@ -217,7 +223,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             try {
                 when (val result = action()) {
                     CoreResult.Success -> { status = core.refresh(); success() }
-                    is CoreResult.Failure -> { status = core.refresh(); notice = result.message }
+                    is CoreResult.Failure -> { status = core.refresh(); notice = honestFailureLine(result, "Nothing was done") }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -249,7 +255,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             navigate(Screen.CONSENT)
                         }
                         try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
-                        if (question == null) { joinedAs = joinAs; joinedDone = true }
+                        if (question == null) { joinedAs = if (result.owned) joinAs else null; joinedDone = true }
                     }
                     is CoreJoinOutcome.AwaitingApproval -> {
                         approval = result.approval
@@ -257,7 +263,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         joinWaiting = true
                         try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
                     }
-                    is CoreJoinOutcome.Failed -> { status = core.refresh(); notice = result.failure.message }
+                    is CoreJoinOutcome.Failed -> { status = core.refresh(); notice = honestFailureLine(result.failure, "Nothing was joined") }
                 } }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -304,13 +310,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         fun go(to: Screen) = { showActions = false; navigate(to) }
         val identity = status.identityLoaded
         return buildList {
-            if (identity) add(HomeAction("Send something", SendIcon) { showActions = false; selectedDevice = null; navigate(Screen.SEND) })
-            add(HomeAction("Receive something", Icons.Outlined.Download, go(Screen.FILES)))
-            add(HomeAction("Connect a device or share access", Icons.Outlined.AddLink, go(Screen.CONNECT)))
+            if (identity) add(HomeAction("Send something", SendIcon, "Files to a device, or with a one-time code") { showActions = false; selectedDevice = null; navigate(Screen.SEND) })
+            add(HomeAction("Receive something", Icons.Outlined.Download, "Enter a file code from another device", go(Screen.FILES)))
+            add(HomeAction("Connect a device or share access", Icons.Outlined.AddLink, "Add yours, or let someone in with a code", go(Screen.CONNECT)))
             if (!identity || status.identityState == CoreIdentityState.JOINED)
-                add(HomeAction("I have a code or an invitation", Icons.Outlined.QrCode, go(Screen.PAIR)))
-            add(HomeAction("Change settings", Icons.Outlined.Settings, go(Screen.SETTINGS)))
-            if (identity) add(HomeAction("Show this phone's identity", Icons.Outlined.Badge, go(Screen.SETTINGS)))
+                add(HomeAction("I have a code or an invitation", Icons.Outlined.QrCode, "Join this phone to someone's devices", go(Screen.PAIR)))
+            add(HomeAction("Change settings", Icons.Outlined.Settings, "This phone, notifications and owner keys", go(Screen.SETTINGS)))
+            if (identity) add(HomeAction("Show this phone's identity", Icons.Outlined.Badge, "Your identity on this phone", go(Screen.SETTINGS)))
         }
     }
 
@@ -389,26 +395,18 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         }
     }
     val pageScroll = rememberScrollState()
-    Scaffold(containerColor = colors.background, floatingActionButton = {
-        // Hidden while asks wait: the cards are what needs the person, and Send never covers them.
-        if (destination == Screen.HOME && status.identityLoaded && !asksPending(asks)) {
-            val tl = LocalTl.current
-            // Extended at the top of the page; a round button once the list scrolls.
-            ExtendedFloatingActionButton(onClick = { selectedDevice = null; navigate(Screen.SEND) },
-                expanded = pageScroll.value < 24,
-                containerColor = tl.ink, contentColor = tl.inv, shape = Radii.card,
-                icon = { Icon(SendIcon, null) }, text = { Text("Send", fontWeight = FontWeight.SemiBold) },
-                modifier = Modifier.navigationBarsPadding().semantics { contentDescription = "Send files" })
-        }
-    }, topBar = {
+    // The page frame in the app's own pieces: the top bar, then the scrolling
+    // page, with the floating Send over it on Home (hidden while asks wait:
+    // the cards are what needs the person, and Send never covers them).
+    Column(Modifier.fillMaxSize().background(colors.background)) {
         Column {
         Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars)
-            .padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            .padding(horizontal = if (destination == Screen.HOME) 8.dp else 16.dp, vertical = if (destination == Screen.HOME) 0.dp else 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
             if (destination == Screen.HOME) {
-                TunlionMark(Modifier.size(25.dp))
-                Spacer(Modifier.width(9.dp))
-                Text("tunlion", fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
-                    letterSpacing = (-.5).sp, modifier = Modifier.weight(1f))
+                // No bar on Home: it opens on this phone's own card, with the menu a small control
+                // in the corner. The mark stays on Welcome, the launcher and About.
+                Spacer(Modifier.weight(1f))
                 BarButton(Icons.Outlined.Menu, "Actions") { showActions = true }
             } else {
                 BarButton(Icons.Outlined.ArrowBack, "Back", enabled = !busy) {
@@ -425,16 +423,16 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Screen.SETUP -> "Set up this phone"
                     Screen.RECOVERY -> "Recovery words"
                     Screen.CONSENT -> ConsentStrings.TITLE
-                    Screen.CONNECT, Screen.INVITE -> ""
+                    Screen.CONNECT, Screen.INVITE, Screen.WHOSE -> ""
                     Screen.OWNER_KEY -> OwnerKeyStrings.TITLE
                     else -> "Tunlion"
                 }, style = TlType.heading, color = LocalTl.current.ink)
             }
         }
-        HorizontalDivider(color = LocalTl.current.rule)
+        if (destination != Screen.HOME) HorizontalDivider(color = LocalTl.current.rule)
         }
-    }) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
+        Box(Modifier.weight(1f)) {
+        Column(Modifier.fillMaxSize()) {
             AnimatedVisibility(notice != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
                 NoticeBand(notice.orEmpty()) { notice = null }
             }
@@ -443,7 +441,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 notice = "Cancelled."
             }
                 Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(pageScroll)
-                    .padding(horizontal = 16.dp).padding(top = 16.dp, bottom = 32.dp).navigationBarsPadding()
+                    .padding(horizontal = 16.dp).padding(top = if (destination == Screen.HOME) 0.dp else 16.dp, bottom = 32.dp).navigationBarsPadding()
                     .padding(bottom = if (destination == Screen.HOME) 120.dp else 0.dp),
                     verticalArrangement = Arrangement.spacedBy(if (destination == Screen.HOME) 16.dp else 24.dp)) {
                     when (destination) {
@@ -462,7 +460,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 } else if (delayedBusy(true)) {
                                     Row(verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                                        TlSpinner(LocalTl.current.ink, Modifier.size(20.dp))
                                         SecondaryText("Opening this phone…")
                                     }
                                 }
@@ -482,10 +480,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             status.engineError?.let { SecondaryText(it) }
                             if (enginePhase == EnginePhase.FAILED) {
-                                OutlinedButton(onClick = { perform({ core.stop() }) }, enabled = !busy) { Text("Confirm receiver is off") }
+                                SecondaryButton("Confirm receiver is off", enabled = !busy) { perform({ core.stop() }) }
                             }
-                            if (status.identityState == CoreIdentityState.JOINED)
-                                SecondaryText("This phone joined through another device. It holds no owner key.")
+                            homeRoleLine(role, ownerKey)?.let { SecondaryText(it) }
                             AskSection(core, asks, onChanged = { askRefetch++ })
                             if (status.devices.isEmpty()) NoDevices(onConnect = { navigate(Screen.CONNECT) })
                             else DevicesPanel(status.devices, remember {
@@ -501,18 +498,21 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             }
                         }
-                        Screen.PAIR -> if (joinedDone) JoinedState(joinedAs) { joinedDone = false; joinedAs = null; navigate(Screen.HOME) }
+                        Screen.PAIR, Screen.CONNECT -> if (joinedDone) JoinedState(joinedAs) { joinedDone = false; joinedAs = null; navigate(Screen.HOME) }
                         else JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
                             status.deviceName, openedInvitation, waitingForApproval = joinWaiting, approval = approval,
+                            initialText = openedJoinCode.orEmpty(),
                             available = enginePhase == EnginePhase.AVAILABLE,
-                            onMakeAvailable = { requestNotifications(); perform({ core.start() }) }, onJoinCode = { code, name, joinAs ->
+                            onMakeAvailable = { requestNotifications(); perform({ core.start() }) },
+                            connectTail = if (destination != Screen.CONNECT) null else { pickFile ->
+                                ConnectTail(incomingOffer(role, ownerKey, core.canInvite), busy, status.enrollmentSupported, pickFile,
+                                    onShowCode = { navigate(Screen.WHOSE) },
+                                    onUnattended = { inviteKind = CoreInviteKind.JOIN_KEY; inviteLength = null; navigate(Screen.INVITE) },
+                                    onSetUpKey = { navigate(Screen.OWNER_KEY) },
+                                    onSetUpPhone = { navigate(Screen.SETUP) })
+                            }, onJoinCode = { code, name, joinAs ->
                                 requestNotifications()
-                                performJoin(joinAs) {
-                                    when (val result = core.joinCode(code, true)) {
-                                        is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
-                                        else -> CoreJoinOutcome.Joined(ownerConsent = null, devicePub = "")
-                                    }
-                                }
+                                performJoin(joinAs) { core.joinCode(code, name, joinAs) }
                             }, onJoinKey = { token, name, joinAs ->
                                 requestNotifications()
                                 performJoin(joinAs) { core.joinWithKey(token, name, joinAs) }
@@ -557,10 +557,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 onAnswer = { yes -> answerOwner(yes) },
                                 onDone = { consentOutcome = null; navigate(Screen.HOME) })
                         }
-                        Screen.CONNECT -> ConnectChooser(core.canInvite,
-                            onPick = { kind -> inviteKind = kind; navigate(Screen.INVITE) },
-                            onHaveCode = { navigate(Screen.PAIR) })
-                        Screen.INVITE -> InviteScreen(core, inviteKind, onDone = { navigate(Screen.HOME) })
+                        Screen.WHOSE -> WhoseScreen(
+                            onMine = { inviteKind = CoreInviteKind.OWN_DEVICE; inviteLength = null; navigate(Screen.INVITE) },
+                            onTheirs = { secs -> inviteKind = CoreInviteKind.PERSON; inviteLength = secs; navigate(Screen.INVITE) })
+                        Screen.INVITE -> InviteScreen(core, inviteKind, inviteLength, onDone = { navigate(Screen.HOME) })
                         Screen.FILES -> FilesScreen(status, busy, onReceive = { code -> requestNotifications(); perform({ core.receiveCode(code) }) },
                             onMakeCode = { selectedDevice = null; navigate(Screen.SEND) },
                             onConnect = { navigate(Screen.PAIR) }, onPickDevice = { device ->
@@ -618,28 +618,22 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             SettingGroup("This phone") {
                                 SettingRow("Name", status.deviceName ?: android.os.Build.MODEL)
                                 Hairline()
-                                SettingRow("Identity", when (status.identityState) {
-                                    CoreIdentityState.LOCAL -> "Owner key on this phone"
-                                    CoreIdentityState.JOINED -> "Joined; no owner key on this phone"
-                                    CoreIdentityState.BLANK -> "Not set up"
-                                    CoreIdentityState.LOADING -> "Not read yet"
-                                })
+                                SettingRow("Identity", identitySetting(role))
                                 Hairline()
                                 SettingRow("Notifications", if (notificationsEnabled) "Allowed" else "Off",
                                     detail = if (notificationsEnabled) null else "Files and requests can't reach you while they're off.",
                                     onClick = openNotifications)
                             }
                             LaunchedEffect(Unit) { ownerKey = core.ownerKey() }
-                            if (ownerKey != CoreOwnerKeyState.UNAVAILABLE) SettingGroup(OwnerKeyStrings.GROUP) {
-                                SettingRow(OwnerKeyStrings.ROW, ownerKeyValue(ownerKey), onClick = { navigate(Screen.OWNER_KEY) })
-                            }
+                            ownerKey?.takeIf { it != CoreOwnerKeyState.UNAVAILABLE }?.let { key -> SettingGroup(OwnerKeyStrings.GROUP) {
+                                SettingRow(OwnerKeyStrings.ROW, ownerKeyValue(key), onClick = { navigate(Screen.OWNER_KEY) })
+                            } }
                             if (android.os.Build.VERSION.SDK_INT < 29) ReceiveFolderSetting()
                             if (status.identityState == CoreIdentityState.LOCAL) RecoveryWordsGroup(onSensitiveScreen)
                             SettingGroup("Experimental") {
                                 SettingRow("Shake to give feedback", detail = "Select a section and tell us what should change.",
                                     onClick = { onFeedbackEnabled(!feedbackEnabled) }) {
-                                    Switch(feedbackEnabled, onFeedbackEnabled, colors = tunlionSwitchColors(),
-                                        modifier = Modifier.semantics { contentDescription = "Shake to give feedback" })
+                                    TlSwitch(feedbackEnabled, onFeedbackEnabled, spoken = "Shake to give feedback")
                                 }
                                 Hairline()
                                 SettingRow("Give feedback", onClick = onFeedback)
@@ -654,6 +648,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         }
                     }
                 }
+            }
+            if (destination == Screen.HOME && status.identityLoaded && !asksPending(asks)) {
+                SendFab(expanded = pageScroll.value < 24,
+                    modifier = Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 16.dp, bottom = 16.dp)) {
+                    selectedDevice = null; navigate(Screen.SEND)
+                }
+            }
         }
     }
     }
@@ -668,10 +669,6 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     BackHandler(enabled = busy) { }
 }
 
-
-private fun Modifier.toggleableForRemember(checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) =
-    this.then(Modifier.clickable(enabled = enabled, role = Role.Checkbox) { onChange(!checked) }
-        .semantics { stateDescription = if (checked) "Remember on" else "Remember off" }.padding(vertical = 8.dp))
 
 @Composable
 internal fun RecoveryScreen(phrase: String, busy: Boolean, onConfirm: () -> Unit) {
@@ -709,7 +706,7 @@ private fun FilesScreen(status: CoreStatus, busy: Boolean, onReceive: (String) -
     if (recipients.isEmpty()) {
         Column(Modifier.fillMaxWidth().panel().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             SecondaryText("Connect another device to send your first file.")
-            OutlinedButton(onClick = onConnect, shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Connect a device", color = tl.ink) }
+            SecondaryButton("Connect a device", enabled = !busy) { onConnect() }
         }
     } else DeviceGroup("Send to", recipients) { device -> onPickDevice(device) }
     Column(Modifier.fillMaxWidth().panel()) {
@@ -719,16 +716,14 @@ private fun FilesScreen(status: CoreStatus, busy: Boolean, onReceive: (String) -
         AnimatedVisibility(receiveExpanded, enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
             exit = shrinkVertically() + fadeOut()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-                    label = { Text("File code") }, shape = Radii.control, enabled = !busy,
-                    textStyle = TlType.mono.copy(fontSize = 17.sp))
+                TlField(code, { code = it }, "File code", enabled = !busy, mono = true)
                 PrimaryButton("Receive file", busy, code.isNotBlank()) { onReceive(code.trim()) }
             }
         }
     }
     SecondaryText(if (android.os.Build.VERSION.SDK_INT >= 29) "Received files are saved to Download/Tunlion after verification." else "Choose a receiving folder in Settings. Files remain in the private inbox until a folder is chosen.")
     status.lastSend?.let { report ->
-        Eyebrow("LAST SEND RESULT")
+        Eyebrow("Last send result")
         SecondaryText(report.target?.let { "To $it" } ?: "Code transfer")
         report.files.forEach { file ->
             Column {
@@ -742,7 +737,7 @@ private fun FilesScreen(status: CoreStatus, busy: Boolean, onReceive: (String) -
         SecondaryText("Only receiver acknowledgments from the completed send appear here. A recorded device grant is not a delivery.")
     }
     if (status.transfers.isNotEmpty()) {
-        Eyebrow("RECENT FILES")
+        Eyebrow("Recent files")
         status.transfers.forEach { transfer ->
             Column {
                 Text(transfer.name, fontWeight = FontWeight.Medium)
@@ -771,7 +766,7 @@ private fun ReceiveFolderSetting() {
             } catch (_: Exception) { message = "Choose a folder this app can write to." }
         }
     }
-    OutlinedButton(onClick = { picker.launch(null) }) { Text("Choose receiving folder") }
+    SecondaryButton("Choose receiving folder") { picker.launch(null) }
     message?.let { SecondaryText(it) }
 }
 
@@ -819,11 +814,12 @@ private fun DeviceDetails(
     Text(canLine(device), style = TlType.body, color = tl.sub)
     // Verbs first (the window's device page): what you can do with it now.
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    if (device.route == "relayed") SecondaryText("On relay, not a direct link. Still end-to-end encrypted.")
+    if ((device.link as? LinkState.Online)?.route?.let { routeWordForStatus(it) } == "relayed")
+        SecondaryText("On relay, not a direct link. Still end-to-end encrypted.")
     if (device.canSendFiles) PrimaryButton("Send a file", onClick = onSend)
     else if (device.canAttemptSend) {
         SecondaryText("Remote permission and reachability have not been checked. You can attempt a transfer; the receiver may refuse it. This is not an effective permission grant.")
-        OutlinedButton(onClick = onSend, shape = Radii.control, border = BorderStroke(1.dp, tl.rule), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) { Text("Try sending a file", color = tl.ink) }
+        SecondaryButton("Try sending a file", enabled = !busy) { onSend() }
     } else SecondaryText("Sending is not available for this device in the current core snapshot. The reason above is the core's own fact, not a client guess.")
     if (device.canOpenShell) SecondaryText("The core reports terminal service as effective. A terminal client is not connected in this build.")
     }
@@ -834,13 +830,8 @@ private fun DeviceDetails(
     LaunchedEffect(device.name) {
         facts = try { core.deviceFacts(device.name) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
     }
-    if (core.canProbe && device.online == true) {
-        OutlinedButton(onClick = { checking = true }, shape = Radii.control, border = BorderStroke(1.dp, tl.rule),
-            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
-            Icon(Icons.Outlined.NetworkCheck, null, tint = tl.ink, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Check connection", color = tl.ink)
-        }
+    if (core.canProbe && device.link is LinkState.Online) {
+        SecondaryButton("Check connection", enabled = !busy, icon = Icons.Outlined.NetworkCheck) { checking = true }
     }
     GlancePanel(device, facts, lastLink)
     facts?.let { AddressesPanel(it) }
@@ -858,18 +849,18 @@ private fun DeviceDetails(
     AnimatedVisibility(detailsOpen, enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
         exit = shrinkVertically() + fadeOut()) {
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-    SecondaryText(when (device.online) { true -> "Online"; false -> "Offline"; null -> "Availability unknown" })
+    SecondaryText(linkText(device.link).replaceFirstChar { it.titlecase() })
     DetailRow("Relationship", relationshipLabel(device.relationship))
     device.expiry?.let { DetailRow("Expiry recorded by core", it) }
     if (device.revoked) SecondaryText("Revoked on this receiver. This does not acknowledge remote removal or termination of every active session.")
-    Eyebrow("ACCESS FACTS")
+    Eyebrow("Access facts")
     SecondaryText(device.plainLine)
     SecondaryText("A stored relationship or recorded grant is not proof that an action currently works. This snapshot does not probe the remote device.")
     when (val result = policyResult) {
         null -> SecondaryText("Reading this device's local policy from the shared core…")
         is CoreDevicePolicyResult.Failed -> {
-            Eyebrow("CORE COULD NOT READ THE POLICY")
-            Text(result.failure.message, color = MaterialTheme.colorScheme.error)
+            Eyebrow("The core could not read the policy")
+            Text(result.failure.message, color = tl.bad)
         }
         is CoreDevicePolicyResult.Loaded -> {
             val policy = result.policy
@@ -877,16 +868,17 @@ private fun DeviceDetails(
             if (policy.enrollment.ceiling.isNotEmpty())
                 SecondaryText("The admission ceiling bounds every action below. It is not a claim that the device is reachable now.")
             DetailRow("Local policy delivery", deliverySummary(policy.delivery))
-            policy.deviceKey?.let { DetailRow("Device key", it) }
+            // No device key here: a key is never shown in full to a person. The
+            // short labelled form (and copy-full) lives in Addresses and keys.
             policy.expires?.let { DetailRow("Core policy expiry", instantText(it)) }
             val actions = policy.actions
-            actionGroup("EFFECTIVE", actions.filter { isEffective(it.state) }, emptyNote = EFFECTIVE_GROUP_NOTE)
-            actionGroup("PENDING", actions.filter { it.state == CoreAccessState.PENDING }, groupNote = PENDING_GROUP_NOTE)
-            actionGroup("BLOCKED", actions.filter { it.state == CoreAccessState.BLOCKED })
-            actionGroup("UNKNOWN", actions.filter { it.state == CoreAccessState.UNKNOWN })
-            actionGroup("UNAVAILABLE", actions.filter { it.state == CoreAccessState.UNSUPPORTED })
+            actionGroup("Effective", actions.filter { isEffective(it.state) }, emptyNote = EFFECTIVE_GROUP_NOTE)
+            actionGroup("Pending", actions.filter { it.state == CoreAccessState.PENDING }, groupNote = PENDING_GROUP_NOTE)
+            actionGroup("Blocked", actions.filter { it.state == CoreAccessState.BLOCKED })
+            actionGroup("Unknown", actions.filter { it.state == CoreAccessState.UNKNOWN })
+            actionGroup("Unavailable", actions.filter { it.state == CoreAccessState.UNSUPPORTED })
             SecondaryText("Only actions reported by the shared core appear here, with the stored fact each one comes from. Pending is a local record, not confirmed access.")
-            Eyebrow("REVOKE A CAPABILITY")
+            Eyebrow("Revoke a capability")
             SecondaryText("Revoking one capability records a single deny on this phone. If the access comes from the invitation ceiling, the core refuses and this screen says so instead of reporting success.")
             val revocable = actions.filter { it.source != CorePolicySource.PROFILE }
             if (revocable.isEmpty()) SecondaryText("This build's profile serves none of these actions, so there is no capability to revoke here.")
@@ -898,8 +890,7 @@ private fun DeviceDetails(
                         Text(actionShortLabel(action.kind), fontWeight = FontWeight.Medium)
                         SecondaryText(accessStateChip(action.state) + " · " + policySourceLabel(action.source).lowercase())
                     }
-                    OutlinedButton(onClick = { pendingRevoke = action.kind }, enabled = !busy,
-                        shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Revoke", color = tl.ink) }
+                    SecondaryButton("Revoke", enabled = !busy, modifier = Modifier.wrapContentWidth()) { pendingRevoke = action.kind }
                 }
             }
         }
@@ -910,53 +901,49 @@ private fun DeviceDetails(
     }
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-    OutlinedButton(onClick = onRequestCutOff, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Cut this device off", color = tl.bad) }
-    OutlinedButton(onClick = onRequestForget, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Forget this device", color = tl.bad) }
+    SecondaryButton("Cut this device off…", enabled = !busy, destructive = true) { onRequestCutOff() }
+    SecondaryButton("Forget this device…", enabled = !busy, destructive = true) { onRequestForget() }
     }
     pendingRevoke?.let { kind ->
-        AlertDialog(onDismissRequest = { pendingRevoke = null },
-            title = { Text("Revoke ${actionShortLabel(kind)}?") },
-            text = { Text("This phone records an explicit deny for that capability on ${device.name}. If the access comes from the invitation ceiling, the core refuses and this screen says so instead of reporting success. The device is not contacted.") },
-            confirmButton = { TextButton(onClick = { pendingRevoke = null; onRevoke(kind) }) { Text("Revoke") } },
-            dismissButton = { TextButton(onClick = { pendingRevoke = null }) { Text("Cancel") } })
+        TlConfirmDialog("Revoke ${actionShortLabel(kind)}?",
+            "This phone records an explicit deny for that capability on ${device.name}. If the access comes from the invitation ceiling, the core refuses and this screen says so instead of reporting success. The device is not contacted.",
+            confirmLabel = "Revoke", busy = busy,
+            onConfirm = { pendingRevoke = null; onRevoke(kind) },
+            onDismiss = { pendingRevoke = null })
     }
 }
 
 /** The receipt the core returned, in the core's own terms. Never a success line for a refusal. */
 @Composable
 private fun RemovalOutcome(notice: CoreRemovalNotice, busy: Boolean, onRestore: (String) -> Unit, onDismiss: () -> Unit) {
-    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, Radii.card)
+    val tl = LocalTl.current
+    Column(Modifier.fillMaxWidth().background(tl.soft, Radii.card)
         .padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Eyebrow("RESULT")
-        Text(notice.title, fontWeight = FontWeight.SemiBold)
+        Eyebrow("Result")
+        Text(notice.title, fontWeight = FontWeight.SemiBold, color = tl.ink)
         notice.lines.forEach { SecondaryText(it) }
         notice.forgottenName?.let { name ->
-            OutlinedButton(onClick = { onRestore(name) }, enabled = !busy, shape = Radii.control) {
-                Text("Lift the key block for $name")
-            }
+            SecondaryButton("Lift the key block for $name", enabled = !busy) { onRestore(name) }
             SecondaryText("A restore lifts this phone's refusal. It does not recreate the record that was removed.")
         }
-        TextButton(onClick = onDismiss, enabled = !busy) { Text("Dismiss") }
+        QuietLink("Dismiss", Modifier.alpha(if (busy) 0.5f else 1f)) { if (!busy) onDismiss() }
     }
 }
 
 /** One capability edit's outcome. A ceiling refusal offers cut off instead of success. */
 @Composable
 private fun CapabilityOutcomeCard(notice: CoreCapabilityNotice, busy: Boolean, onCutOff: () -> Unit, onDismiss: () -> Unit) {
-    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, Radii.card)
+    val tl = LocalTl.current
+    Column(Modifier.fillMaxWidth().background(tl.soft, Radii.card)
         .padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Eyebrow(if (notice.applied) "CAPABILITY RESULT" else "CAPABILITY REFUSED")
+        Eyebrow(if (notice.applied) "Capability result" else "Capability refused")
         Text(notice.title, fontWeight = FontWeight.SemiBold,
-            color = if (notice.applied) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error)
+            color = if (notice.applied) tl.ink else tl.bad)
         notice.lines.forEach { SecondaryText(it) }
         if (notice.offerCutOff) {
-            OutlinedButton(onClick = onCutOff, enabled = !busy, shape = Radii.control) {
-                Text("Cut this device off")
-            }
+            SecondaryButton("Cut this device off…", enabled = !busy, destructive = true) { onCutOff() }
         }
-        TextButton(onClick = onDismiss, enabled = !busy) { Text("Dismiss") }
+        QuietLink("Dismiss", Modifier.alpha(if (busy) 0.5f else 1f)) { if (!busy) onDismiss() }
     }
 }
 
@@ -964,13 +951,12 @@ private fun CapabilityOutcomeCard(notice: CoreCapabilityNotice, busy: Boolean, o
 private fun RemovalConfirmDialog(mode: CoreRemovalMode, name: String, busy: Boolean,
     onDismiss: () -> Unit, onConfirm: () -> Unit) {
     val forget = mode == CoreRemovalMode.FORGET
-    AlertDialog(onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(if (forget) "Forget $name?" else "Cut off $name?") },
-        text = { Text(if (forget)
+    TlConfirmDialog(if (forget) "Forget $name?" else "Cut off $name?",
+        if (forget)
             "This phone removes the stored device record and writes a key block that refuses the old device key. The device is not contacted and nothing is removed on it. This cannot be undone from this phone."
-            else "This phone keeps the record and marks the device revoked. The device is refused when it next checks in. An active session is not ended by this call.") },
-        confirmButton = { TextButton(onClick = onConfirm, enabled = !busy) { Text(if (forget) "Forget" else "Cut off") } },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") } })
+            else "This phone keeps the record and marks the device revoked. The device is refused when it next checks in. An active session is not ended by this call.",
+        confirmLabel = if (forget) "Forget" else "Cut off", destructive = true, busy = busy,
+        onConfirm = onConfirm, onDismiss = onDismiss)
 }
 
 @Composable
@@ -1055,7 +1041,7 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
         Column(Modifier.fillMaxWidth().panel().padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
             Eyebrow("Your file code")
-            Text(code, style = TlType.mono.copy(fontSize = 32.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp), color = tl.ink)
+            SpokenCode(code)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatusDot(online = null, pulsing = true, size = 8.dp)
                 Text("Enter this code on the receiving device. Waiting for it to connect…", style = TlType.small, color = tl.sub)
@@ -1078,9 +1064,8 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
             }
         }
     }
-    OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy && !reading, shape = Radii.control,
-        border = BorderStroke(1.dp, tl.rule), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
-        Text(if (names.isEmpty()) "Choose files" else "Choose different files", color = tl.ink)
+    SecondaryButton(if (names.isEmpty()) "Choose files" else "Choose different files", enabled = !busy && !reading) {
+        picker.launch(arrayOf("*/*"))
     }
     val sendLabel = when {
         !sendable -> "Sending unavailable"
@@ -1143,52 +1128,29 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
     }
 }
 
-private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transparent, Radii.control))
-
-@Composable internal fun PrimaryButton(text: String, busy: Boolean = false, enabled: Boolean = true, spoken: String? = null,
-    onClick: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val showProgress = delayedBusy(busy)
-    Button(onClick, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)
-        .then(if (spoken != null) Modifier.semantics { contentDescription = spoken } else Modifier),
-        shape = Radii.control, colors = ButtonDefaults.buttonColors(containerColor = colors.onBackground, contentColor = colors.background)) {
-        if (showProgress) {
-            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = colors.onSurfaceVariant)
-            Spacer(Modifier.width(9.dp))
-        }
-        Text(if (showProgress) "Please wait…" else text, fontWeight = FontWeight.SemiBold)
-    }
-}
-
-@Composable private fun delayedBusy(busy: Boolean): Boolean {
-    var show by remember { mutableStateOf(false) }
-    LaunchedEffect(busy) {
-        show = false
-        if (busy) { delay(300); show = true }
-    }
-    return busy && show
-}
-
-@Composable private fun tunlionSwitchColors() = SwitchDefaults.colors(
-    checkedTrackColor = MaterialTheme.colorScheme.onBackground,
-    checkedThumbColor = MaterialTheme.colorScheme.background,
-    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
-    uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
-    uncheckedBorderColor = MaterialTheme.colorScheme.outline,
-)
-
-@Composable private fun TunlionMark(modifier: Modifier) {
-    val ink = MaterialTheme.colorScheme.onBackground
-    val accent = MaterialTheme.colorScheme.primary
-    Canvas(modifier) {
-        val factor = size.minDimension / 80f
-        val arch = Path().apply {
-            moveTo(12f, 74f); lineTo(12f, 24f); quadraticTo(12f, 10f, 26f, 10f)
-            lineTo(54f, 10f); quadraticTo(68f, 10f, 68f, 24f); lineTo(68f, 74f)
-        }
-        withTransform({ scale(factor, factor, pivot = androidx.compose.ui.geometry.Offset.Zero) }) {
-            drawPath(arch, ink, style = Stroke(width = 10f))
-            drawRect(accent, androidx.compose.ui.geometry.Offset(33f, 46f), androidx.compose.ui.geometry.Size(14f, 28f))
+/**
+ * The floating Send: ink, the one shadow in the app. Extended at the top of
+ * Home; a round icon button once the list scrolls.
+ */
+@Composable
+private fun SendFab(expanded: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val tl = LocalTl.current
+    val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val pressed by press.collectIsPressedAsState()
+    Row(modifier.height(56.dp).shadow(6.dp, Radii.card).clip(Radii.card).background(tl.ink, Radii.card)
+        .pressScale(pressed).clickable(press, androidx.compose.foundation.LocalIndication.current,
+            role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
+        .semantics { contentDescription = "Send files" }
+        .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))
+        .padding(horizontal = if (expanded) 20.dp else 16.dp),
+        horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+        Icon(SendIcon, null, tint = tl.inv, modifier = Modifier.size(20.dp))
+        if (expanded) {
+            Spacer(Modifier.width(10.dp))
+            Text("Send", style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = tl.inv)
         }
     }
 }
+
+
+

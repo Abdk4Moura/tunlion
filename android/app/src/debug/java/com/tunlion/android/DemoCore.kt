@@ -13,7 +13,8 @@ class DemoCore : TunlionCore {
         demo("laptop", true, "lan", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
         demo("build-01", true, "direct", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
         demo("nas", true, "relayed", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
-        demo("old-desktop", false, null, CoreRelationship.FLEET, send = CoreAccessState.UNKNOWN),
+        demo("old-desktop", false, null, CoreRelationship.FLEET, send = CoreAccessState.UNKNOWN,
+            link = LinkState.Offline("3 days ago")),
         demo("jane-laptop", true, "direct", CoreRelationship.PAIRED, send = CoreAccessState.PENDING),
         demo("ci-runner-7", null, null, CoreRelationship.TEMPORARY, send = CoreAccessState.BLOCKED, expiry = "ends today at 18:00"),
     )
@@ -35,7 +36,7 @@ class DemoCore : TunlionCore {
     override fun discardIdentity() = Unit
     override suspend fun start(): CoreResult { running = true; return CoreResult.Success }
     override suspend fun stop(): CoreResult { running = false; return CoreResult.Success }
-    override suspend fun joinCode(code: String, remember: Boolean): CoreResult = no()
+    override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = CoreJoinOutcome.Failed(no())
     override suspend fun receiveCode(code: String): CoreResult = no()
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = InvitationPreviewResult.Failed(no())
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome = CoreJoinOutcome.Failed(no())
@@ -80,10 +81,11 @@ class DemoCore : TunlionCore {
     }
 
     private fun demo(name: String, online: Boolean?, route: String?, rel: CoreRelationship,
-        send: CoreAccessState, expiry: String? = null) = CoreDevice(
+        send: CoreAccessState, expiry: String? = null, link: LinkState? = null) = CoreDevice(
         id = "demo-$name", name = name, online = online, route = route,
         plainLine = "Sample device for the design demo.", canSendFiles = send == CoreAccessState.AVAILABLE,
         canOpenShell = false, relationship = rel, expiry = expiry,
+        link = link ?: linkFromPresence(online, route, null),
         actions = listOf(CoreAction(CoreActionKind.SEND, send, "Sample state"),
             CoreAction(CoreActionKind.RECEIVE_INBOX, CoreAccessState.AVAILABLE, "Sample state")))
     // Settings > Owner keys: the chip key's first screen. Setting up makes a

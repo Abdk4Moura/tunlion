@@ -47,6 +47,22 @@ internal object JoinEntry {
 
     fun isInvitation(raw: String): Boolean = raw.trimStart().startsWith(INVITE_PREFIX)
 
+    /** The join link every QR carries: `https://tunlion.net/j#<code>`, the code in the fragment. */
+    const val JOIN_LINK_PREFIX = "https://tunlion.net/j#"
+
+    /**
+     * The code inside a join link, cleaned as typed words are, or null when
+     * [raw] is not one. The fragment is the code alone: no path, query or
+     * second fragment may follow it.
+     */
+    fun linkCode(raw: String): String? {
+        val t = raw.trim()
+        if (!t.startsWith(JOIN_LINK_PREFIX)) return null
+        val fragment = t.removePrefix(JOIN_LINK_PREFIX)
+        if (fragment.isEmpty() || fragment.any { it == '/' || it == '?' || it == '#' || it.isWhitespace() }) return null
+        return canonical(fragment).takeIf { it.isNotEmpty() }
+    }
+
     /** Text that is secret material, held whole and never drawn: an invitation or a join key. */
     fun isSecret(raw: String): Boolean = raw.trimStart().let { it.startsWith(INVITE_PREFIX) || it.startsWith(KEY_PREFIX) }
 
@@ -91,6 +107,9 @@ internal object JoinEntry {
     fun classify(raw: String): Input {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return Input.Empty
+        // A join link is the code it carries: classify the fragment exactly
+        // as if the words had been typed.
+        linkCode(trimmed)?.let { return classify(it) }
         val code = if (isSecret(trimmed)) trimmed else canonical(trimmed)
         if (code.isEmpty()) return Input.Empty
         return when (joinText(code)) {
@@ -141,6 +160,7 @@ internal object JoinEntry {
         if (text.isEmpty()) return Paste.Refuse(JoinStrings.CLIP_EMPTY)
         if (text.startsWith(INVITE_PREFIX)) return Paste.Fill(text)
         if (text.startsWith(KEY_PREFIX)) return if (isJoinKey(text)) Paste.Fill(text) else Paste.Refuse(JoinStrings.KEY_CUT)
+        linkCode(text)?.let { return Paste.Fill(it) }
         // A code is short; a long paste that is not an invitation is something else (a link, a note).
         if (text.length > MAX_CODE + 16) return Paste.Refuse(JoinStrings.CLIP_NOT_CODE)
         val code = canonical(text)
@@ -212,14 +232,14 @@ internal object JoinStrings {
     const val AS_MINE = "One of my devices"
     const val AS_MINE_SUB = "It stays, and your other devices treat it as yours."
     const val AS_TEMP = "Temporary"
-    const val AS_TEMP_SUB = "It gets only what was shared, and leaves when that ends."
+    const val AS_TEMP_SUB = "It gets only what was shared with this key, and leaves when it ends."
     const val WAITING_TITLE = "Waiting for your approval"
     const val WAITING_SUB = "This phone becomes one of your devices once you approve it with your owner key."
     const val WAITING_NOTE = "This phone is a temporary member until then. You can leave this screen: the approval reaches it when you give it."
     const val WAITING_ENDED = "Not one of your devices"
     const val WAITING_OFF = "This phone is off, so the approval can't reach it. Make it available, then approve it on your device."
     const val MAKE_AVAILABLE = "Make this phone available"
-    const val THIS_PHONE = "This phone"
+    const val THIS_PHONE = "This phone's key"
     fun numberSpoken(n: Int) = "Number $n"
     fun homeWaiting(n: Int) = if (n > 0) "Approve this phone on one of your devices with the number $n." else "Approve this phone on one of your devices."
     fun askEnds(whenText: String) = "Ask ends $whenText"

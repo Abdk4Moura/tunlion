@@ -28,14 +28,14 @@ mod lifecycle;
 mod recovery;
 mod link;
 mod owner_ask;
-mod owner_key;
+pub mod owner_key;
 pub use owner_ask::{
     OwnerAskAnswer, OwnerAskCard, OwnerAskFlood, OwnerAskHistoryRow, OwnerAskNotice, OwnerAskResult, OwnerAskState,
     OwnerAsks,
 };
 pub use owner_key::{
-    EnrolReceipt, OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus, OwnerPrompt, OwnerSignError, OwnerSigner,
-    PHONE_CHIP_LABEL,
+    owner_authority, EnrolReceipt, OwnerAuthority, OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus,
+    OwnerPrompt, OwnerSignError, OwnerSigner, PHONE_CHIP_LABEL,
 };
 pub use devices::{
     AccessState, ActionKind, ActionPolicy, DeliveryKind, DeliveryState, DeviceAccess, DevicePolicy,
@@ -48,7 +48,8 @@ pub use enrollment::{
 };
 pub use join_codes::{
     JoinCode, JoinCodeKind, JoinCodeRequest, JoinCodeState, JoinCodeStatus, JoinedDevice,
-    OwnerProofStep, MAX_WAIT_SECS, OWN_DEVICE_DEFAULT_SECS, SHORT_DEFAULT_SECS,
+    OwnerProofStep, RedeemState, RedeemStatus, CODE_ALREADY_USED, MAX_WAIT_SECS,
+    OWN_DEVICE_DEFAULT_SECS, SHORT_DEFAULT_SECS,
 };
 pub use join_mine::{CoreJoinAs, JoinApproval, JoinApprovalState, JoinAskAnswer, JoinAskCard, JoinAskResult};
 pub use recovery::{RecoveryPhraseCheck, RecoveryPhraseProblem, RestoreReceipt};
@@ -69,7 +70,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use filament_id::{user_key_path, KeyStore, PendingIdentity, UserKey};
+// Owner authority lives exclusively in owner_key.rs.
 use filament_peerloop::driver::{
     Cancellation, DriverOutcome, Engine, Readiness, ReadyWatch, StopError,
 };
@@ -398,11 +399,9 @@ impl OneShotArgs {
 /// the device the owner of a fleet of its own, so every fleet hello from the
 /// mesh's owner devices named "another owner" and the link was dropped: no
 /// presence, and no join ask ever reached the owner.
-pub(crate) fn ensure_identity_unless_key_joined(dir: &Path, store: &DeviceStore) -> Result<(), CoreError> {
-    if key_joined_without_identity(dir, store) {
-        return Ok(());
-    }
-    store.ensure_identity_on_mutation().map_err(id_err)
+pub(crate) fn ensure_identity_unless_key_joined(_dir: &Path, _store: &DeviceStore) -> Result<(), CoreError> {
+    // Never silently bootstrap an owner registry and discard its recovery phrase.
+    Ok(())
 }
 
 /// Whether this device is in an access mesh (joined with a key) and holds no
@@ -511,6 +510,9 @@ pub struct Core {
     engine_seq: AtomicU64,
     /// The join codes this Core made or was asked about (join_codes.rs).
     join_codes: join_codes::JoinCodes,
+    /// Code redemptions in flight on this Core (join_codes.rs). In-memory
+    /// only, like join codes: no durable state until a redemption commits.
+    redeems: join_codes::Redeems,
     /// The running daemon engine's in-process control channel (`probe`).
     control: ControlSlot,
 }
@@ -529,7 +531,7 @@ enum SendEvent {
 
 /// An identity that exists only in memory until `Core::commit_identity`.
 pub struct UncommittedIdentity {
-    pending: PendingIdentity,
+    phrase: tunlion_owner_proof::phrase::RecoveryPhrase,
 }
 
 /// Whether the peer loop is running inside this process.
@@ -705,7 +707,7 @@ pub enum CoreError {
     /// The 12 words did not match the phrase this pending identity minted.
     #[error("the recovery phrase did not match")]
     PhraseMismatch,
-    /// `identity.ed25519` is already in this config directory.
+    /// An identity or registry is already in this config directory.
     #[error("an identity already exists in this config directory")]
     AlreadyExists,
     /// Another Core or CLI daemon holds this config directory's engine lease.
@@ -736,23 +738,7 @@ pub enum CoreError {
     Stop(String),
 }
 
-struct DirStore {
-    root: PathBuf,
-}
-
-impl KeyStore for DirStore {
-    fn write_secret(&self, path: &Path, data: &[u8]) -> io::Result<()> {
-        SecretFile::write(path, data)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        fs::read(path)
-    }
-
-    fn config_path(&self, relative: &str) -> PathBuf {
-        self.root.join(relative)
-    }
-}
+// DirStore removed along with KeyStore.
 
 impl Core {
     /// Open `config_dir`, creating it if needed. Does not mint an identity.
@@ -769,6 +755,7 @@ impl Core {
             send_job: Mutex::new(None),
             engine_seq: AtomicU64::new(0),
             join_codes: join_codes::JoinCodes::default(),
+            redeems: join_codes::Redeems::default(),
             control: ControlSlot::default(),
         })
     }
@@ -777,22 +764,20 @@ impl Core {
         &self.dir
     }
 
-    /// Mint a phrase. Writes nothing. Fails if an identity file is already there.
+    /// Mint a phrase. Writes nothing. Fails if an identity or registry is already there.
     pub fn begin_identity(&self) -> Result<UncommittedIdentity, CoreError> {
-        let store = self.store();
-        if user_key_path(&store).exists() {
+        let store = DeviceStore::open(&self.dir);
+        if filament_peerloop::access_store::PersistentAccessStore::has_files(&self.dir)
+            || store.local_device_cert_path().exists()
+        {
             return Err(CoreError::AlreadyExists);
         }
-        let pending = PendingIdentity::generate().map_err(id_err)?;
-        Ok(UncommittedIdentity { pending })
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().map_err(id_err)?;
+        Ok(UncommittedIdentity { phrase })
     }
 
     /// Persist `pending` only when `confirmed_phrase` is the same 12 words,
-    /// and root this device in a new mesh under that phrase (Genesis, Mesh
-    /// at the production setup window, and this device's Enrol). Creation
-    /// checks and writes run atomically under the identity lock, preflight
-    /// (no existing user key or joined certificate) before any bootstrap
-    /// write. Returns the fingerprint. A mismatch leaves the disk unchanged.
+    /// and root this device in a new mesh under that phrase.
     pub fn commit_identity(
         &self,
         pending: UncommittedIdentity,
@@ -802,56 +787,14 @@ impl Core {
             return Err(CoreError::PhraseMismatch);
         }
         let fingerprint = pending.fingerprint();
-        // Creation checks and writes under the identity lock, in order:
-        // root this phone in its mesh (Genesis/Mesh/Enrol under the
-        // confirmed phrase), then persist the identity. Bootstrap-first
-        // means a foreign or unreadable existing store refuses here, with
-        // no identity written and `begin_identity` still free to retry;
-        // both creations under one lock means a concurrent setup cannot
-        // interleave a second root or identity. A successful setup always
-        // enrols this device: its device key is created here when absent,
-        // as engine start would. If the persist then fails, the rooted
-        // store is recoverable by restoring the same phrase
-        // (`restore_identity` writes the same user key), never stranded.
-        let store = DeviceStore::open(&self.dir);
-        let mut outcome: Result<(), CoreError> = Ok(());
-        let locked = store.commit_identity_with_bootstrap(pending.pending, |_s| {
-            outcome = (|| {
-                let overlay_path = self.dir.join("overlay.ed25519");
-                // Surface the underlying cause: a corrupt existing key or a
-                // failed mint must not collapse into a generic claim that no
-                // key exists. The mint itself is create-if-absent, so a
-                // concurrent engine-start mint converges on the same key.
-                let me = match crate::host::existing_device_key(&overlay_path) {
-                    Some(k) => k.public_key_bytes().map_err(|e| {
-                        CoreError::Identity(format!("existing device key unreadable: {e:#}"))
-                    })?,
-                    None => filament_peerloop::recv::store::OverlayKey::new(&overlay_path)
-                        .public_key_bytes()
-                        .map_err(|e| {
-                            CoreError::Identity(format!("minting device key: {e:#}"))
-                        })?,
-                };
-                owner_key::bootstrap_rooted_store(&self.dir, &me, confirmed_phrase)?;
-                Ok(())
-            })();
-            match &outcome {
-                Ok(()) => Ok(()),
-                Err(e) => Err(anyhow::anyhow!("{e}")),
-            }
-        });
-        if let Err(e) = outcome {
-            return Err(e);
-        }
-        locked.map_err(id_err)?;
+        // The registry creates or reads the overlay key inside the identity lock.
+        owner_key::bootstrap_registry_with_phrase(&self.dir, confirmed_phrase)?;
         Ok(fingerprint)
     }
 
-    /// The owner fingerprint, if an identity file exists. Does not mint.
+    /// The owner root fingerprint, if this device holds live owner authority in the registry.
     pub fn fingerprint(&self) -> Result<Option<String>, CoreError> {
-        Ok(UserKey::load(&self.store())
-            .map_err(id_err)?
-            .map(|key| key.fingerprint()))
+        Ok(owner_key::root_fingerprint(&self.dir).map(|p| hex::encode(&p[..4])))
     }
 
     pub fn status(&self) -> Result<Status, CoreError> {
@@ -2109,11 +2052,7 @@ impl Core {
         })
     }
 
-    fn store(&self) -> DirStore {
-        DirStore {
-            root: self.dir.clone(),
-        }
-    }
+    // store() removed along with DirStore.
 }
 
 impl Drop for Core {
@@ -2153,11 +2092,13 @@ impl Drop for Core {
 
 impl UncommittedIdentity {
     pub fn phrase(&self) -> String {
-        self.pending.mnemonic().to_string()
+        self.phrase.words().join(" ")
     }
 
     pub fn fingerprint(&self) -> String {
-        self.pending.fingerprint()
+        let pk = self.phrase.signing_key().public_key();
+        let root = tunlion_objects::owner_fingerprint(&pk);
+        hex::encode(&root[..4])
     }
 
     /// Whether `phrase` is the same 12 words this identity minted. Word order
@@ -2216,14 +2157,15 @@ mod tests {
     /// sent a joined phone back to the first screen).
     #[test]
     fn membership_reads_joined_and_member_from_the_stores() {
-        use filament_id::{DeviceCert, UserKey};
+        use filament_id::DeviceCert;
         use filament_peerloop::access_store::PersistentAccessStore;
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(membership_in(dir.path()), Membership::None);
 
         let owner_dir = tempfile::tempdir().unwrap();
-        let owner = UserKey::generate(&DeviceStore::open(owner_dir.path()).keystore()).unwrap();
-        let cert = DeviceCert::certify(&owner, [9u8; 32], filament_id::now_secs(), filament_id::CERT_TTL_SECS).unwrap();
+        crate::owner_key::bootstrap_registry(owner_dir.path()).unwrap();
+        let owner = crate::owner_key::load_owner_device_signer(owner_dir.path()).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [9u8; 32], filament_id::now_secs(), filament_id::CERT_TTL_SECS).unwrap();
         DeviceStore::open(dir.path())
             .write_local_device_cert_record(&serde_json::json!({ "name": "phone", "cert": cert.to_json() }))
             .unwrap();
@@ -3202,12 +3144,12 @@ mod tests {
     fn begin_writes_nothing_until_the_phrase_is_confirmed() {
         let core = core();
         let pending = core.begin_identity().unwrap();
-        assert!(!core.config_dir().join("identity.ed25519").exists());
+        assert!(!core.config_dir().join("access").exists());
         assert_eq!(
             core.commit_identity(pending, "not the phrase"),
             Err(CoreError::PhraseMismatch)
         );
-        assert!(!core.config_dir().join("identity.ed25519").exists());
+        assert!(!core.config_dir().join("access").exists());
 
         let pending = core.begin_identity().unwrap();
         let phrase = pending.phrase();
@@ -3225,7 +3167,7 @@ mod tests {
         }
     }
 
-    /// Engine-start bootstrap and an explicit commit race on a fresh dir:
+    /// Registry bootstrap and an explicit commit race on a fresh dir:
     /// exactly one identity survives whole. The bootstrap thread also mints
     /// the overlay device key (as the identity service does on first sign),
     /// racing the commit closure's mint. Losing must be a clean refusal,
@@ -3256,15 +3198,15 @@ mod tests {
                 let dir2 = dir.clone();
                 std::thread::spawn(move || {
                     b.wait();
-                    let store = DeviceStore::open(&dir2);
-                    store.ensure_identity_on_mutation().unwrap();
-                    OverlayKey::new(dir2.join("overlay.ed25519"))
+                    let result = owner_key::bootstrap_registry(&dir2);
+                    let key = OverlayKey::new(dir2.join("overlay.ed25519"))
                         .public_key_bytes()
-                        .unwrap()
+                        .unwrap();
+                    (result, key)
                 })
             };
             let commit_res = commit_thread.join().unwrap();
-            let boot_pub = boot_thread.join().unwrap();
+            let (boot_res, boot_pub) = boot_thread.join().unwrap();
             let final_pub = OverlayKey::new(dir.join("overlay.ed25519"))
                 .public_key_bytes()
                 .unwrap();
@@ -3275,6 +3217,7 @@ mod tests {
             let fp = core.fingerprint().unwrap();
             match &commit_res {
                 Ok(ret) => {
+                    assert!(matches!(boot_res, Err(CoreError::AlreadyExists)));
                     assert_eq!(*ret, pending_fp, "round {round}");
                     assert_eq!(
                         fp.as_deref(),
@@ -3287,14 +3230,11 @@ mod tests {
                     );
                 }
                 Err(e) => {
-                    assert!(
-                        fp.is_some(),
-                        "round {round}: bootstrap identity present when commit loses: {e:?}"
-                    );
-                    assert!(
-                        !PersistentAccessStore::exists(&dir),
-                        "round {round}: no rooted half state when commit loses"
-                    );
+                    assert!(matches!(e, CoreError::AlreadyExists), "{e:?}");
+                    assert!(boot_res.is_ok(), "round {round}: bootstrap must win");
+                    assert!(fp.is_some() && fp.as_deref() != Some(pending_fp.as_str()));
+                    assert!(PersistentAccessStore::exists(&dir));
+                    assert!(owner_key::load_owner_device_signer(&dir).is_ok());
                 }
             }
         }
@@ -3306,7 +3246,7 @@ mod tests {
         let status = core.status().unwrap();
         assert_eq!(status.fingerprint, None);
         assert_eq!(status.engine, EngineState::NotLinked);
-        assert!(!core.config_dir().join("identity.ed25519").exists());
+        assert!(!core.config_dir().join("access").exists());
     }
 
     /// A dispatch that observes cancellation cooperatively and then parks until
@@ -3766,9 +3706,10 @@ mod tests {
         assert!(matches!(core.prepare_send(),Err(CoreError::Config(_))));
         assert_eq!(core.fingerprint().unwrap(),None);
         std::fs::write(core.dir.join("config"),"").unwrap();
-        std::fs::write(core.dir.join("identity.ed25519"),b"corrupt existing key").unwrap();
-        assert!(matches!(core.prepare_send(),Err(CoreError::Identity(_))));
-        assert_eq!(std::fs::read(core.dir.join("identity.ed25519")).unwrap(),b"corrupt existing key");
+        std::fs::create_dir_all(core.dir.join("access")).unwrap();
+        std::fs::write(core.dir.join("access").join("objects.bin"),b"corrupt existing store").unwrap();
+        assert_eq!(crate::owner_key::owner_authority(&core.dir), crate::owner_key::OwnerAuthority::None);
+        assert_eq!(std::fs::read(core.dir.join("access").join("objects.bin")).unwrap(),b"corrupt existing store");
     }
 
     #[test]

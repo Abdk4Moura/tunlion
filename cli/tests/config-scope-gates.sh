@@ -8,7 +8,7 @@
 #
 # Gates:
 #   A  a new XDG_CONFIG_HOME dir next to a live default config: before init it
-#      holds NO file (the default config's identity.ed25519, overlay.ed25519,
+#      holds NO file (the default config's access/owner-device.pkcs8, overlay.ed25519,
 #      proxy.token, devices.json and up.pid were copied into it), init there
 #      creates a NEW identity, and `status`/`down` there neither report nor stop
 #      the default config's daemon.
@@ -87,7 +87,7 @@ echo "## XDG_CONFIG_HOME is ${#XDG} bytes"
 # Any command runs the legacy migration; status is the read-only one.
 xdgc timeout 20 "$BIN" status >"$WORK/xdg-status0.log" 2>&1; rcS0=$?
 # Leaked: any file of the default config that now also exists in the new one,
-# by name (identity.ed25519, overlay.ed25519, proxy.token, devices.json, up.pid,
+# by name (access/owner-device.pkcs8, overlay.ed25519, proxy.token, devices.json, up.pid,
 # the logs...). The one exception is the permissions-migration stamp, which
 # every command writes into its OWN config dir (its content is a version
 # number, not state copied from anywhere).
@@ -101,7 +101,7 @@ others=$(find "$XDG" -type f ! -name permissions-migration 2>/dev/null | sed "s|
 xdgc "$BIN" init --name bravo --recovery-file "$WORK/bravo-rec.txt" --yes >"$WORK/xdg-init.log" 2>&1; rcI=$?
 NEWCFG="$XDG/tunlion"
 same_key=no
-cmp -s "$DEFCFG/identity.ed25519" "$NEWCFG/identity.ed25519" 2>/dev/null && same_key=yes
+cmp -s "$DEFCFG/access/owner-device.pkcs8" "$NEWCFG/access/owner-device.pkcs8" 2>/dev/null && same_key=yes
 xdgc timeout 20 "$BIN" status >"$WORK/xdg-status.log" 2>&1
 xdgc timeout 20 "$BIN" down -y >"$WORK/xdg-down.log" 2>&1; rcD=$?
 sleep 1
@@ -114,7 +114,7 @@ sed 's/^/    status: /' "$WORK/xdg-status.log" | head -3
 sed 's/^/    down:   /' "$WORK/xdg-down.log" | head -3
 echo "## default daemon (pid $DPID) alive after down in the new dir: $alive"
 sed 's/^/    default status: /' "$WORK/dflt-status.log" | head -2
-if [ -z "$leaked" ] && [ "$rcI" = "0" ] && [ "$same_key" = "no" ] && [ -f "$NEWCFG/identity.ed25519" ] \
+if [ -z "$leaked" ] && [ "$rcI" = "0" ] && [ "$same_key" = "no" ] && [ -f "$NEWCFG/access/owner-device.pkcs8" ] \
    && ! grep -q "already has identity" "$WORK/xdg-init.log" \
    && ! grep -q "pid $DPID" "$WORK/xdg-status.log" "$WORK/xdg-down.log" \
    && [ "$alive" = "yes" ] && grep -qE "up( but degraded)? \(pid $DPID\)" "$WORK/dflt-status.log"; then

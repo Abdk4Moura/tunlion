@@ -695,8 +695,8 @@ async fn recv_run(
                 log.debug("enrollment closed (no armed keys: mint or arm a join-key to open)");
             }
             let enroll = if ports.identity.is_armed() {
-                host.user_key()
-                    .map(|uk| ports.identity.enroll_channel(&uk.public_key_bytes()))
+                host.owner_pub()
+                    .map(|pub_bytes| ports.identity.enroll_channel(&pub_bytes))
             } else {
                 None
             };

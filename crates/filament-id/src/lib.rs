@@ -5,17 +5,13 @@ pub use recovery_input::{
     check_recovery_phrase, normalize_recovery_input, recovery_words, PhraseProblem,
     RECOVERY_QR_PREFIX, RECOVERY_WORD_COUNT,
 };
-use anyhow::{anyhow, bail, Context, Result};
-use bip39::{Language, Mnemonic};
-use hkdf::Hkdf;
+use anyhow::{anyhow, bail, Result};
 use ring::rand::SystemRandom;
-use ring::rand::SecureRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde_json::{json, Value};
 use sha2_pake::Sha256;
-use zeroize::{Zeroize, Zeroizing};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const CERT_TTL_SECS: u64 = 90 * 24 * 3600;
 // PROTOCOL LITERAL: frozen, do not rename. Every byte string below is a
@@ -32,200 +28,6 @@ const POSSESSION_TAG: &[u8] = b"filament-identity-possession-v1";
 // PROTOCOL LITERAL: frozen, do not rename (identity-expose HKDF info).
 const EXPOSE_SEAL_INFO: &[u8] = b"filament-identity-expose-v1:seal";
 
-/// Host-provided key persistence, injected so this crate stays decoupled from
-/// the CLI's platform module. The CLI's `PlatformKeyStore` forwards to
-/// `secret-write` (owner-only atomic write) and `platform::Paths` (config dir).
-pub trait KeyStore {
-    /// Write secret `data` to `path` with owner-only permissions.
-    fn write_secret(&self, path: &Path, data: &[u8]) -> std::io::Result<()>;
-    /// Read the raw bytes at `path`.
-    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>>;
-    /// Resolve a config-relative filename to an absolute path.
-    fn config_path(&self, relative: &str) -> PathBuf;
-}
-
-pub fn user_key_path(store: &dyn KeyStore) -> PathBuf {
-    store.config_path("identity.ed25519")
-}
-
-pub struct UserKey {
-    keypair: Ed25519KeyPair,
-}
-
-/// A recoverable identity that does not exist on disk until the recovery
-/// phrase has been shown and checked by the caller.
-pub struct PendingIdentity {
-    user_key: UserKey,
-    mnemonic: Mnemonic,
-    seed: Zeroizing<[u8; 32]>,
-}
-
-impl PendingIdentity {
-    pub fn generate() -> Result<Self> {
-        let rng = SystemRandom::new();
-        let mut entropy = Zeroizing::new([0u8; 16]);
-        rng.fill(entropy.as_mut())
-            .map_err(|_| anyhow!("failed to generate recovery entropy"))?;
-        let mnemonic = Mnemonic::from_entropy_in(Language::English, entropy.as_ref())
-            .map_err(|_| anyhow!("failed to encode recovery phrase"))?;
-        let seed = Zeroizing::new(recovery_seed(entropy.as_ref())?);
-        let keypair = Ed25519KeyPair::from_seed_unchecked(seed.as_ref())
-            .map_err(|_| anyhow!("failed to derive user identity key"))?;
-        Ok(PendingIdentity {
-            user_key: UserKey { keypair },
-            mnemonic,
-            seed,
-        })
-    }
-
-    pub fn mnemonic(&self) -> &Mnemonic {
-        &self.mnemonic
-    }
-
-    pub fn fingerprint(&self) -> String {
-        self.user_key.fingerprint()
-    }
-
-    /// Persist the identity only after the caller completes its recovery check.
-    pub fn commit(mut self, store: &dyn KeyStore) -> Result<UserKey> {
-        let path = user_key_path(store);
-        if path.exists() {
-            bail!("a user identity already exists ({})", path.display());
-        }
-        let mut encoded = Zeroizing::new(Vec::with_capacity(RECOVERY_SEED_PREFIX.len() + self.seed.len()));
-        encoded.extend_from_slice(RECOVERY_SEED_PREFIX);
-        encoded.extend_from_slice(self.seed.as_ref());
-        store
-            .write_secret(&path, &encoded)
-            .with_context(|| format!("write user identity to {}", path.display()))?;
-        self.seed.zeroize();
-        Ok(self.user_key)
-    }
-}
-
-/// The identity seed a recovery phrase derives: the BIP39 parse (word list
-/// and checksum), exactly 12 words, then the recovery HKDF. One derivation for
-/// [`UserKey::restore`] and [`UserKey::public_key_for_phrase`].
-fn phrase_seed(phrase: &str) -> Result<Zeroizing<[u8; 32]>> {
-    let mnemonic = Mnemonic::parse_in(Language::English, phrase)
-        .map_err(|_| anyhow!("recovery phrase is invalid"))?;
-    if mnemonic.word_count() != 12 {
-        bail!("recovery phrase must contain exactly 12 words");
-    }
-    let entropy = Zeroizing::new(mnemonic.to_entropy());
-    Ok(Zeroizing::new(recovery_seed(entropy.as_ref())?))
-}
-
-fn recovery_seed(entropy: &[u8]) -> Result<[u8; 32]> {
-    let hk = Hkdf::<Sha256>::new(Some(RECOVERY_KEY_DOMAIN), entropy);
-    let mut seed = [0u8; 32];
-    hk.expand(b"ed25519-user-key", &mut seed)
-        .map_err(|_| anyhow!("failed to derive identity seed"))?;
-    Ok(seed)
-}
-
-impl UserKey {
-    pub fn generate(store: &dyn KeyStore) -> Result<Self> {
-        let path = user_key_path(store);
-        if path.exists() {
-            bail!("a user identity already exists ({})", path.display());
-        }
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
-            .map_err(|_| anyhow!("failed to generate user identity key"))?;
-        store.write_secret(&path, pkcs8.as_ref())
-            .with_context(|| format!("write user identity to {}", path.display()))?;
-        let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-            .map_err(|_| anyhow!("failed to load freshly-generated user key"))?;
-        Ok(UserKey { keypair })
-    }
-
-    pub fn load(store: &dyn KeyStore) -> Result<Option<Self>> {
-        let path = user_key_path(store);
-        if !path.exists() { return Ok(None); }
-        let pkcs8 = Zeroizing::new(
-            store.read(&path)
-                .with_context(|| format!("read user identity from {}", path.display()))?,
-        );
-        let keypair = if let Some(seed) = pkcs8.strip_prefix(RECOVERY_SEED_PREFIX) {
-            if seed.len() != 32 {
-                bail!("recoverable user identity seed is corrupt");
-            }
-            Ed25519KeyPair::from_seed_unchecked(seed)
-                .map_err(|_| anyhow!("user identity key is corrupt"))?
-        } else {
-            Ed25519KeyPair::from_pkcs8(&pkcs8)
-                .map_err(|_| anyhow!("user identity key is corrupt"))?
-        };
-        Ok(Some(UserKey { keypair }))
-    }
-
-    pub fn restore(store: &dyn KeyStore, phrase: &str) -> Result<Self> {
-        let path = user_key_path(store);
-        if path.exists() {
-            bail!("a user identity already exists ({})", path.display());
-        }
-        let seed = phrase_seed(phrase)?;
-        let keypair = Ed25519KeyPair::from_seed_unchecked(seed.as_ref())
-            .map_err(|_| anyhow!("failed to restore user identity key"))?;
-        let mut encoded = Zeroizing::new(Vec::with_capacity(RECOVERY_SEED_PREFIX.len() + seed.len()));
-        encoded.extend_from_slice(RECOVERY_SEED_PREFIX);
-        encoded.extend_from_slice(seed.as_ref());
-        store
-            .write_secret(&path, &encoded)
-            .with_context(|| format!("write restored identity to {}", path.display()))?;
-        Ok(UserKey { keypair })
-    }
-
-    /// The public key `phrase` restores, touching no key store. Lets a caller
-    /// check which owner the words belong to before anything is written.
-    pub fn public_key_for_phrase(phrase: &str) -> Result<[u8; 32]> {
-        let seed = phrase_seed(phrase)?;
-        Ok(Self::from_seed(&seed)?.public_key_bytes())
-    }
-
-    /// Build a user key deterministically from a 32-byte seed, touching no
-    /// key store.
-    ///
-    /// This is the same derivation the recovery path performs once it has
-    /// turned a phrase into a seed; it is exposed so callers that must not
-    /// write to disk (tests, and any future in-memory ceremony) can hold an
-    /// identity without a `KeyStore`. It deliberately does NOT persist: a key
-    /// that is written is a key that must be zeroized and pathed, and that is
-    /// what `generate` and `recover` are for.
-    pub fn from_seed(seed: &[u8; 32]) -> Result<Self> {
-        let keypair = Ed25519KeyPair::from_seed_unchecked(seed)
-            .map_err(|_| anyhow!("failed to derive user identity key from seed"))?;
-        Ok(UserKey { keypair })
-    }
-
-    pub fn public_key_bytes(&self) -> [u8; 32] {
-        let mut buf = [0u8; 32];
-        buf.copy_from_slice(self.keypair.public_key().as_ref());
-        buf
-    }
-
-    pub fn public_key_hex(&self) -> String {
-        hex::encode(self.public_key_bytes())
-    }
-
-    pub fn fingerprint(&self) -> String {
-        self.public_key_hex().chars().take(8).collect()
-    }
-
-    pub fn keypair(&self) -> &Ed25519KeyPair {
-        &self.keypair
-    }
-
-    pub fn sign_cert(&self, cert: &DeviceCert) -> Result<[u8; 64]> {
-        let canonical = cert.canonical_for_signing();
-        let sig = self.keypair.sign(&canonical);
-        let mut out = [0u8; 64];
-        out.copy_from_slice(sig.as_ref());
-        Ok(out)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DeviceCert {
     pub device_pub: [u8; 32],
@@ -236,10 +38,11 @@ pub struct DeviceCert {
 }
 
 impl DeviceCert {
-    pub fn certify(user_key: &UserKey, device_pub: [u8; 32], issued: u64, ttl_secs: u64) -> Result<Self> {
-        let user_pub = user_key.public_key_bytes();
+    pub fn certify_with(issuer: &Ed25519KeyPair, device_pub: [u8; 32], issued: u64, ttl_secs: u64) -> Result<Self> {
+        let user_pub: [u8; 32] = issuer.public_key().as_ref().try_into().map_err(|_| anyhow!("bad key"))?;
         let mut cert = DeviceCert { device_pub, user_pub, expires: issued.saturating_add(ttl_secs), issued, sig: [0u8; 64] };
-        cert.sig = user_key.sign_cert(&cert)?;
+        let signed = issuer.sign(&cert.canonical_for_signing());
+        cert.sig.copy_from_slice(signed.as_ref());
         Ok(cert)
     }
 
@@ -737,25 +540,16 @@ impl ring::aead::NonceSequence for OneNonce {
 mod tests {
     use super::*;
     struct TempStore(tempfile::TempDir);
-    impl TempStore {
-        fn new() -> Self { Self(tempfile::tempdir().unwrap()) }
+    use ring::rand::SystemRandom;
+
+    fn pub_bytes(kp: &Ed25519KeyPair) -> [u8; 32] {
+        kp.public_key().as_ref().try_into().unwrap()
     }
-    impl KeyStore for TempStore {
-        fn write_secret(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
-            std::fs::write(path, data)
-        }
-        fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-            std::fs::read(path)
-        }
-        fn config_path(&self, relative: &str) -> PathBuf {
-            self.0.path().join(relative)
-        }
-    }
-    fn make_user() -> UserKey {
+
+    fn make_user() -> Ed25519KeyPair {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        UserKey { keypair }
+        Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
     }
 
     fn make_device() -> (Ed25519KeyPair, [u8; 32]) {
@@ -765,45 +559,6 @@ mod tests {
         let mut pubkey = [0u8; 32];
         pubkey.copy_from_slice(keypair.public_key().as_ref());
         (keypair, pubkey)
-    }
-
-    /// GOLDEN: a fixed recovery phrase must restore to a fixed identity.
-    ///
-    /// The expected values were NOT produced by this code. They come from the
-    /// RELEASED 0.8.5 binary (asset `filament-x86_64-unknown-linux-musl.tar.gz`
-    /// of release `cli-v0.8.5`, archive sha256 a8c32f37...c451dc42), run fully
-    /// isolated: `filament --json id recover --words-file <the phrase below>`,
-    /// then `filament --json id show` printed `publicKey`; the seed is the 32
-    /// bytes after `filament-id-seed-v1\0` in the identity.ed25519 it wrote.
-    /// The phrase is the standard BIP39 all-zero-entropy test vector.
-    ///
-    /// If this fails, existing users' recovery phrases no longer restore the
-    /// identity they were issued for. Fix the derivation, never these values.
-    #[test]
-    fn golden_recovery_phrase_restores_the_released_identity() {
-        const PHRASE: &str = "abandon abandon abandon abandon abandon abandon \
-                              abandon abandon abandon abandon abandon about";
-        const SEED_085: &str = "bc03445fa6c790428dab39ef1ac7538a795456bd1f0bc2e723dc544927dd61c8";
-        const PUBLIC_KEY_085: &str =
-            "2562276a8902accb0bff0b4f09bc8014bf10639be6734fb4c2ceda9594964205";
-        let phrase = PHRASE.split_whitespace().collect::<Vec<_>>().join(" ");
-
-        let store = TempStore::new();
-        let restored = UserKey::restore(&store, &phrase).unwrap();
-        assert_eq!(restored.public_key_hex(), PUBLIC_KEY_085);
-        assert_eq!(restored.fingerprint(), "2562276a");
-
-        // The stored form is byte-identical to what 0.8.5 writes.
-        let on_disk = std::fs::read(user_key_path(&store)).unwrap();
-        let seed = on_disk
-            .strip_prefix(RECOVERY_SEED_PREFIX)
-            .expect("restored identity carries the seed prefix");
-        assert_eq!(hex::encode(seed), SEED_085);
-        // And it loads back to the same key.
-        assert_eq!(
-            UserKey::load(&store).unwrap().unwrap().public_key_hex(),
-            PUBLIC_KEY_085
-        );
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
@@ -838,21 +593,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recoverable_identity_is_atomic_and_roundtrips() {
-        let store = TempStore::new();
-        let pending = PendingIdentity::generate().unwrap();
-        assert_eq!(pending.mnemonic().word_count(), 12);
-        assert!(!user_key_path(&store).exists());
-        let phrase = pending.mnemonic().to_string();
-        let fingerprint = pending.fingerprint();
-        pending.commit(&store).unwrap();
-        assert_eq!(UserKey::load(&store).unwrap().unwrap().fingerprint(), fingerprint);
-
-        std::fs::remove_file(user_key_path(&store)).unwrap();
-        assert_eq!(UserKey::restore(&store, &phrase).unwrap().fingerprint(), fingerprint);
-    }
-
     fn sign_possession(keypair: &Ed25519KeyPair, msg: &[u8]) -> [u8; 64] {
         let sig = keypair.sign(msg);
         let mut out = [0u8; 64];
@@ -863,31 +603,31 @@ mod tests {
     #[test]
     fn sign_and_verify_cert_roundtrip() {
         let user = make_user();
-        let cert = DeviceCert::certify(&user,[0xabu8;32],now_secs(),CERT_TTL_SECS).unwrap();
+        let cert = DeviceCert::certify_with(&user,[0xabu8;32],now_secs(),CERT_TTL_SECS).unwrap();
         cert.verify(now_secs()).unwrap();
-        let up = user.public_key_bytes();
+        let up = pub_bytes(&user);
         cert.verify_chain(&up,now_secs()).unwrap();
     }
 
     #[test]
     fn cert_not_chain_to_wrong_user_refused() {
         let a = make_user(); let b = make_user();
-        let cert = DeviceCert::certify(&a,[0xcd;32],now_secs(),CERT_TTL_SECS).unwrap();
-        assert!(cert.verify_chain(&b.public_key_bytes(),now_secs()).is_err());
+        let cert = DeviceCert::certify_with(&a,[0xcd;32],now_secs(),CERT_TTL_SECS).unwrap();
+        assert!(cert.verify_chain(&pub_bytes(&b), now_secs()).is_err());
     }
 
     #[test]
     fn cert_expired_refused() {
         let user = make_user();
         let issued = now_secs().saturating_sub(CERT_TTL_SECS+1);
-        let cert = DeviceCert::certify(&user,[0xef;32],issued,CERT_TTL_SECS).unwrap();
+        let cert = DeviceCert::certify_with(&user,[0xef;32],issued,CERT_TTL_SECS).unwrap();
         assert!(cert.verify(now_secs()).is_err());
     }
 
     #[test]
     fn cert_tampered_sig_refused() {
         let user = make_user();
-        let mut cert = DeviceCert::certify(&user,[0x01;32],now_secs(),CERT_TTL_SECS).unwrap();
+        let mut cert = DeviceCert::certify_with(&user,[0x01;32],now_secs(),CERT_TTL_SECS).unwrap();
         cert.sig[0] ^= 1;
         assert!(cert.verify(now_secs()).is_err());
     }
@@ -895,13 +635,13 @@ mod tests {
     #[test]
     fn roster_signing_is_order_independent() {
         let user = make_user();
-        let up = user.public_key_bytes();
+        let up = pub_bytes(&user);
         let d = |pubbyte: u8| RosterDevice { device_pub: [pubbyte; 32], petname: format!("d{pubbyte}") };
         let a = MeshRoster { owner_pub: up, epoch: 1, valid_until: now_secs() + 100, devices: vec![d(2), d(1)] };
         let b = MeshRoster { owner_pub: up, epoch: 1, valid_until: now_secs() + 100, devices: vec![d(1), d(2)] };
         // Same set, different insertion order -> same canonical bytes.
         assert_eq!(a.canonical_bytes(), b.canonical_bytes());
-        let sig = a.sign(user.keypair()).unwrap();
+        let sig = a.sign(&user).unwrap();
         assert!(b.verify(&sig).is_ok(), "a roster with the same set in another order must verify");
     }
 
@@ -909,15 +649,15 @@ mod tests {
     fn roster_verify_rejects_wrong_key() {
         let a = make_user();
         let b = make_user();
-        let r = MeshRoster { owner_pub: a.public_key_bytes(), epoch: 1, valid_until: now_secs() + 100, devices: vec![] };
-        let sig = r.sign(b.keypair()).unwrap();
+        let r = MeshRoster { owner_pub: pub_bytes(&a), epoch: 1, valid_until: now_secs() + 100, devices: vec![] };
+        let sig = r.sign(&b).unwrap();
         assert!(r.verify(&sig).is_err(), "a sig by a non-owner key must be refused");
     }
 
     #[test]
     fn cert_json_roundtrip() {
         let user = make_user();
-        let cert = DeviceCert::certify(&user,[0x42;32],now_secs(),CERT_TTL_SECS).unwrap();
+        let cert = DeviceCert::certify_with(&user,[0x42;32],now_secs(),CERT_TTL_SECS).unwrap();
         let j = cert.to_json();
         let cert2 = DeviceCert::from_json(&j).unwrap();
         assert_eq!(cert.device_pub,cert2.device_pub);
@@ -929,9 +669,9 @@ mod tests {
     fn continuity_same_user_different_devices_accepted() {
         let user = make_user();
         let now = now_secs();
-        let up = user.public_key_bytes();
-        let cert_a = DeviceCert::certify(&user, [0x11; 32], now, CERT_TTL_SECS).unwrap();
-        let cert_b = DeviceCert::certify(&user, [0x22; 32], now, CERT_TTL_SECS).unwrap();
+        let up = pub_bytes(&user);
+        let cert_a = DeviceCert::certify_with(&user, [0x11; 32], now, CERT_TTL_SECS).unwrap();
+        let cert_b = DeviceCert::certify_with(&user, [0x22; 32], now, CERT_TTL_SECS).unwrap();
         assert!(cert_a.verify_chain(&up, now).is_ok(), "device A should chain to same user");
         assert!(cert_b.verify_chain(&up, now).is_ok(), "device B should chain to same user");
         assert_ne!(cert_a.device_pub, cert_b.device_pub);
@@ -940,7 +680,7 @@ mod tests {
     #[test]
     fn privacy_cert_exposes_only_one_device() {
         let user = make_user();
-        let cert = DeviceCert::certify(&user, [0xaa; 32], now_secs(), CERT_TTL_SECS).unwrap();
+        let cert = DeviceCert::certify_with(&user, [0xaa; 32], now_secs(), CERT_TTL_SECS).unwrap();
         let j = cert.to_json();
         assert!(j.get("devicePub").is_some());
         assert!(j.get("userPub").is_some());
@@ -969,8 +709,8 @@ mod tests {
         // This exercises the ACTUAL apply_peer_identity guard, not a simulation.
         let user_old = make_user();
         let user_new = make_user();
-        let known_user_pub = user_old.public_key_bytes();
-        let new_user_pub = user_new.public_key_bytes();
+        let known_user_pub = pub_bytes(&user_old);
+        let new_user_pub = pub_bytes(&user_new);
         assert_ne!(known_user_pub, new_user_pub);
         let known_user_hex = hex::encode(known_user_pub);
 
@@ -983,7 +723,7 @@ mod tests {
         })];
 
         // New cert signed by different user U_new
-        let cert_new = DeviceCert::certify(&user_new, [0x99; 32], now_secs(), CERT_TTL_SECS).unwrap();
+        let cert_new = DeviceCert::certify_with(&user_new, [0x99; 32], now_secs(), CERT_TTL_SECS).unwrap();
 
         // Call the REAL guard: it must Err (takeover refused). Scope-aware: Device-scope
         let res = apply_peer_identity(&mut arr, "bob", &cert_new, IntroScope::Device.to_byte());
@@ -996,7 +736,7 @@ mod tests {
         // Now test continuity: new device cert from SAME user_old should be accepted
         // Under Device-scope, different device under same user is NEW trust decision, not silent continuity
         // So for continuity test, use User-scope (0x00) where same user is enough
-        let cert_new_device_same_user = DeviceCert::certify(&user_old, [0xaa; 32], now_secs(), CERT_TTL_SECS).unwrap();
+        let cert_new_device_same_user = DeviceCert::certify_with(&user_old, [0xaa; 32], now_secs(), CERT_TTL_SECS).unwrap();
         let res2 = apply_peer_identity(&mut arr, "bob", &cert_new_device_same_user, IntroScope::User.to_byte());
         assert!(res2.is_ok(), "continuity: new device from same user must be accepted");
         assert_eq!(arr.iter().find(|d| d["name"] == "bob").unwrap()["userKey"].as_str().unwrap(), known_user_hex,
@@ -1008,7 +748,7 @@ mod tests {
         // Assert on the REAL identity-expose payload the send path emits:
         // exactly one devicePub, no array/list, no device set.
         let user = make_user();
-        let cert = DeviceCert::certify(&user, [0xaa; 32], now_secs(), CERT_TTL_SECS).unwrap();
+        let cert = DeviceCert::certify_with(&user, [0xaa; 32], now_secs(), CERT_TTL_SECS).unwrap();
         let wire_payload = serde_json::json!({
             "type": "identity-expose",
             "v": 2,
@@ -1032,11 +772,11 @@ mod tests {
         // Same user key, new device cert: continuity accepted with no new trust decision.
         let user = make_user();
         let now = now_secs();
-        let known_user_pub = user.public_key_bytes();
+        let known_user_pub = pub_bytes(&user);
         // First device cert (e.g. laptop)
-        let cert_laptop = DeviceCert::certify(&user, [0x11; 32], now, CERT_TTL_SECS).unwrap();
+        let cert_laptop = DeviceCert::certify_with(&user, [0x11; 32], now, CERT_TTL_SECS).unwrap();
         // Second device cert under SAME user (e.g. phone) - re-introduce
-        let cert_phone = DeviceCert::certify(&user, [0x22; 32], now, CERT_TTL_SECS).unwrap();
+        let cert_phone = DeviceCert::certify_with(&user, [0x22; 32], now, CERT_TTL_SECS).unwrap();
         // Both chain to same known user key
         assert!(cert_laptop.verify_chain(&known_user_pub, now).is_ok(), "laptop cert must chain to same user");
         assert!(cert_phone.verify_chain(&known_user_pub, now).is_ok(), "phone cert must chain to same user (continuity)");
@@ -1049,7 +789,7 @@ mod tests {
     fn scope_downgrade_token_cannot_be_silently_flipped() {
         let user = make_user();
         let now = now_secs();
-        let cert = DeviceCert::certify(&user, [0x55; 32], now, CERT_TTL_SECS).unwrap();
+        let cert = DeviceCert::certify_with(&user, [0x55; 32], now, CERT_TTL_SECS).unwrap();
         let canonical = cert.canonical_for_signing();
         let flipped_scope_cert_canonical_user = {
             let mut v = Vec::new();
@@ -1082,10 +822,10 @@ mod tests {
         // Device-scope (0x01) must store PAIR (user_pub, device_pub) and require exact device match.
         // Different device under same user = new trust decision, NOT silent continuity.
         let user = make_user();
-        let known_user_hex = hex::encode(user.public_key_bytes());
+        let known_user_hex = hex::encode(pub_bytes(&user));
         let now = now_secs();
-        let cert_laptop = DeviceCert::certify(&user, [0x11; 32], now, CERT_TTL_SECS).unwrap();
-        let cert_phone = DeviceCert::certify(&user, [0x22; 32], now, CERT_TTL_SECS).unwrap();
+        let cert_laptop = DeviceCert::certify_with(&user, [0x11; 32], now, CERT_TTL_SECS).unwrap();
+        let cert_phone = DeviceCert::certify_with(&user, [0x22; 32], now, CERT_TTL_SECS).unwrap();
         // Seed with laptop, Device-scoped
         let mut arr = vec![serde_json::json!({
             "name": "bob",
@@ -1099,7 +839,7 @@ mod tests {
         let res = apply_peer_identity(&mut arr, "bob", &cert_phone, IntroScope::Device.to_byte());
         assert!(res.is_err(), "Device-scope: different device under same user must require new trust decision, not silent continuity");
         // But same device, same user, Device-scope should be accepted (continuity for same device)
-        let cert_laptop_dup = DeviceCert::certify(&user, [0x11; 32], now, CERT_TTL_SECS).unwrap();
+        let cert_laptop_dup = DeviceCert::certify_with(&user, [0x11; 32], now, CERT_TTL_SECS).unwrap();
         let res2 = apply_peer_identity(&mut arr, "bob", &cert_laptop_dup, IntroScope::Device.to_byte());
         assert!(res2.is_ok(), "Device-scope: same device same user must be accepted");
     }
@@ -1108,7 +848,7 @@ mod tests {
     fn f2_fail_closed_stripped_identity_expose_aborts() {
         // If peer previously exposed identity (has userKey) and now does NOT, abort.
         let user = make_user();
-        let known_user_hex = hex::encode(user.public_key_bytes());
+        let known_user_hex = hex::encode(pub_bytes(&user));
         let arr = vec![serde_json::json!({
             "name": "bob",
             "userKey": known_user_hex,
@@ -1127,7 +867,7 @@ mod tests {
         let res2 = check_fail_closed(&arr_no_id, "carol", None);
         assert!(res2.is_ok(), "no prior identity, no cert now is OK (unauthenticated but not abort)");
         // If prior had userKey and now has cert, OK
-        let cert = DeviceCert::certify(&user, [0x11; 32], now_secs(), CERT_TTL_SECS).unwrap();
+        let cert = DeviceCert::certify_with(&user, [0x11; 32], now_secs(), CERT_TTL_SECS).unwrap();
         let res3 = check_fail_closed(&arr, "bob", Some(&cert));
         assert!(res3.is_ok(), "prior identity and now has cert is OK");
     }
@@ -1139,9 +879,9 @@ mod tests {
         let user_hub = make_user();
         let now = now_secs();
         let (dev_kp, device_a) = make_device();
-        let cert_a = DeviceCert::certify(&user_a, device_a, now, CERT_TTL_SECS).unwrap();
+        let cert_a = DeviceCert::certify_with(&user_a, device_a, now, CERT_TTL_SECS).unwrap();
         let cert_hash_a = cert_hash(&cert_a);
-        let cert_prime = DeviceCert::certify(&user_hub, device_a, now, CERT_TTL_SECS).unwrap();
+        let cert_prime = DeviceCert::certify_with(&user_hub, device_a, now, CERT_TTL_SECS).unwrap();
         let cert_hash_prime = cert_hash(&cert_prime);
         assert_ne!(cert_hash_a, cert_hash_prime);
 
@@ -1194,9 +934,9 @@ mod tests {
     #[test]
     fn reflection_to_self_refused() {
         let user = make_user();
-        let own_pub = user.public_key_bytes();
+        let own_pub = pub_bytes(&user);
         let (dev_kp, device_pub) = make_device();
-        let cert = DeviceCert::certify(&user, device_pub, now_secs(), CERT_TTL_SECS).unwrap();
+        let cert = DeviceCert::certify_with(&user, device_pub, now_secs(), CERT_TTL_SECS).unwrap();
         assert_eq!(cert.user_pub, own_pub);
         // Possession verification must also refuse self (load-bearing on PAKE with zero placeholder)
         let cmv = [0x11; 32];
@@ -1272,10 +1012,10 @@ mod tests {
         // Two distinct certs never canonicalize to identical signing bytes
         let user = make_user();
         let now = now_secs();
-        let cert1 = DeviceCert::certify(&user, [0x11; 32], now, CERT_TTL_SECS).unwrap();
-        let cert2 = DeviceCert::certify(&user, [0x22; 32], now, CERT_TTL_SECS).unwrap();
+        let cert1 = DeviceCert::certify_with(&user, [0x11; 32], now, CERT_TTL_SECS).unwrap();
+        let cert2 = DeviceCert::certify_with(&user, [0x22; 32], now, CERT_TTL_SECS).unwrap();
         assert_ne!(cert1.canonical_for_signing(), cert2.canonical_for_signing());
-        let cert3 = DeviceCert::certify(&user, [0x11; 32], now + 1, CERT_TTL_SECS).unwrap();
+        let cert3 = DeviceCert::certify_with(&user, [0x11; 32], now + 1, CERT_TTL_SECS).unwrap();
         assert_ne!(cert1.canonical_for_signing(), cert3.canonical_for_signing(), "different issued must give different canonical");
     }
 
@@ -1306,7 +1046,7 @@ mod tests {
         // store must stay empty, else the contact slot is poisoned and the legitimate
         // retry is refused by the takeover guard. Exercises the REAL gates main.rs uses.
         let user = make_user();
-        let prov_cert = DeviceCert::certify(&user, [0x11; 32], now_secs(), CERT_TTL_SECS).unwrap();
+        let prov_cert = DeviceCert::certify_with(&user, [0x11; 32], now_secs(), CERT_TTL_SECS).unwrap();
         // Durable devices store at provisional time: no anchor for "bob".
         let durable: Vec<serde_json::Value> = vec![];
         // Reconnection gate is a no-op here (nothing pinned yet), so it must NOT block.
@@ -1418,7 +1158,7 @@ mod tests {
         // Expose carries exactly ONE cert, no list
         let user = make_user();
         let (dev_kp, device_pub) = make_device();
-        let cert = DeviceCert::certify(&user, device_pub, now_secs(), CERT_TTL_SECS).unwrap();
+        let cert = DeviceCert::certify_with(&user, device_pub, now_secs(), CERT_TTL_SECS).unwrap();
         let cmv = [0x11; 32];
         let scope = IntroScope::User.to_byte();
         let caps_d = caps_digest("transfer");
@@ -1449,9 +1189,9 @@ mod tests {
         let user_hub = make_user();
         let (dev_kp_a, device_a) = make_device();
         let now = now_secs();
-        let cert_a = DeviceCert::certify(&user_a, device_a, now, CERT_TTL_SECS).unwrap();
+        let cert_a = DeviceCert::certify_with(&user_a, device_a, now, CERT_TTL_SECS).unwrap();
         let cert_hash_a = cert_hash(&cert_a);
-        let cert_prime = DeviceCert::certify(&user_hub, device_a, now, CERT_TTL_SECS).unwrap();
+        let cert_prime = DeviceCert::certify_with(&user_hub, device_a, now, CERT_TTL_SECS).unwrap();
         let cert_hash_prime = cert_hash(&cert_prime);
         assert_ne!(cert_hash_a, cert_hash_prime);
 

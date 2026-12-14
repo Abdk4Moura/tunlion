@@ -286,10 +286,10 @@ pub(crate) async fn add_for_cmd(
             ui::say(&crate::own_device::needs_owner_device_line(&holders));
         }
     }
-    let owner_key = crate::identity_flow::ensure_user_key(caps.json)?;
+    let owner_key = crate::identity_flow::ensure_owner_device_signer(caps.json)?;
     let minted = filament_peerloop::invitation::mint_armed(
         &crate::devices_store::store(),
-        owner_key.keypair(),
+        &owner_key,
         &request,
         identity::now_secs(),
     )?;
@@ -1171,7 +1171,7 @@ mod reuse_tests {
     #[test]
     fn cancelling_a_runner_prompt_returns_before_a_mint() {
         // These are the three exits the runner prompts can take; all happen
-        // before `ensure_user_key` and `Invitation::mint`, so a cancel leaves
+        // before `ensure_owner_device_signer` and `Invitation::mint`, so a cancel leaves
         // no token and no file. The destination below is proof the path was
         // never opened by any of them.
         let p = scratch("cancel");

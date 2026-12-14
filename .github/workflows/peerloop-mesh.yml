@@ -5,13 +5,19 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      hosted_baseline:
+        description: "Dispatch only: run moved jobs on GitHub-hosted ubuntu-latest for timing at the same head"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: peerloop-mesh-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
+  group: peerloop-mesh-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -40,13 +46,14 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
     name: peerloop (${{ matrix.profile }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         profile: [minimal, default, dispatch, mesh-nofleet]
     env:
+      CARGO_BUILD_JOBS: "2"
       # Separate jobs and target directories prevent workspace/CLI feature
       # unification from hiding a broken mesh-disabled build.
       CARGO_TARGET_DIR: target/peerloop-${{ matrix.profile }}
@@ -54,6 +61,8 @@ jobs:
       PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Compile all peerloop targets and retain source tests
         shell: bash
         run: |

@@ -20,6 +20,12 @@ on:
   # cli/ alone, so a send or receive change reached main without the browser
   # half ever being run against it (the published edge CLI is what it tests).
   workflow_dispatch:
+    inputs:
+      hosted_baseline:
+        description: "Dispatch only: run moved jobs on GitHub-hosted ubuntu-latest for timing at the same head"
+        required: false
+        default: false
+        type: boolean
   # Standing: after every edge build of main, so each CLI change on main gets
   # the browser half against the binary that was just published.
   workflow_run:
@@ -62,6 +68,8 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -127,7 +135,57 @@ jobs:
           path: ${{ runner.temp }}/temporary-access-e1
           if-no-files-found: ignore
 
+  # Build half on the warm heavy runner: frontend deps, unit tests, and
+  # the same-origin dist, handed to the hosted gates job by artifact. The
+  # gates job needs the redis service container (Docker), which the
+  # self-hosted runner user cannot create, so it stays hosted.
+  browser-build:
+    if: ${{ !github.event.pull_request.draft && (github.event_name != 'workflow_run') }}
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' && github.event_name != 'workflow_run' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend deps
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      # The pure protocol and state tests (plain node, no browser). wire.test
+      # pins the frame layout to the CLI's; it existed but ran nowhere, which
+      # is how the browser kept a 4-byte header for months after the CLI moved
+      # to 12.
+      - name: Frontend unit tests
+        working-directory: frontend
+        run: |
+          set -e
+          for f in $(find src test -name '*.test.mjs' | sort); do
+            echo "== $f"; node "$f"
+          done
+
+      # The built app must talk to its own origin, so the dist is built
+      # WITHOUT a production API base. The consumer gate checks this.
+      - name: Build a same-origin dist
+        working-directory: frontend
+        env:
+          VITE_TUNLION_API: ""
+        run: npm run build
+
+      - name: Upload the frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-dist
+          path: frontend/dist
+          if-no-files-found: error
+
   gates:
+    needs: browser-build
     # Frontend unit tests: nothing to do for a CLI-only edge build.
     if: ${{ !github.event.pull_request.draft && (github.event_name != 'workflow_run') }}
     runs-on: ubuntu-latest
@@ -158,17 +216,6 @@ jobs:
         working-directory: frontend
         run: npm ci --no-audit --no-fund
 
-      # The pure protocol and state tests (plain node, no browser). wire.test
-      # pins the frame layout to the CLI's; it existed but ran nowhere, which
-      # is how the browser kept a 4-byte header for months after the CLI moved
-      # to 12.
-      - name: Frontend unit tests
-        working-directory: frontend
-        run: |
-          set -e
-          for f in $(find src test -name '*.test.mjs' | sort); do
-            echo "== $f"; node "$f"
-          done
 
       - name: Install Chromium and WebKit
         working-directory: frontend
@@ -181,13 +228,13 @@ jobs:
       - name: Install backend deps
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0 redis==8.1.0
 
-      # pake-ux asserts the built app talks to its own origin, so the dist must
-      # be built WITHOUT a production API base. The gate checks this and says so.
-      - name: Build a same-origin dist
-        working-directory: frontend
-        env:
-          VITE_TUNLION_API: ""
-        run: npm run build
+      # The dist was built same-origin (no production API base) by the
+      # browser-build job; the gates check that shape from the artifact.
+      - name: Download the frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: browser-dist
+          path: frontend/dist
 
       - name: relay-honesty
         run: node frontend/tests/relay-honesty.spec.cjs

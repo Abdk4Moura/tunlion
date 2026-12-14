@@ -1,12 +1,6 @@
-# filament-id — multi-device user identity (an SSH-CA-shaped user key over
-# per-device certs), carved out of the CLI. No CA server: a user key signs
-# device certs locally, and continuity is proven peer-to-peer.
-#
-# The one coupling to the host (key persistence: where the user key lives on
-# disk and how it is written with restrictive perms) is injected through the
-# `KeyStore` trait, so this crate has zero dependency on the CLI's platform
-# module. The CLI implements `PlatformKeyStore` (secret-write + platform::Paths)
-# and passes it to `UserKey::generate` / `UserKey::load`.
+# filament-id — multi-device user identity (device certs and possession
+# proofs), carved out of the CLI. No CA server: continuity is proven
+# peer-to-peer via the owner-key registry.
 [package]
 name = "filament-id"
 version = "0.1.4"

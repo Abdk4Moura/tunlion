@@ -26,7 +26,6 @@ class OwnerConsentUiTest {
         compose.setContent { TunlionTheme { TunlionApp(core, false, {}, {}, {}, openedInvitation = bytes) } }
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Connect a device or share access").performClick()
-        compose.onNodeWithText("I have a code or an invitation").performScrollTo().performClick()
         // Join is offered once the core's preview is in.
         compose.waitUntil(5_000) { compose.onAllNodes(hasText("Join") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Join").performScrollTo().performClick()
@@ -113,7 +112,7 @@ class OwnerConsentUiTest {
         override fun discardIdentity() = Unit
         override suspend fun start(): CoreResult = no()
         override suspend fun stop(): CoreResult = no()
-        override suspend fun joinCode(code: String, remember: Boolean): CoreResult = no()
+        override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = CoreJoinOutcome.Failed(no())
         override suspend fun receiveCode(code: String): CoreResult = no()
         override suspend fun devicePolicy(name: String): CoreDevicePolicyResult = no()
         override suspend fun forgetDevice(name: String): CoreRemovalResult = no()

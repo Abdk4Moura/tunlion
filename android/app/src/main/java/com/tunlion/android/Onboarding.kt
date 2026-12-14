@@ -41,7 +41,7 @@ internal object OnboardingStrings {
     const val HAVE_CODE = "I already have a code"
     const val JOINED = "This phone joined"
     const val JOINED_OWN = "It's one of your devices now. Your other devices see it on their lists."
-    const val JOINED_TEMP = "It's a temporary device: it gets only what was shared, and leaves when that ends."
+    const val JOINED_TEMP = "It's a temporary device: it gets only what was shared, and leaves when it ends."
     const val JOINED_ANY = "It's on your Home now, with the devices it can reach."
     const val DONE = "Done"
     const val DISMISS = "Dismiss message"
@@ -133,27 +133,6 @@ internal fun JoinedState(joinAs: JoinAs?, onDone: () -> Unit) {
     PrimaryButton(OnboardingStrings.DONE, onClick = onDone)
 }
 
-/** A quiet text action: ink, semibold, a 48 dp target, no Material button chrome. */
-@Composable
-internal fun QuietLink(text: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val tl = LocalTl.current
-    Box(modifier.heightIn(min = 48.dp).clip(Radii.control).clickable(role = Role.Button, onClick = onClick),
-        contentAlignment = Alignment.Center) {
-        Text(text, style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = tl.ink,
-            modifier = Modifier.padding(horizontal = 12.dp))
-    }
-}
-
-/** The top bar's button: a 44 dp square with a soft press, the icon in ink. */
-@Composable
-internal fun BarButton(icon: ImageVector, description: String, enabled: Boolean = true, onClick: () -> Unit) {
-    val tl = LocalTl.current
-    Box(Modifier.size(44.dp).clip(Radii.control).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-        .semantics { contentDescription = description }, contentAlignment = Alignment.Center) {
-        Icon(icon, null, Modifier.size(22.dp), tint = if (enabled) tl.ink else tl.sub)
-    }
-}
-
 /** A message band under the bar: a small state mark, the line, and a close button. */
 @Composable
 internal fun NoticeBand(text: String, onDismiss: () -> Unit) {
@@ -168,43 +147,6 @@ internal fun NoticeBand(text: String, onDismiss: () -> Unit) {
 }
 
 private fun Int.sp() = androidx.compose.ui.unit.TextUnit(this.toFloat(), androidx.compose.ui.unit.TextUnitType.Sp)
-
-/** The secondary action: a hairline outline, ink text, the primary button's height. */
-@Composable
-internal fun SecondaryButton(text: String, enabled: Boolean = true, onClick: () -> Unit) {
-    val tl = LocalTl.current
-    Box(Modifier.fillMaxWidth().heightIn(min = 50.dp).clip(Radii.control).border(1.dp, tl.rule, Radii.control)
-        .clickable(enabled = enabled, role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
-        Text(text, style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = if (enabled) tl.ink else tl.sub)
-    }
-}
-
-/**
- * A field in the app's language: its label above, a surface with one hairline
- * that turns ink when focused and red with an error line when wrong.
- */
-@Composable
-internal fun TlField(value: String, onValue: (String) -> Unit, label: String, enabled: Boolean = true, error: String? = null,
-    mono: Boolean = false, keyboard: androidx.compose.foundation.text.KeyboardOptions = androidx.compose.foundation.text.KeyboardOptions.Default) {
-    val tl = LocalTl.current
-    val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    val line = when { error != null -> tl.bad; focused -> tl.ink; else -> tl.rule }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(label, style = TlType.small, color = tl.sub, modifier = Modifier.padding(start = 4.dp))
-        androidx.compose.foundation.text.BasicTextField(value, onValue, enabled = enabled, singleLine = true, interactionSource = interaction,
-            textStyle = (if (mono) TlType.mono.copy(fontSize = 17.sp()) else TlType.body.copy(fontSize = 16.sp())).copy(color = tl.ink),
-            cursorBrush = androidx.compose.ui.graphics.SolidColor(tl.ink), keyboardOptions = keyboard,
-            modifier = Modifier.fillMaxWidth().semantics { contentDescription = label; if (error != null) this.error(error) },
-            decorationBox = { inner ->
-                Box(Modifier.fillMaxWidth().heightIn(min = 52.dp).background(tl.surf, Radii.control)
-                    .border(if (focused || error != null) 1.5.dp else 1.dp, line, Radii.control)
-                    .padding(horizontal = 14.dp), contentAlignment = Alignment.CenterStart) { inner() }
-            })
-        if (error != null) Text(error, style = TlType.small, color = tl.bad, modifier = Modifier.padding(start = 4.dp)
-            .semantics { liveRegion = LiveRegionMode.Polite })
-    }
-}
 
 /** The recovery words as a two-column grid of numbered cells, read down then across like the printed sheet. */
 @Composable

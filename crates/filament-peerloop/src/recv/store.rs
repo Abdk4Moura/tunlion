@@ -26,7 +26,7 @@
 //!   store's owner-signed ops);
 //! * the identity-side files: the provisional identity record, the local
 //!   device certificate record, and the owner key discovered through an
-//!   explicit [`RootKeyStore`].
+//!   explicit [`access store`].
 //!
 //! The persistence formats are unchanged: `devices.json` is still a JSON array
 //! of records with the same field names, the local certificate is still `identity/device-cert.json`, the
@@ -44,7 +44,7 @@ use anyhow::{Context, Result};
 use filament_cap::capability::PrincipalKind;
 #[cfg(test)]
 use filament_cap::capability::now_secs as cap_now_secs;
-use filament_id::{now_secs, DeviceCert, KeyStore, UserKey};
+use filament_id::{now_secs, DeviceCert};
 use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -166,38 +166,6 @@ pub enum DeadlineClock {
     AbsoluteStop,
     /// The liveness budget (`last_seen + effective_max_offline`).
     LivenessBudget,
-}
-
-/// A keystore whose root is the caller's config directory. This is the
-/// explicit, per-instance counterpart of the CLI's `PlatformKeyStore`: it never
-/// reads an environment variable to find the directory.
-#[derive(Clone, Debug)]
-pub struct RootKeyStore {
-    root: PathBuf,
-}
-
-impl RootKeyStore {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-}
-
-impl KeyStore for RootKeyStore {
-    fn write_secret(&self, path: &Path, data: &[u8]) -> io::Result<()> {
-        secret_write::SecretFile::write(path, data)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        std::fs::read(path)
-    }
-
-    fn config_path(&self, relative: &str) -> PathBuf {
-        self.root.join(relative)
-    }
 }
 
 /// The overlay signing key for one instance, at an explicit path.
@@ -669,10 +637,6 @@ impl DeviceStore {
 
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    pub fn keystore(&self) -> RootKeyStore {
-        RootKeyStore::new(&self.root)
     }
 
     /// Take the same-root engine election (`up.lock`) without waiting. A
@@ -1148,7 +1112,7 @@ impl DeviceStore {
     /// or unparseable refuses (and is reported, see
     /// [`DeviceStore::delisted_siblings_problem`]).
     pub fn delisted_sibling_tombstoned(&self, device_pub: &[u8; 32]) -> bool {
-        if self.owner_pub_from_keystore().is_some() {
+        if self.owner_pub_from_registry().is_some() {
             return false;
         }
         // No owner key here, so the owner this device answers to is its own
@@ -1322,7 +1286,7 @@ impl DeviceStore {
         let Some(cert) = DeviceCert::from_json(&record["deviceCert"]) else {
             return false;
         };
-        if self.owner_pub_from_keystore().is_some() {
+        if self.owner_pub_from_registry().is_some() {
             return false;
         }
         let Some(owner) = self.owner_pub_for_resources(None) else {
@@ -1343,7 +1307,7 @@ impl DeviceStore {
     /// deliberately not consulted: it is still the owner's latest statement,
     /// and a listing can only narrow.
     pub fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
-        if self.owner_pub_from_keystore().is_some() {
+        if self.owner_pub_from_registry().is_some() {
             return true;
         }
         let Some(owner) = self.owner_pub_for_resources(None) else {
@@ -1386,7 +1350,7 @@ impl DeviceStore {
         if self.devices_find_by_device_pub(device_pub).is_some() {
             return true;
         }
-        if self.owner_pub_from_keystore().is_some() {
+        if self.owner_pub_from_registry().is_some() {
             return false;
         }
         self.joined_owner_pub()
@@ -1472,7 +1436,7 @@ impl DeviceStore {
         // we hold a roster from it (no roster means we cannot tell a delisted
         // sibling from one we simply have not heard about, so nothing is
         // pruned for delisting). Read outside the devices lock.
-        let sibling_owner = if self.owner_pub_from_keystore().is_none() {
+        let sibling_owner = if self.owner_pub_from_registry().is_none() {
             self.owner_pub_for_resources(None)
         } else {
             None
@@ -1808,122 +1772,158 @@ impl DeviceStore {
         (cert.device_pub == *local_device_pub).then_some(cert)
     }
 
-    /// The key that identifies "same mesh as me": the owner key if this device
-    /// holds one, else the issuer key in its own certificate.
+    /// The key that identifies "same mesh as me": the owner key from the
+    /// registry if this device holds one, else the issuer key in its own
+    /// certificate or the rooted access store.
     pub fn owner_pub_for_resources(&self, local_device_pub: Option<&[u8; 32]>) -> Option<[u8; 32]> {
-        if let Ok(Some(key)) = UserKey::load(&self.keystore()) {
-            return Some(key.public_key_bytes());
+        if let Some(pub_bytes) = self.owner_pub_from_registry() {
+            return Some(pub_bytes);
         }
-        // The old process path did not require the overlay key to be readable
-        // before reading the certificate's issuer: a joined device with a
-        // broken overlay key still answered "who do I answer to". Keep that
-        // safe fallback, then prefer the local-key-matched certificate when
-        // the overlay key is available.
         if let Some(cert) = local_device_pub.and_then(|p| self.own_cert_ignoring_expiry(p)) {
             return Some(cert.user_pub);
         }
-        self.local_device_cert_record()
+        if let Some(pub_bytes) = self
+            .local_device_cert_record()
             .as_ref()
             .and_then(|record| DeviceCert::from_json(&record["cert"]))
             .map(|cert| cert.user_pub)
-    }
-
-    /// The owner key from the explicit keystore, when this device holds one.
-    pub fn owner_pub_from_keystore(&self) -> Option<[u8; 32]> {
-        UserKey::load(&self.keystore())
-            .ok()
-            .flatten()
-            .map(|key| key.public_key_bytes())
-    }
-
-    /// Whether this instance has an identity at all: a user key in the
-    /// explicit keystore, or a local certificate record.
-    pub fn has_identity(&self) -> bool {
-        self.owner_pub_from_keystore().is_some() || self.local_device_cert_path().exists()
-    }
-
-    /// Bootstrap internal identity only for a requested mutation. Shares the
-    /// CLI's cross-process identity lock; repeated inspection must not call it.
-    /// Never replace an existing/corrupt owner key or turn a joined device into
-    /// a new owner. The explicit root must already exist with host permissions.
-    pub fn ensure_identity_on_mutation(&self) -> Result<()> {
-        let _lock = StoreLock::acquire(&self.root.join("identity.lock"))
-            .context("lock identity bootstrap")?;
-        if UserKey::load(&self.keystore())?.is_some() || self.local_device_cert_path().exists() {
-            return Ok(());
+        {
+            return Some(pub_bytes);
         }
-        filament_id::PendingIdentity::generate()?.commit(&self.keystore())?;
-        Ok(())
+        if crate::access_store::PersistentAccessStore::has_files(&self.root) {
+            if let Ok(ps) = crate::access_store::PersistentAccessStore::open(&self.root) {
+                return Some(*ps.store().root());
+            }
+        }
+        None
     }
 
-    /// Explicit recovery-confirmed creation participates in the same lock as
-    /// implicit bootstrap, so the two mutation paths cannot replace each other.
-    pub fn commit_pending_identity(&self, pending: filament_id::PendingIdentity) -> Result<UserKey> {
-        self.with_identity_lock(|s| {
-            s.ensure_identity_absent()?;
-            s.commit_pending_identity_locked(pending)
+    /// The mesh owner key from the owner-key registry, only when this device
+    /// holds a live owner signer (`owner-device.pkcs8` or macOS Touch ID).
+    pub fn owner_pub_from_registry(&self) -> Option<[u8; 32]> {
+        use ring::signature::KeyPair as _;
+        if !crate::access_store::PersistentAccessStore::has_files(&self.root) {
+            return None;
+        }
+        let ps = crate::access_store::PersistentAccessStore::open(&self.root).ok()?;
+        let self_dev = OverlayKey::new(self.root.join("overlay.ed25519"))
+            .public_key_bytes()
+            .ok()?;
+        let now = crate::access_store::effective_now(
+            crate::access_store::now_utc_secs(),
+            ps.store(),
+            Some(&self_dev),
+            ps.local_state(),
+        );
+        let b = crate::access_store::bridge_store(
+            ps.store(),
+            Some(&self_dev),
+            ps.local_state(),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+            now,
+        );
+        let engine = tunlion_access::Engine::new(
+            &b.objects,
+            &b.local,
+            &b.world,
+            now.min(i64::MAX as u64) as i64,
+        );
+        let me_id = crate::access_store::device_id(&self_dev);
+        let mut device_signer_pub: Option<[u8; 32]> = None;
+        let mut fallback_ed25519: Option<[u8; 32]> = None;
+        let mut has_passkey_signer = false;
+        for (_, s) in ps.store().iter() {
+            if let tunlion_objects::Object::Genesis { cred }
+            | tunlion_objects::Object::CredAdd { cred } = &s.object
+            {
+                let (live, declared) = engine.credential(&crate::access_store::cred_id(&cred.key));
+                if !live {
+                    continue;
+                }
+                if fallback_ed25519.is_none()
+                    && matches!(
+                        cred.kind,
+                        tunlion_objects::CredKind::Device | tunlion_objects::CredKind::Phrase
+                    )
+                {
+                    fallback_ed25519 = cred.key.device_key();
+                }
+                if declared.and_then(|(_, h)| h).as_deref() != Some(me_id.as_str()) {
+                    continue;
+                }
+                match cred.kind {
+                    tunlion_objects::CredKind::Device => {
+                        let Ok(bytes) =
+                            std::fs::read(self.root.join("access").join("owner-device.pkcs8"))
+                        else {
+                            continue;
+                        };
+                        let Ok(kp) = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes) else {
+                            continue;
+                        };
+                        let Ok(pub_bytes): Result<[u8; 32], _> =
+                            kp.public_key().as_ref().try_into()
+                        else {
+                            continue;
+                        };
+                        if cred.key == tunlion_objects::PublicKey::ed25519(pub_bytes) {
+                            device_signer_pub = Some(pub_bytes);
+                        }
+                    }
+                    tunlion_objects::CredKind::Passkey if cfg!(target_os = "macos") => {
+                        let access = self.root.join("access");
+                        if !access.join("touchid-key.bin").is_file() {
+                            continue;
+                        }
+                        let Ok(raw) = std::fs::read_to_string(access.join("touchid-key.pub"))
+                        else {
+                            continue;
+                        };
+                        let Ok(bytes) = hex::decode(raw.trim()) else {
+                            continue;
+                        };
+                        if bytes.len() == 33
+                            && cred.key
+                                == (tunlion_objects::PublicKey {
+                                    alg: tunlion_objects::Alg::P256,
+                                    key: bytes,
+                                })
+                        {
+                            has_passkey_signer = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        device_signer_pub.or_else(|| {
+            if has_passkey_signer {
+                fallback_ed25519
+            } else {
+                None
+            }
         })
     }
 
-    /// Identity creation with its rooted-store bootstrap, atomic under the
-    /// identity lock: preflight (no user key, no joined certificate) runs
-    /// BEFORE `bootstrap` writes anything, and the pending identity is
-    /// persisted only after `bootstrap` succeeds. A stale pending whose
-    /// race was lost refuses at the preflight, having written nothing.
-    /// The lock, preflight and persist stay store-owned; the caller
-    /// supplies only its bootstrap writes.
-    pub fn commit_identity_with_bootstrap(
-        &self,
-        pending: filament_id::PendingIdentity,
-        bootstrap: impl FnOnce(&Self) -> Result<()>,
-    ) -> Result<UserKey> {
-        self.with_identity_lock(|s| {
-            s.ensure_identity_absent()?;
-            bootstrap(s)?;
-            s.commit_pending_identity_locked(pending)
-        })
+    /// Whether this instance has an identity at all: a rooted access store
+    /// or a local certificate record.
+    pub fn has_identity(&self) -> bool {
+        crate::access_store::PersistentAccessStore::has_files(&self.root)
+            || self.local_device_cert_path().exists()
     }
 
-    fn ensure_identity_absent(&self) -> Result<()> {
-        anyhow::ensure!(!self.local_device_cert_path().exists(), "this device already has joined identity state");
+    pub fn ensure_identity_absent(&self) -> Result<()> {
         anyhow::ensure!(
-            !filament_id::user_key_path(&self.keystore()).exists(),
-            "a user identity already exists"
+            !self.local_device_cert_path().exists(),
+            "this device already has joined identity state"
+        );
+        anyhow::ensure!(
+            !crate::access_store::PersistentAccessStore::has_files(&self.root),
+            "an owner-key registry already exists"
         );
         Ok(())
-    }
-
-    fn commit_pending_identity_locked(
-        &self,
-        pending: filament_id::PendingIdentity,
-    ) -> Result<UserKey> {
-        pending.commit(&self.keystore())
-    }
-
-    /// Restore the owner identity from its recovery `phrase` and certify this
-    /// device under it, as `tunlion id recover` does (`UserKey::restore`, then
-    /// a device certificate for `device_pub` named `name`). Under the identity
-    /// lock, like the other two identity writers. Refused when an identity is
-    /// already here, or when this device holds a certificate from a different
-    /// owner: recovery never takes a device over from another owner's mesh.
-    /// Those refusals write nothing; a failure after `UserKey::restore` leaves
-    /// the restored identity in place and says so.
-    pub fn restore_identity(&self, phrase: &str, name: &str, device_pub: [u8; 32]) -> Result<UserKey> {
-        let _lock = StoreLock::acquire(&self.root.join("identity.lock"))
-            .context("lock identity restore")?;
-        anyhow::ensure!(UserKey::load(&self.keystore())?.is_none(), "a user identity already exists");
-        let restored = UserKey::public_key_for_phrase(phrase)?;
-        if let Some(owner) = self.local_cert_owner() {
-            anyhow::ensure!(owner == restored, "this device holds another owner's certificate");
-        }
-        let user = UserKey::restore(&self.keystore(), phrase)?;
-        // From here the identity is written: a failure says so rather than
-        // implying nothing changed.
-        let cert = DeviceCert::certify(&user, device_pub, filament_id::now_secs(), filament_id::CERT_TTL_SECS)
-            .context("the identity was restored, but this device could not be certified under it")?;
-        self.write_local_device_cert_record(&serde_json::json!({ "name": name, "cert": cert.to_json() }))
-            .context("the identity was restored, but this device's certificate could not be written")?;
-        Ok(user)
     }
 
     /// The owner key that signed this device's local certificate, if one is

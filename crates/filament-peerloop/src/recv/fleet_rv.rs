@@ -98,7 +98,7 @@ impl FleetService {
     /// Our owner key: the keystore's user key, else the issuer key in our own
     /// device certificate. Same precedence as the old host path.
     pub fn owner_pub(&self) -> Option<[u8; 32]> {
-        self.store.owner_pub_from_keystore().or_else(|| {
+        self.store.owner_pub_from_registry().or_else(|| {
             local_device_cert(&self.store, &self.overlay, &self.display_name)
                 .map(|cert| cert.user_pub)
         })
@@ -138,7 +138,7 @@ pub fn valid_rv(hex_secret: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use filament_id::UserKey;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
     fn temp(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -181,10 +181,43 @@ mod tests {
     }
 
     #[test]
-    fn owner_pub_prefers_the_explicit_keystore_then_our_certificate() {
+    fn owner_pub_prefers_the_registry_then_our_certificate() {
         let root = temp("owner");
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let phrase_sk = phrase.signing_key();
+        let phrase_pk = phrase_sk.public_key();
+        let cred = tunlion_objects::Credential {
+            kind: tunlion_objects::CredKind::Phrase,
+            key: phrase_pk.clone(),
+            label: "recovery phrase".into(),
+            held_on: None,
+        };
+        let obj = tunlion_objects::Object::Genesis { cred };
+        let signed = tunlion_objects::Signed::sign(obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec());
+        let mut ps = crate::access_store::PersistentAccessStore::open(&root).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&phrase_pk)).unwrap();
+        ps.insert_signed(&signed).unwrap();
+        let self_dev = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
+        ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
+        let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
+        ps.insert_signed(&tunlion_objects::Signed::sign(enrol_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
+        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let dev_kp = ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+        let dev_pub: [u8; 32] = ring::signature::KeyPair::public_key(&dev_kp).as_ref().try_into().unwrap();
+        let dev_pk = tunlion_objects::PublicKey::ed25519(dev_pub);
+        let dev_cred = tunlion_objects::Credential {
+            kind: tunlion_objects::CredKind::Device,
+            key: dev_pk.clone(),
+            label: "owner-device".into(),
+            held_on: Some(self_dev),
+        };
+        let add_obj = tunlion_objects::Object::CredAdd { cred: dev_cred };
+        let add_signed = tunlion_objects::Signed::sign(add_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec());
+        ps.insert_signed(&add_signed).unwrap();
+        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
+        std::fs::write(root.join("access").join("owner-device.pkcs8"), doc.as_ref()).unwrap();
         let store = DeviceStore::open(&root);
-        let user = UserKey::generate(&store.keystore()).unwrap();
         let service = FleetService::new(
             store,
             OverlayKey::new(root.join("overlay.ed25519")),
@@ -192,7 +225,7 @@ mod tests {
             "test-device",
             Vec::new(),
         );
-        assert_eq!(service.owner_pub(), Some(user.public_key_bytes()));
+        assert_eq!(service.owner_pub(), Some(dev_pub));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -201,9 +234,9 @@ mod tests {
         let root = temp("owner-cert");
         let overlay = OverlayKey::new(root.join("overlay.ed25519"));
         let overlay_pub = overlay.public_key_bytes().unwrap();
-        let user = UserKey::from_seed(&[11u8; 32]).unwrap();
+        let user = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[11u8; 32]).unwrap();
         let now = filament_id::now_secs();
-        let cert = filament_id::DeviceCert::certify(&user, overlay_pub, now, 900).unwrap();
+        let cert = filament_id::DeviceCert::certify_with(&user, overlay_pub, now, 900).unwrap();
         let store = DeviceStore::open(&root);
         store
             .write_local_device_cert_record(&serde_json::json!({
@@ -218,7 +251,7 @@ mod tests {
             "test-device",
             Vec::new(),
         );
-        assert_eq!(service.owner_pub(), Some(user.public_key_bytes()));
+        assert_eq!(service.owner_pub(), Some(user.public_key().as_ref().try_into().unwrap()));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -227,9 +260,9 @@ mod tests {
         let root = temp("hello");
         let overlay = OverlayKey::new(root.join("overlay.ed25519"));
         let overlay_pub = overlay.public_key_bytes().unwrap();
-        let user = UserKey::from_seed(&[12u8; 32]).unwrap();
+        let user = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[12u8; 32]).unwrap();
         let now = filament_id::now_secs();
-        let cert = filament_id::DeviceCert::certify(&user, overlay_pub, now, 900).unwrap();
+        let cert = filament_id::DeviceCert::certify_with(&user, overlay_pub, now, 900).unwrap();
         let store = DeviceStore::open(&root);
         store
             .write_local_device_cert_record(&serde_json::json!({

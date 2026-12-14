@@ -233,7 +233,7 @@ async fn run(
     host: Arc<dyn HostServices>,
 ) -> Result<JoinOutcome, JoinFailure> {
     let invitation = &request.invitation;
-    if UserKeyPresent::check(store) {
+    if RegistryRootPresent::check(store) {
         return Err(JoinFailure::Usage(
             "this device already holds an identity key; join only from a clean Tunlion identity"
                 .to_string(),
@@ -520,14 +520,11 @@ async fn run(
 }
 
 /// A tiny named helper so the preflight reads as a fact, not a side effect.
-struct UserKeyPresent;
+struct RegistryRootPresent;
 
-impl UserKeyPresent {
+impl RegistryRootPresent {
     fn check(store: &DeviceStore) -> bool {
-        filament_id::UserKey::load(&store.keystore())
-            .ok()
-            .flatten()
-            .is_some()
+        crate::access_store::PersistentAccessStore::has_files(store.root())
     }
 }
 

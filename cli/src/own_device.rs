@@ -143,7 +143,7 @@ pub(crate) fn to_offer<'a>(
 /// The device records here, read for the offer. Empty unless this device
 /// holds the fleet owner key (only the owner offers).
 fn candidates(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<Candidate> {
-    let Some(owner) = crate::load_owner_key().map(|k| k.public_key_bytes()) else {
+    let Some(owner) = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir()) else {
         return Vec::new();
     };
     candidates_for(ps, me, owner)

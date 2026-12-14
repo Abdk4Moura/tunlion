@@ -29,7 +29,7 @@ use base64::Engine;
 use filament_cap::ephemeral::{
     EnrollmentPayload, EnrollmentPrincipal, EnrollmentState, Invitation,
 };
-use filament_id::{now_secs, DeviceCert, IntroScope, UserKey};
+use filament_id::{now_secs, DeviceCert, IntroScope};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -109,11 +109,18 @@ impl EnrollmentService {
             }
         };
 
-        let Some(owner_key) = UserKey::load(&self.store.keystore()).ok().flatten() else {
+        let Some(owner_pub) = self.store.owner_pub_from_registry() else {
             self.deny(&t, "enrollment denied").await;
             return;
         };
-        let owner_pub = owner_key.public_key_bytes();
+        let Ok(pkcs8) = std::fs::read(self.store.root().join("access").join("owner-device.pkcs8")) else {
+            self.deny(&t, "enrollment denied").await;
+            return;
+        };
+        let Ok(owner_kp) = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8) else {
+            self.deny(&t, "enrollment denied").await;
+            return;
+        };
         let verifier_pub = match self.overlay.public_key_bytes() {
             Ok(pk) => pk,
             Err(e) => {
@@ -195,11 +202,18 @@ impl EnrollmentService {
             self.deny(&t, "enrollment denied").await;
             return;
         };
-        let Some(owner_key) = UserKey::load(&self.store.keystore()).ok().flatten() else {
+        let Some(owner_pub) = self.store.owner_pub_from_registry() else {
             self.deny(&t, "enrollment denied").await;
             return;
         };
-        let owner_pub = owner_key.public_key_bytes();
+        let Ok(pkcs8) = std::fs::read(self.store.root().join("access").join("owner-device.pkcs8")) else {
+            self.deny(&t, "enrollment denied").await;
+            return;
+        };
+        let Ok(owner_kp) = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8) else {
+            self.deny(&t, "enrollment denied").await;
+            return;
+        };
         let verifier_pub = match self.overlay.public_key_bytes() {
             Ok(pk) => pk,
             Err(e) => {
@@ -345,7 +359,7 @@ impl EnrollmentService {
                 let requested_name = candidate;
                 let secret = crate::secret::fresh_secret();
                 let (device_cert, enrolment) = match self
-                    .build_enrolment(&owner_key, device_pub, &ak.caps, access_end, persistent)
+                    .build_enrolment(&owner_kp, device_pub, &ak.caps, access_end, persistent)
                 {
                     Ok(pair) => pair,
                     Err(error) => {
@@ -480,7 +494,7 @@ impl EnrollmentService {
 
     fn build_enrolment(
         &self,
-        owner_key: &UserKey,
+        owner_key: &ring::signature::Ed25519KeyPair,
         device_pub: [u8; 32],
         caps: &[String],
         expires: u64,
@@ -513,14 +527,14 @@ pub fn build_enrolment(
     store: &DeviceStore,
     overlay: &OverlayKey,
     display_name: &str,
-    owner_key: &UserKey,
+    owner_key: &ring::signature::Ed25519KeyPair,
     device_pub: [u8; 32],
     caps: &[String],
     expires: u64,
     persistent: bool,
 ) -> Result<(DeviceCert, Value)> {
     let now = now_secs();
-    let cert = DeviceCert::certify(owner_key, device_pub, now, expires.saturating_sub(now))
+    let cert = DeviceCert::certify_with(owner_key, device_pub, now, expires.saturating_sub(now))
         .map_err(|e| anyhow::anyhow!("could not certify the device: {e}"))?;
     let fleet_rv = if persistent {
         store.fleet_rv_load_or_create().ok()
@@ -590,9 +604,9 @@ pub fn persist_join_ack(
     ack: &Value,
 ) -> Result<String> {
     store.with_identity_lock(|store| {
-        if UserKey::load(&store.keystore())?.is_some() {
+        if crate::access_store::PersistentAccessStore::has_files(store.root()) {
             bail!(
-                "this device already holds an identity key; join only from a clean Tunlion identity"
+                "this device already holds an owner-key registry; join only from a clean Tunlion identity"
             );
         }
         if store.local_device_cert_path().exists() {
@@ -827,10 +841,10 @@ mod tests {
         use ring::signature::{Ed25519KeyPair, KeyPair};
         let owner_root = temp_root(&format!("{label}-owner"));
         let owner_store = DeviceStore::open(&owner_root);
-        let owner = UserKey::generate(&owner_store.keystore()).unwrap();
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x42u8; 32]).unwrap();
         let now = now_secs();
         let invitation = Invitation::mint(filament_cap::ephemeral::MintParams {
-            owner_uk: owner.keypair(),
+            owner_uk: &owner,
             enroll_private_key: [9u8; 32],
             caps: caps.iter().map(|c| c.to_string()).collect(),
             expires: now + 3600,
@@ -844,8 +858,8 @@ mod tests {
         let (joiner_dir, joiner_pub) = joiner_root(&format!("{label}-joiner"));
         let mut owner_device_pub = [0u8; 32];
         SystemRandom::new().fill(&mut owner_device_pub).unwrap();
-        let local_cert = DeviceCert::certify(&owner, joiner_pub, now, 3600).unwrap();
-        let owner_cert = DeviceCert::certify(&owner, owner_device_pub, now, 3600).unwrap();
+        let local_cert = DeviceCert::certify_with(&owner, joiner_pub, now, 3600).unwrap();
+        let owner_cert = DeviceCert::certify_with(&owner, owner_device_pub, now, 3600).unwrap();
         let ack = json!({
             "name": "beta",
             "secret": "ab".repeat(32),
@@ -857,7 +871,7 @@ mod tests {
             "owner_cert": owner_cert.to_json(),
             "cap_ops": [],
         });
-        (joiner_pub, invitation, ack, owner_cert.to_json(), owner.public_key_bytes(), joiner_dir)
+        (joiner_pub, invitation, ack, owner_cert.to_json(), owner.public_key().as_ref().try_into().unwrap(), joiner_dir)
     }
 
     #[test]
@@ -869,7 +883,7 @@ mod tests {
         assert_eq!(name, "beta");
         assert_eq!(store.device_name().as_deref(), Some("beta"));
         assert!(store.local_device_cert_path().exists());
-        assert!(UserKey::load(&store.keystore()).unwrap().is_none());
+        assert!(store.owner_pub_from_registry().is_none());
         let records = store.devices_records();
         assert_eq!(records.len(), 1);
         assert_eq!(
@@ -896,10 +910,10 @@ mod tests {
         use ring::signature::KeyPair;
         let owner_root = temp_root("route-owner");
         let owner_store = DeviceStore::open(&owner_root);
-        let owner = UserKey::generate(&owner_store.keystore()).unwrap();
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x42u8; 32]).unwrap();
         let now = now_secs();
         let invitation = Invitation::mint(filament_cap::ephemeral::MintParams {
-            owner_uk: owner.keypair(),
+            owner_uk: &owner,
             enroll_private_key: [4u8; 32],
             caps: vec!["transfer".into(), "route".into()],
             expires: now + 3600,
@@ -911,8 +925,8 @@ mod tests {
         })
         .unwrap();
         let (root, joiner_pub) = joiner_root("route-joiner");
-        let local_cert = DeviceCert::certify(&owner, joiner_pub, now, 3600).unwrap();
-        let owner_cert = DeviceCert::certify(&owner, [6u8; 32], now, 3600).unwrap();
+        let local_cert = DeviceCert::certify_with(&owner, joiner_pub, now, 3600).unwrap();
+        let owner_cert = DeviceCert::certify_with(&owner, [6u8; 32], now, 3600).unwrap();
         let ack = json!({
             "name": "beta",
             "secret": "cd".repeat(32),
@@ -1110,7 +1124,42 @@ mod tests {
 
         let owner_root = temp_root("cut-enroll-owner");
         let owner_store = DeviceStore::open(&owner_root);
-        let owner = UserKey::generate(&owner_store.keystore()).unwrap();
+        let owner_pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let owner = Ed25519KeyPair::from_pkcs8(owner_pkcs8.as_ref()).unwrap();
+        {
+            let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+            let phrase_sk = phrase.signing_key();
+            let phrase_pk = phrase_sk.public_key();
+            let genesis_cred = tunlion_objects::Credential {
+                kind: tunlion_objects::CredKind::Phrase,
+                key: phrase_pk.clone(),
+                label: "recovery phrase".into(),
+                held_on: None,
+            };
+            let genesis_obj = tunlion_objects::Object::Genesis { cred: genesis_cred };
+            let genesis_signed = tunlion_objects::Signed::sign(genesis_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec());
+            let mut ps = crate::access_store::PersistentAccessStore::open(&owner_root).unwrap();
+            ps.set_root(tunlion_objects::owner_fingerprint(&phrase_pk)).unwrap();
+            ps.insert_signed(&genesis_signed).unwrap();
+            let self_dev = OverlayKey::new(owner_root.join("overlay.ed25519")).public_key_bytes().unwrap();
+            let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
+            ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
+            let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
+            ps.insert_signed(&tunlion_objects::Signed::sign(enrol_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
+            let pub_bytes: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
+            let pk = tunlion_objects::PublicKey::ed25519(pub_bytes);
+            let dev_cred = tunlion_objects::Credential {
+                kind: tunlion_objects::CredKind::Device,
+                key: pk,
+                label: "owner-device".into(),
+                held_on: Some(self_dev),
+            };
+            let add_obj = tunlion_objects::Object::CredAdd { cred: dev_cred };
+            let add_signed = tunlion_objects::Signed::sign(add_obj, phrase_pk, |m| phrase_sk.sign(m).to_vec());
+            ps.insert_signed(&add_signed).unwrap();
+            ps.mark_setup_complete_and_activate(&self_dev).unwrap();
+            std::fs::write(owner_root.join("access").join("owner-device.pkcs8"), owner_pkcs8.as_ref()).unwrap();
+        }
         let owner_overlay = OverlayKey::new(owner_root.join("overlay.key"));
         let verifier_pub = owner_overlay.public_key_bytes().unwrap();
 
@@ -1121,7 +1170,7 @@ mod tests {
 
         let now = now_secs();
         let inv = Invitation::mint(filament_cap::ephemeral::MintParams {
-            owner_uk: owner.keypair(),
+            owner_uk: &owner,
             enroll_private_key: enroll_seed,
             caps: vec!["transfer".into()],
             expires: now + 3600,
