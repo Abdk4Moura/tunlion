@@ -24,7 +24,6 @@ const ALLOWED: &[(&str, &str)] = &[
     ("cli/src/owner_proof.rs", "OPEN: offered_owner_device_key re-validates the signer"),
     ("cli/src/touchid.rs", "Touch ID helper file names"),
     ("cli/src/platform/touchid.rs", "Touch ID helper sealing"),
-    ("crates/filament-peerloop/src/access_store.rs", "OPEN: join refuses to replace an owner store"),
 ];
 
 fn production_text(text: &str) -> String {

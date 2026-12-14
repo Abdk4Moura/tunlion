@@ -5170,7 +5170,11 @@ pub fn replace_from_join_bundle(
     verifier: &dyn Verifier,
 ) -> Result<PersistentAccessStore> {
     let access_dir = config_dir.join(ACCESS_DIR);
-    if access_dir.join("owner-device.pkcs8").exists() {
+    if matches!(
+        crate::owner_authority::owner_authority(config_dir),
+        crate::owner_authority::OwnerAuthority::OwnerDevice
+            | crate::owner_authority::OwnerAuthority::PasskeyHere
+    ) {
         bail!("this device holds an owner key; refusing to replace its access store");
     }
     let mem = validate_join_bundle(self_key, expected_root, objects, now, verifier)?;
