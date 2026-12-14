@@ -314,9 +314,7 @@ pub(crate) async fn exec_cmd(server: &str, peer: &str, relay: bool, opts: ExecOp
                     && settle_retryable(&e) =>
             {
                 if attempt <= 2 {
-                    crate::ui::say(&format!(
-                        "tunlion: {e} -- re-establishing the link (attempt {attempt})"
-                    ));
+                    crate::render::exec_retrying(&e, attempt);
                 } else {
                     crate::ui::debug(&format!("tunlion: {e} -- retry {attempt}"));
                 }
@@ -488,7 +486,7 @@ async fn exec_once(
     };
     // The acceptor names an end within its warning window (#881).
     if let Some(end) = ack["ends"].as_u64() {
-        crate::ui::say(&ends_soon_line(peer, end, crate::capability::now_secs()));
+        crate::render::exec_ends_soon(peer, end, crate::capability::now_secs());
     }
     // Heartbeats, on their own task so a pump blocked on a slow local
     // consumer never looks like a dead initiator: the acceptor ends the

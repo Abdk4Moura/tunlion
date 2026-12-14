@@ -1338,7 +1338,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // "no such session", which ends cleanly.
                 if window.expired(std::time::Instant::now()) {
                     drop(raw.take());
-                    crate::ui::say("shell session ended after the reconnect window expired");
+                    crate::render::shell_reconnect_expired();
                     return Ok(());
                 }
                 tokio::time::sleep(backoff).await;

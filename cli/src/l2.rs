@@ -849,10 +849,7 @@ async fn bring_up_to_known_in_span(
     // `forward` reports its link in its own view, so it skips the opening
     // line; it keeps the heartbeat and the offline hint below.
     if !silent && role != "exec" && role != "forward" {
-        crate::ui::say(&match role {
-            "bootstrap" => format!("tunlion: authenticating with '{peer_name}'..."),
-            _ => format!("\rtunlion: waiting for known device '{peer_name}'..."),
-        });
+        crate::render::l2_opening(role, peer_name);
     }
 
     // Presence re-subscribe cadence: while we have NOT yet discovered a candidate
@@ -1016,10 +1013,7 @@ async fn bring_up_to_known_in_span(
                 } else if role != "doctor" && !silent {
                     // A reconnect is silent at every level: the terminal is
                     // the remote display (see terminal.rs PtyOutcome::Dropped).
-                    crate::ui::say(&format!(
-                        "tunlion: still reaching '{peer_name}'... ({}s)",
-                        connect_started.elapsed().as_secs()
-                    ));
+                    crate::render::l2_still_reaching(peer_name, connect_started.elapsed().as_secs());
                 }
                 continue;
             }
@@ -1029,7 +1023,7 @@ async fn bring_up_to_known_in_span(
                     if role == "exec" {
                         wait_line.show(&crate::conn::offline_hint(peer_name));
                     } else if role != "doctor" && !silent {
-                        crate::ui::say(&crate::conn::offline_hint(peer_name));
+                        crate::render::line(&crate::conn::offline_hint(peer_name));
                     }
                 }
                 // `exec` is a one-shot command: a peer that has not said a

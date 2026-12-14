@@ -480,13 +480,7 @@ pub(crate) async fn sweep_completed_streams(
             } else {
                 None
             };
-            ui::say(&ui::paint(
-                ui::Tone::Dim,
-                &format!(
-                    "  ({} fully received, sender left before file-end; finalizing)",
-                    inc.name
-                ),
-            ));
+            crate::render::orphan_transfer_finalized(&inc.name);
             if finalize_incoming(inc, dir, rename_to.as_deref(), daemon, "", report).await? {
                 *completed += 1;
             }

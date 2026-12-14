@@ -890,7 +890,9 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
                 return Ok(());
             };
-            crate::mesh_name::set_cmd(&name, ui_caps.json || cli.json)
+            let queued = crate::mesh_name::set_cmd(&name, ui_caps.json || cli.json)?;
+            crate::render::mesh_name_queued(queued.as_deref());
+            Ok(())
         }
         Cmd::Set {
             key,

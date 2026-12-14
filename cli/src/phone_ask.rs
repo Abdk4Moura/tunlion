@@ -232,7 +232,7 @@ impl AskUi for TermUi {
     }
 
     fn say(&mut self, line: &str) {
-        crate::ui::say(&format!("  {line}"));
+        crate::render::indented_line(line);
     }
 
     fn pick(&mut self, rows: &[Way]) -> Pick {
