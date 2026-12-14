@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# tl-devices [apk] — install the current debug APK on the owner Pixel
+# (adb bridge 15037) and both local emulators, then launch it.
+#
+# With no argument, builds :app:assembleDebug in the android worktree
+# (gradle daemon left warm; subsequent runs reuse it). With an argument,
+# installs that APK without building. Missing emulators are started
+# headless (AVDs e2e and joinux, detached) and awaited.
+set -uo pipefail
+
+SDK="${ANDROID_HOME:-/work/builder/agents/android/tools/sdk}"
+export ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK"
+export JAVA_HOME="${JAVA_HOME:-/work/builder/agents/android/tools/jdk17}"
+export GRADLE_USER_HOME="${GRADLE_USER_HOME:-/work/builder/agents/android/gradle-home}"
+ADB="$SDK/platform-tools/adb"
+GRADLE="/work/builder/agents/android/tools/gradle-8.11.1/bin/gradle"
+ANDROID_WT="${TL_DEVICES_WT:-}"
+if [ -z "$ANDROID_WT" ]; then
+  wt_top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$wt_top" ] && [ -d "$wt_top/android/app" ]; then
+    ANDROID_WT="$wt_top"
+  else
+    ANDROID_WT="/work/builder/work/android-flows"
+  fi
+fi
+PKG="com.tunlion.android"
+
+apk="${1:-}"
+if [ -z "$apk" ]; then
+  apk="$ANDROID_WT/android/app/build/outputs/apk/debug/app-debug.apk"
+  echo "tl-devices: building :app:assembleDebug in $ANDROID_WT/android (gradle daemon warm)"
+  (cd "$ANDROID_WT/android" && "$GRADLE" --console plain --parallel --build-cache :app:assembleDebug) || { echo "tl-devices: gradle build FAIL"; exit 1; }
+fi
+[ -f "$apk" ] || { echo "tl-devices: APK not found: $apk" >&2; exit 2; }
+echo "tl-devices: APK $apk ($(stat -c %s "$apk") bytes)"
+
+# Pixel over the local adb bridge (owner phone, forwarded to this host).
+if ! "$ADB" devices | awk 'NR>1 && $1 == "localhost:15037" && $2 == "device" {exit 0} END{exit 1}' 2>/dev/null; then
+  timeout 2 "$ADB" connect localhost:15037 >/dev/null 2>&1 || true
+fi
+
+targets="$("$ADB" devices | awk 'NR>1 && $2 == "device" {print $1}')"
+have_emulator=0
+for d in $targets; do case "$d" in emulator-*) have_emulator=1 ;; esac; done
+if [ "$have_emulator" -eq 0 ]; then
+  for avd in e2e joinux; do
+    if [ -x "$SDK/emulator/emulator" ]; then
+      echo "tl-devices: starting emulator $avd"
+      nohup "$SDK/emulator/emulator" -avd "$avd" -no-window -no-audio -no-snapshot-save \
+        >"/tmp/opencode/tl-devices-$avd.log" 2>&1 &
+    fi
+  done
+  "$ADB" wait-for-device || true
+  sleep 5
+  targets="$("$ADB" devices | awk 'NR>1 && $2 == "device" {print $1}')"
+fi
+
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+install_one() {
+  local d="$1" idx="$2"
+  echo "tl-devices: installing on $d"
+  local install_out
+  install_out="$("$ADB" -s "$d" install -r "$apk" 2>&1)"
+  if ! printf '%s' "$install_out" | grep -q '^Success'; then
+    if printf '%s' "$install_out" | grep -q 'INSTALL_FAILED_UPDATE_INCOMPATIBLE'; then
+      "$ADB" -s "$d" uninstall "$PKG" >/dev/null 2>&1 || true
+      install_out="$("$ADB" -s "$d" install -r "$apk" 2>&1)"
+    fi
+  fi
+  if printf '%s' "$install_out" | grep -q '^Success'; then
+    "$ADB" -s "$d" shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+    echo "tl-devices: $d PASS (installed+launched $PKG)"
+    echo 0 > "$tmp_dir/$idx.rc"
+  else
+    echo "tl-devices: $d FAIL (install failed)"
+    echo 1 > "$tmp_dir/$idx.rc"
+  fi
+}
+
+pids=()
+idx=0
+found=0
+for d in $targets; do
+  case "$d" in emulator-*|localhost:15037|*:15037) ;; *) continue ;; esac
+  found=1
+  idx=$((idx + 1))
+  install_one "$d" "$idx" &
+  pids+=("$!")
+done
+for p in "${pids[@]:-}"; do
+  [ -n "$p" ] && wait "$p"
+done
+
+fail=0
+for f in "$tmp_dir"/*.rc; do
+  [ -f "$f" ] || continue
+  [ "$(cat "$f")" -eq 0 ] || fail=1
+done
+[ "$found" -eq 1 ] || { echo "tl-devices: FAIL no target devices (emulators/Pixel bridge unreachable)"; exit 1; }
+exit "$fail"
