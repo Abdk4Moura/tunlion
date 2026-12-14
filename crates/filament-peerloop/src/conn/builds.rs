@@ -1161,10 +1161,15 @@ impl Conn {
         // A proven, answering incumbent is never replaced by an unproven
         // build: the candidate is discarded instead. (Retiring it is the
         // Down path in heartbeat.rs, once a replacement has answered.)
+        // "Answering" means data is moving: a heartbeat-Up incumbent whose
+        // data path is frozen (idle past the flowing bound) must not block
+        // the rescue candidate - that discard strands relay establishment
+        // behind a heartbeat-alive, data-dead link.
         if matches!(
             self.link_liveness(&built.peer_id),
             crate::link_manager::liveness::Liveness::Up { .. }
-        ) {
+        ) && self.link_flowing(&built.peer_id)
+        {
             self.log.debug(&format!(
                 "tunlion: ESTABLISH-REFUSED peer={} caller={}: the incumbent link is up",
                 built.peer_id, built.caller
@@ -1177,7 +1182,11 @@ impl Conn {
             .links
             .get(&built.peer_id)
             .is_some_and(|l| Some(l.generation) != built.prior_generation);
-        if live && (built.replace != Replace::StuckAttempt || newer) {
+        if live
+            && (newer
+                || (self.link_flowing(&built.peer_id)
+                    && built.replace != Replace::StuckAttempt))
+        {
             self.log.debug(&format!(
                 "tunlion: ESTABLISH-REFUSED peer={} caller={}: a newer link won the race",
                 built.peer_id, built.caller
@@ -1194,8 +1203,10 @@ impl Conn {
             return;
         }
         debug_assert!(
-            built.replace == Replace::StuckAttempt || !live,
-            "apply_built_peer must never drop a link with a live transport"
+            built.replace == Replace::StuckAttempt
+                || !live
+                || !self.link_flowing(&built.peer_id),
+            "apply_built_peer must never drop a link with a live, flowing transport"
         );
         let pid = built.peer_id.clone();
         let generation = built.generation;

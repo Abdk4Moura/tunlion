@@ -372,6 +372,7 @@ impl FuzzSchedule {
             identity_proofs: false,
             inbox_tag: String::new(),
             sends: Vec::new(),
+            ..Default::default()
         }
     }
 

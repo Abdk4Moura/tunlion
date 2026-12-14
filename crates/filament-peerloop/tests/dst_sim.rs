@@ -1007,3 +1007,65 @@ fn test_transfer_completes_only_after_partition_heals() {
     assert_eq!(stored.ok(), Some(4 << 20), "the file was not stored whole");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
+
+/// Stale LAN / half-open link on peer restart: when `bravo` restarts without
+/// closing its transport (`half_open_on_restart: true`, so `t.is_alive()`
+/// stays `true`), `alpha`'s link must still go `Down` within the 9 s heartbeat
+/// bound, `list-warm` must drop it, `warm-hold` must redial, and `exec`
+/// (`Ping` via `warm_link_for`) must reconnect and succeed on the new link.
+#[test]
+fn test_lan_peer_restart_link_down_exec_reconnects() {
+    let mut cfg = fleet_config(7, vec![]);
+    cfg.duration_ms = 45_000;
+    cfg.half_open_on_restart = true;
+    cfg.restart_node = Some(("bravo".to_string(), 8_000, 10_000));
+    cfg.list_warm_queries = vec![
+        ("alpha".to_string(), 6_000),
+        ("alpha".to_string(), 17_500),
+        ("alpha".to_string(), 32_000),
+    ];
+    cfg.exec_queries = vec![
+        ("alpha".to_string(), "bravo".to_string(), 6_000),
+        ("alpha".to_string(), "bravo".to_string(), 17_500),
+        ("alpha".to_string(), "bravo".to_string(), 32_000),
+    ];
+
+    let out = SimWorld::run(cfg);
+    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
+    assert_eq!(out.list_warm_results.len(), 3);
+    assert_eq!(out.exec_results.len(), 3);
+
+    let warm_pid = |idx: usize| -> Option<String> {
+        out.list_warm_results[idx].response["links"]
+            .as_array()?
+            .iter()
+            .find(|l| l["name"] == "bravo" && l["state"] == "up")
+            .and_then(|l| l["pid"].as_str().map(str::to_string))
+    };
+
+    let pid_before = warm_pid(0).expect("bravo should be Up in list-warm before restart");
+    assert_eq!(
+        out.exec_results[0].response["ok"], true,
+        "exec before restart should succeed: {:?}",
+        out.exec_results[0]
+    );
+
+    // By 17_500 ms (9.5 s after kill at 8_000 ms, past the 9 s heartbeat Down
+    // bound), the old half-open link must NOT be Up in list-warm.
+    assert_ne!(
+        warm_pid(1).as_deref(),
+        Some(pid_before.as_str()),
+        "stale pre-restart link {pid_before} still listed Up past 9s heartbeat bound: {:?}",
+        out.list_warm_results[1]
+    );
+
+    // After bravo restarts and alpha reconnects, list-warm and exec must
+    // succeed on a fresh link generation.
+    let pid_after = warm_pid(2).expect("bravo should reconnect and be Up in list-warm");
+    assert_ne!(pid_after, pid_before, "expected a fresh link pid after restart");
+    assert_eq!(
+        out.exec_results[2].response["ok"], true,
+        "exec after restart did not reconnect: {:?}",
+        out.exec_results[2]
+    );
+}

@@ -606,7 +606,7 @@ async fn drive_over(
                 )
             }));
         }
-        if !all_done && (established || conn.active.is_some()) {
+        if !all_done && established {
             // Proposal trigger is the link verdict, not a local timer: when
             // the manager verdict for the claim/active peer enters Suspect
             // (ack silence past the suspect bound) or Down, the sender -

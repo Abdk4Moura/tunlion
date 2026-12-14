@@ -335,6 +335,13 @@ impl RecvLoop<'_> {
             }
         }
         for intent in intents {
+            // Pending-switch pids are owned by the prober tick's finish
+            // step later this pass (rollback to the held relay or release
+            // on proof): acting the redial intent here would drop the
+            // adopted link out from under that decision.
+            if self.conn.switch_pending(intent.pid()) {
+                continue;
+            }
             self.conn.act_on_redial(&intent).await;
         }
         let ev = match woke {

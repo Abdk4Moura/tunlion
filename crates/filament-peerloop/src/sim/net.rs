@@ -234,6 +234,7 @@ struct NetInner {
     /// session ids, HTTP requests that take a round trip, and a TLS-exporter
     /// channel binding on direct links, as production has.
     reach: bool,
+    half_open_on_restart: bool,
     disks: BTreeMap<String, Arc<crate::sim::store::SimDisk>>,
 }
 
@@ -452,9 +453,17 @@ impl SimNetwork {
                 event_tx: None,
                 trace: Vec::new(),
                 reach,
+                half_open_on_restart: false,
                 disks: BTreeMap::new(),
             }),
         })
+    }
+
+    /// Keep peer transports half-open (`is_alive() == true`) on peer restart
+    /// until `force_close()` or heartbeat Down retires the link.
+    pub fn set_half_open_on_restart(&self, enabled: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.half_open_on_restart = enabled;
     }
 
     /// `node`'s disk (created on first use; it outlives a restart).
@@ -1437,6 +1446,16 @@ async fn sim_transport_reader(
         last_heard_ms.store(clock::now_ms(), Ordering::Release);
         if deliver(msg, &ev_tx) {
             break;
+        }
+    }
+    let half_open = net
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .half_open_on_restart;
+    if half_open {
+        while !dead.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
     dead.store(true, Ordering::Release);

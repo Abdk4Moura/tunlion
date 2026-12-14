@@ -38,9 +38,6 @@ use tokio::sync::mpsc;
 /// that does not name OUR device key, or does not verify, is refused rather than
 /// written: the whole value of the certificate is that it names one key.
 fn persist_mesh_grant(grant: &Value) -> Result<()> {
-    if local_device_cert_path().exists() {
-        bail!("this device already holds a certificate; refusing to overwrite it");
-    }
     let our_pub = crate::overlay::overlay_pubkey_bytes()
         .map_err(|e| anyhow!("cannot read this device's key: {e}"))?;
     let cert = identity::DeviceCert::from_json(&grant["device_cert"])
@@ -50,17 +47,9 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
     }
     cert.verify(identity::now_secs())
         .map_err(|e| anyhow!("the certificate does not verify: {e}"))?;
-    // The other device's claim, stored cleaned: every later line that prints
-    // it (device lists, status, prompts) gets a name with no escapes.
-    let owner_name = filament_peerloop::own_enrol::claimed_name(grant["owner_name"].as_str().unwrap_or("owner"));
-    crate::platform::SecretFile::write_str(
-        &local_device_cert_path(),
-        &serde_json::to_string_pretty(&json!({ "name": owner_name, "cert": cert.to_json() }))?,
-    )?;
-    // The meeting point.
-    if let Some(rv) = grant["fleet_rv"].as_str() {
-        if let Err(e) = fleet::store_rv(rv) {
-            ui::debug(&format!("fleet rendezvous secret not stored: {e}"));
+    if let Some(existing) = local_device_cert() {
+        if existing_owner_authority_here() || (!existing.is_self_cert() && existing.user_pub == cert.user_pub) {
+            bail!("this device already holds a certificate; refusing to overwrite it");
         }
     }
     if let (Some(root_hex), Some(frames)) = (grant["root"].as_str(), grant["mesh_frames"].as_array()) {
@@ -73,14 +62,31 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
                     .filter_map(|s| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).ok())
                     .collect();
                 if !raw.is_empty() {
-                    if let Ok(mut ps) = filament_peerloop::access_store::PersistentAccessStore::open(
+                    let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+                    filament_peerloop::access_store::replace_from_join_bundle(
                         &crate::settings::config_dir(),
-                    ) {
-                        let _ = ps.set_root_cas(root);
-                        let _ = ps.insert_many_raw(&raw);
-                    }
+                        &our_pub,
+                        root,
+                        &raw,
+                        identity::now_secs(),
+                        &verifier,
+                    )
+                    .context("activate the enrolment bundle")?;
                 }
             }
+        }
+    }
+    // The other device's claim, stored cleaned: every later line that prints
+    // it (device lists, status, prompts) gets a name with no escapes.
+    let owner_name = filament_peerloop::own_enrol::claimed_name(grant["owner_name"].as_str().unwrap_or("owner"));
+    crate::platform::SecretFile::write_str(
+        &local_device_cert_path(),
+        &serde_json::to_string_pretty(&json!({ "name": owner_name, "cert": cert.to_json() }))?,
+    )?;
+    // The meeting point.
+    if let Some(rv) = grant["fleet_rv"].as_str() {
+        if let Err(e) = fleet::store_rv(rv) {
+            ui::debug(&format!("fleet rendezvous secret not stored: {e}"));
         }
     }
     Ok(())
@@ -769,6 +775,13 @@ fn seal_mesh_enrol_grant(
 
 fn owner_authority_here() -> bool {
     tunlion_core::owner_authority(&crate::settings::config_dir()).can_enrol_own_device()
+}
+
+fn existing_owner_authority_here() -> bool {
+    matches!(
+        tunlion_core::owner_authority(&crate::settings::config_dir()),
+        tunlion_core::OwnerAuthority::OwnerDevice | tunlion_core::OwnerAuthority::PasskeyHere
+    )
 }
 
 /// The final line of a pairing that made the peer one of your devices: on the
@@ -1518,7 +1531,7 @@ async fn pair_with_purpose(
     let mut browser_key = BrowserKeyChallenge::default();
     // OFFER SIDE: this device holds no certificate, so it offers its key (and
     // re-sends it until answered) and waits, bounded, for the answer.
-    let certless_at_start = local_device_cert().is_none_or(|c| c.is_self_cert());
+    let certless_at_start = local_device_cert().is_none_or(|c| c.is_self_cert()) || !existing_owner_authority_here();
     let mut offer_resend_at: Option<Instant> = None;
     let mut enrol_declined = false;
     // OWNER SIDE: the operator asked for one of its devices, so a certless
@@ -1838,14 +1851,31 @@ async fn pair_with_purpose(
                         // A device this side certified in this ceremony is
                         // recorded with the certificate it was issued (and an
                         // `--expires` bound), not the self-certificate it showed.
-                        peer_identity_cert = cert_to_record(peer_identity_cert, issued_cert.is_some());
+                        peer_identity_cert = if let Some((dpub, _)) = &issued_mesh_enrol {
+                            tunlion_core::owner_key::load_owner_device_signer(&crate::settings::config_dir())
+                                .ok()
+                                .and_then(|kp| {
+                                    identity::DeviceCert::certify_with(
+                                        &kp,
+                                        *dpub,
+                                        identity::now_secs(),
+                                        enrol_ttl.unwrap_or(identity::CERT_TTL_SECS),
+                                    )
+                                    .ok()
+                                })
+                                .or_else(|| peer_identity_cert.filter(|c| c.is_self_cert()))
+                        } else {
+                            cert_to_record(peer_identity_cert, issued_cert.is_some())
+                        };
                         if peer_identity_cert.is_none() {
                             ui::debug("pair: completing without the peer's certificate");
-                            let p = devices_path();
-                            if let Ok(raw) = std::fs::read_to_string(&p) {
-                                if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
-                                    if let Err(e) = identity::check_fail_closed(&arr, &n, None) {
-                                        bail!("fail-closed: {}", e);
+                            if issued_mesh_enrol.is_none() {
+                                let p = devices_path();
+                                if let Ok(raw) = std::fs::read_to_string(&p) {
+                                    if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
+                                        if let Err(e) = identity::check_fail_closed(&arr, &n, None) {
+                                            bail!("fail-closed: {}", e);
+                                        }
                                     }
                                 }
                             }
@@ -1854,7 +1884,24 @@ async fn pair_with_purpose(
                                 pair_code.as_ref(),
                                 signaling_token,
                                 Instant::now(),
-                                || devices_store_v2(&n, &sec, &caps),
+                                || {
+                                    if issued_mesh_enrol.is_some() {
+                                        devices_upsert_atomic(
+                                            &n,
+                                            Some(&sec),
+                                            None,
+                                            Some(&caps),
+                                            Some(scope),
+                                            None,
+                                            None,
+                                            true,
+                                        )
+                                        .context("atomic store enrolled secret")
+                                        .map(|_| ())
+                                    } else {
+                                        devices_store_v2(&n, &sec, &caps)
+                                    }
+                                },
                             )?;
                             // ...unless WE certified them during this ceremony. Then the
                             // secret and the certificate belong in one record: the owner
@@ -2121,8 +2168,6 @@ async fn pair_with_purpose(
                             // acknowledgement may be lost: answer re-sent copies
                             // until the peer leaves or stops sending.
                             linger_answering_expose(&sio, &mut rx, &mut expose_x, pake_peer.as_deref(), expose_ack.as_ref()).await;
-                        } else {
-                            tokio::time::sleep(Duration::from_millis(300)).await; // let acks flush
                         }
                         let _ = sio.disconnect().await;
                         if let Some(e) = failed {

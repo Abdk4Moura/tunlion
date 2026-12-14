@@ -1837,10 +1837,70 @@ mod tests {
         std::fs::write(dir4.path().join("access").join("touchid-key.pub"), hex::encode(&chip_bytes)).unwrap();
         assert!(passkey_files_match(dir4.path(), "touchid-key.bin", "touchid-key.pub", &passkey_expected));
 
-        // Metadata error (e.g. identity is a regular file so identity/user-key returns ENOTDIR) -> None, never Bootstrap.
+        // Metadata error (e.g. identity is a regular file) -> None, never Bootstrap.
         let dir5 = tempfile::tempdir().unwrap();
         std::fs::write(dir5.path().join("identity"), b"not-a-dir").unwrap();
         assert_eq!(owner_authority(dir5.path()), OwnerAuthority::None);
+    }
+
+    /// Exact owner-Mac-shaped fixture (test registry, no hardware claim):
+    /// `access/` holds `owner-device.pkcs8` (`CredKind::Device` `held_on` this
+    /// device) AND a `Touch ID` `CredKind::Passkey` `held_on` this device;
+    /// `identity/` holds ONLY `device-cert.json` (no legacy key file).
+    #[test]
+    fn owner_mac_shaped_fixture_holds_owner_device_and_touch_id_passkey_held_on() {
+        use ring::signature::KeyPair as _;
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let rng = ring::rand::SystemRandom::new();
+        let dev_pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let dev_kp = ring::signature::Ed25519KeyPair::from_pkcs8(dev_pkcs8.as_ref()).unwrap();
+        let dev_pub: [u8; 32] = dev_kp.public_key().as_ref().try_into().unwrap();
+        let dev_pk = PublicKey::ed25519(dev_pub);
+        let chip = SoftChip::new(7);
+        let touch_pk = PublicKey { alg: tunlion_objects::Alg::P256, key: chip.public().to_vec() };
+        let phrase_signer = phrase.signing_key();
+        let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
+        for cred in [
+            Credential { kind: CredKind::Device, key: dev_pk, label: "owner-device".into(), held_on: Some(me) },
+            Credential { kind: CredKind::Passkey, key: touch_pk.clone(), label: "Touch ID".into(), held_on: Some(me) },
+        ] {
+            let add = Signed::sign(Object::CredAdd { cred }, phrase_signer.public_key(), |m| phrase_signer.sign(m).to_vec());
+            ps.insert_signed(&add).unwrap();
+        }
+        std::fs::write(dir.path().join("access").join("owner-device.pkcs8"), dev_pkcs8.as_ref()).unwrap();
+        let store = filament_peerloop::recv::store::DeviceStore::open(dir.path());
+        let cert = filament_id::DeviceCert::certify_with(&dev_kp, me, filament_id::now_secs(), 86_400).unwrap();
+        std::fs::create_dir_all(store.local_device_cert_path().parent().unwrap()).unwrap();
+        std::fs::write(
+            store.local_device_cert_path(),
+            serde_json::json!({"name": "mac", "cert": cert.to_json()}).to_string(),
+        ).unwrap();
+
+        // Only `device-cert.json` exists in `identity/`.
+        let id_entries: Vec<_> = std::fs::read_dir(dir.path().join("identity"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(id_entries, vec!["device-cert.json"]);
+
+        assert_eq!(owner_authority(dir.path()), OwnerAuthority::OwnerDevice);
+        assert_eq!(owner_pub(dir.path()), Some(dev_pub));
+        assert!(load_owner_device_signer(dir.path()).is_ok());
+
+        // Touch ID Passkey `held_on` this device is live in the registry.
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        let now = filament_peerloop::access_store::effective_now(
+            filament_peerloop::access_store::now_utc_secs(),
+            ps.store(),
+            Some(&me),
+            ps.local_state(),
+        );
+        let b = bridge_store(ps.store(), Some(&me), ps.local_state(), Default::default(), Default::default(), Vec::new(), now);
+        let engine = tunlion_access::Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+        let (live, declared) = engine.credential(&cred_id(&touch_pk));
+        assert!(live, "Touch ID Passkey held_on must be live in registry");
+        assert_eq!(declared.and_then(|(_, h)| h), Some(device_id(&me)));
     }
 
     #[test]

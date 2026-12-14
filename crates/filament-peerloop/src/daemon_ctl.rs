@@ -602,14 +602,14 @@ pub type PendingBootstraps = HashMap<String, Vec<(tokio::net::UnixStream, filame
 pub fn log_warm_miss(conn: &Conn, peer: &str) {
     for (p, l) in conn.links.iter() {
         conn.log.debug(&format!(
-            "warm-miss '{peer}': pid={p} name={:?} verified={:?} key={:?} trusted={} daemon={} has_transport={} alive={} direct={}",
+            "warm-miss '{peer}': pid={p} name={:?} verified={:?} key={:?} trusted={} daemon={} has_transport={} verdict={:?} direct={}",
             l.name,
             l.verified_name,
             crate::access_gate::peer_device_key(l).map(|k| crate::petname::key_name(&k)),
             l.trusted,
             l.peer_daemon,
             l.transport.is_some(),
-            l.transport.as_ref().map(|t| t.is_alive()).unwrap_or(false),
+            conn.link_liveness(p),
             l.direct,
         ));
     }
@@ -843,11 +843,10 @@ fn log_warm_pick(conn: &Conn, peer: &str, chosen: &str) {
             continue;
         }
         conn.log.debug(&format!(
-            "warm-pick '{peer}': pid={p} chosen={} direct={} alive={} age_ms={:?} deferred_left={}",
+            "warm-pick '{peer}': pid={p} chosen={} direct={} verdict={:?} deferred_left={}",
             p == chosen,
             l.direct,
-            l.transport.as_ref().map(|t| t.is_alive()).unwrap_or(false),
-            l.established_at.map(|t| t.elapsed().as_millis()),
+            conn.link_liveness(p),
             conn.is_deferred_left(p),
         ));
     }

@@ -5091,17 +5091,13 @@ pub fn open_mesh_join_bundle(
 /// receives the initial bundle from the owner device. Fails closed with no files
 /// written unless Genesis verifies with `owner_fingerprint(cred.key) == expected_root`,
 /// Mesh exists, and a self `Enrol` object exists for `self_key`.
-pub fn activate_from_join_bundle(
-    config_dir: &Path,
+fn validate_join_bundle(
     self_key: &DeviceKey,
     expected_root: Hash,
     objects: &[Vec<u8>],
     now: u64,
     verifier: &dyn Verifier,
-) -> Result<PersistentAccessStore> {
-    if PersistentAccessStore::exists(config_dir) || PersistentAccessStore::has_files(config_dir) {
-        bail!("access store already exists here; run `tunlion reset` first");
-    }
+) -> Result<Store> {
     let mut mem = Store::new(expected_root);
     let capped: Vec<&[u8]> = objects
         .iter()
@@ -5125,7 +5121,16 @@ pub fn activate_from_join_bundle(
     if !is_owner_enrolled(&mem, Some(self_key), &LocalState::default(), self_key, now) {
         bail!("the join bundle does not enrol this device with owner proof");
     }
+    Ok(mem)
+}
 
+fn activate_validated_join_bundle(
+    config_dir: &Path,
+    self_key: &DeviceKey,
+    expected_root: Hash,
+    mem: &Store,
+    now: u64,
+) -> Result<PersistentAccessStore> {
     let mut ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))?;
     ps.set_root_cas(expected_root)?;
     let frames: Vec<Vec<u8>> = mem.iter().map(|(_, s)| s.encode()).collect();
@@ -5135,6 +5140,47 @@ pub fn activate_from_join_bundle(
     }
     ps.mark_setup_complete_and_activate(self_key)?;
     Ok(ps)
+}
+
+pub fn activate_from_join_bundle(
+    config_dir: &Path,
+    self_key: &DeviceKey,
+    expected_root: Hash,
+    objects: &[Vec<u8>],
+    now: u64,
+    verifier: &dyn Verifier,
+) -> Result<PersistentAccessStore> {
+    if PersistentAccessStore::exists(config_dir) || PersistentAccessStore::has_files(config_dir) {
+        bail!("access store already exists here; run `tunlion reset` first");
+    }
+    let mem = validate_join_bundle(self_key, expected_root, objects, now, verifier)?;
+    activate_validated_join_bundle(config_dir, self_key, expected_root, &mem, now)
+}
+
+/// Validate a join bundle and activate it on disk, replacing any stale
+/// non-owner access store files (`objects.log`, `local.json`, `active`) once
+/// the new bundle verifies for `self_key`. Refuses if this device holds an
+/// owner-device key in `access/`.
+pub fn replace_from_join_bundle(
+    config_dir: &Path,
+    self_key: &DeviceKey,
+    expected_root: Hash,
+    objects: &[Vec<u8>],
+    now: u64,
+    verifier: &dyn Verifier,
+) -> Result<PersistentAccessStore> {
+    let access_dir = config_dir.join(ACCESS_DIR);
+    if access_dir.join("owner-device.pkcs8").exists() {
+        bail!("this device holds an owner key; refusing to replace its access store");
+    }
+    let mem = validate_join_bundle(self_key, expected_root, objects, now, verifier)?;
+    for name in [OBJECTS_LOG, LOCAL_FILE, ACTIVE_MARKER] {
+        let path = access_dir.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    activate_validated_join_bundle(config_dir, self_key, expected_root, &mem, now)
 }
 
 fn read_log_gen(path: &Path) -> Result<u64> {
