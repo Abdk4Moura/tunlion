@@ -185,3 +185,92 @@ fn link_verdict_guard() {
     hits.sort();
     assert!(hits.is_empty(), "read the link verdict instead:\n{}", hits.join("\n"));
 }
+
+/// Strip `#[cfg(test)]` items from a parsed token stream so unit tests on
+/// `Transport` impls are not flagged.
+fn strip_cfg_test(tokens: TokenStream) -> TokenStream {
+    let list: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut out = Vec::with_capacity(list.len());
+    let mut i = 0;
+    while i < list.len() {
+        let is_cfg_test = matches!(&list[i], TokenTree::Punct(p) if p.as_char() == '#')
+            && matches!(list.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Bracket && g.stream().to_string().replace(' ', "") == "cfg(test)");
+        if is_cfg_test {
+            // Skip `#[cfg(test)]` and the item it annotates (`mod ... { ... }` or `fn ... { ... }`).
+            i += 2;
+            while i < list.len() {
+                let is_semi = matches!(&list[i], TokenTree::Punct(p) if p.as_char() == ';');
+                let is_brace = matches!(&list[i], TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace);
+                i += 1;
+                if is_semi || is_brace {
+                    break;
+                }
+            }
+            continue;
+        }
+        match &list[i] {
+            TokenTree::Group(g) => {
+                let mut ng = proc_macro2::Group::new(g.delimiter(), strip_cfg_test(g.stream()));
+                ng.set_span(g.span());
+                out.push(TokenTree::Group(ng));
+            }
+            other => out.push(other.clone()),
+        }
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+/// CLI files outside `send_cmd.rs` / `temporary_session.rs` / `membership.rs` that
+/// legitimately touch session-internal transport I/O or implement `Transport`.
+const CLI_SESSION_IO_ALLOWED: &[&str] = &[
+    // Active exec session `mux.transport().is_dead()` inside `exec_run` select loop.
+    "cli/src/exec_send.rs",
+    // One-shot session handshake / presence stamp / peer establishing_progress.
+    "cli/src/l2.rs",
+    // Active proxy / terminal session `mux.transport().is_alive()` I/O loops.
+    "cli/src/l2/proxy.rs",
+    "cli/src/l2/terminal.rs",
+    // Implements `Transport::is_alive` / `is_dead` for WarmSendTransport.
+    "cli/src/send_warm.rs",
+];
+
+#[test]
+fn cli_link_verdict_guard() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let out = std::process::Command::new("git")
+        .args(["ls-files", "cli/src"])
+        .current_dir(root)
+        .output()
+        .expect("git ls-files");
+    assert!(out.status.success());
+    let listing = String::from_utf8(out.stdout).unwrap();
+    let mut scanned = 0;
+    let mut hits = Vec::new();
+    for rel in listing.lines() {
+        if !rel.ends_with(".rs")
+            || rel.ends_with("_tests.rs")
+            || rel.ends_with("tests.rs")
+            || CLI_SESSION_IO_ALLOWED.contains(&rel)
+        {
+            continue;
+        }
+        let Ok(source) = std::fs::read_to_string(root.join(rel)) else { continue };
+        scanned += 1;
+        let stream: TokenStream = source
+            .parse()
+            .unwrap_or_else(|e| panic!("parse {rel}: {e}"));
+        let mut reads = Vec::new();
+        raw_reads(strip_cfg_test(stream), true, &mut reads);
+        for (line, name) in reads {
+            hits.push(format!("{rel}:{line}: {name}"));
+        }
+    }
+    assert!(scanned > 40, "guard scanned only {scanned} files");
+    hits.sort();
+    assert!(
+        hits.is_empty(),
+        "CLI code outside session-internal I/O must read the link verdict:\n{}",
+        hits.join("\n")
+    );
+}

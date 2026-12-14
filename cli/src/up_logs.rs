@@ -279,10 +279,10 @@ pub(crate) async fn up_cmd(
             let args: Vec<&str> = daemon_argv.iter().map(String::as_str).collect();
             let started = match crate::platform::spawn_detached(&exe, &args, &log_path) {
                 Ok(_) => {
-                    // Wait for the signalled ready edge (`ready_marker_pid`), not the pidfile.
+                    // Give the receiver a moment to write its pidfile.
                     let mut live = false;
                     for _ in 0..40 {
-                        if crate::file_io::ready_marker_pid().is_some() {
+                        if daemon_alive().is_some() {
                             live = true;
                             break;
                         }

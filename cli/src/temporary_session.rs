@@ -116,8 +116,13 @@ impl Session {
 
     pub(crate) async fn progress(&mut self, ceremony: &Ceremony, conn: &crate::conn::Conn, pid: &str) -> Result<bool> {
         if self.ended { return Ok(true); }
-        if self.end_exchange.is_ending() { return Ok(self.advance_end().await); }
-        if self.mux.as_ref().is_some_and(|mux| mux.transport().is_dead()) {
+        if self.end_exchange.is_ending() { return Ok(self.advance_end(conn, pid).await); }
+        if self.mux.is_some()
+            && matches!(
+                conn.link_liveness(pid),
+                filament_peerloop::link_manager::liveness::Liveness::Down
+            )
+        {
             self.shutdown().await;
             bail!("temporary transport disconnected; reconnect is unavailable in this build; no replacement code or permanent contact was created");
         }
@@ -171,7 +176,7 @@ impl Session {
                     self.shutdown().await;
                     self.end_exchange.begin_local(std::time::Instant::now());
                     crate::render::line("  Temporary access ended here; waiting for peer acknowledgement.");
-                    return Ok(self.advance_end().await);
+                    return Ok(self.advance_end(conn, pid).await);
                 }
             }
         }
@@ -248,7 +253,7 @@ impl Session {
                 self.shutdown().await;
             }
             self.end_exchange.receive(message, std::time::Instant::now());
-            self.advance_end().await;
+            self.advance_end(conn, pid).await;
             return Ok(());
         }
         if self.end_exchange.is_ending() && kind != "l2-close" {
@@ -311,7 +316,7 @@ impl Session {
                     Err(filament_peerloop::access::AccessError::Ended | filament_peerloop::access::AccessError::Expired) => {
                         self.shutdown().await;
                         self.end_exchange.begin_local(std::time::Instant::now());
-                        self.advance_end().await;
+                        self.advance_end(conn, pid).await;
                         return Ok(());
                     }
                     Err(error) => return Err(error.into()),
@@ -537,9 +542,12 @@ impl Session {
         Ok(())
     }
 
-    async fn advance_end(&mut self) -> bool {
+    async fn advance_end(&mut self, conn: &crate::conn::Conn, pid: &str) -> bool {
         let transport = self.mux.as_ref().map(|mux| mux.transport());
-        let connected = transport.as_ref().is_some_and(|transport| transport.is_alive() && !transport.is_dead());
+        let connected = matches!(
+            conn.link_liveness(pid),
+            filament_peerloop::link_manager::liveness::Liveness::Up { .. }
+        );
         let step = self.end_exchange.poll(std::time::Instant::now(), connected);
         let mut failed = false;
         for message in step.messages {

@@ -1339,7 +1339,7 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
             break DetachOutcome::Exited(status.code());
         }
         if crate::file_io::ready_marker_pid() == Some(pid)
-            || crate::ctl::daemon_responds(Duration::from_millis(100)).await == Some(true)
+            || (crate::ctl::daemon_present().await && daemon_alive() == Some(pid))
         {
             break DetachOutcome::Ready;
         }

@@ -285,7 +285,7 @@ impl Transport for WarmSendTransport {
     }
 
     fn idle_ms(&self) -> u64 {
-        if self.is_dead() {
+        if self.dead.load(Ordering::SeqCst) {
             return u64::MAX;
         }
         self.last_data
@@ -299,7 +299,7 @@ impl Transport for WarmSendTransport {
     }
 
     fn heard_ms(&self) -> Option<u64> {
-        if self.is_dead() {
+        if self.dead.load(Ordering::SeqCst) {
             return Some(u64::MAX);
         }
         let h = self.health.lock().ok()?;
@@ -313,7 +313,7 @@ impl Transport for WarmSendTransport {
     /// when its link has one, and the frames passed on to this send either
     /// way, whichever is fresher. Any word from the receiver is a keepalive.
     fn keepalive_silence_ms(&self) -> Option<u64> {
-        if self.is_dead() {
+        if self.dead.load(Ordering::SeqCst) {
             return Some(u64::MAX);
         }
         let h = self.health.lock().ok()?;
