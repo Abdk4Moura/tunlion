@@ -322,6 +322,7 @@ mod sshkeys;
 mod no_system_ssh_tests;
 mod local;
 mod ui;
+mod render;
 mod style;
 mod fleet_ui;
 

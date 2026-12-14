@@ -228,7 +228,7 @@ mod imp {
             ));
             // The acceptor named an end within its warning window (#881).
             if let Some(end) = v["ends"].as_u64() {
-                crate::ui::say(&crate::exec_send::ends_soon_line(peer, end, crate::capability::now_secs()));
+                crate::render::exec_ends_soon(peer, end, crate::capability::now_secs());
             }
             return WarmExec::Done(serve(sock, peer, opts, interrupted).await);
         }

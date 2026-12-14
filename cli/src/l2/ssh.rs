@@ -76,7 +76,7 @@ async fn shell_bootstrap(
                     ),
                 ],
             );
-            std::process::exit(1);
+            return Err(crate::exit_codes::exit_with(1));
         }
     };
     // The bootstrap rides the bring-up transport directly (pure control JSON, no
@@ -282,15 +282,13 @@ async fn run_ssh(
                 if outcome.code != 255 {
                     return Ok(outcome);
                 }
-                crate::ui::say("tunlion: L3 ssh failed, falling back to the tunnel");
+                crate::render::l3_ssh_fallback();
             } else if revive {
                 // The route exists but the overlay path looks dead (a lapsed/zombie
                 // transport). Kick the revive nudge in the BACKGROUND and fall back to
                 // L2 immediately. The user must never wait the revive ceiling for an
                 // interactive ssh; the next ssh will find L3 up if the revive worked.
-                crate::ui::say(&format!(
-                    "tunlion: L3 overlay to '{peer}' down, falling back to the tunnel; reviving in background"
-                ));
+                crate::render::l3_overlay_reviving(peer);
                 let peer = peer.to_string();
                 tokio::spawn(async move {
                     revive_l3(&peer, rport).await;
@@ -582,7 +580,7 @@ pub(crate) async fn ensure_peer_bootstrap_port(
         Some(cached_user) => (resolve_login(cached_user), true),
         None => {
             let info = bootstrap_key(server, peer, relay, rport).await?;
-            ensure_sshd(peer, rport, info.sshd).await;
+            ensure_sshd(peer, rport, info.sshd).await?;
             crate::sshkeys::pin_host_keys(&host, &info.hostkeys)?;
             crate::sshkeys::bootstrap_cache_put(peer, info.user.as_deref());
             (resolve_login(info.user), false)
@@ -609,7 +607,7 @@ pub(crate) async fn rebootstrap_peer(server: &str, peer: &str, relay: bool) -> R
 
     crate::sshkeys::bootstrap_cache_clear(peer);
     let info = shell_bootstrap(server, peer, relay, rport).await?;
-    ensure_sshd(peer, rport, info.sshd).await;
+    ensure_sshd(peer, rport, info.sshd).await?;
     crate::sshkeys::pin_host_keys(&host, &info.hostkeys)?;
     crate::sshkeys::bootstrap_cache_put(peer, info.user.as_deref());
 
@@ -714,7 +712,7 @@ pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) ->
     // the device rotated its key/host-key or revoked the cap. Invalidate, run a
     // real bootstrap, and retry ssh ONCE.
     if outcome.code == 255 && info.took_fast_path {
-        crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'..."));
+        crate::render::reauthenticating(peer);
         let retry = rebootstrap_peer(server, peer, relay).await?;
         // revive=false: don't pay the L3 revive-wait twice on the same invocation.
         let outcome = run_ssh(
@@ -729,10 +727,18 @@ pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) ->
         )
         .await?;
         ssh_failed_hint(peer, &outcome);
-        std::process::exit(outcome.code);
+        return if outcome.code == 0 {
+            Ok(())
+        } else {
+            Err(crate::exit_codes::exit_with(outcome.code))
+        };
     }
     ssh_failed_hint(peer, &outcome);
-    std::process::exit(outcome.code);
+    if outcome.code == 0 {
+        Ok(())
+    } else {
+        Err(crate::exit_codes::exit_with(outcome.code))
+    }
 }
 
 /// ssh exit 255 is ssh's own connect/session failure (no sshd reachable, timed
@@ -744,14 +750,9 @@ fn ssh_failed_hint(peer: &str, outcome: &SshOutcome) {
         return;
     }
     if outcome.auth_refused {
-        crate::ui::say(&own_key_refusal(peer));
+        crate::render::line(&own_key_refusal(peer));
     } else {
-        crate::ui::say(&crate::ui::paint(
-            crate::ui::Tone::Dim,
-            &format!(
-                "  tip: `tunlion {peer}` opens a tunlion shell instead (no sshd needed, survives link repairs)"
-            ),
-        ));
+        crate::render::ssh_shell_tip(peer);
     }
 }
 
@@ -761,7 +762,7 @@ fn ssh_failed_hint(peer: &str, outcome: &SshOutcome) {
 /// (`None`) fall back to a quick client-side probe over the warm link, which works
 /// regardless of the peer's version. Only a DEFINITE "no sshd" stops us; an
 /// inconclusive probe proceeds (never make ssh worse than before).
-async fn ensure_sshd(peer: &str, rport: u16, reported: Option<bool>) {
+async fn ensure_sshd(peer: &str, rport: u16, reported: Option<bool>) -> anyhow::Result<()> {
     let sshd = match reported {
         Some(b) => Some(b),
         #[cfg(unix)]
@@ -770,7 +771,7 @@ async fn ensure_sshd(peer: &str, rport: u16, reported: Option<bool>) {
         None => None,
     };
     if sshd != Some(false) {
-        return;
+        return Ok(());
     }
     crate::ui::problem(
         &format!("tunlion shell --ssh: no sshd on '{peer}'"),
@@ -791,7 +792,7 @@ async fn ensure_sshd(peer: &str, rport: u16, reported: Option<bool>) {
             ),
         ],
     );
-    std::process::exit(1);
+    Err(crate::exit_codes::exit_with(1))
 }
 
 /// Client-side "is there an sshd on `peer:rport`" probe over the daemon's WARM

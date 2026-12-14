@@ -1894,7 +1894,7 @@ pub fn network_helper_note() -> Option<String> {
 pub fn network_helper_after_update() {
     #[cfg(target_os = "macos")]
     if let Some(note) = utun_helper::stale_note() {
-        crate::ui::say(&note);
+        crate::render::line(&note);
     }
 }
 
@@ -1932,14 +1932,12 @@ pub fn install_updated_helpers(exe: &std::path::Path, helpers: Vec<(&'static str
             .and_then(|_| std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)))
             .and_then(|_| std::fs::rename(&staging, &dest));
         match installed {
-            Ok(()) => crate::ui::say(&format!("installed the {what} helper -> {}", dest.display())),
+            Ok(()) => crate::render::helper_installed(what, &dest),
             Err(e) => {
                 let _ = std::fs::remove_file(&staging);
                 // The CLI is updated and works; owner approval falls back to
                 // another owner credential, so this is a note, not a failure.
-                crate::ui::say(&format!(
-                    "note: the CLI updated, but the {what} helper could not be installed ({e}); owner actions will use another owner credential"
-                ));
+                crate::render::helper_install_failed(what, &e);
             }
         }
     }

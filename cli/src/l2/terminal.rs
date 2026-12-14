@@ -1049,7 +1049,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 let _ = crossterm::terminal::disable_raw_mode();
                 crate::ui::pty_session_end();
             }
-            std::process::exit(code);
+            crate::exit_codes::interrupted_exit(code);
         });
     }
 
@@ -1186,7 +1186,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // of fixes (requests spec 2.6), exit 4.
                 if let Some([first, files]) = crate::refusal::lockdown_refusal(peer, &reason) {
                     crate::ui::problem(&format!("shell refused by '{peer}'"), &format!("{first}\n  {files}"), &[]);
-                    std::process::exit(4);
+                    return Err(crate::exit_codes::exit_with(4));
                 }
                 // "serving is off". `refusal` maps each to its one fix, naming
                 // this device the way the peer knows it.
@@ -1213,7 +1213,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // a permission they have (#927).
                 let steps = if is_capacity_refusal(&reason) { Vec::new() } else { vec![hint] };
                 crate::ui::problem(&format!("shell refused by '{peer}'"), &reason, &steps);
-                std::process::exit(1);
+                return Err(crate::exit_codes::exit_with(1));
             }
             Ok(PtyOutcome::Unconfirmed(reason)) => {
                 drop(raw.take());
@@ -1224,7 +1224,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                     &reason,
                     &[],
                 );
-                std::process::exit(1);
+                return Err(crate::exit_codes::exit_with(1));
             }
             Ok(PtyOutcome::Dropped) => {
                 // Non-tty (scripted) sessions don't resume; a drop is the end.
@@ -1296,7 +1296,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                                 },
                             ],
                         );
-                        std::process::exit(1);
+                        return Err(crate::exit_codes::exit_with(1));
                     }
                     crate::ui::debug(&format!("tunlion shell: connect failed: {e:#}"));
                     let connect_secs: u64 = std::env::var("TUNLION_CONNECT_SECS")
@@ -1329,7 +1329,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                     // 6 = unreachable in the exit-code taxonomy (#393's
                     // exit_codes::ExitKind::Unreachable), the code `exec` and
                     // `send` give for the same "it did not answer" outcome.
-                    std::process::exit(6);
+                    return Err(crate::exit_codes::exit_with(6));
                 }
                 // A reconnect attempt failed. Keep trying until the acceptor would
                 // have reaped the detached session (SESSION_DETACHED_IDLE); stop a
@@ -1338,7 +1338,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // "no such session", which ends cleanly.
                 if window.expired(std::time::Instant::now()) {
                     drop(raw.take());
-                    crate::ui::say("shell session ended after the reconnect window expired");
+                    crate::render::shell_reconnect_expired();
                     return Ok(());
                 }
                 tokio::time::sleep(backoff).await;

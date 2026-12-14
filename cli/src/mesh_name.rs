@@ -47,7 +47,7 @@ pub(crate) fn check(name: &str) -> std::result::Result<String, String> {
     }
 }
 
-pub(crate) fn set_cmd(name: &str, json: bool) -> Result<()> {
+pub(crate) fn set_cmd(name: &str, json: bool) -> Result<Option<String>> {
     let name = match check(name) {
         Ok(n) => n,
         Err(why) => crate::bail_usage!("{why}"),
@@ -55,12 +55,7 @@ pub(crate) fn set_cmd(name: &str, json: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let obj = Object::MeshName { name: name.clone(), at: crate::identity::now_secs() };
     crate::owner_proof::queue_pending(&config_dir, &obj, json)?;
-    if !json {
-        crate::ui::say(&format!(
-            "  Run `tunlion pending confirm` to sign it. Then every device answers as <device>.{name}, and by its bare name."
-        ));
-    }
-    Ok(())
+    Ok((!json).then_some(name))
 }
 
 #[cfg(test)]

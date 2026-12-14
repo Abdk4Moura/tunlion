@@ -215,12 +215,12 @@ pub(crate) fn dispatch_approval<T>(
         Approver::None => Err(err(ExitKind::Denied, NEEDS_TOUCH_ID)),
         Approver::TouchId => {
             if at_terminal {
-                crate::ui::say(&format!("  {}", prompt_line(true)));
+                crate::render::indented_line(&prompt_line(true));
             }
             touch()
         }
         Approver::Phrase => {
-            crate::ui::say(&format!("  {}", prompt_line(false)));
+            crate::render::indented_line(&prompt_line(false));
             phrase()
         }
     }
@@ -454,11 +454,7 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
         crate::ui::json_out(&done_json(Some(device)));
         return Ok(());
     }
-    crate::ui::say(&format!(
-        "{} lockdown on {device}: on {} off",
-        crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()),
-        crate::ui::glyph_arrow()
-    ));
+    crate::render::lockdown_device_off(device);
     Ok(())
 }
 
@@ -578,12 +574,7 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
         crate::ui::json_out(&done_json(None));
         return Ok(());
     }
-    crate::ui::say(&format!(
-        "{} lockdown: on {} off (global)",
-        crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()),
-        crate::ui::glyph_arrow()
-    ));
-    crate::ui::say(&format!("  {}", crate::ui::paint(crate::ui::Tone::Dim, STILL_LOCKED_NOTE)));
+    crate::render::lockdown_global_off(STILL_LOCKED_NOTE);
     Ok(())
 }
 

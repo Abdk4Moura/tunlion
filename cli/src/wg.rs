@@ -317,10 +317,7 @@ pub async fn adopt_peer(
         }
         if up {
             let _ = ip(&["route", "replace", &allowed, "dev", WG_DEV]);
-            crate::ui::say(&format!(
-                "  {} WireGuard direct to {peer_overlay_owned} (kernel to kernel)",
-                crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
-            ));
+            crate::render::wg_direct_up(&peer_overlay_owned);
         } else {
             // NO FALLBACK TUNNEL, deliberately. The QUIC-datagram plane is
             // already carrying this peer and already IS an authenticated

@@ -507,7 +507,7 @@ pub(crate) fn sign_offered(
             }
             Ok(Outcome::Cancelled { interrupted: true }) => {
                 ui::say("  Cancelled. Nothing was signed.");
-                std::process::exit(130);
+                return Err(crate::exit_codes::exit_with(crate::exit_codes::INTERRUPTED));
             }
             Ok(Outcome::Cancelled { interrupted: false }) => {
                 ui::say("  Skipped the security key. Nothing was signed.");

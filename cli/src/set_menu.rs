@@ -241,7 +241,7 @@ async fn reset(s: &Setting, peer: Option<&str>, dry_run: bool) -> Result<()> {
 
 fn report(result: Result<()>) {
     if let Err(e) = result {
-        ui::say(&ui::paint(Tone::Err, &format!("  {} {e:#}", ui::glyph_err())));
+        crate::render::error_line(&e);
     }
 }
 
