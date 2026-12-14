@@ -939,10 +939,246 @@ fn test_relay_establishes_under_direct_churn() {
         joined.contains("upgraded back to a direct path"),
         "never upgraded back after the churn stopped; events: {joined}"
     );
-    // Full completion (sender proposal -> relay accept -> verified sha)
-    // needs sim mid-stream ack fidelity (sim channels queue unbounded and
-    // mark done before acks; no mid-stream progress acks), tracked with
-    // the simulator lane; the product proposal path is unit-pinned.
+}
+
+fn stored_sha256(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn expected_payload_sha256(len: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut i = 0u64;
+    while i < len {
+        let n = ((len - i) as usize).min(buf.len());
+        for (j, slot) in buf[..n].iter_mut().enumerate() {
+            *slot = ((i + j as u64).wrapping_mul(31) % 251) as u8;
+        }
+        h.update(&buf[..n]);
+        i += n as u64;
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn warm_link_for<'a>(res: &'a filament_peerloop::sim::CapStatusResult, peer: &str) -> Option<&'a serde_json::Value> {
+    res.response["links"]
+        .as_array()?
+        .iter()
+        .find(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(peer)))
+}
+
+/// Relay-upgrade churn across multiple event orders: verifies link verdicts
+/// (`list-warm` `state == "up"` before churn, on relay during churn, and back
+/// on `direct-quic` after upgrade) and whole-file sha256 on disk.
+#[test]
+fn test_relay_establishes_under_direct_churn_verdicts_and_sha256() {
+    let want_sha = expected_payload_sha256(64 << 20);
+    for (label, seed, first_part_at) in [
+        ("mid-stream", 2_026_121u64, 14_000u64),
+        ("early-churn", 2_026_122u64, 12_000u64),
+        ("late-churn", 2_026_123u64, 18_000u64),
+    ] {
+        let mut cfg = fleet_config(seed, vec![]);
+        cfg.duration_ms = 120_000;
+        cfg.sends = vec![SimSend {
+            at_ms: 10_000,
+            from: "alpha".to_string(),
+            to: "bravo".to_string(),
+            bytes: 64 << 20,
+            ..Default::default()
+        }];
+        let mut schedule = Vec::new();
+        for i in 0..4u64 {
+            let at = if i == 0 { first_part_at } else { 50_000 + (i - 1) * 8_000 };
+            schedule.push(ScheduledFault {
+                at_ms: at,
+                fault: Fault::Partition {
+                    a: "alpha".to_string(),
+                    b: "bravo".to_string(),
+                    proto: Proto::Udp,
+                },
+            });
+            schedule.push(ScheduledFault {
+                at_ms: at + if i == 0 { 30_000 } else { 2_500 },
+                fault: Fault::HealPartition {
+                    a: "alpha".to_string(),
+                    b: "bravo".to_string(),
+                },
+            });
+        }
+        cfg.schedule = schedule;
+        let tag = format!("churn-{label}");
+        cfg.inbox_tag = tag.clone();
+        cfg.list_warm_queries = vec![
+            ("alpha".to_string(), 8_000),
+            ("alpha".to_string(), first_part_at + 24_000),
+            ("alpha".to_string(), 110_000),
+        ];
+        let outcome = SimWorld::run(cfg);
+        assert!(
+            outcome.budget_violations.is_empty(),
+            "[{label}] budget violations: {:?}",
+            outcome.budget_violations
+        );
+        assert_eq!(outcome.list_warm_results.len(), 3, "[{label}] list_warm count");
+        let pre = warm_link_for(&outcome.list_warm_results[0], "bravo")
+            .unwrap_or_else(|| panic!("[{label}] alpha missing Up link to bravo pre-churn: {:?}", outcome.list_warm_results[0]));
+        assert_eq!(pre["state"], "up", "[{label}] pre-churn state");
+        assert_eq!(pre["route"], "direct-quic", "[{label}] pre-churn route");
+
+        let mid = warm_link_for(&outcome.list_warm_results[1], "bravo")
+            .unwrap_or_else(|| panic!("[{label}] alpha missing Up link to bravo on relay: {:?}", outcome.list_warm_results[1]));
+        assert_eq!(mid["state"], "up", "[{label}] mid-churn state");
+        assert_eq!(mid["route"], "relay", "[{label}] mid-churn route");
+
+        let post = warm_link_for(&outcome.list_warm_results[2], "bravo")
+            .unwrap_or_else(|| panic!("[{label}] alpha missing Up link to bravo post-upgrade: {:?}", outcome.list_warm_results[2]));
+        assert_eq!(post["state"], "up", "[{label}] post-upgrade state");
+        assert_eq!(post["route"], "direct-quic", "[{label}] post-upgrade route");
+
+        let path = format!("/tmp/sim-send-inbox-{tag}-bravo/sim-send-1.bin");
+        assert!(
+            outcome.net_events.iter().any(|e| e.event.starts_with("send:acked:alpha:bravo")),
+            "[{label}] send was not acked: {:?}\nalpha events (35s..60s): {:#?}",
+            outcome.net_events.iter().filter(|e| e.event.starts_with("send:")).map(|e| format!("{}@{}", e.event, e.at_ms)).collect::<Vec<_>>(),
+            outcome.events.iter().filter(|e| e.node == "alpha" && e.at_ms >= 35_000 && e.at_ms <= 60_000).map(|e| format!("{}@{}", e.message, e.at_ms)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            stored_sha256(&path),
+            want_sha,
+            "[{label}] stored file sha256 mismatch"
+        );
+    }
+}
+
+/// Peer-restart LAN scenario across every event order (restarting while old
+/// LAN is still Up, while Suspect, and after Down):
+/// - Pre-restart LAN link reaches Up (`route == "lan"`).
+/// - Silent peer death (`bravo` killed with signaling blackholed / no peer-left):
+///   old LAN link on `alpha` transitions to `Down` within 9 s (plus dispatch budget).
+/// - `alpha` and restarted `bravo` reconnect on a new acked LAN generation
+///   (`list-warm` shows `state == "up"`, `route == "lan"`, new `pid`), and a
+///   post-restart transfer completes with matching sha256.
+#[test]
+fn test_lan_peer_restart_down_within_9s_and_reconnects() {
+    let want_sha = expected_payload_sha256(1 << 20);
+    for (label, seed, restart_ms) in [
+        ("restart-while-up", 101u64, 12_000u64),
+        ("restart-while-suspect", 102u64, 17_500u64),
+        ("restart-after-down", 103u64, 22_000u64),
+    ] {
+        let kill_ms = 10_000u64;
+        let mut cfg = fleet_config(seed, vec![]);
+        cfg.nodes.truncate(2);
+        for n in &mut cfg.nodes {
+            n.peers.retain(|(p, _)| p == "alpha" || p == "bravo");
+        }
+        cfg.lan = true;
+        cfg.identity_proofs = true;
+        cfg.duration_ms = 55_000;
+        cfg.inbox_tag = format!("lan-restart-{label}");
+        // Blackhole signaling on bravo from t=0 so only LAN connects and reconnects.
+        cfg.schedule = vec![
+            ScheduledFault {
+                at_ms: 0,
+                fault: Fault::BlackholeSignaling {
+                    node: "bravo".to_string(),
+                    active: true,
+                },
+            },
+            ScheduledFault {
+                at_ms: 0,
+                fault: Fault::LosePeerLeft {
+                    node: "alpha".to_string(),
+                    active: true,
+                },
+            },
+        ];
+        cfg.restart_node = Some(("bravo".to_string(), kill_ms, restart_ms));
+        cfg.list_warm_queries = vec![
+            ("alpha".to_string(), 8_000),
+            ("alpha".to_string(), 45_000),
+        ];
+        cfg.sends = vec![SimSend {
+            at_ms: restart_ms + 12_000,
+            from: "alpha".to_string(),
+            to: "bravo".to_string(),
+            bytes: 1 << 20,
+            ..Default::default()
+        }];
+        let out = SimWorld::run(cfg);
+        assert!(
+            out.budget_violations.is_empty(),
+            "[{label}] budget violations: {:?}\nnet_events: {:?}\nalpha events: {:?}",
+            out.budget_violations,
+            out.net_events.iter().map(|e| format!("{}@{}", e.event, e.at_ms)).collect::<Vec<_>>(),
+            out.events.iter().filter(|e| e.node == "alpha").map(|e| format!("{}@{}", e.message, e.at_ms)).collect::<Vec<_>>()
+        );
+        assert_eq!(out.list_warm_results.len(), 2, "[{label}] list_warm count");
+        let pre = warm_link_for(&out.list_warm_results[0], "bravo")
+            .unwrap_or_else(|| panic!("[{label}] alpha missing pre-restart LAN link: {:?}", out.list_warm_results[0]));
+        assert_eq!(pre["state"], "up", "[{label}] pre-restart state");
+        assert_eq!(pre["route"], "lan", "[{label}] pre-restart route");
+        let pre_pid = pre["pid"].as_str().expect("pre_pid").to_string();
+
+        // Old LAN link must go Down within 9s (+ 1s dispatch budget) of kill_ms.
+        let down_hb = format!("heartbeat: link {pre_pid} down");
+        let down_upkeep = format!("tunlion: link to '{pre_pid}' died");
+        let down_ev = out
+            .events
+            .iter()
+            .find(|e| e.node == "alpha" && (e.message.contains(&down_hb) || e.message.contains(&down_upkeep)));
+        let down_at = down_ev
+            .unwrap_or_else(|| {
+                let evs: Vec<String> = out
+                    .events
+                    .iter()
+                    .filter(|e| e.node == "alpha" && (e.message.contains(&pre_pid) || e.message.contains("heartbeat:") || e.message.contains("lan:")))
+                    .map(|e| format!("{}@{}", e.message, e.at_ms))
+                    .collect();
+                panic!("[{label}] old LAN link {pre_pid} never went Down; alpha events: {evs:#?}")
+            })
+            .at_ms;
+        assert!(
+            down_at <= kill_ms + 10_000,
+            "[{label}] old LAN link {pre_pid} went Down too late at {down_at}ms (kill={kill_ms}ms)"
+        );
+
+        let post = warm_link_for(&out.list_warm_results[1], "bravo")
+            .unwrap_or_else(|| panic!("[{label}] alpha missing post-restart LAN link: {:?}", out.list_warm_results[1]));
+        assert_eq!(post["state"], "up", "[{label}] post-restart state");
+        assert_eq!(post["route"], "lan", "[{label}] post-restart route");
+        let post_pid = post["pid"].as_str().expect("post_pid").to_string();
+        assert_ne!(
+            post_pid, pre_pid,
+            "[{label}] post-restart link reused old pid {pre_pid}"
+        );
+
+        assert!(
+            out.net_events
+                .iter()
+                .any(|e| e.event.starts_with("send:acked:alpha:bravo")),
+            "[{label}] post-restart transfer was not acked: {:?}\nalpha events: {:#?}",
+            out.net_events
+                .iter()
+                .filter(|e| e.event.starts_with("send:"))
+                .collect::<Vec<_>>(),
+            out.events
+                .iter()
+                .filter(|e| e.at_ms >= 12_000)
+                .map(|e| format!("{}:{}@{}", e.node, e.message, e.at_ms))
+                .collect::<Vec<_>>()
+        );
+        let path = format!("/tmp/sim-send-inbox-lan-restart-{label}-bravo/sim-send-1.bin");
+        assert_eq!(
+            stored_sha256(&path),
+            want_sha,
+            "[{label}] post-restart stored file sha256 mismatch"
+        );
+    }
 }
 
 /// Completion fidelity: a transfer whose link partitions mid-send must

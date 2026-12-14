@@ -44,6 +44,8 @@ struct Inner {
     peer_factory: Option<Arc<dyn crate::net::PeerFactory>>,
     #[cfg(feature = "sim")]
     direct_backend: Option<Arc<dyn crate::direct::DirectBackend>>,
+    #[cfg(feature = "sim")]
+    lan_backend: Option<Arc<dyn crate::lan::LanBackend>>,
 }
 
 impl Default for TransportContext {
@@ -82,6 +84,8 @@ impl TransportContext {
             peer_factory: None,
             #[cfg(feature = "sim")]
             direct_backend: None,
+            #[cfg(feature = "sim")]
+            lan_backend: None,
         }))
     }
 
@@ -103,6 +107,7 @@ impl TransportContext {
             http_backend: self.0.http_backend.clone(),
             peer_factory: self.0.peer_factory.clone(),
             direct_backend: self.0.direct_backend.clone(),
+            lan_backend: self.0.lan_backend.clone(),
         }))
     }
 
@@ -123,6 +128,7 @@ impl TransportContext {
             http_backend: Some(backend),
             peer_factory: self.0.peer_factory.clone(),
             direct_backend: self.0.direct_backend.clone(),
+            lan_backend: self.0.lan_backend.clone(),
         }))
     }
 
@@ -143,6 +149,7 @@ impl TransportContext {
             http_backend: self.0.http_backend.clone(),
             peer_factory: Some(factory),
             direct_backend: self.0.direct_backend.clone(),
+            lan_backend: self.0.lan_backend.clone(),
         }))
     }
 
@@ -163,11 +170,33 @@ impl TransportContext {
             http_backend: self.0.http_backend.clone(),
             peer_factory: self.0.peer_factory.clone(),
             direct_backend: Some(backend),
+            lan_backend: self.0.lan_backend.clone(),
         }))
     }
 
     #[cfg(feature = "sim")]
     pub fn direct_backend(&self) -> Option<&Arc<dyn crate::direct::DirectBackend>> {
         self.0.direct_backend.as_ref()
+    }
+
+    #[cfg(feature = "sim")]
+    pub fn with_lan_backend(&self, backend: Arc<dyn crate::lan::LanBackend>) -> Self {
+        Self(Arc::new(Inner {
+            dns_cache_path: self.0.dns_cache_path.clone(),
+            settings: Arc::clone(&self.0.settings),
+            membership: Arc::clone(&self.0.membership),
+            public_ip: Mutex::new(None),
+            observed_ip: Mutex::new(None),
+            signaling_connector: self.0.signaling_connector.clone(),
+            http_backend: self.0.http_backend.clone(),
+            peer_factory: self.0.peer_factory.clone(),
+            direct_backend: self.0.direct_backend.clone(),
+            lan_backend: Some(backend),
+        }))
+    }
+
+    #[cfg(feature = "sim")]
+    pub fn lan_backend(&self) -> Option<&Arc<dyn crate::lan::LanBackend>> {
+        self.0.lan_backend.as_ref()
     }
 }

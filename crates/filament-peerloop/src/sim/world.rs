@@ -87,6 +87,7 @@ pub struct SimOutcome {
     pub net_events: Vec<NetTraceEvent>,
     pub budget_violations: Vec<String>,
     pub cap_status_results: Vec<CapStatusResult>,
+    pub list_warm_results: Vec<CapStatusResult>,
     pub telemetry: sim_rt::SimTelemetry,
     pub assertions: AssertionReport,
     pub state_edges: BTreeSet<StateEdge>,
@@ -101,6 +102,7 @@ pub struct SimConfig {
     pub schedule: Vec<ScheduledFault>,
     pub restart_node: Option<(String, u64, u64)>,
     pub cap_status_queries: Vec<(String, u64)>,
+    pub list_warm_queries: Vec<(String, u64)>,
     pub inline_stall_injection: Option<(u64, u64)>,
     pub mutant: SimMutant,
     pub quiet_logs: bool,
@@ -131,6 +133,8 @@ pub struct SimConfig {
     /// files can run at once (`/tmp/sim-send-inbox-<tag>-<node>`). Empty is
     /// `/tmp/sim-send-inbox-<node>`.
     pub inbox_tag: String,
+    /// Enable the deterministic LAN discovery/direct service (`ROUTE_LAN`).
+    pub lan: bool,
 }
 
 /// A one-shot dial of `target` starting at `at_ms` (see `sim::oneshot`).
@@ -208,6 +212,7 @@ struct SimHost {
     /// world only): every decision a daemon makes asks the access engine
     /// over that store, as production does after `setup`.
     access_dir: Option<std::path::PathBuf>,
+    lan: bool,
 }
 
 /// The roster clock. Production mints against the wall clock; the sim fixes
@@ -222,19 +227,23 @@ const SIM_ROSTER_TTL: u64 = 15 * 60;
 impl HostServices for SimHost {
     fn settings_get_str(&self, key: &str) -> Option<String> {
         match key {
-            "network.transports" => Some("direct,relay".to_string()),
-            "lan" => Some("0".to_string()),
+            "network.transports" => Some(if self.lan { "direct,relay,lan" } else { "direct,relay" }.to_string()),
+            "lan" => Some(if self.lan { "1" } else { "0" }.to_string()),
             "auto-warm" => Some("1".to_string()),
             _ => None,
         }
     }
 
     fn settings_get_bool(&self, key: &str) -> bool {
-        key == "auto-warm"
+        key == "auto-warm" || (key == "lan" && self.lan)
     }
 
     fn devices_load(&self) -> Vec<(String, String)> {
         self.peers.clone()
+    }
+
+    fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
+        self.store.cert_for(name)
     }
 
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
@@ -797,6 +806,12 @@ impl RecvDaemon for SimDaemon {
     }
 
     async fn list_warm(&mut self, req: Req, conn: &Conn) {
+        #[cfg(unix)]
+        {
+            crate::daemon_ctl::handle_list_warm(conn, req).await;
+            return;
+        }
+        #[cfg(not(unix))]
         self.inner.list_warm(req, conn).await;
     }
 
@@ -1016,6 +1031,8 @@ struct NodeState {
     identity_proofs: bool,
     /// `SimConfig::inbox_tag`.
     inbox_tag: String,
+    /// `SimConfig::lan`.
+    lan: bool,
     /// Per node, the config directory holding its access store.
     access_dirs: Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
 }
@@ -1026,7 +1043,19 @@ impl NodeState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(node.to_string())
-            .or_insert_with(|| Arc::new(SimStore::new(net.disk(node))))
+            .or_insert_with(|| {
+                let st = Arc::new(SimStore::new(net.disk(node)));
+                if let Some(f) = &self.fleet {
+                    for name in f.member_names() {
+                        if name != node {
+                            if let Some(m) = f.member(name) {
+                                st.seed_cert(name, m.cert());
+                            }
+                        }
+                    }
+                }
+                st
+            })
             .clone()
     }
 
@@ -1104,7 +1133,7 @@ fn spawn_daemon(
     let fleet = state.fleet_member(&spec.name);
     let access_dir = state.access_dir(&spec.name);
     let ctl_slot = Arc::new(Mutex::new(None));
-    let tctx = net.node_context(&spec.name);
+    let tctx = net.node_context_with_lan(&spec.name, state.lan);
     let log: Arc<dyn LogSink> = Arc::new(CapturingLog {
         node: spec.name.clone(),
         sink: logs,
@@ -1120,6 +1149,7 @@ fn spawn_daemon(
         store: store.clone(),
         log: log.clone(),
         access_dir,
+        lan: state.lan,
     });
     let env = build_recv_env(spec, pid);
     let ports = RecvPorts::new(
@@ -1188,12 +1218,13 @@ fn spawn_daemon(
 }
 
 async fn send_cap_status(node_name: &str, ctl_slot: &Arc<Mutex<Option<mpsc::UnboundedSender<Req>>>>) -> Option<CapStatusResult> {
+    send_ctl_req(node_name, ctl_slot, ReqKind::CapStatus).await
+}
+
+async fn send_ctl_req(node_name: &str, ctl_slot: &Arc<Mutex<Option<mpsc::UnboundedSender<Req>>>>, kind: ReqKind) -> Option<CapStatusResult> {
     let tx = ctl_slot.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     let (client, server) = UnixStream::pair().ok()?;
-    let req = Req {
-        kind: ReqKind::CapStatus,
-        sock: server,
-    };
+    let req = Req { kind, sock: server };
     let start_ms = clock::now_ms();
     if tx.send(req).is_err() {
         return None;
@@ -1254,6 +1285,7 @@ struct WorldTracker {
     bh_healed_nodes: BTreeSet<String>,
     restarted_nodes: BTreeSet<String>,
     cap_status_results: Vec<CapStatusResult>,
+    list_warm_results: Vec<CapStatusResult>,
     next_pid: u32,
 }
 
@@ -1485,6 +1517,7 @@ impl SimWorld {
                 sends: !config.sends.is_empty(),
                 identity_proofs: config.identity_proofs,
                 inbox_tag: config.inbox_tag.clone(),
+                lan: config.lan,
                 stores: Default::default(),
                 access_dirs: Default::default(),
                 fleet: if config.fleet {
@@ -1647,6 +1680,7 @@ impl SimWorld {
                 KillNode(String),
                 RestartNode(String),
                 QueryCapStatus(String),
+                QueryListWarm(String),
                 InjectInlineStall(u64),
                 OneShotDial(String),
                 Send(SimSend),
@@ -1662,6 +1696,9 @@ impl SimWorld {
             }
             for (name, at_ms) in &config.cap_status_queries {
                 timeline.push((*at_ms, Action::QueryCapStatus(name.clone())));
+            }
+            for (name, at_ms) in &config.list_warm_queries {
+                timeline.push((*at_ms, Action::QueryListWarm(name.clone())));
             }
             if let Some((at_ms, stall_ms)) = config.inline_stall_injection {
                 timeline.push((at_ms, Action::InjectInlineStall(stall_ms)));
@@ -1710,6 +1747,24 @@ impl SimWorld {
                             at_ms,
                         )
                         .await;
+                        cursor_ms = clock::now_ms();
+                    }
+                    Action::QueryListWarm(name) => {
+                        let slot = {
+                            let r = running.lock().unwrap_or_else(|e| e.into_inner());
+                            r.iter()
+                                .find(|n| n.spec.name == name)
+                                .map(|n| n.ctl_slot.clone())
+                        };
+                        if let Some(slot) = slot {
+                            if let Some(res) = send_ctl_req(&name, &slot, ReqKind::ListWarm).await {
+                                tracker
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .list_warm_results
+                                    .push(res);
+                            }
+                        }
                         cursor_ms = clock::now_ms();
                     }
                     Action::InjectInlineStall(stall_ms) => {
@@ -1848,6 +1903,7 @@ impl SimWorld {
                 net_events,
                 budget_violations,
                 cap_status_results: final_tracker.cap_status_results,
+                list_warm_results: final_tracker.list_warm_results,
                 telemetry,
                 assertions,
                 state_edges,

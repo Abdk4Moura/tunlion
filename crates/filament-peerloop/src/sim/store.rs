@@ -74,6 +74,7 @@ impl SimDisk {
 pub struct SimStore {
     disk: Arc<SimDisk>,
     records: Mutex<BTreeMap<String, Option<[u8; 32]>>>,
+    certs: Mutex<BTreeMap<String, DeviceCert>>,
     /// The owner's last minted roster `(epoch, hash, valid_until)`
     /// (`roster-state.json` in production).
     owner_roster: Mutex<(u64, String, u64)>,
@@ -90,6 +91,7 @@ impl SimStore {
         Self {
             disk,
             records: Mutex::new(BTreeMap::new()),
+            certs: Mutex::new(BTreeMap::new()),
             owner_roster: Mutex::new((0, String::new(), 0)),
             roster: Mutex::new(None),
             announce_seq: Mutex::new(0),
@@ -135,6 +137,21 @@ impl SimStore {
     /// writing it costs no write now.
     pub fn seed_record(&self, name: &str, device_pub: [u8; 32]) {
         self.put(name, Some(device_pub));
+    }
+
+    pub fn seed_cert(&self, name: &str, cert: DeviceCert) {
+        self.certs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), cert);
+    }
+
+    pub fn cert_for(&self, name: &str) -> Option<DeviceCert> {
+        self.certs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
     }
 
     /// The device's own certificate record (`write_local_device_cert_record`

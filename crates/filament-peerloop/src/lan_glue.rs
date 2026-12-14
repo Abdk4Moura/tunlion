@@ -111,7 +111,7 @@ impl Conn {
     }
 
     fn has_lan_link_to(&self, name: &str) -> bool {
-        self.links.values().any(|link| {
+        self.links.iter().any(|(pid, link)| {
             link.direct
                 && link.direct_route == lan::ROUTE_LAN
                 && link
@@ -122,6 +122,11 @@ impl Conn {
                     .transport
                     .as_ref()
                     .is_some_and(|t| t.is_alive() && !t.is_dead())
+                && !matches!(
+                    self.link_liveness(pid),
+                    crate::link_manager::liveness::Liveness::Suspect
+                        | crate::link_manager::liveness::Liveness::Down
+                )
         })
     }
 

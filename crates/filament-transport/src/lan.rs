@@ -963,6 +963,15 @@ impl Shared {
     }
 }
 
+/// Sim-only LAN transport backend, injected via `TransportContext::with_lan_backend`.
+#[cfg(feature = "sim")]
+pub trait LanBackend: Send + Sync {
+    fn register(&self, keys: Arc<dyn Fn() -> Vec<LanKey> + Send + Sync>, tx: UnboundedSender<Ev>) -> u16;
+    fn dial(&self, key: LanKey, addrs: Vec<SocketAddr>, tx: UnboundedSender<Ev>, store: LanStore);
+    fn query_soon(&self);
+    fn shutdown(&self);
+}
+
 /// A running discovery service.
 #[derive(Clone)]
 pub struct LanService {
@@ -972,7 +981,9 @@ pub struct LanService {
     port: u16,
     skip: Skip,
     listen_ep: Option<Endpoint>,
-    dial_ep: Endpoint,
+    dial_ep: Option<Endpoint>,
+    #[cfg(feature = "sim")]
+    sim_backend: Option<Arc<dyn LanBackend>>,
     shutdown: Shutdown,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     tx: UnboundedSender<Ev>,
@@ -1097,6 +1108,52 @@ impl LanService {
         pairing_tx: Option<Sender<PairingNotice>>,
         tx: UnboundedSender<Ev>,
     ) -> Result<LanService> {
+        Self::start_with_context(&crate::TransportContext::default(), config_dir, opts, keys, pair_tx, pairing_tx, tx).await
+    }
+
+    /// Start the service with an explicit `TransportContext` (allowing sim LAN backends).
+    pub async fn start_with_context(
+        ctx: &crate::TransportContext,
+        config_dir: &Path,
+        opts: Options,
+        keys: Arc<dyn Fn() -> Vec<LanKey> + Send + Sync>,
+        pair_tx: Option<Sender<PairLink>>,
+        pairing_tx: Option<Sender<PairingNotice>>,
+        tx: UnboundedSender<Ev>,
+    ) -> Result<LanService> {
+        #[cfg(feature = "sim")]
+        if let Some(backend) = ctx.lan_backend().cloned() {
+            let store = LanStore::new(config_dir);
+            let pk = store.presence_key()?;
+            let port = backend.register(keys, tx.clone());
+            let mut engine = Engine::new(pk, port);
+            engine.set_announce(opts.serve);
+            engine.set_pairing(opts.pairing);
+            engine.set_known(store.known());
+            let shared = Arc::new(Mutex::new(Shared {
+                engine,
+                ifaces: Vec::new(),
+                port,
+                started: Some(Instant::now()),
+                errors: Vec::new(),
+                pairing_forward: (0, 0),
+            }));
+            return Ok(LanService {
+                shared,
+                store,
+                pk,
+                port,
+                skip: opts.skip,
+                listen_ep: None,
+                dial_ep: None,
+                sim_backend: Some(backend),
+                shutdown: Shutdown::new(),
+                tasks: Arc::new(Mutex::new(Vec::new())),
+                tx,
+            });
+        }
+        #[cfg(not(feature = "sim"))]
+        let _ = ctx;
         let store = LanStore::new(config_dir);
         let pk = store.presence_key()?;
         let mut errors = Vec::new();
@@ -1150,7 +1207,9 @@ impl LanService {
             port,
             skip: opts.skip.clone(),
             listen_ep,
-            dial_ep,
+            dial_ep: Some(dial_ep),
+            #[cfg(feature = "sim")]
+            sim_backend: None,
             shutdown: shutdown.clone(),
             tasks: tasks.clone(),
             tx: tx.clone(),
@@ -1295,6 +1354,11 @@ impl LanService {
     }
 
     pub fn query_soon(&self) {
+        #[cfg(feature = "sim")]
+        if let Some(b) = &self.sim_backend {
+            b.query_soon();
+            return;
+        }
         self.shared.lock().unwrap().engine.query_soon();
     }
 
@@ -1312,11 +1376,18 @@ impl LanService {
     /// handles are detached rather than joined. An empty task vector alone
     /// proves ownership was taken, not that every join completed.
     pub async fn shutdown(self) {
+        #[cfg(feature = "sim")]
+        if let Some(b) = &self.sim_backend {
+            b.shutdown();
+            return;
+        }
         self.shutdown.stop();
         if let Some(ep) = &self.listen_ep {
             ep.close(quinn::VarInt::from_u32(0), b"lan stopped");
         }
-        self.dial_ep.close(quinn::VarInt::from_u32(0), b"lan stopped");
+        if let Some(ep) = &self.dial_ep {
+            ep.close(quinn::VarInt::from_u32(0), b"lan stopped");
+        }
         // Registration and the snapshot above are serialized by the same
         // mutex. A child registered after a pass still lands in this vector,
         // so keep taking passes until no owned handle remains. Joining the
@@ -1355,13 +1426,19 @@ impl LanService {
 
     /// Dial pairing candidates with the pairing ALPN only.
     pub async fn pair_dial(&self, addrs: Vec<SocketAddr>) -> Result<PairLink> {
-        pair_dial(&self.dial_ep, addrs).await
+        let ep = self.dial_ep.as_ref().ok_or_else(|| anyhow!("no LAN dial endpoint"))?;
+        pair_dial(ep, addrs).await
     }
 
     /// Dial `addrs` for `key` in the background. The result arrives as
     /// `Ev::Lan(Linked)`; a dial that wins also marks the address ok.
     pub fn dial(&self, key: LanKey, addrs: Vec<SocketAddr>) {
-        let ep = self.dial_ep.clone();
+        #[cfg(feature = "sim")]
+        if let Some(b) = &self.sim_backend {
+            b.dial(key, addrs, self.tx.clone(), self.store.clone());
+            return;
+        }
+        let Some(ep) = self.dial_ep.clone() else { return };
         let tx = self.tx.clone();
         let store = self.store.clone();
         tokio::spawn(async move {

@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,6 +11,7 @@ use bytes::Bytes;
 use filament_signal::{alloc_conn_id, BoxFuture, Client, Incoming, SignalingBackend};
 use filament_transport::clock;
 use filament_transport::direct::{DirectBackend, SimDirectRaceReq, UnreadTransport};
+use filament_transport::lan::{LanBackend, LanEvent, LanKey, LanStore};
 use filament_transport::net::{
     AttemptId, Ev, EvSink, PathPair, PeerBackend, PeerFactory, SignalOutcome, SimPeerConnectReq,
     SourceId, Transport,
@@ -224,6 +226,8 @@ struct NetInner {
     direct_waiters: Vec<DirectWaiter>,
     /// WebRTC peer connections made and not yet paired with the far end's.
     webrtc_waiters: Vec<WebRtcWaiter>,
+    /// Live LAN discovery/listener nodes on the sim network.
+    lan_nodes: BTreeMap<String, SimLanNode>,
     active_closers: BTreeMap<String, Vec<Arc<AtomicBool>>>,
     msg_chaos: MessageChaosPolicy,
     sig_msg_chaos_triggered: bool,
@@ -235,6 +239,14 @@ struct NetInner {
     /// channel binding on direct links, as production has.
     reach: bool,
     disks: BTreeMap<String, Arc<crate::sim::store::SimDisk>>,
+}
+
+struct SimLanNode {
+    node: String,
+    addr: SocketAddr,
+    keys: Arc<dyn Fn() -> Vec<LanKey> + Send + Sync>,
+    tx: EvSink,
+    alive: Arc<AtomicBool>,
 }
 
 /// One end of a WebRTC peer connection waiting for the far end's. Two ends
@@ -445,6 +457,7 @@ impl SimNetwork {
                 hangs: BTreeMap::new(),
                 direct_waiters: Vec::new(),
                 webrtc_waiters: Vec::new(),
+                lan_nodes: BTreeMap::new(),
                 active_closers: BTreeMap::new(),
                 msg_chaos: MessageChaosPolicy::default(),
                 sig_msg_chaos_triggered: false,
@@ -479,15 +492,21 @@ impl SimNetwork {
     }
 
     pub fn node_context(self: &Arc<Self>, node: &str) -> TransportContext {
+        self.node_context_with_lan(node, false)
+    }
+
+    pub fn node_context_with_lan(self: &Arc<Self>, node: &str, lan: bool) -> TransportContext {
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.ensure_node(node);
         }
+        let transports = if lan { "direct,relay,lan" } else { "direct,relay" };
+        let lan_val = if lan { "1" } else { "0" };
         let ctx = TransportContext::new(
             None,
-            |key, _peer| match key {
-                "network.transports" => Some("direct,relay".to_string()),
-                "lan" => Some("0".to_string()),
+            move |key, _peer| match key {
+                "network.transports" => Some(transports.to_string()),
+                "lan" => Some(lan_val.to_string()),
                 "auto-warm" => Some("1".to_string()),
                 _ => None,
             },
@@ -507,6 +526,10 @@ impl SimNetwork {
             node: node_arc.clone(),
         }))
         .with_direct_backend(Arc::new(SimDirectBackend {
+            net: self.clone(),
+            node: node_arc.clone(),
+        }))
+        .with_lan_backend(Arc::new(SimLanBackend {
             net: self.clone(),
             node: node_arc,
         }))
@@ -644,6 +667,9 @@ impl SimNetwork {
                 g.record(l);
             }
             g.direct_waiters.retain(|w| w.node != node);
+            if let Some(ln) = g.lan_nodes.remove(node) {
+                ln.alive.store(false, Ordering::Release);
+            }
             if let Some(closers) = g.active_closers.remove(node) {
                 for flag in closers {
                     flag.store(true, Ordering::Release);
@@ -1260,6 +1286,7 @@ impl DirectBackend for SimDirectBackend {
                     beat_acks: beat_acks.clone(),
                     cb,
                     dtls: None,
+                    remote_addr: None,
                 });
                 let ev_tx = req.tx.clone();
                 let pid = if peer_sid.is_empty() {
@@ -1462,6 +1489,8 @@ struct SimTransport {
     cb: Option<Vec<u8>>,
     /// A WebRTC channel's DTLS fingerprints (ours, theirs); None for direct.
     dtls: Option<(String, String)>,
+    /// Deterministic remote address (set for LAN links).
+    remote_addr: Option<SocketAddr>,
 }
 
 #[async_trait]
@@ -1560,6 +1589,10 @@ impl Transport for SimTransport {
         self.dead.store(true, Ordering::Release);
         let _ = self.out_tx.try_send(SimWireMsg::Close);
     }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.remote_addr
+    }
 }
 
 impl SimPeerBackend {
@@ -1615,6 +1648,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             // binds to the link nonce instead (CONTRACT.md "Link channel binding").
             cb: None,
             dtls: Some(dtls),
+            remote_addr: None,
         });
         *me.transport_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(transport.clone());
         me.connected.store(true, Ordering::Release);
@@ -1784,5 +1818,295 @@ impl PeerBackend for SimPeerBackend {
 
     async fn path_detail(&self) -> Option<PathPair> {
         None
+    }
+}
+
+struct SimLanBackend {
+    net: Arc<SimNetwork>,
+    node: Arc<str>,
+}
+
+impl SimLanBackend {
+    fn emit_found(&self) {
+        let deliveries: Vec<(EvSink, String, SocketAddr, u64)> = {
+            let mut g = self.net.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(me) = g.lan_nodes.get(self.node.as_ref()) else {
+                return;
+            };
+            if !me.alive.load(Ordering::Acquire) {
+                return;
+            }
+            let my_keys = (me.keys)();
+            let my_tx = me.tx.clone();
+            let my_addr = me.addr;
+            let mut out = Vec::new();
+            let others: Vec<_> = g
+                .lan_nodes
+                .values()
+                .filter(|o| o.node != self.node.as_ref() && o.alive.load(Ordering::Acquire))
+                .map(|o| (o.node.clone(), o.addr, o.keys.clone(), o.tx.clone()))
+                .collect();
+            for (other_node, other_addr, other_keys, other_tx) in others {
+                if g.is_partitioned(&self.node, &other_node, true) {
+                    continue;
+                }
+                let ok_keys = (other_keys)();
+                if !my_keys
+                    .iter()
+                    .any(|k| ok_keys.iter().any(|ok| ok.secret == k.secret))
+                {
+                    continue;
+                }
+                let d1 = g.one_way_delay_ms(&other_node, &self.node, true);
+                let d2 = g.one_way_delay_ms(&self.node, &other_node, true);
+                out.push((my_tx.clone(), other_node, other_addr, d1));
+                out.push((other_tx, self.node.to_string(), my_addr, d2));
+            }
+            out
+        };
+        for (tx, name, addr, delay_ms) in deliveries {
+            tokio::spawn(async move {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let _ = tx.send(Ev::Lan(LanEvent::Found { name, addr }));
+            });
+        }
+    }
+}
+
+impl LanBackend for SimLanBackend {
+    fn register(
+        &self,
+        keys: Arc<dyn Fn() -> Vec<LanKey> + Send + Sync>,
+        tx: mpsc::UnboundedSender<Ev>,
+    ) -> u16 {
+        let port = {
+            let mut g = self.net.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let port = 51_820 + (g.next_port_offset % 10_000);
+            g.next_port_offset = g.next_port_offset.saturating_add(1);
+            let ip: IpAddr = g.node_ip(&self.node).parse().expect("valid sim ip");
+            let addr = SocketAddr::new(ip, port);
+            let alive = Arc::new(AtomicBool::new(true));
+            g.active_closers
+                .entry(self.node.to_string())
+                .or_default()
+                .push(alive.clone());
+            g.lan_nodes.insert(
+                self.node.to_string(),
+                SimLanNode {
+                    node: self.node.to_string(),
+                    addr,
+                    keys,
+                    tx: tx.into(),
+                    alive,
+                },
+            );
+            g.record(format!("lan:register:{}:{addr}", self.node));
+            port
+        };
+        self.emit_found();
+        port
+    }
+
+    fn dial(
+        &self,
+        key: LanKey,
+        addrs: Vec<SocketAddr>,
+        tx: mpsc::UnboundedSender<Ev>,
+        store: LanStore,
+    ) {
+        let net = self.net.clone();
+        let my_node = self.node.clone();
+        tokio::spawn(async move {
+            let pair = {
+                let mut g = net.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(my_addr) = g.lan_nodes.get(my_node.as_ref()).and_then(|n| {
+                    n.alive.load(Ordering::Acquire).then_some(n.addr)
+                }) else {
+                    return;
+                };
+                let Some((target_node, target_addr, target_tx, target_key)) = g
+                    .lan_nodes
+                    .values()
+                    .find(|t| {
+                        t.node != my_node.as_ref()
+                            && t.alive.load(Ordering::Acquire)
+                            && addrs.contains(&t.addr)
+                            && !g.is_partitioned(&my_node, &t.node, true)
+                    })
+                    .and_then(|t| {
+                        let tkeys = (t.keys)();
+                        let tk = tkeys.into_iter().find(|k| k.secret == key.secret)?;
+                        Some((t.node.clone(), t.addr, t.tx.clone(), tk))
+                    })
+                else {
+                    return;
+                };
+                g.next_sid = g.next_sid.saturating_add(1);
+                let pid_a = format!("lan-sim-{}", g.next_sid);
+                g.next_sid = g.next_sid.saturating_add(1);
+                let pid_b = format!("lan-sim-{}", g.next_sid);
+                let delay = g.one_way_delay_ms(&my_node, &target_node, true);
+                let cb: Option<Vec<u8>> = g.reach.then(|| {
+                    (0..4).flat_map(|_| g.rng.next_u64().to_le_bytes()).collect()
+                });
+                g.record(format!("lan:linked:{my_node}->{target_node}:{target_addr}"));
+                let (a_tx, a_rx) = mpsc::channel(SIM_INBOX_CAP);
+                let (b_tx, b_rx) = mpsc::channel(SIM_INBOX_CAP);
+
+                let mk_end = |g: &mut NetInner,
+                              end_node: String,
+                              far_node: String,
+                              pid: String,
+                              answerer: bool,
+                              out_tx: mpsc::Sender<SimWireMsg>,
+                              rx_chan: mpsc::Receiver<SimWireMsg>,
+                              ev_tx: EvSink,
+                              remote_addr: SocketAddr| {
+                    let source = SourceId::next();
+                    let attempt = AttemptId::next();
+                    let dead = Arc::new(AtomicBool::new(false));
+                    let last_heard_ms = Arc::new(AtomicU64::new(clock::now_ms()));
+                    let last_idle_ms = Arc::new(AtomicU64::new(clock::now_ms()));
+                    g.active_closers
+                        .entry(end_node.clone())
+                        .or_default()
+                        .push(dead.clone());
+                    let ack_tx = out_tx.clone();
+                    let beat_acks: Arc<
+                        std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>,
+                    > = Arc::new(std::sync::Mutex::new(None));
+                    let transport = Arc::new(SimTransport {
+                        source,
+                        attempt: Some(attempt),
+                        answerer,
+                        dead: dead.clone(),
+                        last_heard_ms: last_heard_ms.clone(),
+                        last_idle_ms,
+                        out_tx,
+                        beat_acks: beat_acks.clone(),
+                        cb: cb.clone(),
+                        dtls: None,
+                        remote_addr: Some(remote_addr),
+                    });
+                    let reader_net = net.clone();
+                    let reader_node: Arc<str> = Arc::from(end_node.as_str());
+                    let reader_ev = ev_tx.clone();
+                    let reader_pid = pid.clone();
+                    let reader = async move {
+                        sim_transport_reader(
+                            reader_net,
+                            reader_node,
+                            far_node,
+                            reader_pid,
+                            source,
+                            dead,
+                            last_heard_ms,
+                            rx_chan,
+                            reader_ev,
+                            true,
+                            ack_tx,
+                            beat_acks,
+                        )
+                        .await;
+                    };
+                    (pid, attempt, UnreadTransport::from_sim_with_reader(transport, reader))
+                };
+
+                let a_ev: EvSink = tx.clone().into();
+                let (a_pid, a_att, a_unread) = mk_end(
+                    &mut g,
+                    my_node.to_string(),
+                    target_node.clone(),
+                    pid_a,
+                    false,
+                    a_tx,
+                    b_rx,
+                    a_ev,
+                    target_addr,
+                );
+                let (b_pid, b_att, b_unread) = mk_end(
+                    &mut g,
+                    target_node.clone(),
+                    my_node.to_string(),
+                    pid_b,
+                    true,
+                    b_tx,
+                    a_rx,
+                    target_tx.clone(),
+                    my_addr,
+                );
+                Some((
+                    delay,
+                    my_addr,
+                    target_node,
+                    target_addr,
+                    target_tx,
+                    target_key,
+                    a_pid,
+                    a_att,
+                    a_unread,
+                    b_pid,
+                    b_att,
+                    b_unread,
+                ))
+            };
+            let Some((
+                delay,
+                my_addr,
+                target_node,
+                target_addr,
+                target_tx,
+                target_key,
+                a_pid,
+                a_att,
+                a_unread,
+                b_pid,
+                b_att,
+                b_unread,
+            )) = pair
+            else {
+                return;
+            };
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let _ = tx.send(Ev::Lan(LanEvent::Linked {
+                pid: a_pid,
+                name: target_node,
+                secret: key.secret,
+                fleet: key.fleet,
+                attempt: a_att,
+                transport: a_unread,
+                remote: target_addr,
+                dialer: true,
+            }));
+            let _ = target_tx.send(Ev::Lan(LanEvent::Linked {
+                pid: b_pid,
+                name: my_node.to_string(),
+                secret: target_key.secret,
+                fleet: target_key.fleet,
+                attempt: b_att,
+                transport: b_unread,
+                remote: my_addr,
+                dialer: false,
+            }));
+            if !key.fleet {
+                let name = key.name.clone();
+                let _ = tokio::task::spawn_blocking(move || store.mark_ok(&name, target_addr)).await;
+            }
+        });
+    }
+
+    fn query_soon(&self) {
+        self.emit_found();
+    }
+
+    fn shutdown(&self) {
+        let mut g = self.net.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ln) = g.lan_nodes.remove(self.node.as_ref()) {
+            ln.alive.store(false, Ordering::Release);
+        }
     }
 }
