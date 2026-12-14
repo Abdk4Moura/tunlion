@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# tl-build [options] [cargo build args...]
+#
+# Shared iteration build for agents and real-device test candidates.
+# Uses [profile.fuzz] by default (opt-level 2, no LTO, 256 codegen units,
+# incremental=true, line-tables-only) in a warm per-worktree target dir,
+# with mold on Linux and SCCACHE_ALLOW_INCREMENTAL=1.
+# Release builds remain reserved for shipped artifacts only.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: tl-build [options] [cargo build args...]
+
+Options:
+  --profile <name>    Cargo profile (default: $TL_BUILD_PROFILE or fuzz)
+  --release           Use the release profile (shipped artifacts only)
+  --worktree <dir>    Worktree root (default: git top-level or PWD)
+  --jobs <n>          CARGO_BUILD_JOBS (default: $CARGO_BUILD_JOBS or 4)
+  --no-linker         Do not add mold linker flags on Linux
+  -h, --help          Show this help
+
+All other arguments are forwarded to `cargo build`. If no package/target is
+specified (-p/--package/--workspace/--manifest-path), defaults to
+`-p tunlion --bin tunlion`.
+EOF
+}
+
+PROFILE="${TL_BUILD_PROFILE:-fuzz}"
+WT=""
+JOBS="${CARGO_BUILD_JOBS:-${TL_BUILD_JOBS:-4}}"
+USE_LINKER=1
+CARGO_ARGS=()
+HAS_PKG=0
+HAS_LOCKED=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile)
+      PROFILE="${2:?--profile requires a value}"
+      shift 2
+      ;;
+    --profile=*)
+      PROFILE="${1#--profile=}"
+      shift
+      ;;
+    --release)
+      PROFILE="release"
+      shift
+      ;;
+    --worktree)
+      WT="${2:?--worktree requires a directory}"
+      shift 2
+      ;;
+    --worktree=*)
+      WT="${1#--worktree=}"
+      shift
+      ;;
+    --jobs|-j)
+      JOBS="${2:?--jobs requires a number}"
+      shift 2
+      ;;
+    --jobs=*)
+      JOBS="${1#--jobs=}"
+      shift
+      ;;
+    --no-linker)
+      USE_LINKER=0
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -p|--package|--workspace|--manifest-path)
+      HAS_PKG=1
+      CARGO_ARGS+=("$1")
+      if [ "$1" != "--workspace" ] && [ $# -gt 1 ]; then
+        CARGO_ARGS+=("$2")
+        shift
+      fi
+      shift
+      ;;
+    --package=*|--manifest-path=*)
+      HAS_PKG=1
+      CARGO_ARGS+=("$1")
+      shift
+      ;;
+    --locked|--offline)
+      HAS_LOCKED=1
+      CARGO_ARGS+=("$1")
+      shift
+      ;;
+    --)
+      shift
+      CARGO_ARGS+=("$@")
+      break
+      ;;
+    *)
+      CARGO_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ -z "$WT" ]; then
+  WT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+fi
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WT/target}"
+export CARGO_BUILD_JOBS="$JOBS"
+
+if [ "$PROFILE" != "release" ]; then
+  export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
+  wrapper="${RUSTC_WRAPPER:-}"
+  if [ "${wrapper##*/}" = "sccache" ] || [ "${wrapper##*/}" = "sccache-basedirs" ] || command -v sccache >/dev/null 2>&1; then
+    export SCCACHE_ALLOW_INCREMENTAL="${SCCACHE_ALLOW_INCREMENTAL:-1}"
+  fi
+fi
+
+if [ "$USE_LINKER" -eq 1 ] && [ "$(uname -s)" = "Linux" ]; then
+  if command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+    case " ${RUSTFLAGS:-} " in
+      *"-fuse-ld=mold"*|*"--ld-path="*) ;;
+      *) export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" ;;
+    esac
+  fi
+fi
+
+CMD=(cargo build --profile "$PROFILE")
+if [ "$HAS_LOCKED" -eq 0 ]; then
+  CMD+=(--locked)
+fi
+if [ "$HAS_PKG" -eq 0 ]; then
+  CMD+=(-p tunlion --bin tunlion)
+fi
+CMD+=(${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"})
+
+t0=$(date +%s)
+(cd "$WT" && "${CMD[@]}")
+rc=$?
+elapsed=$(( $(date +%s) - t0 ))
+
+out_dir="$PROFILE"
+[ "$PROFILE" = "dev" ] && out_dir="debug"
+echo "tl-build: profile=$PROFILE target_dir=$CARGO_TARGET_DIR/$out_dir jobs=$CARGO_BUILD_JOBS elapsed=${elapsed}s" >&2
+exit "$rc"
