@@ -1732,7 +1732,7 @@ impl Conn {
             .or_else(|| self.authenticated_lan_peer(pid))
             .or_else(|| {
                 let l = self.links.get(pid)?;
-                crate::access_gate::peer_device_key(l).map(|k| crate::petname::key_name(&k))
+                crate::access_gate::peer_device_key(l).map(|k| crate::device_ref::DeviceRef::for_key(&k, None).key_name)
             })
     }
 

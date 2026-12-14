@@ -735,7 +735,7 @@ pub fn peer_device_key(link: &Link) -> Option<DeviceKey> {
 /// that proved a record's name is decided by the key the record holds and
 /// nothing else, so an announce never stands in for it. Pure.
 pub fn announced_for_name(verified_name: Option<&str>, announced: Option<DeviceKey>) -> Option<DeviceKey> {
-    announced.filter(|a| verified_name.is_none_or(|n| crate::petname::key_name_matches(n, a)))
+    announced.filter(|a| verified_name.is_none_or(|n| crate::device_ref::DeviceRef::matches_key(n, a)))
 }
 
 /// Every device key a link names: its identity key, resolved or not, and the
@@ -1408,12 +1408,12 @@ mod tests {
     #[test]
     fn an_announce_never_stands_in_on_a_link_that_proved_a_record_name() {
         let b = [2u8; 32];
-        let kn = crate::petname::key_name(&b);
+        let kn = crate::device_ref::DeviceRef::for_key(&b, None).key_name;
         assert_eq!(announced_for_name(None, Some(b)), Some(b));
         assert_eq!(announced_for_name(Some(&kn), Some(b)), Some(b));
         assert_eq!(announced_for_name(Some(&hex::encode(b)), Some(b)), Some(b));
         assert_eq!(announced_for_name(Some("laptop"), Some(b)), None);
-        assert_eq!(announced_for_name(Some(&crate::petname::key_name(&[1u8; 32])), Some(b)), None);
+        assert_eq!(announced_for_name(Some(&crate::device_ref::DeviceRef::for_key(&[1u8; 32], None).key_name), Some(b)), None);
         use crate::shell_gate::link_fixture::link;
         let host: std::sync::Arc<dyn crate::host::HostServices> = std::sync::Arc::new(crate::host::NoHost);
         let mut l = link(host, None, None);
@@ -1510,8 +1510,8 @@ mod tests {
         let mut m = Mesh::new();
         m.grant(GrantVerb::Use(ObjVerb::Shell));
         let before = [m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))];
-        crate::lockdown_remote::note_state("ag-peer", &crate::petname::key_name(&m.peer), true);
-        crate::lockdown_remote::note_state("ag-me", &crate::petname::key_name(&m.me), true);
+        crate::lockdown_remote::note_state("ag-peer", &crate::device_ref::DeviceRef::for_key(&m.peer, None).key_name, true);
+        crate::lockdown_remote::note_state("ag-me", &crate::device_ref::DeviceRef::for_key(&m.me, None).key_name, true);
         assert_eq!([m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))], before);
     }
 

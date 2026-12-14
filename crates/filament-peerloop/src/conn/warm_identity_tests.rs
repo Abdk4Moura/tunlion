@@ -599,7 +599,7 @@ async fn a_link_known_only_by_its_announced_key_is_reached_by_its_key_name() {
     link.peer_daemon = true;
     conn.links.insert(pid.to_string(), link);
     let key = [0x5a; 32];
-    let kn = crate::petname::key_name(&key);
+    let kn = crate::device_ref::DeviceRef::for_key(&key, None).key_name;
     assert!(warm_link_for(&conn, &kn).is_none(), "no key proved yet: not reachable by any key name");
     assert_eq!(conn.link_peer_name(pid), None);
     conn.note_announced_key(pid, key);

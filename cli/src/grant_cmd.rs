@@ -63,7 +63,7 @@ fn verb_text(v: &GrantVerb) -> String {
 pub(crate) fn never_off_elsewhere(label: &str, dev: &DeviceKey, verb: &str) -> String {
     format!(
         "only {label} itself switches its never off: run `tunlion never {} {verb} --off` there",
-        filament_peerloop::petname::key_name(dev)
+        filament_peerloop::device_ref::DeviceRef::for_key(dev, None).key_name
     )
 }
 
@@ -299,7 +299,7 @@ pub(crate) fn attach_intro(
             ExitKind::Denied,
             format!(
                 "{who} is not a member of your mesh, so a grant to it rests on a pairing, and only the device it pairs with holds that: run `tunlion grant {} {}` on that device, or enrol it first ({enrol})",
-                filament_peerloop::petname::key_name(&subject),
+                filament_peerloop::device_ref::DeviceRef::for_key(&subject, None).key_name,
                 grant_verb_word(&grant.verb),
             ),
         ));
@@ -779,7 +779,7 @@ mod tests {
             .into_iter()
             .find(|m| m.device == runner)
             .expect("the runner is a key member");
-        let runner_name = filament_peerloop::petname::key_name(&runner);
+        let runner_name = filament_peerloop::device_ref::DeviceRef::for_key(&runner, None).key_name;
         let facts = crate::refusal::PeerFacts { in_mesh: true, key_groups: Some(m.groups.clone()) };
         let text = crate::refusal::owner_grant_shell_text(&runner_name, &facts);
         let printed = &text[text.find("tunlion grant ").expect("a grant command")..];

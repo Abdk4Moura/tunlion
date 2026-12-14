@@ -121,7 +121,7 @@ pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> 
 /// `status --json`'s `device`: this device's key and key name. Pure.
 pub(crate) fn device_json(key: Option<&[u8; 32]>) -> Value {
     match key {
-        Some(k) => json!({ "key": hex::encode(k), "keyName": filament_peerloop::petname::key_name(k) }),
+        Some(k) => json!({ "key": hex::encode(k), "keyName": filament_peerloop::device_ref::DeviceRef::for_key(k, None).key_name }),
         None => Value::Null,
     }
 }

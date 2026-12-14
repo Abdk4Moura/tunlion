@@ -846,7 +846,7 @@ pub fn member_keys(
 /// The one member whose device key starts with `name` (20 to 64 hex
 /// characters); `None` for any other name, no match, or more than one.
 pub fn member_by_key_name(members: &[DeviceKey], name: &str) -> Option<DeviceKey> {
-    let mut hits = members.iter().filter(|k| crate::petname::key_name_matches(name, k));
+    let mut hits = members.iter().filter(|k| crate::device_ref::DeviceRef::matches_key(name, k));
     let first = *hits.next()?;
     hits.next().is_none().then_some(first)
 }

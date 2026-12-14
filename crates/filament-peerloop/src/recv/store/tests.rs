@@ -79,7 +79,7 @@ fn a_key_name_shaped_device_name_is_never_stored_as_is() {
     assert_eq!(sanitize_device_name(&"ab".repeat(32)), format!("{}-device", "ab".repeat(32)));
     assert_eq!(sanitize_device_name(" \u{1b}[0m04531072C5BB18C0A89E "), "04531072C5BB18C0A89E-device");
     assert_eq!(sanitize_device_name("04531072c5bb18c0a89"), "04531072c5bb18c0a89", "19 hex is not a key name");
-    assert!(!crate::petname::is_key_name(&sanitize_device_name(key_name)));
+    assert!(!crate::device_ref::DeviceRef::is_key_name(&sanitize_device_name(key_name)));
 }
 
 #[cfg(test)]

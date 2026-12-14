@@ -212,14 +212,14 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
 fn reaches_peer(l: &LinkObs<'_>, peer: &str) -> bool {
     (l.identity_known && l.verified_name.is_some_and(|n| n.eq_ignore_ascii_case(peer)))
         || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer))
-        || l.device_key.is_some_and(|k| crate::petname::key_name_matches(peer, &k))
+        || l.device_key.is_some_and(|k| crate::device_ref::DeviceRef::matches_key(peer, &k))
 }
 
 /// Does the key name `peer` reach links of more than one device among
 /// `links`: two authenticated keys, or a key on one link and a proved name
 /// (equal to that key name) on a link that names another key or none? Pure.
 pub fn key_name_ambiguous(peer: &str, links: &[LinkObs<'_>]) -> bool {
-    if !crate::petname::is_key_name(peer) {
+    if !crate::device_ref::DeviceRef::is_key_name(peer) {
         return false;
     }
     let mut ids = links.iter().filter(|l| reaches_peer(l, peer)).map(|l| l.device_key);
@@ -611,7 +611,7 @@ mod tests {
         let mut a = [0u8; 32];
         a[0] = 0xab;
         let full = hex::encode(a);
-        let kn = crate::petname::key_name(&a);
+        let kn = crate::device_ref::DeviceRef::for_key(&a, None).key_name;
         let link = keyed("runner", a);
         for name in [kn.as_str(), full.as_str(), &full[..32], &kn.to_ascii_uppercase()] {
             assert_eq!(
@@ -640,8 +640,8 @@ mod tests {
         let mut b = [0u8; 32];
         a[31] = 1;
         b[31] = 2;
-        let kn = crate::petname::key_name(&a);
-        assert_eq!(kn, crate::petname::key_name(&b));
+        let kn = crate::device_ref::DeviceRef::for_key(&a, None).key_name;
+        assert_eq!(kn, crate::device_ref::DeviceRef::for_key(&b, None).key_name);
         let links = [keyed("a", a), keyed("b", b)];
         assert_eq!(place(Work::Interactive, &kn, &links), Placement::Establish);
         // The full key picks exactly one.

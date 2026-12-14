@@ -49,7 +49,7 @@ pub(crate) use filament_peerloop::consent::word;
 fn key_member(peer: &str) -> Option<filament_peerloop::authkey_access::KeyMember> {
     crate::device_names::key_members_here()
         .into_iter()
-        .find(|m| filament_peerloop::petname::key_name_matches(peer, &m.device))
+        .find(|m| filament_peerloop::device_ref::DeviceRef::matches_key(peer, &m.device))
 }
 
 /// What a remedy needs to know about `peer` beyond its name, as data: the

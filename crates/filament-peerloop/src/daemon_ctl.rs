@@ -570,7 +570,7 @@ pub fn listed_link_name(
     match (verified, key) {
         (Some(n), _) if trusted => Some(n.to_string()),
         (Some(n), Some(_)) => Some(n.to_string()),
-        (None, Some(k)) => Some(crate::petname::key_name(k)),
+        (None, Some(k)) => Some(crate::device_ref::DeviceRef::for_key(k, None).key_name),
         _ => None,
     }
 }
@@ -605,7 +605,7 @@ pub fn log_warm_miss(conn: &Conn, peer: &str) {
             "warm-miss '{peer}': pid={p} name={:?} verified={:?} key={:?} trusted={} daemon={} has_transport={} verdict={:?} direct={}",
             l.name,
             l.verified_name,
-            crate::access_gate::peer_device_key(l).map(|k| crate::petname::key_name(&k)),
+            crate::access_gate::peer_device_key(l).map(|k| crate::device_ref::DeviceRef::for_key(&k, None).key_name),
             l.trusted,
             l.peer_daemon,
             l.transport.is_some(),
