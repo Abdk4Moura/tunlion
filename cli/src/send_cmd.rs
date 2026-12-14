@@ -860,7 +860,7 @@ pub(crate) async fn send_cmd(
     // out the presence window and say "offline ... Is `tunlion up` running
     // there?", sending the user to check a machine this one has cut off.
     if let Some((n, _)) = &known_target {
-        if let Some(why) = revoked_send_refusal(n, &devices_records()) {
+        if let Some(why) = revoked_send_refusal(n, &crate::devices_store::store().devices_records()) {
             return Err(exit_codes::err(ExitKind::Denied, why));
         }
     }
@@ -4407,14 +4407,6 @@ async fn bounded_flush(t: &Arc<dyn Transport>, warm: bool) -> Result<()> {
 
 /// Event wait while a code ceremony is in flight (see the send loop).
 const CEREMONY_TICK: Duration = Duration::from_millis(100);
-
-/// The raw device records (empty when there is no store). Read only.
-fn devices_records() -> Vec<serde_json::Value> {
-    std::fs::read_to_string(crate::devices_store::devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
-        .unwrap_or_default()
-}
 
 /// The connect span of one `send` to a known device. A send that returns
 /// before its channel opened (offline, timed out, refused) records `fail`

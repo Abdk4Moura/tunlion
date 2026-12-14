@@ -254,7 +254,7 @@ use install_service::install_system_service;
 /// The devices.json substrate: load, atomic upsert, locked mutation.
 mod devices_store;
 pub(crate) use devices_store::{
-    devices_load, devices_path, devices_upsert_atomic, upsert_peer_record, with_devices_mut,
+    devices_load, devices_upsert_atomic, upsert_peer_record, with_devices_mut,
 };
 #[cfg(test)]
 use identity_lifecycle::{VOUCH_CERT_SCOPE, principal_after_liveness, update_peer_identity};
@@ -769,7 +769,7 @@ pub(crate) fn password_word_tokens(normalized_password: &str) -> usize {
 /// config dir). Lets a sender recognize, and never target, its OWN daemon
 /// when both sit on the same pair-presence channels.
 fn install_id() -> String {
-    let p = devices_path().with_file_name("device.id");
+    let p = crate::platform::Paths::config_path("device.id");
     if let Ok(id) = std::fs::read_to_string(&p) {
         let id = id.trim().to_string();
         if !id.is_empty() {
@@ -1042,8 +1042,7 @@ fn certified_device_names(user_pub: &[u8; 32]) -> Vec<(String, identity::DeviceC
             }
         }
     }
-    let Ok(raw) = std::fs::read_to_string(devices_path()) else { return result };
-    let Ok(records) = serde_json::from_str::<Vec<Value>>(&raw) else { return result };
+    let records = crate::devices_store::store().devices_records();
     result.extend(records.into_iter().filter_map(|record| {
             let name = record["name"].as_str()?.to_string();
             let cert = identity::DeviceCert::from_json(&record["deviceCert"])?;
@@ -1147,7 +1146,7 @@ pub(crate) use filament_transfer::path_bounds::path_within;
 
 
 fn up_log() -> PathBuf {
-    devices_path().with_file_name("up.log")
+    crate::platform::Paths::config_path("up.log")
 }
 
 
@@ -1342,8 +1341,7 @@ pub(crate) use filament_peerloop::consent::{REQUEST_WITHDRAWN, RequestBar};
 /// The device store as parsed records, or None when it is absent or
 /// unreadable (no opinion: nothing is withdrawn on a store we cannot read).
 fn devices_store_snapshot() -> Option<Vec<Value>> {
-    let raw = std::fs::read_to_string(devices_path()).ok()?;
-    serde_json::from_str::<Vec<Value>>(&raw).ok()
+    crate::devices_store::store().devices_snapshot().ok()
 }
 
 /// Pure but for the key-revocation file: why `peer` (a device name) is barred

@@ -19,7 +19,7 @@ use crate::pake_ceremony::{
 };
 use crate::pair_code::{Begin, Carrier as PairCarrier, PairCode};
 use crate::{
-    cancelled, codeentry, devices_path, devices_store_v2,
+    cancelled, codeentry, devices_store_v2,
     devices_upsert_atomic, direct, display_name, fleet, fleet_ui, fresh_secret, identity,
     interactive_allowed, local_device_cert, local_device_cert_path,
     looks_like_pake_code, mk_uid, regex_lite_code, session,
@@ -181,10 +181,7 @@ pub(crate) fn names_own_device(records: &[Value], who: &str, owner_pub: &[u8; 32
 pub(crate) fn person_names_own_device(who: &str) -> Option<String> {
     let owner = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
         .or_else(|| local_device_cert().map(|c| c.user_pub))?;
-    let records: Vec<Value> = std::fs::read_to_string(devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let records = crate::devices_store::store().devices_records();
     names_own_device(&records, who, &owner).then(|| person_own_device_msg(who))
 }
 
@@ -1870,12 +1867,9 @@ async fn pair_with_purpose(
                         if peer_identity_cert.is_none() {
                             ui::debug("pair: completing without the peer's certificate");
                             if issued_mesh_enrol.is_none() {
-                                let p = devices_path();
-                                if let Ok(raw) = std::fs::read_to_string(&p) {
-                                    if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
-                                        if let Err(e) = identity::check_fail_closed(&arr, &n, None) {
-                                            bail!("fail-closed: {}", e);
-                                        }
+                                if let Ok(arr) = crate::devices_store::store().devices_snapshot() {
+                                    if let Err(e) = identity::check_fail_closed(&arr, &n, None) {
+                                        bail!("fail-closed: {}", e);
                                     }
                                 }
                             }

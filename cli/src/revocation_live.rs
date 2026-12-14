@@ -24,9 +24,6 @@
 //! daemon answered.
 
 use std::collections::HashSet;
-use std::path::Path;
-
-use serde_json::Value;
 
 use crate::fleet_support::ForgetOutcome;
 use crate::ui;
@@ -37,27 +34,7 @@ use crate::ui;
 /// written or corrupt store must never read as "every secret was removed" and
 /// drop every paired link (the per-open gate already fails closed on it).
 pub(crate) fn store_snapshot() -> Option<(String, String)> {
-    snapshot_at(
-        &crate::devices_store::devices_path(),
-        &crate::platform::Paths::config_path(crate::fleet_support::KEY_REVOCATIONS_FILE),
-    )
-}
-
-pub(crate) fn snapshot_at(devices: &Path, revoked: &Path) -> Option<(String, String)> {
-    let d = read_or_empty(devices)?;
-    if !d.trim().is_empty() && !matches!(serde_json::from_str::<Value>(&d), Ok(Value::Array(_))) {
-        return None;
-    }
-    let r = read_or_empty(revoked)?;
-    Some((d, r))
-}
-
-fn read_or_empty(p: &Path) -> Option<String> {
-    match std::fs::read_to_string(p) {
-        Ok(s) => Some(s),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
-        Err(_) => None,
-    }
+    crate::devices_store::store().revocation_snapshot()
 }
 
 /// Remove from `held` every pair whose secret `on_disk` no longer holds, and
@@ -360,13 +337,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tunlion-revlive-snap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let d = dir.join("devices.json");
-        let r = dir.join("revoked-keys.json");
-        assert_eq!(snapshot_at(&d, &r), Some((String::new(), String::new())), "absent is empty");
+        let store = filament_peerloop::recv::store::DeviceStore::open(&dir);
+        let d = store.devices_path();
+        assert_eq!(store.revocation_snapshot(), Some((String::new(), String::new())), "absent is empty");
         std::fs::write(&d, "[{\"name\":\"a\",\"secret\":\"s\"}]").unwrap();
-        assert!(snapshot_at(&d, &r).is_some());
+        assert!(store.revocation_snapshot().is_some());
         std::fs::write(&d, "[{\"name\":").unwrap();
-        assert_eq!(snapshot_at(&d, &r), None, "a torn store must not read as every secret removed");
+        assert_eq!(store.revocation_snapshot(), None, "a torn store must not read as every secret removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

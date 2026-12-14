@@ -12,7 +12,7 @@
 //! here and re-exported from the crate root in one unconditional group. The stray
 //! #[test] fn that sat between mint_capability and mark_lapsed_now stayed in main.rs.
 use crate::device_view::device_cert_revoked;
-use crate::devices_store::{devices_load, devices_path, with_devices_mut};
+use crate::devices_store::{devices_load, with_devices_mut};
 use crate::{
     DeadlineClock, PRINCIPAL_STATE_LAPSED, fleet_ui, identity, ui,
 };
@@ -258,10 +258,8 @@ pub(crate) fn ceiling_refusal_here(verb: &str, peer: &str, capability: &str, cei
 /// delegated (joined) device. None for an owner device or a plain pair, which
 /// are not ceiling-restricted.
 pub(crate) fn principal_ceiling_for(name: &str) -> Option<Vec<String>> {
-    let raw = std::fs::read_to_string(devices_path()).ok()?;
-    let arr = serde_json::from_str::<Value>(&raw).ok()?;
+    let arr = crate::devices_store::store().devices_records();
     let record = arr
-        .as_array()?
         .iter()
         .find(|d| d["name"].as_str() == Some(name))?;
     if record["principalKind"].as_str() != Some("delegated") {
@@ -335,13 +333,8 @@ pub(crate) fn delegated_access_from_record(record: &Value) -> Option<DelegatedAc
 
 /// The delegated access of the device with this key, read fresh from the store.
 pub(crate) fn delegated_access_for(device_pub: &[u8; 32]) -> Option<DelegatedAccess> {
-    let hex = hex::encode(device_pub);
-    let raw = std::fs::read_to_string(devices_path()).ok()?;
-    let arr: Vec<Value> = serde_json::from_str(&raw).ok()?;
-    let record = arr
-        .iter()
-        .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))?;
-    delegated_access_from_record(record)
+    let record = crate::devices_store::store().devices_find_by_device_pub(device_pub)?;
+    delegated_access_from_record(&record)
 }
 
 /// What to re-invite an expired delegated device with: the ceiling it was
@@ -426,12 +419,7 @@ pub(crate) fn live_session_cut(idev: Option<&[u8; 32]>) -> Option<LiveCut> {
 /// revocation has its own check. Some(false) ends the session.
 pub(crate) fn peer_liveness_alive(idev: Option<&[u8; 32]>) -> Option<bool> {
     let idev = idev?;
-    let hex = hex::encode(idev);
-    let raw = std::fs::read_to_string(devices_path()).ok()?;
-    let arr: Vec<Value> = serde_json::from_str(&raw).ok()?;
-    let record = arr
-        .iter()
-        .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))?;
+    let record = crate::devices_store::store().devices_find_by_device_pub(idev)?;
     let cert = identity::DeviceCert::from_json(&record["deviceCert"])?;
     let now = crate::identity::now_secs();
     if cert.verify(now).is_err() {

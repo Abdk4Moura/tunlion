@@ -12,7 +12,7 @@ use crate::config_get;
 use crate::conn::Conn;
 use crate::default_drop_dir;
 use crate::device_view::device_cert_for;
-use crate::devices_store::devices_path;
+use crate::devices_store;
 use crate::display_name;
 use crate::fleet;
 use crate::identity;
@@ -339,13 +339,7 @@ pub(crate) fn fleet_identity_pending(
 }
 
 pub(crate) fn fleet_indexed_name(name: &str) -> bool {
-    let Ok(raw) = std::fs::read_to_string(devices_path()) else {
-        return false;
-    };
-    let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) else {
-        return false;
-    };
-    arr.iter().any(|d| {
+    devices_store::store().devices_records().iter().any(|d| {
         d["name"]
             .as_str()
             .map(|n| n.eq_ignore_ascii_case(name))

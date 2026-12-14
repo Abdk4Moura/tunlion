@@ -134,10 +134,7 @@ pub(crate) fn record(name: &str) -> Option<Option<Value>> {
 pub(crate) fn device_records() -> Vec<Value> {
     match current() {
         Some(snap) => snap.records().0.clone(),
-        None => std::fs::read_to_string(crate::devices_store::devices_path())
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-            .unwrap_or_default(),
+        None => crate::devices_store::store().devices_records(),
     }
 }
 

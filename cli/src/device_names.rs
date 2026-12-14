@@ -211,10 +211,7 @@ pub(crate) fn known_from(
 /// pair secret), each sibling on the owner-signed roster, and each device
 /// that is a member of this mesh through a join key.
 pub(crate) fn known_devices() -> Vec<Known> {
-    let records: Vec<serde_json::Value> = std::fs::read_to_string(crate::devices_store::devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let records = crate::devices_store::store().devices_records();
     let paired: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
     let keys: Vec<[u8; 32]> = key_members_here().iter().map(|m| m.device).collect();
     known_from(&records, &paired, &crate::roster::roster_device_names(), &keys)

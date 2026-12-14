@@ -9,18 +9,18 @@
 //! together, and since the pairs cover every target the names exist everywhere, so
 //! their imports and re-exports are UNGATED. Only two crate-root names are needed
 //! (devices_path and the ephemeral module); no dependency has a lone gate.
-use crate::devices_store::devices_path;
+use crate::platform::Paths;
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 pub(crate) fn pidfile() -> PathBuf {
-    devices_path().with_file_name("up.pid")
+    Paths::config_path("up.pid")
 }
 
 /// Where the daemon records the executable it started from, beside `up.pid`.
 pub(crate) fn pidfile_exe() -> PathBuf {
-    devices_path().with_file_name("up.exe")
+    Paths::config_path("up.exe")
 }
 
 /// Written once the daemon is serving (connected to signaling, control socket
@@ -28,7 +28,7 @@ pub(crate) fn pidfile_exe() -> PathBuf {
 /// from the first instant of `up`, so it cannot tell "serving" from "about to
 /// die".
 pub(crate) fn ready_marker() -> PathBuf {
-    devices_path().with_file_name("up.ready")
+    Paths::config_path("up.ready")
 }
 
 /// Record the daemon's identity beside its pid. A pid alone can be recycled and

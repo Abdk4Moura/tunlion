@@ -11,7 +11,7 @@
 //! `prompt_line`) is private at the root and therefore already visible to this
 //! module. There are no cfg branches, no spawns and no awaits in these bodies.
 use crate::{
-    UiCapability, Zeroizing, cancelled, codeentry, daemon_alive, devices_path, display_name,
+    UiCapability, Zeroizing, cancelled, codeentry, daemon_alive, display_name,
     fmt_short_duration, format_approval_expiry, identity, invite_path_for, mint_capability,
     parse_mint_ttl, prompt_line, resolve_for_kind, ui, write_owner_only_file,
 };
@@ -27,10 +27,8 @@ use std::time::{Duration, Instant};
 fn report_invitation_uptake(ttl_abs: u64) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let joined: Vec<(String, Vec<String>)> = std::fs::read_to_string(devices_path())
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-            .unwrap_or_default()
+        let joined: Vec<(String, Vec<String>)> = crate::devices_store::store()
+            .devices_records()
             .into_iter()
             .filter(|d| d["principalExpires"].as_u64() == Some(ttl_abs))
             .filter_map(|d| {
@@ -488,10 +486,8 @@ pub(crate) async fn add_for_cmd(
 /// this names who came in on it. A temporary runner keeps no record, so it is
 /// never listed here.
 pub(crate) fn joined_with(expires: u64) -> Vec<String> {
-    std::fs::read_to_string(devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-        .unwrap_or_default()
+    crate::devices_store::store()
+        .devices_records()
         .into_iter()
         .filter(|d| d["principalExpires"].as_u64() == Some(expires))
         .filter_map(|d| d["name"].as_str().map(str::to_string))

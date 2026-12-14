@@ -1,4 +1,4 @@
-use super::{Paths, owner_only_mode, tighten_new_dir};
+use super::{owner_only_mode, tighten_new_dir};
 use std::path::Path;
 
 // --------------------------------------------------------- DevicesFileLock --
@@ -16,12 +16,7 @@ pub struct DevicesFileLock {
 }
 
 impl DevicesFileLock {
-    /// Acquire the lock, blocking until it is available.
-    pub fn acquire() -> anyhow::Result<Self> {
-        Self::acquire_at(&Paths::config_dir().join("devices.json.lock"))
-    }
-
-    /// The same exclusive lock on an arbitrary sidecar (the identity mint in
+    /// An exclusive lock on an arbitrary sidecar (the identity mint in
     /// `identity_flow::bootstrap_registry_with_phrase` uses `identity.lock`).
     pub fn acquire_at(path: &Path) -> anyhow::Result<Self> {
         let mut opts = std::fs::OpenOptions::new();

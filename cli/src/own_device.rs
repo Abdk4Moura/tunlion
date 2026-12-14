@@ -151,10 +151,7 @@ fn candidates(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<Candidate> {
 
 /// The device records here, `own_cert` meaning certified by `owner`.
 fn candidates_for(ps: &PersistentAccessStore, me: &DeviceKey, owner: [u8; 32]) -> Vec<Candidate> {
-    let records: Vec<Value> = std::fs::read_to_string(crate::devices_store::devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-        .unwrap_or_default();
+    let records = crate::devices_store::store().devices_records();
     let now = now_utc_secs();
     records
         .iter()

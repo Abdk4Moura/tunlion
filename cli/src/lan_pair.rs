@@ -422,11 +422,9 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
             bail!("{requested} paired, but its certified key is refused here (forgotten or revoked). To let it back in, on your primary device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
         }
     }
-    let records: Vec<Value> = match std::fs::read_to_string(crate::devices_path()) {
-        Ok(raw) => serde_json::from_str(&raw).context("devices.json is not a JSON list")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(anyhow!("cannot read devices.json: {e}")),
-    };
+    let records: Vec<Value> = crate::devices_store::store()
+        .devices_snapshot()
+        .map_err(crate::devices_store::map_error)?;
     if records.iter().any(|d| d["name"].as_str() == Some(&requested)) && crate::device_view::device_record_revoked(&requested) {
         bail!("{requested} paired, but it is REVOKED on this device, so it stays refused. To let it back in, on your primary device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
     }

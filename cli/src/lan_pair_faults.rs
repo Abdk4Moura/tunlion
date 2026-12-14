@@ -1070,7 +1070,7 @@ async fn a_store_failure_ends_the_join_without_another_candidate() {
         .await
         .expect_err("a store failure must not report success");
     assert!(
-        error.to_string().contains("devices.json is not a JSON list"),
+        error.to_string().contains("devices.json") && error.to_string().contains("cannot be parsed"),
         "got: {error}"
     );
     assert!(
