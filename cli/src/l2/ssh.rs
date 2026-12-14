@@ -282,15 +282,13 @@ async fn run_ssh(
                 if outcome.code != 255 {
                     return Ok(outcome);
                 }
-                crate::ui::say("tunlion: L3 ssh failed, falling back to the tunnel");
+                crate::render::l3_ssh_fallback();
             } else if revive {
                 // The route exists but the overlay path looks dead (a lapsed/zombie
                 // transport). Kick the revive nudge in the BACKGROUND and fall back to
                 // L2 immediately. The user must never wait the revive ceiling for an
                 // interactive ssh; the next ssh will find L3 up if the revive worked.
-                crate::ui::say(&format!(
-                    "tunlion: L3 overlay to '{peer}' down, falling back to the tunnel; reviving in background"
-                ));
+                crate::render::l3_overlay_reviving(peer);
                 let peer = peer.to_string();
                 tokio::spawn(async move {
                     revive_l3(&peer, rport).await;
@@ -714,7 +712,7 @@ pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) ->
     // the device rotated its key/host-key or revoked the cap. Invalidate, run a
     // real bootstrap, and retry ssh ONCE.
     if outcome.code == 255 && info.took_fast_path {
-        crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'..."));
+        crate::render::reauthenticating(peer);
         let retry = rebootstrap_peer(server, peer, relay).await?;
         // revive=false: don't pay the L3 revive-wait twice on the same invocation.
         let outcome = run_ssh(
@@ -752,14 +750,9 @@ fn ssh_failed_hint(peer: &str, outcome: &SshOutcome) {
         return;
     }
     if outcome.auth_refused {
-        crate::ui::say(&own_key_refusal(peer));
+        crate::render::line(&own_key_refusal(peer));
     } else {
-        crate::ui::say(&crate::ui::paint(
-            crate::ui::Tone::Dim,
-            &format!(
-                "  tip: `tunlion {peer}` opens a tunlion shell instead (no sshd needed, survives link repairs)"
-            ),
-        ));
+        crate::render::ssh_shell_tip(peer);
     }
 }
 

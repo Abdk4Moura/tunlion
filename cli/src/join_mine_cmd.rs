@@ -183,13 +183,12 @@ pub(crate) async fn approve(ask: Hash) -> Result<()> {
         ));
     }
     let name = name_of(&dev);
-    ui::say(&prompt_title(&dev));
-    if let Some(a) = &shown {
-        for line in words::detail(a, &name) {
-            ui::say(&format!("  {line}"));
-        }
-        ui::say(&format!("  {}", words::caution(a)));
-    }
+    let details = shown
+        .as_ref()
+        .map(|a| words::detail(a, &name))
+        .unwrap_or_default();
+    let caution = shown.as_ref().map(|a| words::caution(a));
+    crate::render::join_mine_prompt(&prompt_title(&dev), &details, caution.as_deref());
     let typed = crate::prompt_line(&format!("  {} Type it, or press Enter to cancel: ", words::NUMBER_QUESTION))?;
     let Some(picked) = parse_number(&typed) else {
         return Err(err(ExitKind::Denied, "Nothing was signed. It stays temporary."));
@@ -214,12 +213,7 @@ pub(crate) async fn approve(ask: Hash) -> Result<()> {
         }
     };
     crate::owner_sign::sign_now_checked(&mut ps, std::slice::from_ref(&object), me, &auth, true, recheck).await?;
-    ui::say(&format!(
-        "{} {} ({}) is one of your devices now",
-        ui::paint(ui::Tone::Ok, "ok"),
-        name,
-        join_mine::short(&dev)
-    ));
+    crate::render::join_mine_approved(&name, &join_mine::short(&dev));
     Ok(())
 }
 
@@ -309,12 +303,7 @@ pub(crate) fn parse_number(typed: &str) -> Option<u8> {
 pub(crate) fn deny(ask: Hash) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let dev = join_mine::decline(&config_dir, &ask, now_utc_secs()).map_err(|e| err(ExitKind::Denied, format!("{e:#}")))?;
-    ui::say(&format!(
-        "{} declined. {} ({}) stays temporary.",
-        ui::paint(ui::Tone::Ok, "ok"),
-        name_of(&dev),
-        join_mine::short(&dev)
-    ));
+    crate::render::join_mine_declined(&name_of(&dev), &join_mine::short(&dev));
     Ok(())
 }
 

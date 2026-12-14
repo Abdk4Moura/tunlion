@@ -109,10 +109,7 @@ pub(crate) fn recover_identity(
         read_owner_only_fd(fd)?
     } else if caps.interactive {
         crate::codeentry::enter_alt_screen()?;
-        eprintln!("  Enter your 12 recovery words.");
-        eprintln!(
-            "  They remain visible while you correct them; this screen is cleared afterward."
-        );
+        crate::render::recovery_prompt_banner();
         let result = prompt_line("\n  words: ");
         crate::codeentry::leave_alt_screen();
         result?
@@ -125,25 +122,14 @@ pub(crate) fn recover_identity(
     let signer = tunlion_core::owner_key::load_owner_device_signer(&cfg)?;
     certify_local_device(&signer, &display_name())?;
     if caps.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": true,
-                "identity": fp,
-                "restored": true,
-                "revokedStolenDevices": false,
-            }))?
-        );
+        crate::render::json_pretty_value(&json!({
+            "ok": true,
+            "identity": fp,
+            "restored": true,
+            "revokedStolenDevices": false,
+        }))?;
     } else {
-        ui::say(&format!(
-            "  {} identity restored: {}",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-            fp
-        ));
-        ui::say(&ui::paint(
-            ui::Tone::Warn,
-            "  Recovery does not revoke a stolen device or a key it already holds.",
-        ));
+        crate::render::recovery_restored(&fp);
     }
     Ok(())
 }
@@ -160,10 +146,7 @@ pub(crate) fn add_pending_request(
     while requests.iter().filter(|r| r.status == "pending").count() >= MAX_PENDING {
         if let Some(pos) = requests.iter().position(|r| r.status == "pending") {
             let evicted = &requests[pos];
-            ui::say(&format!(
-                "consent queue full ({}), evicting oldest pending: id={} peer={} cap={}",
-                MAX_PENDING, evicted.id, evicted.peer, evicted.capability
-            ));
+            crate::render::consent_queue_evicted(MAX_PENDING, evicted.id, &evicted.peer, &evicted.capability);
             requests.remove(pos);
         } else {
             break;

@@ -181,12 +181,7 @@ pub(crate) fn inbox_to_check(daemon_running: bool) -> PathBuf {
 /// Expire old partials at receiver start and say what went.
 pub(crate) fn expire_partials_and_say(dir: &Path) {
     for p in expire_partials(dir, std::time::SystemTime::now()) {
-        ui::say(&format!(
-            "  removed an interrupted transfer's partial of {} ({}), unresumed for {} days",
-            p.name,
-            human(p.bytes),
-            p.age_secs / 86_400
-        ));
+        crate::render::recv_partial_expired(&p.name, &human(p.bytes), p.age_secs / 86_400);
     }
 }
 
@@ -238,13 +233,7 @@ pub(crate) async fn finalize_incoming(
     drop(inc.file);
     let final_path = unique_path(dir, rename_to.unwrap_or(&inc.name));
     if let Err(e) = tokio::fs::rename(&inc.part_path, &final_path).await {
-        ui::say(&ui::paint(
-            ui::Tone::Dim,
-            &format!(
-                "  (stream for {} already finalized, duplicate discarded: {e})",
-                inc.name
-            ),
-        ));
+        crate::render::recv_duplicate_discarded(&inc.name, &e);
         return Ok(false);
     }
     let _ = tokio::fs::remove_file(dir.join(format!("{}.part.meta", inc.name))).await;
@@ -252,16 +241,7 @@ pub(crate) async fn finalize_incoming(
     let ok = recvd == inc.size;
     inc.bar.done(recvd);
     let shown = final_path.display().to_string();
-    ui::say(&format!(
-        "    {} {}{}",
-        ui::paint(ui::Tone::Dim, ui::glyph_arrow()),
-        ui::link(&format!("file://{shown}"), &shown),
-        if ok {
-            String::new()
-        } else {
-            ui::paint(ui::Tone::Err, "  SIZE MISMATCH")
-        },
-    ));
+    crate::render::recv_finalized(&shown, ok);
     if ok {
         let lname = final_path
             .file_name()
@@ -272,16 +252,8 @@ pub(crate) async fn finalize_incoming(
         let peer = (!from_name.is_empty()).then_some(from_name);
         if is_archive && settings::get_bool("auto-extract", peer) {
             match settings::extract_archive(&final_path, dir) {
-                Ok(n) => ui::say(&format!(
-                    "    {} extracted {n} file{} into {}",
-                    ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-                    if n == 1 { "" } else { "s" },
-                    dir.display()
-                )),
-                Err(e) => ui::say(&ui::paint(
-                    ui::Tone::Warn,
-                    &format!("    auto-extract skipped ({e}); the archive is kept as-is"),
-                )),
+                Ok(n) => crate::render::recv_extracted(n, dir),
+                Err(e) => crate::render::recv_extract_skipped(&e),
             }
         }
     }

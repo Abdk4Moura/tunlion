@@ -96,18 +96,18 @@ pub async fn backup_cmd(
     cmd.arg(source);
     cmd.arg(format!("{dest_token}:{dest}"));
 
-    crate::ui::say(&format!("backing up {source} -> {peer}:{dest}"));
+    crate::render::backup_starting(source, peer, dest);
     let status = crate::l2::status_watching_auth(&mut cmd);
     match status {
         Ok(s) if s.code == 0 => {
-            crate::ui::say("backup complete");
+            crate::render::backup_complete();
             Ok(())
         }
         Ok(s) => {
             let code = s.code;
             if code == 255 && info.took_fast_path && !s.auth_refused {
                 // Retry with fresh bootstrap.
-                crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'..."));
+                crate::render::reauthenticating(peer);
                 let retry = crate::l2::rebootstrap_peer(server, peer, relay).await?;
                 let mut cmd = crate::platform::command("rsync");
                 cmd.arg("-avz");
@@ -147,12 +147,12 @@ pub async fn backup_cmd(
                 cmd.arg(source).arg(format!("{dest_token}:{dest}"));
                 let s = crate::l2::status_watching_auth(&mut cmd)?;
                 if s.auth_refused {
-                    crate::ui::say(&crate::l2::own_key_refusal(peer));
+                    crate::render::line(&crate::l2::own_key_refusal(peer));
                 }
                 return Err(crate::exit_codes::exit_with(s.code));
             }
             if s.auth_refused {
-                crate::ui::say(&crate::l2::own_key_refusal(peer));
+                crate::render::line(&crate::l2::own_key_refusal(peer));
             }
             bail!("rsync exited with code {code}");
         }
