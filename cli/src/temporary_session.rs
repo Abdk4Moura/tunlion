@@ -146,14 +146,14 @@ impl Session {
             if let Err(error) = decision {
                 let decline = json!({"type":"access-decline","v":1,
                     "id":review.snapshot().id,"revision":review.snapshot().revision});
-                crate::ui::say(&format!("  Temporary access declined: {}", crate::access_ui::terminal_label(&error.to_string())));
+                crate::render::temp_access_declined(&crate::access_ui::terminal_label(&error.to_string()));
                 self.deliver_decline_and_shutdown(&mux, &decline).await?;
                 return Ok(true);
             }
             let signature = crate::overlay::overlay_sign_possession(&review.acceptance_message()?)?;
             mux.transport().send_control(&json!({"type":"access-accept","v":1,
                 "id":review.snapshot().id,"revision":review.snapshot().revision,"signature":hex::encode(signature)})).await?;
-            crate::ui::say("  Waiting for the host to activate this exact scope.");
+            crate::render::line("  Waiting for the host to activate this exact scope.");
         }
         if self.role == TemporaryRole::Host && self.peer.is_some() && self.snapshot.is_none() {
             let engine = self.engine.as_ref().unwrap();
@@ -170,7 +170,7 @@ impl Session {
                 if matches!(snapshot.state, AgreementState::Ended | AgreementState::Expired | AgreementState::Declined) {
                     self.shutdown().await;
                     self.end_exchange.begin_local(std::time::Instant::now());
-                    crate::ui::say("  Temporary access ended here; waiting for peer acknowledgement.");
+                    crate::render::line("  Temporary access ended here; waiting for peer acknowledgement.");
                     return Ok(self.advance_end().await);
                 }
             }
@@ -339,7 +339,7 @@ impl Session {
                 snapshot.accepted_revision = Some(snapshot.revision);
                 self.active = true;
                 self.established = true;
-                crate::ui::say(&format!("  \u{2713} Connected \u{b7} {}", crate::access_ui::lifetime_label_recipient(snapshot.lifetime)));
+                crate::render::temp_access_connected(&crate::access_ui::lifetime_label_recipient(snapshot.lifetime));
                 reconcile_services(&mut self.endpoints, snapshot, mux.clone(), self.pending_opens.clone()).await?;
                 let shell = snapshot.spec.shell;
                 if !snapshot.spec.folders.is_empty() || shell {
@@ -492,7 +492,7 @@ impl Session {
                 self.engine.as_ref().unwrap().decline(&self.binding.offer_id, revision, crate::identity::now_secs())?;
                 self.shutdown().await;
                 self.ended = true;
-                crate::ui::say("  Temporary access declined by the other device.");
+                crate::render::line("  Temporary access declined by the other device.");
             }
             _ => bail!("temporary access control is unavailable or invalid"),
         }
@@ -755,15 +755,15 @@ async fn reconcile_services(endpoints: &mut Vec<Endpoint>, snapshot: &AgreementS
     for service in &snapshot.spec.services {
         if endpoints.iter().any(|endpoint| endpoint.service == *service) { continue; }
         if service.protocol != filament_peerloop::access::ServiceProtocol::Tcp {
-            crate::ui::say(&format!("  Service {}: unavailable (unsupported protocol).", crate::access_ui::terminal_label(&service.id)));
+            crate::render::temp_service_unavailable(&crate::access_ui::terminal_label(&service.id), "unsupported protocol");
             continue;
         }
         let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
-            Err(error) => { crate::ui::say(&format!("  Service {}: unavailable ({error}).", crate::access_ui::terminal_label(&service.id))); continue; }
+            Err(error) => { crate::render::temp_service_unavailable(&crate::access_ui::terminal_label(&service.id), &error.to_string()); continue; }
         };
         let address = listener.local_addr()?;
-        crate::ui::say(&format!("  \u{2713} {} is now at {address}", crate::access_ui::service_label(&service.target)));
+        crate::render::temp_service_listening(&crate::access_ui::service_label(&service.target), address);
         let id = snapshot.id.clone();
         let (revision_tx, revision_rx) = tokio::sync::watch::channel(Some(snapshot.revision));
         let resource = service.id.clone();
@@ -796,7 +796,7 @@ async fn reconcile_services(endpoints: &mut Vec<Endpoint>, snapshot: &AgreementS
                                         Ok(Ok(OpenOutcome::ClosedWithoutAck)) => "host closed without activation".into(),
                                         _ => "host did not acknowledge activation".into(),
                                     };
-                                    crate::ui::say(&format!("  Temporary service unavailable: {}", crate::access_ui::terminal_label(&reason)));
+                                    crate::render::temp_service_failed(&crate::access_ui::terminal_label(&reason));
                                     mux.drop_stream(sid).await;
                                 }
                             }

@@ -284,6 +284,125 @@ mod wording {
             if dry_run { "would land in" } else { "on" }
         )
     }
+
+    pub(super) fn own_device_declined_consent(name: &str) -> String {
+        format!(
+            "  This device stays outside \"{name}\"'s mesh: that owner can still grant it access, but never controls it."
+        )
+    }
+
+    pub(super) fn own_device_accepted_consent(name: &str) -> String {
+        format!(
+            "{} this device takes \"{name}\"'s mesh once that owner enrols it with owner proof",
+            crate::ui::paint(crate::ui::Tone::Ok, "ok")
+        )
+    }
+
+    pub(super) fn own_device_enrolled(name: &str) -> String {
+        format!("{} {name} is enrolled", crate::ui::paint(crate::ui::Tone::Ok, "ok"))
+    }
+
+    pub(super) fn ping_header(peer: &str, suffix: Option<&str>) -> String {
+        match suffix {
+            Some(s) => format!(
+                "{} {} {}",
+                crate::ui::paint(crate::ui::Tone::Dim, "tunlion reach →"),
+                crate::ui::paint(crate::ui::Tone::Brand, peer),
+                crate::ui::paint(crate::ui::Tone::Dim, s)
+            ),
+            None => format!(
+                "{} {}",
+                crate::ui::paint(crate::ui::Tone::Dim, "tunlion reach →"),
+                crate::ui::paint(crate::ui::Tone::Brand, peer)
+            ),
+        }
+    }
+
+    pub(super) fn ping_relay_warn() -> &'static str {
+        "⚠ on relay, no direct path · still end-to-end encrypted"
+    }
+
+    pub(super) fn roaming_pin_rejected(retries: Option<u64>) -> String {
+        let left = retries
+            .map(|n| format!(" {n} tries left before the key locks."))
+            .unwrap_or_default();
+        format!("  That PIN was not accepted.{left}")
+    }
+
+    pub(super) fn roaming_ready_for_phrase(kind_word: &str) -> String {
+        format!("  Your {kind_word} is ready. The recovery phrase approves adding it.")
+    }
+
+    pub(super) fn roaming_added(kind_word: &str, label: &str) -> String {
+        format!(
+            "{}  Added {kind_word} '{label}'. Owner actions on any of your devices can now be approved with it.",
+            crate::ui::paint(crate::ui::Tone::Ok, "ok")
+        )
+    }
+
+    pub(super) fn roaming_did_not_sign(err: &anyhow::Error) -> String {
+        format!("  The security key did not sign: {err:#}. Use another owner credential.")
+    }
+
+    pub(super) fn roaming_touch_other(label: &str) -> String {
+        format!("  That was your key '{label}'. Touch it once more to approve with it.")
+    }
+
+    pub(super) fn temp_access_declined(label: &str) -> String {
+        format!("  Temporary access declined: {label}")
+    }
+
+    pub(super) fn temp_access_connected(lifetime: &str) -> String {
+        format!("  \u{2713} Connected \u{b7} {lifetime}")
+    }
+
+    pub(super) fn temp_service_unavailable(id_label: &str, why: &str) -> String {
+        format!("  Service {id_label}: unavailable ({why}).")
+    }
+
+    pub(super) fn temp_service_listening(target_label: &str, address: std::net::SocketAddr) -> String {
+        format!("  \u{2713} {target_label} is now at {address}")
+    }
+
+    pub(super) fn temp_service_failed(reason_label: &str) -> String {
+        format!("  Temporary service unavailable: {reason_label}")
+    }
+
+    pub(super) fn utun_helper_installed(binary: &str, owner: u32, socket: &str) -> String {
+        format!("network helper installed: {binary}, serving uid {owner} on {socket}")
+    }
+
+    pub(super) fn utun_helper_dns_cleanup_failed(err: &anyhow::Error) -> String {
+        format!("  could not remove the helper's DNS keys: {err:#}")
+    }
+
+    pub(super) fn utun_helper_not_installed(interactive: bool, install_cmd: &str) -> String {
+        format!(
+            "  {} network helper not installed{}: the overlay stays userspace-only. To add it later: {install_cmd}",
+            crate::ui::paint(crate::ui::Tone::Dim, "·"),
+            if interactive { "" } else { " (non-interactive; pass --yes to install it with sudo -n)" }
+        )
+    }
+
+    pub(super) fn utun_helper_offer_installed() -> String {
+        format!(
+            "  {} network helper installed: the daemon gets a kernel overlay",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+        )
+    }
+
+    pub(super) fn utun_helper_offer_failed(err: &anyhow::Error, install_cmd: &str) -> String {
+        format!(
+            "  {} network helper not installed: {err:#}. The overlay stays userspace-only. To retry: {install_cmd}",
+            crate::ui::paint(crate::ui::Tone::Warn, "!")
+        )
+    }
+
+    pub(super) fn utun_helper_removing(label: &str, plist: &str, binary: &str, socket: &str, log: &str) -> String {
+        format!(
+            "  Removing the network helper runs, as root: launchctl bootout system/{label}, then deletes {plist}, {binary}, {socket} and {log}."
+        )
+    }
 }
 
 pub(crate) fn indented_line(line: &str) {
@@ -552,4 +671,103 @@ pub(crate) fn sync_summary(
     if let Some(l) = kept_line {
         ui::say(l);
     }
+}
+
+pub(crate) fn dim_indented(text: &str) {
+    ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, text)));
+}
+
+pub(crate) fn own_device_declined_consent(name: &str) {
+    ui::say(&wording::own_device_declined_consent(name));
+}
+
+pub(crate) fn own_device_accepted_consent(name: &str) {
+    ui::say(&wording::own_device_accepted_consent(name));
+}
+
+pub(crate) fn own_device_enrolled(name: &str) {
+    ui::say(&wording::own_device_enrolled(name));
+}
+
+pub(crate) fn ping_header(peer: &str, suffix: Option<&str>) {
+    ui::say(&wording::ping_header(peer, suffix));
+}
+
+pub(crate) fn ping_relay_warn() {
+    ui::say(&format!(
+        "  {}",
+        ui::paint(ui::Tone::Warn, wording::ping_relay_warn())
+    ));
+}
+
+pub(crate) fn raw_out(s: &str) {
+    crate::outln!("{s}");
+}
+
+pub(crate) fn roaming_pin_rejected(retries: Option<u64>) {
+    ui::say(&wording::roaming_pin_rejected(retries));
+}
+
+pub(crate) fn roaming_ready_for_phrase(kind_word: &str) {
+    ui::say(&wording::roaming_ready_for_phrase(kind_word));
+}
+
+pub(crate) fn roaming_added(kind_word: &str, label: &str) {
+    ui::say(&wording::roaming_added(kind_word, label));
+}
+
+pub(crate) fn roaming_did_not_sign(err: &anyhow::Error) {
+    ui::say(&wording::roaming_did_not_sign(err));
+}
+
+pub(crate) fn roaming_touch_other(label: &str) {
+    ui::say(&wording::roaming_touch_other(label));
+}
+
+pub(crate) fn temp_access_declined(label: &str) {
+    ui::say(&wording::temp_access_declined(label));
+}
+
+pub(crate) fn temp_access_connected(lifetime: &str) {
+    ui::say(&wording::temp_access_connected(lifetime));
+}
+
+pub(crate) fn temp_service_unavailable(id_label: &str, why: &str) {
+    ui::say(&wording::temp_service_unavailable(id_label, why));
+}
+
+pub(crate) fn temp_service_listening(target_label: &str, address: std::net::SocketAddr) {
+    ui::say(&wording::temp_service_listening(target_label, address));
+}
+
+pub(crate) fn temp_service_failed(reason_label: &str) {
+    ui::say(&wording::temp_service_failed(reason_label));
+}
+
+pub(crate) fn utun_helper_installed(binary: &str, owner: u32, socket: &str) {
+    ui::say(&wording::utun_helper_installed(binary, owner, socket));
+}
+
+pub(crate) fn utun_helper_dns_cleanup_failed(err: &anyhow::Error) {
+    ui::say(&wording::utun_helper_dns_cleanup_failed(err));
+}
+
+pub(crate) fn utun_helper_warn_note(note: &str) {
+    ui::say(&format!("  {} {note}", ui::paint(ui::Tone::Warn, "!")));
+}
+
+pub(crate) fn utun_helper_not_installed(interactive: bool, install_cmd: &str) {
+    ui::say(&wording::utun_helper_not_installed(interactive, install_cmd));
+}
+
+pub(crate) fn utun_helper_offer_installed() {
+    ui::say(&wording::utun_helper_offer_installed());
+}
+
+pub(crate) fn utun_helper_offer_failed(err: &anyhow::Error, install_cmd: &str) {
+    ui::say(&wording::utun_helper_offer_failed(err, install_cmd));
+}
+
+pub(crate) fn utun_helper_removing(label: &str, plist: &str, binary: &str, socket: &str, log: &str) {
+    ui::say(&wording::utun_helper_removing(label, plist, binary, socket, log));
 }

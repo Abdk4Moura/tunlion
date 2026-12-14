@@ -146,11 +146,7 @@ pub async fn ping_cmd(
         return ping_json(server, peer, relay, warm, timeout).await;
     }
 
-    ui::say(&format!(
-        "{} {}",
-        ui::paint(Tone::Dim, "tunlion reach →"),
-        ui::paint(Tone::Brand, peer)
-    ));
+    crate::render::ping_header(peer, None);
 
     match warm {
         Some(mut v) => {
@@ -188,11 +184,7 @@ pub async fn reach_sibling(peer: &str, json_out: bool, timeout: Option<u64>) -> 
     let budget = std::time::Duration::from_secs(timeout.unwrap_or(15).max(1));
     let deadline = std::time::Instant::now() + budget;
     if !json_out {
-        ui::say(&format!(
-            "{} {}",
-            ui::paint(Tone::Dim, "tunlion reach →"),
-            ui::paint(Tone::Brand, peer)
-        ));
+        crate::render::ping_header(peer, None);
     }
     let warm = loop {
         // Portable: off Unix there is no control socket and this is `None`.
@@ -267,12 +259,7 @@ pub async fn reach_until_direct(
         bail!("no local `tunlion up` daemon: `--until-direct` watches the daemon's link to {peer}. Start `tunlion up` first.");
     }
     if !json_out {
-        ui::say(&format!(
-            "{} {} {}",
-            ui::paint(Tone::Dim, "tunlion reach →"),
-            ui::paint(Tone::Brand, peer),
-            ui::paint(Tone::Dim, &format!("(until direct, {timeout_s}s)"))
-        ));
+        crate::render::ping_header(peer, Some(&format!("(until direct, {timeout_s}s)")));
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
     let last = loop {
@@ -356,7 +343,7 @@ pub(crate) fn cold_failure_kind(error: Option<&str>) -> ExitKind {
 /// (docs/ui/OUTPUT.md), so it goes through `ui::critical`.
 fn emit_probe(p: &Probe, json_out: bool) {
     if json_out {
-        crate::outln!("{}", probe_envelope(p));
+        crate::render::raw_out(&probe_envelope(p).to_string());
     } else {
         ui::critical(&format!("  {}", ui::paint(probe_tone(p), &probe_line(p))));
     }
@@ -421,9 +408,9 @@ fn print_warm_line(v: &Value) {
 fn print_warm_verdict(peer: &str, v: &Value) {
     let route = v["route"].as_str().unwrap_or("?");
     if is_relay(route) {
-        ui::say(&format!("  {}", ui::paint(Tone::Warn, "⚠ on relay, no direct path · still end-to-end encrypted")));
+        crate::render::ping_relay_warn();
     }
-    ui::say(&format!("  {}", ui::paint(Tone::Dim, &warm_verdict_line(peer, is_relay(route)))));
+    crate::render::dim_indented(&warm_verdict_line(peer, is_relay(route)));
 }
 
 /// What a warm link buys, without promising what this device may not do. A
@@ -461,7 +448,7 @@ async fn print_cold(server: &str, peer: &str, relay: bool, timeout: Option<u64>)
             } else {
                 format!("─ ssh/pty to {peer} would establish a fresh link; run `tunlion up` to keep it warm")
             };
-            ui::say(&format!("  {}", ui::paint(Tone::Dim, &advice)));
+            crate::render::dim_indented(&advice);
             None
         }
         Ok(o) => {
@@ -473,13 +460,10 @@ async fn print_cold(server: &str, peer: &str, relay: bool, timeout: Option<u64>)
             ));
             let kind = probe_outcome_kind(&o);
             if let Some(line) = exit_codes::summary_line(kind, o.error.as_deref().unwrap_or_default()) {
-                ui::say(&format!("  {}", ui::paint(Tone::Dim, line)));
+                crate::render::dim_indented(line);
             } else {
                 let own = own_link_state(&o).await;
-                ui::say(&format!(
-                    "  {}",
-                    ui::paint(Tone::Dim, &format!("─ {}", unreachable_hint(peer, o.failed_phase, own)))
-                ));
+                crate::render::dim_indented(&format!("─ {}", unreachable_hint(peer, o.failed_phase, own)));
             }
             Some(kind)
         }
