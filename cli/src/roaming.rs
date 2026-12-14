@@ -322,8 +322,7 @@ impl fido::Screen for Terminal {
             ui::block_end();
             self.raw = None;
             if self.pins_asked > 0 {
-                let left = retries.map(|n| format!(" {n} tries left before the key locks.")).unwrap_or_default();
-                ui::say(&format!("  That PIN was not accepted.{left}"));
+                crate::render::roaming_pin_rejected(*retries);
             }
             self.pins_asked += 1;
             let pin = crate::prompt_secret("  PIN for your security key: ").ok().filter(|p| !p.is_empty());
@@ -432,7 +431,7 @@ pub(crate) async fn add_cmd(
         cred: Credential { kind: CredKind::Passkey, key: signer(&public), label: label.clone(), held_on: None },
     };
     if !json_output {
-        ui::say(&format!("  Your {kind_word} is ready. The recovery phrase approves adding it."));
+        crate::render::roaming_ready_for_phrase(kind_word);
     }
     let signed = crate::owner_proof::sign_with_owner_auth(config_dir, ps, obj, auth, false, false, verifier)
         .and_then(|(signed, _)| crate::owner_proof::require_phrase_signed(ps.store(), &signed).map(|()| signed))
@@ -454,10 +453,7 @@ pub(crate) async fn add_cmd(
             "held_on": Value::Null,
         }));
     } else {
-        ui::say(&format!(
-            "{}  Added {kind_word} '{label}'. Owner actions on any of your devices can now be approved with it.",
-            ui::paint(ui::Tone::Ok, "ok")
-        ));
+        crate::render::roaming_added(kind_word, &label);
     }
     Ok(())
 }
@@ -497,20 +493,20 @@ pub(crate) fn sign_offered(
             // A helper that is not the pinned one, or that cannot start, fails
             // closed to the next way, in prose.
             Err(e) => {
-                ui::say(&format!("  The security key did not sign: {e:#}. Use another owner credential."));
+                crate::render::roaming_did_not_sign(&e);
                 return Ok(None);
             }
             Ok(Outcome::Done(v)) => v,
             Ok(Outcome::Refused(reason)) => {
-                ui::say(&format!("  {}", refusal_text(Purpose::Approve, &reason)));
+                crate::render::indented_line(&refusal_text(Purpose::Approve, &reason));
                 return Ok(None);
             }
             Ok(Outcome::Cancelled { interrupted: true }) => {
-                ui::say("  Cancelled. Nothing was signed.");
+                crate::render::line("  Cancelled. Nothing was signed.");
                 return Err(crate::exit_codes::exit_with(crate::exit_codes::INTERRUPTED));
             }
             Ok(Outcome::Cancelled { interrupted: false }) => {
-                ui::say("  Skipped the security key. Nothing was signed.");
+                crate::render::line("  Skipped the security key. Nothing was signed.");
                 return Ok(None);
             }
         };
@@ -532,11 +528,11 @@ pub(crate) fn sign_offered(
         }
         match other {
             Some(o) if attempt == 0 => {
-                ui::say(&format!("  That was your key '{}'. Touch it once more to approve with it.", o.label));
+                crate::render::roaming_touch_other(&o.label);
                 target = o;
             }
             _ => {
-                ui::say(&format!("  {}", refusal_text(Purpose::Approve, "no_credentials")));
+                crate::render::indented_line(&refusal_text(Purpose::Approve, "no_credentials"));
                 return Ok(None);
             }
         }

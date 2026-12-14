@@ -190,7 +190,7 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
     let asked: Vec<(String, DeviceKey, u64)> =
         to_ask(&cands, &me, &offered, now).iter().map(|c| (c.name.clone(), c.key, c.last_seen)).collect();
     if !asked.is_empty() {
-        ui::say(ASK_INTRO);
+        crate::render::line(ASK_INTRO);
     }
     for (name, key, seen) in asked {
         if confirm_yes_no(&ask_question(&name, seen, now), false)? {
@@ -241,16 +241,11 @@ pub(crate) fn consent_and_record(
     let question = filament_peerloop::own_enrol::consent_question(owner_name, &inviter.fleet_user, by);
     let name = filament_peerloop::own_enrol::claimed_name(owner_name);
     if !confirm_yes_no(&format!("  {question} [y/N]: "), false)? {
-        ui::say(&format!(
-            "  This device stays outside \"{name}\"'s mesh: that owner can still grant it access, but never controls it."
-        ));
+        crate::render::own_device_declined_consent(&name);
         return Ok(false);
     }
     filament_peerloop::own_enrol::record_inviter(&crate::settings::config_dir(), inviter)?;
-    ui::say(&format!(
-        "{} this device takes \"{name}\"'s mesh once that owner enrols it with owner proof",
-        ui::paint(ui::Tone::Ok, "ok")
-    ));
+    crate::render::own_device_accepted_consent(&name);
     Ok(true)
 }
 
@@ -290,21 +285,21 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     };
     mark_offered(&config_dir, &[dev])?;
     match signed {
-        Ok(_) => ui::say(&format!("{} {name} is enrolled", ui::paint(ui::Tone::Ok, "ok"))),
+        Ok(_) => crate::render::own_device_enrolled(name),
         Err(e) => match after_no_proof(&e) {
             // The ask's own last line ("Declined on ...", "Cancelled ...")
             // is already on screen.
-            AfterNoProof::Declined(_) => ui::say(&format!("  {}", declined_line(name))),
+            AfterNoProof::Declined(_) => crate::render::indented_line(&declined_line(name)),
             AfterNoProof::Queue => {
                 owner_sign::queue(std::slice::from_ref(&object), me)?;
                 // Nothing here could sign it: say where the owner key is.
                 match (proof_at_hand(touchid, owner_key, phone), filament_peerloop::owner_authority::owner_authority(&config_dir)) {
                     (false, filament_peerloop::owner_authority::OwnerAuthority::Elsewhere(hs)) => {
                         for line in joined_without_key_lines(name, &hs) {
-                            ui::say(&line);
+                            crate::render::line(&line);
                         }
                     }
-                    _ => ui::say(&format!("  {}", queued_line(name, &why_not_signed(&e)))),
+                    _ => crate::render::indented_line(&queued_line(name, &why_not_signed(&e))),
                 }
             }
         },
