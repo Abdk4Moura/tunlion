@@ -174,6 +174,8 @@ internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Uni
     val quiet = remember(devices) { devices.filter { it.relationship == CoreRelationship.TEMPORARY || it.link is LinkState.Offline } }
     val shown = remember(devices, quiet) { devices - quiet.toSet() }
     val yours = remember(shown) { shown.filter { it.relationship == CoreRelationship.FLEET } }
+    val fleetCount = remember(devices) { devices.count { it.relationship == CoreRelationship.FLEET } }
+    LaunchedEffect(fleetCount) { if (fleetCount > 0) android.util.Log.i("TunlionEnrol", "HOME_FLEET count=$fleetCount") }
     val shared = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED || it.relationship == CoreRelationship.UNKNOWN } }
     var open by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s20)) {

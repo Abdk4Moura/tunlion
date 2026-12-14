@@ -1254,6 +1254,7 @@ async fn run_redeem(
                         .public_key_bytes()
                         .map(|b| hex::encode(b))
                         .unwrap_or_default();
+                    let _ = sio.disconnect().await;
                     return Ok(crate::CoreJoinResult {
                         name: n,
                         owner_name,

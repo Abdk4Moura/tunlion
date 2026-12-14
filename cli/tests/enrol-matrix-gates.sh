@@ -420,22 +420,29 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
   }
 
   say "A1: own + loadable -> Android emulator clean install (name=EmuOwn)"
+  $A logcat -c >/dev/null 2>&1 || true
   emu_prepare_clean
   : > "$WORK/a1-add.log"
   : > "$WORK/a1-milestones.txt"
+  : > "$WORK/a1-logcat-ms.txt"
   python3 - "$WORK/a1-add.log" "$WORK/a1-milestones.txt" <<'PY' &
 import sys, time
 log_path, out_path = sys.argv[1], sys.argv[2]
 seen = {}
 deadline = time.monotonic() + 60
 with open(out_path, "w") as out:
-    while time.monotonic() < deadline and len(seen) < 3:
+    while time.monotonic() < deadline and len(seen) < 4:
         try:
             text = open(log_path, errors="replace").read()
         except OSError:
             text = ""
         now_ms = int(time.time() * 1000)
-        for key, needle in [("code_shown", '"event":"code"'), ("claimed", "Code claimed"), ("verified", "Verified end to end")]:
+        for key, needle in [
+            ("code_shown", '"event":"code"'),
+            ("claimed", "Code claimed"),
+            ("connected", "Connected to "),
+            ("verified", "Verified end to end"),
+        ]:
             if key not in seen and needle in text:
                 seen[key] = now_ms
                 out.write(f"{key}={now_ms}\n")
@@ -443,6 +450,30 @@ with open(out_path, "w") as out:
         time.sleep(0.02)
 PY
   MS_PID=$!
+  python3 - "$ADB_BIN" "$EMU_SERIAL" "$WORK/a1-logcat-ms.txt" <<'PY' &
+import subprocess, sys, time
+adb, serial, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+p = subprocess.Popen(
+    [adb, "-s", serial, "logcat", "-s", "TunlionEnrol:I", "-v", "raw"],
+    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1
+)
+seen = set()
+with open(out_path, "w") as out:
+    for line in p.stdout:
+        now_ms = int(time.time() * 1000)
+        if "UI_JOINED" in line and "ui_joined" not in seen:
+            seen.add("ui_joined")
+            out.write(f"ui_joined={now_ms}\n")
+            out.flush()
+        if "HOME_FLEET" in line and "home_fleet" not in seen:
+            seen.add("home_fleet")
+            out.write(f"home_fleet={now_ms}\n")
+            out.flush()
+        if len(seen) >= 2:
+            break
+p.terminate()
+PY
+  LC_PID=$!
   T_A1_START=$(date +%s%3N)
   env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/a1-add.log" 2>&1 &
   ADD_PID=$!
@@ -471,7 +502,9 @@ PY
     T_INV="$(device_tier "$DA" "EmuOwn")"
     UI_TXT="$(emu_dump_texts)"
     UI_HOME_FLEET=0
+    T_A1_DONE_TAP=""
     if [ "$UI_JOINED" -eq 1 ] && emu_tap_text "Done"; then
+      T_A1_DONE_TAP=$(date +%s%3N)
       if emu_wait_text "owner-host"; then
         UI_HOME_FLEET=1
       elif emu_tap_text "1 offline" && emu_wait_text "owner-host"; then
@@ -482,6 +515,8 @@ PY
         UI_HOME_FLEET=0
       fi
     fi
+    kill "$LC_PID" 2>/dev/null || true
+    wait "$LC_PID" 2>/dev/null || true
     EMU_FLEET_OK=0
     if $A shell run-as "$EMU_PKG" test -f files/tunlion/state/access/objects.log 2>/dev/null \
        && $A shell run-as "$EMU_PKG" grep -q '"owner-host"' files/tunlion/state/devices.json 2>/dev/null; then
@@ -489,11 +524,17 @@ PY
     fi
     T_A1_HOME=$(date +%s%3N)
     MS_CLAIMED=$(grep '^claimed=' "$WORK/a1-milestones.txt" | cut -d= -f2 || true)
+    MS_CONNECTED=$(grep '^connected=' "$WORK/a1-milestones.txt" | cut -d= -f2 || true)
     MS_VERIFIED=$(grep '^verified=' "$WORK/a1-milestones.txt" | cut -d= -f2 || true)
-    D_CLAIMED="na"; D_VERIFIED="na"
+    MS_UI_JOINED=$(grep '^ui_joined=' "$WORK/a1-logcat-ms.txt" | cut -d= -f2 || true)
+    MS_HOME_FLEET=$(grep '^home_fleet=' "$WORK/a1-logcat-ms.txt" | cut -d= -f2 || true)
+    D_CLAIMED="na"; D_CONNECTED="na"; D_VERIFIED="na"; D_UI_JOINED="$((T_A1_VERIFIED - T_A1_TAPPED))ms"; D_HOME="$((T_A1_HOME - T_A1_VERIFIED))ms"
     [ -n "$MS_CLAIMED" ] && D_CLAIMED="$((MS_CLAIMED - T_A1_TAPPED))ms"
+    [ -n "$MS_CONNECTED" ] && D_CONNECTED="$((MS_CONNECTED - T_A1_TAPPED))ms"
     [ -n "$MS_VERIFIED" ] && D_VERIFIED="$((MS_VERIFIED - T_A1_TAPPED))ms"
-    say "A1 timings: code_shown=$((T_A1_CODE - T_A1_START))ms claimed=$D_CLAIMED verified=$D_VERIFIED enrolled=$((T_A1_ENROLLED - T_A1_TAPPED))ms ui_joined=$((T_A1_VERIFIED - T_A1_TAPPED))ms home=$((T_A1_HOME - T_A1_VERIFIED))ms"
+    [ -n "$MS_UI_JOINED" ] && D_UI_JOINED="$((MS_UI_JOINED - T_A1_TAPPED))ms"
+    [ -n "$MS_HOME_FLEET" ] && [ -n "$T_A1_DONE_TAP" ] && D_HOME="$((MS_HOME_FLEET - T_A1_DONE_TAP))ms"
+    say "A1 timings: code_shown=$((T_A1_CODE - T_A1_START))ms claimed=$D_CLAIMED connected=$D_CONNECTED verified=$D_VERIFIED enrolled=$((T_A1_ENROLLED - T_A1_TAPPED))ms ui_joined=$D_UI_JOINED home_after_done=$D_HOME"
     if [ "$A_RC" -eq 0 ] && [ "$UI_JOINED" -eq 1 ] && [ "$UI_HOME_FLEET" -eq 1 ] && [ "$EMU_FLEET_OK" -eq 1 ] && [ "$T_INV" = "FLEET" ] && echo "$UI_TXT" | grep -q "It's one of your devices now"; then
       ok "A1: EmuOwn is FLEET on inviter, Android persisted rooted access/ + owner-host, shows owned, and Home lists owner-host as FLEET"
     else

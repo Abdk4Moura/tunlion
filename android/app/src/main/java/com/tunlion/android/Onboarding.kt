@@ -117,7 +117,7 @@ internal fun JoinedState(joinAs: JoinAs?, onDone: () -> Unit) {
     val tl = LocalTl.current
     val view = LocalView.current
     var on by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { delay(160); on = true; tick(view, strong = true) }
+    LaunchedEffect(Unit) { android.util.Log.i("TunlionEnrol", "UI_JOINED"); delay(160); on = true; tick(view, strong = true) }
     val land by animateFloatAsState(if (on) 1f else 0f, spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessLow), label = "joined")
     Column(Modifier.fillMaxWidth().panel().padding(horizontal = 24.dp, vertical = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
