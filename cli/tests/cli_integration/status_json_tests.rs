@@ -28,4 +28,5 @@ fn status_json_is_one_line() {
     assert_eq!(v["verb"], "status");
     assert_eq!(v["ok"], false);
     assert_eq!(v["running"], false);
+    assert_eq!(v["health"], "not_running");
 }

@@ -942,7 +942,172 @@ fn no_console_flags() -> Option<u32> {
     hwnd.is_null().then_some(CREATE_NO_WINDOW)
 }
 
+pub const READY_PIPE_ENV: &str = "TUNLION_READY_FD";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadyEdge {
+    Ready,
+    Closed,
+    Timeout,
+}
+
+pub struct ReadyPipeReader {
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+    #[cfg(windows)]
+    handle: std::os::windows::io::OwnedHandle,
+}
+
+impl ReadyPipeReader {
+    pub fn wait_until_ready(&mut self, timeout: std::time::Duration) -> ReadyEdge {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            use std::os::fd::AsRawFd;
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let ms = left.as_millis().min(i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd: self.fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: valid pollfd on owned descriptor.
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return ReadyEdge::Closed;
+                }
+                if rc == 0 {
+                    return ReadyEdge::Timeout;
+                }
+                let mut buf = [0u8; 1];
+                let mut f = unsafe {
+                    use std::os::fd::FromRawFd;
+                    std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(self.fd.as_raw_fd()))
+                };
+                return match f.read(&mut buf) {
+                    Ok(1) => ReadyEdge::Ready,
+                    _ => ReadyEdge::Closed,
+                };
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            let deadline = std::time::Instant::now() + timeout;
+            let raw = self.handle.as_raw_handle();
+            loop {
+                let mut avail: u32 = 0;
+                // SAFETY: raw is a valid pipe read handle owned by self.
+                let ok = unsafe {
+                    windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                        raw,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut avail,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    return ReadyEdge::Closed;
+                }
+                if avail > 0 {
+                    let mut buf = [0u8; 1];
+                    let mut read = 0u32;
+                    let ok = unsafe {
+                        windows_sys::Win32::Storage::FileSystem::ReadFile(
+                            raw,
+                            buf.as_mut_ptr(),
+                            1,
+                            &mut read,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    return if ok != 0 && read == 1 {
+                        ReadyEdge::Ready
+                    } else {
+                        ReadyEdge::Closed
+                    };
+                }
+                if std::time::Instant::now() >= deadline {
+                    return ReadyEdge::Timeout;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = timeout;
+            ReadyEdge::Timeout
+        }
+    }
+}
+
+static READY_NOTIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Child side of the inherited ready pipe: writes one byte and closes the
+/// inherited write descriptor/handle. Best-effort and idempotent.
+pub fn notify_ready_pipe() {
+    if READY_NOTIFIED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let Ok(raw) = std::env::var(READY_PIPE_ENV) else {
+        return;
+    };
+    let Ok(val) = raw.trim().parse::<usize>() else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        if let Ok(fd) = i32::try_from(val) {
+            if fd >= 0 {
+                // SAFETY: inherited write-end pipe descriptor passed once via READY_PIPE_ENV.
+                let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+                let _ = f.write_all(b"1");
+                let _ = f.flush();
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use std::os::windows::io::{FromRawHandle, RawHandle};
+        if val != 0 {
+            // SAFETY: inherited write-end pipe handle passed once via READY_PIPE_ENV.
+            let mut f = unsafe { std::fs::File::from_raw_handle(val as RawHandle) };
+            let _ = f.write_all(b"1");
+            let _ = f.flush();
+        }
+    }
+}
+
 pub fn spawn_detached(exe: &Path, args: &[&str], log: &Path) -> Result<std::process::Child> {
+    let (child, _) = spawn_detached_inner(exe, args, log, false)?;
+    Ok(child)
+}
+
+pub fn spawn_detached_with_ready(
+    exe: &Path,
+    args: &[&str],
+    log: &Path,
+) -> Result<(std::process::Child, Option<ReadyPipeReader>)> {
+    spawn_detached_inner(exe, args, log, true)
+}
+
+fn spawn_detached_inner(
+    exe: &Path,
+    args: &[&str],
+    log: &Path,
+    with_ready_pipe: bool,
+) -> Result<(std::process::Child, Option<ReadyPipeReader>)> {
     // Name the path in every failure: a HOME that does not exist used to print
     // only "No such file or directory (os error 2)", which names nothing.
     if let Some(parent) = log.parent() {
@@ -962,7 +1127,31 @@ pub fn spawn_detached(exe: &Path, args: &[&str], log: &Path) -> Result<std::proc
     cmd.stdout(std::process::Stdio::from(log_file.try_clone()?));
     cmd.stderr(std::process::Stdio::from(log_file));
     #[cfg(unix)]
-    {
+    let (reader, _writer_keep) = if with_ready_pipe {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let mut fds = [0i32; 2];
+        // SAFETY: pipe2/pipe with two-element array.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let w_raw = w.as_raw_fd();
+        cmd.env(READY_PIPE_ENV, w_raw.to_string());
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::setsid();
+                let flags = libc::fcntl(w_raw, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(w_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                }
+                Ok(())
+            });
+        }
+        (Some(ReadyPipeReader { fd: r }), Some(w))
+    } else {
         use std::os::unix::process::CommandExt;
         unsafe {
             cmd.pre_exec(|| {
@@ -970,20 +1159,53 @@ pub fn spawn_detached(exe: &Path, args: &[&str], log: &Path) -> Result<std::proc
                 Ok(())
             });
         }
-    }
+        (None, None)
+    };
     #[cfg(windows)]
-    {
+    let (reader, _writer_keep) = {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         const DETACHED_PROCESS: u32 = 0x00000008;
         cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
         stop_std_handle_inheritance();
-    }
+        if with_ready_pipe {
+            let mut sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: std::ptr::null_mut(),
+                bInheritHandle: 1,
+            };
+            let mut r_raw: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            let mut w_raw: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            let ok = unsafe {
+                windows_sys::Win32::System::Pipes::CreatePipe(&mut r_raw, &mut w_raw, &mut sa, 0)
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let r = unsafe { OwnedHandle::from_raw_handle(r_raw as _) };
+            let w = unsafe { OwnedHandle::from_raw_handle(w_raw as _) };
+            unsafe {
+                windows_sys::Win32::Foundation::SetHandleInformation(
+                    r.as_raw_handle() as _,
+                    windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
+                    0,
+                );
+            }
+            cmd.env(READY_PIPE_ENV, (w.as_raw_handle() as usize).to_string());
+            (Some(ReadyPipeReader { handle: r }), Some(w))
+        } else {
+            (None, None)
+        }
+    };
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = with_ready_pipe;
         anyhow::bail!("detached spawn is not supported on this platform");
     }
-    Ok(cmd.spawn()?)
+    let child = cmd.spawn()?;
+    drop(_writer_keep);
+    Ok((child, reader))
 }
 
 /// Keep this process's own stdin/stdout/stderr out of a detached daemon.

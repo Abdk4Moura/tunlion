@@ -25,12 +25,33 @@ pub(crate) async fn signaling() -> Option<Value> {
     (!sig.is_null()).then_some(sig)
 }
 
+/// The daemon's `signaling`, `read_lane`, `priority_lane`, `store_lane`, and
+/// `loop_tick` progress counter from one `cap-status`.
+pub(crate) async fn health_lanes() -> (
+    Option<Value>,
+    Option<Value>,
+    Option<Value>,
+    Option<Value>,
+    Option<u64>,
+) {
+    let Some(reply) = crate::ctl::try_cap_status().await else {
+        return (None, None, None, None, None);
+    };
+    let field = |k: &str| reply.get(k).filter(|v| !v.is_null()).cloned();
+    (
+        field("signaling"),
+        field("read_lane"),
+        field("priority_lane"),
+        field("store_lane"),
+        reply.get("loop_tick").and_then(|v| v.as_u64()),
+    )
+}
+
 /// The daemon's `signaling` and `read_lane` objects, from one `cap-status`
 /// (either None when no daemon answered or it is too old to report it).
 pub(crate) async fn health() -> (Option<Value>, Option<Value>) {
-    let Some(reply) = crate::ctl::try_cap_status().await else { return (None, None) };
-    let field = |k: &str| reply.get(k).filter(|v| !v.is_null()).cloned();
-    (field("signaling"), field("read_lane"))
+    let (sig, read_lane, _, _, _) = health_lanes().await;
+    (sig, read_lane)
 }
 
 /// One line for a person from a `read_lane` object: None when its store reads
@@ -125,6 +146,196 @@ pub(crate) fn linked_line(linked: &[String]) -> String {
     }
 }
 
+/// Canonical daemon health state, owned exclusively by `daemon_health`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HealthState {
+    Serving,
+    Starting,
+    StalledLoop,
+    NotRunning,
+}
+
+impl HealthState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            HealthState::Serving => "serving",
+            HealthState::Starting => "starting",
+            HealthState::StalledLoop => "stalled_loop",
+            HealthState::NotRunning => "not_running",
+        }
+    }
+}
+
+/// Complete daemon health snapshot returned by [`check`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DaemonHealth {
+    pub(crate) state: HealthState,
+    pub(crate) pid: Option<u32>,
+    pub(crate) starting: Option<u32>,
+    pub(crate) responding: Option<bool>,
+    pub(crate) suspended: bool,
+    pub(crate) stall_reason: Option<String>,
+    pub(crate) signaling: Option<Value>,
+    pub(crate) read_lane: Option<Value>,
+    pub(crate) priority_lane: Option<Value>,
+    pub(crate) store_lane: Option<Value>,
+    pub(crate) loop_tick: Option<u64>,
+    pub(crate) degraded: Option<String>,
+}
+
+impl DaemonHealth {
+    pub(crate) fn is_serving(&self) -> bool {
+        self.state == HealthState::Serving
+    }
+
+    pub(crate) fn serving_pid(&self) -> Option<u32> {
+        self.is_serving().then_some(self.pid).flatten()
+    }
+
+    pub(crate) fn exit_code(&self, has_identity: bool) -> i32 {
+        let base = match self.state {
+            HealthState::NotRunning => crate::status_cmd::STATUS_NOT_RUNNING,
+            HealthState::Starting => {
+                if self.pid.is_none() {
+                    crate::status_cmd::STATUS_NOT_RUNNING
+                } else {
+                    crate::status_cmd::STATUS_NOT_RESPONDING
+                }
+            }
+            HealthState::StalledLoop => crate::status_cmd::STATUS_NOT_RESPONDING,
+            HealthState::Serving => 0,
+        };
+        crate::status_cmd::status_identity_code(base, has_identity)
+    }
+
+    pub(crate) fn to_doctor_daemon(&self) -> Daemon {
+        classify(
+            self.pid,
+            self.suspended,
+            self.responding != Some(false),
+            self.signaling.as_ref(),
+            self.read_lane.as_ref(),
+        )
+    }
+}
+
+fn stuck_lane_reason(
+    read_lane: Option<&Value>,
+    priority_lane: Option<&Value>,
+    store_lane: Option<&Value>,
+) -> Option<String> {
+    if let Some(reason) = read_lane.and_then(read_lane_reason) {
+        if read_lane.and_then(|v| v["state"].as_str()) == Some("stuck") {
+            return Some(reason);
+        }
+    }
+    for (name, lane) in [("priority", priority_lane), ("store", store_lane)] {
+        if let Some(v) = lane.filter(|v| v["state"].as_str() == Some("stuck")) {
+            let job = v["job"].as_str().unwrap_or(name);
+            let secs = v["for_secs"].as_u64().unwrap_or(0);
+            return Some(format!("{name} lane stuck on {job} for {secs}s"));
+        }
+    }
+    None
+}
+
+/// Pure classification of daemon health from process, control socket, and loop
+/// progress signals. Tells a stalled loop apart from a dead process.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_health(
+    pid: Option<u32>,
+    election_holder: Option<u32>,
+    pidfile_young: bool,
+    suspended: bool,
+    responding: Option<bool>,
+    signaling: Option<&Value>,
+    read_lane: Option<&Value>,
+    priority_lane: Option<&Value>,
+    store_lane: Option<&Value>,
+    loop_tick: Option<u64>,
+) -> DaemonHealth {
+    let starting = match pid {
+        None => election_holder,
+        Some(p) if responding == Some(false) && !suspended && pidfile_young => Some(p),
+        Some(_) => None,
+    };
+    let degraded = signaling
+        .and_then(degraded_reason)
+        .or_else(|| read_lane.and_then(read_lane_reason));
+    let stuck_lane = stuck_lane_reason(read_lane, priority_lane, store_lane);
+
+    let (state, stall_reason) = match pid {
+        None => {
+            if starting.is_some() {
+                (HealthState::Starting, None)
+            } else {
+                (HealthState::NotRunning, None)
+            }
+        }
+        Some(_) if suspended => (
+            HealthState::StalledLoop,
+            Some("process suspended (SIGSTOP)".to_string()),
+        ),
+        Some(_) if starting.is_some() => (HealthState::Starting, None),
+        Some(_) if responding == Some(false) => (
+            HealthState::StalledLoop,
+            Some("control socket not responding".to_string()),
+        ),
+        Some(_) if stuck_lane.is_some() => (HealthState::StalledLoop, stuck_lane),
+        Some(_) => (HealthState::Serving, None),
+    };
+
+    DaemonHealth {
+        state,
+        pid,
+        starting,
+        responding,
+        suspended,
+        stall_reason,
+        signaling: signaling.cloned(),
+        read_lane: read_lane.cloned(),
+        priority_lane: priority_lane.cloned(),
+        store_lane: store_lane.cloned(),
+        loop_tick,
+        degraded,
+    }
+}
+
+/// The ONE function answering whether the daemon is up and serving.
+/// Covers process liveness, control socket responsiveness, and event-loop
+/// progress (read/priority/store lanes + loop_tick).
+pub(crate) async fn check() -> DaemonHealth {
+    let pid = crate::daemon_alive();
+    let suspended = pid.is_some_and(|p| crate::platform::process_stopped(p) == Some(true));
+    let responding = match pid {
+        Some(_) => crate::ctl::daemon_responds(PROBE).await,
+        None => Some(false),
+    };
+    let election_holder = if pid.is_none() {
+        crate::daemon_stop::election_holder()
+    } else {
+        None
+    };
+    let pidfile_young = pid.is_some() && responding == Some(false) && !suspended && crate::up_logs::pidfile_is_young();
+    let (sig, read_lane, priority_lane, store_lane, loop_tick) = if responding == Some(true) {
+        health_lanes().await
+    } else {
+        (None, None, None, None, None)
+    };
+    classify_health(
+        pid,
+        election_holder,
+        pidfile_young,
+        suspended,
+        responding,
+        sig.as_ref(),
+        read_lane.as_ref(),
+        priority_lane.as_ref(),
+        store_lane.as_ref(),
+        loop_tick,
+    )
+}
+
 /// The daemon as `doctor` sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Daemon {
@@ -162,14 +373,7 @@ pub(crate) fn classify(
 
 /// Look at the running daemon.
 pub(crate) async fn inspect() -> Daemon {
-    let pid = crate::daemon_alive();
-    let suspended = pid.is_some_and(|p| crate::platform::process_stopped(p) == Some(true));
-    let responding = match pid {
-        Some(_) if !suspended => crate::ctl::daemon_responds(PROBE).await == Some(true),
-        _ => false,
-    };
-    let (sig, lane) = if responding { health().await } else { (None, None) };
-    classify(pid, suspended, responding, sig.as_ref(), lane.as_ref())
+    check().await.to_doctor_daemon()
 }
 
 impl Daemon {
@@ -315,5 +519,50 @@ mod tests {
         assert_eq!(classify(Some(5), false, true, None, None), Daemon::Serving(5, None));
         assert!(!Daemon::Suspended(5).healthy());
         assert!(!Daemon::NotResponding(5).healthy());
+    }
+
+    #[test]
+    fn classify_health_distinguishes_all_four_states_and_stalled_vs_dead() {
+        // Dead process: NotRunning, exit 11
+        let dead = classify_health(None, None, false, false, Some(false), None, None, None, None, None);
+        assert_eq!(dead.state, HealthState::NotRunning);
+        assert_eq!(dead.exit_code(true), 11);
+
+        // Starting via election lock (no pidfile yet)
+        let starting_lock = classify_health(None, Some(42), false, false, Some(false), None, None, None, None, None);
+        assert_eq!(starting_lock.state, HealthState::Starting);
+        assert_eq!(starting_lock.starting, Some(42));
+
+        // Starting via young pidfile while control socket not bound yet
+        let starting_young = classify_health(Some(42), None, true, false, Some(false), None, None, None, None, None);
+        assert_eq!(starting_young.state, HealthState::Starting);
+        assert_eq!(starting_young.starting, Some(42));
+
+        // Stalled loop (live process, control socket silent) vs dead process
+        let stalled_silent = classify_health(Some(42), None, false, false, Some(false), None, None, None, None, None);
+        assert_eq!(stalled_silent.state, HealthState::StalledLoop);
+        assert_eq!(stalled_silent.exit_code(true), 6);
+        assert_ne!(stalled_silent.exit_code(true), dead.exit_code(true));
+
+        // Stalled loop (SIGSTOP)
+        let stalled_stop = classify_health(Some(42), None, false, true, Some(false), None, None, None, None, None);
+        assert_eq!(stalled_stop.state, HealthState::StalledLoop);
+        assert_eq!(stalled_stop.exit_code(true), 6);
+
+        // Stalled loop (stuck lane while control socket answers)
+        let stuck = json!({"state": "stuck", "job": "devices scan", "for_secs": 41, "held": 7});
+        let stalled_lane = classify_health(Some(42), None, false, false, Some(true), None, Some(&stuck), None, None, Some(10));
+        assert_eq!(stalled_lane.state, HealthState::StalledLoop);
+        assert_eq!(stalled_lane.exit_code(true), 6);
+
+        // Serving
+        let ok = json!({"state": "connected", "for_secs": 30});
+        let healthy = json!({"state": "ok"});
+        let serving = classify_health(Some(42), None, false, false, Some(true), Some(&ok), Some(&healthy), Some(&healthy), Some(&healthy), Some(15));
+        assert_eq!(serving.state, HealthState::Serving);
+        assert!(serving.is_serving());
+        assert_eq!(serving.loop_tick, Some(15));
+        assert_eq!(serving.exit_code(true), 0);
+        assert_eq!(serving.exit_code(false), 9);
     }
 }

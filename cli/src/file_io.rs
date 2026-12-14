@@ -23,14 +23,6 @@ pub(crate) fn pidfile_exe() -> PathBuf {
     Paths::config_path("up.exe")
 }
 
-/// Written once the daemon is serving (connected to signaling, control socket
-/// bound), holding its pid. `up --detach` waits on it: a pidfile alone exists
-/// from the first instant of `up`, so it cannot tell "serving" from "about to
-/// die".
-pub(crate) fn ready_marker() -> PathBuf {
-    Paths::config_path("up.ready")
-}
-
 /// Record the daemon's identity beside its pid. A pid alone can be recycled and
 /// a name substring can lie, so the executable path the daemon started from is
 /// recorded too; `daemon_alive` confirms it against the live process.
@@ -42,7 +34,6 @@ pub(crate) fn ready_marker() -> PathBuf {
 pub(crate) fn write_pidfile() -> Result<()> {
     let pid = std::process::id();
     let exe = std::env::current_exe()?;
-    let _ = std::fs::remove_file(ready_marker());
     // Owner-only, like the rest of the config dir (#388).
     // Name the file: a config directory this user cannot write (chmod 500)
     // said only "Permission denied (os error 13)".
@@ -61,7 +52,6 @@ pub(crate) fn remove_pidfile() {
     let _ = std::fs::remove_file(pidfile());
     let _ = std::fs::remove_file(pidfile_exe());
     crate::daemon_version::remove();
-    let _ = std::fs::remove_file(ready_marker());
 }
 
 /// `remove_pidfile`, but only when `up.pid` still names THIS process. For an
@@ -78,20 +68,9 @@ pub(crate) fn remove_pidfile_if_ours() {
     }
 }
 
-/// The daemon is serving. Best-effort: a missing marker only makes
-/// `up --detach` report "not ready yet", never a false success.
+/// The daemon is serving: signal the parent via the inherited ready pipe.
 pub(crate) fn mark_daemon_ready() {
-    // Owner-only like the rest of the config dir: `fs::write` let `umask 0000`
-    // make it 0666, and anyone could then point `up --detach` at another pid.
-    let _ = crate::platform::SecretFile::write_str(
-        &ready_marker(),
-        &format!("{}\n", std::process::id()),
-    );
-}
-
-/// The pid recorded in the ready marker, if any.
-pub(crate) fn ready_marker_pid() -> Option<u32> {
-    std::fs::read_to_string(ready_marker()).ok()?.trim().parse().ok()
+    crate::platform::notify_ready_pipe();
 }
 
 /// Parse a pidfile: the pid on the first line, and (legacy format only) the
