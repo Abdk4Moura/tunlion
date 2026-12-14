@@ -637,20 +637,11 @@ impl RecvLoop<'_> {
                                 // below would refuse the write anyway; this
                                 // refuses before attempting it and never
                                 // binds the link to the name.
-                                let name_taken =
-                                    std::fs::read_to_string(ports.store.devices_path())
-                                        .ok()
-                                        .and_then(|raw| {
-                                            serde_json::from_str::<Value>(&raw).ok()
-                                        })
-                                        .and_then(|v| v.as_array().cloned())
-                                        .map(|arr| {
-                                            arr.iter().any(|d| {
-                                                d["name"].as_str()
-                                                    == Some(shown.as_str())
-                                            })
-                                        })
-                                        .unwrap_or(false);
+                                let name_taken = ports
+                                    .store
+                                    .devices_records()
+                                    .iter()
+                                    .any(|d| d["name"].as_str() == Some(shown.as_str()));
                                 fhello_outcome = format!(
                                     "outcome=admitted why=unindexed-no-cert name={:?}",
                                     shown
@@ -1333,13 +1324,10 @@ pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) 
         // key already committed at expose time (provisional). On mismatch,
         // tear down with named error, never overwrite anchor. Durable
         // trust is written ONLY after this check passes.
-        let p = store.devices_path();
-        if let Ok(raw) = std::fs::read_to_string(&p) {
-            if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
-                if let Err(e) = identity::check_overlay_against_pinned_cert(&arr, who, pubkey) {
-                    identity.clear_provisional_identity(who);
-                    return L3AnnounceOutcome::RefuseMismatch(e.to_string());
-                }
+        if let Ok(arr) = store.devices_snapshot() {
+            if let Err(e) = identity::check_overlay_against_pinned_cert(&arr, who, pubkey) {
+                identity.clear_provisional_identity(who);
+                return L3AnnounceOutcome::RefuseMismatch(e.to_string());
             }
         }
         // Promote provisional identity to durable if present and matches

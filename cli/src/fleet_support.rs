@@ -121,10 +121,6 @@ pub(crate) use filament_peerloop::removal::{
     load_key_revocations_at, record_key_revocation_at, KEY_REVOCATIONS_FILE,
 };
 
-fn key_revocations_path() -> PathBuf {
-    crate::platform::Paths::config_path(KEY_REVOCATIONS_FILE)
-}
-
 /// Is this device key revoked by a revocation kept apart from any record?
 pub(crate) fn device_key_revoked(device_pub: &[u8; 32], now: u64) -> bool {
     crate::devices_store::store().device_key_revoked(device_pub, now)
@@ -132,7 +128,8 @@ pub(crate) fn device_key_revoked(device_pub: &[u8; 32], now: u64) -> bool {
 
 /// Lift the block a `forget` left on `device_pub`, for an explicit re-add.
 pub(crate) fn lift_key_revocation(device_pub: &[u8; 32]) -> Result<Vec<(String, u64, String)>> {
-    lift_key_revocations_at(&key_revocations_path(), Some(device_pub), None)
+    let path = crate::devices_store::store().key_revocations_path();
+    lift_key_revocations_at(&path, Some(device_pub), None)
 }
 
 /// A date for a revocation line. Pure.

@@ -10,7 +10,6 @@
 //! their bodies (one in shell_root_note, two in service_manager_for_pid). The
 //! pre-check confirmed no member holds a `tunlion <command>` instruction line, so
 //! the two hardcoded-file-list tests are unaffected by this move.
-use crate::devices_store::devices_path;
 use crate::file_io::pidfile;
 use crate::shared_defs::ServiceManager;
 use crate::{platform, same_executable, settings};

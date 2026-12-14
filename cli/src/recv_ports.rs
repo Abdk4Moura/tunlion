@@ -424,8 +424,11 @@ impl RecvIdentity for CliRecv {
 
 #[async_trait::async_trait]
 impl RecvStore for CliRecv {
-    fn devices_path(&self) -> PathBuf {
-        crate::devices_store::devices_path()
+    fn devices_records(&self) -> Vec<Value> {
+        crate::devices_store::store().devices_records()
+    }
+    fn devices_snapshot(&self) -> anyhow::Result<Vec<Value>> {
+        crate::devices_store::store().devices_snapshot()
     }
     fn read_snapshot_paths(&self) -> Vec<PathBuf> {
         crate::devices_store::store().read_snapshot_paths()

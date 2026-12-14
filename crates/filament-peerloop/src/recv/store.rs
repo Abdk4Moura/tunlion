@@ -893,12 +893,50 @@ impl DeviceStore {
             .unwrap_or_default()
     }
 
+    /// The transfer history file path.
+    pub fn transfers_path(&self) -> PathBuf {
+        self.root.join("transfers.json")
+    }
+
+    /// Read all recorded transfers, oldest first. Tolerant: returns empty when
+    /// absent or unreadable.
+    pub fn transfers_load(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.transfers_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    /// Append already-shaped transfer records, keeping the newest 200. Best-effort.
+    pub fn transfers_append_values(&self, values: Vec<Value>) {
+        if values.is_empty() {
+            return;
+        }
+        if create_private_dir_all(&self.root).is_err() {
+            return;
+        }
+        let path = self.transfers_path();
+        let Ok(_lock) = StoreLock::acquire(&path.with_extension("json.lock")) else {
+            return;
+        };
+        let mut all = self.transfers_load();
+        all.extend(values);
+        if all.len() > 200 {
+            let drop = all.len() - 200;
+            all.drain(..drop);
+        }
+        if let Ok(body) = serde_json::to_string(&Value::Array(all)) {
+            let _ = secret_write::SecretFile::write_str(&path, &body);
+        }
+    }
+
     /// Persist a receiver completion fact, not a file-existence observation.
     /// Uses the same bounded JSON schema and stable writer sidecar as CLI
     /// history. A corrupt journal is preserved and reported, never overwritten.
     pub fn record_received_file(&self, record: &ReceivedFileRecord) -> io::Result<()> {
         create_private_dir_all(&self.root)?;
-        let path = self.root.join("transfers.json");
+        let path = self.transfers_path();
         let _lock = StoreLock::acquire(&path.with_extension("json.lock"))?;
         let mut rows: Vec<Value> = match std::fs::read(&path) {
             Ok(raw) => serde_json::from_slice(&raw)
@@ -2088,8 +2126,11 @@ mod port_impl {
 
     #[async_trait]
     impl RecvStore for DeviceStore {
-        fn devices_path(&self) -> PathBuf {
-            DeviceStore::devices_path(self)
+        fn devices_records(&self) -> Vec<Value> {
+            DeviceStore::devices_records(self)
+        }
+        fn devices_snapshot(&self) -> anyhow::Result<Vec<Value>> {
+            DeviceStore::devices_snapshot(self)
         }
         fn read_snapshot_paths(&self) -> Vec<PathBuf> {
             DeviceStore::read_snapshot_paths(self)

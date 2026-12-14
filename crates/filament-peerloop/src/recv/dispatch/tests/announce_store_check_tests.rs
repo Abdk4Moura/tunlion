@@ -215,9 +215,6 @@ struct SlowStore {
 
 #[async_trait::async_trait]
 impl RecvStore for SlowStore {
-    fn devices_path(&self) -> PathBuf {
-        PathBuf::new()
-    }
     fn devices_touch(
         &self,
         _: &str,

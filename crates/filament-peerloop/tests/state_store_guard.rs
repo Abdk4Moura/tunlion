@@ -34,8 +34,8 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Collect string literals from `tokens`, skipping `#[cfg(test)]` items.
-fn collect_prod_string_literals(tokens: TokenStream, out: &mut Vec<String>) {
+/// Collect string literals or identifiers from `tokens`, skipping `#[cfg(test)]` items.
+fn collect_prod_tokens(tokens: TokenStream, lits: &mut Vec<String>, idents: &mut Vec<String>) {
     let mut iter = tokens.into_iter().peekable();
     while let Some(tok) = iter.next() {
         // Detect `#[...]` or `#![...]` attributes: skip `#[cfg(test)]` + its item,
@@ -63,11 +63,14 @@ fn collect_prod_string_literals(tokens: TokenStream, out: &mut Vec<String>) {
             TokenTree::Literal(lit) => {
                 let s = lit.to_string();
                 if s.starts_with('"') || s.starts_with("r\"") || s.starts_with("r#") {
-                    out.push(s);
+                    lits.push(s);
                 }
             }
+            TokenTree::Ident(id) => {
+                idents.push(id.to_string());
+            }
             TokenTree::Group(g) => {
-                collect_prod_string_literals(g.stream(), out);
+                collect_prod_tokens(g.stream(), lits, idents);
             }
             _ => {}
         }
@@ -101,7 +104,7 @@ fn skip_next_item(iter: &mut std::iter::Peekable<proc_macro2::token_stream::Into
     }
 }
 
-fn check_state_file_ownership(file_needle: &str, allowed_rel_paths: &[&str]) {
+fn scan_prod_files(mut check: impl FnMut(&str, &[String], &[String]) -> bool) -> Vec<String> {
     let root = workspace_root();
     let mut files = Vec::new();
     collect_rs_files(&root.join("cli/src"), &mut files);
@@ -122,25 +125,38 @@ fn check_state_file_ownership(file_needle: &str, allowed_rel_paths: &[&str]) {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if allowed_rel_paths.iter().any(|a| *a == rel) {
-            continue;
-        }
         let Ok(src) = std::fs::read_to_string(&path) else {
             continue;
         };
         let Ok(stream) = src.parse::<TokenStream>() else {
             continue;
         };
-        let mut lits = Vec::new();
-        collect_prod_string_literals(stream, &mut lits);
-        if lits.iter().any(|l| l.contains(file_needle)) {
+        let (mut lits, mut idents) = (Vec::new(), Vec::new());
+        collect_prod_tokens(stream, &mut lits, &mut idents);
+        if check(&rel, &lits, &idents) {
             violations.push(rel);
         }
     }
+    violations
+}
 
+fn check_state_file_ownership(file_needle: &str, allowed_rel_paths: &[&str]) {
+    let violations = scan_prod_files(|rel, lits, _| {
+        !allowed_rel_paths.iter().any(|a| *a == rel) && lits.iter().any(|l| l.contains(file_needle))
+    });
     assert!(
         violations.is_empty(),
         "production files outside the owner reference `{file_needle}`: {violations:#?}"
+    );
+}
+
+fn check_ident_ownership(ident_needle: &str, allowed_rel_paths: &[&str]) {
+    let violations = scan_prod_files(|rel, _, idents| {
+        !allowed_rel_paths.iter().any(|a| *a == rel) && idents.iter().any(|id| id == ident_needle)
+    });
+    assert!(
+        violations.is_empty(),
+        "production files outside the owner reference `{ident_needle}`: {violations:#?}"
     );
 }
 
@@ -154,6 +170,63 @@ fn devices_json_has_one_owner() {
             "cli/src/state_files.rs",
             "cli/src/mount_cmd.rs",
             "cli/src/platform/mod.rs",
+        ],
+    );
+}
+
+#[test]
+fn devices_path_has_no_external_callers() {
+    check_ident_ownership(
+        "devices_path",
+        &[
+            "crates/filament-peerloop/src/recv/store.rs",
+            "cli/src/devices_store.rs",
+        ],
+    );
+}
+
+#[test]
+fn revoked_keys_json_has_one_owner() {
+    check_state_file_ownership(
+        "revoked-keys.json",
+        &[
+            "crates/filament-peerloop/src/recv/store.rs",
+            "cli/src/state_files.rs",
+        ],
+    );
+}
+
+#[test]
+fn armed_json_has_one_owner() {
+    check_state_file_ownership(
+        "armed.json",
+        &[
+            "crates/filament-peerloop/src/recv/store/invitations.rs",
+            "cli/src/mount_cmd.rs",
+            "cli/src/platform/control.rs",
+        ],
+    );
+}
+
+#[test]
+fn roster_json_has_one_owner() {
+    check_state_file_ownership(
+        "roster.json",
+        &[
+            "crates/filament-peerloop/src/recv/store.rs",
+            "crates/filament-peerloop/src/recv/roster.rs",
+            "cli/src/mount_cmd.rs",
+        ],
+    );
+}
+
+#[test]
+fn transfers_json_has_one_owner() {
+    check_state_file_ownership(
+        "transfers.json",
+        &[
+            "crates/filament-peerloop/src/recv/store.rs",
+            "cli/src/mount_cmd.rs",
         ],
     );
 }

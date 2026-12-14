@@ -352,10 +352,7 @@ impl RecvLoop<'_> {
         // someone else's device (or a plain pairing) an
         // introduction would add a device nobody here agreed to.
         let same_owner_hub = hub_record.as_deref().is_some_and(|h| {
-            let records: Vec<Value> = std::fs::read_to_string(ports.store.devices_path())
-                .ok()
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_default();
+            let records = ports.store.devices_records();
             crate::consent::intro_hub_is_same_owner(&records, h, ports.identity.owner_pub_for_resources())
         });
         let may_vouch = trusted
