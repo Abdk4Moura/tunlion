@@ -9190,6 +9190,8 @@ async fn a_command_link_does_not_keep_warm_hold_from_dialling_the_daemon() {
     let mut cli = relay_link("sid-cli", "mac", "user@mac", FakeQuic::flowing());
     cli.peer_daemon = false;
     conn.links.insert("sid-cli".into(), cli);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     conn.warm_hold_tick(true).await;
     assert!(
         conn.links.contains_key("sid-daemon") || conn.direct_pending.contains_key("sid-daemon"),
@@ -9201,6 +9203,8 @@ async fn a_command_link_does_not_keep_warm_hold_from_dialling_the_daemon() {
     conn.roster.insert("sid-daemon".into(), mac_entry("sid-daemon"));
     conn.roster.insert("sid-ghost".into(), mac_entry("sid-ghost"));
     conn.links.insert("sid-daemon".into(), mac_direct("sid-daemon", FlapQuic::healthy()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert!(conn.warm_hold_tick(true).await.is_empty());
     assert!(
         !conn.links.contains_key("sid-ghost") && !conn.direct_pending.contains_key("sid-ghost"),
@@ -10604,4 +10608,82 @@ async fn install_guard_discards_only_a_flowing_incumbent() {
             "candidate replaced a flowing Up incumbent"
         );
     }
+}
+
+/// Red-first: LAN discovery dedup (`has_lan_link_to`, `lan_duplicates_for`)
+/// and `direct_paths` must read ONLY the link verdict (`Up` only), never raw
+/// transport `is_alive()` / `!is_dead()`. A half-open LAN link whose transport
+/// is still `is_alive()` after peer restart must not block LAN redial once
+/// its heartbeat verdict leaves `Up`.
+#[tokio::test]
+async fn lan_dedup_and_paths_require_verdict_up() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let t = FlapQuic::healthy();
+    let pid = "lan-bravo-1";
+    let mut link = direct_link(pid, "bravo", "bravo", t.clone());
+    link.direct_route = filament_transport::lan::ROUTE_LAN.into();
+    link.lan_binding = Some(LanBinding {
+        name: "bravo".into(),
+        device: None,
+    });
+    link.identity_device_pub = Some([1u8; 32]);
+    link.identity_state = filament_cap::capability::IdentityState::Resolved;
+    link.identity_binding = BindingStrength::Proven;
+    conn.links.insert(pid.into(), link);
+
+    let no_revoked = std::collections::HashSet::new();
+    // While Dialing (not Up), even with t.is_alive() == true, dedup must be false.
+    assert!(
+        !conn.has_link_to_in("bravo", &[], &no_revoked),
+        "Dialing LAN link must not satisfy has_lan_link_to"
+    );
+
+    // Second Dialing fleet-admitted LAN link to the same device_pub: neither is Up.
+    let mut dup = direct_link("lan-bravo-2", "bravo", "bravo", FlapQuic::healthy());
+    dup.direct_route = filament_transport::lan::ROUTE_LAN.into();
+    dup.lan_binding = Some(LanBinding {
+        name: "bravo".into(),
+        device: None,
+    });
+    dup.identity_device_pub = Some([1u8; 32]);
+    dup.identity_state = filament_cap::capability::IdentityState::Resolved;
+    dup.identity_binding = BindingStrength::Proven;
+    conn.links.insert("lan-bravo-2".into(), dup);
+    conn.lan_dialed.insert(pid.into());
+    assert!(
+        crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &[1u8; 32]).is_empty(),
+        "Dialing LAN links must not be treated as live duplicates"
+    );
+    conn.links.remove("lan-bravo-2");
+
+    // Drive lan-bravo-1 to Up.
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(
+            conn.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ),
+        "premise: LAN link reached Up"
+    );
+    assert!(
+        conn.has_link_to_in("bravo", &[], &no_revoked),
+        "Up LAN link must satisfy has_lan_link_to"
+    );
+
+    // Peer restarts: acks stop while t.is_alive() stays true; age past Down (9s).
+    let tid = conn.links[pid].transport_id;
+    t.acks_on.store(false, Ordering::Release);
+    let now = filament_transport::clock::now_ms() + 10_000;
+    conn.heartbeat.observe(pid, tid, t.as_ref(), true, now);
+    assert_eq!(
+        conn.link_liveness(pid),
+        crate::link_manager::liveness::Liveness::Down,
+        "half-open LAN link must go Down within 9s bound"
+    );
+    assert!(t.is_alive(), "premise: transport still reports is_alive()");
+    assert!(
+        !conn.has_link_to_in("bravo", &[], &no_revoked),
+        "Down LAN link must not block LAN discovery dedup"
+    );
 }

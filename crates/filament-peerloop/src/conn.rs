@@ -2732,22 +2732,18 @@ impl Conn {
                 let links: Vec<WarmLinkView<'_>> = self
                     .links
                     .iter()
-                    .map(|(pid, l)| WarmLinkView {
-                        pid: pid.as_str(),
-                        petname: link_petname(l),
-                        name: &l.name,
-                        live: self.has_live_transport(pid)
-                            && !matches!(
-                                self.link_liveness(pid),
-                                crate::link_manager::liveness::Liveness::Suspect
-                                    | crate::link_manager::liveness::Liveness::Down
-                            ),
-                        held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid)
-                            && !matches!(
-                                self.link_liveness(pid),
-                                crate::link_manager::liveness::Liveness::Suspect
-                                    | crate::link_manager::liveness::Liveness::Down
-                            ),
+                    .map(|(pid, l)| {
+                        let up = matches!(
+                            self.link_liveness(pid),
+                            crate::link_manager::liveness::Liveness::Up { .. }
+                        );
+                        WarmLinkView {
+                            pid: pid.as_str(),
+                            petname: link_petname(l),
+                            name: &l.name,
+                            live: up,
+                            held: l.verified_name.is_some() && l.peer_daemon && up,
+                        }
                     })
                     .collect();
                 // Only sids presence still vouches for and the ladder has not
@@ -2775,7 +2771,10 @@ impl Conn {
                 WarmDecision::Skip { pid } => {
                     // A link still mid-attempt is not a result yet; one that
                     // carries traffic settles a started warm build as a success.
-                    if self.link_carries(&pid) {
+                    if matches!(
+                        self.link_liveness(&pid),
+                        crate::link_manager::liveness::Liveness::Up { .. }
+                    ) {
                         self.warm_hold.settle_pending(&peer, true);
                     }
                     // The live link's principal rides along, so a gate can see
@@ -2845,12 +2844,16 @@ impl Conn {
                     // The backoff is settled on what the link CARRIES: an
                     // attempt still in flight is only started, and the next
                     // look decides whether it came up.
-                    if self.link_carries(&pid) {
+                    let up = matches!(
+                        self.link_liveness(&pid),
+                        crate::link_manager::liveness::Liveness::Up { .. }
+                    );
+                    if up {
                         self.warm_hold.note_success(&peer);
                     } else {
                         self.warm_hold.note_started(&peer);
                     }
-                    if self.has_live_transport(&pid) {
+                    if up {
                         self.log.debug(&format!("warm-hold: established connection to '{peer}'"));
                         connected.push(peer);
                     } else {

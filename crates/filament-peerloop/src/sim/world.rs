@@ -87,6 +87,8 @@ pub struct SimOutcome {
     pub net_events: Vec<NetTraceEvent>,
     pub budget_violations: Vec<String>,
     pub cap_status_results: Vec<CapStatusResult>,
+    pub exec_results: Vec<CapStatusResult>,
+    pub list_warm_results: Vec<CapStatusResult>,
     pub telemetry: sim_rt::SimTelemetry,
     pub assertions: AssertionReport,
     pub state_edges: BTreeSet<StateEdge>,
@@ -131,6 +133,12 @@ pub struct SimConfig {
     /// files can run at once (`/tmp/sim-send-inbox-<tag>-<node>`). Empty is
     /// `/tmp/sim-send-inbox-<node>`.
     pub inbox_tag: String,
+    /// `exec` / warm-ping probes `(node, peer, at_ms)` routed via `warm_link_for`.
+    pub exec_queries: Vec<(String, String, u64)>,
+    /// `list-warm` status queries `(node, at_ms)` routed via `handle_list_warm`.
+    pub list_warm_queries: Vec<(String, u64)>,
+    /// Keep peer transports half-open (`is_alive() == true`) on peer restart.
+    pub half_open_on_restart: bool,
 }
 
 /// A one-shot dial of `target` starting at `at_ms` (see `sim::oneshot`).
@@ -793,10 +801,21 @@ impl RecvDaemon for SimDaemon {
             crate::l2::warm_send::handle_warm_send(conn, &self.liveness, req).await;
             return;
         }
+        #[cfg(unix)]
+        if matches!(req.kind, ReqKind::Ping { .. }) {
+            crate::daemon_ctl::handle_warm_ping(conn, &self.liveness, req).await;
+            return;
+        }
         self.inner.warm_req(conn, muxes, tx, req).await;
     }
 
     async fn list_warm(&mut self, req: Req, conn: &Conn) {
+        #[cfg(unix)]
+        {
+            crate::daemon_ctl::handle_list_warm(conn, req).await;
+            return;
+        }
+        #[cfg(not(unix))]
         self.inner.list_warm(req, conn).await;
     }
 
@@ -1187,13 +1206,14 @@ fn spawn_daemon(
     }
 }
 
-async fn send_cap_status(node_name: &str, ctl_slot: &Arc<Mutex<Option<mpsc::UnboundedSender<Req>>>>) -> Option<CapStatusResult> {
+async fn send_ctl_req(
+    node_name: &str,
+    ctl_slot: &Arc<Mutex<Option<mpsc::UnboundedSender<Req>>>>,
+    kind: ReqKind,
+) -> Option<CapStatusResult> {
     let tx = ctl_slot.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     let (client, server) = UnixStream::pair().ok()?;
-    let req = Req {
-        kind: ReqKind::CapStatus,
-        sock: server,
-    };
+    let req = Req { kind, sock: server };
     let start_ms = clock::now_ms();
     if tx.send(req).is_err() {
         return None;
@@ -1216,6 +1236,10 @@ async fn send_cap_status(node_name: &str, ctl_slot: &Arc<Mutex<Option<mpsc::Unbo
         latency_ms,
         response: val,
     })
+}
+
+async fn send_cap_status(node_name: &str, ctl_slot: &Arc<Mutex<Option<mpsc::UnboundedSender<Req>>>>) -> Option<CapStatusResult> {
+    send_ctl_req(node_name, ctl_slot, ReqKind::CapStatus).await
 }
 
 fn fnv1a64(events: &[SimTraceEntry], net_events: &[crate::sim::net::NetTraceEvent]) -> u64 {
@@ -1254,6 +1278,8 @@ struct WorldTracker {
     bh_healed_nodes: BTreeSet<String>,
     restarted_nodes: BTreeSet<String>,
     cap_status_results: Vec<CapStatusResult>,
+    exec_results: Vec<CapStatusResult>,
+    list_warm_results: Vec<CapStatusResult>,
     next_pid: u32,
 }
 
@@ -1481,6 +1507,9 @@ impl SimWorld {
             sim_rt::set_sim_inline_stall_ms(0);
 
             let net = SimNetwork::with_options(config.seed, config.mutant.clone(), config.reach);
+            if config.half_open_on_restart {
+                net.set_half_open_on_restart(true);
+            }
             let node_state = NodeState {
                 sends: !config.sends.is_empty(),
                 identity_proofs: config.identity_proofs,
@@ -1647,6 +1676,8 @@ impl SimWorld {
                 KillNode(String),
                 RestartNode(String),
                 QueryCapStatus(String),
+                QueryExec(String, String),
+                QueryListWarm(String),
                 InjectInlineStall(u64),
                 OneShotDial(String),
                 Send(SimSend),
@@ -1662,6 +1693,12 @@ impl SimWorld {
             }
             for (name, at_ms) in &config.cap_status_queries {
                 timeline.push((*at_ms, Action::QueryCapStatus(name.clone())));
+            }
+            for (name, peer, at_ms) in &config.exec_queries {
+                timeline.push((*at_ms, Action::QueryExec(name.clone(), peer.clone())));
+            }
+            for (name, at_ms) in &config.list_warm_queries {
+                timeline.push((*at_ms, Action::QueryListWarm(name.clone())));
             }
             if let Some((at_ms, stall_ms)) = config.inline_stall_injection {
                 timeline.push((at_ms, Action::InjectInlineStall(stall_ms)));
@@ -1710,6 +1747,30 @@ impl SimWorld {
                             at_ms,
                         )
                         .await;
+                        cursor_ms = clock::now_ms();
+                    }
+                    Action::QueryExec(name, peer) => {
+                        let slot = {
+                            let r = running.lock().unwrap_or_else(|e| e.into_inner());
+                            r.iter().find(|n| n.spec.name == name).map(|n| n.ctl_slot.clone())
+                        };
+                        if let Some(slot) = slot {
+                            if let Some(res) = send_ctl_req(&name, &slot, ReqKind::Ping { peer }).await {
+                                tracker.lock().unwrap_or_else(|e| e.into_inner()).exec_results.push(res);
+                            }
+                        }
+                        cursor_ms = clock::now_ms();
+                    }
+                    Action::QueryListWarm(name) => {
+                        let slot = {
+                            let r = running.lock().unwrap_or_else(|e| e.into_inner());
+                            r.iter().find(|n| n.spec.name == name).map(|n| n.ctl_slot.clone())
+                        };
+                        if let Some(slot) = slot {
+                            if let Some(res) = send_ctl_req(&name, &slot, ReqKind::ListWarm).await {
+                                tracker.lock().unwrap_or_else(|e| e.into_inner()).list_warm_results.push(res);
+                            }
+                        }
                         cursor_ms = clock::now_ms();
                     }
                     Action::InjectInlineStall(stall_ms) => {
@@ -1848,6 +1909,8 @@ impl SimWorld {
                 net_events,
                 budget_violations,
                 cap_status_results: final_tracker.cap_status_results,
+                exec_results: final_tracker.exec_results,
+                list_warm_results: final_tracker.list_warm_results,
                 telemetry,
                 assertions,
                 state_edges,
