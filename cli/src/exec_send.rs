@@ -143,9 +143,6 @@ async fn hang_up_remote(
     sig: Option<TreeSignal>,
     why: &str,
 ) {
-    if t.is_dead() {
-        return;
-    }
     if let Some(sig) = sig {
         let _ = t
             .send_control(&json!({ "type": "exec-signal", "sid": sid, "signal": sig.wire() }))

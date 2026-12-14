@@ -103,6 +103,12 @@ const CONSUMERS: &[Consumer<'_>] = &[
         fn_name: "on_known_peer_left",
         forbid_established_at: true,
     },
+    // CLI send loop (link choice, reuse, and down-window tracking)
+    Consumer {
+        file: "cli/src/send_cmd.rs",
+        fn_name: "send_cmd",
+        forbid_established_at: true,
+    },
 ];
 
 fn fn_body(tokens: TokenStream, target: &str) -> Option<TokenStream> {

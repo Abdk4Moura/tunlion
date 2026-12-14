@@ -9,7 +9,7 @@ type Generation = (u64, Option<SourceId>);
 /// A recovery request is scoped to the transport generation that lost ACKs.
 /// Check it again before starting delayed work, including any fallback.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct RedialIntent {
+pub struct RedialIntent {
     pid: String,
     generation: Generation,
 }

@@ -1380,29 +1380,38 @@ pub(crate) async fn send_cmd(
         // that comes back restarts the clock only once it stays up
         // (LINK_UP_CONFIRM), and a receiver that keepalives but has been silent
         // for the whole window counts as down.
+        conn.observe_heartbeats();
         let down_window = crate::send_liveness::link_down_window(
             conn.rejoin.rejoin_window,
             conn.rejoin.waiting_rejoin.is_some(),
             conn.rejoin.away.as_ref().is_some_and(|(_, until)| *until > Instant::now()),
         );
-        let (transport_down, silent) = match conn.active.as_ref().and_then(|p| conn.transport_of(p)) {
-            Some(t) => {
-                let heard = t.heard_ms();
-                (
-                    !t.is_alive()
-                        || t.is_dead()
-                        || heard == Some(u64::MAX)
-                        || heard.is_some_and(|ms| ms > conn.rejoin.rejoin_window.as_millis() as u64),
-                    match (t.keepalive_silence_ms(), heard) {
-                        (Some(ms), _) => Some(Duration::from_millis(ms)),
-                        // Tracks nothing itself: what this loop heard on it.
-                        (None, None) => Some(link_heard.silence(
-                            crate::send_liveness::link_identity(&t),
-                            Instant::now(),
-                        )),
-                        (None, Some(_)) => None,
-                    },
-                )
+        let (transport_down, silent) = match conn.active.as_deref() {
+            Some(p) => {
+                let up = matches!(
+                    conn.link_liveness(p),
+                    filament_peerloop::link_manager::liveness::Liveness::Up { .. }
+                );
+                match conn.transport_of(p) {
+                    Some(t) => {
+                        let heard = t.heard_ms();
+                        (
+                            !up
+                                || heard == Some(u64::MAX)
+                                || heard.is_some_and(|ms| ms > conn.rejoin.rejoin_window.as_millis() as u64),
+                            match (t.keepalive_silence_ms(), heard) {
+                                (Some(ms), _) => Some(Duration::from_millis(ms)),
+                                // Tracks nothing itself: what this loop heard on it.
+                                (None, None) => Some(link_heard.silence(
+                                    crate::send_liveness::link_identity(&t),
+                                    Instant::now(),
+                                )),
+                                (None, Some(_)) => None,
+                            },
+                        )
+                    }
+                    None => (!up, None),
+                }
             }
             None => (established, None),
         };
@@ -2157,11 +2166,10 @@ pub(crate) async fn send_cmd(
                         }
                         // Liveness-aware: skip only if a healthy link already exists.
                         // If the link is dead or absent, re-establish (reconnect-after-loss).
-                        let link_alive = conn
-                            .link(&pid)
-                            .and_then(|l| l.transport.as_ref())
-                            .map(|t| !t.is_dead())
-                            .unwrap_or(false);
+                        let link_alive = matches!(
+                            conn.link_liveness(&pid),
+                            filament_peerloop::link_manager::liveness::Liveness::Up { .. }
+                        );
                         if link_alive {
                             if !saw_known_peer.contains(n) {
                                 saw_known_peer.insert(n.clone());
@@ -2520,10 +2528,12 @@ pub(crate) async fn send_cmd(
                 // can rebuild (a LAN pid is not on the server), until the down
                 // clock ended the send with its receiver online and linked
                 // (chaos corpus send-lan-link-lost-during-server-outage, 12/12).
-                let active_lost = conn
-                    .active
-                    .as_ref()
-                    .is_none_or(|a| !conn.transport_of(a).is_some_and(|t| t.is_alive() && !t.is_dead()));
+                let active_lost = conn.active.as_ref().is_none_or(|a| {
+                    !matches!(
+                        conn.link_liveness(a),
+                        filament_peerloop::link_manager::liveness::Liveness::Up { .. }
+                    )
+                });
                 if !conn.is_active(&pid) && (!established || warm_fell_back || active_lost) && !use_code && !fleet_target {
                     // A pair-proof link matches on `expected_secret`; a LAN link
                     // matches on its exact authenticated DEVICE reservation while

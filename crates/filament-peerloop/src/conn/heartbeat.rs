@@ -7,7 +7,7 @@ impl Conn {
     /// Gather a generation-consistent snapshot. The registry owns the
     /// deadlines and returns any edges to the caller; this observer never
     /// replaces or tears down a primary transport.
-    pub(crate) fn observe_heartbeats(&mut self) -> Vec<RedialIntent> {
+    pub fn observe_heartbeats(&mut self) -> Vec<RedialIntent> {
         let links = &self.links;
         self.heartbeat
             .retain(|pid, _| links.get(pid).is_some_and(|l| l.transport.is_some()));
@@ -106,7 +106,7 @@ impl Conn {
         }
     }
 
-    pub(crate) fn link_liveness(&self, pid: &str) -> Liveness {
+    pub fn link_liveness(&self, pid: &str) -> Liveness {
         let Some(link) = self.links.get(pid) else {
             return Liveness::Down;
         };
