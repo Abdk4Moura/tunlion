@@ -374,15 +374,13 @@ async fn verify_fleet_identity_inner(
     let hello = crate::fleet::make_hello(&cb, &crate::display_name())?;
     t.send_control(&hello).await?;
     let source = t.source_id();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if t.is_dead() {
             bail!("link closed before '{expected}' presented a certificate");
         }
-        let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Err(_) => bail!("'{expected}' never presented a certificate"),
-            Ok(None) => bail!("link closed before '{expected}' presented a certificate"),
-            Ok(Some(ev)) => ev,
+        let ev = match rx.recv().await {
+            None => bail!("link closed before '{expected}' presented a certificate"),
+            Some(ev) => ev,
         };
         let v = match control_for_link(&ev, link, source) {
             Some(v) => v,

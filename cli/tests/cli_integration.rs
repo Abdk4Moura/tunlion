@@ -31,6 +31,8 @@ mod man_install_tests;
 mod man_tests;
 #[path = "cli_integration/proxy_http_pac_tests.rs"]
 mod proxy_http_pac_tests;
+#[path = "cli_integration/real_device_fixtures.rs"]
+mod real_device_fixtures;
 #[path = "cli_integration/requests_json_tests.rs"]
 mod requests_json_tests;
 #[path = "cli_integration/set_contract.rs"]

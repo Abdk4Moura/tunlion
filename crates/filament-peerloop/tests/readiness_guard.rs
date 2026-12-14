@@ -17,7 +17,8 @@ fn readiness_guard() {
     );
     let l2 = std::fs::read_to_string(root.join("cli/src/l2.rs")).expect("read l2.rs");
     assert!(
-        !l2.contains("let tick = (deadline - now).min(Duration::from_millis(250));"),
-        "cli/src/l2.rs must await the proof event directly instead of a 250ms poll loop"
+        !l2.contains("let tick = (deadline - now).min(Duration::from_millis(250));")
+            && !l2.contains("never presented a certificate"),
+        "cli/src/l2.rs must bound by link death/close, not a fixed 10s deadline"
     );
 }
