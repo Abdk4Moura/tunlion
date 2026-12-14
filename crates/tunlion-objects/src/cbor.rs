@@ -220,7 +220,7 @@ mod tests {
         ] {
             assert_eq!(decode(bad), Err(Refusal::Malformed), "{bad:02x?}");
         }
-        let deep: Vec<u8> = std::iter::repeat(0x81).take(64).chain([0x00]).collect();
+        let deep: Vec<u8> = std::iter::repeat_n(0x81, 64).chain([0x00]).collect();
         assert_eq!(decode(&deep), Err(Refusal::Malformed));
     }
 }

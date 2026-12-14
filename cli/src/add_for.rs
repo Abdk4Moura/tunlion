@@ -975,17 +975,17 @@ mod reuse_tests {
         let mut seed = [0u8; 32];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed).unwrap();
         let owner = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
-        Invitation::mint(
-            &owner,
-            seed,
-            vec!["transfer".to_string()],
-            1_800_000_000,
-            3600,
+        Invitation::mint(filament_cap::ephemeral::MintParams {
+            owner_uk: &owner,
+            enroll_private_key: seed,
+            caps: vec!["transfer".to_string()],
+            expires: 1_800_000_000,
+            max_offline: 3600,
             reuse,
-            true,
-            "owner".into(),
-            Vec::new(),
-        )
+            ephemeral: true,
+            owner_name: "owner".into(),
+            routes: Vec::new(),
+        })
         .unwrap()
     }
 

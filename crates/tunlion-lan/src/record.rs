@@ -263,6 +263,6 @@ impl RouteOwner for NoOverlay {
 pub fn not_circular(peer: &str, cands: Vec<SocketAddr>, owner: &dyn RouteOwner) -> Vec<SocketAddr> {
     cands
         .into_iter()
-        .filter(|c| owner.carried_by(c.ip()).map_or(true, |p| !p.eq_ignore_ascii_case(peer)))
+        .filter(|c| owner.carried_by(c.ip()).is_none_or(|p| !p.eq_ignore_ascii_case(peer)))
         .collect()
 }

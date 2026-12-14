@@ -829,17 +829,17 @@ mod tests {
         let owner_store = DeviceStore::open(&owner_root);
         let owner = UserKey::generate(&owner_store.keystore()).unwrap();
         let now = now_secs();
-        let invitation = Invitation::mint(
-            owner.keypair(),
-            [9u8; 32],
-            caps.iter().map(|c| c.to_string()).collect(),
-            now + 3600,
-            600,
-            filament_cap::ephemeral::Reuse::Once,
-            false,
-            "alice".into(),
-            Vec::new(),
-        )
+        let invitation = Invitation::mint(filament_cap::ephemeral::MintParams {
+            owner_uk: owner.keypair(),
+            enroll_private_key: [9u8; 32],
+            caps: caps.iter().map(|c| c.to_string()).collect(),
+            expires: now + 3600,
+            max_offline: 600,
+            reuse: filament_cap::ephemeral::Reuse::Once,
+            ephemeral: false,
+            owner_name: "alice".into(),
+            routes: Vec::new(),
+        })
         .unwrap();
         let (joiner_dir, joiner_pub) = joiner_root(&format!("{label}-joiner"));
         let mut owner_device_pub = [0u8; 32];
@@ -898,17 +898,17 @@ mod tests {
         let owner_store = DeviceStore::open(&owner_root);
         let owner = UserKey::generate(&owner_store.keystore()).unwrap();
         let now = now_secs();
-        let invitation = Invitation::mint(
-            owner.keypair(),
-            [4u8; 32],
-            vec!["transfer".into(), "route".into()],
-            now + 3600,
-            600,
-            filament_cap::ephemeral::Reuse::Once,
-            false,
-            "alice".into(),
-            vec!["10.2.0.0/16".into()],
-        )
+        let invitation = Invitation::mint(filament_cap::ephemeral::MintParams {
+            owner_uk: owner.keypair(),
+            enroll_private_key: [4u8; 32],
+            caps: vec!["transfer".into(), "route".into()],
+            expires: now + 3600,
+            max_offline: 600,
+            reuse: filament_cap::ephemeral::Reuse::Once,
+            ephemeral: false,
+            owner_name: "alice".into(),
+            routes: vec!["10.2.0.0/16".into()],
+        })
         .unwrap();
         let (root, joiner_pub) = joiner_root("route-joiner");
         let local_cert = DeviceCert::certify(&owner, joiner_pub, now, 3600).unwrap();
@@ -1120,17 +1120,17 @@ mod tests {
         let device_pub: [u8; 32] = device_kp.public_key().as_ref().try_into().unwrap();
 
         let now = now_secs();
-        let inv = Invitation::mint(
-            owner.keypair(),
-            enroll_seed,
-            vec!["transfer".into()],
-            now + 3600,
-            600,
-            filament_cap::ephemeral::Reuse::Once,
-            false,
-            "cut-peer".into(),
-            Vec::new(),
-        )
+        let inv = Invitation::mint(filament_cap::ephemeral::MintParams {
+            owner_uk: owner.keypair(),
+            enroll_private_key: enroll_seed,
+            caps: vec!["transfer".into()],
+            expires: now + 3600,
+            max_offline: 600,
+            reuse: filament_cap::ephemeral::Reuse::Once,
+            ephemeral: false,
+            owner_name: "cut-peer".into(),
+            routes: Vec::new(),
+        })
         .unwrap();
 
         let svc = EnrollmentService::new(

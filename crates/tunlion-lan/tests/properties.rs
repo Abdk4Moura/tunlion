@@ -185,17 +185,17 @@ fn replies_are_bounded() {
     let mut rng = Rng(5);
     let q = wire::query([3; 12]).encode();
     let src: SocketAddr = "10.8.0.2:47820".parse().unwrap();
-    let r = sent(&e.on_datagram(1000, 1_800_000_000, Channel::Beacon, src, &q, true, &mut |b| rng.fill(b)));
+    let r = sent(&e.on_datagram(tunlion_lan::engine::Clock { now_ms: 1000, unix: 1_800_000_000 }, Channel::Beacon, src, &q, true, &mut |b| rng.fill(b)));
     assert_eq!(r.len(), 1);
     assert!(r[0].2.len() <= q.len());
     assert_eq!(r[0].1, src);
-    assert!(sent(&e.on_datagram(1500, 1_800_000_000, Channel::Beacon, src, &q, true, &mut |b| rng.fill(b))).is_empty());
+    assert!(sent(&e.on_datagram(tunlion_lan::engine::Clock { now_ms: 1500, unix: 1_800_000_000 }, Channel::Beacon, src, &q, true, &mut |b| rng.fill(b))).is_empty());
     let other: SocketAddr = "10.8.0.3:47820".parse().unwrap();
-    assert!(sent(&e.on_datagram(1500, 1_800_000_000, Channel::Beacon, other, &q, false, &mut |b| rng.fill(b))).is_empty());
+    assert!(sent(&e.on_datagram(tunlion_lan::engine::Clock { now_ms: 1500, unix: 1_800_000_000 }, Channel::Beacon, other, &q, false, &mut |b| rng.fill(b))).is_empty());
     let mut replies = 0;
     for i in 0..500u32 {
         let s = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)), DISCOVERY_PORT);
-        replies += sent(&e.on_datagram(5000, 1_800_000_000, Channel::Beacon, s, &q, true, &mut |b| rng.fill(b))).len();
+        replies += sent(&e.on_datagram(tunlion_lan::engine::Clock { now_ms: 5000, unix: 1_800_000_000 }, Channel::Beacon, s, &q, true, &mut |b| rng.fill(b))).len();
     }
     assert!(replies <= 50, "{replies} replies in one second");
 }
@@ -210,12 +210,12 @@ fn recognizes_known_ignores_self_and_dedupes() {
     let unix = 1_800_000_000;
     let src: SocketAddr = "192.168.1.9:47820".parse().unwrap();
     let own = wire::presence(&me, unix, [4; 12], 47821).encode();
-    assert!(e.on_datagram(0, unix, Channel::Beacon, src, &own, true, &mut |b| rng.fill(b)).is_empty());
+    assert!(e.on_datagram(tunlion_lan::engine::Clock { now_ms: 0, unix }, Channel::Beacon, src, &own, true, &mut |b| rng.fill(b)).is_empty());
     let theirs = wire::presence(&laptop, unix, [5; 12], 50000).encode();
-    let a = e.on_datagram(0, unix, Channel::Beacon, src, &theirs, true, &mut |b| rng.fill(b));
+    let a = e.on_datagram(tunlion_lan::engine::Clock { now_ms: 0, unix }, Channel::Beacon, src, &theirs, true, &mut |b| rng.fill(b));
     assert_eq!(a, vec![Action::Found { peer: "laptop".into(), addr: "192.168.1.9:50000".parse().unwrap(), how: tunlion_lan::engine::How::Beacon }]);
     let again = wire::presence(&laptop, unix, [6; 12], 50000).encode();
-    assert!(e.on_datagram(100, unix, Channel::Beacon, src, &again, true, &mut |b| rng.fill(b)).is_empty());
+    assert!(e.on_datagram(tunlion_lan::engine::Clock { now_ms: 100, unix }, Channel::Beacon, src, &again, true, &mut |b| rng.fill(b)).is_empty());
 }
 
 #[test]

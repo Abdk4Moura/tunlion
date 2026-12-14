@@ -80,3 +80,79 @@ fn stdout_reoffer_finds_its_open_stream() {
     assert!(stdout_streams_of_transfer(open(), "sid-a", "t3", Some("laptop")).is_empty());
     assert_eq!(stdout_streams_of_transfer(open(), "sid-b", "t2", None), vec![b.clone()]);
 }
+
+/// End state of a mid-transfer relay-to-direct upgrade: the receiver's
+/// lingering relay stream holds a partial; the sender's re-offer lands on
+/// the direct link. Before the direct identity proves, the moved-link
+/// decision refuses (the v1 lost-data bug: sender streams into an
+/// unregistered sid and the file ends torn); once proven, the resume is
+/// accepted at the receiver's .part offset and the completed file hashes
+/// to the sender's offered digest.
+#[tokio::test]
+async fn a_proven_moved_link_resume_completes_with_matching_sha256() {
+    use sha2::{Digest, Sha256};
+    let held = |pid, id, dev| [(pid, id, dev)].into_iter();
+    assert!(
+        !transfer_moved_link(held("daemon", "t1", Some("boxa")), "cli", "t1", None),
+        "pre-proof re-offer accepted as moved (v1 lost-data shape)"
+    );
+    assert!(
+        transfer_moved_link(held("daemon", "t1", Some("boxa")), "cli", "t1", Some("boxa")),
+        "post-proof re-offer refused as moved"
+    );
+
+    let content: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let sha = hex::encode(Sha256::digest(&content));
+    let split = 40_000u64;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let part_path = std::env::temp_dir().join(format!(
+        "moved-resume-{}-{}.part",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::write(&part_path, &content[..split as usize]).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&part_path)
+        .unwrap();
+    let inc = crate::recv::IncomingFile {
+        id: "t1".into(),
+        name: "big.bin".into(),
+        size: content.len() as u64,
+        received: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(split)),
+        ranges: std::sync::Arc::new(std::sync::Mutex::new(vec![(0, split)])),
+        file: std::sync::Arc::new(file),
+        part_path: part_path.clone(),
+        full: Some(sha.clone()),
+        inflight: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
+        end_seen: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        completion: std::sync::Arc::new(crate::recv::CompletionGate::default()),
+        ack_sid: 0,
+        last_tick: 0,
+        bar: Box::new(crate::present::NoBar),
+        write_err: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        stdout: None,
+        sender: None,
+        accepted_on: None,
+    };
+    // The remainder lands on the direct link at the receiver offset.
+    filament_transfer::pwrite_at(&inc.file, &content[split as usize..], split).unwrap();
+    {
+        let mut ranges = inc.ranges.lock().unwrap();
+        filament_transfer::record_range(&mut ranges, split, content.len() - split as usize);
+    }
+    inc.received.store(content.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    inc.end_seen.store(true, std::sync::atomic::Ordering::Relaxed);
+    let result = crate::recv::verify_incoming(&inc).await;
+    assert!(
+        matches!(result, filament_proto::VerifyResult::Match),
+        "moved-link resumed file did not verify: {result:?}"
+    );
+    let on_disk = std::fs::read(&part_path).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(&on_disk)), sha);
+    let _ = std::fs::remove_file(&part_path);
+}

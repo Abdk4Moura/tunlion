@@ -31,17 +31,17 @@ fn unique(label: &str) -> String {
 }
 
 fn invitation(owner: &Ed25519KeyPair, seed: [u8; 32], expires: u64, reuse: Reuse) -> Invitation {
-    Invitation::mint(
-        owner,
-        seed,
-        vec!["transfer".into(), "shell".into()],
+    Invitation::mint(filament_cap::ephemeral::MintParams {
+        owner_uk: owner,
+        enroll_private_key: seed,
+        caps: vec!["transfer".into(), "shell".into()],
         expires,
-        7 * 24 * 3600,
+        max_offline: 7 * 24 * 3600,
         reuse,
-        false,
-        "alice".into(),
-        Vec::new(),
-    )
+        ephemeral: false,
+        owner_name: "alice".into(),
+        routes: Vec::new(),
+    })
     .unwrap()
 }
 
@@ -161,17 +161,17 @@ fn compact_enrollment_is_bound_to_nonce_verifier_and_device() {
 fn invitation_fields_survive_token_and_payload() {
     let owner = keypair();
     for reuse in [Reuse::Once, Reuse::N(3), Reuse::Reusable] {
-        let inv = Invitation::mint(
-            &owner,
-            random32(),
-            vec!["route".into(), "transfer".into()],
-            far_future(),
-            3600,
-            reuse.clone(),
-            true,
-            "bob".into(),
-            vec!["fd00:1::/64".into(), "10.1.0.0/16".into()],
-        )
+        let inv = Invitation::mint(filament_cap::ephemeral::MintParams {
+            owner_uk: &owner,
+            enroll_private_key: random32(),
+            caps: vec!["route".into(), "transfer".into()],
+            expires: far_future(),
+            max_offline: 3600,
+            reuse: reuse.clone(),
+            ephemeral: true,
+            owner_name: "bob".into(),
+            routes: vec!["fd00:1::/64".into(), "10.1.0.0/16".into()],
+        })
         .unwrap();
         for back in [
             Invitation::from_token(&inv.to_token()).unwrap(),

@@ -89,6 +89,8 @@ async fn driver_pre_cancel_is_local_and_returns_after_cleanup() {
 
 fn empty_recv_state() -> RecvState {
     RecvState {
+        unknown_sid_last_close: HashMap::new(),
+        verdict_bad: Default::default(),
         by_sid: HashMap::new(),
         completing: HashMap::new(),
         verify_fails: HashMap::new(),

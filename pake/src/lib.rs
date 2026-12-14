@@ -7,3 +7,6 @@
 // (crates/filament-pair/vectors/pair_session_v1.json), checked by the crate's
 // tests and by the browser test against this module.
 pub use filament_pair::*;
+
+#[cfg(target_arch = "wasm32")]
+mod link_liveness;

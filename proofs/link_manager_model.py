@@ -541,7 +541,10 @@ def liveness_step(previous, now, sent, identity, open_path, supported, ack,
         state = "up"
     if mutant == "idle-down" and phase == "up":
         state = "down"
-    redial = phase == "up" and state in ("suspect", "down") and mutant != "no-redial"
+    redial = (
+        (phase == "up" and state in ("suspect", "down"))
+        or (phase == "suspect" and state == "down")
+    ) and mutant != "no-redial"
     return (state, last, rtt), redial, False
 
 
@@ -581,7 +584,9 @@ def check_liveness(mutant=None):
                         assert last == before[1], ("L3 ignore invalid ACK", context)
                     if crash is not None and now - crash >= DOWN_AT and ever_up:
                         assert phase == "down", ("L4 dead stays down", context)
-                    if before[0] == "up" and phase in ("suspect", "down"):
+                    if (before[0] == "up" and phase in ("suspect", "down")) or (
+                        before[0] == "suspect" and phase == "down"
+                    ):
                         assert redial, ("L5 no redial delay", context)
                     else:
                         assert not redial, ("L5 no duplicate redial", context)
@@ -647,8 +652,13 @@ def check_structure():
     if "peer_daemon: l.peer_daemon" not in conn_src:
         raise SystemExit("S3: the resolver does not observe Link::peer_daemon")
     # S5: the flap rule and the warm-hold hold are applied where they must be.
+    # unlink split (structural P1): `unlink` is now a thin wrapper and the
+    # recording lives in `unlink_inner`, the single body every removal
+    # funnels through. Same invariant, new locus.
     unlink = re.search(r"fn unlink\(.*?\n    }\n", conn_src, re.S)
-    if not unlink or "self.note_direct_link_end(pid)" not in unlink.group(0):
+    unlink_inner = re.search(r"fn unlink_inner\(.*?\n    }\n", conn_src, re.S)
+    unlink_bodies = "".join(m.group(0) for m in (unlink, unlink_inner) if m)
+    if not unlink_bodies or "self.note_direct_link_end(pid)" not in unlink_bodies:
         raise SystemExit("S5: unlink no longer records how a direct path ended")
     if "held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid)" not in conn_src:
         raise SystemExit("S5: warm-hold's held no longer requires verified + daemon + carrying")

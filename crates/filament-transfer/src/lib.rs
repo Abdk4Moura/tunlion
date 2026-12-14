@@ -192,7 +192,7 @@ pub fn record_range(ranges: &mut Vec<(u64, u64)>, pos: u64, len: usize) -> (u64,
             hi = mid;
         }
     }
-    let mut idx = lo;
+    let idx = lo;
     let mut new_s = pos;
     let mut new_e = end;
     let mut removed_total: u64 = 0;

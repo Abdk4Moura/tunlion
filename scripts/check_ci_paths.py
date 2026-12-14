@@ -280,8 +280,12 @@ def self_test() -> int:
     expect(run(["cli/src/main.rs", ".github/workflows/test.yml"]) == every, "a workflow change runs every shard")
     expect(run(["crates/no-such-crate/src/lib.rs"]) == every, "a path under an unknown crate runs every shard")
     expect(run(["crates/filament-pair/src/lib.rs"]) == every, "a crate every shard depends on runs every shard")
-    expect(run(["cli/src/main.rs"]) == {"peerloop": False, "crates_rest": False, "windows_crates": False},
-           "a CLI-only change skips the crate shards")
+    # The lifecycle guard test in peerloop (drop_link_stays_inside_the_link_
+    # manager) source-scans cli/src, so CLI files are peerloop inputs; the
+    # rest shard reaches them through its peerloop dependency. A CLI-only
+    # change therefore runs every shard - the shards that cover it.
+    expect(run(["cli/src/main.rs"]) == every,
+           "a CLI-only change runs every shard (peerloop guard scans cli/src)")
     expect(run(["cli/src/cli_def.rs"])["peerloop"] is True,
            "peerloop's include_str! of cli/src/cli_def.rs makes that file a peerloop input")
     expect(run(["crates/tunlion-core/src/lib.rs"]) == {"peerloop": False, "crates_rest": True, "windows_crates": False},

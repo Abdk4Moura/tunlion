@@ -371,7 +371,7 @@ pub(crate) fn agreement_veto(
     peer: &[u8; 32],
     verb: Option<tunlion_access::Verb>,
 ) -> Option<tunlion_access::Reason> {
-    agreement_veto_or_busy(host, access, peer, verb).unwrap_or(Some(tunlion_access::Reason::NoChain))
+    agreement_veto_inner(host, access, peer, verb, true).unwrap_or(Some(tunlion_access::Reason::NoChain))
 }
 
 /// [`agreement_veto`], with a store not free within `DECISION_WAIT` told apart
@@ -381,6 +381,16 @@ pub(crate) fn agreement_veto_or_busy(
     access: &crate::access_store::SharedAccessStore,
     peer: &[u8; 32],
     verb: Option<tunlion_access::Verb>,
+) -> Result<Option<tunlion_access::Reason>, crate::access_gate::StoreBusy> {
+    agreement_veto_inner(host, access, peer, verb, false)
+}
+
+fn agreement_veto_inner(
+    host: &dyn HostServices,
+    access: &crate::access_store::SharedAccessStore,
+    peer: &[u8; 32],
+    verb: Option<tunlion_access::Verb>,
+    admission: bool,
 ) -> Result<Option<tunlion_access::Reason>, crate::access_gate::StoreBusy> {
     use crate::access_gate::{decide_in, use_ask};
     use crate::access_store::PersistentAccessStore;
@@ -401,6 +411,26 @@ pub(crate) fn agreement_veto_or_busy(
     }
     let Some(me) = host.device_pubkey_bytes() else { return Ok(Some(Reason::NoChain)) };
     let now = host.now_secs();
+    // Snapshot first, as in decide_or_busy: no lock on the decision path,
+    // except an admission while a writer holds the lock (see decide_or_busy).
+    let snap = if admission && !access.lock_free(&dir) {
+        None
+    } else {
+        access.decision_snapshot(&dir)
+    };
+    if let Some(snap) = snap {
+        let ask = use_ask(verb.unwrap_or(Verb::Files));
+        let reason = decide_in(&snap.store, &snap.local, &me, peer, &ask, now).reason;
+        if matches!(reason, Reason::Freeze | Reason::FailClosed) {
+            return Ok(Some(reason));
+        }
+        if let Some(verb) = verb {
+            if decide_in(&snap.store, &snap.local, &me, &me, &use_ask(verb), now).reason == Reason::Never {
+                return Ok(Some(Reason::Never));
+            }
+        }
+        return Ok(None);
+    }
     match access.with_store_within(&dir, crate::access_store::DECISION_WAIT, |ps| {
             // A freeze or removal of either side is the engine's first answer
             // to any ask between them.

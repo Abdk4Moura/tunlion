@@ -521,8 +521,18 @@ export class PeerLink {
     // Capture every ICE-level transition with the new state (the brief's #1).
     this.pc.oniceconnectionstatechange = () =>
       linkdiag.record('ice', { state: this.pc.iceConnectionState }, this._diagMeta())
-    this.pc.onicegatheringstatechange = () =>
+    this.pc.onicegatheringstatechange = () => {
       linkdiag.record('gather', { state: this.pc.iceGatheringState }, this._diagMeta())
+      // Feed the verdict the same gathering evidence the native registry
+      // gets: hold at Dialing through a restart instead of letting ack-age
+      // deadlines retire a transport that is still being rebuilt. Guarded
+      // so an older wasm without the binding degrades to prior behavior.
+      if (this.pc.iceGatheringState === 'gathering') {
+        this._heartbeatState?.transportRestarting?.()
+      } else if (this.pc.iceGatheringState === 'complete') {
+        this._heartbeatState?.transportReady?.(BigInt(Math.floor(performance.now())))
+      }
+    }
     this.pc.onsignalingstatechange = () =>
       linkdiag.record('signaling', { state: this.pc.signalingState }, this._diagMeta())
     this.pc.onicecandidate = (e) => {
@@ -812,7 +822,7 @@ export class PeerLink {
             offerer: !this.polite, // the impolite side created the channel
             fps,
             send: (bytes) => channel.send(bytes),
-            onKeyed: (keys) => this._onKeyed(channel, keys),
+            onKeyed: (keys) => this._onKeyed(channel, keys, api.LinkHeartbeat),
             onRefused: (line) => this._refuseLink(line),
           })
           this._kex.start()
@@ -829,22 +839,56 @@ export class PeerLink {
     )
   }
 
-  _onKeyed(channel, keys) {
+  _onKeyed(channel, keys, LinkHeartbeat) {
     if (this._closed || channel !== this._raw) return
     if (this._keys) return this._refuseLink('the other device opened a second data channel on a connection that already has one')
     clearTimeout(this._kexDeadline)
     this._keys = keys
     this.channel = channel
-    if (typeof keys.sealHeartbeat === 'function' && typeof keys.openHeartbeat === 'function') {
-      this._heartbeat = new HeartbeatLane(keys, (nonce, receivedMs) => this.onHeartbeatAck?.(nonce, receivedMs), (frame) => this._sendHeartbeat(frame))
+    if (LinkHeartbeat && typeof keys.sealHeartbeat === 'function' && typeof keys.openHeartbeat === 'function') {
+      const state = new LinkHeartbeat(BigInt(Math.floor(performance.now())))
+      this._heartbeat = new HeartbeatLane(keys, (nonce, receivedMs) => {
+        state.acknowledge(nonce, BigInt(Math.floor(receivedMs)), BigInt(Math.floor(performance.now())))
+        rlog.debug('heartbeat ACK', this.id.slice(-6))
+      }, () => rlog.debug('heartbeat echo', this.id.slice(-6)), (frame) => this._sendHeartbeat(frame))
       // The capability is sent from noteProof(), not here: a temporary
       // link's host refuses any control outside its session vocabulary,
       // and at keyed time this link may yet become one.
+      this._heartbeatTimer = setInterval(() => {
+        const now = BigInt(Math.floor(performance.now()))
+        if (this._heartbeat.channel?.readyState === 'open') {
+          state.heartbeatSupported()
+          if (state.probeDue(now)) {
+            const [nonce] = crypto.getRandomValues(new BigUint64Array(1))
+            if (state.tryProbe(nonce, now)) this._heartbeat.send(0, nonce)
+          }
+        }
+        const redial = state.advance(!!this._verified, now)
+        const verdict = state.verdict()
+        if (verdict !== this._linkLiveness) {
+          rlog.debug('heartbeat state', this.id.slice(-6), verdict)
+          // The verdict is the status: up is ready, suspect is away
+          // (warn, not dead), down is failed, still proving connects.
+          // Unverified links can never verdict Up (no proof path exists
+          // for them), so keyed-and-open IS their ready; the verdict still
+          // drives away/failed from here (suspect/down arms above).
+          this.onStatus(
+            verdict === 'up' ? 'ready'
+            : verdict === 'suspect' ? 'away'
+            : verdict === 'down' ? 'failed'
+            : this._verified ? 'connecting' : 'ready',
+          )
+        }
+        this._linkLiveness = verdict
+        this._heartbeatRtt = state.rttMs()
+        if (redial) this.onHeartbeatSuspect?.()
+      }, 250)
+      this._heartbeatState = state
     }
     rlog.debug('link keyed', this.id.slice(-6))
     linkdiag.record('action', { what: 'keyed' }, this._diagMeta())
     clearTimeout(this._watchdog) // established, watchdog stands down (#8)
-    this.onStatus('ready')
+    if (!this._heartbeatState) this.onStatus('ready')
     this.onChannelOpen() // the hook re-offers any paused sends to this peer
     // C30 ph3: tell this peer our truth every ~10s, transfers we hold,
     // whether we verified them, whether our tab is hidden. One-sided
@@ -1103,12 +1147,12 @@ export class PeerLink {
         return
       case CTRL.BACK:
         this._awayUntil = 0
-        this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
+        if (!this._heartbeatState) this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
         return
       default:
         if (this._awayUntil) {
           this._awayUntil = 0 // any real traffic means they're back
-          this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
+          if (!this._heartbeatState) this.onStatus(this.pc.connectionState === 'connected' ? 'ready' : 'connecting')
         }
     }
     switch (msg.type) {
@@ -1477,7 +1521,10 @@ export class PeerLink {
   // created them). Returns whether the frame went out.
   _sendHeartbeat(frame) {
     try {
-      const channel = this._heartbeatChannel
+      // The lane's own channel, creator or polite-attached alike: the
+      // impolite creator's channel never passes through _setChannel, so
+      // _heartbeatChannel alone would drop every frame it sends.
+      const channel = this._heartbeat?.channel || this._heartbeatChannel
       if (channel) channel.send(this._keys.sealHeartbeat(frame))
       return !!channel
     } catch { return false }
@@ -1586,6 +1633,8 @@ export class PeerLink {
     this._kex?.cancel()
     clearTimeout(this._kexDeadline)
     this._heartbeat?.close()
+    clearInterval(this._heartbeatTimer)
+    this._heartbeatState?.free()
     try { (this.channel || this._raw)?.close() } catch {}
     try { this.pc.close() } catch {}
   }

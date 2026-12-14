@@ -111,17 +111,17 @@ impl Conn {
     }
 
     fn has_lan_link_to(&self, name: &str) -> bool {
-        self.links.values().any(|link| {
+        self.links.iter().any(|(pid, link)| {
             link.direct
                 && link.direct_route == lan::ROUTE_LAN
                 && link
                     .lan_binding
                     .as_ref()
                     .is_some_and(|binding| binding.name.eq_ignore_ascii_case(name))
-                && link
-                    .transport
-                    .as_ref()
-                    .is_some_and(|t| t.is_alive() && !t.is_dead())
+                && matches!(
+                    self.link_liveness(pid),
+                    crate::link_manager::liveness::Liveness::Up { .. }
+                )
         })
     }
 
@@ -356,7 +356,7 @@ pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &
                 }
                 UnverifiedAdmit::AdmitEvicting(oldest) => {
                     log.debug(&format!("lan: {LAN_UNVERIFIED_TOTAL} unverified fleet links: closing the oldest, {oldest}"));
-                    conn.drop_link(&oldest);
+                    conn.retire_link(&oldest, crate::conn::DropReason::Refused);
                 }
             }
         }
@@ -394,11 +394,14 @@ pub fn lan_duplicates_for(conn: &Conn, our_pub: &[u8; 32], device_pub: &[u8; 32]
     let mut links: Vec<(String, bool)> = conn
         .links
         .iter()
-        .filter(|(_, l)| {
+        .filter(|(pid, l)| {
             l.direct_route == lan::ROUTE_LAN
                 && l.fleet_admitted()
                 && l.identity_device_pub.as_ref() == Some(device_pub)
-                && l.transport.as_ref().is_some_and(|t| t.is_alive() && !t.is_dead())
+                && matches!(
+                    conn.link_liveness(pid),
+                    crate::link_manager::liveness::Liveness::Up { .. }
+                )
         })
         .map(|(p, _)| (p.clone(), conn.lan_dialed.contains(p)))
         .collect();
@@ -425,10 +428,18 @@ pub enum FarEnd {
 /// whatever ICE picked; `ice_far_ip` drops it when the pair is relayed.
 pub fn direct_paths(conn: &Conn) -> Vec<(String, FarEnd)> {
     conn.links
-        .values()
-        .filter(|l| l.direct_route != lan::ROUTE_LAN && l.lan_binding.is_none() && hello_identity(l).is_some())
-        .filter_map(|l| {
-            let t = l.transport.as_ref().filter(|t| t.is_alive() && !t.is_dead())?;
+        .iter()
+        .filter(|(pid, l)| {
+            l.direct_route != lan::ROUTE_LAN
+                && l.lan_binding.is_none()
+                && hello_identity(l).is_some()
+                && matches!(
+                    conn.link_liveness(pid),
+                    crate::link_manager::liveness::Liveness::Up { .. }
+                )
+        })
+        .filter_map(|(_, l)| {
+            let t = l.transport.as_ref()?;
             let far = if l.direct {
                 FarEnd::Addr(t.remote_addr()?.ip())
             } else {

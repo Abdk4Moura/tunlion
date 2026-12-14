@@ -116,6 +116,27 @@ impl RecvLoop<'_> {
                     }
                 }
             }
+            // Sender-side proposal edges (two-party agreement): a link this
+            // daemon SENDS on (live warm session, no inbound transfer) whose
+            // verdict enters Suspect/Down proposes the switch via the ladder
+            // in the stall handler; the receiver parks and answers. Trigger
+            // is the verdict edge itself, no local timer.
+            for pid in conn.links.keys().cloned().collect::<Vec<String>>() {
+                let bad = matches!(
+                    conn.link_liveness(&pid),
+                    crate::link_manager::liveness::Liveness::Suspect
+                        | crate::link_manager::liveness::Liveness::Down
+                );
+                if bad && !st.verdict_bad.contains(&pid) {
+                    st.verdict_bad.insert(pid.clone());
+                    let inbound = st.by_sid.keys().any(|(p, _)| *p == pid);
+                    if !inbound && crate::l2::warm_send::has_live_session(&pid) {
+                        let _ = tx.send(Ev::TransferStalled(pid, 0));
+                    }
+                } else if !bad {
+                    st.verdict_bad.remove(&pid);
+                }
+            }
         }
     }
 

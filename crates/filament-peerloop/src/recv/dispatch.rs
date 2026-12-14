@@ -483,6 +483,8 @@ async fn recv_run(
     let writer_tasks = cleanup.writers.clone();
     let st = cleanup.state.insert(RecvState {
         by_sid: HashMap::new(),
+        unknown_sid_last_close: HashMap::new(),
+        verdict_bad: Default::default(),
         completing: HashMap::new(),
         verify_fails: HashMap::new(),
         completed: 0usize,
@@ -1705,6 +1707,8 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_verified,
             #[cfg(feature = "mesh")]
+            l3_bound: HashMap::new(),
+            #[cfg(feature = "mesh")]
             l3_status,
             l3_status_json,
             #[cfg(feature = "mesh")]
@@ -2124,6 +2128,10 @@ mod fleet_arm_wiring_tests;
 #[cfg(test)]
 #[path = "dispatch/tests/state_ping_off_loop_tests.rs"]
 mod state_ping_off_loop_tests;
+
+#[cfg(all(test, feature = "mesh"))]
+#[path = "dispatch/tests/announce_store_check_tests.rs"]
+mod announce_store_check_tests;
 
 #[cfg(test)]
 #[path = "dispatch/tests/devices_scan_tests.rs"]

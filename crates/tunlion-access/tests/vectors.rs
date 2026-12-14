@@ -385,8 +385,10 @@ fn every_route_prefix_row_matches_the_model() {
     println!("replayed {} route-prefix rows ({allowed} allowed)", rows.len());
 }
 
+type StateMap = BTreeMap<String, (Vec<Object>, BTreeMap<Id, Local>, Time)>;
+
 struct FilterRig {
-    states: BTreeMap<String, (Vec<Object>, BTreeMap<Id, Local>, Time)>,
+    states: StateMap,
     world: World,
     me: String,
     own: Own,

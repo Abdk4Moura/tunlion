@@ -818,16 +818,20 @@ impl Core {
         let locked = store.commit_identity_with_bootstrap(pending.pending, |_s| {
             outcome = (|| {
                 let overlay_path = self.dir.join("overlay.ed25519");
-                let me = crate::host::existing_device_key(&overlay_path)
-                    .and_then(|k| k.public_key_bytes().ok())
-                    .or_else(|| {
-                        filament_peerloop::recv::store::OverlayKey::new(&overlay_path)
-                            .public_key_bytes()
-                            .ok()
-                    })
-                    .ok_or_else(|| {
-                        CoreError::Identity("this phone has no device key yet".into())
-                    })?;
+                // Surface the underlying cause: a corrupt existing key or a
+                // failed mint must not collapse into a generic claim that no
+                // key exists. The mint itself is create-if-absent, so a
+                // concurrent engine-start mint converges on the same key.
+                let me = match crate::host::existing_device_key(&overlay_path) {
+                    Some(k) => k.public_key_bytes().map_err(|e| {
+                        CoreError::Identity(format!("existing device key unreadable: {e:#}"))
+                    })?,
+                    None => filament_peerloop::recv::store::OverlayKey::new(&overlay_path)
+                        .public_key_bytes()
+                        .map_err(|e| {
+                            CoreError::Identity(format!("minting device key: {e:#}"))
+                        })?,
+                };
                 owner_key::bootstrap_rooted_store(&self.dir, &me, confirmed_phrase)?;
                 Ok(())
             })();
@@ -3218,6 +3222,81 @@ mod tests {
             Err(CoreError::AlreadyExists) => {}
             Ok(_) => panic!("begin_identity minted a second identity"),
             Err(other) => panic!("begin_identity failed with {other:?}, want AlreadyExists"),
+        }
+    }
+
+    /// Engine-start bootstrap and an explicit commit race on a fresh dir:
+    /// exactly one identity survives whole. The bootstrap thread also mints
+    /// the overlay device key (as the identity service does on first sign),
+    /// racing the commit closure's mint. Losing must be a clean refusal,
+    /// never a half state: no generic device-key failure, no enrolled key
+    /// different from the persisted overlay key.
+    #[test]
+    fn commit_identity_races_engine_bootstrap_loses_exactly_one_identity() {
+        use filament_peerloop::access_store::PersistentAccessStore;
+        use filament_peerloop::recv::store::OverlayKey;
+        for round in 0..5 {
+            let core = core();
+            let dir = core.config_dir().to_path_buf();
+            let pending = core.begin_identity().unwrap();
+            let phrase = pending.phrase();
+            let pending_fp = pending.fingerprint();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let commit_thread = {
+                let b = barrier.clone();
+                let dir2 = dir.clone();
+                std::thread::spawn(move || {
+                    let core2 = Core::open(&dir2).unwrap();
+                    b.wait();
+                    core2.commit_identity(pending, &phrase)
+                })
+            };
+            let boot_thread = {
+                let b = barrier.clone();
+                let dir2 = dir.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let store = DeviceStore::open(&dir2);
+                    store.ensure_identity_on_mutation().unwrap();
+                    OverlayKey::new(dir2.join("overlay.ed25519"))
+                        .public_key_bytes()
+                        .unwrap()
+                })
+            };
+            let commit_res = commit_thread.join().unwrap();
+            let boot_pub = boot_thread.join().unwrap();
+            let final_pub = OverlayKey::new(dir.join("overlay.ed25519"))
+                .public_key_bytes()
+                .unwrap();
+            assert_eq!(
+                final_pub, boot_pub,
+                "round {round}: every mint converged on the persisted key"
+            );
+            let fp = core.fingerprint().unwrap();
+            match &commit_res {
+                Ok(ret) => {
+                    assert_eq!(*ret, pending_fp, "round {round}");
+                    assert_eq!(
+                        fp.as_deref(),
+                        Some(pending_fp.as_str()),
+                        "round {round}: commit won whole"
+                    );
+                    assert!(
+                        PersistentAccessStore::exists(&dir),
+                        "round {round}: rooted store present when commit wins"
+                    );
+                }
+                Err(e) => {
+                    assert!(
+                        fp.is_some(),
+                        "round {round}: bootstrap identity present when commit loses: {e:?}"
+                    );
+                    assert!(
+                        !PersistentAccessStore::exists(&dir),
+                        "round {round}: no rooted half state when commit loses"
+                    );
+                }
+            }
         }
     }
 

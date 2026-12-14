@@ -222,6 +222,9 @@ impl OverlayKey {
     }
 
     /// Load the PKCS8 bytes, generating and persisting the key on first use.
+    /// Concurrent first-use mints converge on ONE persistent key: the mint
+    /// lands create-if-absent and every caller returns the bytes actually
+    /// on disk, so an enrolment can never name a key a racing mint replaced.
     pub fn load_pkcs8(&self) -> Result<Vec<u8>> {
         match std::fs::read(&self.path) {
             Ok(bytes) => Ok(bytes),
@@ -229,9 +232,9 @@ impl OverlayKey {
                 let rng = ring::rand::SystemRandom::new();
                 let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
                     .map_err(|_| anyhow::anyhow!("overlay key generation failed"))?;
-                secret_write::SecretFile::write(&self.path, doc.as_ref())
+                secret_write::SecretFile::write_new(&self.path, doc.as_ref())
                     .context("write overlay key")?;
-                Ok(doc.as_ref().to_vec())
+                std::fs::read(&self.path).context("read overlay key after mint")
             }
         }
     }
