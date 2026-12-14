@@ -258,16 +258,22 @@ pub async fn admit_exec_open(
         dropped_no_transport(conn.log.as_ref(), pid, "exec-open");
         return ShellAdmission::Ignored;
     };
-    // exec parses its frame BEFORE the sid, as it always has.
-    let Some(plan) = parse_exec_open(v) else {
-        return ShellAdmission::Ignored;
-    };
     let Some(sid) = wire_sid(v) else {
         return ShellAdmission::Ignored;
     };
     if !is_l2_sid(sid) {
         return ShellAdmission::Ignored;
     }
+    let Some(plan) = parse_exec_open(v) else {
+        let _ = t
+            .send_control(&serde_json::json!({
+                "type": "l2-close",
+                "sid": sid,
+                "err": "malformed exec-open request",
+            }))
+            .await;
+        return ShellAdmission::Ignored;
+    };
     note_inbound_sid(t.as_ref(), sid, "exec-open");
     note_inbound_sid(t.as_ref(), plan.err_sid, "exec-open stderr");
     let gate = shell_gate(conn, pid);
