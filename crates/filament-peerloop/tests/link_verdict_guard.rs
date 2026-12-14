@@ -56,6 +56,38 @@ const CONSUMERS: &[Consumer<'_>] = &[
         fn_name: "handle_list_warm",
         forbid_established_at: true,
     },
+    // digest & roster
+    Consumer {
+        file: "crates/filament-peerloop/src/conn/digest.rs",
+        fn_name: "start_owner_sends",
+        forbid_established_at: true,
+    },
+    Consumer {
+        file: "crates/filament-peerloop/src/conn/digest.rs",
+        fn_name: "prune_roster_absent",
+        forbid_established_at: true,
+    },
+    // fleet arm & quiet exit & upkeep consumers
+    Consumer {
+        file: "crates/filament-peerloop/src/recv/dispatch/fleet_link.rs",
+        fn_name: "fleet_arm_blocked_by_pair_link",
+        forbid_established_at: true,
+    },
+    Consumer {
+        file: "crates/filament-peerloop/src/recv/dispatch/phases/exit.rs",
+        fn_name: "exit_checks",
+        forbid_established_at: true,
+    },
+    Consumer {
+        file: "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs",
+        fn_name: "cert_renewal",
+        forbid_established_at: true,
+    },
+    Consumer {
+        file: "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs",
+        fn_name: "object_gossip",
+        forbid_established_at: true,
+    },
 ];
 
 fn fn_body(tokens: TokenStream, target: &str) -> Option<TokenStream> {

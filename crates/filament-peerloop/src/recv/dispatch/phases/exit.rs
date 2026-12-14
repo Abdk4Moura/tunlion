@@ -156,9 +156,12 @@ impl RecvLoop<'_> {
         // simply stops. Gated on presence alone, a receiver whose sender vanished
         // over QUIC with its peer-left lost never quiet-exited (gate 18, RC=124
         // at 120 s, once same-host transfers stopped falling back to WebRTC).
-        let no_healthy_link = conn.links.values().all(|l| {
+        let no_healthy_link = conn.links.iter().all(|(pid, l)| {
             !matches!(l.presence, Presence::Ready)
-                || l.transport.as_ref().is_none_or(|t| t.is_dead())
+                || !matches!(
+                    conn.link_liveness(pid),
+                    crate::link_manager::liveness::Liveness::Up { .. }
+                )
         });
         let links_clear = if !test_hooks::disable_modeb_drop() {
             no_healthy_link

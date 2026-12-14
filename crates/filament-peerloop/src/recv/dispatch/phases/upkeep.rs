@@ -364,9 +364,14 @@ impl RecvLoop<'_> {
             *last_renewal_check = Instant::now();
             let live: Vec<String> = conn
                 .links
-                .iter()
-                .filter(|(_, l)| l.transport.as_ref().is_some_and(|t| t.is_alive()))
-                .map(|(pid, _)| pid.clone())
+                .keys()
+                .filter(|pid| {
+                    matches!(
+                        conn.link_liveness(pid),
+                        crate::link_manager::liveness::Liveness::Up { .. }
+                    )
+                })
+                .cloned()
                 .collect();
             for pid in live {
                 ports.identity.maybe_request_cert_renewal(&conn, &pid).await;
@@ -485,7 +490,10 @@ impl RecvLoop<'_> {
         crate::recv::dispatch::prune_mesh_backoff(mesh_backoff, Instant::now());
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
-            if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
+            if !matches!(
+                conn.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            ) {
                 continue;
             }
             let dk = crate::access_gate::peer_device_key(l);

@@ -256,9 +256,9 @@ impl Conn {
     fn start_owner_sends(&mut self, mint: OwnerMint) {
         let live: HashSet<String> = self
             .links
-            .iter()
-            .filter(|(_, l)| l.transport.as_ref().is_some_and(|t| t.is_alive()))
-            .map(|(pid, _)| pid.clone())
+            .keys()
+            .filter(|pid| matches!(self.link_liveness(pid), Liveness::Up { .. }))
+            .cloned()
             .collect();
         let mut per_pid: Vec<(String, PlannedPush)> = Vec::new();
 
@@ -357,7 +357,7 @@ impl Conn {
             // in flight is neither: a retry ladder that is mid-attempt at every
             // digest used to reset this count each time, so the entry of a
             // departed sid outlived it and warm-hold kept dialling it.
-            if present || self.link_carries(&pid) {
+            if present || matches!(self.link_liveness(&pid), Liveness::Up { .. }) {
                 self.digest.roster_absent.remove(&pid);
                 continue;
             }

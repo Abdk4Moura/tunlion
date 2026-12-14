@@ -985,9 +985,13 @@ async fn a_fleet_arm_is_blocked_only_by_a_held_pair_link() {
     let (mut conn, _far, _rx) = test_conn().await;
     let held = vec![("dev".to_string(), "s3cret".to_string())];
     conn.links.insert("sid-p".into(), direct_link("sid-p", "dev", "user@dev", FakeQuic::live()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert!(blocked(&conn, "sid-p", &held), "a fleet arm may take over a held pair link");
     assert!(!blocked(&conn, "sid-p", &[]), "a forgotten device's stale link blocked the arm");
     conn.links.insert("sid-f".into(), cert_only_sibling("sid-f", "sib", FakeQuic::live()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert!(!blocked(&conn, "sid-f", &held), "a fleet link blocked the fleet arm");
     assert!(!blocked(&conn, "sid-none", &held), "a peer with no link blocked the arm");
 }
@@ -1009,8 +1013,12 @@ async fn a_pair_link_that_carries_nothing_does_not_block_the_fleet_arm() {
     let dead = FakeQuic::live();
     dead.alive.store(false, Ordering::Relaxed);
     conn.links.insert("sid-d".into(), direct_link("sid-d", "dev", "user@dev", dead));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert!(!blocked(&conn, "sid-d", &held), "a pair link with a dead transport blocked the fleet arm");
     conn.links.insert("sid-l".into(), direct_link("sid-l", "dev", "user@dev", FakeQuic::live()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert!(blocked(&conn, "sid-l", &held), "a live held pair link no longer blocks the fleet arm");
 }
 
@@ -1029,6 +1037,8 @@ async fn a_completed_receive_warms_its_certificate_only_sender() {
     // The sibling's daemon sent the file (its caps said `daemon: true`).
     sibling.peer_daemon = true;
     conn.links.insert("sid-c".into(), sibling);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
 
     // Nothing completed yet: not warm, and the tick says nothing of it.
     assert!(!conn.warm_hold.peers_to_connect().iter().any(|p| p == "charlie"));
@@ -6348,6 +6358,8 @@ async fn lan_binding_dedups_and_drives_revocation_only_for_its_device() {
         conn.adopt_direct(pid, t.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Adopted { .. }
     ));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert!(conn.links[pid].trusted);
     assert_eq!(conn.links[pid].verified_name.as_deref(), Some("dev"));
     assert!(conn.links[pid].expected_secret.is_none());
@@ -6375,6 +6387,7 @@ async fn lan_binding_dedups_and_drives_revocation_only_for_its_device() {
     assert!(!link_must_close(&facts_for(&conn, "sid-fleet"), &forgotten, &never));
 
     t.force_close();
+    conn.observe_heartbeats();
     assert!(!conn.has_link_to("dev"), "a dead LAN link still deduped");
     conn.drop_link(pid, DropReason::VerdictDown);
     assert!(!conn.links.contains_key(pid));
@@ -6397,6 +6410,8 @@ async fn retired_lan_attempt_cannot_resurrect() {
         conn.adopt_direct(pid, t.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Adopted { .. }
     ));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     conn.drop_link(pid, DropReason::VerdictDown);
     assert!(conn.direct.retired_attempts.contains_key(&attempt));
     assert!(matches!(
@@ -9616,7 +9631,16 @@ async fn an_unproven_uid_claim_maps_to_no_device() {
 }
 
 /// A live link whose far end is at `remote`.
-struct AtAddr(std::net::SocketAddr, bool);
+struct AtAddr {
+    addr: std::net::SocketAddr,
+    alive: bool,
+    beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
+}
+impl AtAddr {
+    fn new(addr: std::net::SocketAddr, alive: bool) -> Self {
+        Self { addr, alive, beat_nonce: std::sync::Mutex::new(None) }
+    }
+}
 #[async_trait::async_trait]
 impl Transport for AtAddr {
     async fn send_control(&self, _msg: &Value) -> Result<()> {
@@ -9632,17 +9656,34 @@ impl Transport for AtAddr {
         1024
     }
     fn is_alive(&self) -> bool {
-        self.1
+        self.alive
     }
     fn is_dead(&self) -> bool {
-        !self.1
+        !self.alive
     }
     fn idle_ms(&self) -> u64 {
         0
     }
+    fn heard_ms(&self) -> Option<u64> {
+        self.alive.then_some(0)
+    }
+    fn heartbeat_ready(&self) -> bool {
+        self.alive
+    }
+    fn send_heartbeat(&self, nonce: u64) -> Result<()> {
+        *self.beat_nonce.lock().unwrap() = Some((nonce, filament_transport::clock::now_ms()));
+        Ok(())
+    }
+    fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
+        let (nonce, sent_ms) = self.beat_nonce.lock().unwrap().take()?;
+        Some(filament_transport::heartbeat::HeartbeatAck { nonce, received_ms: sent_ms })
+    }
     fn force_close(&self) {}
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
-        Some(self.0)
+        Some(self.addr)
+    }
+    fn channel_binding(&self) -> Option<Vec<u8>> {
+        Some(vec![0xaa; 32])
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -9656,7 +9697,7 @@ impl Transport for AtAddr {
 #[tokio::test]
 async fn direct_paths_are_the_far_ends_of_live_direct_paired_links() {
     let (mut conn, _far, _rx) = test_conn().await;
-    let at = |a: &str, alive: bool| -> Arc<dyn Transport> { Arc::new(AtAddr(a.parse().unwrap(), alive)) };
+    let at = |a: &str, alive: bool| -> Arc<dyn Transport> { Arc::new(AtAddr::new(a.parse().unwrap(), alive)) };
     conn.links.insert("p-vps".into(), direct_link("p-vps", "vps", "vps", at("203.0.113.7:51320", true)));
     conn.links.insert("p-relay".into(), relay_link("p-relay", "laptop", "laptop", at("198.51.100.9:3478", true)));
     let mut lan = direct_link("p-lan", "desk", "desk", at("192.168.1.4:47821", true));
@@ -9666,6 +9707,8 @@ async fn direct_paths_are_the_far_ends_of_live_direct_paired_links() {
     fleet.trusted = false;
     conn.links.insert("p-fleet".into(), fleet);
     conn.links.insert("p-dead".into(), direct_link("p-dead", "gone", "gone", at("203.0.113.8:4000", false)));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     let paths = crate::lan_glue::far_ips(crate::lan_glue::direct_paths(&conn)).await;
     assert_eq!(paths, vec![("vps".to_string(), "203.0.113.7".parse::<std::net::IpAddr>().unwrap())]);
 }
@@ -9801,7 +9844,7 @@ fn an_unverified_lan_fleet_link_has_a_deadline() {
 /// `principal` is what the proof left (an unrecorded key's, or the same
 /// owner's with no record).
 fn lan_proof_only(pid: &str, ip: &str, key: [u8; 32], principal: PrincipalKind) -> Link {
-    let at: Arc<dyn Transport> = Arc::new(AtAddr(format!("{ip}:4000").parse().unwrap(), true));
+    let at: Arc<dyn Transport> = Arc::new(AtAddr::new(format!("{ip}:4000").parse().unwrap(), true));
     let mut l = direct_link(pid, "sib", "sib", at);
     l.trusted = false;
     l.expected_secret = None;
@@ -9812,7 +9855,8 @@ fn lan_proof_only(pid: &str, ip: &str, key: [u8; 32], principal: PrincipalKind) 
     l.identity_user_pub = Some(key);
     l.identity_binding = BindingStrength::Proven;
     l.identity_state = IdentityState::Resolved;
-    l.identity_proven_fps = Some(("EXPORTER aa".into(), "EXPORTER aa".into()));
+    let fp = crate::conn::exporter_fps(&[0xaa; 32]);
+    l.identity_proven_fps = Some((fp.clone(), fp));
     l.principal_kind = principal;
     l
 }
@@ -9871,6 +9915,8 @@ async fn a_proof_only_lan_link_never_displaces_an_admitted_sibling_link() {
             real.admit_fleet([1; 32], sib, u64::MAX);
             conn.links.insert(proof_pid.into(), proof);
             conn.links.insert(real_pid.into(), real);
+            conn.observe_heartbeats();
+            conn.observe_heartbeats();
             // The tie-break keeps a link we dialed when our key is lower,
             // else one the sibling dialed: make the proof-only link that one.
             if ours_lower {
@@ -9884,6 +9930,8 @@ async fn a_proof_only_lan_link_never_displaces_an_admitted_sibling_link() {
             );
             // Allowed arm: once a fleet-hello admits it too, one is dropped.
             conn.links.get_mut(proof_pid).unwrap().admit_fleet([1; 32], sib, u64::MAX);
+            conn.observe_heartbeats();
+            conn.observe_heartbeats();
             assert_eq!(crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib), vec![real_pid.to_string()]);
         }
     }
@@ -9909,6 +9957,8 @@ async fn lan_duplicates_count_only_proven_links() {
     unproven.identity_device_pub = Some(sib);
     conn.links.insert("lan-p".into(), proven);
     conn.links.insert("lan-u".into(), unproven);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     conn.lan_dialed.insert("lan-u".into());
     // Our key is lower, so the tie-break would keep a link WE dialed: only
     // the unproven one is ours. It must not be kept, and the proven one must
@@ -9916,6 +9966,8 @@ async fn lan_duplicates_count_only_proven_links() {
     assert!(crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &sib).is_empty());
     // Once both are proven, the rule applies.
     conn.links.get_mut("lan-u").unwrap().admit_fleet([1; 32], sib, u64::MAX);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     assert_eq!(crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &sib), vec!["lan-p".to_string()]);
 }
 

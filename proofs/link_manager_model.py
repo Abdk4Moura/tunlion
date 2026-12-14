@@ -612,11 +612,11 @@ def check_liveness(mutant=None):
 
 
 def check_structure():
-    # S6: the fleet arm's pair-link block reads transport liveness (R1).
+    # S6: the fleet arm's pair-link block reads the link verdict (R1).
     fl = open(FLEET_LINK, encoding="utf-8").read()
     m6 = re.search(r"pub fn fleet_arm_blocked_by_pair_link\(.*?\n}\n", fl, re.S)
-    if not m6 or "is_dead()" not in m6.group(0):
-        raise SystemExit("S6: fleet_arm_blocked_by_pair_link no longer reads the link's transport liveness")
+    if not m6 or "link_liveness(" not in m6.group(0):
+        raise SystemExit("S6: fleet_arm_blocked_by_pair_link no longer reads the link verdict")
     sig = open(SIGNALING, encoding="utf-8").read()
     if sig.count("fleet_arm_owed") < 2:
         raise SystemExit("S7: the offer handler's cooldown refusals no longer owe their arm")
@@ -660,7 +660,7 @@ def check_structure():
     unlink_bodies = "".join(m.group(0) for m in (unlink, unlink_inner) if m)
     if not unlink_bodies or "self.note_direct_link_end(pid)" not in unlink_bodies:
         raise SystemExit("S5: unlink no longer records how a direct path ended")
-    if "held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid)" not in conn_src:
+    if "held: l.verified_name.is_some() && l.peer_daemon && up" not in conn_src:
         raise SystemExit("S5: warm-hold's held no longer requires verified + daemon + carrying")
     direct_src = open(os.path.join(ROOT, "crates", "filament-peerloop", "src", "conn", "direct.rs"), encoding="utf-8").read()
     inner = re.search(r"async fn start_direct_inner\(.*?\n    }\n", direct_src, re.S)
