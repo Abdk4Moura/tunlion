@@ -675,7 +675,7 @@ pub fn with_decider<R>(
         now,
     );
     apply_lockdown(&mut b.local, &me);
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
     f(&|peer: &DeviceKey, ask: &Ask| {
         if matches!(ask, Ask::Route(_)) && !own.known {
             return Verdict::refused(Reason::NoGrant);
@@ -789,7 +789,7 @@ pub fn route_via_in(
     let Ok(prefix) = norm.parse::<tunlion_access::Prefix>() else { return false };
     let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return false };
     let b = access_store::bridge_store(store, Some(self_key), local, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
     engine.route_prefix_allowed(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
 }
 

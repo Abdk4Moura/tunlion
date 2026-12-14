@@ -175,7 +175,7 @@ fn covers_owner_device(ps: &PersistentAccessStore, me: &DeviceKey, target: &Targ
     };
     let now = now_utc_secs();
     let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
-    let e = tunlion_access::Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let e = b.engine(now);
     e.target_has_owner_device(&target)
 }
 

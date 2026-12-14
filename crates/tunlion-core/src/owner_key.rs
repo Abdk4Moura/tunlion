@@ -391,7 +391,7 @@ fn keys_held_on(store: &Store, me: &DeviceKey, ps: &PersistentAccessStore) -> Ve
     let clock = now_utc_secs();
     let now = effective_now(clock, store, Some(me), ps.local_state());
     let b = bridge_store(store, Some(me), ps.local_state(), Default::default(), Default::default(), Vec::new(), now);
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
     let me_id = device_id(me);
     let mut out: Vec<PublicKey> = Vec::new();
     for (_, s) in store.iter() {
@@ -1657,7 +1657,7 @@ mod tests {
             ps.local_state(),
         );
         let b = bridge_store(ps.store(), Some(&me), ps.local_state(), Default::default(), Default::default(), Vec::new(), now);
-        let engine = tunlion_access::Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+        let engine = b.engine(now);
         let (live, declared) = engine.credential(&cred_id(&touch_pk));
         assert!(live, "Touch ID Passkey held_on must be live in registry");
         assert_eq!(declared.and_then(|(_, h)| h), Some(device_id(&me)));

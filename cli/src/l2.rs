@@ -376,19 +376,11 @@ async fn verify_fleet_identity_inner(
     let source = t.source_id();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        // A peer that drops the link (it bound the proof to a different
-        // connection of a simultaneous open) says so by closing, not by
-        // answering; notice that instead of waiting out the deadline.
         if t.is_dead() {
             bail!("link closed before '{expected}' presented a certificate");
         }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            bail!("'{expected}' never presented a certificate");
-        }
-        let tick = (deadline - now).min(Duration::from_millis(250));
-        let ev = match tokio::time::timeout(tick, rx.recv()).await {
-            Err(_) => continue,
+        let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Err(_) => bail!("'{expected}' never presented a certificate"),
             Ok(None) => bail!("link closed before '{expected}' presented a certificate"),
             Ok(Some(ev)) => ev,
         };

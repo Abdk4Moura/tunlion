@@ -524,7 +524,7 @@ pub(crate) fn collect_credentials(
         Vec::new(),
         now,
     );
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
 
     let mut explicitly_removed: BTreeSet<PublicKey> = BTreeSet::new();
     // The keys each removed key's removals keep, by removed key.
@@ -1944,7 +1944,7 @@ fn own_declaration_due(
     let key = PublicKey::ed25519(*key_pub);
     let now = effective_now(now, store, Some(self_dev), local_state);
     let b = bridge_store(store, Some(self_dev), local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
     if engine.declaration_state(&cred_id(&key)) != DeclState::NeedsOwn {
         return None;
     }

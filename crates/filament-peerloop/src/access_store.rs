@@ -319,6 +319,23 @@ pub struct BridgeOutput {
     pub local: BTreeMap<String, Local>,
 }
 
+impl BridgeOutput {
+    /// Evaluate decisions over this immutable snapshot at `now` (UTC seconds).
+    pub fn engine(&self, now: u64) -> Engine<'_> {
+        Engine::new(&self.objects, &self.local, &self.world, clamp_time(now))
+    }
+}
+
+/// Evaluate decisions over pre-built immutable snapshot parts at `now`.
+pub fn engine_from_parts<'a>(
+    objects: &'a [AccessObject],
+    local: &'a BTreeMap<String, Local>,
+    world: &'a World,
+    now: i64,
+) -> Engine<'a> {
+    Engine::new(objects, local, world, now)
+}
+
 /// Translate the verified `tunlion_objects::Store` and local state into inputs
 /// for `tunlion_access::Engine`.
 pub fn bridge_store(

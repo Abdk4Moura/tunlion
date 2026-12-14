@@ -58,7 +58,7 @@ pub fn bridged(store: &Store, me: Option<&DeviceKey>, local: &LocalState, clock_
 }
 
 pub fn engine_of(b: &BridgeOutput, now: u64) -> Engine<'_> {
-    Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64)
+    b.engine(now)
 }
 
 /// ASK-ROUTE, the asker's half: a device may ask only while it is owner-enrolled

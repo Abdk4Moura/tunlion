@@ -186,7 +186,7 @@ pub fn owner_authority(dir: &Path) -> OwnerAuthority {
         Vec::new(),
         now,
     );
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
     let mut has_device = false;
     let mut has_passkey = false;
     let mut elsewhere = Vec::new();
@@ -252,7 +252,7 @@ pub fn owner_pub(dir: &Path) -> Option<[u8; 32]> {
                 Vec::new(),
                 now,
             );
-            let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+            let engine = b.engine(now);
             let found = ps.store().iter().find_map(|(_, s)| match &s.object {
                 Object::Genesis { cred } | Object::CredAdd { cred }
                     if matches!(cred.kind, CredKind::Device | CredKind::Phrase)
@@ -317,7 +317,7 @@ pub fn load_owner_device_signer(
         Vec::new(),
         now,
     );
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
     let live_here = ps.store().iter().any(|(_, s)| {
         if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
             if cred.kind != CredKind::Device || cred.key != expected {
