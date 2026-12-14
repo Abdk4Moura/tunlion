@@ -236,6 +236,7 @@ pub(crate) struct JoinCodes(Mutex<HashMap<String, Tracked>>);
 /// ceremony thread checks between steps. In-memory only until commit.
 pub(crate) struct RedeemRecord {
     status: Mutex<RedeemStatus>,
+    notify: std::sync::Condvar,
     cancelled: std::sync::atomic::AtomicBool,
     debug_lines: Mutex<Vec<String>>,
 }
@@ -249,6 +250,7 @@ impl RedeemRecord {
                 result: None,
                 failure: None,
             }),
+            notify: std::sync::Condvar::new(),
             cancelled: std::sync::atomic::AtomicBool::new(false),
             debug_lines: Mutex::new(Vec::new()),
         }
@@ -270,6 +272,7 @@ impl RedeemRecord {
         let mut status = self.status.lock().unwrap();
         status.state = state;
         status.failure = failure;
+        self.notify.notify_all();
     }
 
     fn is_cancelled(&self) -> bool {
@@ -785,6 +788,7 @@ impl Core {
                     status.state = RedeemState::Committed;
                     status.result = Some(result);
                     status.failure = None;
+                    record.notify.notify_all();
                 }
                 Ok(Err(e)) => record.set(RedeemState::Failed, Some(e.to_string())),
                 Err(_) => record.set(
@@ -809,14 +813,21 @@ impl Core {
     /// On timeout the current status is returned, as `wait_join_code` does.
     pub fn wait_redeem(&self, id: &str, timeout_secs: u64) -> Result<RedeemStatus, CoreError> {
         let deadline = Instant::now() + Duration::from_secs(timeout_secs.min(MAX_WAIT_SECS));
+        let record = self
+            .redeems
+            .get(id)
+            .ok_or_else(|| CoreError::Usage(REDEEM_UNKNOWN.into()))?;
+        let mut status = record.status.lock().unwrap();
         loop {
-            let status = self.redeem_status(id)?;
-            if matches!(status.state, RedeemState::Committed | RedeemState::Failed | RedeemState::Ended)
-                || Instant::now() >= deadline
-            {
-                return Ok(status);
+            if matches!(status.state, RedeemState::Committed | RedeemState::Failed | RedeemState::Ended) {
+                return Ok(status.clone());
             }
-            std::thread::sleep(POLL);
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(status.clone());
+            }
+            let (next, _) = record.notify.wait_timeout(status, deadline - now).unwrap();
+            status = next;
         }
     }
 
@@ -832,6 +843,7 @@ impl Core {
             let mut status = record.status.lock().unwrap();
             if !matches!(status.state, RedeemState::Committed) {
                 status.state = RedeemState::Ended;
+                record.notify.notify_all();
             }
         }
         Ok(record.snapshot())

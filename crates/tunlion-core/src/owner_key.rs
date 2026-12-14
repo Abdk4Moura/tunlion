@@ -409,6 +409,19 @@ pub fn owner_pub(dir: &Path) -> Option<[u8; 32]> {
     }
 }
 
+/// The mesh root fingerprint (`owner_fingerprint(&genesis_pk)`), if this
+/// device holds live owner authority in the registry.
+pub fn root_fingerprint(dir: &Path) -> Option<[u8; 32]> {
+    if !matches!(
+        owner_authority(dir),
+        OwnerAuthority::OwnerDevice | OwnerAuthority::PasskeyHere
+    ) {
+        return None;
+    }
+    let ps = open_rooted(dir).ok().flatten()?;
+    Some(*ps.store().root())
+}
+
 /// Load the local `owner-device.pkcs8` Ed25519 signer, verifying in one pass
 /// that it is a live `CredKind::Device` credential `held_on` this device in
 /// `PersistentAccessStore` (never validating in one read and loading in another).

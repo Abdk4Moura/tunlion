@@ -800,9 +800,9 @@ impl Core {
         Ok(fingerprint)
     }
 
-    /// The owner fingerprint, if this device holds live owner authority in the registry.
+    /// The owner root fingerprint, if this device holds live owner authority in the registry.
     pub fn fingerprint(&self) -> Result<Option<String>, CoreError> {
-        Ok(owner_key::owner_pub(&self.dir).map(|p| hex::encode(&p[..4])))
+        Ok(owner_key::root_fingerprint(&self.dir).map(|p| hex::encode(&p[..4])))
     }
 
     pub fn status(&self) -> Result<Status, CoreError> {
