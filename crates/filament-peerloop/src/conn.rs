@@ -2154,21 +2154,6 @@ impl Conn {
             .unwrap_or(false)
     }
 
-    /// Does a link to `pid` actually carry traffic (see `link_carries_for`)?
-    /// The roster's liveness: an attempt still in flight does not keep a sid
-    /// the server reports gone.
-    fn link_carries(&self, pid: &str) -> bool {
-        self.links
-            .get(pid)
-            .map(|l| {
-                let peer_connected = l.peer.as_ref().is_some_and(|p| p.is_connected());
-                let primary_ok = l.transport.as_ref().is_some_and(|t| !t.is_dead());
-                let workers_ok = l.workers.iter().any(|w| !w.is_dead());
-                link_carries_for(peer_connected, primary_ok, workers_ok)
-            })
-            .unwrap_or(false)
-    }
-
     /// May warm-hold dial `pid` from its roster entry? Not when the server's
     /// last digest left it out (presence says it is gone; the entry only waits
     /// out the two-digest hysteresis), and not when its retry ladder already
@@ -2680,8 +2665,11 @@ impl Conn {
                     self.roster.iter().any(|(pid, v)| {
                         v["channel"].as_str() == Some(channel.as_str()) && self.warm_dialable(pid)
                     })
-                        || self.links.values().any(|l| {
-                            link_petname(l).is_some_and(|p| p.eq_ignore_ascii_case(name))
+                        || self.links.iter().any(|(pid, l)| {
+                            matches!(
+                                self.link_liveness(pid),
+                                crate::link_manager::liveness::Liveness::Up { .. }
+                            ) && link_petname(l).is_some_and(|p| p.eq_ignore_ascii_case(name))
                         })
                 })
                 .map(|(n, _)| (n.clone(), self.warm_hold.last_use.get(n).copied()))
@@ -2894,7 +2882,10 @@ impl Conn {
         // in flight toward a sid the server just reported gone cannot finish
         // (its signals are refused), and keeping the entry for it is what let
         // warm-hold re-dial a departed visitor from that entry forever.
-        if self.link_carries(pid) {
+        if matches!(
+            self.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ) {
             return false;
         }
         // An attempt toward it is still standing: its retry ladder ends at the

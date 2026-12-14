@@ -176,7 +176,10 @@ impl RecvLoop<'_> {
                     let self_key = host.device_pubkey_bytes();
                     let mut connected: Vec<(String, [u8; 32])> = Vec::new();
                     for (pid, l) in &conn.links {
-                        if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
+                        if !matches!(
+                            conn.link_liveness(pid),
+                            crate::link_manager::liveness::Liveness::Up { .. }
+                        ) {
                             continue;
                         }
                         let dk = crate::access_gate::peer_device_key(l);
@@ -349,8 +352,14 @@ impl RecvLoop<'_> {
                         }
                     }
                     for frame in &depart_frames {
-                        for l in conn.links.values() {
-                            let Some(t) = l.transport.as_ref().filter(|t| t.is_alive()) else {
+                        for (pid, l) in &conn.links {
+                            if !matches!(
+                                conn.link_liveness(pid),
+                                crate::link_manager::liveness::Liveness::Up { .. }
+                            ) {
+                                continue;
+                            }
+                            let Some(t) = l.transport.as_ref() else {
                                 continue;
                             };
                             let sent = tokio::time::timeout(Duration::from_secs(2), async {

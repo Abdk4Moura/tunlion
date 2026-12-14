@@ -88,6 +88,21 @@ const CONSUMERS: &[Consumer<'_>] = &[
         fn_name: "object_gossip",
         forbid_established_at: true,
     },
+    Consumer {
+        file: "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs",
+        fn_name: "owed_fleet_arms",
+        forbid_established_at: true,
+    },
+    Consumer {
+        file: "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs",
+        fn_name: "owner_ask_push",
+        forbid_established_at: true,
+    },
+    Consumer {
+        file: "crates/filament-peerloop/src/conn.rs",
+        fn_name: "on_known_peer_left",
+        forbid_established_at: true,
+    },
 ];
 
 fn fn_body(tokens: TokenStream, target: &str) -> Option<TokenStream> {

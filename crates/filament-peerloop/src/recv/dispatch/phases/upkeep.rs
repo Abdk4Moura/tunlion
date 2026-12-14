@@ -863,11 +863,10 @@ impl RecvLoop<'_> {
             fleet_arm_owed.iter().map(|(p, a)| (p.clone(), a.clone())).collect();
         owed.sort_by(|a, b| a.0.cmp(&b.0));
         for (pid, arm) in owed {
-            let link_live = conn
-                .links
-                .get(&pid)
-                .and_then(|l| l.transport.as_ref())
-                .is_some_and(|t| !t.is_dead());
+            let link_live = matches!(
+                conn.link_liveness(&pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            );
             match owed_arm_step(
                 fleet_arm_at.get(&pid).copied(),
                 now,
@@ -1263,7 +1262,10 @@ impl RecvLoop<'_> {
             .filter(|(pid, l)| {
                 self.fleet.fleet_verified.contains(*pid)
                     && l.fleet_admitted()
-                    && l.transport.as_ref().is_some_and(|t| t.is_alive())
+                    && matches!(
+                        self.conn.link_liveness(pid),
+                        crate::link_manager::liveness::Liveness::Up { .. }
+                    )
             })
             .filter_map(|(pid, l)| crate::access_gate::peer_device_key(l).map(|d| (d, pid.clone())))
             .collect();

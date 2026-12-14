@@ -1592,7 +1592,13 @@ async fn an_in_flight_attempt_does_not_keep_a_departed_sid_in_the_roster() {
         .await
         .expect("a WebRTC attempt that never connects");
         assert!(conn.has_live_transport(pid), "precondition: the attempt counts as progress");
-        assert!(!conn.link_carries(pid), "an attempt in flight carries nothing");
+        assert!(
+            !matches!(
+                conn.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            ),
+            "an attempt in flight carries nothing"
+        );
         conn.roster.insert(
             pid.into(),
             json!({ "id": pid, "name": "visitor-4", "channel": CH }),
