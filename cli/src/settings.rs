@@ -1039,7 +1039,7 @@ pub fn run_get(
         } else if !json_out {
             // Empty effective value → exit 1 with nothing on stdout, like
             // `git config <key>`. JSON still answers (with an empty value).
-            std::process::exit(1);
+            return Err(crate::exit_codes::exit_with(1));
         }
     }
     if json_out {

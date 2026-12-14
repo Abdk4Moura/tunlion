@@ -372,7 +372,7 @@ where
             _ = tokio::signal::ctrl_c() => {
                 ui::clear_status();
                 ui::say(&format!("  Stopped waiting. Request {id} is still waiting on '{}'.", ctx.peer));
-                std::process::exit(130);
+                return Err(crate::exit_codes::exit_with(crate::exit_codes::INTERRUPTED));
             }
         }
         ui::clear_status();

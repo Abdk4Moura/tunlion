@@ -1183,7 +1183,7 @@ async fn pair_with_purpose(
     if code.is_none() && word.is_none() && !interactive_allowed() && !for_program {
         let (message, exit_code) = fleet_ui::pair_ui::err_pair_interactive();
         eprintln!("{message}");
-        std::process::exit(exit_code);
+        return Err(crate::exit_codes::exit_with(exit_code));
     }
     // INTERACTIVE GATE (scripts safe by default, see `interactive_allowed`).
     //   * `pair` with no code AND no --word -> guided CREATE entry. Empty submit

@@ -369,7 +369,7 @@ pub(crate) async fn up_cmd(
                 &not_responding_detail(&verdict),
                 &[format!("stop it and start a fresh one:  {restart}")],
             );
-            std::process::exit(crate::exit_codes::DAEMON_NOT_RESPONDING);
+            return Err(crate::exit_codes::exit_with(crate::exit_codes::DAEMON_NOT_RESPONDING));
         }
         // The detached child of a racing `up --detach` lost the election to a
         // daemon that may not be answering yet, so its settings are unknown and
@@ -397,7 +397,7 @@ pub(crate) async fn up_cmd(
                 &detail,
                 &[format!("to apply them, restart it:  {restart}")],
             );
-            std::process::exit(ALREADY_UP_DIFFERENT_EXIT);
+            return Err(crate::exit_codes::exit_with(ALREADY_UP_DIFFERENT_EXIT));
         }
         if detach || headless {
             // --detach never blocks: the daemon already serves exactly this.
@@ -408,14 +408,14 @@ pub(crate) async fn up_cmd(
                 ui::paint(ui::Tone::Ok, ui::glyph_ok())
             ));
             if headless && !detach {
-                std::process::exit(UP_LOST_ELECTION_EXIT);
+                return Err(crate::exit_codes::exit_with(UP_LOST_ELECTION_EXIT));
             }
             return Ok(());
         }
         // #192: `up` twice must not dead-end. It used to follow the running
         // daemon's log forever, which a script read as a hang; now it says
         // what runs, how to look at it, and exits with its own code.
-        already_running_exit(pid);
+        return Err(already_running_exit(pid));
     }
     if detach {
         // --detach: spawn the daemon in the background, redirect its console to
@@ -443,11 +443,11 @@ pub(crate) async fn up_cmd(
                 if let Err(e) = crate::daemon_stop::report_holder(holder, &lock_path) {
                     ui::say(&format!("  {e}"));
                 }
-                std::process::exit(UP_LOST_ELECTION_EXIT);
+                return Err(crate::exit_codes::exit_with(UP_LOST_ELECTION_EXIT));
             }
             match holder {
                 crate::daemon_stop::Holder::Serving(p) | crate::daemon_stop::Holder::Starting(p) => {
-                    already_running_exit(p);
+                    return Err(already_running_exit(p));
                 }
                 // A suspended holder, or one nobody can name, is not a daemon
                 // to follow: say so rather than tail a log nothing writes.
@@ -1479,10 +1479,10 @@ pub(crate) fn already_running_lines(pid: u32) -> (String, String, Vec<String>) {
 /// `DAEMON_ALREADY_RUNNING` (16). It used to follow that daemon's log until
 /// ctrl-c, so a script that ran `up` twice hung. `up --detach` over a daemon
 /// with the same settings still exits 0 ("nothing to do").
-fn already_running_exit(pid: u32) -> ! {
+fn already_running_exit(pid: u32) -> anyhow::Error {
     let (head, detail, steps) = already_running_lines(pid);
     ui::problem(&head, &detail, &steps);
-    std::process::exit(crate::exit_codes::DAEMON_ALREADY_RUNNING)
+    crate::exit_codes::exit_with(crate::exit_codes::DAEMON_ALREADY_RUNNING)
 }
 
 /// Exit status of an `up` that lost the single-instance election while its

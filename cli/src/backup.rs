@@ -27,7 +27,7 @@ pub async fn backup_cmd(
                 "pacman -S rsync            # Arch".to_string(),
             ],
         );
-        std::process::exit(1);
+        return Err(crate::exit_codes::exit_with(1));
     }
 
     let info = crate::l2::ensure_peer_bootstrap(server, peer, relay).await?;
@@ -149,7 +149,7 @@ pub async fn backup_cmd(
                 if s.auth_refused {
                     crate::ui::say(&crate::l2::own_key_refusal(peer));
                 }
-                std::process::exit(s.code);
+                return Err(crate::exit_codes::exit_with(s.code));
             }
             if s.auth_refused {
                 crate::ui::say(&crate::l2::own_key_refusal(peer));

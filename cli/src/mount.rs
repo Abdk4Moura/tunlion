@@ -284,7 +284,7 @@ pub async fn mount_cmd(
                 "pacman -S sshfs            # Arch".to_string(),
             ],
         );
-        std::process::exit(1);
+        return Err(crate::exit_codes::exit_with(1));
     }
 
     // `mount` currently rides sshfs, so it needs a real sshd on the peer, unlike
@@ -374,7 +374,7 @@ pub async fn mount_cmd(
                     if s.auth_refused {
                         crate::ui::say(&crate::l2::own_key_refusal(peer));
                     }
-                    std::process::exit(s.code);
+                    return Err(crate::exit_codes::exit_with(s.code));
                 }
                 if s.auth_refused {
                     crate::ui::say(&crate::l2::own_key_refusal(peer));
@@ -567,7 +567,7 @@ pub fn check_cmd(target: &str) -> Result<()> {
             }
 
             if status != MountStatus::Healthy {
-                std::process::exit(1);
+                return Err(crate::exit_codes::exit_with(1));
             }
             Ok(())
         }

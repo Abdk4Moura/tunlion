@@ -299,7 +299,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         "  {}  open a shell on the device",
                         ui::paint(ui::Tone::Dim, &format!("{shell_cmd:width$}"))
                     );
-                    std::process::exit(2);
+                    return Err(crate::exit_codes::exit_with(2));
                 }
                 BareTarget::Unknown => {
                     // Not a command, path, code, or paired device. Give a tunlion-native
@@ -324,7 +324,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         eprintln!(
                             "  did you mean '{h}'?  the command was renamed; `tunlion --help` lists everything"
                         );
-                        std::process::exit(2);
+                        return Err(crate::exit_codes::exit_with(2));
                     }
                     let mut cands: Vec<String> = cmd_names.iter().cloned().collect();
                     cands.extend(devices_load().into_iter().map(|(n, _)| n));
@@ -341,7 +341,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     eprintln!(
                         "  see what you can do:  tunlion  ·  tunlion --help  ·  tunlion devices"
                     );
-                    std::process::exit(2);
+                    return Err(crate::exit_codes::exit_with(2));
                 }
             }
         }
@@ -358,7 +358,7 @@ pub(crate) async fn async_main() -> Result<()> {
             Some(name) => eprintln!("  did you mean `tunlion devices forget {}`?", crate::refusal::word(name)),
             None => eprintln!("  did you mean to forget a device? `tunlion devices` lists their names"),
         }
-        std::process::exit(2);
+        return Err(crate::exit_codes::exit_with(2));
     }
     if argv.len() == 1 && std::io::stdin().is_terminal() {
         let device_count = devices_load().len();
@@ -428,7 +428,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 // Under the Start Menu launcher, tell it the menu was closed (not
                 // an action finished), so it closes instead of offering "back".
                 if std::env::var_os(crate::first_screen::HOME_CHILD_ENV).is_some() {
-                    std::process::exit(i32::from(crate::first_screen::HOME_CLOSED));
+                    return Err(crate::exit_codes::exit_with(i32::from(crate::first_screen::HOME_CLOSED)));
                 }
                 return Ok(());
             }
@@ -2060,7 +2060,7 @@ pub(crate) async fn async_main() -> Result<()> {
             .await?;
             match code {
                 0 => Ok(()),
-                code => std::process::exit(code),
+                code => Err(crate::exit_codes::exit_with(code)),
             }
         }
         Cmd::Sync {
@@ -2082,7 +2082,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     "the destination is <device>:<remote-dir>",
                     &["tunlion sync ./photos laptop:photos".to_string()],
                 );
-                std::process::exit(2);
+                return Err(crate::exit_codes::exit_with(2));
             };
             let opts = crate::sync_cmd::SyncOpts {
                 delete,
@@ -2092,7 +2092,7 @@ pub(crate) async fn async_main() -> Result<()> {
             };
             match crate::sync_cmd::run(&server, &local, peer, remote_dir, relay, opts).await {
                 0 => Ok(()),
-                code => std::process::exit(code),
+                code => Err(crate::exit_codes::exit_with(code)),
             }
         }
         Cmd::Reach { dev, until_direct, timeout, json, socks } => {

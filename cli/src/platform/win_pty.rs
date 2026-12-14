@@ -663,7 +663,7 @@ pub fn smoke(mode: &str) -> Result<()> {
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(60));
         crate::ui::critical("WIN-PTY-SMOKE watchdog timeout");
-        std::process::exit(99);
+        crate::exit_codes::terminate_process(99);
     });
     if mode != "standard" {
         bail!("unknown smoke mode {mode:?}; the only mode is standard");

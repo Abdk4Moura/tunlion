@@ -41,7 +41,7 @@ fn stall_exit() -> filament_peerloop::recv::lifecycle::StallExit {
                 exit_codes::DAEMON_LOOP_STALLED
             );
             crate::file_io::remove_pidfile_if_ours();
-            std::process::exit(exit_codes::DAEMON_LOOP_STALLED);
+            crate::exit_codes::terminate_process(exit_codes::DAEMON_LOOP_STALLED);
         }),
     }
 }

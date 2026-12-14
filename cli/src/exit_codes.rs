@@ -265,6 +265,31 @@ pub(crate) fn reported_because(kind: ExitKind, why: impl Into<String>) -> anyhow
     Reported(kind, Some(why.into())).into()
 }
 
+/// Exit with an explicit numeric code without printing an extra `Error:` line
+/// at the CLI entry (the command already produced its own output or JSON, or an
+/// empty output such as `config get` or remote `exec` pass-through status).
+#[derive(Debug)]
+pub(crate) struct SilentExit(pub(crate) i32);
+
+impl std::fmt::Display for SilentExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit {}", self.0)
+    }
+}
+
+impl std::error::Error for SilentExit {}
+
+/// Return an error that causes the CLI entry to exit with `code` silently.
+pub(crate) fn exit_with(code: i32) -> anyhow::Error {
+    SilentExit(code).into()
+}
+
+/// Terminate the process immediately from a signal/watchdog/broken-pipe callback
+/// that cannot return a `Result` to `main`.
+pub(crate) fn terminate_process(code: i32) -> ! {
+    std::process::exit(code)
+}
+
 /// The kind of an error: an explicit classification anywhere in the chain
 /// wins, otherwise the text decides.
 pub(crate) fn classify(e: &anyhow::Error) -> ExitKind {
@@ -784,6 +809,9 @@ pub(crate) fn error_with_causes(e: &anyhow::Error) -> String {
 /// Under `--json` the envelope goes to stdout as well, so stdout is always one
 /// JSON document and stderr still carries the reason for a log.
 pub(crate) fn report(e: &anyhow::Error) -> i32 {
+    if let Some(SilentExit(code)) = e.chain().find_map(|c| c.downcast_ref::<SilentExit>()) {
+        return *code;
+    }
     let kind = classify(e);
     if e.chain().any(|c| c.downcast_ref::<Reported>().is_some()) {
         return kind.code();

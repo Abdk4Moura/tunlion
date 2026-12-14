@@ -320,3 +320,20 @@ fn device_id_has_one_owner() {
         ],
     );
 }
+
+#[test]
+fn process_exit_only_in_entry() {
+    let violations = scan_prod_files(|rel, _, idents| {
+        if !rel.starts_with("cli/src/") {
+            return false;
+        }
+        if matches!(rel, "cli/src/exit_codes.rs" | "cli/src/status_cmd.rs") {
+            return false;
+        }
+        idents.windows(2).any(|w| w[0] == "process" && w[1] == "exit")
+    });
+    assert!(
+        violations.is_empty(),
+        "cli/src files outside exit_codes.rs call process::exit: {violations:#?}"
+    );
+}

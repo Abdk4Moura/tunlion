@@ -2086,7 +2086,7 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
                     ),
                 ],
             );
-            std::process::exit(1);
+            return Err(crate::exit_codes::exit_with(1));
         }
     };
     guard.forget(); // long-lived tunnel, keep the link alive for the process
@@ -2709,7 +2709,7 @@ pub async fn forward_cmd(
                 panel_teardown(&view);
                 crate::ui::critical(&forward_denied_line(peer, rport, &reason));
                 crate::ui::flush_stderr(Duration::from_millis(800));
-                std::process::exit(FORWARD_DENIED_EXIT);
+                return Err(crate::exit_codes::exit_with(FORWARD_DENIED_EXIT));
             }
             Some(key) = async {
                 match keys_rx.as_mut() {
@@ -2720,7 +2720,7 @@ pub async fn forward_cmd(
                 match key {
                     PanelKey::Quit => {
                         panel_teardown(&view);
-                        std::process::exit(0);
+                        return Ok(());
                     }
                     PanelKey::Copy => {
                         let addr = format!("localhost:{lport}");

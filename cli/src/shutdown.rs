@@ -76,7 +76,7 @@ pub fn arm_force_exit(code: i32, grace: Duration) {
         if code == crate::exit_codes::INTERRUPTED || code == crate::exit_codes::TERMINATED {
             crate::exit_codes::interrupted_exit(code);
         }
-        std::process::exit(code);
+        crate::exit_codes::terminate_process(code);
     });
 }
 
