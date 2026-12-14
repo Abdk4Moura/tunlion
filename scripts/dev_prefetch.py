@@ -154,7 +154,7 @@ def plan(base: str, head: str | None) -> tuple[list[str], list[str]]:
     return sorted(out), reasons
 
 
-def run_background(pkgs: list[str], cranelift: bool) -> None:
+def run_background(pkgs: list[str], cranelift: bool, fuzz: bool = False, jobs: int = 4) -> None:
     STATE.mkdir(parents=True, exist_ok=True)
     pidf = STATE / "pid"
     if pidf.exists():  # a newer state supersedes a running prefetch
@@ -164,10 +164,13 @@ def run_background(pkgs: list[str], cranelift: bool) -> None:
             pass
     sel = " ".join(f"-p {p}" for p in pkgs)
     flag = "--cranelift " if cranelift else ""
+    fuzz_cmd = f"scripts/tl-build --jobs {jobs} {sel} >/dev/null 2>&1; " if fuzz and (ROOT / "scripts/tl-build").exists() else ""
     script = (
-        f"cd {ROOT} && echo \"prefetch $(date +%T): {' '.join(pkgs)}\" && "
+        f"cd {ROOT} && export CARGO_BUILD_JOBS=${{CARGO_BUILD_JOBS:-{jobs}}} && "
+        f"echo \"prefetch $(date +%T): {' '.join(pkgs)}\" && "
         f"cargo check --tests {sel} --message-format short -q; "
         f"scripts/dev.sh {flag}build {' '.join(pkgs)} -q; "
+        f"{fuzz_cmd}"
         f"echo \"prefetch done $(date +%T)\"")
     log = open(STATE / "log", "a")
     nice = ["nice", "-n", "10"] if os.name == "posix" else []
@@ -209,6 +212,8 @@ def main() -> int:
     ap.add_argument("head", nargs="?", help="default: the working tree")
     ap.add_argument("--run", action="store_true", help="build the plan in the background")
     ap.add_argument("--cranelift", action="store_true", help="pass --cranelift to dev.sh")
+    ap.add_argument("--fuzz", action="store_true", help="also warm fuzz profile via scripts/tl-build")
+    ap.add_argument("--jobs", type=int, default=4, help="CARGO_BUILD_JOBS cap (default: 4)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--install-hooks", action="store_true")
@@ -224,7 +229,7 @@ def main() -> int:
             print(f"  {r}")
         print(" ".join(pkgs) if pkgs else "(nothing to warm)")
     if a.run and pkgs:
-        run_background(pkgs, a.cranelift)
+        run_background(pkgs, a.cranelift, a.fuzz, a.jobs)
     return 0
 
 
