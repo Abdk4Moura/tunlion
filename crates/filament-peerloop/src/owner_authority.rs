@@ -14,7 +14,7 @@ use crate::access_store::{
     bridge_store, cred_id, device_id, effective_now, now_utc_secs, PersistentAccessStore,
 };
 use crate::own_enrol::claimed_name;
-use crate::recv::store::{DeviceStore, OverlayKey};
+use crate::recv::store::DeviceStore;
 
 /// Owner authority this device can exercise, read exclusively from the
 /// owner-key registry (`PersistentAccessStore` `held_on` records).
@@ -62,11 +62,7 @@ impl std::fmt::Display for OwnerSignerError {
 impl std::error::Error for OwnerSignerError {}
 
 fn self_device(dir: &Path) -> Option<DeviceKey> {
-    let key_path = dir.join("overlay.ed25519");
-    if !key_path.exists() {
-        return None;
-    }
-    OverlayKey::new(key_path).public_key_bytes().ok()
+    DeviceStore::open(dir).overlay_key().public_key_bytes().ok()
 }
 
 fn short(key: &DeviceKey) -> String {
