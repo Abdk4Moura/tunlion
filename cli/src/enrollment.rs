@@ -55,11 +55,7 @@ pub(crate) async fn enroll_cmd(
 ) -> Result<()> {
     let lease = lease_from_env()?;
     if !json_output {
-        ui::say(&format!(
-            "{} invitation loaded (caps: {})",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-            capability_list_summary(&inv.caps)
-        ));
+        crate::render::enrollment_loaded(&capability_list_summary(&inv.caps));
     }
 
     let transport_context = crate::transport_context::for_root(&crate::settings::config_dir())?;
@@ -101,27 +97,19 @@ pub(crate) async fn enroll_cmd(
     .map_err(|failure| anyhow!("{failure}"))?;
 
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": true,
-                "verb": "join",
-                "joined": true,
-                "name": outcome.name,
-                "devicePub": hex::encode(outcome.device_pub),
-                "ceiling": outcome.ceiling,
-                "expires": outcome.expires,
-                "ephemeral": outcome.ephemeral,
-                "persistsAcrossReconnect": true,
-            }))?
-        );
+        crate::render::json_pretty_value(&json!({
+            "ok": true,
+            "verb": "join",
+            "joined": true,
+            "name": outcome.name,
+            "devicePub": hex::encode(outcome.device_pub),
+            "ceiling": outcome.ceiling,
+            "expires": outcome.expires,
+            "ephemeral": outcome.ephemeral,
+            "persistsAcrossReconnect": true,
+        }))?;
     } else {
-        ui::say(&format!(
-            "{} joined as '{}' with a persisted ceiling (device_pub: {})",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-            outcome.name,
-            hex::encode(outcome.device_pub)
-        ));
+        crate::render::enrollment_joined(&outcome.name, &hex::encode(outcome.device_pub));
     }
     // The owner files a new key under a free name when the one asked for is
     // held by another key (a stale record of this same machine, usually). Say
@@ -151,11 +139,7 @@ pub(crate) async fn enroll_and_send_cmd(
     let enroll_seed: [u8; 32] = ak.enroll_private_key;
     let device_pub = crate::overlay::overlay_pubkey_bytes()?;
 
-    ui::say(&format!(
-        "  {} enrolling as delegated (caps: {})",
-        ui::paint(ui::Tone::Dim, "->"),
-        capability_list_summary(&ak.caps)
-    ));
+    crate::render::enrollment_delegated(&capability_list_summary(&ak.caps));
 
     let enroll_chan = crate::ephemeral::enroll_channel_fp(&ak.issuer_fp);
     let my_uid = mk_uid("a");
@@ -280,10 +264,7 @@ pub(crate) async fn enroll_and_send_cmd(
                             // new behaviour.
                             Ok(result) => result?,
                             Err(_) => {
-                                ui::say(&format!(
-                                    "tunlion: establish for '{pid}' exceeded {}s and was abandoned; the event loop was released (#350)",
-                                    ESTABLISH_BUDGET.as_secs()
-                                ));
+                                crate::render::enrollment_establish_timeout(&pid, ESTABLISH_BUDGET.as_secs());
                                 continue;
                             }
                         }
@@ -315,10 +296,7 @@ pub(crate) async fn enroll_and_send_cmd(
             }
             Ev::ChannelReady(pid, t) => {
                 open_enrollment(&mut conn, &pid, &t, enroll_seed, device_pub, &ak).await;
-                ui::say(&format!(
-                    "  {} enrollment request sent",
-                    ui::paint(ui::Tone::Dim, "->")
-                ));
+                crate::render::enrollment_request_sent();
             }
             Ev::Control(pid, v) => match v["type"].as_str() {
                 Some("identity-auth-key-enroll-challenge") => {
@@ -361,10 +339,7 @@ pub(crate) async fn enroll_and_send_cmd(
                         &ak,
                         &v,
                     )?;
-                    ui::say(&format!(
-                        "  {} joined as {name}",
-                        ui::paint(ui::Tone::Ok, ui::glyph_ok())
-                    ));
+                    crate::render::enrollment_joined_short(&name);
                     // Enrollment complete — break to send files
                     conn.active = Some(pid.clone());
                     break;
@@ -384,11 +359,7 @@ pub(crate) async fn enroll_and_send_cmd(
 
     // Enrollment complete — now send files over the enrolled transport.
     // The owner's daemon applies the ceiling against auth_key.caps.
-    ui::say(&format!(
-        "  {} sending {} file(s)",
-        ui::paint(ui::Tone::Dim, "->"),
-        paths.len()
-    ));
+    crate::render::enrollment_sending_files(paths.len());
     let active_pid = conn.active.as_ref().cloned().unwrap_or_default();
     let t = conn
         .transport_of(&active_pid)
@@ -463,28 +434,13 @@ pub(crate) async fn enroll_and_send_cmd(
         t.send_control(&crate::protocol::end_msg(&id, 0))
             .await
             .map_err(|e| anyhow::anyhow!("failed to send file-end for {name}: {e}"))?;
-        ui::say(&format!(
-            "  {} sent {} ({} bytes)",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-            name,
-            total
-        ));
+        crate::render::enrollment_sent_file(&name, total as u64);
     }
     if let Some(name) = remember {
         // The SIGNED key decides persistence, not this flag (it cannot flip a
         // signature). An ephemeral key cannot be remembered: a durable device
         // needs a join invitation, which mints a persistent key.
-        if ak.ephemeral {
-            ui::say(&format!(
-                "  {} --remember cannot persist this enrollment: the key is signed ephemeral. For a remembered device, the owner mints `tunlion add --for device` and it joins (`tunlion join`).",
-                ui::paint(ui::Tone::Warn, "·"),
-            ));
-        } else {
-            ui::say(&format!(
-                "  {} enrolled persistently as '{name}'",
-                ui::paint(ui::Tone::Ok, ui::glyph_ok())
-            ));
-        }
+        crate::render::enrollment_remember_result(&name, ak.ephemeral);
     }
     Ok(())
 }

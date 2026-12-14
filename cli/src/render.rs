@@ -403,6 +403,193 @@ mod wording {
             "  Removing the network helper runs, as root: launchctl bootout system/{label}, then deletes {plist}, {binary}, {socket} and {log}."
         )
     }
+
+    pub(super) fn proxy_socks_listening(bind: &str, port: u16) -> String {
+        format!("tunlion: SOCKS5 proxy on {bind}:{port} (no TUN, no sudo)")
+    }
+
+    pub(super) fn proxy_point_apps(host_example: &str) -> String {
+        format!("  point apps here; {host_example} rides the mesh, everything else connects directly")
+    }
+
+    pub(super) fn proxy_http_listening(bind: &str, port: u16) -> String {
+        format!("tunlion: HTTP CONNECT proxy on {bind}:{port}")
+    }
+
+    pub(super) fn proxy_pac_line(port: u16) -> String {
+        format!("  PAC file: http://127.0.0.1:{port}/proxy.pac (browsers ask for the same user/password)")
+    }
+
+    pub(super) fn proxy_curl_example(user: &str, token_path: &std::path::Path, port: u16) -> String {
+        format!(
+            "  e.g.  curl -x \"http://{user}:$(cat '{}')@127.0.0.1:{port}\" https://<device>",
+            token_path.display()
+        )
+    }
+
+    pub(super) fn proxy_link_recovered(peer: &str) -> String {
+        format!("tunlion: link to {peer} recovered")
+    }
+
+    pub(super) fn membership_departed(owner_name: &str) -> String {
+        format!(
+            "  {} told {owner_name} you are departing",
+            crate::ui::paint(crate::ui::Tone::Dim, "->")
+        )
+    }
+
+    pub(super) fn membership_depart_ack(owner_name: &str, acked: bool) -> String {
+        if acked {
+            format!(
+                "  {} {owner_name} acknowledged; your slot is freed",
+                crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+            )
+        } else {
+            format!(
+                "  {} departure advisory: if {owner_name} was unreachable, the offline budget still lapses you",
+                crate::ui::paint(crate::ui::Tone::Dim, "·")
+            )
+        }
+    }
+
+    pub(super) fn membership_waiting_pair(a_name: &str, b_name: &str) -> String {
+        format!(
+            "  waiting for {} and {} to be online...",
+            crate::ui::paint(crate::ui::Tone::Bold, a_name),
+            crate::ui::paint(crate::ui::Tone::Bold, b_name)
+        )
+    }
+
+    pub(super) fn membership_vouched_to(dev_name: &str) -> String {
+        format!(
+            "  {} vouched to {}",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()),
+            crate::ui::paint(crate::ui::Tone::Bold, dev_name)
+        )
+    }
+
+    pub(super) fn membership_vouch_done(a_name: &str, b_name: &str) -> String {
+        format!(
+            "  {} {a_name} and {b_name} now know each other (no codes needed)",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+        )
+    }
+
+    pub(super) fn service_installing(unit_path: &str) -> String {
+        format!("tunlion: installing system service at {unit_path}")
+    }
+
+    pub(super) fn service_enabled() -> String {
+        format!(
+            "  {} system service enabled; CAP_NET_ADMIN comes from systemd, so no setcap on update",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+        )
+    }
+
+    pub(super) fn service_sudoers_ok(user: &str) -> String {
+        format!(
+            "  {} passwordless `systemctl restart tunlion` for {user}",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+        )
+    }
+
+    pub(super) fn service_macos_ok() -> String {
+        format!(
+            "  {} installed as a system service (autostart at boot)",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+        )
+    }
+
+    pub(super) fn enrollment_loaded(caps: &str) -> String {
+        format!(
+            "{} invitation loaded (caps: {caps})",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+        )
+    }
+
+    pub(super) fn enrollment_joined(name: &str, device_pub_hex: &str) -> String {
+        format!(
+            "{} joined as '{name}' with a persisted ceiling (device_pub: {device_pub_hex})",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+        )
+    }
+
+    pub(super) fn enrollment_delegated(caps: &str) -> String {
+        format!(
+            "  {} enrolling as delegated (caps: {caps})",
+            crate::ui::paint(crate::ui::Tone::Dim, "->")
+        )
+    }
+
+    pub(super) fn enrollment_establish_timeout(pid: &str, secs: u64) -> String {
+        format!(
+            "tunlion: establish for '{pid}' exceeded {secs}s and was abandoned; the event loop was released (#350)"
+        )
+    }
+
+    pub(super) fn enrollment_request_sent() -> String {
+        format!("  {} enrollment request sent", crate::ui::paint(crate::ui::Tone::Dim, "->"))
+    }
+
+    pub(super) fn enrollment_joined_short(name: &str) -> String {
+        format!("  {} joined as {name}", crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()))
+    }
+
+    pub(super) fn enrollment_sending_files(count: usize) -> String {
+        format!("  {} sending {count} file(s)", crate::ui::paint(crate::ui::Tone::Dim, "->"))
+    }
+
+    pub(super) fn enrollment_sent_file(name: &str, total: u64) -> String {
+        format!(
+            "  {} sent {name} ({total} bytes)",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+        )
+    }
+
+    pub(super) fn enrollment_ephemeral_remember_warn() -> String {
+        format!(
+            "  {} --remember cannot persist this enrollment: the key is signed ephemeral. For a remembered device, the owner mints `tunlion add --for device` and it joins (`tunlion join`).",
+            crate::ui::paint(crate::ui::Tone::Warn, "·")
+        )
+    }
+
+    pub(super) fn enrollment_persistent_ok(name: &str) -> String {
+        format!(
+            "  {} enrolled persistently as '{name}'",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+        )
+    }
+
+    pub(super) fn folder_shared_terminal_unavailable(label: &str) -> String {
+        format!("  Shared terminal unavailable: {label}")
+    }
+
+    pub(super) fn folder_unavailable(label: &str) -> String {
+        format!("  Folder unavailable: {label}")
+    }
+
+    pub(super) fn folder_header(name_label: &str, read_only: bool) -> String {
+        format!(
+            "  \u{2713} Folder {name_label} \u{b7} {}",
+            if read_only { "read-only" } else { "read & write" }
+        )
+    }
+
+    pub(super) fn folder_entries_count(count: usize) -> String {
+        format!("  Folder entries ({count}):")
+    }
+
+    pub(super) fn folder_entry_row(name_label: &str, size: u64) -> String {
+        format!("    {name_label} · {size} bytes")
+    }
+
+    pub(super) fn folder_preview_header(len: usize, size: u64, sha_hex: &str) -> String {
+        format!("  Read preview: {len} of {size} bytes · SHA-256 {sha_hex}")
+    }
+
+    pub(super) fn folder_downloaded(path_label: &str, bytes: u64, sha_hex: &str) -> String {
+        format!("  Download complete: {path_label} · {bytes} bytes · local SHA-256 {sha_hex}")
+    }
 }
 
 pub(crate) fn indented_line(line: &str) {
@@ -770,4 +957,158 @@ pub(crate) fn utun_helper_offer_failed(err: &anyhow::Error, install_cmd: &str) {
 
 pub(crate) fn utun_helper_removing(label: &str, plist: &str, binary: &str, socket: &str, log: &str) {
     ui::say(&wording::utun_helper_removing(label, plist, binary, socket, log));
+}
+
+pub(crate) fn proxy_socks_listening(bind: &str, port: u16) {
+    ui::say(&wording::proxy_socks_listening(bind, port));
+}
+
+pub(crate) fn proxy_serve_banner(host_example: &str, usage_lines: &[String], no_daemon: bool) {
+    ui::say(&wording::proxy_point_apps(host_example));
+    for l in usage_lines {
+        ui::say(l);
+    }
+    if no_daemon {
+        ui::say(&ui::paint(
+            ui::Tone::Dim,
+            "  note: no local daemon; each device connection brings up its own link. `tunlion up` makes them instant.",
+        ));
+    }
+}
+
+pub(crate) fn proxy_http_banner(bind: &str, port: u16, user: &str, token_path: &std::path::Path) {
+    ui::say(&wording::proxy_http_listening(bind, port));
+    ui::say(&wording::proxy_pac_line(port));
+    ui::say(&wording::proxy_curl_example(user, token_path, port));
+}
+
+pub(crate) fn proxy_link_recovered(peer: &str) {
+    ui::say(&wording::proxy_link_recovered(peer));
+}
+
+pub(crate) fn membership_departed(owner_name: &str) {
+    ui::say(&wording::membership_departed(owner_name));
+}
+
+pub(crate) fn membership_depart_ack(owner_name: &str, acked: bool) {
+    ui::say(&wording::membership_depart_ack(owner_name, acked));
+}
+
+pub(crate) fn membership_waiting_pair(a_name: &str, b_name: &str) {
+    ui::say(&wording::membership_waiting_pair(a_name, b_name));
+}
+
+pub(crate) fn membership_vouched_to(dev_name: &str) {
+    ui::say(&wording::membership_vouched_to(dev_name));
+}
+
+pub(crate) fn membership_vouch_done(a_name: &str, b_name: &str) {
+    ui::say(&wording::membership_vouch_done(a_name, b_name));
+}
+
+pub(crate) fn service_installing(unit_path: &str, am_root: bool) {
+    ui::say(&wording::service_installing(unit_path));
+    if !am_root {
+        ui::say("  (one-time sudo for the system unit; updates afterward need none)");
+    }
+}
+
+pub(crate) fn service_manual_install(unit_path: &str, unit: &str, exe: &str) {
+    ui::say("tunlion: could not elevate; install the system unit by hand:");
+    ui::say(&format!("  sudo tee {unit_path} >/dev/null <<'UNIT'\n{unit}UNIT"));
+    ui::say(&format!("  sudo setcap -r {exe} 2>/dev/null || true"));
+    ui::say("  sudo systemctl daemon-reload && sudo systemctl enable --now tunlion");
+}
+
+pub(crate) fn service_enabled() {
+    ui::say(&wording::service_enabled());
+    ui::say("  logs: journalctl -u tunlion");
+}
+
+pub(crate) fn service_enable_failed() {
+    ui::say("  wrote the unit, but `systemctl daemon-reload` / `enable --now tunlion` failed");
+}
+
+pub(crate) fn service_sudoers_ok(user: &str) {
+    ui::say(&wording::service_sudoers_ok(user));
+}
+
+pub(crate) fn service_sudoers_skipped() {
+    ui::say("  (skipped the restart sudoers rule: visudo validation failed)");
+}
+
+pub(crate) fn service_macos_ok() {
+    ui::say(&wording::service_macos_ok());
+}
+
+pub(crate) fn enrollment_loaded(caps: &str) {
+    ui::say(&wording::enrollment_loaded(caps));
+}
+
+pub(crate) fn enrollment_joined(name: &str, device_pub_hex: &str) {
+    ui::say(&wording::enrollment_joined(name, device_pub_hex));
+}
+
+pub(crate) fn enrollment_delegated(caps: &str) {
+    ui::say(&wording::enrollment_delegated(caps));
+}
+
+pub(crate) fn enrollment_establish_timeout(pid: &str, secs: u64) {
+    ui::say(&wording::enrollment_establish_timeout(pid, secs));
+}
+
+pub(crate) fn enrollment_request_sent() {
+    ui::say(&wording::enrollment_request_sent());
+}
+
+pub(crate) fn enrollment_joined_short(name: &str) {
+    ui::say(&wording::enrollment_joined_short(name));
+}
+
+pub(crate) fn enrollment_sending_files(count: usize) {
+    ui::say(&wording::enrollment_sending_files(count));
+}
+
+pub(crate) fn enrollment_sent_file(name: &str, total: u64) {
+    ui::say(&wording::enrollment_sent_file(name, total));
+}
+
+pub(crate) fn enrollment_remember_result(name: &str, ephemeral: bool) {
+    if ephemeral {
+        ui::say(&wording::enrollment_ephemeral_remember_warn());
+    } else {
+        ui::say(&wording::enrollment_persistent_ok(name));
+    }
+}
+
+pub(crate) fn folder_shared_terminal_unavailable(label: &str) {
+    ui::say(&wording::folder_shared_terminal_unavailable(label));
+}
+
+pub(crate) fn folder_unavailable(label: &str) {
+    ui::say(&wording::folder_unavailable(label));
+}
+
+pub(crate) fn folder_header(name_label: &str, read_only: bool) {
+    ui::say(&wording::folder_header(name_label, read_only));
+}
+
+pub(crate) fn folder_listing(entries: &[(String, u64)]) {
+    ui::say(&wording::folder_entries_count(entries.len()));
+    for (name_label, size) in entries {
+        ui::say(&wording::folder_entry_row(name_label, *size));
+    }
+}
+
+pub(crate) fn folder_preview(len: usize, size: u64, sha_hex: &str, escaped: &str) {
+    ui::say(&wording::folder_preview_header(len, size, sha_hex));
+    indented_line(escaped);
+}
+
+pub(crate) fn folder_downloaded(path_label: &str, bytes: u64, sha_hex: &str) {
+    ui::say(&wording::folder_downloaded(path_label, bytes, sha_hex));
+}
+
+pub(crate) fn folder_unmounted_note() {
+    ui::say("  OS mount and device-name DNS integration are unavailable; this is not a mounted folder.");
 }
