@@ -643,7 +643,7 @@ mod shell {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
     // ---- the helper (root) ----------------------------------------------
 
