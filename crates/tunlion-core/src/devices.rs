@@ -629,7 +629,7 @@ fn engine_access(
     let self_key = opened
         .as_ref()
         .as_ref()
-        .and_then(|_| crate::host::existing_device_key(&dir.join("overlay.ed25519")))
+        .and_then(|_| crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path()))
         .and_then(|k| k.public_key_bytes().ok());
     let opened_for_grants = Arc::clone(&opened);
     let grants = move |subject: &[u8; 32], capability: &str| {

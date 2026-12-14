@@ -26,7 +26,7 @@ use crate::recv::store::{
 };
 
 pub const ROSTER_STATE_FILE: &str = "roster-state.json";
-pub const ROSTER_FILE: &str = "roster.json";
+pub use crate::recv::store::ROSTER_FILE;
 
 #[derive(Default)]
 struct OwnerState {

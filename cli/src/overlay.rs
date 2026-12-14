@@ -9,8 +9,12 @@ use anyhow::Result;
 
 pub use filament_overlay::*;
 
+pub(crate) fn key() -> filament_peerloop::recv::store::OverlayKey {
+    filament_peerloop::recv::store::OverlayKey::new(key_path())
+}
+
 pub(crate) fn key_path() -> std::path::PathBuf {
-    crate::platform::Paths::config_path("overlay.ed25519")
+    crate::platform::Paths::config_path(filament_peerloop::recv::store::OVERLAY_KEY_FILE)
 }
 
 fn seq_path() -> std::path::PathBuf {

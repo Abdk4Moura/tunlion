@@ -142,7 +142,8 @@ fn stored_public_key(dir: &Path) -> Option<[u8; 33]> {
 }
 
 fn self_device(dir: &Path) -> Option<DeviceKey> {
-    crate::host::existing_device_key(&dir.join("overlay.ed25519")).and_then(|k| k.public_key_bytes().ok())
+    crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path())
+        .and_then(|k| k.public_key_bytes().ok())
 }
 
 /// The verifier the chip key's assertions must pass here before anything is
@@ -505,7 +506,7 @@ pub fn bootstrap_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32
                 return Err(anyhow::anyhow!("an owner-key registry already exists"));
             }
             let overlay =
-                filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
+                filament_peerloop::recv::store::OverlayKey::in_dir(dir);
             let me = overlay.public_key_bytes()?;
             let res = (|| -> Result<[u8; 32], CoreError> {
                 let mut ps = bootstrap_rooted_store(dir, &me, words)?;
@@ -589,7 +590,7 @@ pub fn recover_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32],
     if owner_authority(dir) == OwnerAuthority::OwnerDevice {
         return Err(CoreError::AlreadyExists);
     }
-    let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
+    let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(dir);
     let me = overlay
         .public_key_bytes()
         .map_err(|e| CoreError::Identity(format!("device key: {e}")))?;

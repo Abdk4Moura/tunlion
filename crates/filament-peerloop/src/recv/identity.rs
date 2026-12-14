@@ -606,7 +606,7 @@ impl IdentityService {
     }
 
     pub fn is_armed(&self) -> bool {
-        self.store.is_armed()
+        crate::recv::store::ArmedStore::open(self.store.root()).is_armed()
     }
 }
 

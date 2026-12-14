@@ -123,12 +123,16 @@ pub(crate) use filament_peerloop::removal::{
 
 /// Is this device key revoked by a revocation kept apart from any record?
 pub(crate) fn device_key_revoked(device_pub: &[u8; 32], now: u64) -> bool {
-    crate::devices_store::store().device_key_revoked(device_pub, now)
+    filament_peerloop::recv::store::RevocationStore::open(crate::platform::Paths::config_dir())
+        .device_key_revoked(device_pub, now)
 }
 
 /// Lift the block a `forget` left on `device_pub`, for an explicit re-add.
 pub(crate) fn lift_key_revocation(device_pub: &[u8; 32]) -> Result<Vec<(String, u64, String)>> {
-    let path = crate::devices_store::store().key_revocations_path();
+    let path = filament_peerloop::recv::store::RevocationStore::open(
+        crate::platform::Paths::config_dir(),
+    )
+    .path();
     lift_key_revocations_at(&path, Some(device_pub), None)
 }
 

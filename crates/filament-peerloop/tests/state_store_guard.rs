@@ -190,7 +190,7 @@ fn revoked_keys_json_has_one_owner() {
     check_state_file_ownership(
         "revoked-keys.json",
         &[
-            "crates/filament-peerloop/src/recv/store.rs",
+            "crates/filament-peerloop/src/recv/store/revocations.rs",
             "cli/src/state_files.rs",
         ],
     );
@@ -213,8 +213,7 @@ fn roster_json_has_one_owner() {
     check_state_file_ownership(
         "roster.json",
         &[
-            "crates/filament-peerloop/src/recv/store.rs",
-            "crates/filament-peerloop/src/recv/roster.rs",
+            "crates/filament-peerloop/src/recv/store/roster.rs",
             "cli/src/mount_cmd.rs",
         ],
     );
@@ -225,8 +224,136 @@ fn transfers_json_has_one_owner() {
     check_state_file_ownership(
         "transfers.json",
         &[
+            "crates/filament-peerloop/src/recv/store/transfers.rs",
+            "cli/src/mount_cmd.rs",
+        ],
+    );
+}
+
+#[test]
+fn caps_json_has_one_owner() {
+    check_state_file_ownership(
+        "caps.json",
+        &[
+            "crates/filament-peerloop/src/access_store.rs",
+            "cli/src/state_files.rs",
+            "cli/src/mount_cmd.rs",
+            "cli/src/platform/mod.rs",
+        ],
+    );
+}
+
+#[test]
+fn used_invitations_json_has_one_owner() {
+    check_state_file_ownership(
+        "used-invitations.json",
+        &[
+            "crates/filament-peerloop/src/recv/store.rs",
+            "crates/filament-peerloop/src/recv/store/invitations.rs",
+            "cli/src/state_files.rs",
+            "cli/src/mount_cmd.rs",
+        ],
+    );
+}
+
+#[test]
+fn overlay_key_has_one_owner() {
+    check_state_file_ownership(
+        "overlay.ed25519",
+        &[
             "crates/filament-peerloop/src/recv/store.rs",
             "cli/src/mount_cmd.rs",
+            "cli/src/platform/mod.rs",
+        ],
+    );
+}
+
+#[test]
+fn requests_json_has_one_owner() {
+    check_state_file_ownership(
+        "requests.json",
+        &[
+            "cli/src/main.rs",
+            "cli/src/mount_cmd.rs",
+        ],
+    );
+}
+
+#[test]
+fn expose_json_has_one_owner() {
+    check_state_file_ownership(
+        "expose.json",
+        &[
+            "cli/src/expose.rs",
+            "cli/src/mount_cmd.rs",
+        ],
+    );
+}
+
+#[test]
+fn mounts_json_has_one_owner() {
+    check_state_file_ownership(
+        "mounts.json",
+        &[
+            "cli/src/mount.rs",
+            "crates/filament-peerloop/src/mount/daemon.rs",
+            "cli/src/mount_cmd.rs",
+        ],
+    );
+}
+
+#[test]
+fn proxy_json_has_one_owner() {
+    check_state_file_ownership(
+        "proxy.json",
+        &[
+            "cli/src/proxy_state.rs",
+            "cli/src/mount_cmd.rs",
+        ],
+    );
+}
+
+#[test]
+fn l2_allow_json_has_one_owner() {
+    check_state_file_ownership(
+        "l2-allow.json",
+        &[
+            "cli/src/l2_policy.rs",
+            "crates/filament-peerloop/src/l2/mux.rs",
+            "cli/src/mount_cmd.rs",
+        ],
+    );
+}
+
+#[test]
+fn signaling_dns_json_has_one_owner() {
+    check_state_file_ownership(
+        "signaling-dns.json",
+        &[
+            "crates/filament-transport/src/net/resolve.rs",
+            "cli/src/mount_cmd.rs",
+        ],
+    );
+}
+
+#[test]
+fn recent_json_has_one_owner() {
+    check_state_file_ownership(
+        "recent.json",
+        &[
+            "cli/src/first_screen.rs",
+        ],
+    );
+}
+
+#[test]
+fn device_id_has_one_owner() {
+    check_state_file_ownership(
+        "device.id",
+        &[
+            "cli/src/main.rs",
+            "cli/src/mount_cmd.rs",
+            "cli/src/platform/mod.rs",
         ],
     );
 }

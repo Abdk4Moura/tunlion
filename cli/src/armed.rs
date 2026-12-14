@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 pub use filament_peerloop::invitation::Outstanding;
 
 use filament_peerloop::invitation::withdraw as withdraw_from_store;
-use filament_peerloop::recv::store::ArmedInvitation;
+use filament_peerloop::recv::store::{ArmedInvitation, ArmedStore};
 
 /// What a mint records about an invitation besides its key and expiry.
 #[derive(Debug, Clone, Default)]
@@ -67,7 +67,8 @@ pub fn arm(key_id: String, expires_at: u64, meta: ArmMeta) {
     };
     // The daemon reads armed.json on its next tick; a failed write means the
     // invitation is not armed, which the mint reports through its own result.
-    let _ = crate::devices_store::store().arm_invitation(entry, crate::identity::now_secs());
+    let _ = ArmedStore::open(crate::platform::Paths::config_dir())
+        .arm_invitation(entry, crate::identity::now_secs());
 }
 
 /// Every invitation that can still be claimed on this device, oldest first.
@@ -102,7 +103,7 @@ pub fn withdraw(o: &Outstanding) -> anyhow::Result<()> {
 /// certificate like a device's, so without this the owner's `devices` filed
 /// a guest under FLEET, "your devices".
 pub fn invitee_kind(key_id: &str) -> Option<String> {
-    crate::devices_store::store().invitee_kind(key_id)
+    ArmedStore::open(crate::platform::Paths::config_dir()).invitee_kind(key_id)
 }
 
 /// The name the owner chose for whoever enrols with this key, while the key
@@ -110,18 +111,18 @@ pub fn invitee_kind(key_id: &str) -> Option<String> {
 /// under the JOINER's hostname, not "beta": the owner's choice was dropped at
 /// the mint.
 pub fn invitee_name(key_id: &str) -> Option<String> {
-    crate::devices_store::store().invitee_name(key_id)
+    ArmedStore::open(crate::platform::Paths::config_dir()).invitee_name(key_id)
 }
 
 /// Drop a key from the armed set (called when it burns, or on explicit disarm).
 pub fn disarm(key_id: &str) {
-    let _ = crate::devices_store::store().disarm_invitation(key_id);
+    let _ = ArmedStore::open(crate::platform::Paths::config_dir()).disarm_invitation(key_id);
 }
 
 /// Any unexpired armed key? Prunes expired entries on read, so the file self-
 /// cleans and a stale entry never keeps the room open.
 pub fn is_armed() -> bool {
-    crate::devices_store::store().is_armed()
+    ArmedStore::open(crate::platform::Paths::config_dir()).is_armed()
 }
 
 #[cfg(test)]

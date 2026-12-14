@@ -304,7 +304,17 @@ pub fn invitation_ledger_at(
 }
 
 
-impl DeviceStore {
+/// Explicit-root store owning `armed.json` and `armed.json.lock`.
+#[derive(Clone, Debug)]
+pub struct ArmedStore {
+    root: PathBuf,
+}
+
+impl ArmedStore {
+    pub fn open(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
     pub fn armed_path(&self) -> PathBuf {
         self.root.join("armed.json")
     }
@@ -455,6 +465,9 @@ impl DeviceStore {
             .find(|e| e.key_id == key_id)
             .and_then(|e| e.kind)
     }
+}
+
+impl DeviceStore {
 
     /// Durable invitation-use count, keyed by the enrolment public key. This is
     /// the cross-restart replay guard; the in-memory burn is only the live

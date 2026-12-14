@@ -581,8 +581,9 @@ impl DeviceStore {
             .iter()
             .find(|record| record["name"].as_str() == Some(plan.name.as_str()));
         preflight(plan, current)?;
+        let revocations = crate::recv::store::RevocationStore::open(self.root());
         if plan.write_key_block || plan.lift_key_block {
-            self.key_revocation_entries()?;
+            revocations.entries()?;
         }
 
         let mut key_block_written = false;
@@ -592,7 +593,7 @@ impl DeviceStore {
             else {
                 bail!("a forget plan with a key block needs a device key and an expiry");
             };
-            self.with_key_revocations_mut(|entries| {
+            revocations.with_entries_mut(|entries| {
                 push_key_block(
                     entries,
                     device_key,
@@ -607,7 +608,7 @@ impl DeviceStore {
         }
 
         let key_blocks_lifted = if plan.mode == RemovalMode::Restore && plan.lift_key_block {
-            self.with_key_revocations_mut(|entries| {
+            revocations.with_entries_mut(|entries| {
                 let lifted = take_key_blocks(
                     entries,
                     plan.device_key.as_ref(),

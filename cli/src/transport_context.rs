@@ -6,7 +6,7 @@ pub(crate) fn for_root(root: &Path) -> std::io::Result<TransportContext> {
     let root = if root.is_absolute() { root.to_path_buf() } else { std::env::current_dir()?.join(root) };
     let membership_root = root.clone();
     Ok(TransportContext::new(
-        Some(root.join("signaling-dns.json")),
+        Some(filament_transport::net::signaling_dns_cache_path(&root)),
         move |key, peer| crate::settings::get_str_at(&root, key, peer),
         move |peer| crate::settings::raw_membership_at(&membership_root, peer),
     ))

@@ -83,7 +83,7 @@ pub(crate) fn local_device_cert() -> Option<identity::DeviceCert> {
     filament_peerloop::recv::identity::local_device_cert(
         &crate::devices_store::store(),
         &filament_peerloop::recv::store::OverlayKey::new(
-            crate::platform::Paths::config_path("overlay.ed25519"),
+            crate::overlay::key_path(),
         ),
         &display_name(),
     )
