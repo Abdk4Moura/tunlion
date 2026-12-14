@@ -886,7 +886,33 @@ fn redeem_persist_grant(
     let our_pub = overlay
         .public_key_bytes()
         .map_err(|e| CoreError::Identity(format!("cannot read this device's key: {e}")))?;
-    if path.exists() {
+    let has_owner_authority = !matches!(
+        crate::owner_key::owner_authority(dir),
+        crate::OwnerAuthority::None | crate::OwnerAuthority::Bootstrap
+    );
+    if has_owner_authority {
+        return Err(CoreError::Refused(
+            "this device already holds a certificate; refusing to overwrite it".into(),
+        ));
+    }
+    if let Some(cert_val) = grant.get("device_cert").filter(|v| !v.is_null()) {
+        let cert = DeviceCert::from_json(cert_val)
+            .ok_or_else(|| CoreError::Refused("the enrolment carried no certificate".into()))?;
+        if cert.device_pub != our_pub {
+            return Err(CoreError::Refused(
+                "the certificate names a different device; refusing it".into(),
+            ));
+        }
+        cert.verify(filament_id::now_secs())
+            .map_err(|e| CoreError::Refused(format!("the certificate does not verify: {e}")))?;
+        if let Some(existing) = redeem_expose_cert(dir, store) {
+            if !existing.is_self_cert() && existing.user_pub == cert.user_pub {
+                return Err(CoreError::Refused(
+                    "this device already holds a certificate; refusing to overwrite it".into(),
+                ));
+            }
+        }
+    } else if path.exists() {
         return Err(CoreError::Refused(
             "this device already holds a certificate; refusing to overwrite it".into(),
         ));
@@ -912,7 +938,7 @@ fn redeem_persist_grant(
             frames.push(bytes);
         }
         let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-        filament_peerloop::access_store::activate_from_join_bundle(
+        filament_peerloop::access_store::replace_from_join_bundle(
             dir,
             &our_pub,
             expected_root,
@@ -923,6 +949,22 @@ fn redeem_persist_grant(
         .map_err(|e| CoreError::Refused(format!("the enrolment bundle did not verify: {e:#}")))?;
     } else {
         return Err(CoreError::Refused("the enrolment carried no certificate".into()));
+    }
+    if let Some(cert_val) = grant.get("device_cert").filter(|v| !v.is_null()) {
+        if let Some(cert) = DeviceCert::from_json(cert_val) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let owner_name = filament_peerloop::own_enrol::claimed_name(
+                grant["owner_name"].as_str().unwrap_or("owner"),
+            );
+            let body = serde_json::to_string_pretty(&serde_json::json!({
+                "name": owner_name,
+                "cert": cert.to_json(),
+            }))
+            .map_err(|e| CoreError::Identity(e.to_string()))?;
+            std::fs::write(&path, body).map_err(|e| CoreError::Identity(e.to_string()))?;
+        }
     }
     if let Some(rv) = grant["fleet_rv"].as_str() {
         let _ = store.store_fleet_rv(rv);
@@ -1039,8 +1081,13 @@ async fn run_redeem(
 
     let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
     let local_cert = redeem_expose_cert(&dir, &store);
+    let has_owner_authority = !matches!(
+        crate::owner_key::owner_authority(&dir),
+        crate::OwnerAuthority::None | crate::OwnerAuthority::Bootstrap
+    );
     let certless_at_start = local_cert.is_none()
-        || !store.local_device_cert_path().is_file();
+        || !store.local_device_cert_path().is_file()
+        || !has_owner_authority;
     let expose_cert = redeem_expose_cert(&dir, &store);
     let caps = pair_v2_caps();
     let scope = filament_id::IntroScope::Device.to_byte();

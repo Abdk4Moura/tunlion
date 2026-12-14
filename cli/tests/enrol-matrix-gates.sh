@@ -273,6 +273,51 @@ else
   fi
 fi
 
+# --- C7: dovm-shaped fixture (existing overlay.ed25519 + stale device-cert.json from old owner, no reset) -> new owner ---
+say "C7: dovm-shaped fixture (existing overlay.ed25519 + stale legacy cert, no reset) -> new owner"
+DOLD="$WORK/old-owner"
+DOVM="$WORK/dovm-stale"
+mkdir -p "$DOLD" "$DOVM"
+timeout -k 5 30 env TUNLION_CONFIG_DIR="$DOLD" "$BIN" init --name old-owner --recovery-file "$DOLD/recovery.txt" --yes > /dev/null 2>&1
+timeout -k 5 15 env TUNLION_CONFIG_DIR="$DOVM" "$BIN" set name dovm-stale > /dev/null 2>&1 || true
+: > "$WORK/c7-old-add.log"
+env TUNLION_CONFIG_DIR="$DOLD" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c7-old-add.log" 2>&1 &
+OLD_ADD_PID=$!
+CODE_C7_OLD="$(wait_for_code "$WORK/c7-old-add.log" "$OLD_ADD_PID" || true)"
+if [ -z "$CODE_C7_OLD" ]; then
+  bad "C7: old owner setup did not emit a code"
+  kill "$OLD_ADD_PID" 2>/dev/null || true
+else
+  timeout -k 5 30 env TUNLION_CONFIG_DIR="$DOVM" "$BIN" --server "$SERVER" join "$CODE_C7_OLD" > "$WORK/c7-old-join.log" 2>&1 || true
+  wait "$OLD_ADD_PID" || true
+  KEY_SHA_BEFORE="$(sha256sum "$DOVM/overlay.ed25519" | awk '{print $1}')"
+  OLD_CERT_SHA="$(sha256sum "$DOVM/identity/device-cert.json" | awk '{print $1}')"
+  : > "$WORK/c7-add.log"
+  env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c7-add.log" 2>&1 &
+  ADD_PID=$!
+  CODE_C7="$(wait_for_code "$WORK/c7-add.log" "$ADD_PID" || true)"
+  if [ -z "$CODE_C7" ]; then
+    bad "C7: new owner add did not emit a code"
+    kill "$ADD_PID" 2>/dev/null || true
+  else
+    timeout -k 5 30 env TUNLION_CONFIG_DIR="$DOVM" "$BIN" --server "$SERVER" join "$CODE_C7" > "$WORK/c7-join.log" 2>&1
+    J_RC=$?
+    wait "$ADD_PID"; A_RC=$?
+    KEY_SHA_AFTER="$(sha256sum "$DOVM/overlay.ed25519" | awk '{print $1}')"
+    NEW_CERT_SHA="$(sha256sum "$DOVM/identity/device-cert.json" | awk '{print $1}')"
+    T_INV="$(device_tier "$DO" "dovm-stale")"
+    T_JOIN="$(device_tier "$DOVM" "owner-mesh")"
+    if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] \
+       && [ "$KEY_SHA_BEFORE" = "$KEY_SHA_AFTER" ] \
+       && [ "$OLD_CERT_SHA" != "$NEW_CERT_SHA" ] \
+       && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ]; then
+      ok "C7: dovm-shaped stale cert re-enrolled keeping overlay.ed25519 (inv=$T_INV join=$T_JOIN)"
+    else
+      bad "C7: expected FLEET on both sides with unchanged overlay.ed25519 and refreshed cert (A_RC=$A_RC J_RC=$J_RC key_same=$([ "$KEY_SHA_BEFORE" = "$KEY_SHA_AFTER" ] && echo yes || echo no) cert_changed=$([ "$OLD_CERT_SHA" != "$NEW_CERT_SHA" ] && echo yes || echo no) inv=$T_INV join=$T_JOIN)"
+    fi
+  fi
+fi
+
 # --- Android Emulator rows (A1, A2) ---
 if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
   ADB_BIN="${ADB:-/work/builder/agents/android/tools/sdk/platform-tools/adb}"
@@ -377,6 +422,27 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
   say "A1: own + loadable -> Android emulator clean install (name=EmuOwn)"
   emu_prepare_clean
   : > "$WORK/a1-add.log"
+  : > "$WORK/a1-milestones.txt"
+  python3 - "$WORK/a1-add.log" "$WORK/a1-milestones.txt" <<'PY' &
+import sys, time
+log_path, out_path = sys.argv[1], sys.argv[2]
+seen = {}
+deadline = time.monotonic() + 60
+with open(out_path, "w") as out:
+    while time.monotonic() < deadline and len(seen) < 3:
+        try:
+            text = open(log_path, errors="replace").read()
+        except OSError:
+            text = ""
+        now_ms = int(time.time() * 1000)
+        for key, needle in [("code_shown", '"event":"code"'), ("claimed", "Code claimed"), ("verified", "Verified end to end")]:
+            if key not in seen and needle in text:
+                seen[key] = now_ms
+                out.write(f"{key}={now_ms}\n")
+                out.flush()
+        time.sleep(0.02)
+PY
+  MS_PID=$!
   T_A1_START=$(date +%s%3N)
   env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/a1-add.log" 2>&1 &
   ADD_PID=$!
@@ -384,7 +450,7 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
   T_A1_CODE=$(date +%s%3N)
   if [ -z "$CODE_A1" ]; then
     bad "A1: add did not emit a code"
-    kill "$ADD_PID" 2>/dev/null || true
+    kill "$ADD_PID" "$MS_PID" 2>/dev/null || true
   else
     if emu_drive_join "$CODE_A1" "EmuOwn"; then
       T_A1_TAPPED=$(date +%s%3N)
@@ -395,6 +461,8 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
       T_A1_ENROLLED=$T_A1_TAPPED
       kill "$ADD_PID" 2>/dev/null || true; A_RC=1
     fi
+    kill "$MS_PID" 2>/dev/null || true
+    wait "$MS_PID" 2>/dev/null || true
     UI_JOINED=0
     if emu_wait_text "This phone joined"; then
       UI_JOINED=1
@@ -414,12 +482,22 @@ if [ "${ENROL_MATRIX_EMU:-0}" = "1" ]; then
         UI_HOME_FLEET=0
       fi
     fi
+    EMU_FLEET_OK=0
+    if $A shell run-as "$EMU_PKG" test -f files/tunlion/state/access/objects.log 2>/dev/null \
+       && $A shell run-as "$EMU_PKG" grep -q '"owner-host"' files/tunlion/state/devices.json 2>/dev/null; then
+      EMU_FLEET_OK=1
+    fi
     T_A1_HOME=$(date +%s%3N)
-    say "A1 timings: code_shown=$((T_A1_CODE - T_A1_START))ms enrolled=$((T_A1_ENROLLED - T_A1_TAPPED))ms ui_joined=$((T_A1_VERIFIED - T_A1_TAPPED))ms home=$((T_A1_HOME - T_A1_VERIFIED))ms"
-    if [ "$A_RC" -eq 0 ] && [ "$UI_JOINED" -eq 1 ] && [ "$UI_HOME_FLEET" -eq 1 ] && [ "$T_INV" = "FLEET" ] && echo "$UI_TXT" | grep -q "It's one of your devices now"; then
-      ok "A1: EmuOwn is FLEET on inviter, Android shows owned, and Home lists owner-host under Your devices"
+    MS_CLAIMED=$(grep '^claimed=' "$WORK/a1-milestones.txt" | cut -d= -f2 || true)
+    MS_VERIFIED=$(grep '^verified=' "$WORK/a1-milestones.txt" | cut -d= -f2 || true)
+    D_CLAIMED="na"; D_VERIFIED="na"
+    [ -n "$MS_CLAIMED" ] && D_CLAIMED="$((MS_CLAIMED - T_A1_TAPPED))ms"
+    [ -n "$MS_VERIFIED" ] && D_VERIFIED="$((MS_VERIFIED - T_A1_TAPPED))ms"
+    say "A1 timings: code_shown=$((T_A1_CODE - T_A1_START))ms claimed=$D_CLAIMED verified=$D_VERIFIED enrolled=$((T_A1_ENROLLED - T_A1_TAPPED))ms ui_joined=$((T_A1_VERIFIED - T_A1_TAPPED))ms home=$((T_A1_HOME - T_A1_VERIFIED))ms"
+    if [ "$A_RC" -eq 0 ] && [ "$UI_JOINED" -eq 1 ] && [ "$UI_HOME_FLEET" -eq 1 ] && [ "$EMU_FLEET_OK" -eq 1 ] && [ "$T_INV" = "FLEET" ] && echo "$UI_TXT" | grep -q "It's one of your devices now"; then
+      ok "A1: EmuOwn is FLEET on inviter, Android persisted rooted access/ + owner-host, shows owned, and Home lists owner-host as FLEET"
     else
-      bad "A1: expected EmuOwn=FLEET, owned UI, and Home owner-host (A_RC=$A_RC ui_joined=$UI_JOINED home_fleet=$UI_HOME_FLEET inv_EmuOwn=$T_INV dev_tier=$(device_tier "$DA" "device"))"
+      bad "A1: expected EmuOwn=FLEET, rooted access/, owned UI, and Home owner-host (A_RC=$A_RC ui_joined=$UI_JOINED home_fleet=$UI_HOME_FLEET emu_fleet=$EMU_FLEET_OK inv_EmuOwn=$T_INV dev_tier=$(device_tier "$DA" "device"))"
     fi
   fi
 
