@@ -17,6 +17,14 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
+# Line-tables-only for dev and test keeps backtraces readable without paying
+# for full DWARF generation and linking on every edit.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+
 # Per-PR platform build (the `build (<target>)` checks on pull_request). It
 # proves every shipped target still compiles and links without paying for the
 # single-threaded fat-LTO link of the real artefact. Not release evidence: the
