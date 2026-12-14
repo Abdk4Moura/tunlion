@@ -1130,13 +1130,21 @@ fn spawn_detached_inner(
     let (reader, _writer_keep) = if with_ready_pipe {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let mut fds = [0i32; 2];
-        // SAFETY: pipe2/pipe with two-element array.
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        // SAFETY: pipe with a two-element array. pipe2 does not exist on
+        // macOS, so both ends are marked close-on-exec with fcntl; only the
+        // write end is kept open in the child, by pre_exec below.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [&r, &w] {
+            // SAFETY: fcntl on a descriptor this function owns.
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
         let w_raw = w.as_raw_fd();
         cmd.env(READY_PIPE_ENV, w_raw.to_string());
         use std::os::unix::process::CommandExt;
