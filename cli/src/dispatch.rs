@@ -1860,12 +1860,15 @@ pub(crate) async fn async_main() -> Result<()> {
                     }
                 }
                 Some(DevicesAction::Rename { old, new }) => {
-                    // Rename in place on the raw record so caps/v2 fields ride
-                    // along (remove+store dropped the renamed device's caps).
-                    crate::fleet_support::rename_device(&old, &new)?;
-                    crate::outln!(
-                        "renamed '{old}' -> '{new}' (local alias only, the secret, and the other side, are unchanged)"
-                    );
+                    if crate::freeze_cmd::names_an_enrolled_device(&old) {
+                        crate::freeze_cmd::rename_cmd(old, new, Default::default(), ui_caps.json || cli.json, cli.yes).await?;
+                    } else {
+                        // A pairing record with no enrolment: only a local alias.
+                        crate::fleet_support::rename_device(&old, &new)?;
+                        crate::outln!(
+                            "renamed '{old}' -> '{new}' (local alias only, the secret, and the other side, are unchanged)"
+                        );
+                    }
                 }
                 Some(DevicesAction::Vouch { a, b }) => {
                     introduce_cmd(&server, &a, &b, relay).await?;
@@ -2261,9 +2264,6 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Enrol { device, until, auth } => {
             crate::freeze_cmd::enrol_cmd(device, until, auth, ui_caps.json || cli.json, cli.yes).await
-        }
-        Cmd::Rename { device, name, auth } => {
-            crate::freeze_cmd::rename_cmd(device, name, auth, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Unfreeze { device, auth } => {
             crate::freeze_cmd::unfreeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await

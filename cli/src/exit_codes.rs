@@ -493,7 +493,7 @@ pub(crate) fn verb_exit_codes(verb: &str) -> &'static [i32] {
         "down" => DOWN_CODES,
         "init" | "add" | "join" | "pair" | "depart" | "enroll" => PAIRING_CODES,
         "setup" | "owner" | "pending" | "join-key" | "join-keys" | "grants" | "history" => ACCESS_CODES,
-        "grant" | "revoke" | "never" | "enrol" | "rename" | "freeze" | "unfreeze" | "remove" => OWNER_CHANGE_CODES,
+        "grant" | "revoke" | "never" | "enrol" | "freeze" | "unfreeze" | "remove" => OWNER_CHANGE_CODES,
         "set" | "addr" | "id" | "config" | "completions" | "man" => LOCAL_CODES,
         "skill" => SKILL_CODES,
         "demo" => DEMO_CODES,

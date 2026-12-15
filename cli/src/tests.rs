@@ -5807,3 +5807,15 @@ fn own_device_choice_refuses_loudly_on_a_joined_only_device() {
     assert!(elsewhere_err.contains("mac"), "elsewhere refusal names holder: {elsewhere_err}");
     assert!(elsewhere_err.contains("tunlion add"), "elsewhere refusal names command: {elsewhere_err}");
 }
+
+#[test]
+fn renaming_a_device_is_devices_rename_and_only_the_owner_signs_it() {
+    use clap::Parser;
+    assert!(crate::Cli::try_parse_from(["tunlion", "rename", "a", "b"]).is_err(), "no second rename verb");
+    assert!(crate::Cli::try_parse_from(["tunlion", "devices", "rename", "a", "b"]).is_ok());
+    let dir = std::env::temp_dir().join(format!("fil-not-owner-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let why = crate::freeze_cmd::not_the_owner_says(&dir).expect("a device with no owner key here is not the owner's");
+    assert!(why.contains("only the owner names devices"), "{why}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

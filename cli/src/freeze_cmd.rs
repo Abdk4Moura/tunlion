@@ -239,10 +239,35 @@ pub(crate) fn rename_object(
     Some(Object::Rename { device, name, at })
 }
 
-/// `tunlion rename <device> <name>`: the owner gives one of their devices a
-/// new name, as a signed object every device reads.
+/// Whether `name` is a device of the owner's mesh (enrolled, or named by an
+/// owner object): its name is the owner's to change, by a signed `Rename`. A
+/// pairing record that is no member keeps a local alias. Reads the one resolver.
+pub(crate) fn names_an_enrolled_device(name: &str) -> bool {
+    let given = crate::device_names::given_names_here();
+    let key = crate::device_names::key_named(&crate::device_names::known_devices(), &given, name);
+    key.is_some_and(|k| given.contains_key(&k) || crate::device_names::enrolled_members_here().contains(&k))
+}
+
+/// Why this device cannot rename devices, or None when it is the owner's. Only
+/// the owner's device names devices: the name is an owner-signed object. Pure
+/// over the authority.
+pub(crate) fn not_the_owner_says(config_dir: &std::path::Path) -> Option<String> {
+    match filament_peerloop::owner_authority::owner_authority(config_dir) {
+        filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice => None,
+        _ => Some(
+            "only the owner names devices, and this device is not the owner's signing device: rename it with `devices rename` on the owner's device".to_string(),
+        ),
+    }
+}
+
+/// `tunlion devices rename <device> <name>`: the owner gives one of their
+/// devices a new name, as a signed object every device reads. A device that is
+/// not the owner's says so: only the owner names devices.
 pub(crate) async fn rename_cmd(device: String, new_name: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
+    if let Some(why) = not_the_owner_says(&config_dir) {
+        return Err(err(ExitKind::Denied, why));
+    }
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
     let mode = owner_sign::mode_here(json_out, yes, &auth)?;
