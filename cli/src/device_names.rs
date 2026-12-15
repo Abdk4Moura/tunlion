@@ -20,25 +20,7 @@ use crate::cli_def::{Cmd, DevicesAction};
 use crate::ui;
 use anyhow::Result;
 
-/// The label rule for a name a person typed. Same character rule as the
-/// hostname default (`short_host_label`), applied to the whole input: a typed
-/// name is not a hostname, so `home.box` means `home-box`, not the first DNS label
-/// `pop`. None when nothing usable is left (`"!!!"`), which the caller refuses
-/// rather than silently storing `device`. Pure.
-pub(crate) fn user_label(input: &str) -> Option<String> {
-    let mut label = String::new();
-    for c in input.trim().chars() {
-        let c = c.to_ascii_lowercase();
-        let c = if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' };
-        if c == '-' && (label.is_empty() || label.ends_with('-')) {
-            continue;
-        }
-        label.push(c);
-    }
-    let label: String = label.trim_end_matches('-').chars().take(63).collect();
-    let label = label.trim_end_matches('-').to_string();
-    (!label.is_empty()).then_some(label)
-}
+pub(crate) use filament_peerloop::owner_plan::user_label;
 
 /// The comparison key for the forgiving lookup: the label with its dashes
 /// dropped, so `home-box`, `homebox`, `HomeBox` and `home box` share one key. Pure.

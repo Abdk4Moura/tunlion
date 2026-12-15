@@ -225,6 +225,11 @@ pub fn sentence(o: &Object, names: &Names, now: u64, tz: &FixedOffset) -> String
 }
 
 
+/// A fixed UTC offset in minutes (what an app knows of its time zone). Pure.
+pub fn offset_minutes(minutes: i32) -> FixedOffset {
+    FixedOffset::east_opt(minutes.clamp(-1439, 1439) * 60).expect("clamped offset")
+}
+
 /// This machine's time zone offset now, for the sentences.
 pub fn local_tz() -> FixedOffset {
     *chrono::Local::now().offset()

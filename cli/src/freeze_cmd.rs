@@ -156,17 +156,7 @@ pub(crate) fn enrol_screen(name: &str, dev: &DeviceKey) {
     ui::say("  It joined just now. Your owner proof makes it a member of your mesh.");
 }
 
-/// The `Rename` the owner signs: `want` cleaned to a label, made distinct from
-/// every other device's name. None when no usable name is left. Pure over `taken`.
-pub(crate) fn rename_object(
-    taken: &std::collections::BTreeMap<[u8; 32], String>,
-    device: [u8; 32],
-    want: &str,
-    at: u64,
-) -> Option<Object> {
-    let name = filament_peerloop::access_store::unique_device_name(taken, &device, &crate::device_names::user_label(want)?);
-    Some(Object::Rename { device, name, at })
-}
+pub(crate) use filament_peerloop::owner_plan::rename_object;
 
 /// Whether `name` is a device of the owner's mesh (enrolled, or named by an
 /// owner object): its name is the owner's to change, by a signed `Rename`. A
