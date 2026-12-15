@@ -300,7 +300,7 @@ class LocalMesh:
     def _key_join(self, st, label, extra):
         owner, j = self.owner_of(st), self.devs[label]
         rc, out = self.run(owner, ["join-key", "create", *extra, "--phrase-file", "-", "--json"], stdin=self._phrase(st))
-        tok = json.loads(out[out.index("{"):])["token"]
+        tok = json.JSONDecoder().raw_decode(out[out.index("{"):])[0]["token"]
         env = self.env(j)
         env["TUNLION_JOIN_KEY"] = tok
         r = subprocess.run(self.prefix(j) + [self.bin, "up", "--detach", *self.up_flags(j), "--dir", j.inbox], env=env,
