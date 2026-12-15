@@ -22,6 +22,7 @@ import time
 import urllib.request
 
 from . import model as m
+from . import oracle
 
 BOUND = int(os.environ.get("RULEBOOK_BOUND", "75"))   # seconds an observation may take to settle
 CMD_TIMEOUT = 60
@@ -498,8 +499,13 @@ class LocalMesh:
                     if a != b:
                         l3[f"{a}>{b}"] = self._l3(a, b, names)
             obs["l3"], obs["dns"] = l3, dict(l3)
-            if time.time() > deadline or all(l3[k] == want["l3"][k] for k in l3 if k in want["l3"]):
+            # Settled means every claim agrees, names included: a signed name
+            # reaching a device is part of what the bound is about.
+            obs["settled_after"] = round(time.time() - (deadline - BOUND), 1)
+            if time.time() > deadline or oracle.settled(want, l3, names):
                 break
+        if os.environ.get("RULEBOOK_TIMING"):
+            import sys; print("settled_after", obs.get("settled_after"), file=sys.stderr, flush=True)
         obs.update({k: v for k, v in self.last.items()})
         return obs
 
