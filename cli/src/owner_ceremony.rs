@@ -137,6 +137,15 @@ impl Ceremony {
         }
     }
 
+    /// A choice about the whole screen, asked before its consent (a person
+    /// only; nothing without one).
+    pub(crate) fn choose(&self, prompt: &str, default_yes: bool) -> Result<bool> {
+        if !self.attended() {
+            return Ok(default_yes);
+        }
+        confirm_yes_no(&prompt_with_choice(prompt, default_yes), default_yes)
+    }
+
     /// Queue without signing (an offer that waits for a person): the one way a
     /// command puts a change on the `pending` list.
     pub(crate) fn queue_only(objects: &[Object], me: DeviceKey) -> Result<(usize, usize, bool)> {
@@ -147,6 +156,68 @@ impl Ceremony {
 /// `prompt [Y/n]: ` or `prompt [y/N]: `. Pure.
 pub(crate) fn prompt_with_choice(prompt: &str, default_yes: bool) -> String {
     format!("{prompt} [{}]: ", if default_yes { "Y/n" } else { "y/N" })
+}
+
+/// `pending confirm`: the queued changes are one batch the person confirms
+/// once, then the owner key signs it (behind the OS gate, no second question)
+/// and it is recorded and the queue emptied. With `--yes` and no person the
+/// queue is signed as it stands, with no key held here offered.
+pub(crate) async fn confirm_queue(
+    config_dir: &std::path::Path,
+    plan: &crate::owner_proof::BatchPlan,
+    auth: &OwnerAuthArgs,
+    verifier: &tunlion_owner_proof::OwnerVerifier,
+    yes: bool,
+    interactive: bool,
+    self_dev: DeviceKey,
+) -> Result<Signed> {
+    use crate::owner_proof as op;
+    let mut ps = op::open_initialized_store(config_dir, verifier.clone())?;
+    if !yes && !interactive {
+        return Err(err(ExitKind::Usage, "confirming pending changes in non-interactive mode requires --yes"));
+    }
+    let attended = !yes && interactive;
+    let c = Ceremony { mode: if attended { Mode::Sign } else { Mode::Queue }, consent_given: attended };
+    if attended {
+        ui::say(&format!("Pending changes ({}):", plan.items.len()));
+        for line in op::pending_lines_here(&plan.items, &plan.queuers, &plan.notes, &self_dev) {
+            ui::say(&line);
+        }
+        // Another device queued something: Review is the default action.
+        let review = plan.needs_review && c.choose("  [Review] Inspect each item before signing?", true)?;
+        let mut entries = Vec::new();
+        if review {
+            let names = op::pending_names(&plan.items);
+            let (now, tz) = (filament_peerloop::access_store::now_utc_secs(), crate::pending_view::local_tz());
+            for (idx, (it, qname)) in plan.items.iter().zip(&plan.queuers).enumerate() {
+                entries.push(Entry::Say(format!(
+                    "  [{}/{}] {} ({})",
+                    idx + 1,
+                    plan.items.len(),
+                    crate::pending_view::sentence(&it.object, &names, now, &tz),
+                    op::queued_from(it, qname.as_deref(), &self_dev),
+                )));
+            }
+        }
+        let (question, default_yes) =
+            if review { ("  Sign and apply this batch?", false) } else { ("  Confirm and apply these changes?", true) };
+        c.ask(&Screen { entries, question: question.into(), default_yes })?;
+    }
+    let creds = op::collect_credentials(ps.store(), Some(&self_dev), ps.local_state(), filament_peerloop::access_store::now_utc_secs());
+    let touchid = op::pending_confirm_allows_touchid(&plan.items, &creds, interactive, yes);
+    let (signed, counter) = sign_blocking(
+        config_dir,
+        &ps,
+        plan.batch_object.clone(),
+        auth,
+        Proof { confirmed: attended, owner_key: op::pending_confirm_allows_rank1(&plan.items, interactive, yes) && touchid, touchid },
+        verifier,
+    )?;
+    ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    op::persist_counter_update(config_dir, counter)?;
+    op::save_pending_entries(config_dir, &[])?;
+    let _ = crate::ctl::try_access_sync().await;
+    Ok(signed)
 }
 
 /// How a blocking signer is allowed to prove the owner.
@@ -252,5 +323,19 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "owner objects must be signed through owner_ceremony: {offenders:#?}");
+    }
+
+    /// `pending confirm` is the ceremony too: its command owns no consent
+    /// question, no signing and no recording of its own.
+    #[test]
+    fn pending_confirm_is_the_ceremony_not_a_second_path() {
+        let src = include_str!("owner_proof.rs");
+        let from = src.find("pub(crate) async fn pending_cmd(").unwrap();
+        let body = &src[from..src.find("/// The passkey test signers").unwrap()];
+        let confirm = &body[body.find("PendingAction::Confirm").unwrap()..body.find("PendingAction::Clear").unwrap()];
+        for n in ["sign_with_owner_auth", "insert_signed(", "confirm_yes_no(", "persist_counter_update("] {
+            assert!(!confirm.contains(n), "pending confirm must not call {n} itself");
+        }
+        assert!(confirm.contains("owner_ceremony::confirm_queue("));
     }
 }
