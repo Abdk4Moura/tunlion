@@ -26,6 +26,26 @@ HOST = "10.88.0.1"
 USER_UID = int(os.environ.get("RULEBOOK_UID", "1000"))
 
 
+# One AAAA query to the daemon's name responder, from inside a namespace; prints the answers.
+ASK = r"""
+import socket, struct, sys
+name, server = sys.argv[1], sys.argv[2]
+port = int(sys.argv[3]) if len(sys.argv) > 3 else 53
+q = struct.pack('>HHHHHH', 0x4242, 0x0100, 1, 0, 0, 0) + b''.join(bytes([len(p)]) + p.encode() for p in name.strip('.').split('.')) + b'\0' + struct.pack('>HH', 28, 1)
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.settimeout(3); s.sendto(q, (server, port)); r = s.recv(1500)
+i = 12
+while r[i]: i += r[i] + 1
+i += 5
+for _ in range(struct.unpack('>H', r[6:8])[0]):
+    while r[i] and not r[i] & 0xC0: i += r[i] + 1
+    i += 2 if r[i] & 0xC0 else 1
+    t, _c, _ttl, n = struct.unpack('>HHIH', r[i:i + 10]); i += 10
+    if t == 28: print(socket.inet_ntop(socket.AF_INET6, r[i:i + 16]))
+    i += n
+"""
+RESPONDER = "fdf1:1af7:c30d::53"
+
+
 def sh(*cmd, check=True):
     return subprocess.run(cmd, check=check, capture_output=True, text=True)
 
@@ -115,9 +135,6 @@ class NetnsMesh(LocalMesh):
         d.notes.append(f"set l3-mode kernel rc={rc}: {out.strip()[-300:]}")
         return []
 
-    def web_bind(self, d):
-        return "::"
-
     # --------------------------------------------------------------- the network
     def _ns_sh(self, label, *cmd, check=True):
         return sh("ip", "netns", "exec", self.ns[label], *cmd, check=check)
@@ -145,6 +162,20 @@ class NetnsMesh(LocalMesh):
         r = subprocess.run(self.prefix(self.devs[a]) + ["curl", "-s", "-g", "-m", "8", f"http://[{addr}]:{self.devs[b].port}/"],
                            capture_output=True, text=True)
         return r.stdout.strip() == b
+
+
+    def _dns(self, a, b, names):
+        """a resolves b's signed name through the daemon's responder."""
+        target = names.get(a, {}).get(b)
+        st = self.j(self.devs[a], ["status"])
+        label = (st.get("names") or {}).get("label")
+        addr = self._addr(b)
+        if not target or not label or not addr:
+            return False
+        if "." not in target:
+            target = f"{target}.{label}"
+        r = subprocess.run(self.prefix(self.devs[a]) + ["python3", "-c", ASK, target, RESPONDER], capture_output=True, text=True)
+        return addr in r.stdout.split()
 
 
 def build(kind, tunlion, py, backend_dir, port, service="root"):
