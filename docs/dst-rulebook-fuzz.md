@@ -54,3 +54,28 @@ On `aebf1777` (the announce waits on the fleet certificate) the relay
 variant fails: `setup a`, `group_join c` shrinks to those two steps, and the
 journey `code_join_then_owner_add` fails at step 1. On `14dca12b` the
 routing decisions pass; only the failing case above remains.
+
+## Optional observations
+
+`RULEBOOK_OBSERVE` lists what the driver observes (default `l3`).
+`RULEBOOK_OBSERVE=l3,send` adds `send`: one small file from every running,
+uncut device to every other device, through the sim's warm sender
+(`send:acked` is `ok`; `send:gaveup:...no warm path` is a refusal). A refusal
+only says no live link was found; the reason the rule book names for it
+(`revoked`, `not-member`, `offline`) is read from the enrolled and removed
+sets the world was built from, so reachability is observed and its reason is
+not. A device cut off from signaling has no control socket in this world, so
+it has no send to observe.
+
+Open with `send` on: `setup b`, `code_join a` gives model `send b>a` = ok and
+real = no live link, while `a>b` is acked. In this world a code-joined device
+holds no certificate and no pair record, so the primary's daemon has no name
+to address it by. Whether production resolves such a device by name (a code
+join always stores a pair record) or the world lacks the record is not
+settled, so `send` stays opt-in until it is. The unreached outcome is never
+mapped to the model's answer.
+
+`exec` is not observed: the sim has no exec server.
+
+`RULEBOOK_REPLAY=<json>` with `rulebook_replay` prints what was observed at
+every step of one sequence, on direct links and on the relay.

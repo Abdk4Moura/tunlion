@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use filament_peerloop::sim::{Fault, NodeSpec, Proto, ScheduledFault, SimConfig, SimWorld};
+use filament_peerloop::sim::{Fault, NodeSpec, Proto, ScheduledFault, SimConfig, SimSend, SimWorld};
 use serde_json::{json, Value};
 
 type Action = (String, Value);
@@ -114,6 +114,32 @@ const MEMBER: [&str; 4] = ["code", "group", "ownedkey", "primary"];
 /// the first seconds of sim time.
 const OBSERVE_AT_MS: u64 = 8_000;
 
+/// Whether an observation is on: `RULEBOOK_OBSERVE` lists them
+/// (`l3,send`); `l3` alone by default.
+fn observes(what: &str) -> bool {
+    std::env::var("RULEBOOK_OBSERVE").unwrap_or_else(|_| "l3".to_string()).split(',').any(|w| w == what)
+}
+
+/// How long after the observation a send may take to settle or give up (a
+/// send to a device with no live link retries for about eight virtual minutes).
+const SEND_WINDOW_MS: u64 = 900_000;
+
+/// One small send from every running device to every other device.
+fn sends_of(k: &WorldKey, labels: &[String]) -> Vec<SimSend> {
+    let mut v = Vec::new();
+    if !observes("send") {
+        return v;
+    }
+    // A cut device never reaches its own daemon's control socket in this
+    // world, so it has no send to observe.
+    for a in k.running.iter().filter(|a| !k.cut.contains(a)) {
+        for b in labels.iter().filter(|b| *b != a) {
+            v.push(SimSend { at_ms: OBSERVE_AT_MS, from: a.clone(), to: b.clone(), bytes: 1_000, ..Default::default() });
+        }
+    }
+    v
+}
+
 /// What the simulated mesh looks like for one model state. The key of the
 /// world cache: two states with one key run once.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -179,7 +205,7 @@ fn world_key(state: &Value, setup_dev: &Option<String>) -> WorldKey {
     k
 }
 
-fn sim_config(k: &WorldKey) -> SimConfig {
+fn sim_config(k: &WorldKey, labels: &[String]) -> SimConfig {
     let relay_only = k.relay;
     let mut schedule = Vec::new();
     for x in k.cut.iter().filter(|x| k.running.contains(x)) {
@@ -215,7 +241,7 @@ fn sim_config(k: &WorldKey) -> SimConfig {
         .collect();
     SimConfig {
         seed: 7,
-        duration_ms: OBSERVE_AT_MS + 1_000,
+        duration_ms: OBSERVE_AT_MS + if observes("send") { SEND_WINDOW_MS } else { 1_000 },
         nodes: k
             .running
             .iter()
@@ -232,6 +258,7 @@ fn sim_config(k: &WorldKey) -> SimConfig {
         removed: k.removed.clone(),
         uncertified,
         l3_queries: k.running.iter().map(|n| (n.clone(), OBSERVE_AT_MS)).collect(),
+        sends: sends_of(k, labels),
         quiet_logs: true,
         ..Default::default()
     }
@@ -240,7 +267,7 @@ fn sim_config(k: &WorldKey) -> SimConfig {
 /// What the simulator observed for `k`, in the rule book's observation shape:
 /// `l3` `"a>b"` is true when `a`'s daemon admitted an overlay route to `b`.
 fn observe(k: &WorldKey, labels: &[String]) -> Value {
-    let out = SimWorld::run(sim_config(k));
+    let out = SimWorld::run(sim_config(k, labels));
     let routes: BTreeMap<&str, BTreeSet<&str>> = out
         .l3_routes
         .iter()
@@ -253,7 +280,51 @@ fn observe(k: &WorldKey, labels: &[String]) -> Value {
             l3.insert(format!("{a}>{b}"), json!(has));
         }
     }
-    json!({ "l3": l3 })
+    // `send`: one small file from each running device to each other device.
+    // Whether it arrives is what the daemons did. A send that finds no live
+    // link says only that; the reason the rule book names for it comes from
+    // the store the world was built from (see `refusal`).
+    let mut send = serde_json::Map::new();
+    for e in &out.net_events {
+        if std::env::var("RULEBOOK_DEBUG_SEND").is_ok() && e.event.starts_with("send:") {
+            eprintln!("    {}ms {}", e.at_ms, e.event);
+        }
+        let Some(rest) = e.event.strip_prefix("send:") else { continue };
+        let mut it = rest.splitn(4, ':');
+        let (kind, from, to) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
+        let outcome = match kind {
+            "acked" => "ok".to_string(),
+            "gaveup" => {
+                let why = it.next().unwrap_or("");
+                if why.starts_with("refused:no_warm_path") {
+                    refusal(k, from, to).to_string()
+                } else {
+                    why.to_string()
+                }
+            }
+            _ => continue,
+        };
+        send.insert(format!("{from}>{to}"), json!(outcome));
+    }
+    if observes("send") {
+        json!({ "l3": l3, "send": send })
+    } else {
+        json!({ "l3": l3 })
+    }
+}
+
+/// Why a send from `from` to `to` found no live link, in the rule book's
+/// words: a removed device first, then a device that was never enrolled, else
+/// the other end is unreachable.
+fn refusal(k: &WorldKey, from: &str, to: &str) -> &'static str {
+    let either = |set: &[String]| set.iter().any(|x| x == from || x == to);
+    if either(&k.removed) {
+        "revoked"
+    } else if !(k.enrolled.iter().any(|x| x == from) && k.enrolled.iter().any(|x| x == to)) {
+        "not-member"
+    } else {
+        "offline"
+    }
 }
 
 struct Driver {
@@ -304,10 +375,10 @@ impl Driver {
         Ok(None)
     }
 
-    /// The shortest still-failing, still-valid subsequence: chunks of every
+    /// The shortest still-valid subsequence that still diverges in `kind`: chunks of every
     /// size are tried at every offset, until no removal helps. Worlds are
     /// cached, so the many replays are cheap.
-    fn shrink(&mut self, actions: &[Action]) -> Vec<Action> {
+    fn shrink(&mut self, actions: &[Action], kind: &str) -> Vec<Action> {
         let mut best = actions.to_vec();
         loop {
             let before = best.len();
@@ -317,7 +388,7 @@ impl Driver {
                 while i < best.len() {
                     let mut cand = best[..i].to_vec();
                     cand.extend_from_slice(&best[(i + chunk).min(best.len())..]);
-                    if !cand.is_empty() && matches!(self.run(&cand), Ok(Some(_))) {
+                    if !cand.is_empty() && matches!(self.run(&cand), Ok(Some((_, bad))) if bad.iter().any(|b| kind_of(b) == kind)) {
                         best = cand;
                     } else {
                         i += 1;
@@ -330,6 +401,14 @@ impl Driver {
             }
         }
     }
+}
+
+/// What a divergence is about, without which devices it names: the check
+/// (`l3`, `send`, ...) and the two answers. Shrinking keeps one kind, so a
+/// failure is not reduced to a different, smaller one.
+fn kind_of(bad: &Value) -> String {
+    let what = bad["what"].as_str().unwrap_or("").split(' ').next().unwrap_or("");
+    format!("{what} model={} real={}", bad["model"], bad["real"])
 }
 
 // --------------------------------------------------------------- generation
@@ -400,26 +479,35 @@ fn rulebook_fuzz() {
     let mut steps = 0;
     let mut failing = 0;
     let mut minimal: BTreeMap<String, String> = BTreeMap::new();
+    let mut kinds: BTreeSet<String> = BTreeSet::new();
     for _ in 0..seqs {
         let seq = generate(&mut d, &mut rng, len);
         steps += seq.len();
         if let Ok(Some((_, bad))) = d.run(&seq) {
             failing += 1;
-            // Shrink the first few distinct failures; count the rest.
-            if minimal.len() < 5 {
-                let m = d.shrink(&seq);
-                minimal.entry(fmt_seq(&m)).or_insert_with(|| serde_json::to_string(&bad).unwrap());
+            // Shrink each distinct kind of divergence once (a few at most);
+            // count the rest.
+            for b in &bad {
+                let kind = kind_of(b);
+                if kinds.len() < 8 && kinds.insert(kind.clone()) {
+                    let m = d.shrink(&seq, &kind);
+                    let at = match d.run(&m) {
+                        Ok(Some((_, bad))) => serde_json::to_string(&bad.iter().filter(|b| kind_of(b) == kind).collect::<Vec<_>>()).unwrap(),
+                        _ => String::new(),
+                    };
+                    minimal.insert(fmt_seq(&m), at);
+                }
             }
         }
     }
     let cov = d.bridge.coverage();
     eprintln!(
-        "rulebook fuzz: {seqs} sequences, {steps} steps, {} distinct worlds run, {} of {} transitions covered, {failing} failing sequences; device histories: {}",
-        d.runs, cov["covered"], cov["total"], cov["histories"]
+        "rulebook fuzz: {seqs} sequences, {steps} steps, {} distinct worlds run, {} of {} transitions covered, {failing} failing sequences, {} kinds of divergence",
+        d.runs, cov["covered"], cov["total"], kinds.len()
     );
     assert!(
         failing == 0,
-        "the simulator diverged from the rule book in {failing} sequences; minimal replayable sequences (sequence => first divergence): {minimal:#?}"
+        "the simulator diverged from the rule book in {failing} sequences; minimal replayable sequence per kind of divergence (sequence => divergence): {minimal:#?}"
     );
 }
 
@@ -462,5 +550,33 @@ fn a_removed_device_holds_no_overlay_routes() {
     let mut d = Driver::new(vec!["a".into(), "b".into(), "c".into()]);
     if let Ok(Some((step, bad))) = d.run(&seq) {
         panic!("step {step}: {}", serde_json::to_string(&bad).unwrap());
+    }
+}
+
+/// Replay one sequence (`RULEBOOK_REPLAY`, the JSON a failure prints) and show
+/// what the simulator observed at every step, on direct links and on the
+/// relay. Not a check: a way to look at a minimal sequence.
+#[test]
+fn rulebook_replay() {
+    let Ok(text) = std::env::var("RULEBOOK_REPLAY") else { return };
+    let seq: Vec<Value> = serde_json::from_str(&text).expect("a JSON list of {name, args}");
+    let labels = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    let mut d = Driver::new(labels);
+    d.bridge.reset();
+    let mut setup_dev = None;
+    for a in &seq {
+        let a: Action = (a["name"].as_str().unwrap().to_string(), a["args"].clone());
+        let state = d.bridge.step(&a).expect("the rule book accepts it");
+        if a.0 == "setup" {
+            setup_dev = a.1["d"].as_str().map(str::to_string);
+        }
+        eprintln!("after {} {}", a.0, a.1);
+        for relay in [false, true] {
+            let mut k = world_key(&state, &setup_dev);
+            k.relay = relay;
+            let o = d.observed(k);
+            let bad = d.bridge.check(o.clone());
+            eprintln!("  relay={relay} observed={o} divergences={}", serde_json::to_string(&bad).unwrap());
+        }
     }
 }
