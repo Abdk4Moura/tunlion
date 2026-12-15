@@ -207,14 +207,77 @@ pub(crate) fn known_from(
     known
 }
 
+/// The keys of every device that is a member of this mesh without a pairing
+/// record: the owner's devices by their signed `Enrol`, and the members through
+/// a join key. The one place that unites the two, so no verb can see one kind
+/// and miss the other. Pure over the two reads.
+pub(crate) fn union_member_keys(enrolled: &[[u8; 32]], key_members: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    let mut all = enrolled.to_vec();
+    for k in key_members {
+        if !all.contains(k) {
+            all.push(*k);
+        }
+    }
+    all
+}
+
+fn member_keys_here() -> Vec<[u8; 32]> {
+    let keys: Vec<[u8; 32]> = key_members_here().iter().map(|m| m.device).collect();
+    union_member_keys(&enrolled_members_here(), &keys)
+}
+
 /// Every device this machine knows: each stored record (with or without a
 /// pair secret), each sibling on the owner-signed roster, and each device
 /// that is a member of this mesh through a join key.
 pub(crate) fn known_devices() -> Vec<Known> {
     let records = crate::devices_store::store().devices_records();
     let paired: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
-    let keys: Vec<[u8; 32]> = key_members_here().iter().map(|m| m.device).collect();
-    known_from(&records, &paired, &crate::roster::roster_device_names(), &keys)
+    known_from(&records, &paired, &crate::roster::roster_device_names(), &member_keys_here())
+}
+
+/// A member known only by its key (no record) goes by the name its live link
+/// says, as `devices` shows it: requests still go under its key name. `labels`
+/// is the listing's own map (`devices_view::member_labels_here`), so a verb and
+/// the listing can never disagree about what a device is called. A device whose
+/// link says nothing usable keeps its key name. Pure.
+pub(crate) fn with_member_labels(mut known: Vec<Known>, labels: &std::collections::HashMap<[u8; 32], String>) -> Vec<Known> {
+    use filament_peerloop::device_ref::{short_key, DeviceRef};
+    for k in &mut known {
+        let Some(key) = k.key else { continue };
+        let Some(label) = labels.get(&key) else { continue };
+        let key_name = DeviceRef::for_key(&key, None).key_name;
+        if k.name == key_name && *label != short_key(&key) {
+            k.name = label.clone();
+            k.addr = Some(key_name);
+        }
+    }
+    known
+}
+
+/// Does this verb take a device by name? Only then is the daemon asked what its
+/// links call their devices.
+fn takes_device(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Shell { .. } | Cmd::Exec { .. } | Cmd::Reach { .. } | Cmd::Forward { .. } | Cmd::Netcat { .. }
+            | Cmd::Doctor { .. } | Cmd::Backup { .. } | Cmd::Sync { .. } | Cmd::Addr { .. } | Cmd::Expose { .. }
+            | Cmd::Devices { .. } | Cmd::Set { .. }
+    )
+}
+
+/// What the daemon's links call their devices, asked only for a verb that
+/// takes a device (a stalled daemon must not slow `setup` or `join`).
+pub(crate) async fn links_for(cmd: &Cmd) -> Option<serde_json::Value> {
+    if takes_device(cmd) { crate::ctl::try_list_warm().await } else { None }
+}
+
+/// The one device list, labelled the way the listing labels it.
+fn known_labelled(warm: Option<&serde_json::Value>) -> Vec<Known> {
+    let known = known_devices();
+    match warm {
+        Some(_) => with_member_labels(known, &crate::dispatch::devices_view::member_labels_here(warm)),
+        None => known,
+    }
 }
 
 /// Resolve `input` against `known`: a name first (exact, then forgiving, as
@@ -330,9 +393,14 @@ fn is_add_kind(who: &str) -> bool {
 /// person gives a device are normalized, and names that select an existing
 /// device are resolved to the stored spelling.
 pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
-    // Read the store lazily: most verbs name no device.
+    canonicalize_cmd_with(cmd, None)
+}
+
+/// [`canonicalize_cmd`] with the daemon's link list (see [`links_for`]). The
+/// store is read lazily: most verbs name no device.
+pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -> Result<Cmd> {
     let mut cache: Option<Vec<Known>> = None;
-    let mut known = || -> Vec<Known> { cache.get_or_insert_with(known_devices).clone() };
+    let mut known = || -> Vec<Known> { cache.get_or_insert_with(|| known_labelled(warm.as_ref())).clone() };
     let opt = |v: Option<String>, known: &mut dyn FnMut() -> Vec<Known>| -> Result<Option<String>> {
         v.map(|d| resolve_arg_in(&d, &known())).transpose()
     };
@@ -562,6 +630,21 @@ mod tests {
 
     /// A key-joined device is known by its key name, or by the petname of a
     /// record that carries its key; never twice, and never by a name it chose.
+    #[test]
+    fn an_enrolled_device_is_addressed_by_the_name_its_link_says() {
+        use filament_peerloop::device_ref::{short_key, DeviceRef};
+        let (a, b) = ([0xa1; 32], [0xb2; 32]);
+        let known = known_from(&[], &[], &[], &union_member_keys(&[a], &[a, b]));
+        assert_eq!(known.len(), 2, "one device is known once, whichever way it is a member");
+        let labels: std::collections::HashMap<[u8; 32], String> =
+            [(a, "dovm".to_string()), (b, short_key(&b))].into();
+        let known = with_member_labels(known, &labels);
+        assert_eq!(resolve_arg_in("dovm", &known).unwrap(), DeviceRef::for_key(&a, None).key_name);
+        // A device whose link says nothing usable keeps its key name.
+        let kb = DeviceRef::for_key(&b, None).key_name;
+        assert_eq!(resolve_arg_in(&kb, &known).unwrap(), kb);
+    }
+
     #[test]
     fn a_key_member_is_known_by_its_petname_else_its_key_name() {
         let (a, b) = ([0xa1; 32], [0xb2; 32]);

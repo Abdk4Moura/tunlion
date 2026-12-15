@@ -854,6 +854,53 @@ fn require_known_device_names_the_known_devices() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An owner-enrolled device has no pairing record: the registry's `Enrol` is
+/// the whole of it. `devices` lists it, so every verb that takes a device must
+/// accept it, by key name here and by the name its link says once the daemon
+/// has one. The fresh-mesh run found `reach`/`exec` answering "no device named
+/// ..., you have not paired any devices yet" for a device `devices` listed.
+#[test]
+fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    use ring::signature::KeyPair;
+    use tunlion_objects::{CredKind, Credential, Object, PublicKey, Signed};
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+    let _guard = lock_test_config();
+    let dir = std::env::temp_dir().join(format!("fil-enrolled-known-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
+    let me_kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().unwrap();
+    let me: [u8; 32] = me_kp.public_key().as_ref().try_into().unwrap();
+    let sibling = [0x5a; 32];
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let sk = phrase.signing_key();
+    let pk = sk.public_key();
+    let sign = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+    {
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: me, until: None },
+            Object::Enrol { device: sibling, until: None },
+        ] {
+            ps.insert_signed(&sign(o)).unwrap();
+        }
+        ps.record_heard(crate::identity::now_secs()).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+    }
+    let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&sibling, None).key_name;
+    let by_key = require_known_device(&key_name);
+    assert!(by_key.is_ok(), "an enrolled device by its key name: {by_key:?}");
+    let unknown = require_known_device("zzz-not-a-device").unwrap_err().to_string();
+    assert!(!unknown.contains("not paired any devices yet"), "an enrolled device is a device: {unknown}");
+    assert!(unknown.contains(&key_name), "the known list names the enrolled device: {unknown}");
+    unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn device_names_resolve_forgivingly_against_the_real_store() {
     // Owner report: `add "home box"` stored a name with a space, and `homebox`

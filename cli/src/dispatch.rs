@@ -576,7 +576,8 @@ pub(crate) async fn async_main() -> Result<()> {
     }
     // Device names: a name given to a device takes the label rule, and a name
     // that selects a device resolves to its stored spelling (device_names.rs).
-    let cmd = crate::device_names::canonicalize_cmd(cmd)?;
+    let links = crate::device_names::links_for(&cmd).await;
+    let cmd = crate::device_names::canonicalize_cmd_with(cmd, links)?;
     match cmd {
         Cmd::Init {
             name,

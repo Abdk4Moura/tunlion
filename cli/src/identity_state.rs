@@ -54,26 +54,14 @@ pub(crate) fn persisted_principal_for_cert(
 /// Listing the known names is the part that makes it a fix rather than a better
 /// error: the next question is always "then what is it called".
 pub(crate) fn require_known_device(name: &str) -> Result<()> {
-    let mut known: Vec<String> = devices_load().into_iter().map(|(n, _)| n).collect();
-    // Mesh siblings learned from the owner-signed roster are known NAMES (they
-    // resolve, and `devices` shows them), but they carry no reconnect secret, so
-    // they are recognised, not reachable: a connection to them is not in v1.
-    for n in crate::roster::roster_device_names() {
-        if !known.iter().any(|k| k == &n) {
-            known.push(n);
-        }
-    }
-    // Members through a join key, by petname or key name: reached over the
-    // link the daemon holds with them (what they may do is the engine's call).
-    for m in crate::device_names::key_members_here() {
-        let n = filament_peerloop::device_ref::DeviceRef::for_key(&m.device, None).key_name;
-        if !known.iter().any(|k| k == &n) {
-            known.push(n);
-        }
-    }
-    if known.iter().any(|n| n == name) {
+    // The one resolver's list ([`crate::device_names::known_devices`]): this
+    // function keeps no list of its own. A name is known when it is a device's
+    // name or the name its requests go under.
+    let devices = crate::device_names::known_devices();
+    if devices.iter().any(|k| k.name == name || k.addr.as_deref() == Some(name)) {
         return Ok(());
     }
+    let known: Vec<String> = devices.into_iter().map(|k| k.name).collect();
     // Classified, not left to the text: an unknown device is exit 3 for every
     // verb that asks (exit_codes::ExitKind::UnknownDevice).
     use crate::exit_codes::{ExitKind, err};
