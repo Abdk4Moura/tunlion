@@ -207,12 +207,14 @@ class LocalMesh:
         getattr(self, "do_" + name)(before, **args)
 
     def do_setup(self, st, d):
+        online = st.d(d).online
         d = self.devs[d]
         rc, out = self.run(d, ["setup", "--posture", "files", "--primary-device", "--name", d.label,
                                 "--phrase-out", self.root + f"/{d.label}-phrase.txt", "--yes"])
         assert rc == 0, out
         d.phrase = open(self.root + f"/{d.label}-phrase.txt").read()
-        self._up(d)
+        if online:      # a device the model has offline keeps no daemon
+            self._up(d)
 
     # A person at both ends is a terminal: the oracle is that person, on a
     # pseudo-terminal, answering the prompts the product shows.
@@ -481,6 +483,8 @@ class LocalMesh:
                     members.add(v) if st.d(v).hist in m.MEMBER else None
                 names[v] = seen
             obs["names"], obs["members"] = names, sorted(members)
+            if any(st.d(l).hist in m.MEMBER and not st.d(l).online for l in st.labels):
+                del obs["members"]      # an offline member cannot report: not observable, not compared
             l3, dns = {}, {}
             for a in up:
                 for b in up:
