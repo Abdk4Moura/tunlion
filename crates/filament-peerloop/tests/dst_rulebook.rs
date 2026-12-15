@@ -387,16 +387,6 @@ fn generate(d: &mut Driver, rng: &mut SplitMix, len: usize) -> Vec<Action> {
     seq
 }
 
-fn fail(d: &mut Driver, seq: &[Action], step: usize, bad: &[Value]) -> ! {
-    let minimal = d.shrink(seq);
-    panic!(
-        "the simulator diverged from the rule book at step {step}: {}\nminimal replayable sequence ({} steps): {}",
-        serde_json::to_string(bad).unwrap(),
-        minimal.len(),
-        fmt_seq(&minimal)
-    );
-}
-
 #[test]
 fn rulebook_fuzz() {
     let labels: Vec<String> = std::env::var("RULEBOOK_DEVICES")
@@ -408,17 +398,28 @@ fn rulebook_fuzz() {
     let mut d = Driver::new(labels);
     let mut rng = SplitMix(seed);
     let mut steps = 0;
+    let mut failing = 0;
+    let mut minimal: BTreeMap<String, String> = BTreeMap::new();
     for _ in 0..seqs {
         let seq = generate(&mut d, &mut rng, len);
         steps += seq.len();
-        if let Ok(Some((step, bad))) = d.run(&seq) {
-            fail(&mut d, &seq, step, &bad);
+        if let Ok(Some((_, bad))) = d.run(&seq) {
+            failing += 1;
+            // Shrink the first few distinct failures; count the rest.
+            if minimal.len() < 5 {
+                let m = d.shrink(&seq);
+                minimal.entry(fmt_seq(&m)).or_insert_with(|| serde_json::to_string(&bad).unwrap());
+            }
         }
     }
     let cov = d.bridge.coverage();
     eprintln!(
-        "rulebook fuzz: {seqs} sequences, {steps} steps, {} distinct worlds run, {} of {} transitions covered; device histories: {}",
+        "rulebook fuzz: {seqs} sequences, {steps} steps, {} distinct worlds run, {} of {} transitions covered, {failing} failing sequences; device histories: {}",
         d.runs, cov["covered"], cov["total"], cov["histories"]
+    );
+    assert!(
+        failing == 0,
+        "the simulator diverged from the rule book in {failing} sequences; minimal replayable sequences (sequence => first divergence): {minimal:#?}"
     );
 }
 
