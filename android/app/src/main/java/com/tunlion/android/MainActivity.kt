@@ -13,7 +13,7 @@ class MainActivity : FragmentActivity() {
 
     private fun handleJoinIntent(intent: android.content.Intent?) {
         openedJoinCode = intent?.takeIf { it.action == android.content.Intent.ACTION_VIEW }
-            ?.data?.let { JoinEntry.linkCode(it.toString()) }
+            ?.data?.let { (JoinEntry.classify(it.toString()) as? JoinEntry.Input.PairingCode)?.code }
     }
 
     override fun onNewIntent(intent: android.content.Intent) {

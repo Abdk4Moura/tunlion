@@ -41,6 +41,8 @@ pub struct DeviceFacts {
     pub last_seen: Option<u64>,
     /// The device's public key (hex) from its stored certificate.
     pub device_key: Option<String>,
+    /// The key as the listing writes it: groups of four, the first eight characters.
+    pub device_key_short: Option<String>,
 }
 
 /// How long the engine has to answer a `Ping`: the bound `tunlion reach` puts
@@ -62,19 +64,23 @@ impl Core {
     /// by that name is stored here. A corrupt store is an error.
     pub fn device_facts(&self, name: &str) -> Result<Option<DeviceFacts>, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let records = store.devices_snapshot().map_err(crate::store_err)?;
-        let Some(record) = records.iter().find(|r| r["name"].as_str() == Some(name)) else {
+        let Some(entry) = crate::devices::device_entries(&self.dir, &store)?.into_iter().find(|e| {
+            e.record["name"].as_str() == Some(name) || e.record["recordName"].as_str() == Some(name)
+        }) else {
             return Ok(None);
         };
-        let (last_seen, v6, v4) = store.devices_info(name).unwrap_or((0, None, None));
+        let record_name = entry.record["recordName"].as_str().unwrap_or(name).to_string();
+        let (last_seen, v6, v4) = store.devices_info(&record_name).unwrap_or((0, None, None));
         let mesh = filament_peerloop::access_store::mesh_names_in(&self.dir, filament_id::now_secs()).pop();
+        let key = DeviceCert::from_json(&entry.record["deviceCert"]).map(|c| c.device_pub).or(entry.member_key).map(hex::encode);
         Ok(Some(DeviceFacts {
             mesh_ipv4: v4,
             mesh_ipv6: v6,
             mesh_name: mesh.map(|m| filament_peerloop::dns::device_host(name, Some(&m))),
             os: None,
             last_seen: (last_seen > 0).then_some(last_seen),
-            device_key: DeviceCert::from_json(&record["deviceCert"]).map(|c| hex::encode(c.device_pub)),
+            device_key_short: key.as_ref().map(|k| k.chars().take(8).collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")),
+            device_key: key,
         }))
     }
 
@@ -378,6 +384,7 @@ mod tests {
                 os: None,
                 last_seen: Some(1_700_000_000),
                 device_key: Some(hex::encode([9u8; 32])),
+                device_key_short: Some("0909 0909".into()),
             })
         );
         // A paired device that never announced an address and has no
@@ -391,6 +398,7 @@ mod tests {
                 os: None,
                 last_seen: None,
                 device_key: None,
+                device_key_short: None,
             })
         );
         assert_eq!(core.device_facts("ghost").unwrap(), None);
