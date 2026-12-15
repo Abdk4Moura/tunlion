@@ -89,10 +89,22 @@ pub struct SimOutcome {
     pub cap_status_results: Vec<CapStatusResult>,
     pub exec_results: Vec<CapStatusResult>,
     pub list_warm_results: Vec<CapStatusResult>,
+    /// Per `l3_queries` entry: the peers this node holds an admitted overlay
+    /// route for (the control-plane decision, no packets).
+    pub l3_routes: Vec<L3Routes>,
     pub telemetry: sim_rt::SimTelemetry,
     pub assertions: AssertionReport,
     pub state_edges: BTreeSet<StateEdge>,
     pub state_transitions: Vec<StateTransition>,
+}
+
+/// The overlay routes one node holds at one moment: the names of the peers the
+/// receive loop admitted (`add_peer`), sorted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3Routes {
+    pub at_ms: u64,
+    pub node: String,
+    pub peers: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -137,6 +149,25 @@ pub struct SimConfig {
     pub exec_queries: Vec<(String, String, u64)>,
     /// `list-warm` status queries `(node, at_ms)` routed via `handle_list_warm`.
     pub list_warm_queries: Vec<(String, u64)>,
+    /// With `fleet`: every daemon runs the overlay control plane (it signs and
+    /// verifies `l3-announce` and decides each peer's route) on a recording
+    /// endpoint with no data plane. Off, no daemon has an overlay.
+    pub l3: bool,
+    /// With `fleet`: members that hold no certificate the owner signed (they
+    /// joined by a code or a key), so their fleet hello never verifies.
+    pub uncertified: Vec<String>,
+    /// With `fleet`: fleet members that are not started (an offline device
+    /// still has its key, and the others still enrol it).
+    pub fleet_extra: Vec<String>,
+    /// With `fleet`: the members every access store enrols (the engine's
+    /// members). `None` enrols every fleet member.
+    pub enrolled: Option<Vec<String>>,
+    /// With `fleet`: members the owner enrolled and then removed (the
+    /// `Remove` object cuts the device everywhere).
+    pub removed: Vec<String>,
+    /// `(node, at_ms)`: record the overlay routes `node` holds, into
+    /// `SimOutcome::l3_routes`.
+    pub l3_queries: Vec<(String, u64)>,
     /// Keep peer transports half-open (`is_alive() == true`) on peer restart.
     pub half_open_on_restart: bool,
 }
@@ -216,6 +247,8 @@ struct SimHost {
     /// world only): every decision a daemon makes asks the access engine
     /// over that store, as production does after `setup`.
     access_dir: Option<std::path::PathBuf>,
+    /// The overlay control plane, when the world runs one.
+    meshes: Option<crate::sim::mesh::SimMeshes>,
 }
 
 /// The roster clock. Production mints against the wall clock; the sim fixes
@@ -233,8 +266,41 @@ impl HostServices for SimHost {
             "network.transports" => Some("direct,relay".to_string()),
             "lan" => Some("0".to_string()),
             "auto-warm" => Some("1".to_string()),
+            "tun-addr" if self.meshes.is_some() => Some("auto".to_string()),
             _ => None,
         }
+    }
+
+    #[cfg(feature = "mesh")]
+    fn overlay_identity(&self) -> std::result::Result<filament_overlay::Identity, String> {
+        self.fleet_member
+            .as_ref()
+            .map(|m| m.overlay_identity())
+            .ok_or_else(|| "this host has no overlay key store".to_string())
+    }
+
+    #[cfg(feature = "mesh")]
+    fn l3_start<'a>(
+        &'a self,
+        _cidr: &'a str,
+        _mtu: u32,
+        identity: Option<filament_overlay::Identity>,
+        _mode: crate::mesh::L3Mode,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Arc<dyn crate::mesh::MeshTunnel>, String>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let meshes = self.meshes.as_ref().ok_or("this host has no mesh overlay endpoint")?;
+            let id = identity.ok_or("the sim overlay needs an identity")?;
+            let m = crate::sim::mesh::SimMesh::new(id);
+            meshes.set(&self.node, m.clone());
+            Ok(m as Arc<dyn crate::mesh::MeshTunnel>)
+        })
     }
 
     fn settings_get_bool(&self, key: &str) -> bool {
@@ -1037,6 +1103,12 @@ struct NodeState {
     inbox_tag: String,
     /// Per node, the config directory holding its access store.
     access_dirs: Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
+    /// The overlay control plane's endpoints (`SimConfig::l3`).
+    meshes: Option<crate::sim::mesh::SimMeshes>,
+    /// `SimConfig::enrolled`.
+    enrolled: Option<Vec<String>>,
+    /// `SimConfig::removed`.
+    removed: Vec<String>,
 }
 
 impl NodeState {
@@ -1081,9 +1153,15 @@ impl NodeState {
                 cred: Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None },
             })?;
             owner(Object::Mesh { window: 24 * 3600, until: None })?;
-            for name in fleet.member_names() {
+            for name in fleet.member_names().filter(|n| self.enrolled.as_ref().map_or(true, |e| e.contains(n))) {
                 if let Some(m) = fleet.member(name) {
                     owner(Object::Enrol { device: m.device_pub(), until: None, name: None })?;
+                }
+            }
+            for name in &self.removed {
+                if let Some(m) = fleet.member(name) {
+                    owner(Object::Enrol { device: m.device_pub(), until: None, name: None })?;
+                    owner(Object::Remove { device: m.device_pub() })?;
                 }
             }
             owner(Object::Grant(Grant {
@@ -1139,6 +1217,7 @@ fn spawn_daemon(
         store: store.clone(),
         log: log.clone(),
         access_dir,
+        meshes: state.meshes.clone(),
     });
     let env = build_recv_env(spec, pid);
     let ports = RecvPorts::new(
@@ -1280,6 +1359,7 @@ struct WorldTracker {
     cap_status_results: Vec<CapStatusResult>,
     exec_results: Vec<CapStatusResult>,
     list_warm_results: Vec<CapStatusResult>,
+    l3_routes: Vec<L3Routes>,
     next_pid: u32,
 }
 
@@ -1516,14 +1596,23 @@ impl SimWorld {
                 inbox_tag: config.inbox_tag.clone(),
                 stores: Default::default(),
                 access_dirs: Default::default(),
+                meshes: (config.fleet && config.l3).then(Default::default),
+                enrolled: config.enrolled.clone(),
+                removed: config.removed.clone(),
                 fleet: if config.fleet {
-                    let names: Vec<String> = config.nodes.iter().map(|n| n.name.clone()).collect();
+                    let names: Vec<String> = config
+                        .nodes
+                        .iter()
+                        .map(|n| n.name.clone())
+                        .chain(config.fleet_extra.iter().cloned())
+                        .collect();
                     Some(
                         SimFleet::with_roles(
                             config.seed,
                             &names,
                             config.fleet_primary.as_deref(),
                             &config.renewal_due,
+                            &config.uncertified,
                         )
                         .expect("sim fleet keys"),
                     )
@@ -1678,6 +1767,7 @@ impl SimWorld {
                 QueryCapStatus(String),
                 QueryExec(String, String),
                 QueryListWarm(String),
+                QueryL3(String),
                 InjectInlineStall(u64),
                 OneShotDial(String),
                 Send(SimSend),
@@ -1696,6 +1786,9 @@ impl SimWorld {
             }
             for (name, peer, at_ms) in &config.exec_queries {
                 timeline.push((*at_ms, Action::QueryExec(name.clone(), peer.clone())));
+            }
+            for (name, at_ms) in &config.l3_queries {
+                timeline.push((*at_ms, Action::QueryL3(name.clone())));
             }
             for (name, at_ms) in &config.list_warm_queries {
                 timeline.push((*at_ms, Action::QueryListWarm(name.clone())));
@@ -1772,6 +1865,23 @@ impl SimWorld {
                             }
                         }
                         cursor_ms = clock::now_ms();
+                    }
+                    Action::QueryL3(name) => {
+                        if let (Some(meshes), Some(f)) = (node_state.meshes.as_ref(), node_state.fleet.as_ref()) {
+                            let mut peers: Vec<String> = meshes
+                                .get(&name)
+                                .map(|m| m.route_keys())
+                                .unwrap_or_default()
+                                .iter()
+                                .filter_map(|k| f.name_of(k))
+                                .collect();
+                            peers.sort();
+                            tracker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .l3_routes
+                                .push(L3Routes { at_ms, node: name, peers });
+                        }
                     }
                     Action::InjectInlineStall(stall_ms) => {
                         sim_rt::set_sim_inline_stall_ms(stall_ms);
@@ -1911,6 +2021,7 @@ impl SimWorld {
                 cap_status_results: final_tracker.cap_status_results,
                 exec_results: final_tracker.exec_results,
                 list_warm_results: final_tracker.list_warm_results,
+                l3_routes: final_tracker.l3_routes,
                 telemetry,
                 assertions,
                 state_edges,
