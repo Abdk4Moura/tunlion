@@ -5940,6 +5940,56 @@ fn a_signed_name_wins_over_the_pairing_record_name() {
     assert_eq!(resolve_known("pop-os", &known), Resolution::Exact("mac".into()));
 }
 
+/// A reset device and its replacement both paired under the name `b`: the
+/// replacement's key, typed by anyone, resolves to the replacement, never to
+/// the old device that the owner's signed name `b` still belongs to.
+#[test]
+fn a_key_resolves_to_a_designator_that_names_that_device_only() {
+    use crate::device_names::{key_named, resolve_known, with_given_names, Known, Resolution};
+    let (old, new) = ([0x11; 32], [0x22; 32]);
+    let given: std::collections::HashMap<[u8; 32], String> =
+        [(old, "b".to_string()), (new, "b-2222".to_string())].into();
+    let known = with_given_names(
+        vec![
+            Known { name: "b".into(), key: Some(old), addr: None, is_self: false },
+            Known { name: "b".into(), key: Some(new), addr: None, is_self: false },
+        ],
+        &given,
+    );
+    let typed = hex::encode(new);
+    let (Resolution::Unique(d) | Resolution::Exact(d)) = resolve_known(&typed, &known) else { panic!("no unique answer") };
+    assert_eq!(key_named(&known, &given, &d), Some(new), "{d} must name the new device");
+    let (Resolution::Unique(d) | Resolution::Exact(d)) = resolve_known("b-2222", &known) else { panic!("no answer") };
+    assert_eq!(key_named(&known, &given, &d), Some(new), "{d} must name the new device");
+}
+
+/// `expose --peer` resolves its value to a key once, at input; the key then
+/// goes into the grant as it is. A name two devices have held, or a key typed
+/// whole, never comes back as another device.
+#[test]
+fn expose_peer_is_a_key_from_input_on() {
+    use crate::device_names::{peer_as_key, with_given_names, Known};
+    let (old, new) = ([0x11; 32], [0x22; 32]);
+    let given: std::collections::HashMap<[u8; 32], String> =
+        [(old, "b".to_string()), (new, "b-2222".to_string())].into();
+    let known = with_given_names(
+        vec![
+            Known { name: "b".into(), key: Some(old), addr: None, is_self: false },
+            Known { name: "b".into(), key: Some(new), addr: Some("b".into()), is_self: false },
+        ],
+        &given,
+    );
+    assert_eq!(peer_as_key("b-2222", &known, &given).unwrap(), hex::encode(new));
+    assert_eq!(peer_as_key("b", &known, &given).unwrap(), hex::encode(old));
+    assert_eq!(peer_as_key(&hex::encode(new), &known, &given).unwrap(), hex::encode(new));
+    assert_eq!(peer_as_key("mine", &known, &given).unwrap(), "mine");
+    assert_eq!(peer_as_key("nobody", &known, &given).unwrap(), "nobody");
+    // The dispatcher uses it, not the name-returning resolver.
+    let src = include_str!("device_names.rs");
+    let arm = src.split("Cmd::Expose { port, to, peer, list, off } => {").nth(1).unwrap().split("Cmd::Devices").next().unwrap();
+    assert!(arm.contains("peer_as_key") && !arm.contains("resolve_arg_in"), "expose --peer must resolve to a key once");
+}
+
 /// One verb per job. These verbs were folded into another and must not parse.
 #[test]
 fn every_deleted_verb_is_a_usage_error() {

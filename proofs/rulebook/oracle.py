@@ -7,6 +7,7 @@ any consumer because it is just a list of (name, args)."""
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from . import model as m
@@ -17,6 +18,13 @@ _OBSERVES = json.loads(Path(__file__).with_name("MAPPING.json").read_text())["ob
 def decision_of(what: str) -> str:
     """The decision (MAPPING.json) a divergence about `what` belongs to."""
     return _OBSERVES.get(what.split(" ")[0], "rules")
+
+
+def _same_name(model_name: str, real: str) -> bool:
+    if model_name.endswith(m.NAME_SUFFIX):
+        stem = model_name[: -len(m.NAME_SUFFIX)]
+        return re.fullmatch(re.escape(stem) + r"-[0-9a-f]{4}", real) is not None
+    return model_name == real
 
 
 def compare(state: m.State, observed: dict) -> list:
@@ -31,7 +39,7 @@ def compare(state: m.State, observed: dict) -> list:
     for viewer, row in (observed.get("names") or {}).items():
         for dev, real in row.items():
             model_name = want["names"].get(viewer, {}).get(dev)
-            if model_name is not None and model_name != real:
+            if model_name is not None and not _same_name(model_name, real):
                 bad.append({"what": f"name {viewer} sees {dev}", "model": model_name, "real": real})
     for key in ("exec", "send"):
         for k, real in (observed.get(key) or {}).items():

@@ -37,6 +37,7 @@ class Dev:
     version: str = "head"
     renames: int = 0
     reset_clean: bool = True         # config dir state after the last reset
+    ghost: bool = False              # an earlier incarnation, reset and not removed, still holds this name
 
 
 @dataclass(frozen=True)
@@ -130,7 +131,7 @@ def r_rename(s, d):
     _need(is_member(s, d), f"{d} is not a member")
     _need(primaries_online(s), "no owner-key device is online to sign it")
     n = s.d(d).renames + 1
-    return s.with_dev(d, replace(s.d(d), name=f"{d}-r{n}", renames=n))
+    return s.with_dev(d, replace(s.d(d), name=f"{d}-r{n}", renames=n, ghost=False))
 
 
 def r_remove(s, d):
@@ -185,7 +186,7 @@ def r_reset_device(s, d):
     sole = s.d(d).hist == PRIMARY and not [x for x in s.labels if x != d and s.d(x).hist == PRIMARY]
     _need(not sole, "resetting the only owner-key device ends the mesh")
     g = frozenset(x for x in s.grants if d not in x)
-    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0)), grants=g)
+    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0, ghost=True)), grants=g)
 
 
 def _probe(s, a, b):
@@ -244,6 +245,9 @@ OUTCOMES = ("ok", "not-granted", "not-member", "offline", "revoked")
 LINK_VERDICTS = ("up", "suspect", "down", "none")
 
 # ------------------------------------------------------------- predictions
+NAME_SUFFIX = "-<key>"     # four hex digits of the device's key
+
+
 def expect(s: State) -> dict:
     """What every consumer must observe in state `s`. Each key is the
     invariant it checks; a consumer omits keys it cannot observe."""
@@ -262,7 +266,9 @@ def expect(s: State) -> dict:
             links[k] = "up" if reach else "down"
             execs[k] = _why(s, a, b, need_grant=True)
             sends[k] = _why(s, a, b, need_grant=False)
-    names = {a: {b: s.d(b).name for b in members} for a in on}
+    # A name is one device's: a reset device's earlier self is still a member
+    # (offline) under the name, so its replacement is listed `name-<key>` by the others.
+    names = {a: {b: s.d(b).name + (NAME_SUFFIX if s.d(b).ghost and b != a else "") for b in members} for a in on}
     return {
         "members": members,
         "l3": l3, "dns": dns, "links": links,

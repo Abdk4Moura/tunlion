@@ -408,6 +408,7 @@ class LocalMesh:
         rc, out = self.run(dev, ["reset", "--yes"])
         left = [f for f in os.listdir(dev.dir)]
         dev.phrase = None
+        dev.addr = None    # a reset device has a new key, so a new address
         self.last["reset_empty"] = {d: not left}
         # A fresh device again: its leftovers are gone.
 

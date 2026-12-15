@@ -483,7 +483,7 @@ pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
             return Resolution::Unique(me.addr.clone().unwrap_or_else(|| me.name.clone()));
         }
     }
-    let addr_of = |n: &str| known.iter().find(|k| k.name == n).and_then(|k| k.addr.clone()).unwrap_or_else(|| n.to_string());
+    let addr_of = |n: &str| known.iter().find(|k| k.name == n).map(|k| designator(k, known)).unwrap_or_else(|| n.to_string());
     match resolve(input, &names) {
         Resolution::NoMatch => {}
         Resolution::Exact(n) | Resolution::Unique(n) if names_two_keys(&n, known) => {
@@ -502,9 +502,21 @@ pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
     }
     match hits.len() {
         0 => Resolution::NoMatch,
-        1 => Resolution::Unique(hits[0].addr.clone().unwrap_or_else(|| hits[0].name.clone())),
+        1 => Resolution::Unique(designator(hits[0], known)),
         _ => Resolution::Ambiguous(hits.iter().map(|h| h.name.clone()).collect()),
     }
+}
+
+/// What a request names a device by: the name its pairing record holds, which
+/// is how requests are filed, unless another known device goes by that same
+/// word (a reset device and its replacement both paired as `b`): then the
+/// device's own name, so what is resolved is never a different device. Pure.
+fn designator(k: &Known, known: &[Known]) -> String {
+    let filed = k.addr.clone().unwrap_or_else(|| k.name.clone());
+    let shared = known
+        .iter()
+        .any(|o| o.key != k.key && (o.name == filed || o.addr.as_deref() == Some(filed.as_str())));
+    if shared { k.name.clone() } else { filed }
 }
 
 /// Do two known devices with different keys go by `name`? (Two key members
@@ -515,6 +527,30 @@ fn names_two_keys(name: &str, known: &[Known]) -> bool {
         Some(first) => keys.any(|k| k != first),
         None => false,
     }
+}
+
+/// An `expose --peer` value, resolved ONCE to the device key it names and
+/// carried as that key from here on: a grant is written for the key and never
+/// looks a name up again. Keywords (`mine`, `all`, `name:<kw>`) stay as they
+/// are; a value that names nothing is left for `expose` to refuse in its own
+/// words; an ambiguous one is refused here. Pure.
+pub(crate) fn peer_as_key(
+    input: &str,
+    known: &[Known],
+    given: &std::collections::HashMap<[u8; 32], String>,
+) -> Result<String> {
+    use crate::expose::{is_keyword, PEER_ALL, PEER_MINE};
+    let v = input.trim();
+    if is_keyword(v, PEER_ALL) || is_keyword(v, PEER_MINE) || v.starts_with(crate::expose::NAME_PREFIX) {
+        return Ok(input.to_string());
+    }
+    if filament_peerloop::access_store::parse_device_id(v).is_some() {
+        return Ok(v.to_string());
+    }
+    if let Resolution::Ambiguous(hits) = resolve_known(v, known) {
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::UnknownDevice, ambiguous_msg(v, &hits)));
+    }
+    Ok(key_named(known, given, v).map(hex::encode).unwrap_or_else(|| input.to_string()))
 }
 
 /// Resolve one device argument against `known`: the canonical name for an
@@ -638,7 +674,8 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
         }
         Cmd::Addr { device, v4 } => Cmd::Addr { device: opt(device, &mut known)?, v4 },
         Cmd::Expose { port, to, peer, list, off } => {
-            let peer = peer.into_iter().map(|p| resolve_arg_in(&p, &known())).collect::<Result<Vec<_>>>()?;
+            let (known, given) = (known(), given_names_here());
+            let peer = peer.into_iter().map(|p| peer_as_key(&p, &known, &given)).collect::<Result<Vec<_>>>()?;
             Cmd::Expose { port, to, peer, list, off }
         }
         Cmd::Devices { action, json } => {
