@@ -25,6 +25,7 @@ from . import model as m
 
 BOUND = int(os.environ.get("RULEBOOK_BOUND", "75"))   # seconds an observation may take to settle
 CMD_TIMEOUT = 60
+HUMAN_SECS = 3.0                                      # the time a person takes to read out and type a code
 
 
 class Unsupported(Exception):
@@ -92,6 +93,11 @@ class LocalMesh:
 
     # ---------------------------------------------------------------- lifecycle
     def start(self, labels):
+        import socket
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", self.port)) == 0:
+                raise RuntimeError(f"port {self.port} is already served: a leaked backend would split the "
+                                   "mesh between two servers")
         self.root = tempfile.mkdtemp(prefix="rulebook.")
         os.makedirs(self.root + "/home")
         for i, l in enumerate(sorted(labels)):
@@ -160,6 +166,10 @@ class LocalMesh:
     def _up(self, d):
         rc, out = self.run(d, ["up", "--detach", "--userspace", "--dir", d.inbox], timeout=60)
         if d.web_proc is None:
+            import socket
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", d.port)) == 0:
+                    raise RuntimeError(f"port {d.port} is already served: the probe would read another program")
             d.web_proc = subprocess.Popen(["python3", "-m", "http.server", str(d.port), "--bind", "127.0.0.1"],
                                           cwd=d.web, start_new_session=True, stdout=subprocess.DEVNULL,
                                           stderr=subprocess.DEVNULL)
@@ -215,6 +225,11 @@ class LocalMesh:
                     return m_, buf
         return None, buf
 
+    @staticmethod
+    def _answer(fd, text):
+        """Type the answer and its Enter at once, as a person types ahead."""
+        os.write(fd, (text + "\r").encode())
+
     def _code_join(self, st, label):
         """The spoken-code ceremony: the owner's `add --for device --via code`
         and the joiner's `join CODE`, a person's Enter and `y` on the owner."""
@@ -223,19 +238,39 @@ class LocalMesh:
         pa, fa = self._pty(owner, ["add", "--for", "device", "--via", "code"])
         got, buf = self._read_until(fa, r"press Enter for a generated pair", 20)
         assert got, "add did not ask for words: " + buf[-300:]
-        os.write(fa, b"\r")
+        self._answer(fa, "")
         got, buf = self._read_until(fa, r"or open https://tunlion\.net/j#(\S+)", 20)
         assert got, "add showed no code: " + buf[-300:]
         code = got.group(1)
+        time.sleep(HUMAN_SECS)    # a person reads a code out and types it: seconds, not milliseconds
         pj, fj = self._pty(j, ["join", code])
         got, buf = self._read_until(fa, r"Add it\? \[y/N\]", 60)
-        assert got, "owner was not asked: " + buf[-300:]
-        os.write(fa, b"y\r")
+        if not got:
+            _, jbuf = self._read_until(fj, r"\Z\A", 3)
+            raise AssertionError("owner was not asked: owner=" + buf[-400:] + " joiner=" + jbuf[-600:])
+        self._answer(fa, "y")
+        # Builds before the one-consent ceremony (RULEBOOK_LEGACY=1, used to run a
+        # journey against an old commit): the joiner is asked a second question
+        # and the owner says "Certified" instead of "done".
+        done_pattern = r"done: .* is one of your devices"
+        if os.environ.get("RULEBOOK_LEGACY"):
+            got, buf = self._read_until(fj, r"Continue\? \[y/N\]", 60)
+            assert got, "legacy joiner was not asked: " + buf[-300:]
+            self._answer(fj, "y")
+            done_pattern = r"Certified with your owner key"
+        got, buf = self._read_until(fa, done_pattern, 60)
+        if not got:
+            _, jbuf = self._read_until(fj, r"\Z\A", 3)
+            raise AssertionError("the owner never said done: owner=" + buf[-400:] + " joiner=" + jbuf[-500:])
         for pid, fd in ((pj, fj), (pa, fa)):
-            self._read_until(fd, r"\Z\A", 60)          # to end of output (exit)
+            self._read_until(fd, r"\Z\A", 20)           # to the end of its output
             try:
-                os.waitpid(pid, 0)
-            except ChildProcessError:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+                if not done:
+                    os.kill(pid, signal.SIGTERM)
+                    os.waitpid(pid, 0)
+                    self.last.setdefault("did_not_exit", []).append(pid)
+            except (ChildProcessError, ProcessLookupError):
                 pass
             os.close(fd)
         self._up(j)
@@ -410,6 +445,9 @@ class LocalMesh:
         # Poll until the settled claims stop changing or the bound ends: an
         # observation after the bound is what the invariant is about.
         while True:
+            # The probe's own service: `expose --peer mine` is a snapshot (F30
+            # OPEN), so the oracle re-grants it to the members it lists now.
+            self._expose_to_peers(up)
             names, members = {}, set()
             for v in up:
                 rows = self._rows(self.devs[v])

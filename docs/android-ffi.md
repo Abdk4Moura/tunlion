@@ -315,9 +315,11 @@ Runs the real shared join driver on this Core's engine slot from a blank config
 directory. It mints no owner identity. The acknowledgement persistence checks
 every signed bound, verifies the invitation against the owner certificate, and
 writes the local certificate last. Blocking; call it off the UI thread.
-For a signed own-device invitation, `JoinResult.owner_consent` carries the
-question the app must put to this device's person, word for word; `None`
-otherwise. The join holds the inviter without recording it.
+For a signed own-device invitation, `JoinResult.joining_line` carries one
+line to show as information ("Joining X's devices (owner key ...): this device
+becomes theirs"); `None` otherwise. It is not a question: claiming the
+invitation was this device's consent, the owner said yes when it signed, and
+the inviter is recorded by the join.
 
 `join_with_key(key, name, timeout) -> JoinResult`
 
@@ -329,7 +331,7 @@ app should hold the key no longer than the call. A key longer than 128 bytes, or
 refused (`Usage`, "that is not a join key") before anything is sent; a device
 that already holds a mesh is refused (`Refused`). The result is the same
 `JoinResult` as an invitation join, with `ceiling` the key's groups,
-`expires` the membership's end (0 when it has none) and `owner_consent` always
+`expires` the membership's end (0 when it has none) and `joining_line` always
 `None`: a join key alone never makes this device one of an
 owner's own devices. Blocking; call it off the UI thread.
 
@@ -340,15 +342,7 @@ same way, and the device becomes one of the owner's devices under the signed
 name with no owner at the screen. (The earlier `join_as`, `join_approval`,
 `join_asks` and `answer_join_ask` are gone.)
 
-`answer_owner(device_pub, yes) -> OwnerAnswer`
-
-The person's answer to `owner_consent`, bound to the join it was asked about
-by that join result's `device_pub`. Yes records the held inviter, so the
-device may take that owner's mesh once the owner enrols it; no forgets it.
-Returns what the answer did: `Recorded`, `AlreadyRecorded` (an earlier yes
-stands; this answer changed nothing), `Declined`, or `NothingWaiting`, so the
-app's result line is always true. The app defaults to no: leaving the
-question unanswered answers no.
+There is no second question on the joining side: `answer_owner`, `pending_owner_consent`, `OwnerAnswer` and `PendingOwnerConsent` are gone, and so is `JoinResult.owner_consent` (replaced by the information line `joining_line`).
 
 This phone's security chip as an owner key:
 
@@ -479,7 +473,7 @@ daemon) serves the claim itself. Blocking; call it off the UI thread.
 
 | `JoinCodeKind` | CLI | default length | the token |
 |---|---|---|---|
-| `OwnDevice` | `add --for device` (#1082) | 30 days | the owner's own device: the joiner is asked, in the core's words, whether it joins as one of the owner's devices (`JoinResult.owner_consent` on a Core joiner) |
+| `OwnDevice` | `add --for device` (#1082) | 30 days | the owner's own device: the owner's "Add it?" is the one yes; the joiner is told whose devices it joins (`JoinResult.joining_line` on a Core joiner) |
 | `Person` | `add --for person` | 1 hour | kind `person` is signed in: the joiner is never asked to hand over control |
 | `JoinKey` | main menu `An unattended device` (`add --for runner`; not a `tlk_` join key, which `join-key create` makes) | 1 hour | ephemeral, for any device; one box unless `reuse` says more |
 

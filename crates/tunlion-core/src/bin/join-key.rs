@@ -74,7 +74,7 @@ fn run() -> Result<(), String> {
             "ceiling": joined.ceiling,
             "expires": joined.expires,
             "ephemeral": joined.ephemeral,
-            "owner_consent": joined.owner_consent,
+            "joining_line": joined.joining_line,
         })
     );
     // `--serve SECS`: then run this Core's engine, as the app's availability

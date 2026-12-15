@@ -1261,7 +1261,7 @@ async fn run_redeem(
                         ceiling: caps.clone(),
                         expires,
                         ephemeral: false,
-                        owner_consent: None,
+                        joining_line: None,
                     });
                 }
             }

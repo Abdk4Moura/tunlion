@@ -1556,8 +1556,8 @@ async fn pair_with_purpose(
     let mut issued_cert: Option<(identity::DeviceCert, Vec<String>)> = None;
     let mut issued_mesh_enrol: Option<([u8; 32], Vec<String>)> = None;
     let mut mesh_enrol_task: Option<tokio::task::JoinHandle<(String, [u8; 32], Vec<String>, bool, anyhow::Result<Value>)>> = None;
-    // The grant that certified THIS device, kept for the consent asked once
-    // the pairing is done (own_device::consent_and_record).
+    // The grant that certified THIS device, kept for the line printed once
+    // the pairing is done (own_device::joined_as_own_device).
     let mut joined_grant: Option<Value> = None;
     // Set once the owner's answer has been handled. A device that OFFERED its key
     // must not finish the ceremony before the answer lands: the owner sends the
@@ -1577,6 +1577,8 @@ async fn pair_with_purpose(
     // After a "yes": the device must say it stored the certificate before our
     // record says it is ours.
     let mut ack_deadline: Option<Instant> = None;
+    // The device the owner just said yes to, until it stores its certificate.
+    let mut enrolling_name: Option<String> = None;
     // OFFER SIDE: the owner said a person is deciding.
     let mut got_hold = false;
     // Peers whose transport hint explicitly named `client: browser`, kept per
@@ -1746,6 +1748,9 @@ async fn pair_with_purpose(
                 let caps = default_device_ceiling();
                 match (yes, cer.k()) {
                     (true, Some(k)) if owner_authority_here() => {
+                        let shown = enrol_name.clone().unwrap_or_else(|| "the device".to_string());
+                        crate::render::own_device_waiting(&shown);
+                        enrolling_name = Some(shown);
                         let k_vec = k.to_vec();
                         let caps_c = caps.clone();
                         mesh_enrol_task = Some(tokio::task::spawn_blocking(move || {
@@ -2233,15 +2238,15 @@ async fn pair_with_purpose(
                             h.shutdown().await;
                         }
                         // This device was certified as someone's own device:
-                        // it may take that owner's mesh only if its person says
-                        // yes here (never in a pipe or for a program).
+                        // typing the code was its consent. Record whose
+                        // devices it joined and say so in one line.
                         if let Some(inv) = joined_grant
                             .as_ref()
-                            .filter(|_| joined_mesh && !for_program && interactive_allowed())
+                            .filter(|_| joined_mesh)
                             .and_then(|g| grant_inviter(g, identity::now_secs()))
                         {
                             let owner = joined_grant.as_ref().and_then(|g| g["owner_name"].as_str()).unwrap_or("the owner").to_string();
-                            if let Err(e) = crate::own_device::consent_and_record(&owner, inv, filament_peerloop::own_enrol::ClaimedBy::OtherDevice) {
+                            if let Err(e) = crate::own_device::joined_as_own_device(&owner, inv, !for_program) {
                                 ui::say(&format!("  {e:#}"));
                             }
                         }
@@ -2860,6 +2865,9 @@ async fn pair_with_purpose(
                 if data["type"].as_str() == Some("enrol-ack") {
                     if ack_deadline.is_some() && pake_peer.as_deref() == Some(from.as_str()) {
                         ack_deadline = None;
+                        if let Some(n) = enrolling_name.take() {
+                            crate::render::own_device_done(&n);
+                        }
                     }
                     continue;
                 }

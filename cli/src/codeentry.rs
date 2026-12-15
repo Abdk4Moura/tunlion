@@ -1051,6 +1051,11 @@ pub(crate) fn line_key(buf: &mut String, key: &crossterm::event::KeyEvent) -> Li
             LineKey::Edit
         }
         KeyCode::Enter => LineKey::Submit,
+        // An Enter typed before the prompt switched the terminal to raw mode
+        // was already turned into a line feed by the line discipline (ICRNL),
+        // and raw mode reads that as Ctrl-J. It is the same Enter: typed-ahead
+        // input is honoured, never dropped.
+        KeyCode::Char('j') if ctrl => LineKey::Submit,
         KeyCode::Backspace => {
             buf.pop();
             LineKey::Edit
@@ -1229,6 +1234,8 @@ mod tests {
         assert_eq!(line_key(&mut buf, &key(KeyCode::Char('c'), M::CONTROL)), LineKey::Interrupt);
         assert_eq!(line_key(&mut buf, &key(KeyCode::Char('\u{3}'), M::NONE)), LineKey::Interrupt);
         assert_eq!(line_key(&mut buf, &key(KeyCode::Enter, M::NONE)), LineKey::Submit);
+        // The Enter of a line typed ahead arrives as a line feed.
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('j'), M::CONTROL)), LineKey::Submit);
         // Ctrl-D only cancels an empty line.
         assert_eq!(line_key(&mut buf, &key(KeyCode::Char('d'), M::CONTROL)), LineKey::Edit);
         assert_eq!(buf, "path");

@@ -78,7 +78,7 @@ import json, os
 doc = json.loads(os.environ["JOINED"])
 assert doc["name"] == "runner", doc
 assert doc["ceiling"] == ["ci"], doc
-assert doc["owner_consent"] is None, doc
+assert doc["joining_line"] is None, doc
 assert len(doc["device_pub"]) == 64, doc
 PY
 then

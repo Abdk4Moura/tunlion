@@ -228,24 +228,18 @@ pub(crate) fn ask_question(name: &str, last_seen: u64, now: u64) -> String {
     format!("  Is {name} ({seen}) one of your own devices? [y/N]: ")
 }
 
-/// Ask this device's person whether it joins as one of `owner_name`'s
-/// devices, which gives that owner full control of it, and only on a yes
-/// record `inviter` as the one device that may hand it a mesh. Default no.
-/// Called only with a person at the prompt.
-pub(crate) fn consent_and_record(
-    owner_name: &str,
-    inviter: Inviter,
-    by: filament_peerloop::own_enrol::ClaimedBy,
-) -> Result<bool> {
-    let question = filament_peerloop::own_enrol::consent_question(owner_name, &inviter.fleet_user, by);
-    let name = filament_peerloop::own_enrol::claimed_name(owner_name);
-    if !confirm_yes_no(&format!("  {question} [y/N]: "), false)? {
-        crate::render::own_device_declined_consent(&name);
-        return Ok(false);
-    }
+/// This device just joined as one of `owner_name`'s devices: record `inviter`
+/// as the one device that may hand it a mesh, and say whose devices it joined
+/// (one line, with the owner key's start; not a question: the owner said yes,
+/// and typing the code or claiming the invitation was this device's consent).
+/// `say` is false under `--json`, where the line would not be a result.
+pub(crate) fn joined_as_own_device(owner_name: &str, inviter: Inviter, say: bool) -> Result<()> {
+    let line = filament_peerloop::own_enrol::joining_line(owner_name, &inviter.fleet_user);
     filament_peerloop::own_enrol::record_inviter(&crate::settings::config_dir(), inviter)?;
-    crate::render::own_device_accepted_consent(&name);
-    Ok(true)
+    if say {
+        crate::render::own_device_joining(&line);
+    }
+    Ok(())
 }
 
 /// The owner's own device `name` (key `dev`) just joined with his invitation:
@@ -657,5 +651,68 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(got.contains(&device_id(&[2u8; 32])));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One consent per ceremony: the owner's "Add it?" is the only yes. Typing
+    /// the code (or claiming the invitation) is the joiner's consent, so no
+    /// joining side asks a second question, holds one for the app, or carries
+    /// one in a join result. Source guard over every file that could ask it;
+    /// each file is read up to its test module so this list cannot match
+    /// itself.
+    #[test]
+    fn the_joiner_is_asked_nothing_the_owner_already_asked() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = [
+            "cli/src/own_device.rs",
+            "cli/src/enrollment.rs",
+            "cli/src/pair_cmd.rs",
+            "cli/src/render.rs",
+            "crates/tunlion-core/src/enrollment.rs",
+            "crates/tunlion-core/src/ffi.rs",
+            "crates/tunlion-core/src/lib.rs",
+            "crates/tunlion-core/src/join_codes.rs",
+            "crates/tunlion-core/src/bin/join-key.rs",
+            "crates/tunlion-core/src/bin/join-invitation.rs",
+            "crates/filament-peerloop/src/own_enrol.rs",
+        ];
+        let second_questions = [
+            "consent_question",
+            "consent_and_record",
+            "hold_pending_inviter",
+            "accept_pending_inviter",
+            "held_question",
+            "owner_consent",
+            "answer_owner(",
+            "pending_owner_consent",
+            "gives that owner full control",
+        ];
+        let mut found = Vec::new();
+        for f in files {
+            let text = std::fs::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+            let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
+            for q in second_questions {
+                if code.contains(q) {
+                    found.push(format!("{f}: {q}"));
+                }
+            }
+        }
+        assert!(found.is_empty(), "a joiner's second question is back: {found:#?}");
+    }
+
+    /// The owner is never silent while it waits: after its yes it says it is
+    /// waiting for the device to accept, and when the device stored the
+    /// certificate it says the device is one of its own. Source guard over the
+    /// ceremony (read whole), plus the wording.
+    #[test]
+    fn the_owner_says_it_is_waiting_and_says_when_it_is_done() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(root.join("src/pair_cmd.rs")).unwrap();
+        // The whole file: its test modules sit among the code, and they never
+        // call these.
+        for call in ["render::own_device_waiting(", "render::own_device_done("] {
+            assert!(text.contains(call), "the ceremony never calls {call}");
+        }
+        assert_eq!(crate::render::wording_own_device_waiting("pop"), "  waiting for pop to accept...");
+        assert_eq!(crate::render::wording_own_device_done("pop"), "  done: pop is one of your devices");
     }
 }

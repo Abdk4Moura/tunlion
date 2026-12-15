@@ -23,13 +23,8 @@ stays `FinishedUnjoined` (never `Stopped`) until `stop` joins it.
 
 ## Joining as one of an owner's devices
 
-`join_invitation` on a signed own-device invitation returns
-`owner_consent`: a question for this device's person. Joining as one of that
-owner's devices gives the owner full control of this device, so:
-
-- the app MUST show `owner_consent` word for word, with No as the default;
-- the app calls `answer_owner(device_pub, yes)` only from the person's explicit
-  choice, never by default or on their behalf, passing the join result's
-  `device_pub` (an answer for another join is refused);
-- until a Yes, the device never takes the owner's mesh. Not asking is safe:
-  the device stays outside it.
+`join_invitation` on a signed own-device invitation returns `joining_line`:
+one line saying whose devices this one joined (the owner's name and the start
+of its key). Show it as information. There is no question: claiming the
+invitation was this device's consent and the owner said yes when it signed, so
+the one yes in the ceremony is the owner's. The join records the inviter.

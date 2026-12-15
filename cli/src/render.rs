@@ -269,19 +269,6 @@ mod wording {
         )
     }
 
-    pub(super) fn own_device_declined_consent(name: &str) -> String {
-        format!(
-            "  This device stays outside \"{name}\"'s mesh: that owner can still grant it access, but never controls it."
-        )
-    }
-
-    pub(super) fn own_device_accepted_consent(name: &str) -> String {
-        format!(
-            "{} this device takes \"{name}\"'s mesh once that owner enrols it with owner proof",
-            crate::ui::paint(crate::ui::Tone::Ok, "ok")
-        )
-    }
-
     pub(super) fn own_device_enrolled(name: &str) -> String {
         format!("{} {name} is enrolled", crate::ui::paint(crate::ui::Tone::Ok, "ok"))
     }
@@ -830,12 +817,27 @@ pub(crate) fn dim_indented(text: &str) {
     ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, text)));
 }
 
-pub(crate) fn own_device_declined_consent(name: &str) {
-    ui::say(&wording::own_device_declined_consent(name));
+pub(crate) fn wording_own_device_waiting(name: &str) -> String {
+    format!("  waiting for {name} to accept...")
 }
 
-pub(crate) fn own_device_accepted_consent(name: &str) {
-    ui::say(&wording::own_device_accepted_consent(name));
+pub(crate) fn wording_own_device_done(name: &str) -> String {
+    format!("  done: {name} is one of your devices")
+}
+
+/// The owner said yes and the device has not yet stored its certificate.
+pub(crate) fn own_device_waiting(name: &str) {
+    ui::say(&wording_own_device_waiting(name));
+}
+
+/// The device stored the certificate: it is one of the owner's devices.
+pub(crate) fn own_device_done(name: &str) {
+    ui::say(&wording_own_device_done(name));
+}
+
+/// The one line a device prints when it joins as an owner's own device.
+pub(crate) fn own_device_joining(line: &str) {
+    ui::say(&format!("  {line}"));
 }
 
 pub(crate) fn own_device_enrolled(name: &str) {
