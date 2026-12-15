@@ -244,12 +244,23 @@ pub(crate) fn known_from(
         }
     }
     for key in key_members {
-        match known.iter_mut().find(|k| k.key.as_ref() == Some(key)) {
-            // A record names it, but no pairing proves that name on a link:
-            // requests go by its key name.
-            Some(k) if !paired.contains(&k.name) => k.addr = Some(filament_peerloop::device_ref::DeviceRef::for_key(key, None).key_name),
-            Some(_) => {}
-            None => known.push(Known { name: filament_peerloop::device_ref::DeviceRef::for_key(key, None).key_name, key: Some(*key), addr: None, is_self: false }),
+        if !known.iter().any(|k| k.key.as_ref() == Some(key)) {
+            known.push(Known { name: filament_peerloop::device_ref::DeviceRef::for_key(key, None).key_name, key: Some(*key), addr: None, is_self: false });
+        }
+    }
+    addressed_by_key(known)
+}
+
+/// A request names the device by its KEY, whatever name it is shown by: two
+/// devices can go by one name (a reset device and its replacement), a key
+/// never repeats. Pure.
+pub(crate) fn addressed_by_key(mut known: Vec<Known>) -> Vec<Known> {
+    for k in &mut known {
+        if let Some(key) = k.key {
+            let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+            if k.name != key_name {
+                k.addr = Some(key_name);
+            }
         }
     }
     known
@@ -483,7 +494,7 @@ pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
             return Resolution::Unique(me.addr.clone().unwrap_or_else(|| me.name.clone()));
         }
     }
-    let addr_of = |n: &str| known.iter().find(|k| k.name == n).map(|k| designator(k, known)).unwrap_or_else(|| n.to_string());
+    let addr_of = |n: &str| known.iter().find(|k| k.name == n).map(|k| k.addr.clone().unwrap_or_else(|| k.name.clone())).unwrap_or_else(|| n.to_string());
     match resolve(input, &names) {
         Resolution::NoMatch => {}
         Resolution::Exact(n) | Resolution::Unique(n) if names_two_keys(&n, known) => {
@@ -502,21 +513,25 @@ pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
     }
     match hits.len() {
         0 => Resolution::NoMatch,
-        1 => Resolution::Unique(designator(hits[0], known)),
+        1 => Resolution::Unique(hits[0].addr.clone().unwrap_or_else(|| hits[0].name.clone())),
         _ => Resolution::Ambiguous(hits.iter().map(|h| h.name.clone()).collect()),
     }
 }
 
-/// What a request names a device by: the name its pairing record holds, which
-/// is how requests are filed, unless another known device goes by that same
-/// word (a reset device and its replacement both paired as `b`): then the
-/// device's own name, so what is resolved is never a different device. Pure.
-fn designator(k: &Known, known: &[Known]) -> String {
-    let filed = k.addr.clone().unwrap_or_else(|| k.name.clone());
-    let shared = known
+/// The name a person knows a device by, for a request's address: requests go
+/// by key, sentences go by name. An address no known device holds is shown as
+/// it is. Pure.
+pub(crate) fn address_shown_in(address: &str, known: &[Known]) -> String {
+    known
         .iter()
-        .any(|o| o.key != k.key && (o.name == filed || o.addr.as_deref() == Some(filed.as_str())));
-    if shared { k.name.clone() } else { filed }
+        .find(|k| k.addr.as_deref() == Some(address))
+        .map(|k| k.name.clone())
+        .unwrap_or_else(|| address.to_string())
+}
+
+/// [`address_shown_in`] over this device's own list.
+pub(crate) fn address_shown(address: &str) -> String {
+    address_shown_in(address, &known_devices())
 }
 
 /// Do two known devices with different keys go by `name`? (Two key members
@@ -945,9 +960,9 @@ mod tests {
         assert_eq!(resolve_known("runner-1", &known), Resolution::Exact("a1a1a1a1a1a1a1a1a1a1".into()));
         assert_eq!(resolve_known("Runner 1", &known), Resolution::Unique("a1a1a1a1a1a1a1a1a1a1".into()));
         assert_eq!(resolve_known(&hex::encode(a), &known), Resolution::Unique("a1a1a1a1a1a1a1a1a1a1".into()));
-        // A paired device keeps its petname: its link proves it.
-        assert_eq!(resolve_known("laptop", &known), Resolution::Exact("laptop".into()));
-        assert_eq!(resolve_known(&hex::encode(b), &known), Resolution::Unique("laptop".into()));
+        // A paired device is shown by its petname and addressed by its key too.
+        assert_eq!(resolve_known("laptop", &known), Resolution::Exact("b2b2b2b2b2b2b2b2b2b2".into()));
+        assert_eq!(resolve_known(&hex::encode(b), &known), Resolution::Unique("b2b2b2b2b2b2b2b2b2b2".into()));
     }
 
     #[test]
@@ -969,6 +984,15 @@ mod tests {
     /// A name the mesh cannot serve (the search label `b`, a host-file name,
     /// all digits) is refused when it is chosen: a device so named would have
     /// no DNS name anywhere, silently.
+    #[test]
+    fn a_sentence_names_the_device_a_request_addressed_by_key() {
+        let key = [0x22; 32];
+        let known = addressed_by_key(vec![Known { name: "laptop".into(), key: Some(key), addr: None, is_self: false }]);
+        let kn = known[0].addr.clone().unwrap();
+        assert_eq!(address_shown_in(&kn, &known), "laptop");
+        assert_eq!(address_shown_in("nobody", &known), "nobody");
+    }
+
     #[test]
     fn a_name_the_mesh_cannot_serve_is_refused_when_chosen() {
         for bad in ["b", "B", "localhost", "12345"] {
