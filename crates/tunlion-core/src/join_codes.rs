@@ -1451,28 +1451,21 @@ async fn run_redeem(
                 }
                 if dtype == "enrol-grant" {
                     if let Some(k) = cer.k() {
-                        if let (Some(nh), Some(sh)) = (data.get("nonce").and_then(|x| x.as_str()), data.get("sealed").and_then(|x| x.as_str())) {
-                            if let (Ok(nb), Ok(sb)) = (hex::decode(nh), hex::decode(sh)) {
-                                if nb.len() == 12 {
-                                    let mut na = [0u8; 12];
-                                    na.copy_from_slice(&nb);
-                                    let sk = filament_id::sealing_key_from_k(k);
-                                    if let Ok(pt) = filament_id::open_sealed(&sk, &na, &sb) {
-                                        if let Ok(grant) = serde_json::from_slice::<Value>(&pt) {
-                                            enrol_settled = true;
-                                            match redeem_persist_grant(&dir, &store, &overlay, &grant) {
-                                                Ok(()) => {
-                                                    joined_mesh = true;
-                                                    joined_grant = Some(grant.clone());
-                                                    sio.emit("signal", json!({"to": from, "data": {"type": "enrol-ack", "v": 1}})).await.ok();
-                                                }
-                                                Err(e) => {
-                                                    return Err(e);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        enrol_settled = true;
+                        let stored = filament_peerloop::own_enrol::open_enrol_grant(k, &data).and_then(|grant| {
+                            redeem_persist_grant(&dir, &store, &overlay, &grant)
+                                .map(|()| grant)
+                                .map_err(|e| format!("it could not store the certificate: {e}"))
+                        });
+                        match stored {
+                            Ok(grant) => {
+                                joined_mesh = true;
+                                joined_grant = Some(grant.clone());
+                                sio.emit("signal", json!({"to": from, "data": {"type": "enrol-ack", "v": 1}})).await.ok();
+                            }
+                            Err(why) => {
+                                sio.emit("signal", json!({"to": from, "data": filament_peerloop::own_enrol::enrol_nack(&why)})).await.ok();
+                                return Err(failed(why));
                             }
                         }
                     }

@@ -653,6 +653,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One mechanism for "the certificate was stored": a joiner opens the
+    /// grant with `own_enrol::open_enrol_grant` and answers `enrol-ack` or
+    /// `enrol-nack` with the reason. A joiner that opens the sealed grant
+    /// itself drops what it cannot read without a word, and the owner then
+    /// says "did not confirm it stored the certificate" for a certificate the
+    /// device never could use. Pure scan, cut before each file's tests.
+    #[test]
+    fn a_joiner_that_cannot_use_the_certificate_says_why() {
+        fn opens_grant_itself(src: &str) -> bool {
+            src.contains("open_sealed(&sk, &na, &sb)")
+        }
+        assert!(
+            opens_grant_itself("if let Ok(pt) = identity::open_sealed(&sk, &na, &sb) { if let Ok(grant) = serde_json::from_slice(&pt) {"),
+            "the detector must see the old shape"
+        );
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for f in ["cli/src/pair_cmd.rs", "crates/tunlion-core/src/join_codes.rs"] {
+            let full = std::fs::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+            // pair_cmd.rs has an early test module, so both are read whole.
+            let src = &full;
+            assert!(!opens_grant_itself(src), "{f}: opens the sealed grant itself (use open_enrol_grant)");
+            assert!(src.contains("own_enrol::open_enrol_grant("), "{f}: does not use open_enrol_grant");
+            assert!(src.contains("own_enrol::enrol_nack("), "{f}: never says why it refused a certificate");
+        }
+    }
+
     /// One consent per ceremony: the owner's "Add it?" is the only yes. Typing
     /// the code (or claiming the invitation) is the joiner's consent, so no
     /// joining side asks a second question, holds one for the app, or carries

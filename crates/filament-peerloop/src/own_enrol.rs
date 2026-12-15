@@ -459,6 +459,37 @@ fn decode_objects(v: &Value) -> Result<Vec<Vec<u8>>> {
     Ok(out)
 }
 
+/// The certificate grant an owner seals for a device it enrolled, opened and
+/// parsed by the ONE routine every joiner uses (CLI, core, apps). Every way it
+/// can fail is an `Err` with a sentence, never a silent drop: a joiner that
+/// cannot use what it was sent says why (`enrol_nack`), and the owner prints it.
+pub fn open_enrol_grant(k: &[u8], data: &Value) -> std::result::Result<Value, String> {
+    let field = |name: &str| data.get(name).and_then(|v| v.as_str()).and_then(|h| hex::decode(h).ok());
+    let (Some(nonce), Some(sealed)) = (field("nonce"), field("sealed")) else {
+        return Err("the certificate it was sent arrived incomplete".into());
+    };
+    let Ok(nonce) = <[u8; 12]>::try_from(nonce.as_slice()) else {
+        return Err("the certificate it was sent arrived incomplete".into());
+    };
+    let sk = filament_id::sealing_key_from_k(k);
+    let plain = filament_id::open_sealed(&sk, &nonce, &sealed)
+        .map_err(|_| "it could not open the certificate it was sent: update both devices to the same version".to_string())?;
+    serde_json::from_slice::<Value>(&plain)
+        .map_err(|_| "it could not read the certificate it was sent: update both devices to the same version".to_string())
+}
+
+/// The refusal a joiner sends the owner when it could not store the
+/// certificate it was sent: `reason` is the sentence the owner prints.
+pub fn enrol_nack(reason: &str) -> Value {
+    json!({ "type": "enrol-nack", "v": 1, "reason": reason })
+}
+
+/// The reason in an `enrol-nack`, or None when `v` is not one.
+pub fn nack_reason(v: &Value) -> Option<String> {
+    (v["type"].as_str() == Some("enrol-nack"))
+        .then(|| v["reason"].as_str().filter(|r| !r.is_empty()).unwrap_or("it gave no reason").to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,6 +497,44 @@ mod tests {
     use tunlion_objects::PublicKey;
     use tunlion_objects::{CredKind, Credential};
     use tunlion_owner_proof::phrase::RecoveryPhrase;
+
+    fn sealed_grant(k: &[u8], grant: &Value) -> Value {
+        let sk = filament_id::sealing_key_from_k(k);
+        let (nonce, sealed) = filament_id::seal_plaintext(&sk, &serde_json::to_vec(grant).unwrap()).unwrap();
+        json!({ "type": "enrol-grant", "nonce": hex::encode(nonce), "sealed": hex::encode(sealed) })
+    }
+
+    /// Every way a certificate grant can fail to arrive is a sentence for the
+    /// owner, never a silent drop: a joiner that dropped a grant it could not
+    /// read left the owner to time out ("did not confirm it stored the
+    /// certificate") with the device never saying why.
+    #[test]
+    fn a_certificate_the_joiner_cannot_use_is_always_a_stated_refusal() {
+        let k = [5u8; 32];
+        let grant = json!({ "owner_name": "mac" });
+        assert_eq!(open_enrol_grant(&k, &sealed_grant(&k, &grant)).unwrap(), grant);
+        for (what, data) in [
+            ("no nonce or sealed field", json!({ "type": "enrol-grant" })),
+            ("nonce not hex", json!({ "type": "enrol-grant", "nonce": "zz", "sealed": "00" })),
+            ("nonce wrong length", json!({ "type": "enrol-grant", "nonce": "0011", "sealed": "00" })),
+            ("sealed with another key", sealed_grant(&[6u8; 32], &grant)),
+        ] {
+            let why = open_enrol_grant(&k, &data).expect_err(what);
+            assert!(!why.is_empty(), "{what}: the refusal must say why");
+        }
+        let (nonce, sealed) = filament_id::seal_plaintext(&filament_id::sealing_key_from_k(&k), b"not json").unwrap();
+        let junk = json!({ "nonce": hex::encode(nonce), "sealed": hex::encode(sealed) });
+        assert!(open_enrol_grant(&k, &junk).expect_err("unparsable").contains("read"));
+    }
+
+    #[test]
+    fn a_nack_carries_its_reason_and_nothing_else_is_a_nack() {
+        let n = enrol_nack("no space left on the device");
+        assert_eq!(n["type"], "enrol-nack");
+        assert_eq!(nack_reason(&n).as_deref(), Some("no space left on the device"));
+        assert_eq!(nack_reason(&json!({ "type": "enrol-ack", "v": 1 })), None);
+        assert_eq!(nack_reason(&json!({ "type": "enrol-nack" })).as_deref(), Some("it gave no reason"));
+    }
 
     struct TempDir(std::path::PathBuf);
 
