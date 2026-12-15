@@ -158,6 +158,19 @@ pub(crate) const RESET_STATE: &[(&str, &str)] = &[
     // {config}/ssh, distinct from the user's ~/.ssh.
     ("ssh", "ssh host-key pins and bootstrap cache"),
     ("permissions-migration", "permissions migration stamp"),
+    // The mesh registry (its log, local state, the owner device key, join
+    // codes) and the keys and records the daemon keeps beside it. `join` and
+    // `setup` refuse a config dir that still holds a registry, and a key left
+    // here keeps its old trust.
+    ("access", "mesh registry and owner keys (access/)"),
+    ("identity.ed25519", "device key"),
+    ("expose-bound.json", "bound exposed-service record"),
+    ("l3-state.json", "overlay state"),
+    ("lan.key", "local-network key"),
+    ("lan-port", "local-network port"),
+    ("lan-state.json", "local-network state"),
+    ("names-checked.json", "device-name check cache"),
+    ("names-known.json", "known device names"),
     ("identity.lock", "identity lock file"),
     (filament_peerloop::recv::store::DEVICES_LOCK_FILE, "device store lock file"),
     (filament_peerloop::recv::store::USED_INVITATIONS_LOCK_FILE, "invitation use lock file"),
@@ -210,11 +223,15 @@ pub(crate) fn reset_state_in(
         ));
     }
     for (name, label) in RESET_STATE {
-        let path = cfg.join(name);
-        match remove(&path) {
-            Ok(true) => out.wiped.push(format!("{label}  ({})", path.display())),
-            Ok(false) => {}
-            Err(e) => out.failed.push(format!("{label}  ({}): {e}", path.display())),
+        // An entry's lock and backup siblings go with it, so a writer that
+        // keeps one beside its file cannot leave it behind.
+        for suffix in ["", ".lock", ".bak"] {
+            let path = cfg.join(format!("{name}{suffix}"));
+            match remove(&path) {
+                Ok(true) => out.wiped.push(format!("{label}  ({})", path.display())),
+                Ok(false) => {}
+                Err(e) => out.failed.push(format!("{label}  ({}): {e}", path.display())),
+            }
         }
     }
     out
@@ -569,6 +586,52 @@ mod reset_tests {
         // Idempotent: a second run finds nothing and fails nothing.
         let again = reset_state_in(&dir, &crate::reset_remove);
         assert!(again.wiped.is_empty() && again.failed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The state a real device holds, by the file names real runs left (an
+    // owner, a joined device and a device made by the previous release, with
+    // their lock, temp and backup siblings): after `reset` nothing of it is
+    // left, so a following `join` or `setup` starts from nothing and no old key
+    // or registry keeps old trust. Only a file that is not tunlion's survives.
+    #[test]
+    fn reset_leaves_none_of_the_state_real_devices_hold() {
+        let dir = temp_cfg("real");
+        let files = [
+            "access/access.lock", "access/active", "access/join-codes.json", "access/join-codes.lock",
+            "access/local.json", "access/local.json.bak", "access/objects.log", "access/pending.json",
+            "access/owner-device.pkcs8", "identity/device-cert.json", "identity.ed25519",
+            "overlay.ed25519", "config", "config.lock", "config.bak", "device.id", "devices.json",
+            "devices.json.lock", "devices.json.bak", "caps.json", "caps.json.lock", "revoked-keys.json",
+            "armed.json", "roster.json", "roster-state.json", "transfers.json", "transfers.json.lock",
+            "used-invitations.json", "used-invitations.json.lock", "fleet.rv", "ssh/known_hosts",
+            "ssh_ca_issued.json", "ssh_ca_serial", "expose-bound.json", "l3-state.json", "lan.key",
+            "lan-port", "lan-state.json", "names-checked.json", "names-known.json",
+            "overlay.announce-seq", "permissions-migration", "proxy.json", "proxy.token", "up.exe",
+            "up.inbox", "up.lock", "up.log", "up.pid", "up.version", "provisional_peer-x.json",
+        ];
+        for f in files {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        }
+        std::fs::write(dir.join("not-ours.txt"), b"keep").unwrap();
+        let out = reset_state_in(&dir, &crate::reset_remove);
+        assert!(out.failed.is_empty(), "{:?}", out.failed);
+        let mut left = Vec::new();
+        fn walk(d: &std::path::Path, base: &std::path::Path, left: &mut Vec<String>) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, base, left);
+                } else {
+                    left.push(p.strip_prefix(base).unwrap().display().to_string());
+                }
+            }
+        }
+        walk(&dir, &dir, &mut left);
+        left.sort();
+        assert_eq!(left, ["not-ours.txt"], "reset left tunlion state behind: {left:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
