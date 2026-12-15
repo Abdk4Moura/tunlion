@@ -1498,19 +1498,15 @@ device's local settings or switches.
   does not age a stamp kept at that floor, so its departures wait until the
   floor moves (liveness only). Use counts are settled in the order each device first held
   the redemptions, so a redemption held later never displaces a device already
-  admitted there (FIRST-SIGHT). Cross-member liveness is not gossiped yet. A key never
-  carries owner powers. A key-joined device whose person chose "one of my
-  devices" at the join stays a temporary member and signs one `OwnerAsk`
-  carrying exactly `Enrol { itself, until: None }` (a join ask: bound to its
-  own signer, gossiped only to and among owner-enrolled devices, one hour).
-  It becomes one of the owner's devices only by that `Enrol` signed with owner
-  proof after a person approved the open ask on one of the owner's devices,
-  entering the number the device shows (terminal or phone alike); the ask is
-  checked against a fresh read after the answer and again after the owner
-  proof, before publishing. A decline (an owner device's `Answer` with no
-  scope) sticks to the device for its membership: it does not ask again. An
-  expiry or silence leaves it temporary. Every device lists the owner's
-  devices from their signed `Enrol`s, record or not (model: KEYMINE).
+  admitted there (FIRST-SIGHT). Cross-member liveness is not gossiped yet. A group
+  key never carries owner powers: a device that joined with one stays a
+  temporary member, and there is no ask to become more. The one way a key makes
+  an own device is an OWNED key, an owner-signed `OwnedKey` (own devices, the
+  name, the expiry, all signed at creation): exactly one device, the earliest
+  valid redemption before the expiry and any revoke, becomes one of the owner's
+  devices under that name, with no owner online; an owner device then signs its
+  `Enrol` on its own, with no prompt (model: OWNEDKEY, WITNESS). Every device
+  lists the owner's devices from their signed `Enrol`s, record or not.
 - A11 **Batches** are confirmed on a separate screen that renders the exact
   bytes it signs; they count whole or not at all and never carry credentials.
 - A12 **Requests** grant nothing until answered; the signed answer is

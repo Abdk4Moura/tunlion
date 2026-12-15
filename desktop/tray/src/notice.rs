@@ -104,9 +104,6 @@ pub struct Tracker {
     seen: BTreeMap<u64, Pending>,
     /// The signed request cards already announced, by hex id.
     seen_signed: BTreeSet<String>,
-    /// The join asks (a device asking to be one of the owner's) already
-    /// announced, by id.
-    seen_joins: BTreeSet<String>,
     shown: Vec<Shown>,
 }
 
@@ -160,27 +157,6 @@ impl Tracker {
             }
             live
         });
-        // A device that joined with a key and asks to be one of yours: the
-        // same one-at-a-time rule, taken down when the ask closes.
-        let joins: BTreeSet<String> = r.join_asks.iter().map(|j| j.id.clone()).collect();
-        self.seen_joins.retain(|id| joins.contains(id));
-        self.shown.retain(|s| {
-            let live = !s.key.starts_with("join-") || joins.contains(&s.key["join-".len()..]);
-            if !live {
-                up.withdraw.push(s.key.clone());
-            }
-            live
-        });
-        for j in &r.join_asks {
-            if up.show.is_some() {
-                break;
-            }
-            if self.seen_joins.insert(j.id.clone()) {
-                let n = join_notice(j);
-                self.shown.push(Shown { key: n.key.clone(), asks: vec![] });
-                up.show = Some(n);
-            }
-        }
         for q in cards {
             // One at a time: the update carries one notification, so a card
             // that cannot be shown now stays unseen and is announced on a
@@ -244,13 +220,6 @@ pub fn signed_notice(q: &AccessRequest, now: u64) -> Notice {
     }
     let (label, end) = card_end(q.wants.as_deref(), now);
     Notice::info(&format!("req-{}", q.request_id), ux::title(&q.asker_name, verb), format!("{sub}\n{}", ux::until_line(&label, &end)))
-}
-
-/// The notification for a join ask: who, in the CLI's own words (key first,
-/// the name cleaned). No buttons: the number to type is read from the
-/// joining device, so it is answered in the window.
-pub fn join_notice(j: &tunlion_desktop_common::api_types::JoinAskRow) -> Notice {
-    Notice::info(&format!("join-{}", j.id), "A device wants to be one of yours.".to_string(), format!("{}\nOpen tunlion to answer it.", ux::shown(&j.title)))
 }
 
 /// The card's first length and its end at `now`.
@@ -345,35 +314,7 @@ mod tests {
     }
 
     fn report(asks: Vec<Ask>) -> RequestsReport {
-        RequestsReport { access_requests: vec![], api_version: 1, asks, devices: DeviceCounts { online: Some(1), total: 1 }, ending_soon: vec![], ok: true, join_asks: vec![], owner_asks: vec![], phone_available: false, verb: "requests".into() }
-    }
-
-    fn join(id: &str) -> tunlion_desktop_common::api_types::JoinAskRow {
-        tunlion_desktop_common::api_types::JoinAskRow {
-            id: id.into(),
-            device: None,
-            key: "81eb37bf".into(),
-            title: "Make the new device one of your devices".into(),
-            detail: vec![],
-            expires_at: 9,
-        }
-    }
-
-    #[test]
-    fn a_join_ask_is_announced_once_and_withdrawn_when_it_closes() {
-        let mut t = Tracker::default();
-        let mut r = report(vec![]);
-        r.join_asks = vec![join("aaaaaaaaaaaa")];
-        let up = t.observe(Some(&r), 100);
-        let n = up.show.expect("announced");
-        assert_eq!(n.key, "join-aaaaaaaaaaaa");
-        assert_eq!(n.title, "A device wants to be one of yours.");
-        assert!(n.body.starts_with("Make the new device one of your devices"), "{}", n.body);
-        assert!(n.accept.is_none() && !n.decline, "answered in the window, where the number is typed");
-        let again = t.observe(Some(&r), 101);
-        assert!(again.show.is_none() && again.withdraw.is_empty(), "once, and kept while it is open");
-        r.join_asks.clear();
-        assert_eq!(t.observe(Some(&r), 102).withdraw, ["join-aaaaaaaaaaaa"]);
+        RequestsReport { access_requests: vec![], api_version: 1, asks, devices: DeviceCounts { online: Some(1), total: 1 }, ending_soon: vec![], ok: true, owner_asks: vec![], phone_available: false, verb: "requests".into() }
     }
 
     #[test]

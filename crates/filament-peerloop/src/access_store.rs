@@ -2134,10 +2134,8 @@ fn object_visible_to_scope(
         GossipPeerScope::OwnerEnrolled => match s.object.kind() {
             Kind::History => retained_history.is_none_or(|set| set.contains(h)),
             // Owner asks travel only between the asker and the phones that
-            // receive them, over links, never by gossip. The one exception is
-            // a key-joined device's ask to be one of the owner's devices
-            // (`join_mine`): it travels to and among the owner's devices.
-            Kind::OwnerAsk => crate::join_mine::subject(s).is_some(),
+            // receive them, over links, never by gossip.
+            Kind::OwnerAsk => false,
             _ => true,
         },
         GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer),
@@ -2860,19 +2858,8 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
         let allow = match scope {
             GossipPeerScope::OwnerEnrolled | GossipPeerScope::KeyJoined(_) => match &decoded.object {
                 Object::History { .. } => signer_owner_enrolled,
-                // Owner asks never come by gossip, except a key-joined
-                // device's ask to be one of the owner's devices, from that
-                // device itself or passed on by one of the owner's devices.
-                Object::OwnerAsk { .. } => crate::join_mine::gossip_takes(
-                    &decoded,
-                    &engine,
-                    eval_now,
-                    matches!(scope, GossipPeerScope::OwnerEnrolled),
-                    match scope {
-                        GossipPeerScope::KeyJoined(ref peer) => Some(peer),
-                        _ => None,
-                    },
-                ),
+                // Owner asks never come by gossip.
+                Object::OwnerAsk { .. } => false,
                 Object::Left { .. } => signer_member || signer_is_cred,
                 Object::Request { .. } => {
                     signer_member

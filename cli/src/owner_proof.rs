@@ -310,6 +310,20 @@ pub(crate) fn touch_reason(obj: &Object) -> String {
     touch_reason_named(obj, name.as_deref())
 }
 
+/// The prompt for an `Enrol` of one device, from the name already looked up.
+/// A name the prompt cleaning changed (a '?' where a look-alike or invisible
+/// character was) shows the short key beside it, so the person can recognise
+/// the actual device behind the cleaned spelling. Pure.
+fn enrol_prompt_title(dev: &[u8; 32], name: Option<&str>) -> String {
+    match name.map(crate::access_target::prompt_name).filter(|n| !n.is_empty()) {
+        Some(n) if name.is_some_and(|orig| orig != n) => {
+            format!("Make \"{n}\" ({}) one of your devices", &filament_peerloop::access_store::device_id(dev)[..8])
+        }
+        Some(n) => format!("Make \"{n}\" one of your devices"),
+        None => "Make the new device one of your devices".to_string(),
+    }
+}
+
 /// [`touch_reason`] with the enrolled device's name already looked up.
 fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
     match obj {
@@ -317,9 +331,8 @@ fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
             crate::auth_keys::key_reason(groups, *uses, *expires, *ephemeral)
         }
         Object::OwnedKey { name, expires, .. } => crate::auth_keys::owned_key_reason(name, *expires),
-        // A join ask's approval: the prompt names the device in words, as
-        // the card did (one title for every surface).
-        Object::Enrol { device, until: None, .. } => crate::join_mine_cmd::title_from(device, name),
+        // An enrolment's prompt names the device in words, never key digits.
+        Object::Enrol { device, until: None, .. } => enrol_prompt_title(device, name),
         other => describe_object(other),
     }
 }

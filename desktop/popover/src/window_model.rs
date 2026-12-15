@@ -2103,9 +2103,6 @@ mod tests {
                 }
             }
         }
-        let asks = crate::bridge::join_ask::rows(&get("requests"));
-        assert_eq!(asks.len(), 1, "the pending join ask reads");
-        plain_of("the join ask", &format!("{} | {} | {}", asks[0].title, asks[0].detail, asks[0].label));
         let grants = tunlion_desktop_common::grants::parse(&get("grants")).expect("grants read");
         for g in &grants {
             plain_of("a grant", &g.summary);
@@ -2144,10 +2141,10 @@ mod tests {
     fn the_real_empty_requests_report_reads() {
         let raw = include_str!("../fixtures/requests-real.json");
         let report: tunlion_desktop_common::api_types::RequestsReport = serde_json::from_str(raw).expect("the desktop's own reader takes the CLI's output");
-        assert!(report.ok && report.asks.is_empty() && report.join_asks.is_empty() && report.owner_asks.is_empty() && !report.phone_available);
+        assert!(report.ok && report.asks.is_empty() && report.owner_asks.is_empty() && !report.phone_available);
         assert!(signed_requests_report(&report).is_empty());
         let v: Value = serde_json::from_str(raw).unwrap();
-        assert!(crate::bridge::join_ask::rows(&v).is_empty() && crate::bridge::owner_ask::rows(&v).is_empty());
+        assert!(crate::bridge::owner_ask::rows(&v).is_empty());
     }
 
     #[test]

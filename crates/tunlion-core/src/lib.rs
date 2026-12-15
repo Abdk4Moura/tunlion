@@ -23,7 +23,6 @@ mod devices;
 mod engine_log;
 mod enrollment;
 mod join_codes;
-mod join_mine;
 mod lifecycle;
 mod recovery;
 mod link;
@@ -51,7 +50,6 @@ pub use join_codes::{
     OwnerProofStep, RedeemState, RedeemStatus, CODE_ALREADY_USED, MAX_WAIT_SECS,
     OWN_DEVICE_DEFAULT_SECS, SHORT_DEFAULT_SECS,
 };
-pub use join_mine::{CoreJoinAs, JoinApproval, JoinApprovalState, JoinAskAnswer, JoinAskCard, JoinAskResult};
 pub use recovery::{RecoveryPhraseCheck, RecoveryPhraseProblem, RestoreReceipt};
 pub use link::{DeviceFacts, LinkProbe};
 pub use lifecycle::{

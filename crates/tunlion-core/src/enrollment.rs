@@ -208,11 +208,6 @@ pub struct CoreJoinResult {
     pub ceiling: Vec<String>,
     pub expires: u64,
     pub ephemeral: bool,
-    /// For a key join with [`crate::CoreJoinAs::Mine`]: the "waiting for your
-    /// approval" state (the number and short key to show, and the line). The
-    /// device is a temporary member until the owner approves it on one of
-    /// their devices; poll [`Core::join_approval`]. `None` for every other join.
-    pub approval: Option<crate::JoinApproval>,
     /// For a signed own-device invitation: the question the app MUST show
     /// this device's person, word for word (the owner's name cleaned and
     /// quoted), with a No that is the default. Joining as one of that owner's
@@ -483,7 +478,6 @@ impl Core {
                         ceiling: outcome.ceiling,
                         expires: outcome.expires,
                         ephemeral: outcome.ephemeral,
-                        approval: None,
                         owner_consent,
                     })
                 }
@@ -522,11 +516,9 @@ impl Core {
     /// Join a mesh with a join key (a `tlk_` key, as `up --join-key` takes),
     /// through the shared join-key driver the CLI uses. The key arrives
     /// as bytes, is held in zeroized memory, and never reaches a log, an error
-    /// or the result. A key alone never makes this device one of an owner's
-    /// own devices, so the result has no owner question. With
-    /// [`crate::CoreJoinAs::Mine`] the device joins as a temporary member,
-    /// then asks the owner to make it one of their devices: the result's
-    /// `approval` is the waiting state. Blocking, like
+    /// or the result. A group key never makes this device one of an owner's
+    /// own devices (an owned key does, with no ask), so the result has no
+    /// owner question. Blocking, like
     /// [`Self::join_invitation`], with the same budget; call it off the UI
     /// thread. A device that already holds a mesh is refused before anything
     /// is sent.
@@ -535,7 +527,6 @@ impl Core {
         key: Vec<u8>,
         name: String,
         timeout: Option<u64>,
-        join_as: crate::CoreJoinAs,
     ) -> Result<CoreJoinResult, CoreError> {
         let key = zeroize::Zeroizing::new(key);
         let token = parse_join_key(&key)?;
@@ -581,7 +572,6 @@ impl Core {
                     ceiling: outcome.groups,
                     expires: key_member_until(&dir, &self_key),
                     ephemeral: outcome.ephemeral,
-                    approval: None,
                     owner_consent: None,
                 }),
                 // The driver's words name no key material (the token is
@@ -608,21 +598,9 @@ impl Core {
             other => {
                 published?;
                 settled?;
-                let mut joined = other?;
-                if join_as == crate::CoreJoinAs::Mine {
-                    joined.approval = Some(crate::join_mine::file(&self.dir));
-                }
-                Ok(joined)
+                Ok(other?)
             }
         }
-    }
-
-    /// This device's ask to be one of the owner's devices, after a key join
-    /// with [`crate::CoreJoinAs::Mine`]: waiting, approved, declined, expired
-    /// or closed, with the line to show. `None` when it never asked. Local
-    /// read; poll it every few seconds while the waiting screen shows.
-    pub fn join_approval(&self) -> Option<crate::JoinApproval> {
-        crate::join_mine::approval(&self.dir)
     }
 
     fn prepare_join(&self) -> Result<(JoinParts, CoreLease), CoreError> {

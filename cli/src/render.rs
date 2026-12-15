@@ -151,23 +151,7 @@ mod wording {
         )
     }
 
-    pub(super) fn join_mine_approved(name: &str, short_dev: &str) -> String {
-        format!(
-            "{} {} ({}) is one of your devices now",
-            crate::ui::paint(crate::ui::Tone::Ok, "ok"),
-            name,
-            short_dev
-        )
-    }
 
-    pub(super) fn join_mine_declined(name: &str, short_dev: &str) -> String {
-        format!(
-            "{} declined. {} ({}) stays temporary.",
-            crate::ui::paint(crate::ui::Tone::Ok, "ok"),
-            name,
-            short_dev
-        )
-    }
 
     pub(super) fn lockdown_device_off(device: &str) -> String {
         format!(
@@ -745,24 +729,6 @@ pub(crate) fn l3_overlay_reviving(peer: &str) {
 
 pub(crate) fn ssh_shell_tip(peer: &str) {
     ui::say(&ui::paint(ui::Tone::Dim, &wording::ssh_shell_tip(peer)));
-}
-
-pub(crate) fn join_mine_prompt(title: &str, details: &[String], caution: Option<&str>) {
-    ui::say(title);
-    for line in details {
-        indented_line(line);
-    }
-    if let Some(c) = caution {
-        indented_line(c);
-    }
-}
-
-pub(crate) fn join_mine_approved(name: &str, short_dev: &str) {
-    ui::say(&wording::join_mine_approved(name, short_dev));
-}
-
-pub(crate) fn join_mine_declined(name: &str, short_dev: &str) {
-    ui::say(&wording::join_mine_declined(name, short_dev));
 }
 
 pub(crate) fn lockdown_device_off(device: &str) {

@@ -1094,7 +1094,6 @@ async fn claim_via_core(code: &str, server: &str, relay: bool, petname: Option<S
     let id = core
         .redeem_join_code_over(
             code,
-            tunlion_core::CoreJoinAs::Mine,
             None,
             Some(server.to_string()),
             Some(crate::display_name()),

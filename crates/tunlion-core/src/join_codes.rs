@@ -717,10 +717,9 @@ impl Core {
     pub fn redeem_join_code(
         &self,
         code: &str,
-        join_as: crate::CoreJoinAs,
         timeout: Option<u64>,
     ) -> Result<String, CoreError> {
-        self.redeem_join_code_over(code, join_as, timeout, None, None, None, None)
+        self.redeem_join_code_over(code, timeout, None, None, None, None)
     }
 
     /// `redeem_join_code` with per-call overrides for embedders that carry
@@ -744,7 +743,6 @@ impl Core {
     pub fn redeem_join_code_over(
         &self,
         code: &str,
-        _join_as: crate::CoreJoinAs,
         _timeout: Option<u64>,
         server_over: Option<String>,
         display_name_over: Option<String>,
@@ -781,7 +779,6 @@ impl Core {
                     Ok(rt) => rt.block_on(run_redeem(
                         dir.clone(),
                         &code,
-                        _join_as,
                         _timeout,
                         server_over.as_deref(),
                         display_name_over.as_deref(),
@@ -1031,7 +1028,6 @@ fn drop_identity_expose() -> bool {
 async fn run_redeem(
     dir: PathBuf,
     code: &str,
-    _join_as: crate::CoreJoinAs,
     timeout: Option<u64>,
     server_over: Option<&str>,
     display_name_over: Option<&str>,
@@ -1265,7 +1261,6 @@ async fn run_redeem(
                         ceiling: caps.clone(),
                         expires,
                         ephemeral: false,
-                        approval: None,
                         owner_consent: None,
                     });
                 }
@@ -1801,7 +1796,7 @@ mod tests {
         let overlay_path = dir.path().join("cfg").join(filament_peerloop::recv::store::OVERLAY_KEY_FILE);
         assert!(!overlay_path.exists(), "no device key before redeem");
         let id = core
-            .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
+            .redeem_join_code("brave-otter-3141", None)
             .expect("redeem creates the device key and starts a session");
         assert!(
             overlay_path.exists(),
@@ -1825,7 +1820,6 @@ mod tests {
         let id = core
             .redeem_join_code_over(
                 "brave-otter-3141",
-                crate::CoreJoinAs::Mine,
                 None,
                 Some("://not-a-server".into()),
                 None,
@@ -1854,7 +1848,7 @@ mod tests {
         )
         .unwrap();
         let id = core
-            .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
+            .redeem_join_code("brave-otter-3141", None)
             .expect("redeem starts a session");
         let status = core.wait_redeem(&id, 5).expect("wait returns the terminal status");
         assert_eq!(status.state, RedeemState::Failed);
