@@ -243,7 +243,10 @@ pub(crate) fn member_labels_here(warm: Option<&Value>) -> std::collections::Hash
             devices.push(m.device);
         }
     }
-    let said: Vec<(DeviceKey, Option<String>)> = devices.iter().map(|d| (*d, name_by_link(warm, d))).collect();
+    // The name this device gave it, else the name its live link says.
+    let given = crate::device_names::petnames_here();
+    let said: Vec<(DeviceKey, Option<String>)> =
+        devices.iter().map(|d| (*d, given.get(d).cloned().or_else(|| name_by_link(warm, d)))).collect();
     devices.into_iter().zip(key_member_labels(&said, &taken_names())).collect()
 }
 

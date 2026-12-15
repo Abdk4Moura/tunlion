@@ -73,6 +73,9 @@ pub(crate) fn name_candidates(items: &[(String, String)]) -> String {
 
 /// The name this device gave `dk`, if it gave one.
 pub(crate) fn petname_of(dk: &DeviceKey) -> Option<String> {
+    if let Some(given) = crate::device_names::petnames_here().get(dk) {
+        return Some(shown(given));
+    }
     let id = device_id(dk);
     crate::devices_store::store()
         .devices_records()
@@ -138,7 +141,11 @@ pub(crate) fn resolve_device_as(input: &str, store: &Store, at_prompt: bool) -> 
             if n == crate::display_name() {
                 return crate::overlay::overlay_pubkey_bytes().ok();
             }
-            crate::owner_proof::resolve_expose_peer_device_key(n)
+            crate::device_names::petnames_here()
+                .into_iter()
+                .find(|(_, name)| name == n)
+                .map(|(key, _)| key)
+                .or_else(|| crate::owner_proof::resolve_expose_peer_device_key(n))
         },
         label,
         at_prompt,

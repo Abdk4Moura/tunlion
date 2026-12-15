@@ -4517,6 +4517,20 @@ pub(crate) async fn owner_cmd(
                     last_send = Instant::now();
                 }
             }
+            // The name the owner confirmed for each device they enrolled is theirs
+            // to keep: stored with this device's own state, so it resolves for
+            // every verb and survives the device being offline.
+            let confirmed: Vec<([u8; 32], String)> = to_deliver
+                .iter()
+                .filter_map(|j| Some((j.device_pub, crate::device_names::user_label(&j.name)?)))
+                .collect();
+            if !confirmed.is_empty() {
+                ps.update_local_settings(|local| {
+                    for (device, name) in &confirmed {
+                        local.name_device(device, name);
+                    }
+                })?;
+            }
             let delivered: Vec<&VerifiedJoiner> = to_deliver
                 .iter()
                 .zip(&deliveries)

@@ -189,9 +189,43 @@ pub struct LocalState {
     /// kept: a rise is a floor jump, and the kept stamps move with it.
     #[serde(default)]
     pub seen_shift: u64,
+    /// The names THIS device gave other devices, by device ID. Local and
+    /// durable: a name a device announces about itself is never stored here, so
+    /// the name a person confirmed when enrolling a device survives that device
+    /// being offline, and is the only name a signing command accepts.
+    #[serde(default)]
+    pub petnames: BTreeMap<String, String>,
 }
 
 impl LocalState {
+    /// The name this device gave `device`, if it gave one. Pure.
+    pub fn petname_of(&self, device: &DeviceKey) -> Option<&str> {
+        self.petnames.get(&device_id(device)).map(String::as_str)
+    }
+
+    /// The device this device gave the name `name` (exact), if any. Pure.
+    pub fn device_named(&self, name: &str) -> Option<DeviceKey> {
+        self.petnames
+            .iter()
+            .find(|(_, n)| n.as_str() == name)
+            .and_then(|(id, _)| parse_device_id(id))
+    }
+
+    /// Give `device` the name `want`. One name, one device: a name another
+    /// device already holds is made distinct by the first four hex digits of
+    /// this device's key, so a name never silently moves between devices.
+    /// A device keeps the name it has. Returns the name it holds. Pure.
+    pub fn name_device(&mut self, device: &DeviceKey, want: &str) -> String {
+        let id = device_id(device);
+        if let Some(have) = self.petnames.get(&id) {
+            return have.clone();
+        }
+        let taken = |n: &str| self.petnames.values().any(|v| v == n);
+        let name = if taken(want) { format!("{want}-{}", &id[..4]) } else { want.to_string() };
+        self.petnames.insert(id, name.clone());
+        name
+    }
+
     pub fn root_hash(&self) -> Result<Option<Hash>> {
         match &self.root {
             None => Ok(None),
@@ -5284,6 +5318,30 @@ fn append_object_log(path: &Path, frames: &[&[u8]]) -> Result<u64> {
 }
 
 // ---- Tests -----------------------------------------------------------------
+
+#[cfg(test)]
+mod petname_tests {
+    use super::*;
+
+    /// The owner confirms a name when enrolling a device; that name is kept,
+    /// resolves back to the device, is never given to a second device, and is
+    /// not replaced by a later claim.
+    #[test]
+    fn a_name_given_to_a_device_is_kept_and_belongs_to_one_device() {
+        let (a, b) = ([0xa1; 32], [0xb2; 32]);
+        let mut local = LocalState::default();
+        assert_eq!(local.name_device(&a, "dovm"), "dovm");
+        assert_eq!(local.petname_of(&a), Some("dovm"));
+        assert_eq!(local.device_named("dovm"), Some(a));
+        assert_eq!(local.name_device(&a, "other"), "dovm", "a device keeps the name it has");
+        let second = local.name_device(&b, "dovm");
+        assert_ne!(second, "dovm", "a name never moves to a second device");
+        assert_eq!(local.device_named("dovm"), Some(a));
+        assert_eq!(local.device_named(&second), Some(b));
+        let round: LocalState = serde_json::from_str(&serde_json::to_string(&local).unwrap()).unwrap();
+        assert_eq!(round.petname_of(&a), Some("dovm"), "durable across a restart");
+    }
+}
 
 #[cfg(test)]
 mod tests {

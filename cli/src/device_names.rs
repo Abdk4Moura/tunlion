@@ -156,6 +156,24 @@ pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
     PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or_default()
 }
 
+/// The names this device gave other devices (`LocalState::petnames`), by key.
+/// Empty when this device holds no access store. The one reader: the listing,
+/// every verb that takes a device, and the owner commands that sign all ask here.
+pub(crate) fn petnames_here() -> std::collections::HashMap<[u8; 32], String> {
+    use filament_peerloop::access_store::{parse_device_id, PersistentAccessStore};
+    let read = |ps: &PersistentAccessStore| -> std::collections::HashMap<[u8; 32], String> {
+        ps.local_state().petnames.iter().filter_map(|(id, n)| Some((parse_device_id(id)?, n.clone()))).collect()
+    };
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.unwrap_or_default();
+    }
+    let dir = crate::platform::Paths::config_dir();
+    if !PersistentAccessStore::exists(&dir) {
+        return Default::default();
+    }
+    PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or_default()
+}
+
 /// Of `enrolled`, the ones no row lists yet: no record holds their key (as
 /// `deviceCert.devicePub`) and no roster row names their key. Pure.
 pub(crate) fn enrolled_unlisted(enrolled: &[[u8; 32]], records: &[serde_json::Value], roster_pubs: &[String]) -> Vec<[u8; 32]> {
@@ -273,11 +291,7 @@ pub(crate) async fn links_for(cmd: &Cmd) -> Option<serde_json::Value> {
 
 /// The one device list, labelled the way the listing labels it.
 fn known_labelled(warm: Option<&serde_json::Value>) -> Vec<Known> {
-    let known = known_devices();
-    match warm {
-        Some(_) => with_member_labels(known, &crate::dispatch::devices_view::member_labels_here(warm)),
-        None => known,
-    }
+    with_member_labels(known_devices(), &crate::dispatch::devices_view::member_labels_here(warm))
 }
 
 /// Resolve `input` against `known`: a name first (exact, then forgiving, as
