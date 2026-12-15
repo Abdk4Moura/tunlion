@@ -326,14 +326,10 @@ class LocalMesh:
         got, buf = self._read_until(fd, r"now\? \[y/N\]", 60)
         assert got, "remove never asked: " + buf[-300:]
         self._answer(fd, "y")
-        # Today's terminal ceremony asks again to sign with the owner key and
-        # once per dependent object; the driver answers what it is asked until
-        # the command ends (the one owner_ceremony will ask once).
-        for _ in range(8):
-            got, buf = self._read_until(fd, r"\[Y/n\]", 6)
-            if not got:
-                break
-            self._answer(fd, "")
+        # One consent per ceremony: after the owner said yes nothing else
+        # is asked (no second "sign with this key?").
+        got, buf = self._read_until(fd, r"Sign with", 6)
+        assert not got, "remove asked again after the owner's yes: " + buf[-300:]
         self._read_until(fd, r"\Z\A", 20)
         try:
             done, status = os.waitpid(pid, os.WNOHANG)
