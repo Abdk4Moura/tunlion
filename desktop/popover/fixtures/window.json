@@ -1177,7 +1177,34 @@
    "certExpires": null,
    "channel": null,
    "invitationEnds": null,
-   "status": "online"
+   "status": "online",
+   "view": {
+    "active": true,
+    "mine": false,
+    "section": "paired",
+    "statusLine": "online · direct",
+    "shortStatus": "direct",
+    "capsLine": "files here",
+    "glance": [],
+    "joined": "Paired",
+    "endChip": "",
+    "may": {
+     "transfer": true,
+     "mount": false,
+     "shell": false,
+     "connect": false
+    },
+    "holds": true,
+    "ends": {
+     "transfer": 1796398500
+    },
+    "plain": {
+     "caps": "files",
+     "extra": "",
+     "chip": "until 15:15"
+    },
+    "reach": "Reachable directly."
+   }
   },
   "code": "7-tiger-lamp",
   "long_code": "tl1-9f2k-lm4q-x7cd-r2hw-b8ne",

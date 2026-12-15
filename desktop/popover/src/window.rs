@@ -2669,6 +2669,18 @@ fn extend_steps(all: &[common::grants::Grant], d: &wm::Device, me: &str, now: u6
     steps
 }
 
+/// The row as the core reports it once everything it held here has ended.
+fn nothing_here(row: &mut Value) {
+    row["caps"] = Value::Array(vec![]);
+    row["capEnds"] = serde_json::json!({});
+    row["view"]["capsLine"] = "nothing here".into();
+    row["view"]["endChip"] = "".into();
+    row["view"]["holds"] = false.into();
+    row["view"]["ends"] = serde_json::json!({});
+    row["view"]["plain"] = serde_json::json!({"caps": "nothing", "extra": "", "chip": ""});
+    row["view"]["may"] = serde_json::json!({"transfer": false, "mount": false, "shell": false, "connect": false});
+}
+
 /// The Undo countdown: one tick a second while it shows, then it goes.
 fn tick_undo(c: &Ctx) {
     let left = c.st.borrow().undo.as_ref().map(|u| u.until.saturating_sub(common::now_secs()));
@@ -3061,8 +3073,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "ended" => {
             if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut) {
                 let mut kim = pv["kim"].clone();
-                kim["caps"] = Value::Array(vec![]);
-                kim["capEnds"] = serde_json::json!({});
+                nothing_here(&mut kim);
                 d.push(kim);
             }
         }
@@ -3071,8 +3082,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut)
                 && let Some(sam) = d.iter_mut().find(|x| x["name"] == "sam")
             {
-                sam["caps"] = Value::Array(vec![]);
-                sam["capEnds"] = serde_json::json!({});
+                nothing_here(sam);
             }
             requests["ending_soon"] = Value::Array(vec![]);
         }
