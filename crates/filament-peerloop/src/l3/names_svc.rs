@@ -152,6 +152,25 @@ pub(crate) fn merge_known(
     out
 }
 
+/// The owner-signed name is the device's DNS label: each entry whose overlay
+/// address is a signed-named device's takes that name (an entry's v6 is the
+/// hash of its key, so the key finds it); one no signed name covers keeps the
+/// name its link proved. A name two devices share still resolves to nothing
+/// (the zone), and signed names are unique by construction. Pure.
+pub(crate) fn signed_labels(entries: Vec<Entry>, given: &BTreeMap<[u8; 32], String>) -> Vec<Entry> {
+    let by_addr: BTreeMap<std::net::Ipv6Addr, &String> =
+        given.iter().map(|(k, n)| (filament_overlay::addr_from_pubkey(k), n)).collect();
+    entries
+        .into_iter()
+        .map(|mut e| {
+            if let Some(n) = by_addr.get(&e.v6) {
+                e.name = crate::mesh::sanitize_host(n);
+            }
+            e
+        })
+        .collect()
+}
+
 /// Does a live entry hold this remembered entry's v6, v4 or name? Pure.
 fn clashes_with_live(live: &[Entry], e: &Entry) -> bool {
     live.iter().any(|l| {
@@ -236,9 +255,22 @@ impl NameService {
         }
     }
 
+    /// The names the owner signed for this mesh's devices, read from the one
+    /// name reader (empty with no store).
+    fn given_names(&self) -> BTreeMap<[u8; 32], String> {
+        let access = (self.access)();
+        access
+            .store
+            .as_deref()
+            .map(|s| crate::access_store::owner_given_names(s, access.self_key.as_ref(), &access.local, now_secs()))
+            .unwrap_or_default()
+    }
+
     /// The live entries with the remembered members merged in, as of the last
-    /// rebuild (for `dial`, which must agree with what the OS resolves).
+    /// rebuild (for `dial`, which must agree with what the OS resolves): the
+    /// same signed labels the zone serves.
     pub(crate) fn with_known(&self, live: Vec<Entry>) -> Vec<Entry> {
+        let live = signed_labels(live, &self.given_names());
         let Ok(st) = self.state.lock() else { return live };
         let remembered: Vec<Entry> = st.merged.iter().filter(|e| !clashes_with_live(&live, e)).cloned().collect();
         let mut out = live;
@@ -305,7 +337,7 @@ impl NameService {
         let (servers, search) = read_resolv_conf();
         let entries = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let merged = merge_known(&st.entries, &st.known, &members);
+            let merged = signed_labels(merge_known(&st.entries, &st.known, &members), &self.given_names());
             st.merged = merged.clone();
             merged
         };
@@ -940,6 +972,33 @@ pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn register(_dev: &str, _domains: &[String]) -> Result<Applied, String> {
     Err("not supported on this system yet; use `tunlion shell` or the proxy".into())
+}
+
+#[cfg(test)]
+mod signed_label_tests {
+    use super::*;
+
+    fn entry(name: &str, key: &[u8; 32]) -> Entry {
+        Entry { name: name.into(), v6: filament_overlay::addr_from_pubkey(key), v4: None }
+    }
+
+    #[test]
+    fn the_owner_signed_name_is_the_dns_label() {
+        let (dovm, other) = ([7u8; 32], [9u8; 32]);
+        // The link proved nothing, so the entry carries the key name.
+        let live = vec![entry("3d0d9df3f6e1f3ae884e", &dovm), entry("loose", &other)];
+        let given: BTreeMap<[u8; 32], String> = [(dovm, "dovm".to_string())].into();
+        let out = signed_labels(live.clone(), &given);
+        assert_eq!(out[0].name, "dovm", "the signed name labels the device, not its key");
+        assert_eq!(out[1].name, "loose", "a device no signed name covers keeps its proved name");
+        // A rename is the next rebuild's input: the label follows it.
+        let renamed: BTreeMap<[u8; 32], String> = [(dovm, "server".to_string())].into();
+        assert_eq!(signed_labels(live, &renamed)[0].name, "server");
+        // The bare and mesh forms both resolve it, and only it.
+        let zone = Zone::new(Some("m1"), signed_labels(vec![entry("3d0d", &dovm)], &given), &Default::default());
+        assert!(zone.resolve("dovm").is_some() && zone.resolve("dovm.m1").is_some());
+        assert!(zone.resolve("3d0d").is_none());
+    }
 }
 
 #[cfg(test)]

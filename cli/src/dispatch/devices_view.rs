@@ -210,7 +210,9 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
             row["key"] = json!(device.key_hex());
             row["keyName"] = json!(device.key_name);
             row["membership"] = json!({ "by": "owner" });
-            row["mesh"] = json!(crate::l3::device_host(&device.key_name, mesh_name.as_deref()));
+            // The host is the row's own name (the owner-signed one), the label
+            // the zone serves; its key name is only the fallback label.
+            row["mesh"] = json!(crate::l3::device_host(&n, mesh_name.as_deref()));
             row["address"] = json!(filament_overlay::addr_from_pubkey(&device.key).to_string());
             row["route"] = json!(crate::warm_route_kind(warm, &device.key_name));
             row["lockdown"] = json!(crate::sibling_lockdown(warm, &device.key_name));
