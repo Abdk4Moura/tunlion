@@ -1049,7 +1049,22 @@ pub fn owner_given_names(
     local_state: &LocalState,
     clock_now: u64,
 ) -> BTreeMap<DeviceKey, String> {
-    let enrolled = owner_enrolled_devices(store, local_device, local_state, clock_now);
+    let mut enrolled = owner_enrolled_devices(store, local_device, local_state, clock_now);
+    // A device the owner removed or froze keeps its name: it is still the
+    // device that name means (a replacement is named apart from it), and a
+    // verb naming it can say why it is out instead of "no such device".
+    let ever: BTreeSet<DeviceKey> = store
+        .of_kind(Kind::Enrol)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Enrol { device, .. } => Some(*device),
+            _ => None,
+        })
+        .collect();
+    for d in ever {
+        if !enrolled.contains(&d) && matches!(standing_of(store, local_device, local_state, &d, clock_now), Standing::Removed | Standing::Frozen) {
+            enrolled.push(d);
+        }
+    }
     // The name the owner wrote in the owned key a device joined with is that
     // device's `Enrol` name until an `Enrol` or a `Rename` says otherwise
     // (the zero hash sorts below every real one).
@@ -7336,6 +7351,37 @@ mod tests {
         assert_eq!(at(&ps, &a), Standing::Frozen);
         ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: b })).unwrap();
         assert_eq!(at(&ps, &b), Standing::Removed);
+    }
+
+    /// A removed or frozen device keeps the name the owner gave it: the name
+    /// still means that device (a replacement is named apart from it), so a
+    /// verb naming it says why it is out, never "no such device".
+    #[test]
+    fn a_removed_or_frozen_device_keeps_its_name() {
+        let dir = TempDir::new("kept-names");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: Some("a".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: b, until: None, name: Some("b".into()) }),
+            sign_phrase(&phrase, Object::Freeze { device: a }),
+            sign_phrase(&phrase, Object::Remove { device: b }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let names = owner_given_names(ps.store(), Some(&me), ps.local_state(), 100);
+        assert_eq!(names.get(&a).map(String::as_str), Some("a"), "frozen keeps its name");
+        assert_eq!(names.get(&b).map(String::as_str), Some("b"), "removed keeps its name");
     }
 
     /// ONE notion of "one of ours": a device the engine counts (an owner's

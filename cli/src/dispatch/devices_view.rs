@@ -18,13 +18,39 @@ pub(crate) fn devices_json_envelope(rows: Vec<Value>, l3: Value) -> Value {
 
 pub(super) async fn answering_links(warm: Option<Value>) -> Option<Value> {
     let warm = warm?;
-    let names: Vec<String> = crate::warm_device_names(Some(&warm)).into_iter().collect();
-    let verdicts: Vec<(String, Result<(), String>)> = futures_util::future::join_all(names.into_iter().map(|n| async move {
-        let v = ctl::try_ping_verdict(&n).await.map(|_| ());
-        (n, v)
+    // Each warm link is pinged under its identity: its key (as the key name a
+    // request goes under) when it proved one, else its name. Two devices that
+    // go by one name are two links with two answers.
+    let links: Vec<(String, String)> = warm["links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["warm"].as_bool() == Some(true))
+        .filter_map(|l| Some((link_id(l)?, link_address(l)?)))
+        .collect();
+    let verdicts: Vec<(String, Result<(), String>)> = futures_util::future::join_all(links.into_iter().map(|(id, addr)| async move {
+        let v = ctl::try_ping_verdict(&addr).await.map(|_| ());
+        (id, v)
     }))
     .await;
     Some(split_by_ping(warm, &verdicts))
+}
+
+/// A warm link's key, when it proved one.
+fn link_key(l: &Value) -> Option<[u8; 32]> {
+    l["key"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+}
+
+/// What a link is known by in a ping verdict: its key in hex, else its name.
+pub(crate) fn link_id(l: &Value) -> Option<String> {
+    link_key(l).map(hex::encode).or_else(|| l["name"].as_str().map(str::to_string))
+}
+
+/// What a ping for this link is addressed to: its key name, else its name.
+fn link_address(l: &Value) -> Option<String> {
+    link_key(l)
+        .map(|k| filament_peerloop::device_ref::DeviceRef::for_key(&k, None).key_name)
+        .or_else(|| l["name"].as_str().map(str::to_string))
 }
 
 /// The daemon's answer when it holds no link to a device's DAEMON.
@@ -47,11 +73,21 @@ pub(crate) fn split_by_ping(mut warm: Value, verdicts: &[(String, Result<(), Str
         Ok(()) => true,
         Err(e) => e == NO_DAEMON_LINK,
     };
+    // Verdicts are by link identity (`link_id`): key, else name.
     let here: std::collections::HashSet<&str> =
         verdicts.iter().filter(|(_, r)| present(r)).map(|(n, _)| n.as_str()).collect();
-    let silent: Vec<&str> = verdicts.iter().filter(|(_, r)| !present(r)).map(|(n, _)| n.as_str()).collect();
+    let silent_ids: std::collections::HashSet<&str> =
+        verdicts.iter().filter(|(_, r)| !present(r)).map(|(n, _)| n.as_str()).collect();
+    let mut silent: Vec<String> = Vec::new();
     if let Some(links) = warm.get_mut("links").and_then(Value::as_array_mut) {
-        links.retain(|l| l["name"].as_str().is_some_and(|n| here.contains(n)));
+        for l in links.iter() {
+            if link_id(l).is_some_and(|id| silent_ids.contains(id.as_str())) {
+                if let Some(n) = l["name"].as_str() {
+                    silent.push(n.to_string());
+                }
+            }
+        }
+        links.retain(|l| link_id(l).is_some_and(|id| here.contains(id.as_str())));
     }
     warm["silent"] = json!(silent);
     warm
@@ -396,7 +432,6 @@ fn key_member_rows(
     warm: Option<&Value>,
     labels: &std::collections::HashMap<DeviceKey, String>,
 ) -> Vec<Value> {
-    let here = crate::warm_device_names(warm);
     let members: Vec<_> = crate::device_names::key_members_here()
         .into_iter()
         .filter(|m| {
@@ -408,7 +443,7 @@ fn key_member_rows(
         .iter()
         .map(|m| {
             let device = DeviceRef::resolve(&m.device, labels);
-            let online = crate::device_view::presence(warm.map(|_| &here), &device.key_name);
+            let online = crate::device_view::presence(warm, &device.key_name, Some(device.key));
             let mut row = key_member_row(
                 m,
                 &device.key_name,
@@ -630,12 +665,12 @@ mod split_by_ping_tests {
         assert_eq!(r["membership"]["groups"], json!(["ci"]));
         assert_eq!(r["caps"], json!([]));
         assert_eq!(r["status"], json!("online"));
-        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<_>>();
         // One online rule for every row (`device_view::presence`).
-        let (up, none) = (set(&["k"]), set(&[]));
-        assert_eq!(crate::device_view::presence(Some(&up), "k"), Some(true));
-        assert_eq!(crate::device_view::presence(Some(&none), "k"), Some(false));
-        assert_eq!(crate::device_view::presence(None, "k"), None);
+        let up = json!({"links": [{"name": "k", "key": "", "warm": true}]});
+        let none = json!({"links": []});
+        assert_eq!(crate::device_view::presence(Some(&up), "k", None), Some(true));
+        assert_eq!(crate::device_view::presence(Some(&none), "k", None), Some(false));
+        assert_eq!(crate::device_view::presence(None, "k", None), None);
     }
 
     /// Temporary key members are counted per group, not listed one by one:
@@ -701,14 +736,28 @@ mod split_by_ping_tests {
         assert!(silent.contains("frozen") && silent.contains("late") && silent.len() == 2);
     }
 
+    /// Two devices that go by one name are two links with two answers: the one
+    /// that answered does not make the silent one present.
+    #[test]
+    fn two_links_under_one_name_do_not_share_an_answer() {
+        let (k1, k2) = ([1u8; 32], [2u8; 32]);
+        let w = json!({"links": [
+            {"name": "b", "key": hex::encode(k1), "warm": true},
+            {"name": "b", "key": hex::encode(k2), "warm": true},
+        ]});
+        let v = split_by_ping(w, &[(hex::encode(k1), Ok(())), (hex::encode(k2), Err("warm link did not answer".into()))]);
+        let kept: Vec<String> = v["links"].as_array().unwrap().iter().map(|l| l["key"].as_str().unwrap().to_string()).collect();
+        assert_eq!(kept, vec![hex::encode(k1)]);
+        assert_eq!(v["silent"], json!(["b"]));
+    }
+
     /// The review case, end to end through both steps: the daemon holds a
     /// link, its ping failed, and the device was stamped a second ago. Offline.
     #[test]
     fn daemon_link_present_ping_failed_fresh_stamp_is_offline() {
         let now = 1_800_000_000;
         let v = split_by_ping(warm(&["mac"]), &[("mac".into(), Err("warm link did not answer".into()))]);
-        let here = crate::warm_device_names(Some(&v));
-        assert_eq!(crate::device_view::presence(Some(&here), "mac"), Some(false));
+        assert_eq!(crate::device_view::presence(Some(&v), "mac", None), Some(false));
     }
 
     #[test]
