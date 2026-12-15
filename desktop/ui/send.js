@@ -19,20 +19,21 @@ function say(text, cls) { $('msg').textContent = text; $('msg').className = cls 
 
 $('choose').onclick = async () => { const p = await inv('pick_file'); if (p) setFile(p) }
 
+// The list is the core's: its rows, its order, its words. Nothing here
+// decides which device is listed, how it ranks or what its status says.
 async function loadDevices() {
   const v = await inv('devices')
   const d = (v && (v.data || v)) || {}
-  const list = (d.devices || []).filter((x) => !x.state || x.state === 'active')
+  const list = (d.devices || []).filter((x) => x.view && x.view.active)
   const box = $('devs')
   box.textContent = ''
   if (!list.length) { const p = document.createElement('p'); p.style.padding = '8px 10px'; p.textContent = 'No devices yet. Pair one with Make a code.'; box.appendChild(p); return }
-  list.sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0))
   for (const x of list) {
     const b = document.createElement('button')
     b.dataset.testid = 'send-device'
     b.setAttribute('aria-pressed', 'false')
     const n = document.createElement('span'); n.textContent = x.name
-    const s = document.createElement('span'); s.style.color = 'var(--sub)'; s.textContent = x.online ? (x.route === 'lan' ? 'local network' : 'online') : 'offline'
+    const s = document.createElement('span'); s.style.color = 'var(--sub)'; s.textContent = x.view.shortStatus
     b.append(n, s)
     b.onclick = () => {
       to = x.name
@@ -71,7 +72,7 @@ async function poll() {
     const r = s.result || {}
     if (s.exit === 0 && r.ok !== false) {
       $('fill').style.width = '100%'
-      say('Sent to ' + to + '.', 'ok')
+      say(r.line || 'Sent.', 'ok')
     } else {
       say((r.error && (r.error.message || r.error)) || r.message || 'The send did not finish.', 'bad')
     }

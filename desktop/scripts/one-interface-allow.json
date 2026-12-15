@@ -1,0 +1,12 @@
+{
+ "common/src/answer.rs:local-permission": 1,
+ "common/src/grants.rs:key-names": 1,
+ "common/src/lib.rs:key-names": 1,
+ "popover/src/window.rs:key-names": 2,
+ "popover/src/window.rs:liveness-from-time": 1,
+ "popover/src/window.rs:status-words": 1,
+ "popover/src/window_model.rs:device-list": 2,
+ "popover/src/window_model.rs:liveness-from-time": 2,
+ "popover/src/window_model.rs:local-permission": 5,
+ "popover/src/window_model.rs:status-words": 6
+}

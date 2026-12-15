@@ -79,6 +79,9 @@ impl Fake {
             if d["name"] == "sam" {
                 d["caps"] = serde_json::json!([]);
                 d["capEnds"] = serde_json::json!({});
+                // The core's view of the same row after the revoke.
+                d["view"]["capsLine"] = serde_json::json!("nothing here");
+                d["view"]["endsSoon"] = serde_json::Value::Null;
             }
         }
         std::fs::write(dir.join("devices-after-revoke.json"), after.to_string()).unwrap();

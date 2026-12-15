@@ -336,7 +336,7 @@ impl State {
 
     /// Is the asker one of your devices or a person (None: not known here).
     fn person(&self, peer: &str) -> Option<bool> {
-        self.device(peer).map(|d| !wm::is_mine(d))
+        self.device(peer).map(|d| !d.view.mine)
     }
 
     fn preview_str(&self, path: &str) -> Option<String> {
@@ -379,8 +379,8 @@ fn fact((label, value): &(String, String)) -> Fact {
 }
 
 fn device_item(d: &wm::Device, now: u64) -> DeviceItem {
-    let status = wm::status_line(d, now);
-    let line = wm::row_line(d);
+    let status = d.view.status_line.clone();
+    let line = d.view.caps_line.clone();
     DeviceItem {
         // The key addresses the device by its whole name; the drawn name is
         // cleaned, and a marked row says why it may look like another.
@@ -391,12 +391,12 @@ fn device_item(d: &wm::Device, now: u64) -> DeviceItem {
             Some(false) => 0,
             None => -1,
         },
-        person: !wm::is_mine(d),
-        kind: if wm::is_mine(d) { 0 } else { 1 },
+        person: !d.view.mine,
+        kind: if d.view.mine { 0 } else { 1 },
         warn: d.lockdown == Some(true),
         spoken: format!("{}, {status}, {line}", d.shown()).into(),
         line: d.mark.clone().unwrap_or(line).into(),
-        right: wm::short_status(d, now).into(),
+        right: d.view.short_status.clone().into(),
         chip: wm::end_chip(d, now).into(),
     }
 }
@@ -635,7 +635,7 @@ fn render_sidebar(ui: &AppWindow, s: &State) {
         Some(_) => 0,
         None => -1,
     });
-    let mine_all: Vec<&wm::Device> = s.devices.iter().filter(|d| wm::is_mine(d)).collect();
+    let mine_all: Vec<&wm::Device> = s.devices.iter().filter(|d| d.view.mine).collect();
     let online = mine_all.iter().filter(|d| d.online == Some(true)).count();
     let mut sub = vec![os_word().to_string()];
     if s.fleet.here {
@@ -695,7 +695,7 @@ fn render_this(ui: &AppWindow, s: &State) {
 
 fn render_device(ui: &AppWindow, s: &State) {
     let Some(d) = s.device(&s.sel).cloned() else { return };
-    let person = !wm::is_mine(&d);
+    let person = !d.view.mine;
     let off = d.online != Some(true);
     let view = s.view.as_ref().filter(|(n, _)| *n == d.name).map(|(_, v)| v);
     let theirs = view.and_then(|v| wm::their_caps(v, &s.me));
@@ -706,9 +706,9 @@ fn render_device(ui: &AppWindow, s: &State) {
         g.join(", ")
     });
     ui.set_device(device_item(&d, s.now));
-    ui.set_device_status(wm::status_line(&d, s.now).into());
+    ui.set_device_status(d.view.status_line.clone().into());
     let rtt = s.rtt.get(&d.name).copied();
-    sync(ui.get_device_glance(), wm::glance(&d, rtt, s.now).iter().map(fact).collect(), |m| ui.set_device_glance(m));
+    sync(ui.get_device_glance(), wm::glance(&d, rtt).iter().map(fact).collect(), |m| ui.set_device_glance(m));
     sync(ui.get_device_addrs(), wm::addresses(&d).iter().map(fact).collect(), |m| ui.set_device_addrs(m));
     ui.set_device_lock(d.lockdown == Some(true));
     ui.set_lock_busy(s.lock_busy.as_ref().is_some_and(|x| x.as_deref() == Some(d.name.as_str())));
@@ -866,7 +866,7 @@ fn render_group(ui: &AppWindow, s: &State) {
     let members: Vec<Fact> = g
         .iter()
         .flat_map(|g| g.members.iter())
-        .map(|m| Fact { label: m.shown().into(), value: wm::status_line(m, s.now).into() })
+        .map(|m| Fact { label: m.shown().into(), value: m.view.status_line.clone().into() })
         .collect();
     sync(ui.get_group_members(), members, |m| ui.set_group_members(m));
 }
@@ -3123,15 +3123,15 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 st["lockdown"] = Value::Bool(key == "lock" || key == "lockwait" || (scr == "F" && !key.starts_with("key") && key != "thisask"));
             }
             let ago = |h: u64| serde_json::json!(now - h * 3600);
-            d.push(serde_json::json!({"name": "mini", "tier": "MESH", "online": null, "mesh": "mini.lion", "caps": []}));
-            d.push(serde_json::json!({"name": "pi", "tier": "FLEET", "online": false, "lastSeen": ago(30), "mesh": "pi.lion", "address": "fd7a:115c:a1e0::7", "caps": []}));
-            d.push(serde_json::json!({"name": "guest-box", "tier": "EPHEMERAL", "online": true, "route": "direct", "ephemeral": true, "caps": ["transfer"]}));
-            d.push(serde_json::json!({"name": "devbox", "tier": "NEEDS REVIEW", "online": false, "lastSeen": ago(290), "caps": []}));
+            d.push(serde_json::json!({"name": "mini", "tier": "MESH", "online": null, "mesh": "mini.lion", "caps": [], "view": {"active": true, "mine": true, "section": "own", "statusLine": "not reached from here yet", "shortStatus": "not reached yet", "capsLine": "nothing here", "joined": "Your device", "glance": []}}));
+            d.push(serde_json::json!({"name": "pi", "tier": "FLEET", "online": false, "lastSeen": ago(30), "mesh": "pi.lion", "address": "fd7a:115c:a1e0::7", "caps": [], "view": {"active": true, "mine": true, "section": "own_offline", "statusLine": "offline · last seen 1 day ago", "shortStatus": "1 day ago", "capsLine": "nothing here", "joined": "Your device", "glance": []}}));
+            d.push(serde_json::json!({"name": "guest-box", "tier": "EPHEMERAL", "online": true, "route": "direct", "ephemeral": true, "caps": ["transfer"], "view": {"active": true, "mine": true, "section": "temporary", "statusLine": "online · direct", "shortStatus": "direct", "capsLine": "files here", "joined": "Your device", "glance": []}}));
+            d.push(serde_json::json!({"name": "devbox", "tier": "NEEDS REVIEW", "online": false, "lastSeen": ago(290), "caps": [], "view": {"active": true, "mine": false, "section": "review", "statusLine": "offline · last seen 12 days ago", "shortStatus": "12 days ago", "capsLine": "nothing here", "joined": "Your device", "glance": []}}));
             for (i, on) in [true, true, true, true, true, true, true, false].iter().enumerate() {
-                d.push(serde_json::json!({"name": format!("{:020x}", 0x0c4f1a9e2b7d8a3c5e61u128 + i as u128 * 0x1111), "tier": "KEY", "online": on, "ephemeral": true, "membership": {"groups": ["ci"]}, "caps": []}));
+                d.push(serde_json::json!({"name": format!("{:020x}", 0x0c4f1a9e2b7d8a3c5e61u128 + i as u128 * 0x1111), "tier": "KEY", "online": on, "ephemeral": true, "membership": {"groups": ["ci"]}, "caps": [], "view": {"active": true, "mine": true, "section": "key", "statusLine": if *on { "online" } else { "offline" }, "shortStatus": if *on { "online" } else { "offline" }, "capsLine": "nothing here", "joined": "Your device", "glance": []}}));
             }
             for i in 0..2u128 {
-                d.push(serde_json::json!({"name": format!("{:020x}", 0x5f21a8c09e3d7b4a6c12u128 + i * 0x2222), "tier": "KEY", "online": true, "ephemeral": false, "membership": {"groups": ["servers"]}, "caps": []}));
+                d.push(serde_json::json!({"name": format!("{:020x}", 0x5f21a8c09e3d7b4a6c12u128 + i * 0x2222), "tier": "KEY", "online": true, "ephemeral": false, "membership": {"groups": ["servers"]}, "caps": [], "view": {"active": true, "mine": true, "section": "key", "statusLine": "online", "shortStatus": "online", "capsLine": "nothing here", "joined": "Your device", "glance": []}}));
             }
         }
         if let Some(rows) = settings.as_array_mut() {

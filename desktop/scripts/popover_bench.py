@@ -63,7 +63,7 @@ FIXTURE = {
         {"ago": "4m ago", "capability": "transfer", "id": 4, "peer": "phone", "wants": "3d"},
         {"ago": "9m ago", "capability": "mount", "id": 5, "peer": "web", "wants": "never"},
     ],
-    "devices": {"online": 2, "total": 4},
+    "devices": {"line": "2 of 4 online", "online": 2, "total": 4},
     "ending_soon": [],
     "ok": True,
     "verb": "requests",

@@ -426,7 +426,15 @@ bash desktop/scripts/stage.sh target/release/tunlion          # the Send page + 
 bash desktop/scripts/build-tools.sh                           # pinned bundler tools for this OS, sha256 checked
 (cd desktop/src-tauri && bash ../scripts/tauri-build.sh npx @tauri-apps/cli@2.13.0 build)  # fails if it downloads
 python3 desktop/scripts/check-deps.py
+python3 desktop/scripts/check-one-interface.py
 ```
+
+`check-one-interface.py` is the source guard for the rule that the app and the
+tray decide nothing: they draw the core's `devices --json` rows (and their
+`view`), `requests --json` and the CLI's own sentences. What it still finds
+(and the count that may only go down) is in `scripts/one-interface-allow.json`.
+`scripts/real-mesh-proof.py` runs the window and the tray against a fresh
+local mesh and compares them with the CLI.
 
 `stage.sh` builds the tray and the popover with `--locked`: every crate,
 Slint included, is pinned by `desktop/Cargo.lock` (Slint itself at an exact

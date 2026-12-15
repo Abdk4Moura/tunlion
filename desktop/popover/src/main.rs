@@ -179,4 +179,4 @@ const FIXTURE: &str = r#"{"api_version":1,"asks":[
  {"ago":"4m ago","capability":"transfer","id":4,"peer":"phone","wants":"3d"},
  {"ago":"9m ago","capability":"mount","id":5,"peer":"web","wants":"never"},
  {"ago":"12m ago","capability":"shell","id":6,"peer":"ci","wants":"45d"}],
- "devices":{"online":2,"total":4},"ending_soon":[],"ok":true,"verb":"requests"}"#;
+ "devices": {"line": "2 of 4 online", "online": 2, "total": 4},"ending_soon":[],"ok":true,"verb":"requests"}"#;

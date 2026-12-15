@@ -178,6 +178,7 @@ mod update_cmd;
 pub(crate) use update_cmd::update_cmd;
 mod owner_proof;
 mod pending_view;
+mod device_words;
 /// Roaming owner keys: a security key or a phone, usable from any device.
 mod roaming;
 /// The macOS Touch ID owner key (a Secure Enclave passkey behind Touch ID).

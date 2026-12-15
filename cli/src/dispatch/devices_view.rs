@@ -237,6 +237,15 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
         }
     }
     arr.extend(key_member_rows(&records, warm, &labels));
+    // The words and the place of every row, said once here for every client.
+    let tz = crate::pending_view::local_tz();
+    for row in arr.iter_mut() {
+        row["view"] = crate::device_words::row_view(row, now, &tz);
+    }
+    let ranks = crate::device_words::ranks(&arr_snapshot(&arr));
+    for (row, rank) in arr.iter_mut().zip(ranks) {
+        row["view"]["rank"] = json!(rank);
+    }
     arr
 }
 
@@ -255,6 +264,11 @@ pub(crate) fn address_of_row(
 
 /// The names this device's own non-key names take: every device it knows by
 /// a name, and its own.
+/// The rows' `online` and `lastSeen`, for ranking them. Pure.
+fn arr_snapshot(rows: &[Value]) -> Vec<(Option<bool>, Option<u64>)> {
+    rows.iter().map(|r| (r["online"].as_bool(), r["lastSeen"].as_u64())).collect()
+}
+
 fn taken_names() -> Vec<String> {
     let mut taken: Vec<String> = crate::device_names::known_devices()
         .into_iter()

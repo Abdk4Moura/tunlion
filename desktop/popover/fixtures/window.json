@@ -25,7 +25,18 @@
      "certExpires": null,
      "channel": null,
      "invitationEnds": null,
-     "status": "online"
+     "status": "online",
+     "view": {
+      "active": true,
+      "mine": true,
+      "section": "own",
+      "statusLine": "online · direct",
+      "shortStatus": "direct",
+      "capsLine": "nothing here",
+      "endsSoon": null,
+      "glance": [],
+      "joined": "Your device"
+     }
     },
     {
      "name": "media-pc",
@@ -46,7 +57,18 @@
      "certExpires": null,
      "channel": null,
      "invitationEnds": null,
-     "status": "online"
+     "status": "online",
+     "view": {
+      "active": true,
+      "mine": true,
+      "section": "own",
+      "statusLine": "online · local network",
+      "shortStatus": "local network",
+      "capsLine": "files here",
+      "endsSoon": null,
+      "glance": [],
+      "joined": "Your device"
+     }
     },
     {
      "name": "nas",
@@ -67,7 +89,18 @@
      "certExpires": null,
      "channel": null,
      "invitationEnds": null,
-     "status": "online"
+     "status": "online",
+     "view": {
+      "active": true,
+      "mine": true,
+      "section": "own",
+      "statusLine": "online · relayed",
+      "shortStatus": "relayed",
+      "capsLine": "files here",
+      "endsSoon": null,
+      "glance": [],
+      "joined": "Your device"
+     }
     },
     {
      "name": "old-laptop",
@@ -86,7 +119,18 @@
      "certExpires": null,
      "channel": null,
      "invitationEnds": null,
-     "status": "offline"
+     "status": "offline",
+     "view": {
+      "active": true,
+      "mine": true,
+      "section": "own_offline",
+      "statusLine": "offline · last seen 3 days ago",
+      "shortStatus": "3 days ago",
+      "capsLine": "nothing here",
+      "endsSoon": null,
+      "glance": [],
+      "joined": "Your device"
+     }
     },
     {
      "name": "studio",
@@ -108,7 +152,18 @@
      "certExpires": null,
      "channel": null,
      "invitationEnds": null,
-     "status": "online"
+     "status": "online",
+     "view": {
+      "active": true,
+      "mine": true,
+      "section": "own",
+      "statusLine": "online · direct",
+      "shortStatus": "direct",
+      "capsLine": "files, folders here",
+      "endsSoon": null,
+      "glance": [],
+      "joined": "Your device"
+     }
     },
     {
      "name": "jane",
@@ -127,7 +182,18 @@
      "certExpires": null,
      "channel": null,
      "invitationEnds": null,
-     "status": "online"
+     "status": "online",
+     "view": {
+      "active": true,
+      "mine": false,
+      "section": "paired",
+      "statusLine": "online · direct",
+      "shortStatus": "direct",
+      "capsLine": "nothing here",
+      "endsSoon": null,
+      "glance": [],
+      "joined": "Connected with a code"
+     }
     },
     {
      "name": "sam",
@@ -150,7 +216,18 @@
      "certExpires": null,
      "channel": null,
      "invitationEnds": null,
-     "status": "online"
+     "status": "online",
+     "view": {
+      "active": true,
+      "mine": false,
+      "section": "paired",
+      "statusLine": "online · relayed",
+      "shortStatus": "relayed",
+      "capsLine": "files here",
+      "endsSoon": 1796398200,
+      "glance": [],
+      "joined": "Connected with a code"
+     }
     }
    ]
   }
@@ -402,7 +479,8 @@
   ],
   "devices": {
    "online": 5,
-   "total": 7
+   "total": 7,
+   "line": "5 of 7 online"
   },
   "ending_soon": [
    {
@@ -411,7 +489,8 @@
     "caps": [
      "transfer"
     ],
-    "ends": 1796398200
+    "ends": 1796398200,
+    "line": "sam · transfer ends in 1h"
    }
   ]
  },

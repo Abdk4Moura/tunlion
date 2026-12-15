@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn no_end_is_never_granted() {
         let fresh: RequestsReport = serde_json::from_value(serde_json::json!({
-            "api_version": 1, "ok": true, "verb": "requests", "devices": {"online": 1, "total": 1}, "ending_soon": [],
+            "api_version": 1, "ok": true, "verb": "requests", "devices": {"line": "1 of 1 online", "online": 1, "total": 1}, "ending_soon": [],
             "asks": [{"ago": "1m ago", "capability": "transfer", "id": 7, "peer": "phone", "wants": "3d"}]
         }))
         .unwrap();
@@ -299,7 +299,7 @@ mod tests {
     fn a_signed_request_is_answered_only_while_pending() {
         let report = |status: &str, capability: &str, wants: Option<&str>| -> RequestsReport {
             serde_json::from_value(serde_json::json!({
-                "api_version": 1, "ok": true, "verb": "requests", "asks": [], "devices": {"online": 1, "total": 1}, "ending_soon": [],
+                "api_version": 1, "ok": true, "verb": "requests", "asks": [], "devices": {"line": "1 of 1 online", "online": 1, "total": 1}, "ending_soon": [],
                 "access_requests": [{
                     "request_id": "9f2c0a1b7e000000000000000000000000000000000000000000000000000000", "asker_name": "dvps", "asker_device": "dvps",
                     "asker_kind": "your_device", "capability": capability, "target": "build-server",
@@ -348,7 +348,7 @@ mod tests {
     fn root_and_mine_are_part_of_the_same_ask() {
         let report = |root: bool, mine: bool| -> RequestsReport {
             serde_json::from_value(serde_json::json!({
-                "api_version": 1, "ok": true, "verb": "requests", "asks": [], "devices": {"online": 1, "total": 1}, "ending_soon": [],
+                "api_version": 1, "ok": true, "verb": "requests", "asks": [], "devices": {"line": "1 of 1 online", "online": 1, "total": 1}, "ending_soon": [],
                 "access_requests": [{
                     "request_id": "9f2c0a1b7e000000000000000000000000000000000000000000000000000000",
                     "asker_name": "dvps", "asker_device": "dvps", "asker_kind": "your_device",
@@ -392,8 +392,8 @@ mod tests {
     #[test]
     fn extend_moves_only_an_end_still_coming_by_an_hour() {
         let fresh: RequestsReport = serde_json::from_value(serde_json::json!({
-            "api_version": 1, "ok": true, "verb": "requests", "devices": {"online": 1, "total": 1}, "asks": [],
-            "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60}]
+            "api_version": 1, "ok": true, "verb": "requests", "devices": {"line": "1 of 1 online", "online": 1, "total": 1}, "asks": [],
+            "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60, "line": "sam · transfer ends in 1h"}]
         }))
         .unwrap();
         let r = ExtendRequest { at: 1000, extend: "sam".into(), capability: "transfer".into() };
@@ -426,7 +426,7 @@ mod tests {
     }
 
     fn report(asks: serde_json::Value) -> RequestsReport {
-        serde_json::from_value(serde_json::json!({"api_version": 1, "asks": asks, "devices": {"online": 1, "total": 2}, "ending_soon": [], "ok": true, "verb": "requests"})).unwrap()
+        serde_json::from_value(serde_json::json!({"api_version": 1, "asks": asks, "devices": {"line": "1 of 2 online", "online": 1, "total": 2}, "ending_soon": [], "ok": true, "verb": "requests"})).unwrap()
     }
 
     fn pending() -> RequestsReport {

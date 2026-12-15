@@ -354,6 +354,17 @@ pub(crate) fn result_object(files: &[FileReport], peer: Option<&str>, res: &Resu
             "refusal": refusal_json(f),
         })).collect::<Vec<_>>(),
     });
+    // The outcome in one sentence, for a client to show as given.
+    if res.is_ok() {
+        let what = match files {
+            [only] => only.file.clone(),
+            many => format!("{} files", many.len()),
+        };
+        v["line"] = json!(match peer {
+            Some(p) => format!("Sent {what} to {p}."),
+            None => format!("Sent {what}."),
+        });
+    }
     if let [only] = files {
         v["file"] = json!(only.file);
         v["sha256"] = json!(only.sha256);
@@ -596,6 +607,16 @@ mod tests {
     }
 
     #[test]
+    fn a_delivered_send_says_so_in_one_sentence_for_every_client() {
+        let v = result_object(&[one("a.txt", 3)], Some("laptop"), &Ok(()));
+        assert_eq!(v["line"], json!("Sent a.txt to laptop."));
+        let v = result_object(&[one("a", 1), one("b", 1)], Some("laptop"), &Ok(()));
+        assert_eq!(v["line"], json!("Sent 2 files to laptop."));
+        let v = result_object(&[one("a", 1)], Some("laptop"), &Err(incomplete(0, 1)));
+        assert!(v.get("line").is_none(), "a failed send has error.message, not a line");
+    }
+
+    #[test]
     fn the_sender_records_one_history_entry_per_file() {
         let mut declined = one("b", 2);
         declined.delivered = false;
@@ -662,7 +683,7 @@ mod tests {
                 concat!(
                     r#"{{"bytes":12,"file":"a.txt","files":[{{"bytes":12,"declined":false,"delivered":true,"#,
                     r#""file":"a.txt","refusal":null,"refused":false,"sha256":"{sha}","stored_name":null}}],"#,
-                    r#""ok":true,"peer":"laptop","refusal":null,"sha256":"{sha}","stored_name":null,"verb":"send"}}"#
+                    r#""line":"Sent a.txt to laptop.","ok":true,"peer":"laptop","refusal":null,"sha256":"{sha}","stored_name":null,"verb":"send"}}"#
                 ),
                 sha = sha
             )
