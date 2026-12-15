@@ -207,7 +207,7 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let objects: Vec<Object> = offer.iter().map(|c| enrol_for(c)).collect();
-    owner_sign::queue(&objects, me)?;
+    crate::owner_ceremony::Ceremony::queue_only(&objects, me)?;
     let keys: Vec<DeviceKey> = offer.iter().map(|c| c.key).collect();
     mark_offered(config_dir, &keys)?;
     Ok(offer.iter().map(|c| c.name.clone()).collect())
@@ -272,7 +272,14 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     let signed = if proof_at_hand(touchid, owner_key, phone) {
         enrol_screen(name, &dev);
         let auth = OwnerAuthArgs::default();
-        owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await
+        match crate::owner_ceremony::Ceremony::signer_is_the_consent()
+            .finish(&mut ps, std::slice::from_ref(&object), me, &auth, false, true)
+            .await
+        {
+            Ok(crate::owner_ceremony::Outcome::Signed(s)) => Ok(s),
+            Ok(_) => Err(anyhow::anyhow!("no owner key is at hand on this device")),
+            Err(e) => Err(e),
+        }
     } else {
         Err(anyhow::anyhow!("no owner key is at hand on this device"))
     };
@@ -284,7 +291,7 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
             // is already on screen.
             AfterNoProof::Declined(_) => crate::render::indented_line(&declined_line(name)),
             AfterNoProof::Queue => {
-                owner_sign::queue(std::slice::from_ref(&object), me)?;
+                crate::owner_ceremony::Ceremony::queue_only(std::slice::from_ref(&object), me)?;
                 // Nothing here could sign it: say where the owner key is.
                 match (proof_at_hand(touchid, owner_key, phone), filament_peerloop::owner_authority::owner_authority(&config_dir)) {
                     (false, filament_peerloop::owner_authority::OwnerAuthority::Elsewhere(hs)) => {
@@ -715,6 +722,8 @@ mod tests {
         let mut found = Vec::new();
         for f in files {
             let text = std::fs::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+            // A Windows checkout has CRLF line ends: split on one form of them.
+            let text = text.replace("\r\n", "\n");
             let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
             for q in second_questions {
                 if code.contains(q) {

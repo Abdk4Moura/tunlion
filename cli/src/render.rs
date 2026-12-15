@@ -616,7 +616,7 @@ pub(crate) fn shell_reconnect_expired() {
 }
 
 pub(crate) fn daemon_loop_stalled(code: i32, secs: u64) {
-    eprintln!("{}", wording::daemon_loop_stalled(code, secs));
+    ui::critical(&wording::daemon_loop_stalled(code, secs));
 }
 
 pub(crate) fn exec_retrying(err: &anyhow::Error, attempt: u32) {
@@ -670,7 +670,7 @@ pub(crate) fn history_entries(
 pub(crate) fn skill_installed(installed: &[std::path::PathBuf], updated: &[std::path::PathBuf]) {
     for p in installed {
         let how = if updated.contains(p) { "updated" } else { "installed" };
-        println!("{how} {}", p.display());
+        ui::out_line(&format!("{how} {}", p.display()));
     }
 }
 
@@ -680,7 +680,7 @@ pub(crate) fn skill_uninstalled(
     marker: &str,
 ) {
     for p in removed {
-        println!("removed {}", p.display());
+        ui::out_line(&format!("removed {}", p.display()));
     }
     for p in skipped {
         ui::say(&wording::skill_skipped(p, marker));
@@ -754,19 +754,17 @@ pub(crate) fn recv_extract_skipped(err: &anyhow::Error) {
 }
 
 pub(crate) fn recovery_prompt_banner() {
-    eprintln!("  Enter your 12 recovery words.");
-    eprintln!(
-        "  They remain visible while you correct them; this screen is cleared afterward."
-    );
+    ui::critical("  Enter your 12 recovery words.");
+    ui::critical("  They remain visible while you correct them; this screen is cleared afterward.");
 }
 
 pub(crate) fn json_pretty_value(v: &serde_json::Value) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string_pretty(v)?);
+    ui::out_line(&serde_json::to_string_pretty(v)?);
     Ok(())
 }
 
 pub(crate) fn json_line_value(v: &serde_json::Value) {
-    println!("{v}");
+    ui::out_line(&v.to_string());
 }
 
 pub(crate) fn recovery_restored(fp: &str) {

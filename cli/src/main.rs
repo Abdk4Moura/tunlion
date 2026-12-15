@@ -20,6 +20,8 @@
 mod build_profile;
 mod doc_commands;
 mod codeentry;
+mod owner_ceremony;
+mod keys;
 mod armed;
 mod ask_window;
 mod access_ask;
@@ -247,10 +249,8 @@ pub(crate) use crypto_atoms::{chrono_now, fresh_secret, head_hash, hmac_sha256, 
 /// What a known device may do here, as the access engine answers it.
 mod device_access;
 mod listing_snapshot;
-/// `tunlion up --install`: the managed-service unit, per platform.
-mod install_service;
 mod names_doctor;
-use install_service::install_system_service;
+use platform::install_system_service;
 /// The devices.json substrate: load, atomic upsert, locked mutation.
 mod devices_store;
 pub(crate) use devices_store::{

@@ -236,8 +236,61 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
             }
         }
     }
+    for row in arr.iter_mut() {
+        let key = row["name"].as_str().and_then(|n| crate::device_names::key_named(&known, &given, n));
+        complete_row(row, key);
+    }
     arr.extend(key_member_rows(&records, warm, &labels));
     arr
+}
+
+#[cfg(test)]
+mod row_fields_tests {
+    use super::*;
+
+    /// A row from a pair record (the shape the builder gives a paired device)
+    /// carries every field a roster-only row does.
+    #[test]
+    fn every_row_carries_the_full_field_set() {
+        let a = [7u8; 32];
+        let mut paired = json!({ "name": "pixel", "tier": "paired", "address": "", "online": true });
+        complete_row(&mut paired, Some(a));
+        for f in ROW_FIELDS {
+            assert!(paired.get(f).is_some_and(|v| !v.is_null() && v != ""), "row lacks {f}: {paired}");
+        }
+        assert_eq!(paired["key"], json!(hex::encode(a)));
+        assert_eq!(paired["membership"]["by"], json!("pair"));
+        assert_eq!(paired["address"], json!(filament_overlay::addr_from_pubkey(&a).to_string()));
+        // A row that already says how it is a member keeps it.
+        let mut owned = json!({ "name": "mac", "membership": { "by": "owner" }, "key": hex::encode(a) });
+        complete_row(&mut owned, Some(a));
+        assert_eq!(owned["membership"]["by"], json!("owner"));
+    }
+}
+
+/// The fields every `devices --json` row carries, whichever record the row
+/// came from (pair record, fleet sibling, owner roster, signed enrolment, join
+/// key). Consumers read these without asking which builder made the row.
+pub(crate) const ROW_FIELDS: [&str; 5] = ["name", "key", "keyName", "address", "membership"];
+
+/// Fill what a row lacks from the device key its name resolves to. A row built
+/// from a pair record had no `key` while a roster-only row had one: two
+/// builders, two field sets. Pure.
+pub(crate) fn complete_row(row: &mut Value, key: Option<DeviceKey>) {
+    let Some(key) = key else { return };
+    let missing = |row: &Value, f: &str| row.get(f).is_none_or(|v| v.is_null() || v == "");
+    if missing(row, "key") {
+        row["key"] = json!(hex::encode(key));
+    }
+    if missing(row, "keyName") {
+        row["keyName"] = json!(filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name);
+    }
+    if missing(row, "address") {
+        row["address"] = json!(filament_overlay::addr_from_pubkey(&key).to_string());
+    }
+    if missing(row, "membership") {
+        row["membership"] = json!({ "by": "pair" });
+    }
 }
 
 /// The overlay address a listed device has: derived from its device key by

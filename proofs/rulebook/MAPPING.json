@@ -1,0 +1,305 @@
+{
+  "doc": "The ONE mapping from the rule book's decisions to the code that takes them. Each decision names the model function it mirrors (null with a reason when the model cannot observe it), the one code function that makes it, and the guard test that fails when it is made twice. `second_sources` are the patterns DISCOVERY.md counts across every language; an OPEN violation is a second maker of the decision, owned by the surface's owner. `python3 -m proofs.rulebook mapping` checks this file against the tree (functions exist, guards exist, no model decision without a code function and none the other way); `python3 -m proofs.rulebook discover` rewrites DISCOVERY.md. `observations` says which decision a divergence of each observed key belongs to; the oracle stamps it on every divergence.",
+  "owners": {
+    "cli": "fresh-mesh",
+    "crates": "fresh-mesh",
+    "android": "claude-build-1-93b02bd8 (work/android-one-interface)",
+    "desktop": "claude-build-1-48118d50 (work/desktop-one-interface)",
+    "frontend": "parked (browser)",
+    "backend": "parked (signaling backend)"
+  },
+  "decisions": {
+    "membership": {
+      "says": "Is this key a member of this mesh, and if not why (in the mesh, frozen, removed, outside): ONE answer from the owner's signed objects.",
+      "model": [
+        "is_member"
+      ],
+      "code": [
+        "crates/filament-peerloop/src/access_store.rs::standing_of",
+        "cli/src/device_names.rs::standing_here"
+      ],
+      "guard": "crates/filament-peerloop/src/access_store.rs::the_standing_of_a_device_names_why_it_is_not_in_the_mesh",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "device_cert_revoked\\(",
+          "allow": [
+            "crates/filament-peerloop/src/recv/store.rs",
+            "cli/src/device_view.rs"
+          ],
+          "why": "a local revocation store read (review each site: is it a membership decision?)"
+        }
+      ]
+    },
+    "link_online": {
+      "says": "Online is the link verdict (an answering Up link) and nothing else; lastSeen is display history.",
+      "model": [
+        "online_member",
+        "separated"
+      ],
+      "code": [
+        "cli/src/device_view.rs::presence",
+        "crates/filament-proto/src/link_liveness.rs::advance"
+      ],
+      "guard": "cli/src/device_view.rs::a_fresh_stamp_never_makes_a_device_online",
+      "second_sources": [
+        {
+          "surface": "frontend",
+          "pattern": "(peer|device|dev)\\.lastSeen[^\\n]{0,60}(Date\\.now|performance\\.now)",
+          "allow": [],
+          "why": "online/idle decided from a stamp"
+        },
+        {
+          "surface": "android",
+          "pattern": "lastSeen[^\\n]{0,60}(currentTimeMillis|Instant\\.now|SystemClock)",
+          "allow": [],
+          "why": "online decided from a stamp"
+        },
+        {
+          "surface": "desktop",
+          "pattern": "(last_seen|lastSeen)[^\\n]{0,60}(SystemTime|now_secs|Instant)",
+          "allow": [],
+          "why": "online decided from a stamp"
+        }
+      ]
+    },
+    "dialable_peer": {
+      "says": "Can this link reach that device: a roster member is dialable, matched by the placement predicate, whatever its spelling.",
+      "model": [
+        "_probe"
+      ],
+      "code": [
+        "cli/src/l2/proxy.rs::access_member_for",
+        "crates/filament-peerloop/src/conn.rs::link_reaches"
+      ],
+      "guard": "crates/filament-peerloop/src/conn/warm_identity_tests.rs::a_pong_on_the_link_that_placed_a_probe_wakes_it_whatever_the_spelling",
+      "second_sources": []
+    },
+    "exec_send_outcome": {
+      "says": "The word a refused exec or send gets: not-granted, not-member, offline, revoked or removed.",
+      "model": [
+        "expect",
+        "_why"
+      ],
+      "code": [
+        "crates/filament-peerloop/src/refusal.rs::code_for_engine_reason",
+        "cli/src/device_names.rs::standing_refusal"
+      ],
+      "guard": "cli/src/device_names.rs::a_removed_or_frozen_device_is_refused_in_its_own_words",
+      "second_sources": [
+        {
+          "surface": "android",
+          "pattern": "not granted",
+          "allow": [],
+          "why": "refusal wording made on the phone (review: is it the core's reason or its own?)"
+        },
+        {
+          "surface": "desktop",
+          "pattern": "not granted",
+          "allow": [],
+          "why": "refusal wording made on the desktop"
+        }
+      ]
+    },
+    "join_input": {
+      "says": "What a pasted join string is (pairing code, invitation, key): one classifier.",
+      "model": null,
+      "model_gap": "the model starts from a joining device, not from raw input text",
+      "code": [
+        "cli/src/identity_flow.rs::classify_join_input"
+      ],
+      "guard": null,
+      "second_sources": [
+        {
+          "surface": "android",
+          "pattern": "fun (isPairingCode|looksLikeTransferCode|classifyJoin)",
+          "allow": [],
+          "why": "Kotlin copy of the classifier (F33)"
+        },
+        {
+          "surface": "cli",
+          "pattern": "fn (token_is_pairing_code|regex_lite_code)",
+          "allow": [
+            "cli/src/identity_flow.rs"
+          ],
+          "why": "a second copy in the CLI (F33)"
+        }
+      ],
+      "guard_gap": "OPEN (F33): the guard 'only one classifier exists' can be written once the Kotlin copy and the CLI's own copies call the core function"
+    },
+    "cert_stored": {
+      "says": "The certificate was stored: the joiner acks after a durable store or sends a nack with the reason; the owner prints it.",
+      "model": null,
+      "model_gap": "the model has no ceremony messages yet (invariant queued: certified implies stored implies done)",
+      "code": [
+        "crates/filament-peerloop/src/own_enrol.rs::open_enrol_grant",
+        "crates/filament-peerloop/src/own_enrol.rs::enrol_nack"
+      ],
+      "guard": "cli/src/own_device.rs::a_joiner_that_cannot_use_the_certificate_says_why",
+      "second_sources": [
+        {
+          "surface": "android",
+          "pattern": "enrol-ack|enrol-grant",
+          "allow": [],
+          "why": "the app speaks the enrolment protocol itself"
+        }
+      ]
+    },
+    "key_input": {
+      "says": "What counts as Enter at a raw prompt (Enter, Ctrl-J, CR, LF): one reader.",
+      "model": null,
+      "model_gap": "keystrokes are below the model; the invariant is 'typed-ahead input is honoured'",
+      "code": [
+        "cli/src/keys.rs::normalize"
+      ],
+      "guard": "cli/src/keys.rs::no_prompt_reads_raw_keys_or_matches_enter_spellings_itself",
+      "second_sources": []
+    },
+    "read_path": {
+      "says": "devices, addr and status are answered by the running daemon for every caller, built offline only with no daemon: one builder.",
+      "model": null,
+      "model_gap": "a local-process decision",
+      "code": [
+        "cli/src/dispatch/read_verbs.rs::answer",
+        "cli/src/dispatch/read_verbs.rs::build"
+      ],
+      "guard": "cli/src/dispatch/read_verbs.rs::a_read_verb_asks_the_daemon_before_it_opens_any_store",
+      "second_sources": []
+    },
+    "row_fields": {
+      "says": "Every devices --json row carries the same fields, from the key its name resolves to.",
+      "model": null,
+      "model_gap": "a presentation contract",
+      "code": [
+        "cli/src/dispatch/devices_view.rs::complete_row"
+      ],
+      "guard": "cli/src/dispatch/devices_view.rs::every_row_carries_the_full_field_set",
+      "second_sources": []
+    },
+    "dns_register": {
+      "says": "One adapter per OS puts the mesh domain and the bare search domain in front of the system resolver; on Linux systemd-resolved over D-Bus, never a subprocess.",
+      "model": null,
+      "model_gap": "the model's `dns` observation is name resolution, not registration",
+      "code": [
+        "crates/filament-peerloop/src/l3/resolve1.rs::plan",
+        "crates/filament-peerloop/src/l3/names_svc.rs::register"
+      ],
+      "guard": "crates/filament-peerloop/src/l3/resolve1.rs::no_code_spawns_the_resolver_cli",
+      "second_sources": []
+    },
+    "rules": {
+      "says": "The owner-visible actions of the model, each to the one command that does it.",
+      "model": [
+        "r_setup",
+        "r_code_join",
+        "r_group_join",
+        "r_owned_join",
+        "r_owner_add",
+        "r_rename",
+        "r_remove",
+        "r_grant",
+        "r_revoke",
+        "r_restart",
+        "r_offline",
+        "r_online",
+        "r_partition",
+        "r_heal",
+        "r_reset_device",
+        "initial",
+        "apply",
+        "enabled",
+        "state_key",
+        "enumerate_graph",
+        "primaries_online"
+      ],
+      "code": [
+        "cli/src/freeze_cmd.rs::remove_cmd",
+        "cli/src/pair_cmd.rs::enrolment_outcome"
+      ],
+      "guard": null,
+      "second_sources": [],
+      "guard_gap": "the rule book's own oracle and journeys are the guard (proofs/rulebook/journeys.py, J1)"
+    },
+    "owner_ceremony": {
+      "says": "Every owner-signed action (freeze, unfreeze, rename, remove, grant, revoke, never, owner enrol, join keys, credential add) goes through one ceremony: begin (mode from terminal and flags), ask (one consent, per-item choices), finish (sign behind the owner key / queue / challenge), result.",
+      "model": null,
+      "model_gap": "the ceremony's states (consent, signed, queued) are not in the model yet; the invariant is 'one consent per ceremony'",
+      "code": [
+        "cli/src/owner_ceremony.rs::begin",
+        "cli/src/owner_ceremony.rs::sign_blocking"
+      ],
+      "guard": "cli/src/owner_ceremony.rs::no_command_signs_an_owner_object_outside_the_ceremony",
+      "second_sources": []
+    },
+    "owner_authority": {
+      "says": "Owner authority has one owner: nothing else reads the owner signing key files or re-derives 'is the owner key here'.",
+      "model": null,
+      "model_gap": "a local key-custody decision; the model's `primary` history is its observable",
+      "code": [
+        "crates/filament-peerloop/src/owner_authority.rs"
+      ],
+      "guard": "crates/filament-peerloop/tests/owner_authority_guard.rs",
+      "second_sources": []
+    },
+    "link_verdict": {
+      "says": "Link consumers use the generation's verdict; only Up is live.",
+      "model": null,
+      "model_gap": "observed through link_online's `links` field",
+      "code": [
+        "crates/filament-peerloop/src/link_manager/liveness.rs"
+      ],
+      "guard": "crates/filament-peerloop/tests/link_verdict_guard.rs",
+      "second_sources": []
+    },
+    "device_ref": {
+      "says": "Device identity and name formatting/matching has one owner.",
+      "model": null,
+      "model_gap": "observed through the `names` field",
+      "code": [
+        "crates/filament-peerloop/src/device_ref.rs"
+      ],
+      "guard": "crates/filament-peerloop/tests/device_ref_guard.rs",
+      "second_sources": []
+    },
+    "state_store": {
+      "says": "Each state file has one store module owning its format and locking.",
+      "model": null,
+      "model_gap": "storage layout is below the model",
+      "code": [
+        "crates/filament-peerloop/src/recv/store.rs"
+      ],
+      "guard": "crates/filament-peerloop/tests/state_store_guard.rs",
+      "second_sources": []
+    },
+    "access_decision": {
+      "says": "Access decisions have one evaluator over an immutable snapshot.",
+      "model": null,
+      "model_gap": "this IS the model's membership and grant semantics (membership, exec_send_outcome)",
+      "code": [
+        "crates/filament-peerloop/src/access_store.rs"
+      ],
+      "guard": "crates/filament-peerloop/tests/access_decision_guard.rs",
+      "second_sources": []
+    },
+    "async_loop": {
+      "says": "The async event loop opens no stores inline and calls no blocking helpers.",
+      "model": null,
+      "model_gap": "a scheduling decision, below the model",
+      "code": [
+        "crates/filament-peerloop/src/recv/dispatch/recv_loop.rs"
+      ],
+      "guard": "crates/filament-peerloop/tests/async_loop_guard.rs",
+      "second_sources": []
+    }
+  },
+  "observations": {
+    "members": "membership",
+    "l3": "dialable_peer",
+    "dns": "dialable_peer",
+    "links": "link_online",
+    "exec": "exec_send_outcome",
+    "send": "exec_send_outcome",
+    "name": "device_ref",
+    "reset_empty": "rules"
+  }
+}

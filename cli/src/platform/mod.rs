@@ -13,6 +13,8 @@ mod locks;
 pub(crate) use locks::assert_no_instance_lock_at_exit;
 mod process;
 mod service;
+mod install_service;
+pub(crate) use install_service::install_system_service;
 #[cfg(target_os = "macos")]
 mod utun_helper;
 /// The Touch ID helper process; its own arms live here, never in the caller.
@@ -26,7 +28,7 @@ pub(crate) mod fido;
 mod tests;
 pub use control::{
     SOCKET_PATH_MAX, control_socket_path, current_username, prepare_socket_dir,
-    sweep_stale_temp_files,
+    sweep_stale_temp_files, warm_daemon_missing,
 };
 pub(crate) use control::{control_sock_path_if_served, serve_control};
 pub use locks::{

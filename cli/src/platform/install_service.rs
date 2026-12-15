@@ -1,4 +1,5 @@
-//! Installing tunlion as a managed service, lifted out of `main.rs`.
+//! Installing tunlion as a managed service. It lives in `platform/`: the
+//! branch between systemd and the rest is a platform fact, not a caller's.
 //!
 //! Two platform halves of one function, both present so the CLI compiles
 //! everywhere: the Linux half writes and enables a systemd unit (and refuses
@@ -6,11 +7,10 @@
 //! is a stub that prints the commands to run by hand. The `#[cfg]` attributes
 //! and both doc comments travelled with their functions unchanged.
 //!
-//! Measured: no cfg beyond that pair, no test hooks, no spawned tasks, and no
-//! back-edges into `main.rs` -- this module depends only on `ui`, `platform`,
-//! `anyhow` and std.
+//! No test hooks beyond the one unit test, no spawned tasks, and no back-edges
+//! into `main.rs`.
 #[cfg(not(target_os = "linux"))]
-use crate::platform;
+use super as platform;
 #[cfg(target_os = "linux")]
 use crate::ui;
 use anyhow::Result;

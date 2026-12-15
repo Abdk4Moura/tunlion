@@ -73,7 +73,7 @@ use tunlion_client::parse_warm_pty_end;
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub use imp::{
-    daemon_present, daemon_responds, forward_probe, serve_at, try_access_sync,
+    try_read, daemon_present, daemon_responds, forward_probe, serve_at, try_access_sync,
     try_approve_request, try_bootstrap, try_cap_status, try_deny_request, try_dial,
     try_dial_reason, try_fleet_rendezvous, try_l3_state, try_list_pending, try_list_warm,
     try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason, try_remote_lockdown,
@@ -84,7 +84,7 @@ pub use imp::{
 #[cfg(not(unix))]
 #[allow(unused_imports)]
 pub use stub::{
-    daemon_present, daemon_responds, forward_probe, try_access_sync, try_approve_request,
+    try_read, daemon_present, daemon_responds, forward_probe, try_access_sync, try_approve_request,
     try_cap_status, try_deny_request, try_fleet_rendezvous, try_list_pending, try_list_warm,
     try_ping, try_ping_verdict, try_reconfigure_to, try_reconfigure_with, try_reload, try_remote_lockdown, try_revocation_sync, try_wake,
     try_depart,
@@ -231,6 +231,39 @@ mod imp {
         client().try_cap_status().await
     }
 
+    /// Ask the running daemon for a read verb. `None` only when no daemon
+    /// answers the socket (the caller then builds the answer itself); a daemon
+    /// that answers wrongly, refuses, or goes silent is an error, never a
+    /// reason to read the stores behind its back.
+    pub async fn try_read(verb: &crate::dispatch::read_verbs::ReadVerb) -> Option<Result<Value>> {
+        use tokio::io::AsyncWriteExt;
+        let mut s = UnixStream::connect(control_sock_path()).await.ok()?;
+        let mut line = verb.wire().to_string();
+        line.push('\n');
+        let sent = async {
+            s.write_all(line.as_bytes()).await?;
+            s.flush().await
+        }
+        .await;
+        if sent.is_err() {
+            return Some(Err(anyhow!("the daemon closed the control socket before it was asked")));
+        }
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), tunlion_client::read_line(&mut s, 32 * 1024 * 1024)).await;
+        let line = match reply {
+            Ok(Ok(l)) => l,
+            _ => return Some(Err(anyhow!("the daemon did not answer the read request"))),
+        };
+        let v: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => return Some(Err(anyhow!("the daemon's answer was not understood"))),
+        };
+        if v["ok"].as_bool() == Some(true) {
+            return Some(Ok(v["value"].clone()));
+        }
+        let why = v["error"].as_str().unwrap_or("the daemon refused the read request").to_string();
+        Some(Err(crate::exit_codes::err(crate::exit_codes::classify_text(&why), why)))
+    }
+
     pub async fn try_list_pending() -> Option<Value> {
         client().try_list_pending().await
     }
@@ -312,6 +345,21 @@ mod imp {
                     // make exec fail against a stale daemon.
                     Some("exec-cap") => {
                         let _ = sock.write_all(b"{\"ok\":true}\n").await;
+                        let _ = sock.flush().await;
+                        return;
+                    }
+                    // A read verb (`devices`, `addr`): built HERE, from this
+                    // process's stores, the one builder every caller uses
+                    // (`dispatch::read_verbs`). The daemon loop is not involved.
+                    Some("read") => {
+                        let reply = match crate::dispatch::read_verbs::ReadVerb::from_wire(&v) {
+                            None => serde_json::json!({ "ok": false, "error": "not a read verb" }),
+                            Some(verb) => match crate::dispatch::read_verbs::build(&verb).await {
+                                Ok(value) => serde_json::json!({ "ok": true, "value": value }),
+                                Err(e) => serde_json::json!({ "ok": false, "error": crate::exit_codes::human_message(&e) }),
+                            },
+                        };
+                        let _ = sock.write_all(format!("{reply}\n").as_bytes()).await;
                         let _ = sock.flush().await;
                         return;
                     }
@@ -714,6 +762,12 @@ mod stub {
     // `Req` (uninhabited on this platform) now comes from the peer-loop crate;
     // see the re-export at the top of this file. The no-daemon answers each
     // call gives here live in `tunlion_client`'s stub.
+
+    /// No control socket on this platform: no daemon answers, so the caller
+    /// builds the answer itself.
+    pub async fn try_read(_verb: &crate::dispatch::read_verbs::ReadVerb) -> Option<anyhow::Result<Value>> {
+        None
+    }
 
     pub async fn try_revocation_sync() -> Option<Value> {
         client().try_revocation_sync().await

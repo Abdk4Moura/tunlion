@@ -584,7 +584,9 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             // in `devices --json` (`caps`, `address`, `certExpires`).
             let facts = RowFacts {
                 revoked,
-                removed_by_owner: sibling_pub.is_some_and(|p| crate::devices_store::store().device_cert_revoked(&p)),
+                removed_by_owner: cert.as_ref().is_some_and(|c| {
+                    crate::device_names::standing_here(&c.device_pub) == filament_peerloop::access_store::Standing::Removed
+                }),
                 own_access_ended: own_ended_here.map(|own| own.expires),
                 access_ended: ended.as_deref().map(|st| if st == "lapsed" { "lapsed" } else { "expired" }),
                 uncertified: tier == fleet_ui::devices::DeviceTier::NeedsReview,

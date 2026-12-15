@@ -629,13 +629,13 @@ pub fn pick_opts(header: &str, items: &[String], opts: PickOpts<'_>) -> std::io:
                 if stopped() {
                     break;
                 }
-                ready = event::poll(std::time::Duration::from_millis(100))?;
+                ready = crate::keys::poll(std::time::Duration::from_millis(100))?;
             }
             if !ready {
                 break Picked::Cancelled;
             }
         }
-        let Event::Key(k) = event::read()? else { continue };
+        let Event::Key(k) = crate::keys::read()? else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
         }
@@ -710,10 +710,10 @@ pub(crate) fn wait_live<T>(every: std::time::Duration, mut tick: impl FnMut() ->
         let until = std::time::Instant::now() + every;
         loop {
             let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() || !event::poll(left)? {
+            if left.is_zero() || !crate::keys::poll(left)? {
                 break;
             }
-            let Event::Key(k) = event::read()? else { continue };
+            let Event::Key(k) = crate::keys::read()? else { continue };
             if k.kind == KeyEventKind::Release || drawn.elapsed() < TYPEAHEAD_GUARD {
                 continue;
             }
@@ -740,7 +740,7 @@ pub fn run(prompt: &str, mode: Mode, prefill: &str, auto_nameplate: &str) -> std
     }
 
     loop {
-        let ev = event::read()?;
+        let ev = crate::keys::read()?;
         let Event::Key(KeyEvent { code, modifiers, kind, .. }) = ev else { continue };
         // Only react to presses (Windows sends Release/Repeat too).
         if kind == KeyEventKind::Release {
@@ -944,7 +944,7 @@ pub fn run_accept(prompt: &str) -> std::io::Result<Outcome> {
     let draw = |raw: &str| render(prompt, &accept_display(raw), &judge_accept(raw, &is_file));
     draw(&raw);
     let outcome = loop {
-        match event::read()? {
+        match crate::keys::read()? {
             Event::Paste(text) => {
                 for c in text.chars() {
                     accept_insert(&mut raw, c);
@@ -1051,11 +1051,6 @@ pub(crate) fn line_key(buf: &mut String, key: &crossterm::event::KeyEvent) -> Li
             LineKey::Edit
         }
         KeyCode::Enter => LineKey::Submit,
-        // An Enter typed before the prompt switched the terminal to raw mode
-        // was already turned into a line feed by the line discipline (ICRNL),
-        // and raw mode reads that as Ctrl-J. It is the same Enter: typed-ahead
-        // input is honoured, never dropped.
-        KeyCode::Char('j') if ctrl => LineKey::Submit,
         KeyCode::Backspace => {
             buf.pop();
             LineKey::Edit
@@ -1188,11 +1183,11 @@ fn raw_line(prompt: &str, opts: &LineOpts<'_>) -> std::io::Result<LineAnswer> {
             if stop.load(Ordering::Acquire) {
                 break LineAnswer::Cancelled;
             }
-            if !event::poll(std::time::Duration::from_millis(100))? {
+            if !crate::keys::poll(std::time::Duration::from_millis(100))? {
                 continue;
             }
         }
-        match event::read()? {
+        match crate::keys::read()? {
             Event::Paste(text) => text.chars().for_each(|c| line_insert(&mut buf, c)),
             Event::Key(key) if key.kind != KeyEventKind::Release => match line_key(&mut buf, &key) {
                 LineKey::Edit => {}
@@ -1234,8 +1229,6 @@ mod tests {
         assert_eq!(line_key(&mut buf, &key(KeyCode::Char('c'), M::CONTROL)), LineKey::Interrupt);
         assert_eq!(line_key(&mut buf, &key(KeyCode::Char('\u{3}'), M::NONE)), LineKey::Interrupt);
         assert_eq!(line_key(&mut buf, &key(KeyCode::Enter, M::NONE)), LineKey::Submit);
-        // The Enter of a line typed ahead arrives as a line feed.
-        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('j'), M::CONTROL)), LineKey::Submit);
         // Ctrl-D only cancels an empty line.
         assert_eq!(line_key(&mut buf, &key(KeyCode::Char('d'), M::CONTROL)), LineKey::Edit);
         assert_eq!(buf, "path");

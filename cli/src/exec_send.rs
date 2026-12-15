@@ -273,6 +273,12 @@ pub(crate) async fn exec_cmd(server: &str, peer: &str, relay: bool, opts: ExecOp
     // and honest; the count cap keeps a permanently unprovable peer from
     // spinning forever.
     const ATTEMPTS: u32 = 12;
+    // The owner's removal or freeze is read here, from the one membership
+    // answer, before anything is dialled: the removed device would answer "not
+    // granted" about a mesh it no longer belongs to.
+    if let Some(why) = crate::device_names::named_standing_refusal(peer) {
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, format!("'{peer}' refused exec: {why}")));
+    }
     let started = std::time::Instant::now();
     let mut attempt = 0;
     // One signal listener for the whole invocation, retries included: tokio

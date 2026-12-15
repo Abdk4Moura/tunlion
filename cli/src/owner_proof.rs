@@ -2114,7 +2114,7 @@ fn format_last_heard_ago(last_heard: u64, now: u64) -> String {
 /// Only with a person at the prompt, whatever the batch holds: without one (no
 /// terminal or `--yes`) the key on disk would sign for whoever runs the
 /// command, so it needs a passkey assertion or the phrase.
-fn pending_confirm_allows_rank1(items: &[BatchItem], interactive: bool, yes: bool) -> bool {
+pub(crate) fn pending_confirm_allows_rank1(items: &[BatchItem], interactive: bool, yes: bool) -> bool {
     let objects: Vec<Object> = items.iter().map(|i| i.object.clone()).collect();
     interactive && !yes && !resigns_cut_narrowing(&objects)
 }
@@ -2123,7 +2123,7 @@ fn pending_confirm_allows_rank1(items: &[BatchItem], interactive: bool, yes: boo
 /// passkey or primary-device key (rank 2) needs the recovery phrase, so a
 /// batch holding one does not offer Touch ID; without a person at the prompt
 /// (or with `--yes`) nothing is offered either.
-fn pending_confirm_allows_touchid(
+pub(crate) fn pending_confirm_allows_touchid(
     items: &[BatchItem],
     creds: &[CredentialSummary],
     interactive: bool,
@@ -3414,12 +3414,12 @@ fn pending_item_json(it: &BatchItem, queued_by_name: Option<&str>, note: Option<
     })
 }
 
-fn pending_names(items: &[BatchItem]) -> crate::pending_view::Names {
+pub(crate) fn pending_names(items: &[BatchItem]) -> crate::pending_view::Names {
     crate::pending_view::Names::for_objects(items.iter().map(|i| &i.object), crate::access_target::petname_of)
 }
 
 /// [`pending_lines`] with this device's names, clock and time zone.
-fn pending_lines_here(
+pub(crate) fn pending_lines_here(
     items: &[BatchItem],
     queuers: &[Option<String>],
     notes: &[Option<String>],
@@ -3655,66 +3655,8 @@ pub(crate) async fn pending_cmd(
                 );
             }
 
-            let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
             let interactive = interactive_allowed();
-
-            if !yes && !interactive {
-                bail_usage!("confirming pending changes in non-interactive mode requires --yes");
-            }
-
-            if !yes && interactive {
-                ui::say(&format!("Pending changes ({}):", plan.items.len()));
-                for line in pending_lines_here(&plan.items, &plan.queuers, &plan.notes, &self_dev) {
-                    ui::say(&line);
-                }
-                let do_review = if review || plan.needs_review {
-                    // Design section 4 / A11: when any item came from another device,
-                    // Review is the default action; pressing Enter inspects items.
-                    confirm_yes_no("  [Review] Inspect each item before signing? [Y/n]: ", true)?
-                } else {
-                    false
-                };
-                if do_review {
-                    let names = pending_names(&plan.items);
-                    let (now, tz) = (now_utc_secs(), crate::pending_view::local_tz());
-                    for (idx, (it, qname)) in plan.items.iter().zip(&plan.queuers).enumerate() {
-                        ui::say(&format!(
-                            "  [{}/{}] {} ({})",
-                            idx + 1,
-                            plan.items.len(),
-                            crate::pending_view::sentence(&it.object, &names, now, &tz),
-                            queued_from(it, qname.as_deref(), &self_dev),
-                        ));
-                    }
-                    if !confirm_yes_no("  Sign and apply this batch? [y/N]: ", false)? {
-                        bail!("cancelled");
-                    }
-                } else if !confirm_yes_no("  Confirm and apply these changes? [Y/n]: ", true)? {
-                    bail!("cancelled");
-                }
-            }
-
-            let creds_now =
-                collect_credentials(ps.store(), Some(&self_dev), ps.local_state(), now_utc_secs());
-            let touchid_ok =
-                pending_confirm_allows_touchid(&plan.items, &creds_now, interactive, yes);
-            // The person said yes to this batch above, so a key held here
-            // signs it without a second question.
-            type SignFn = fn(&Path, &PersistentAccessStore, Object, &OwnerAuthArgs, bool, bool, &OwnerVerifier) -> Result<OwnerSigned>;
-            let sign: SignFn = if interactive && !yes { sign_with_owner_auth_confirmed } else { sign_with_owner_auth };
-            let (signed, counter_upd) = sign(
-                &config_dir,
-                &ps,
-                plan.batch_object.clone(),
-                &auth,
-                pending_confirm_allows_rank1(&plan.items, interactive, yes) && touchid_ok,
-                touchid_ok,
-                &verifier,
-            )?;
-            ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
-            persist_counter_update(&config_dir, counter_upd)?;
-            save_pending_entries(&config_dir, &[])?;
-            let _ = crate::ctl::try_access_sync().await;
+            let signed = crate::owner_ceremony::confirm_queue(&config_dir, &plan, &auth, &verifier, yes, interactive, self_dev).await?;
             let bhash = hash_id(&signed.hash());
             if json_output {
                 ui::json_out(&json!({

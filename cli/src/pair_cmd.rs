@@ -774,27 +774,8 @@ fn seal_mesh_enrol_grant(
         auth.owner_device = true;
     }
     if sign {
-    let (signed, counter_update) = if already_confirmed {
-        crate::owner_proof::sign_with_owner_auth_confirmed(
-            &config_dir,
-            &ps,
-            enrol.clone(),
-            &auth,
-            true,
-            true,
-            &verifier,
-        )?
-    } else {
-        crate::owner_proof::sign_with_owner_auth(
-            &config_dir,
-            &ps,
-            enrol.clone(),
-            &auth,
-            true,
-            true,
-            &verifier,
-        )?
-    };
+    let (signed, counter_update) =
+        crate::owner_ceremony::sign_blocking(&config_dir, &ps, enrol.clone(), &auth, crate::owner_ceremony::Proof { confirmed: already_confirmed, owner_key: true, touchid: true }, &verifier)?;
     crate::owner_proof::persist_counter_update(&config_dir, counter_update)?;
     ps.insert_signed(&signed)?;
     }
@@ -2811,7 +2792,7 @@ async fn pair_with_purpose(
                                 .unwrap_or_else(|| "this device".to_string());
                             let me = crate::overlay::overlay_pubkey_bytes()?;
                             let object = crate::device_names::enrol_named(dpub, None, &who);
-                            let (added, count, _) = crate::owner_sign::queue(std::slice::from_ref(&object), me)?;
+                            let (added, count, _) = crate::owner_ceremony::Ceremony::queue_only(std::slice::from_ref(&object), me)?;
                             let decline = json!({"type": "enrol-decline", "v": 1});
                             sio.emit("signal", json!({ "to": from, "data": decline.clone() })).await.ok();
                             offer_answer = Some(decline);

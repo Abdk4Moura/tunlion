@@ -90,6 +90,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) mod devices_view;
 mod gating;
+pub(crate) mod read_verbs;
 pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in, silent_names};
 #[cfg(test)]
 pub(crate) use devices_view::devices_json_rows_from;
@@ -898,139 +899,63 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Addr { device, v4 } => {
             let json_output = ui_caps.json || cli.json;
-            if let Some(name) = device {
-                // Show a specific device's info.
-                let all = devices_load();
-                let entry = all.iter().find(|(n, _)| n == &name);
-                // A device is whatever the one resolver knows: a pairing record,
-                // an owner Enrol, a roster entry, a join-key member, this
-                // device. Its overlay address is derived from its key, so no
-                // record is needed to show it.
-                let known = crate::device_names::known_devices();
-                let given = crate::device_names::given_names_here();
-                let key = crate::device_names::key_named(&known, &given, &name);
-                if entry.is_none() && key.is_none() && !device_record_exists(&name) {
-                    bail!("no device named '{name}', see `tunlion devices`");
-                }
-                let shown = key.and_then(|k| given.get(&k).cloned()).unwrap_or_else(|| name.clone());
-                // main's effective_device_caps (it folds in expiry and revocation
-                // rather than reading the raw list) with the fleet-safe channel:
-                // a fleet sibling has no pair secret and therefore no pair
-                // channel, and its overlay address is the thing this command
-                // exists to show, so report that and leave the channel empty
-                // rather than refusing to answer.
-                let caps = effective_device_caps(&name);
-                let channel = entry
-                    .map(|(_, secret)| channel_of(secret))
-                    .unwrap_or_default();
-                // Load lastSeen and overlay addresses from the device store.
-                let (last_seen, stored_v6, stored_v4) = crate::device_names::addr_facts(key, devices_info(&name));
-                let last_seen_str = if last_seen == 0 {
-                    "never".to_string()
-                } else {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let ago = now.saturating_sub(last_seen);
-                    if ago < 60 {
-                        "just now".to_string()
-                    } else if ago < 3600 {
-                        format!("{}m ago", ago / 60)
-                    } else if ago < 86400 {
-                        format!("{}h ago", ago / 3600)
-                    } else {
-                        format!("{}d ago", ago / 86400)
-                    }
-                };
-                let l3_status = crate::l3_state::current().await;
-                if json_output {
-                    crate::outln!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "ok": true,
-                            "verb": "addr",
-                            "name": shown,
-                            "channel": channel,
-                            "caps": caps,
-                            "lastSeen": last_seen,
-                            "lastSeenLabel": last_seen_str,
-                            "overlayV6": stored_v6,
-                            "overlayV4": stored_v4,
-                            "host": crate::l3::device_host(&shown, crate::l3::mesh_name().as_deref()),
-                            "l3": l3_status,
-                        }))?
-                    );
-                } else {
-                    crate::outln!("  {}", ui::paint(ui::Tone::Bold, &shown));
-                    crate::outln!("  channel:  {}", &channel[..12.min(channel.len())]);
-                    // Show overlay addresses if we have them.
-                    if let Some(v6) = &stored_v6 {
-                        let v4_str = stored_v4
-                            .as_ref()
-                            .map(|a| format!(" / {a}"))
-                            .unwrap_or_default();
-                        crate::outln!("  overlay:  {v6}{v4_str}");
-                        crate::outln!("  host:     {}", crate::l3::device_host(&shown, crate::l3::mesh_name().as_deref()));
-                        if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
-                            ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
-                        }
-                        if let Some(p) = crate::proxy_state::current() {
-                            ui::say(&crate::proxy_state::mesh_hint(&p));
-                        }
-                    }
-                    // "granted" (not "caps") makes clear this is the LOCAL GRANT RECORD
-                    // (what THIS machine authorized the peer to do), NOT what the peer offers.
-                    crate::outln!("  granted:  {}", capability_list_summary(&caps));
-                    crate::outln!("  last seen: {last_seen_str}");
-                }
-            } else {
-                // Show this machine's address.
-                let id = overlay::load_identity()?;
-                let my_name = config_get("name").unwrap_or_else(|| l3::hostname());
-                let mesh_name = l3::sanitize_host(&my_name);
-                let l3_status = crate::l3_state::current().await;
-                if json_output {
-                    crate::outln!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "ok": true,
-                            "verb": "addr",
-                            "name": mesh_name,
-                            "overlayV6": id.addr().to_string(),
-                            "overlayV4": id.addr_v4().to_string(),
-                            "host": crate::l3::device_host(&mesh_name, crate::l3::mesh_name().as_deref()),
-                            // LIVE endpoint truth. `state:down` means the
-                            // address above is identity-only: do not dial it.
-                            "l3": l3_status,
-                        }))?
-                    );
-                } else if v4 {
-                    // Keep the bare address for scripts, but never let the
-                    // exit status or stderr imply it is routable.
-                    crate::outln!("{}", id.addr_v4());
+            // The one read path (`read_verbs`), for the text as for the JSON:
+            // the running daemon answers, this process builds only when none
+            // does.
+            let a = read_verbs::answer(&read_verbs::ReadVerb::Addr(device.clone())).await?;
+            if json_output {
+                crate::outln!("{}", serde_json::to_string_pretty(&a)?);
+                return Ok(());
+            }
+            let l3_status = a["l3"].clone();
+            let s = |k: &str| a[k].as_str().map(str::to_string);
+            let shown = s("name").unwrap_or_default();
+            if device.is_some() {
+                let channel = s("channel").unwrap_or_default();
+                let caps: Vec<String> = a["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
+                crate::outln!("  {}", ui::paint(ui::Tone::Bold, &shown));
+                crate::outln!("  channel:  {}", &channel[..12.min(channel.len())]);
+                // Show overlay addresses if we have them.
+                if let Some(v6) = s("overlayV6") {
+                    let v4_str = s("overlayV4").map(|a| format!(" / {a}")).unwrap_or_default();
+                    crate::outln!("  overlay:  {v6}{v4_str}");
+                    crate::outln!("  host:     {}", s("host").unwrap_or_default());
                     if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
-                        // ui::say writes to stderr, so the bare address on stdout
-                        // stays machine-clean while a person still sees why it is
-                        // not routable.
-                        ui::say(&crate::ui::paint(crate::ui::Tone::Warn, &note));
-                    }
-                    for note in crate::l3_state::native_notes(&l3_status) {
-                        ui::say(&crate::ui::paint(crate::ui::Tone::Warn, &note));
-                    }
-                } else {
-                    crate::outln!("  {}", ui::paint(ui::Tone::Bold, &mesh_name));
-                    crate::outln!("  overlay:  {} (v4) / {} (v6)", id.addr_v4(), id.addr());
-                    crate::outln!("  host:     {}", crate::l3::device_host(&mesh_name, crate::l3::mesh_name().as_deref()));
-                    if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
-                        ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
-                    }
-                    for note in crate::l3_state::native_notes(&l3_status) {
                         ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
                     }
                     if let Some(p) = crate::proxy_state::current() {
                         ui::say(&crate::proxy_state::mesh_hint(&p));
                     }
+                }
+                // "granted" (not "caps") makes clear this is the LOCAL GRANT RECORD
+                // (what THIS machine authorized the peer to do), NOT what the peer offers.
+                crate::outln!("  granted:  {}", capability_list_summary(&caps));
+                crate::outln!("  last seen: {}", s("lastSeenLabel").unwrap_or_default());
+            } else if v4 {
+                // Keep the bare address for scripts, but never let the
+                // exit status or stderr imply it is routable.
+                crate::outln!("{}", s("overlayV4").unwrap_or_default());
+                if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
+                    // ui::say writes to stderr, so the bare address on stdout
+                    // stays machine-clean while a person still sees why it is
+                    // not routable.
+                    ui::say(&crate::ui::paint(crate::ui::Tone::Warn, &note));
+                }
+                for note in crate::l3_state::native_notes(&l3_status) {
+                    ui::say(&crate::ui::paint(crate::ui::Tone::Warn, &note));
+                }
+            } else {
+                crate::outln!("  {}", ui::paint(ui::Tone::Bold, &shown));
+                crate::outln!("  overlay:  {} (v4) / {} (v6)", s("overlayV4").unwrap_or_default(), s("overlayV6").unwrap_or_default());
+                crate::outln!("  host:     {}", s("host").unwrap_or_default());
+                if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
+                    ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
+                }
+                for note in crate::l3_state::native_notes(&l3_status) {
+                    ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
+                }
+                if let Some(p) = crate::proxy_state::current() {
+                    ui::say(&crate::proxy_state::mesh_hint(&p));
                 }
             }
             Ok(())
@@ -1687,50 +1612,24 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Devices { action, json } => {
             crate::exit_codes::set_json_mode(json || ui_caps.json, Some("devices"));
             match action {
+                None if json || ui_caps.json => {
+                    // The one read path (`read_verbs`): the running daemon
+                    // answers every caller, and nothing here opens a store
+                    // first; this process builds the rows itself only when no
+                    // daemon answers.
+                    let envelope = read_verbs::answer(&read_verbs::ReadVerb::Devices).await?;
+                    ui::json_out(&envelope);
+                }
                 None => {
                     let all = devices_load();
-                    // Every row below reads the device and access stores
-                    // through this one snapshot (`listing_snapshot`).
                     let listing = crate::listing_snapshot::Listing::new();
-                    // Nothing to list and no identity: the same answer `id`
-                    // gives (exit 9), not an empty list with exit 0 beside a
-                    // `status` that exits nonzero. A keyless device that
-                    // paired by code still lists its devices, with the hint.
                     let nothing_to_list = listing.run(|| {
                         crate::identity_flow::devices_has_nothing_to_list(
                             crate::identity_flow::has_identity_or_membership(),
                             crate::device_view::device_entries(None).len(),
                         )
                     });
-                    if nothing_to_list && (json || ui_caps.json) {
-                        return Err(crate::identity_flow::no_identity(true));
-                    }
-                    if json || ui_caps.json {
-                        // ONE source of truth for "online": the same answering
-                        // links and the same per-row rule the human list uses
-                        // (device_entries). The JSON computed its own set by
-                        // pinging the stored names, and said false for a
-                        // device the human list showed online and a send
-                        // reached. null when no daemon answers: then nothing
-                        // here can know, as the human row omits it (#217).
-                        let arr = devices_json_rows_in(&all, &listing).await;
-                        // The envelope every other --json verb uses
-                        // (docs/agent-output-audit.md section 4): the array
-                        // is `data.devices`, unchanged one level down.
-                        // `schema: 2`; schema 1 was the bare array.
-                        // `data.l3` makes the local endpoint's live state
-                        // explicit, so a script cannot read a stored overlay
-                        // address as a route that exists.
-                        let l3 = crate::l3_state::current().await;
-                        let mut envelope = devices_json_envelope(arr, l3);
-                        // Outstanding invitations: unexpired, not withdrawn,
-                        // claims left. `[]` when there are none, so a script
-                        // can tell "none" from "this version does not say".
-                        envelope["data"]["invitations"] = Value::Array(
-                            crate::armed::outstanding().iter().map(|o| o.to_json()).collect(),
-                        );
-                        ui::json_out(&envelope);
-                    } else {
+                    {
                         // "online" on this screen means what it means in
                         // --json (device_view::presence): the daemon lists
                         // an Up link to the device right now. Seen recently
