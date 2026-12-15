@@ -145,7 +145,9 @@ class NetnsMesh(LocalMesh):
                 for root, _, files in os.walk(d.dir):
                     for n in files:
                         if n.endswith(".log"):
-                            f.write(f"--- {n}\n" + open(os.path.join(root, n), errors="replace").read()[-6000:] + "\n")
+                            text = open(os.path.join(root, n), errors="replace").read()
+                            f.write(f"--- {n}\n" + text[-6000:] + "\n--- names lines\n"
+                                    + "\n".join(x for x in text.splitlines() if "names:" in x)[-4000:] + "\n")
 
     def stop(self):
         self.diagnose()
@@ -161,6 +163,11 @@ class NetnsMesh(LocalMesh):
         self.ns = {}
 
     # -------------------------------------------------------------- the device
+    def env(self, d):
+        e = super().env(d)
+        e["TUNLION_LOG"] = "debug"      # the daemon says which names it does not serve, and why
+        return e
+
     def prefix(self, d):
         # The namespace shares /run with the host: hide the host's system bus, or
         # a daemon here would reach the host's systemd-resolved (whose link

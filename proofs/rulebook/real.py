@@ -525,7 +525,7 @@ class LocalMesh:
             return False
         tok = open(tp).read().strip()
         try:
-            r = subprocess.run(["curl", "-sS", "-m", "8", "-x", f"socks5h://tunlion:{tok}@{addr}",
+            r = subprocess.run(self.prefix(da) + ["curl", "-sS", "-m", "8", "-x", f"socks5h://tunlion:{tok}@{addr}",
                                 f"http://{target}:{db.port}/"], capture_output=True, text=True, timeout=15)
             return r.stdout.strip() == b
         except Exception:
