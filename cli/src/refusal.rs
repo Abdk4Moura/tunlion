@@ -363,6 +363,15 @@ pub(crate) fn remedy_for(
             ),
             None,
         ),
+        Code::StaleCert => (
+            format!(
+                "'{peer}' rejected this device's certificate because it is not signed by the current owner authority.\n  \
+                 To re-enrol this device (keeping its key):\n    \
+                 1. On '{peer}': tunlion add {me_w}\n    \
+                 2. Here: tunlion join <code>"
+            ),
+            None,
+        ),
         // Nothing granted anywhere lifts a lockdown, and no request reaches a
         // card: only someone at that device turns it off. Files still work.
         Code::Lockdown => (lockdown_text(peer), None),
@@ -562,7 +571,7 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 11] = [
+    const ALL: [Code; 12] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -574,6 +583,7 @@ mod tests {
         Code::Expired,
         Code::MembershipEnded,
         Code::Lockdown,
+        Code::StaleCert,
     ];
 
     /// An ended membership (a key member that left, expired or lapsed; an

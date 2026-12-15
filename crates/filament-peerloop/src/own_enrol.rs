@@ -819,23 +819,23 @@ mod tests {
     fn only_a_signed_own_device_invitation_names_an_inviter() {
         let dir = TempDir::new("uk");
         let other_dir = TempDir::new("uk2");
-        let owner = filament_id::UserKey::generate(&crate::recv::store::DeviceStore::open(dir.path()).keystore()).unwrap();
-        let other = filament_id::UserKey::generate(&crate::recv::store::DeviceStore::open(other_dir.path()).keystore()).unwrap();
-        let mint = |signer: &filament_id::UserKey| {
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
+        let other = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[2u8; 32]).unwrap();
+        let mint = |signer: &ring::signature::Ed25519KeyPair| {
             filament_cap::ephemeral::Invitation::mint(
-                signer.keypair(), [9u8; 32], vec!["transfer".into()], NOW + 3600, 600,
+                signer, [9u8; 32], vec!["transfer".into()], NOW + 3600, 600,
                 filament_cap::ephemeral::Reuse::Once, false, "alpha".into(), Vec::new(),
             )
             .unwrap()
         };
         let owner_dev = [2u8; 32];
         let ack = json!({
-            "owner_cert": filament_id::DeviceCert::certify(&owner, owner_dev, NOW, 3600).unwrap().to_json(),
-            "device_cert": filament_id::DeviceCert::certify(&owner, [1u8; 32], NOW, 3600).unwrap().to_json(),
+            "owner_cert": filament_id::DeviceCert::certify_with(&owner, owner_dev, NOW, 3600).unwrap().to_json(),
+            "device_cert": filament_id::DeviceCert::certify_with(&owner, [1u8; 32], NOW, 3600).unwrap().to_json(),
         });
         let own = mint(&owner);
-        assert_eq!(inviter_of_join(&own, &ack), Some(Inviter { device: owner_dev, fleet_user: owner.public_key_bytes() }));
-        let person = mint(&owner).for_person(owner.keypair()).unwrap();
+        assert_eq!(inviter_of_join(&own, &ack), Some(Inviter { device: owner_dev, fleet_user: owner.public_key().as_ref().try_into().unwrap() }));
+        let person = mint(&owner).for_person(&owner).unwrap();
         assert!(!person.own_device());
         assert_eq!(inviter_of_join(&person, &ack), None, "a person's invitation names no inviter");
         assert_eq!(inviter_of_join(&mint(&other), &ack), None, "an invitation another key signed names none");

@@ -71,7 +71,7 @@ mod expose;
 mod holepunch;
 // Multi-device user identity lives in the standalone `filament-id` crate; alias
 // it as `identity` so every `crate::identity::…` / `identity::…` call site keeps
-// resolving unchanged. Key persistence is injected via `platform::PlatformKeyStore`.
+// resolving unchanged.
 pub(crate) use filament_id as identity;
 mod interact;
 mod l2;
@@ -1021,10 +1021,6 @@ fn enrollment_refusal(prior: &Value) -> Option<String> {
 
 
 
-
-fn load_owner_key() -> Option<crate::identity::UserKey> {
-    crate::identity::UserKey::load(&crate::platform::PlatformKeyStore).ok().flatten()
-}
 
 fn local_device_cert_path() -> PathBuf {
     crate::platform::Paths::config_path("identity/device-cert.json")

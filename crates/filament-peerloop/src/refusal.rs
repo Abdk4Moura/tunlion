@@ -57,6 +57,11 @@ pub const CEILING_REASON: &str = "this capability is outside the device's invita
 /// with [`EXPIRED_PREFIX`], which is what an initiator recognises.
 pub const EXPIRED_PREFIX: &str = "access expired";
 
+/// Canonical words for [`Code::StaleCert`]: peer presented a cert not signed
+/// by the current registry owner authority.
+pub const LEGACY_CERT_REASON: &str =
+    "certificate not signed by the current owner authority: re-enrol this device";
+
 /// Canonical words for [`Code::MembershipEnded`], first in its reason.
 pub const MEMBERSHIP_ENDED_REASON: &str =
     "membership ended: the membership, enrolment or introduction this access rested on has ended";
@@ -157,6 +162,9 @@ pub enum Code {
     /// The acceptor is in lockdown: it refuses everything but files, whatever
     /// this device holds. Only someone at that device turns it off.
     Lockdown,
+    /// The peer presented a certificate not signed by this device's current
+    /// registry owner authority (stale/legacy cert); re-enrol it.
+    StaleCert,
 }
 
 /// What the acceptor knows about the invitation that ended, so the initiator
@@ -260,6 +268,7 @@ impl Code {
             Code::Expired => "expired",
             Code::MembershipEnded => "membership-ended",
             Code::Lockdown => "lockdown",
+            Code::StaleCert => "stale-cert",
         }
     }
 
@@ -276,6 +285,7 @@ impl Code {
             "expired" => Code::Expired,
             "membership-ended" => Code::MembershipEnded,
             "lockdown" => Code::Lockdown,
+            "stale-cert" => Code::StaleCert,
             _ => return None,
         })
     }
@@ -403,6 +413,7 @@ impl Refusal {
             ),
             Code::MembershipEnded => MEMBERSHIP_ENDED_REASON.to_string(),
             Code::Lockdown => crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown).text("access"),
+            Code::StaleCert => LEGACY_CERT_REASON.to_string(),
         };
         Refusal {
             code,
@@ -582,6 +593,9 @@ pub fn code_from_reason(reason: &str) -> Option<Code> {
     if r == UNRECOGNIZED_REASON {
         return Some(Code::Unrecognized);
     }
+    if r.contains("certificate not signed by the current owner authority") {
+        return Some(Code::StaleCert);
+    }
     if r.starts_with("shell not granted to")
         || r.starts_with("shell capability not granted")
         || r.starts_with("not authorized: device lacks shell grant")
@@ -618,7 +632,7 @@ pub fn from_frame(v: &Value, reason_key: &str) -> (Option<Code>, Option<String>)
 mod tests {
     use super::*;
 
-    const ALL: [Code; 11] = [
+    const ALL: [Code; 12] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -630,6 +644,7 @@ mod tests {
         Code::Expired,
         Code::MembershipEnded,
         Code::Lockdown,
+        Code::StaleCert,
     ];
 
     #[test]

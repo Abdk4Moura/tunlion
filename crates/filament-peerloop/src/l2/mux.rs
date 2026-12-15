@@ -252,6 +252,10 @@ pub struct Mux {
     /// repeated frame is answered once and a flood is capped
     /// (`MAX_REVOKED_ACKS`).
     acked_nonces: std::sync::Mutex<Vec<String>>,
+    /// Stream ids this mux already closed via `drop_stream` / `drop_stream_if`
+    /// / `shutdown_all`. Late in-flight frames arriving for a closed sid are
+    /// dropped quietly instead of logging `frame for unknown sid`.
+    closed_sids: std::sync::Mutex<std::collections::HashSet<u32>>,
 }
 
 impl Mux {
@@ -290,6 +294,7 @@ impl Mux {
             exec_credit: Mutex::new(HashMap::new()),
             revoked: std::sync::Mutex::new(None),
             acked_nonces: std::sync::Mutex::new(Vec::new()),
+            closed_sids: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -466,6 +471,9 @@ impl Mux {
         // lose registrations that belong to the new generation.
         let mut streams = self.streams.lock().await;
         let removed = streams.remove(&sid);
+        if removed.is_some() {
+            self.closed_sids.lock().unwrap().insert(sid);
+        }
         if removed.as_ref().is_some_and(|s| s.owner.is_some()) {
             self.note_pty_sid(sid);
         }
@@ -542,6 +550,7 @@ impl Mux {
             _ => None,
         };
         let Some(s) = removed else { return };
+        self.closed_sids.lock().unwrap().insert(sid);
         if s.owner.is_some() {
             self.note_pty_sid(sid);
         }
@@ -577,6 +586,9 @@ impl Mux {
     pub async fn drop_pty(&self, sid: u32) {
         let mut streams = self.streams.lock().await;
         let removed = streams.remove(&sid);
+        if removed.is_some() {
+            self.closed_sids.lock().unwrap().insert(sid);
+        }
         if removed.as_ref().is_some_and(|s| s.owner.is_some()) {
             self.note_pty_sid(sid);
         }
@@ -597,7 +609,10 @@ impl Mux {
         let tx = match self.streams.lock().await.get(&sid) {
             Some(s) => s.tx.clone(),
             None => {
-                // A frame for a sid this mux no longer holds: the session was torn down before
+                if self.closed_sids.lock().unwrap().contains(&sid) {
+                    return;
+                }
+                // A frame for a sid this mux never opened: the session was torn down before
                 // it arrived, so a close can be DELIVERED and still unactionable. To the caller
                 // whose stream this was that is indistinguishable from never-delivered, and it
                 // used to be silent. Behaviour is unchanged (the frame is dropped); what changes
@@ -865,6 +880,12 @@ impl Mux {
         // bounded by the streams drained here and sids are not reused. Nor
         // `revoked`, for the same reason: it is why the link is dying.
         let mut map = self.streams.lock().await;
+        {
+            let mut closed = self.closed_sids.lock().unwrap();
+            for &sid in map.keys() {
+                closed.insert(sid);
+            }
+        }
         for (_, s) in map.drain() {
             if let Some(h) = s.read_pump {
                 h.abort();
@@ -2896,5 +2917,19 @@ mod tests {
             "serve_stream deadlocked on an idle client after transport death"
         );
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn closed_sid_drops_late_frames_quietly() {
+        let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+        let sid = mux.alloc_sid();
+        assert_eq!(sid, L2_SID_BASE);
+        let _rx = mux.register_stream(sid).await.expect("registered");
+        mux.drop_stream(sid).await;
+        assert!(
+            mux.closed_sids.lock().unwrap().contains(&sid),
+            "closed sid must be tracked so late frames do not log unknown-sid"
+        );
+        mux.on_frame(sid, Bytes::from_static(&[0u8; 12])).await;
     }
 }

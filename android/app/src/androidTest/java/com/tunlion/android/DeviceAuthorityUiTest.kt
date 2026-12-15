@@ -470,7 +470,7 @@ private abstract class FakeCore : TunlionCore {
     override fun discardIdentity() = Unit
     override suspend fun start(): CoreResult = unsupported()
     override suspend fun stop(): CoreResult = unsupported()
-    override suspend fun joinCode(code: String, remember: Boolean): CoreResult = unsupported()
+    override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = unsupported()
     override suspend fun receiveCode(code: String): CoreResult = unsupported()
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = unsupported()
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome = unsupported()

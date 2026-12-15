@@ -53,18 +53,13 @@ pub(crate) fn tour_cmd() -> Result<()> {
         )),
     }
     let n = devices_load().len();
-    let identity = identity::UserKey::load(&crate::platform::PlatformKeyStore)?;
+    let owner_fp = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir())
+        .map(|p| hex::encode(&p[..4]));
     ui::say(&format!("  {n} device{}", if n == 1 { "" } else { "s" }));
-    // U1: this screen READS the identity, it does not mint one. Bare `tunlion`
-    // is the command people run to see what tunlion is, and it must not write
-    // a private key as a side effect of being looked at, nor fail on the two
-    // devices that cannot mint (joined, opt-out set). What U1 changes here is
-    // the verdict: a missing identity stopped being a warning, because `init`
-    // stopped being a precondition and the next verb creates the key itself.
-    match identity {
-        Some(key) => ui::say(&format!(
+    match owner_fp {
+        Some(fp) => ui::say(&format!(
             "  identity {}",
-            ui::paint_when(color, ui::Tone::Bold, &key.fingerprint())
+            ui::paint_when(color, ui::Tone::Bold, &fp)
         )),
         None if local_device_cert().is_some() => ui::say(&format!(
             "  identity {}",
@@ -109,9 +104,9 @@ pub(crate) fn tour_cmd() -> Result<()> {
 /// key), "joined-device" (`id --json`'s spelling) or null. `identity` used to be
 /// a fingerprint on one device and the string "joined" on another.
 pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> (Value, Value) {
-    match identity::UserKey::load(&crate::platform::PlatformKeyStore) {
-        Ok(Some(key)) => (json!(key.fingerprint()), json!("owner")),
-        _ => match local_device_cert() {
+    match tunlion_core::owner_key::owner_pub(&crate::settings::config_dir()) {
+        Some(pub_bytes) => (json!(owner_fingerprint(&pub_bytes)), json!("owner")),
+        None => match local_device_cert() {
             Some(cert) => (json!(owner_fingerprint(&cert.user_pub)), json!("joined-device")),
             // Joined with a join key: no owner key, no certificate. The
             // device belongs to a mesh, not to an owner fingerprint it holds.
@@ -184,7 +179,7 @@ pub(crate) fn id_key_member_view(m: Option<&(SelfMembership, String)>, name: &st
     ))
 }
 
-/// The fingerprint of an owner public key, as `UserKey::fingerprint` renders
+/// The fingerprint of an owner public key, as `owner_fingerprint` renders
 /// it. Pure.
 pub(crate) fn owner_fingerprint(user_pub: &[u8; 32]) -> String {
     hex::encode(user_pub).chars().take(8).collect()
@@ -1265,7 +1260,7 @@ fn request_reply_missing(id: u64, verb: &str) -> anyhow::Error {
 /// ephemeral peer holds a certificate for one session and never receives
 /// `fleet_rv`, so it cannot take part in the fleet's standing presence.
 pub(crate) fn mesh_enrolment(
-    owner_key: &identity::UserKey,
+    owner_key: &ring::signature::Ed25519KeyPair,
     device_pub: [u8; 32],
     caps: &[String],
     expires: u64,

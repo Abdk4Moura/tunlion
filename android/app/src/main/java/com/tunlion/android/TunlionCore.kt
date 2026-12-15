@@ -12,7 +12,15 @@ interface TunlionCore {
     fun discardIdentity()
     suspend fun start(): CoreResult
     suspend fun stop(): CoreResult
-    suspend fun joinCode(code: String, remember: Boolean): CoreResult
+    /**
+     * Redeem a spoken or linked pairing code through the core: rendezvous,
+     * pairing proof, then commit. [name] is the name this phone proposes
+     * for itself where the ceremony asks; [joinAs] is the person's choice
+     * at join time (null where the credential decides).
+     */
+    suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome =
+        CoreJoinOutcome.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED,
+            "Joining with a code is not available in this build yet. Nothing was joined."))
     suspend fun receiveCode(code: String): CoreResult
     /** Ask the shared core to read an invitation. Kotlin never parses or validates the bytes. */
     suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult
@@ -488,7 +496,7 @@ data class CoreJoinApproval(val number: Int, val deviceShort: String, val expire
     val state: CoreApprovalState, val line: String)
 
 sealed interface CoreJoinOutcome {
-    data class Joined(val ownerConsent: String?, val devicePub: String) : CoreJoinOutcome
+    data class Joined(val ownerConsent: String?, val devicePub: String, val owned: Boolean = true) : CoreJoinOutcome
     /** Joined as a temporary member, asking to be one of the owner's devices: waiting on the owner. */
     data class AwaitingApproval(val devicePub: String, val approval: CoreJoinApproval) : CoreJoinOutcome
     data class Failed(val failure: CoreResult.Failure) : CoreJoinOutcome

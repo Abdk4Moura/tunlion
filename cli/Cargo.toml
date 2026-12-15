@@ -65,7 +65,7 @@ fleet = ["filament-peerloop/fleet"]
 # filament-transport, and a bare `test-hooks = []` here enables nothing over
 # there: a feature is per-crate, so the freeze/unblock/flaky hooks the P1 and P5
 # gates inject with were compiled out even when the gates asked for them.
-test-hooks = ["filament-transport/test-hooks", "filament-peerloop/test-hooks"]
+test-hooks = ["filament-transport/test-hooks", "filament-peerloop/test-hooks", "tunlion-core/test-hooks"]
 # Dev-debug logging (TRACE / STALL / worker-ports internals). Stripped from
 # default release builds so no debug strings reach the shipped binary.
 debug-logs = ["filament-transport/debug-logs", "filament-peerloop/debug-logs"]
@@ -113,8 +113,8 @@ filament-pair = { path = "../crates/filament-pair", version = "0.1.3" }
 # Standalone atomic owner-only secret-file writer (chmod 0600 / icacls DACL),
 # re-exported as `crate::platform::SecretFile`.
 secret-write = { path = "../crates/secret-write", version = "0.1.4" }
-# Multi-device user identity (user key over device certs, no CA). Aliased as
-# `crate::identity`; key persistence is injected via `platform::PlatformKeyStore`.
+# Multi-device user identity (device certs and possession proofs). Aliased as
+# `crate::identity`; owner authority comes from the access registry.
 filament-id = { path = "../crates/filament-id", version = "0.1.3" }
 # Capability primitives + pure authorization evaluation. `crate::capability` and
 # `crate::ephemeral` re-export it; the host-bound orchestration (store I/O, mode
@@ -138,6 +138,9 @@ filament-fleet = { package = "tunlion-fleet", path = "../crates/filament-fleet",
 # reduced profile that actually ships (Android, `mesh,mount-server`) already
 # had all of these on, so this changes no shipped build.
 filament-peerloop = { package = "tunlion-peerloop", path = "../crates/filament-peerloop", version = "0.2.0", default-features = false, features = ["dispatch", "mesh", "l3", "fleet", "mount-server"] }
+# The one core redeem ceremony (signaling claim -> PAKE -> commit), shared
+# with the Android app: a plain `join <code>` is a thin caller over it.
+tunlion-core = { path = "../crates/tunlion-core", version = "0.1.0", default-features = false, features = ["fleet"] }
 filament-transport = { package = "tunlion-transport", path = "../crates/filament-transport", version = "0.2.0" }
 tunlion-lan = { path = "../crates/tunlion-lan", version = "0.1.0" }
 tunlion-access = { path = "../crates/tunlion-access", version = "0.1.0" }

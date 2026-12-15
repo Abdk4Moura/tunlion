@@ -42,7 +42,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
 
     // Keep the preview's existing identity directory. Never migrate or replace keys.
     private val root = File(context.filesDir, "tunlion")
-    private val config = if (File(root, "identity.ed25519").exists() || File(root, "identity/device-cert.json").exists()) root else File(root, "state")
+    private val config = if (File(root, "access").exists() || File(root, "identity/device-cert.json").exists()) root else File(root, "state")
     private val inbox = File(config, "inbox").apply { mkdirs() }
     private val session by lazy { CoreSession.open(config.absolutePath).also { it.setOwnerSigner(ChipSigner()) } }
     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -95,7 +95,9 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             enrollmentSupported = enrollment.state == NativeEnrollmentSupport.SUPPORTED,
             enrollmentReason = enrollment.reason,
             // CoreSession has no spoken-code enrollment surface.
-            codeEnrollmentSupported = false,
+            // Code redemption is linked in this build (Core::redeem_join_code);
+            // the typed failure, when there is one, says so on screen.
+            codeEnrollmentSupported = true,
             transfers = history.records().takeLast(20).reversed().map {
                 CoreTransfer(it.optString("file"), it.optString("direction") == "in", it.optBoolean("ok"), history.saved(it))
             })
@@ -164,9 +166,51 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     internal fun stopReceiver() = session.stop()
     internal fun receiverState() = session.status().engine
 
-    override suspend fun joinCode(code: String, remember: Boolean) = enrollmentUnavailable()
-    private fun enrollmentUnavailable() = CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED,
-        "Joining with a code is not available in this build. Nothing was joined.")
+    /**
+     * Redeem a spoken or linked code through the core: start the ceremony,
+     * then poll `wait_redeem` to its terminal state (the core owns the
+     * rendezvous, PAKE proof and commit; see Core::redeem_join_code).
+     * Joining IS setup: a phone with no identity yet gets its device key
+     * created by the core as the join's first step, so nothing here ever
+     * sends the person away to set up and come back. The name the person
+     * chose for this phone rides along as the proposed name the inviter
+     * files this device under.
+     */
+    override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = withContext(Dispatchers.IO) {
+        val id = try {
+            session.redeemJoinCode(code, if (joinAs == JoinAs.OWN_DEVICE) NativeJoinAs.MINE else NativeJoinAs.TEMPORARY, null, name.trim().takeIf { it.isNotEmpty() })
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: CoreException) {
+            return@withContext CoreJoinOutcome.Failed(coreFailure(error))
+        }
+        try {
+            while (true) {
+                val status = session.waitRedeem(id, 5uL)
+                when (status.state) {
+                    uniffi.tunlion_core.RedeemState.COMMITTED ->
+                        return@withContext CoreJoinOutcome.Joined(
+                            ownerConsent = null,
+                            devicePub = status.result?.devicePub.orEmpty(),
+                            owned = !status.result?.ownerName.isNullOrEmpty(),
+                        )
+                    uniffi.tunlion_core.RedeemState.FAILED -> {
+                        val text = status.failure ?: "Joining with the code did not finish. Nothing was joined."
+                        return@withContext CoreJoinOutcome.Failed(CoreResult.Failure(mapFailureKind(status.failureKind), text))
+                    }
+                    uniffi.tunlion_core.RedeemState.ENDED ->
+                        return@withContext CoreJoinOutcome.Failed(CoreResult.Failure(
+                            CoreErrorKind.CANCELLED, "Joining was stopped. Nothing was joined."))
+                    else -> { /* Connecting/Proving: keep polling. */ }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            try { session.endRedeem(id) } catch (_: Exception) { }
+            throw cancelled
+        } catch (error: CoreException) {
+            return@withContext CoreJoinOutcome.Failed(coreFailure(error))
+        }
+        @Suppress("UNREACHABLE_CODE") throw IllegalStateException("redeem poll exited without a terminal state")
+    }
 
     /** The core parses, verifies and judges expiry. This only projects its record. */
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = withContext(Dispatchers.IO) {
@@ -468,6 +512,19 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         try { session.ownerFreezeDevice(deviceKey) }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (error: CoreException) { coreFailure(error).message }
+    }
+
+    private fun mapFailureKind(kind: uniffi.tunlion_core.CoreErrorKind?): CoreErrorKind = when (kind) {
+        uniffi.tunlion_core.CoreErrorKind.USAGE -> CoreErrorKind.INVALID_INPUT
+        uniffi.tunlion_core.CoreErrorKind.UNREACHABLE -> CoreErrorKind.UNREACHABLE
+        uniffi.tunlion_core.CoreErrorKind.REFUSED -> CoreErrorKind.DENIED
+        uniffi.tunlion_core.CoreErrorKind.PARTIAL -> CoreErrorKind.PARTIAL
+        uniffi.tunlion_core.CoreErrorKind.CANCELLED -> CoreErrorKind.CANCELLED
+        uniffi.tunlion_core.CoreErrorKind.IO -> CoreErrorKind.LOCAL_RESOURCE
+        uniffi.tunlion_core.CoreErrorKind.IDENTITY -> CoreErrorKind.NO_IDENTITY
+        uniffi.tunlion_core.CoreErrorKind.CONFIG,
+        uniffi.tunlion_core.CoreErrorKind.INTERNAL,
+        null -> CoreErrorKind.INTERNAL
     }
 
     private fun coreFailure(error: CoreException): CoreResult.Failure {

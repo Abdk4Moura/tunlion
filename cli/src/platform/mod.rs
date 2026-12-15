@@ -529,7 +529,6 @@ pub(super) fn repair_sensitive_permissions_in(dir: &Path) -> std::io::Result<usi
         "devices.json",
         "device.id",
         "peerconf",
-        "identity.ed25519",
         "overlay.ed25519",
         "diag.jsonl",
     ] {
@@ -765,23 +764,6 @@ pub async fn termination_signal() -> i32 {
 pub use secret_write::SecretFile;
 
 /// Host key-persistence adapter for the standalone `filament-id` crate: it
-/// forwards to `secret-write` (owner-only atomic write) and `Paths` (config
-/// dir) so identity has no dependency on this platform module. Passed to
-/// `identity::UserKey::generate` / `::load` at the CLI's call sites.
-pub struct PlatformKeyStore;
-
-impl filament_id::KeyStore for PlatformKeyStore {
-    fn write_secret(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
-        SecretFile::write(path, data)
-    }
-    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        std::fs::read(path)
-    }
-    fn config_path(&self, relative: &str) -> PathBuf {
-        Paths::config_path(relative)
-    }
-}
-
 // ------------------------------------------------------- mount prerequisite --
 
 /// Whether this machine can present a local mount at all, checked before any

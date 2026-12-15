@@ -25,7 +25,7 @@ class NativeAdapterAcceptanceTest {
         val expectedName = args.getString("filename", "android-core-payload.bin")
         val context = instrumentation.targetContext
         val root = File(context.filesDir, "tunlion/state").apply { mkdirs() }
-        check(!File(root, "identity.ed25519").exists()) { "Run on a fresh test install; never replace an identity" }
+        check(!File(root, "access").exists()) { "Run on a fresh test install; never replace an identity" }
         File(root, "config").writeText("server ${args.getString("server", "http://10.0.2.2:8188")}\nname android-adapter-proof\n")
         val core = NativeTunlionCore.get(context)
         val scenario = ActivityScenario.launch(MainActivity::class.java)

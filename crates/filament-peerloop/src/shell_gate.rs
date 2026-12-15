@@ -19,6 +19,9 @@ pub struct ShellGate {
     /// The device key the link authenticated.
     pub device_pub: Option<[u8; 32]>,
     pub verdict: Verdict,
+    /// True when the peer presented a non-self certificate whose `user_pub`
+    /// does not match this device's current registry owner authority.
+    pub stale_cert: bool,
 }
 
 impl ShellGate {
@@ -28,6 +31,15 @@ impl ShellGate {
 
     /// The refusal the initiator is sent.
     pub fn refusal(&self) -> Refusal {
+        if !self.verdict.allowed
+            && self.stale_cert
+            && matches!(
+                self.verdict.reason,
+                Reason::NoChain | Reason::FailClosed | Reason::NoGrant
+            )
+        {
+            return Refusal::new(crate::refusal::Code::StaleCert, self.device.clone());
+        }
         Refusal::from_verdict(self.verdict, "shell", self.device.clone())
     }
 }
@@ -37,13 +49,28 @@ pub fn shell_gate(conn: &Conn, pid: &str) -> ShellGate {
     let link = conn.link(pid);
     let device = link.and_then(|l| l.verified_name.clone());
     let device_pub = conn.authenticated_device_key(pid);
+    let stale_cert = link
+        .and_then(|l| {
+            let peer_user = l.identity_user_pub?;
+            if l.identity_device_pub == Some(peer_user) {
+                return None;
+            }
+            let own_user = conn.host.owner_pub().or_else(|| {
+                let dir = conn.host.config_dir();
+                (!dir.as_os_str().is_empty())
+                    .then(|| crate::recv::store::DeviceStore::open(&dir).owner_pub_from_registry())
+                    .flatten()
+            })?;
+            Some(peer_user != own_user)
+        })
+        .unwrap_or(false);
     let verdict = access_gate::decide_for(
         conn.host.as_ref(),
         conn.access_cache(),
         device_pub,
         &access_gate::use_ask(Verb::Shell),
     );
-    ShellGate { device, device_pub, verdict }
+    ShellGate { device, device_pub, verdict, stale_cert }
 }
 
 /// The authenticated scope of one terminal: the device key its link

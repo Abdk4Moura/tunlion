@@ -105,6 +105,21 @@ class JoinEntryTest {
         assertEquals(Paste.Refuse(JoinStrings.CLIP_NOT_CODE), JoinEntry.paste("x".repeat(200)))
     }
 
+    @Test fun aJoinLinkFeedsTheSameCodePathAsTypedWords() {
+        // The QR ruling: https://tunlion.net/j#<code>, code in the fragment.
+        val link = "https://tunlion.net/j#brave-otter-3141"
+        assertEquals("brave-otter-3141", JoinEntry.linkCode(link))
+        assertEquals(Input.PairingCode("brave-otter-3141"), JoinEntry.classify(link))
+        assertEquals(Paste.Fill("brave-otter-3141"), JoinEntry.paste(link))
+        assertEquals("brave-otter-3141", JoinEntry.linkCode("  $link\n"))
+        // Anything else is not a join link.
+        assertEquals(null, JoinEntry.linkCode("http://tunlion.net/j#brave-otter-3141"))
+        assertEquals(null, JoinEntry.linkCode("https://example.com/j#brave-otter-3141"))
+        assertEquals(null, JoinEntry.linkCode("https://tunlion.net/j"))
+        assertEquals(null, JoinEntry.linkCode("https://tunlion.net/j#"))
+        assertEquals(null, JoinEntry.linkCode("brave-otter-3141"))
+    }
+
     @Test fun piecesDrawWordsAndTheNumber() {
         assertEquals(listOf(JoinEntry.Piece("brave", false), JoinEntry.Piece("otter", false), JoinEntry.Piece("31", true)),
             JoinEntry.pieces("brave-otter-31"))

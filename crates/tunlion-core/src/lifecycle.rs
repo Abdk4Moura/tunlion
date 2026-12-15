@@ -331,15 +331,13 @@ fn key_block_named(store: &DeviceStore, name: &str) -> Result<bool, CoreError> {
 mod tests {
     use super::*;
     use crate::{AccessState, EnrollmentKind};
-    use filament_id::UserKey;
     use serde_json::{json, Value};
     use std::path::Path;
 
-    fn enrolled(root: &Path) -> (Core, UserKey) {
+    fn enrolled(root: &Path) -> (Core, ring::signature::Ed25519KeyPair) {
         let core = Core::open(root).unwrap();
-        let store = DeviceStore::open(root);
-        store.ensure_identity_on_mutation().unwrap();
-        let owner = UserKey::load(&store.keystore()).unwrap().unwrap();
+        crate::owner_key::bootstrap_registry(root).unwrap();
+        let owner = crate::owner_key::load_owner_device_signer(root).unwrap();
         (core, owner)
     }
 
@@ -365,7 +363,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (core, owner) = enrolled(root.path());
         let now = now_secs();
-        let cert = DeviceCert::certify(&owner, [0x11; 32], now, 10_000).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [0x11; 32], now, 10_000).unwrap();
         write_record(
             root.path(),
             json!({"name":"beta", "secret":"s".repeat(64), "deviceCert": cert.to_json()}),
@@ -391,7 +389,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (core, owner) = enrolled(root.path());
         let now = now_secs();
-        let cert = DeviceCert::certify(&owner, [0x12; 32], now, 10_000).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [0x12; 32], now, 10_000).unwrap();
         write_record(
             root.path(),
             json!({"name":"beta", "secret":"s".repeat(64), "deviceCert": cert.to_json()}),
@@ -412,7 +410,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (core, owner) = enrolled(root.path());
         let now = now_secs();
-        let cert = DeviceCert::certify(&owner, [0x13; 32], now, 10_000).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [0x13; 32], now, 10_000).unwrap();
         write_record(
             root.path(),
             json!({"name":"beta", "secret":"s".repeat(64), "deviceCert": cert.to_json()}),
@@ -452,7 +450,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (core, owner) = enrolled(root.path());
         let now = now_secs();
-        let cert = DeviceCert::certify(&owner, [0x23; 32], now, 10_000).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [0x23; 32], now, 10_000).unwrap();
         write_record(
             root.path(),
             json!({

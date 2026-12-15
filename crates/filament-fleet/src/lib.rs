@@ -146,19 +146,22 @@ mod tests {
     /// another device, and an expired one are not.
     #[test]
     fn another_owner_is_only_a_verified_certificate() {
-        let me = filament_id::UserKey::from_seed(&[1; 32]).unwrap();
-        let other = filament_id::UserKey::from_seed(&[2; 32]).unwrap();
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let me = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
+        let other = Ed25519KeyPair::from_seed_unchecked(&[2; 32]).unwrap();
+        let me_pub: [u8; 32] = me.public_key().as_ref().try_into().unwrap();
+        let other_pub: [u8; 32] = other.public_key().as_ref().try_into().unwrap();
         let dev = [7u8; 32];
-        let genuine = DeviceCert::certify(&other, dev, 1_000, 10_000).unwrap();
-        assert!(other_owner_cert(&genuine, dev, &me.public_key_bytes(), 2_000).is_ok());
+        let genuine = DeviceCert::certify_with(&other, dev, 1_000, 10_000).unwrap();
+        assert!(other_owner_cert(&genuine, dev, &me_pub, 2_000).is_ok());
         // A removed sibling's real cert (this owner's), its owner rewritten.
-        let mut forged = DeviceCert::certify(&me, dev, 1_000, 10_000).unwrap();
-        forged.user_pub = other.public_key_bytes();
-        assert!(other_owner_cert(&forged, dev, &me.public_key_bytes(), 2_000).is_err(), "a forged owner");
-        let mine = DeviceCert::certify(&me, dev, 1_000, 10_000).unwrap();
-        assert!(other_owner_cert(&mine, dev, &me.public_key_bytes(), 2_000).is_err(), "this owner's own");
-        assert!(other_owner_cert(&genuine, [8; 32], &me.public_key_bytes(), 2_000).is_err(), "another device's cert");
-        assert!(other_owner_cert(&genuine, dev, &me.public_key_bytes(), 20_000).is_err(), "expired");
+        let mut forged = DeviceCert::certify_with(&me, dev, 1_000, 10_000).unwrap();
+        forged.user_pub = other_pub;
+        assert!(other_owner_cert(&forged, dev, &me_pub, 2_000).is_err(), "a forged owner");
+        let mine = DeviceCert::certify_with(&me, dev, 1_000, 10_000).unwrap();
+        assert!(other_owner_cert(&mine, dev, &me_pub, 2_000).is_err(), "this owner's own");
+        assert!(other_owner_cert(&genuine, [8; 32], &me_pub, 2_000).is_err(), "another device's cert");
+        assert!(other_owner_cert(&genuine, dev, &me_pub, 20_000).is_err(), "expired");
     }
 
     #[test]

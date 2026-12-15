@@ -52,7 +52,7 @@ pub enum PhraseProblem {
 
 /// The full check of normalized words ([`normalize_recovery_input`]): 12
 /// words, each on the list, and the phrase's own checksum. The same parse
-/// [`crate::UserKey::restore`] runs, so words that pass here restore.
+/// Recovery phrase validation; words that pass here can restore a registry.
 pub fn check_recovery_phrase(normalized: &str) -> Result<(), PhraseProblem> {
     let count = normalized.split_whitespace().count();
     if count != RECOVERY_WORD_COUNT {
@@ -99,15 +99,6 @@ mod tests {
         // checksum word for eleven "abandon").
         let wrong = WORDS.replace("about", "abandon");
         assert_eq!(check_recovery_phrase(&wrong), Err(PhraseProblem::Checksum));
-    }
-
-    #[test]
-    fn words_that_pass_the_check_are_the_ones_restore_derives() {
-        assert_eq!(
-            hex::encode(crate::UserKey::public_key_for_phrase(WORDS).unwrap()),
-            "2562276a8902accb0bff0b4f09bc8014bf10639be6734fb4c2ceda9594964205"
-        );
-        assert!(crate::UserKey::public_key_for_phrase(&WORDS.replace("about", "abandon")).is_err());
     }
 
     /// Pinned by the SHA-256 of the original prefix

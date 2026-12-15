@@ -90,7 +90,7 @@ mod tests{
         let root=tempfile::tempdir().unwrap();let core=Core::open(root.path()).unwrap();
         assert!(core.access_snapshot().unwrap().is_none());assert!(core.access_events(0).is_err());
         assert!(core.prepare_access_offer(AccessSpec{shell:true,..AccessSpec::default()},Lifetime::UntilEnded,u64::MAX).is_err());
-        assert!(!root.path().join("identity.ed25519").exists());assert!(!root.path().join("overlay.ed25519").exists());assert!(!root.path().join("devices.json").exists());
+        assert!(!root.path().join("access").exists());assert!(!root.path().join("overlay.ed25519").exists());assert!(!root.path().join("devices.json").exists());
     }
     #[cfg(feature="access-endpoints")]
     #[test]

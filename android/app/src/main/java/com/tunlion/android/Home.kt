@@ -173,8 +173,10 @@ internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Uni
     // The 2 s poll hands a new list each time; split it only when it changed.
     val quiet = remember(devices) { devices.filter { it.relationship == CoreRelationship.TEMPORARY || it.link is LinkState.Offline } }
     val shown = remember(devices, quiet) { devices - quiet.toSet() }
-    val yours = remember(shown) { shown.filter { it.relationship == CoreRelationship.FLEET || it.relationship == CoreRelationship.UNKNOWN } }
-    val shared = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED } }
+    val yours = remember(shown) { shown.filter { it.relationship == CoreRelationship.FLEET } }
+    val fleetCount = remember(devices) { devices.count { it.relationship == CoreRelationship.FLEET } }
+    LaunchedEffect(fleetCount) { if (fleetCount > 0) android.util.Log.i("TunlionEnrol", "HOME_FLEET count=$fleetCount") }
+    val shared = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED || it.relationship == CoreRelationship.UNKNOWN } }
     var open by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s20)) {
         if (yours.isNotEmpty()) DeviceGroup("Your devices", yours, 0, onOpen)

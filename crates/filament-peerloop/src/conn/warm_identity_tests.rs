@@ -2787,9 +2787,9 @@ async fn direct_adoption_does_not_grant_pair_standing_for_stale_or_revoked_bindi
 /// record gives none.
 #[tokio::test]
 async fn a_pair_direct_adoption_takes_the_key_from_the_record() {
-    let owner = filament_id::UserKey::from_seed(&[1u8; 32]).unwrap();
+    let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
     let cert = |k: u8| {
-        filament_id::DeviceCert::certify(&owner, [k; 32], filament_id::now_secs(), 3600).unwrap()
+        filament_id::DeviceCert::certify_with(&owner, [k; 32], filament_id::now_secs(), 3600).unwrap()
     };
     let (carried, other) = (cert(0x41), cert(0x42));
     for (record, expect) in [
@@ -2839,9 +2839,9 @@ async fn a_pair_direct_adoption_takes_the_key_from_the_record() {
 /// before the naming.
 #[tokio::test]
 async fn a_pair_direct_adoption_refuses_a_cut_carried_key_whatever_the_record_holds() {
-    let owner = filament_id::UserKey::from_seed(&[1u8; 32]).unwrap();
+    let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
     let cert = |k: u8| {
-        filament_id::DeviceCert::certify(&owner, [k; 32], filament_id::now_secs(), 3600).unwrap()
+        filament_id::DeviceCert::certify_with(&owner, [k; 32], filament_id::now_secs(), 3600).unwrap()
     };
     let (carried, other) = (cert(0x51), cert(0x52));
     for record in [None, Some(other.clone()), Some(carried.clone())] {

@@ -27,6 +27,7 @@ cli = ["uniffi/cli", "uniffi/cargo-metadata"]
 # owner's mesh. No L3 overlay.
 default = ["fleet"]
 fleet = ["filament-peerloop/fleet"]
+test-hooks = ["filament-peerloop/test-hooks", "filament-transport/test-hooks"]
 # Desktop/full composition only: the L3/overlay sector. The Android reduced
 # profile leaves it off.
 mesh = ["fleet", "filament-peerloop/mesh"]

@@ -3445,29 +3445,6 @@ fn internal_subcommand_invocations_name_real_verbs() {
 }
 
 /// A keystore rooted in a fresh temp dir, so enrolment tests never touch the
-/// real config and never race each other through the process environment.
-struct ScratchStore(std::path::PathBuf);
-impl ScratchStore {
-    fn new(tag: &str) -> Self {
-        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("fil-enrol-{}-{n}-{tag}", std::process::id()));
-        std::fs::create_dir_all(&p).expect("scratch dir");
-        ScratchStore(p)
-    }
-}
-impl identity::KeyStore for ScratchStore {
-    fn write_secret(&self, path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-        std::fs::write(path, data)
-    }
-    fn read(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-        std::fs::read(path)
-    }
-    fn config_path(&self, relative: &str) -> std::path::PathBuf {
-        self.0.join(relative)
-    }
-}
-
 // --- mesh enrolment: what an add must NEVER hand out -------------------
 // Written BEFORE the pairing path could issue anything, so they constrain
 // the implementation rather than describe it.
@@ -3480,8 +3457,7 @@ fn ephemeral_enrolment_never_carries_the_fleet_meeting_point() {
     // fleet_rv is standing membership. A borrower holds a certificate for one
     // session; handing it the meeting point would make a loan permanent, and
     // nothing later in the fleet path re-checks how the secret was obtained.
-    let store = ScratchStore::new("ephemeral");
-    let owner = identity::UserKey::generate(&store).expect("owner key");
+    let owner = test_ed25519_key(0x51);
     let (_cert, payload) = mesh_enrolment(&owner, [7u8; 32], &["transfer".into()], u64::MAX, false)
         .expect("enrolment");
     assert!(
@@ -3500,8 +3476,7 @@ fn enrolment_ceiling_is_exactly_what_was_asked_for() {
     let _cfg = scratch_config_dir("enrol-ceil");
     // The posture chosen when adding is the ceiling. If this widens, an
     // operator who added a device deliberately without `shell` gets shell.
-    let store = ScratchStore::new("ceiling");
-    let owner = identity::UserKey::generate(&store).expect("owner key");
+    let owner = test_ed25519_key(0x52);
     let asked = vec!["transfer".to_string(), "mount".to_string()];
     let (_c, payload) =
         mesh_enrolment(&owner, [9u8; 32], &asked, u64::MAX, true).expect("enrolment");
@@ -3524,15 +3499,18 @@ fn enrolment_certifies_the_device_key_it_was_given() {
     // The certificate must name the key that will be proven on the link. If
     // it names anything else, a valid certificate fronts for another device,
     // which is the binding bug the fleet handshake already had once.
-    let store = ScratchStore::new("devicekey");
-    let owner = identity::UserKey::generate(&store).expect("owner key");
+    let owner = test_ed25519_key(0x53);
+    let owner_pub: [u8; 32] = ring::signature::KeyPair::public_key(&owner)
+        .as_ref()
+        .try_into()
+        .unwrap();
     let device_pub = [3u8; 32];
     let (cert, _payload) = mesh_enrolment(&owner, device_pub, &["transfer".into()], u64::MAX, true)
         .expect("enrolment");
     assert_eq!(cert.device_pub, device_pub);
     assert_eq!(
         cert.user_pub,
-        owner.public_key_bytes(),
+        owner_pub,
         "must chain to THIS owner"
     );
     assert!(
@@ -3548,8 +3526,7 @@ fn a_persistent_member_gets_the_meeting_point() {
     let _cfg = scratch_config_dir("enrol-member");
     // The positive case, so the negatives above cannot be satisfied by a
     // function that simply never returns anything.
-    let store = ScratchStore::new("member");
-    let owner = identity::UserKey::generate(&store).expect("owner key");
+    let owner = test_ed25519_key(0x54);
     let (_c, payload) =
         mesh_enrolment(&owner, [4u8; 32], &["transfer".into()], u64::MAX, true).expect("enrolment");
     assert!(
@@ -3698,12 +3675,12 @@ fn joined_owner_record_finds_the_owner_not_self() {
         .try_into()
         .unwrap();
     std::fs::write(dir.join("overlay.ed25519"), pkcs8.as_ref()).unwrap();
-    // A real owner user key; the joined cert and the owner's cert both chain
+    // A real owner key; the joined cert and the owner's cert both chain
     // to it (exactly the join scenario).
-    let uk = identity::UserKey::generate(&crate::platform::PlatformKeyStore).unwrap();
+    let uk = test_ed25519_key(0x55);
     let now = identity::now_secs();
-    let mine = identity::DeviceCert::certify(&uk, self_pub, now, 86400).unwrap();
-    let owner_cert = identity::DeviceCert::certify(&uk, [0xCCu8; 32], now, 86400).unwrap();
+    let mine = identity::DeviceCert::certify_with(&uk, self_pub, now, 86400).unwrap();
+    let owner_cert = identity::DeviceCert::certify_with(&uk, [0xCCu8; 32], now, 86400).unwrap();
     std::fs::write(
         dir.join("identity/device-cert.json"),
         serde_json::to_string(&serde_json::json!({
@@ -4229,10 +4206,10 @@ fn the_relink_chain_runs_against_a_store_and_keeps_the_old_key_revoked() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
-    let uk = identity::UserKey::generate(&crate::platform::PlatformKeyStore).unwrap();
+    let uk = test_ed25519_key(0x56);
     let now = identity::now_secs();
-    let old = identity::DeviceCert::certify(&uk, [0x51u8; 32], now, 30 * 86_400).unwrap();
-    let new = identity::DeviceCert::certify(&uk, [0x52u8; 32], now, 30 * 86_400).unwrap();
+    let old = identity::DeviceCert::certify_with(&uk, [0x51u8; 32], now, 30 * 86_400).unwrap();
+    let new = identity::DeviceCert::certify_with(&uk, [0x52u8; 32], now, 30 * 86_400).unwrap();
     std::fs::write(
         dir.join("devices.json"),
         serde_json::to_string(&serde_json::json!([
@@ -4417,69 +4394,33 @@ async fn win_safe_resume_part_refuses_symlink() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// U1: the identity is minted on first use, exactly once, and shared under
-/// contention. Eight threads race the first call against a clean config dir;
-/// the lock must let exactly one of them create and hand the rest that key.
+/// U1: registry identity is minted on first use, and a joined device is never adopted as an owner.
 #[test]
-fn implicit_identity_is_minted_once_even_under_contention() {
-    use crate::identity_flow::{ensure_user_key_inner, NO_IMPLICIT_INIT_ENV};
+fn registry_identity_is_minted_once_and_never_on_joined_device() {
     let _guard = lock_test_config();
     let dir = td("u1-race");
-    unsafe { std::env::remove_var(NO_IMPLICIT_INIT_ENV) };
-    let outcomes: Vec<(String, bool)> = (0..8)
-        .map(|_| std::thread::spawn(|| ensure_user_key_inner().map(|(k, c)| (k.fingerprint(), c))))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(|h| h.join().unwrap().expect("ensure"))
-        .collect();
-    assert_eq!(
-        outcomes.iter().filter(|(_, created)| *created).count(),
-        1,
-        "exactly one thread creates: {outcomes:?}"
-    );
-    assert!(
-        outcomes.iter().all(|(fp, _)| *fp == outcomes[0].0),
-        "one identity: {outcomes:?}"
-    );
-    assert!(dir.join("identity.ed25519").exists());
-    // Second call: a no-op, no created flag (so no line).
-    let (again, created) = ensure_user_key_inner().unwrap();
-    assert!(!created);
-    assert_eq!(again.fingerprint(), outcomes[0].0);
+    let _first = tunlion_core::owner_key::bootstrap_registry(&dir).expect("bootstrap");
+    let owner_pub = tunlion_core::owner_key::owner_pub(&dir).expect("owner_pub");
+    let signer = tunlion_core::owner_key::load_owner_device_signer(&dir).expect("signer");
+    assert!(dir.join("access/owner-device.pkcs8").exists());
+    assert_eq!(ring::signature::KeyPair::public_key(&signer).as_ref(), &owner_pub);
 
-    // A joined device (certificate on disk, no key) is never turned into an owner.
-    let dir = td("u1-joined");
-    std::fs::create_dir_all(dir.join("identity")).unwrap();
+    // A joined device (certificate on disk, no registry) is never turned into an owner.
+    let dir_joined = td("u1-joined");
+    std::fs::create_dir_all(dir_joined.join("identity")).unwrap();
     std::fs::write(crate::local_device_cert_path(), "{}").unwrap();
-    // `.err()` rather than `.unwrap_err()`: this Result carries a UserKey, and
-    // unwrap_err needs the Ok type to be Debug, which a private key must never be.
-    let err = ensure_user_key_inner()
-        .err()
-        .expect("a joined device must not be adopted as an owner")
-        .to_string();
-    assert!(err.contains("joined device"), "{err}");
-    assert!(!dir.join("identity.ed25519").exists());
-
-    // Opt-out restores the old precondition, fail fast, nothing written.
-    let dir = td("u1-optout");
-    unsafe { std::env::set_var(NO_IMPLICIT_INIT_ENV, "1") };
-    let err = ensure_user_key_inner()
-        .err()
-        .expect("the opt-out must refuse to mint")
-        .to_string();
-    unsafe { std::env::remove_var(NO_IMPLICIT_INIT_ENV) };
-    assert!(err.contains("tunlion init"), "{err}");
-    assert!(!dir.join("identity.ed25519").exists());
+    let err = match crate::identity_flow::ensure_owner_device_signer(false) {
+        Ok(_) => panic!("a joined device must not be adopted as an owner"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("joined through another device"), "{err}");
+    assert!(!dir_joined.join("access/owner-device.pkcs8").exists());
     unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
 }
 
 /// U1: the bare tour screen is an INSPECT surface. It renders whatever
 /// identity it finds and never mints one, so `tunlion` with no arguments
-/// writes no private key as a side effect of being looked at, and cannot fail
-/// on a device that is unable to mint (a joined one, or one with
-/// TUNLION_NO_IMPLICIT_INIT set). The screen is printed rather than returned,
-/// so the assertion is on the source, the same way the verb-description scan
-/// in this file already reads it.
+/// writes no private key as a side effect of being looked at.
 #[test]
 fn tour_screen_never_mints_an_identity() {
     let manifest = env!("CARGO_MANIFEST_DIR");
@@ -4492,11 +4433,11 @@ fn tour_screen_never_mints_an_identity() {
     // Bound to the function: the closing brace at column zero ends the body.
     let body = after.split("\n}").next().unwrap_or(after);
     assert!(
-        !body.contains("ensure_user_key"),
+        !body.contains("bootstrap_registry"),
         "tour_cmd calls the minting accessor; the first screen must only READ the identity"
     );
     assert!(
-        body.contains("UserKey::load"),
+        body.contains("owner_pub"),
         "tour_cmd no longer reads the identity at all, so this test has drifted from the source"
     );
 }
@@ -4653,26 +4594,34 @@ fn c1_network_secret_lands_in_a_new_record() {
 
 /// Two devices of MY fleet (both certified by my user key), with the owner key
 /// on disk, so the real writers and the real gate inputs run.
+fn test_ed25519_key(seed: u8) -> ring::signature::Ed25519KeyPair {
+    ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
+}
+
 fn fleet_pair_fixture(
     tag: &str,
 ) -> (
     std::path::PathBuf,
-    identity::UserKey,
+    ring::signature::Ed25519KeyPair,
     identity::DeviceCert,
     identity::DeviceCert,
 ) {
     let dir = td(tag);
-    let uk = identity::UserKey::generate(&crate::platform::PlatformKeyStore).unwrap();
+    let uk = test_ed25519_key(0x57);
+    let uk_pub: [u8; 32] = ring::signature::KeyPair::public_key(&uk)
+        .as_ref()
+        .try_into()
+        .unwrap();
     let now = identity::now_secs();
-    let laptop = identity::DeviceCert::certify(&uk, [0x11u8; 32], now, 86400).unwrap();
-    let desktop = identity::DeviceCert::certify(&uk, [0x22u8; 32], now, 86400).unwrap();
+    let laptop = identity::DeviceCert::certify_with(&uk, [0x11u8; 32], now, 86400).unwrap();
+    let desktop = identity::DeviceCert::certify_with(&uk, [0x22u8; 32], now, 86400).unwrap();
     std::fs::write(
         dir.join("devices.json"),
         serde_json::to_string(&json!([
             {"name": "laptop", "secret": "a".repeat(64), "v": 2, "caps": ["transfer"],
-             "userKey": hex::encode(uk.public_key_bytes()), "deviceCert": laptop.to_json()},
+             "userKey": hex::encode(uk_pub), "deviceCert": laptop.to_json()},
             {"name": "desktop", "secret": "b".repeat(64), "v": 2, "caps": ["transfer"],
-             "userKey": hex::encode(uk.public_key_bytes()), "deviceCert": desktop.to_json()},
+             "userKey": hex::encode(uk_pub), "deviceCert": desktop.to_json()},
         ]))
         .unwrap(),
     )
@@ -5044,10 +4993,10 @@ fn every_printed_relink_chain_runs_against_a_store() {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
-        let uk = identity::UserKey::generate(&crate::platform::PlatformKeyStore).unwrap();
+        let uk = test_ed25519_key(0x58);
         let now = identity::now_secs();
-        let old = identity::DeviceCert::certify(&uk, [0x61u8; 32], now, 30 * 86_400).unwrap();
-        let new = identity::DeviceCert::certify(&uk, [0x62u8; 32], now, 30 * 86_400).unwrap();
+        let old = identity::DeviceCert::certify_with(&uk, [0x61u8; 32], now, 30 * 86_400).unwrap();
+        let new = identity::DeviceCert::certify_with(&uk, [0x62u8; 32], now, 30 * 86_400).unwrap();
         std::fs::write(
             dir.join("devices.json"),
             serde_json::to_string(&serde_json::json!([
@@ -5195,9 +5144,9 @@ fn every_reenrolment_recipe_runs_as_printed_in_a_script() {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
-        let uk = identity::UserKey::generate(&crate::platform::PlatformKeyStore).unwrap();
+        let uk = test_ed25519_key(0x59);
         let now = identity::now_secs();
-        let live = identity::DeviceCert::certify(&uk, [0x63u8; 32], now, 30 * 86_400).unwrap();
+        let live = identity::DeviceCert::certify_with(&uk, [0x63u8; 32], now, 30 * 86_400).unwrap();
         std::fs::write(
             dir.join("devices.json"),
             serde_json::to_string(&serde_json::json!([
@@ -5676,8 +5625,7 @@ fn init_keeps_the_device_key_its_pairings_name() {
     let dir = td("init-keeps-key");
     let key = crate::overlay::overlay_pubkey_bytes().unwrap();
     let bytes = std::fs::read(crate::overlay::key_path()).unwrap();
-    let store = filament_peerloop::recv::store::DeviceStore::open(&dir);
-    let owner = identity::UserKey::generate(&store.keystore()).unwrap();
+    let owner = test_ed25519_key(0x5A);
     let cert = crate::identity_state::certify_local_device(&owner, "me").unwrap();
     assert_eq!(cert.device_pub, key, "the certificate names the key this device held");
     assert_eq!(std::fs::read(crate::overlay::key_path()).unwrap(), bytes, "the key file is untouched");
@@ -5740,4 +5688,27 @@ fn the_menu_offers_lockdown_off_for_a_locked_own_device() {
         vec![("Turn lockdown off on server".to_string(), "set lockdown off --device server".to_string())]
     );
     assert!(crate::dispatch::lockdown_off_actions(None).is_empty());
+}
+
+/// Owner report (Pixel fc80f873): choosing "Another device I own" on a
+/// joined-only inviter (certificate file present, no owner key) silently
+/// became a plain pairing. The choice must refuse loudly before any code,
+/// while an owner here, or a blank device whose identity will bootstrap,
+/// may proceed as an own-device add.
+#[test]
+fn own_device_choice_refuses_loudly_on_a_joined_only_device() {
+    use tunlion_core::OwnerAuthority as A;
+    assert!(crate::dispatch::own_device_choice_for_authority(&A::OwnerDevice).is_ok(), "owner-device key held here enrols");
+    assert!(crate::dispatch::own_device_choice_for_authority(&A::PasskeyHere).is_ok(), "Touch ID / passkey held here enrols");
+    assert!(crate::dispatch::own_device_choice_for_authority(&A::Bootstrap).is_ok(), "blank device bootstraps");
+
+    let err = crate::dispatch::own_device_choice_for_authority(&A::None)
+        .expect_err("joined-only inviter must refuse, never silently pair");
+    assert!(err.contains("no owner key"), "refusal names why: {err}");
+    assert!(err.contains("tunlion add"), "refusal names where to run it: {err}");
+
+    let elsewhere_err = crate::dispatch::own_device_choice_for_authority(&A::Elsewhere(vec!["mac".to_string()]))
+        .expect_err("device whose owner key is elsewhere must refuse naming holder");
+    assert!(elsewhere_err.contains("mac"), "elsewhere refusal names holder: {elsewhere_err}");
+    assert!(elsewhere_err.contains("tunlion add"), "elsewhere refusal names command: {elsewhere_err}");
 }

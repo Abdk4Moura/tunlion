@@ -4165,6 +4165,7 @@ dependencies = [
  "tokio",
  "tunlion-access",
  "tunlion-client",
+ "tunlion-core",
  "tunlion-fleet",
  "tunlion-lan",
  "tunlion-objects",

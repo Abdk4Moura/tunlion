@@ -298,8 +298,8 @@ impl RecvLoop<'_> {
         // supports 1 room/socket. This MUST run at loop top-level, not nested in
         // the signaling-reconnect Ok arm: a stable daemon (signaling never down)
         // would otherwise never subscribe and no ephemeral device could enroll.
-        if let Some(uk) = host.user_key() {
-            let ek = ports.identity.enroll_channel(&uk.public_key_bytes());
+        if let Some(pub_bytes) = host.owner_pub() {
+            let ek = ports.identity.enroll_channel(&pub_bytes);
             let armed = ports.identity.is_armed();
             let subscribed = sess.channels.contains(&ek);
             if armed && !subscribed {

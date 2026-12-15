@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use filament_cap::capability::PrincipalKind;
-use filament_id::{DeviceCert, UserKey};
+use filament_id::DeviceCert;
 #[cfg(feature = "mesh")]
 use filament_overlay::Identity;
 use serde_json::Value;
@@ -331,7 +331,7 @@ pub trait HostServices: Send + Sync + 'static {
     }
     /// The owner user key, when this machine holds one. A joined device holds
     /// no user signing key, so this is `None` there.
-    fn user_key(&self) -> Option<UserKey> {
+    fn owner_pub(&self) -> Option<[u8; 32]> {
         None
     }
     /// Create the receiving inbox, applying the host's own permissions policy
@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(host.settings_get_str_for("k", Some("peer")), None);
         assert!(!host.settings_get_bool("k"));
         assert_eq!(host.config_dir(), std::path::PathBuf::new());
-        assert!(host.user_key().is_none());
+        assert!(host.owner_pub().is_none());
         assert_eq!(host.serving_user(), None);
         assert_eq!(host.free_space(std::path::Path::new(".")), None);
         assert!(host

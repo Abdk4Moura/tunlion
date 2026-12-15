@@ -14,8 +14,7 @@
 use crate::device_view::device_cert_revoked;
 use crate::devices_store::{devices_load, devices_path, with_devices_mut};
 use crate::{
-    DeadlineClock, PRINCIPAL_STATE_LAPSED, fleet_ui, identity,
-    load_owner_key, ui,
+    DeadlineClock, PRINCIPAL_STATE_LAPSED, fleet_ui, identity, ui,
 };
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -32,7 +31,7 @@ pub(crate) fn persisted_principal_for_cert(
     Option<u64>,
     Option<u64>,
 ) {
-    let own_user_pub = load_owner_key().map(|owner| owner.public_key_bytes());
+    let own_user_pub = tunlion_core::owner_key::owner_pub(&crate::settings::config_dir());
     crate::devices_store::store().persisted_principal_for_cert(cert, own_user_pub.as_ref())
 }
 
@@ -190,12 +189,12 @@ pub(crate) fn set_device_revoked(name: &str, revoked: bool) -> Result<()> {
 }
 
 pub(crate) fn certify_local_device(
-    user_key: &identity::UserKey,
+    owner: &ring::signature::Ed25519KeyPair,
     name: &str,
 ) -> Result<identity::DeviceCert> {
     let device_pub = crate::overlay::overlay_pubkey_bytes()?;
-    let cert = identity::DeviceCert::certify(
-        user_key,
+    let cert = identity::DeviceCert::certify_with(
+        owner,
         device_pub,
         identity::now_secs(),
         identity::CERT_TTL_SECS,

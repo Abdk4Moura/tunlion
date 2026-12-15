@@ -2629,7 +2629,7 @@ fn write_owner_only(path: &Path, contents: &str) -> std::io::Result<()> {
 }
 
 /// A fresh, clean joiner config dir: no identity, no certificate. `join` only
-/// proceeds from this state (main.rs join_cmd refuses if a UserKey or cert
+/// proceeds from this state (join refuses if a registry or cert
 /// exists), so every invitation-lifecycle test claims from here.
 fn clean_joiner_dir(h: &Harness, name: &str) -> PathBuf {
     let dir = h.work_dir.join(name);
