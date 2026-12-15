@@ -529,6 +529,19 @@ pub(crate) fn address_shown_in(address: &str, known: &[Known]) -> String {
         .unwrap_or_else(|| address.to_string())
 }
 
+/// `text` with every device address (the key name a request went under) shown
+/// as the device's name: the one display edge for sentences that carry the
+/// address a verb used. Pure.
+pub(crate) fn named_for_display(text: &str, known: &[Known]) -> String {
+    let mut out = text.to_string();
+    for k in known {
+        if let Some(addr) = k.addr.as_deref().filter(|a| a != &k.name) {
+            out = out.replace(addr, &k.name);
+        }
+    }
+    out
+}
+
 /// [`address_shown_in`] over this device's own list.
 pub(crate) fn address_shown(address: &str) -> String {
     address_shown_in(address, &known_devices())
@@ -991,6 +1004,14 @@ mod tests {
         let kn = known[0].addr.clone().unwrap();
         assert_eq!(address_shown_in(&kn, &known), "laptop");
         assert_eq!(address_shown_in("nobody", &known), "nobody");
+    }
+
+    #[test]
+    fn a_sentence_that_carries_an_address_names_the_device() {
+        let known = addressed_by_key(vec![Known { name: "laptop".into(), key: Some([0x22; 32]), addr: None, is_self: false }]);
+        let kn = known[0].addr.clone().unwrap();
+        assert_eq!(named_for_display(&format!("link to '{kn}' died during exec"), &known), "link to 'laptop' died during exec");
+        assert_eq!(named_for_display("nothing to change", &known), "nothing to change");
     }
 
     #[test]

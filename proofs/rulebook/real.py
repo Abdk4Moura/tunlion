@@ -423,7 +423,8 @@ class LocalMesh:
             return "revoked"
         if "unknown device" in o or "no device named" in o or "not a member" in o or "holds no record" in o:
             return "not-member"
-        if "cannot reach" in o or "could not establish" in o or "offline" in o or rc == 124:
+        # exit 6 is the product's own word for "unreachable"; the text varies by where the link died
+        if "cannot reach" in o or "could not establish" in o or "offline" in o or rc in (6, 124):
             return "offline"
         return "unnamed: " + out.strip().splitlines()[-1][:80] if out.strip() else "unnamed: silent"
 

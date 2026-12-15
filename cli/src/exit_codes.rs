@@ -816,9 +816,12 @@ pub(crate) fn report(e: &anyhow::Error) -> i32 {
     if e.chain().any(|c| c.downcast_ref::<Reported>().is_some()) {
         return kind.code();
     }
+    // Requests go by key; every sentence names the device.
+    let known = crate::device_names::known_devices();
+    let shown = |t: String| crate::device_names::named_for_display(&t, &known);
     let raw = format!("{e:#}");
-    let line = one_line(e);
-    let message = human_message(e);
+    let line = one_line(e).map(|l| shown(l.to_string()));
+    let message = shown(human_message(e));
     if json_mode() && !JSON_ANSWERED.swap(true, Ordering::SeqCst) {
         let mut v = json_error(kind, &message, Some(&raw));
         v["error"]["code"] = json!(json_code(e));
@@ -828,7 +831,7 @@ pub(crate) fn report(e: &anyhow::Error) -> i32 {
         ui::critical(&format!("{} {line}", ui::error_label()));
         ui::debug(&format!("  cause: {raw}"));
     } else {
-        ui::critical(&format!("{} {}", ui::error_label(), error_with_causes(e)));
+        ui::critical(&format!("{} {}", ui::error_label(), shown(error_with_causes(e))));
     }
     kind.code()
 }
