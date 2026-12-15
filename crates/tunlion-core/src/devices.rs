@@ -274,6 +274,39 @@ impl Core {
     }
 }
 
+/// The name the owner signed for this device, when there is one.
+pub(crate) fn signed_name_of_self(dir: &std::path::Path) -> Option<String> {
+    use filament_peerloop::access_store::{owner_given_names, PersistentAccessStore};
+    if !PersistentAccessStore::has_files(dir) {
+        return None;
+    }
+    let ps = PersistentAccessStore::open(dir).ok()?;
+    let me = crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path())
+        .and_then(|k| k.public_key_bytes().ok())?;
+    owner_given_names(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs()).get(&me).cloned()
+}
+
+/// How many devices this one lists and how many are live now. `online` is
+/// None when no engine answers: unknown, never zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct DeviceCounts {
+    pub total: u32,
+    pub online: Option<u32>,
+}
+
+impl Core {
+    /// The one count behind "N of M online": taken from the same list the
+    /// clients draw, so the two cannot disagree.
+    pub fn device_counts(&self) -> Result<DeviceCounts, CoreError> {
+        let list = self.devices()?;
+        let running = self.engine_state()? == crate::EngineState::Running;
+        Ok(DeviceCounts {
+            total: list.len() as u32,
+            online: running.then(|| list.iter().filter(|d| d.presence == DevicePresence::Live).count() as u32),
+        })
+    }
+}
+
 /// One row of the device list before projection: a stored record, or a member
 /// the access engine counts that no record holds.
 pub(crate) struct DeviceEntry {
@@ -955,5 +988,15 @@ mod tests {
         assert!(list.iter().all(|d| d.device_key.is_some()));
         let policy = core.device_policy("dovm").unwrap();
         assert_eq!(policy.device_key.as_deref(), Some(hex::encode(dovm).as_str()));
+        // The device goes by the name its owner signed, not a local one.
+        assert_eq!(core.device_name().as_deref(), Some("pixel"));
+        // One count, from the same list: no engine runs, so presence is unknown, not zero.
+        assert_eq!(core.device_counts().unwrap(), DeviceCounts { total: 2, online: None });
+        // A member no record holds resolves through the same list and is refused
+        // with the reason: only the owner's key removes it.
+        match core.forget_device("dovm") {
+            Err(CoreError::Usage(m)) => assert!(m.contains("owner") && m.contains("dovm"), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

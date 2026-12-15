@@ -216,6 +216,9 @@ data class CoreStatus(
     val engineRunning: Boolean = false,
     val engineLinked: Boolean = false,
     val devices: List<CoreDevice> = emptyList(),
+    /** The core's count behind "N of M online"; [devicesOnline] is null while the core cannot tell. */
+    val devicesTotal: Int = 0,
+    val devicesOnline: Int? = null,
     val transfers: List<CoreTransfer> = emptyList(),
     val lastSend: CoreSendReport? = null,
     val engineError: String? = null,

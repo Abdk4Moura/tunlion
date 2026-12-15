@@ -297,8 +297,11 @@ impl Core {
     }
 
     /// The device name recorded in this config directory's `config` file.
+    ///
+    /// A name the owner signed for this device wins over the local one, so
+    /// the device goes by the one name every other device calls it.
     pub fn device_name(&self) -> Option<String> {
-        DeviceStore::open(&self.dir).device_name()
+        crate::devices::signed_name_of_self(&self.dir).or_else(|| DeviceStore::open(&self.dir).device_name())
     }
 
     /// Set the local device name under the config lock.

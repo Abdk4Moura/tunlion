@@ -204,6 +204,11 @@ impl CoreSession {
         self.inner.devices()
     }
 
+    /// How many devices are listed and how many are live: the one count behind "N of M online".
+    pub fn device_counts(&self) -> Result<crate::DeviceCounts, CoreError> {
+        self.inner.device_counts()
+    }
+
     /// One device's typed local policy: relationship, admission facts,
     /// delivery state and one row per action. Read-only and local: no network
     /// work, no identity bootstrap. A corrupt store is an error, never an

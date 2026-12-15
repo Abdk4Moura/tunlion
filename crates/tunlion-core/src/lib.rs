@@ -43,7 +43,7 @@ pub use owner_key::{
 };
 pub use devices::{
     AccessState, ActionKind, ActionPolicy, DeliveryKind, DeliveryState, DeviceAccess, DevicePolicy,
-    DevicePresence, DeviceRelationship, EffectiveAction, EnrollmentKind, EnrollmentState,
+    DeviceCounts, DevicePresence, DeviceRelationship, EffectiveAction, EnrollmentKind, EnrollmentState,
     PolicySource,
 };
 pub use enrollment::{
