@@ -314,8 +314,14 @@ pub(crate) fn key_named(
 /// pair secret), each sibling on the owner-signed roster, and each device
 /// that is a member of this mesh through a join key.
 pub(crate) fn known_devices() -> Vec<Known> {
-    let records = crate::devices_store::store().devices_records();
-    let paired: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
+    // One read of the records (the listing's snapshot inside a scope): the
+    // paired names are the records holding a secret, as `devices_load` says.
+    let records = crate::listing_snapshot::device_records();
+    let paired: Vec<String> = records
+        .iter()
+        .filter(|d| d["secret"].as_str().is_some())
+        .filter_map(|d| d["name"].as_str().map(str::to_string))
+        .collect();
     let known = known_from(&records, &paired, &crate::roster::roster_device_names(), &member_keys_here());
     let given = given_names_here();
     let known = match crate::overlay::overlay_pubkey_bytes() {
