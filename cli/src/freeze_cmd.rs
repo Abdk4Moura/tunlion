@@ -16,6 +16,7 @@ use anyhow::Result;
 use filament_peerloop::access_store::{
     AddedItem, PersistentAccessStore, added_by_device, device_id, effective_now, freezes_of, hash_id, now_utc_secs,
 };
+use filament_peerloop::owner_plan::{needs_rank2, removal_items, removal_objects};
 use filament_peerloop::authkey_access::{AuthKeySummary, list_auth_keys, parse_key_id};
 use serde_json::json;
 use tunlion_objects::{DeviceKey, Kind, Object, Store};
@@ -303,100 +304,6 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     }
 }
 
-/// Whether keeping an item is offered as the default: only a freeze or a
-/// removal (design section 4), and never one of the confirming device or of
-/// a device holding a live owner credential (that would redo a thief's spite
-/// freeze of your own devices). Pure.
-pub(crate) fn default_keep(o: &Object, protected: &BTreeSet<DeviceKey>) -> bool {
-    match o {
-        Object::Freeze { device } | Object::Remove { device } => !protected.contains(device),
-        _ => false,
-    }
-}
-
-/// Whether an item can be re-signed on the removal screen. Credentials are
-/// never batched (added again on their own), and a join key's secret was on
-/// the removed device, so it is made again rather than kept. Pure.
-pub(crate) fn keepable(o: &Object) -> bool {
-    tunlion_owner_proof::batch::batchable(o.kind()).is_ok() && !matches!(o.kind(), Kind::Batch | Kind::AuthKey | Kind::OwnedKey)
-}
-
-/// Whether an item was already undone, so removal never offers it: a freeze
-/// an unfreeze names, a grant a revoke names, or a revoke or an unfreeze
-/// whose object the store does not hold. Pure.
-pub(crate) fn undone(store: &Store, it: &AddedItem) -> bool {
-    let names_it = |want: Kind| {
-        store.iter().any(|(_, s)| {
-            let hit = |o: &Object| match (o, want) {
-                (Object::Unfreeze { freeze }, Kind::Unfreeze) => *freeze == it.name,
-                (Object::Revoke { grant }, Kind::Revoke) => *grant == it.name,
-                _ => false,
-            };
-            match &s.object {
-                Object::Batch { items } => items.iter().any(|i| hit(&i.object)),
-                o => hit(o),
-            }
-        })
-    };
-    match &it.object {
-        Object::Freeze { .. } => names_it(Kind::Unfreeze),
-        Object::Grant(_) => names_it(Kind::Revoke),
-        Object::Revoke { grant: h } | Object::Unfreeze { freeze: h } => store.named(h).is_none(),
-        _ => false,
-    }
-}
-
-/// The keep decision for each item. With a person at the prompt the default
-/// is [`default_keep`] (the person then answers for each item); without
-/// one, only what `keep` names is kept. `keep` names items by a prefix of
-/// their name. Pure.
-pub(crate) fn plan_keep(
-    items: &[AddedItem],
-    keep: &[String],
-    protected: &BTreeSet<DeviceKey>,
-    prompted: bool,
-) -> Vec<bool> {
-    let named = |list: &[String], it: &AddedItem| {
-        let n = hash_id(&it.name);
-        list.iter().any(|p| !p.trim().is_empty() && n.starts_with(&p.trim().to_ascii_lowercase()))
-    };
-    items
-        .iter()
-        .map(|it| {
-            keepable(&it.object) && (named(keep, it) || (prompted && default_keep(&it.object, protected)))
-        })
-        .collect()
-}
-
-/// Whether re-signing `objects` needs rank-2 owner proof: a kept freeze or
-/// removal is re-signed at rank 2 or more, so it does not lapse with a
-/// rank-1 key (design section 4). `objects[0]` is the removal itself. Pure.
-pub(crate) fn needs_rank2(objects: &[Object]) -> bool {
-    objects.iter().skip(1).any(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. }))
-}
-
-/// This device and every device holding a live owner credential.
-fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet<DeviceKey> {
-    let clock = now_utc_secs();
-    let now = effective_now(clock, ps.store(), Some(me), ps.local_state());
-    let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), clock);
-    let e = b.engine(now);
-    let mut out: BTreeSet<DeviceKey> = ps
-        .store()
-        .iter()
-        .filter_map(|(_, s)| match &s.object {
-            // the holder its deciding declarations name, while it is live
-            Object::Genesis { cred } | Object::CredAdd { cred } => cred.held_on.filter(|d| {
-                let (live, declared) = e.credential(&filament_peerloop::access_store::cred_id(&cred.key));
-                live && declared.and_then(|(_, h)| h) == Some(device_id(d))
-            }),
-            _ => None,
-        })
-        .collect();
-    out.insert(*me);
-    out
-}
-
 /// `tunlion remove <device> [--keep <name>]...`.
 pub(crate) async fn remove_cmd(
     device: String,
@@ -412,39 +319,29 @@ pub(crate) async fn remove_cmd(
     let dev = resolve_device_as(&device, ps.store(), c.attended())?;
     other_device(&dev, &me, "remove")?;
     let name = label(&dev);
-    let items: Vec<AddedItem> =
-        added_by_device(ps.store(), &dev).into_iter().filter(|it| !undone(ps.store(), it)).collect();
-    let protected = protected_devices(&ps, &me);
-    let mut keeps = plan_keep(&items, &keep, &protected, c.attended());
+    let plan = removal_items(&ps, &me, &dev, &keep, c.attended());
+    let mut keeps: Vec<bool> = plan.iter().map(|p| p.keep).collect();
     if c.attended() {
         let mut entries = vec![
             Entry::Say(format!("Remove {name} ({})", crate::pending_view::fingerprint(&dev))),
             Entry::Say("  Removal is permanent. A recovered device comes back only as a new device.".into()),
-            Entry::Say(if items.is_empty() {
+            Entry::Say(if plan.is_empty() {
                 "  It added nothing with an owner key.".into()
             } else {
                 "  It added (with its owner key):".into()
             }),
         ];
-        let names = crate::pending_view::Names::for_objects(items.iter().map(|it| &it.object), crate::access_target::petname_of);
+        let names = crate::pending_view::Names::for_objects(plan.iter().map(|p| &p.item.object), crate::access_target::petname_of);
         let (now, tz) = (now_utc_secs(), crate::pending_view::local_tz());
         let mut asked = Vec::new();
-        for (idx, it) in items.iter().enumerate() {
-            let what = crate::pending_view::sentence(&it.object, &names, now, &tz);
-            if !keepable(&it.object) {
-                let why = match &it.object {
-                    Object::CredAdd { cred } => {
-                        let resting = ps.store().iter().filter(|(_, x)| x.signer == cred.key).count();
-                        format!("a credential, added again on its own; {resting} object(s) signed with it stop counting")
-                    }
-                    Object::AuthKey { .. } | Object::OwnedKey { .. } => "a join key, made again rather than kept".to_string(),
-                    _ => "cannot be re-signed here".to_string(),
-                };
-                entries.push(Entry::Say(format!("    {}  {what}  (remove: {why})", owner_sign::short(&it.name))));
+        for (idx, p) in plan.iter().enumerate() {
+            let what = crate::pending_view::sentence(&p.item.object, &names, now, &tz);
+            if let Some(why) = &p.why_not {
+                entries.push(Entry::Say(format!("    {}  {what}  (remove: {why})", owner_sign::short(&p.item.name))));
                 continue;
             }
             entries.push(Entry::Ask {
-                prompt: format!("    {}  {what}  keep?", owner_sign::short(&it.name)),
+                prompt: format!("    {}  {what}  keep?", owner_sign::short(&p.item.name)),
                 default_yes: keeps[idx],
             });
             asked.push(idx);
@@ -456,16 +353,11 @@ pub(crate) async fn remove_cmd(
             keeps[idx] = a;
         }
     }
-    let mut objects = vec![Object::Remove { device: dev }];
-    for (it, k) in items.iter().zip(&keeps) {
-        if *k && !objects.contains(&it.object) {
-            objects.push(it.object.clone());
-        }
-    }
-    let item_json: Vec<_> = items
+    let objects = removal_objects(dev, &plan, &keeps);
+    let item_json: Vec<_> = plan
         .iter()
         .zip(&keeps)
-        .map(|(it, k)| json!({ "name": hash_id(&it.name), "summary": describe_object(&it.object), "keep": k, "keepable": keepable(&it.object) }))
+        .map(|(p, k)| json!({ "name": hash_id(&p.item.name), "summary": describe_object(&p.item.object), "keep": k, "keepable": p.keepable }))
         .collect();
     match c.finish(&mut ps, &objects, me, &auth, json_out, !needs_rank2(&objects)).await? {
         Outcome::Challenged => Ok(()),
@@ -480,7 +372,7 @@ pub(crate) async fn remove_cmd(
                     "{} remove {name}, keeping {} of {} items it added",
                     ui::paint(ui::Tone::Ok, "ok"),
                     objects.len() - 1,
-                    items.len()
+                    plan.len()
                 ));
                 ui::say(&format!("  {}", owner_sign::queued_text(added, count)));
             }
@@ -508,50 +400,6 @@ pub(crate) async fn remove_cmd(
 mod tests {
     use super::*;
     use tunlion_objects::{Credential, CredKind, Grant, GrantVerb, Grantee, PublicKey, Target, Verb};
-
-    fn item(n: u8, object: Object) -> AddedItem {
-        AddedItem { name: [n; 32], object, signer: PublicKey::ed25519([9; 32]) }
-    }
-
-    #[test]
-    fn only_freezes_and_removals_of_other_devices_keep_by_default_and_only_with_a_person() {
-        let me = [7; 32];
-        let x1 = item(1, Object::Enrol { device: [1; 32], until: None, name: None });
-        let fr = item(2, Object::Freeze { device: [2; 32] });
-        let gr = item(3, Object::Grant(Grant {
-            intro: None,
-            from: Grantee::Group("laptops".into()),
-            verb: GrantVerb::Use(Verb::Shell),
-            target: Target::Group("servers".into()),
-            until: None,
-        }));
-        let cred = item(4, Object::CredAdd {
-            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519([4; 32]), label: "x".into(), held_on: None },
-        });
-        let spite = item(5, Object::Remove { device: me });
-        let kr = item(6, Object::KeyRevoke { key_id: [6; 8], at: 1 });
-        let ak = item(8, Object::AuthKey {
-            key_id: [8; 8], public: [8; 32], groups: vec!["ci".into()], uses: None, expires: 9, ephemeral: false,
-        });
-        let items = vec![x1, fr, gr, cred, spite, kr, ak];
-        let protected: BTreeSet<DeviceKey> = [me].into();
-        // a person at the prompt: only the freeze of another device is pre-ticked
-        assert_eq!(plan_keep(&items, &[], &protected, true), vec![false, true, false, false, false, false, false]);
-        // no person: nothing is kept unless named
-        assert_eq!(plan_keep(&items, &[], &protected, false), vec![false; 7]);
-        // named: the rule is kept; a credential or a join key never
-        let keep = vec![hex::encode([3u8; 4]), hex::encode([4u8; 4]), hex::encode([8u8; 4])];
-        assert_eq!(plan_keep(&items, &keep, &protected, false), vec![false, false, true, false, false, false, false]);
-    }
-
-    #[test]
-    fn a_kept_freeze_or_removal_needs_rank2() {
-        let rm = Object::Remove { device: [1; 32] };
-        assert!(!needs_rank2(std::slice::from_ref(&rm)));
-        assert!(!needs_rank2(&[rm.clone(), Object::Enrol { device: [2; 32], until: None, name: None }]));
-        assert!(needs_rank2(&[rm.clone(), Object::Freeze { device: [2; 32] }]));
-        assert!(needs_rank2(&[rm, Object::Remove { device: [3; 32] }]));
-    }
 
     #[test]
     fn only_open_keys_made_on_the_device_are_offered() {

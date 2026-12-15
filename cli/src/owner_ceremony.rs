@@ -346,4 +346,17 @@ mod tests {
         }
         assert!(confirm.contains("owner_ceremony::confirm_queue("));
     }
+
+    /// What a removal offers and signs is the shared plan
+    /// (`filament_peerloop::owner_plan`): the terminal keeps no rule of its own,
+    /// so the app and the desktop render the same screen.
+    #[test]
+    fn the_removal_screen_is_the_shared_plan() {
+        let src = include_str!("freeze_cmd.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap();
+        for own in ["fn default_keep", "fn keepable", "fn plan_keep", "fn undone", "fn needs_rank2", "fn protected_devices"] {
+            assert!(!production.contains(own), "freeze_cmd defines {own} itself instead of owner_plan");
+        }
+        assert!(production.contains("removal_items(") && production.contains("removal_objects("));
+    }
 }
