@@ -628,7 +628,7 @@ fn run_checklist(mut c: Checklist) -> Result<Edited> {
     let mut drawn = 0;
     let outcome = loop {
         drawn = render_checklist(&c, drawn);
-        let Event::Key(k) = event::read()? else { continue };
+        let Event::Key(k) = crate::keys::read()? else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
         }
@@ -691,7 +691,7 @@ fn ask_line(s: &Setting, current: &str) -> Result<Edited> {
     let outcome = loop {
         let (tone, steer) = judge_line(s, &text, current);
         render_line(&prompt, &text, tone, &steer);
-        let Event::Key(k) = event::read()? else { continue };
+        let Event::Key(k) = crate::keys::read()? else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
         }
