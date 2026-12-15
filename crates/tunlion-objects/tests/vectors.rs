@@ -62,7 +62,7 @@ fn every_object_round_trips_and_verifies() {
     let d = doc();
     assert_eq!(d["signature_backend"], "ed25519");
     let objs = objects(&d);
-    assert_eq!(objs.len(), 46);
+    assert_eq!(objs.len(), 47);
     for (name, raw, hash) in objs {
         let s = Signed::decode(&raw).unwrap_or_else(|r| panic!("{name}: {r:?}"));
         assert_eq!(s.encode(), raw, "{name}: re-encoding differs");
@@ -125,6 +125,17 @@ fn objects_built_here_match_the_reference_bytes() {
         ephemeral: true,
     };
     assert_eq!(sign(authkey, 1).encode(), by_name("authkey"));
+    let okey_id: KeyId = unhex(d["ownedkey"]["key_id"].as_str().unwrap());
+    let osecret: [u8; 16] = unhex(d["ownedkey"]["secret"].as_str().unwrap());
+    let ok = Ed25519KeyPair::from_seed_unchecked(&authkey_seed(&okey_id, &osecret)).unwrap();
+    assert_eq!(hex::encode(ok.public_key().as_ref()), d["ownedkey"]["public"].as_str().unwrap());
+    let ownedkey = Object::OwnedKey {
+        key_id: okey_id,
+        public: ok.public_key().as_ref().try_into().unwrap(),
+        name: "build-2".into(),
+        expires: now + 3600,
+    };
+    assert_eq!(sign(ownedkey, 1).encode(), by_name("ownedkey"));
     let proof = ak.sign(&redeem_bytes(&key_id, &ci1, 77, now)).as_ref().try_into().unwrap();
     let redeem = Object::Redeem { key_id, device: ci1, nonce: 77, at: now, proof };
     assert_eq!(sign(redeem, 12).encode(), by_name("redeem"));
@@ -211,7 +222,7 @@ fn the_store_takes_every_object_once() {
     for (name, raw, hash) in objects(&d) {
         assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::Duplicate(unhex(&hash))), "{name}");
     }
-    assert_eq!(st.len(), 46);
+    assert_eq!(st.len(), 47);
     assert_eq!(st.of_kind(Kind::Grant).count(), 7);
     assert_eq!(st.of_kind(Kind::History).count(), 3);
 }
@@ -239,7 +250,7 @@ fn every_refusal_gives_its_reason() {
         let got = st.insert(&raw, &Ed25519).map_err(Refusal::as_str);
         assert_eq!(got, Err(r["reason"].as_str().unwrap()), "{name}");
     }
-    assert_eq!(st.len(), 46);
+    assert_eq!(st.len(), 47);
 }
 
 #[test]

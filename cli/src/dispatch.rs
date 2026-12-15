@@ -609,9 +609,10 @@ pub(crate) async fn async_main() -> Result<()> {
             crate::owner_proof::pending_cmd(action, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Key { action } => match action {
-            crate::cli_def::KeyAction::Create { groups, uses, reusable, expires, ephemeral, auth } => {
+            crate::cli_def::KeyAction::Create { groups, own_devices, name, uses, reusable, expires, ephemeral, auth } => {
                 crate::auth_keys::key_create_cmd(
                     groups,
+                    own_devices.then_some(name.unwrap_or_default()),
                     uses,
                     reusable,
                     expires,

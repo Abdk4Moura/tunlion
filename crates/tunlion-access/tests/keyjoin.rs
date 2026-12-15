@@ -376,3 +376,77 @@ fn a_departure_record_about_one_device_changes_nothing_about_another() {
     o.extend(lefts.iter().cloned());
     assert!(Engine::new(&o, &local, &world(), now).member_until("x1") <= now);
 }
+
+// ---- OWNEDKEY and WITNESS, as `proofs/access_model.py::ownedkey_check` ----
+
+fn ownedkey(id: &str, name: &str) -> Object {
+    Object::OwnedKey { key_id: id.into(), name: name.into(), expires: 10, public: format!("pub-{id}"), signer: cred("pk1") }
+}
+
+/// The model's `ownedkey_check`: every subset of redemptions (one key's, a
+/// second device's, a forged proof, a self-recorded one, one after expiry, one
+/// for a second key witnessed by a key-admitted device), each revocation time,
+/// each cut device, with and without an owner Enrol of x1. The expectation is
+/// restated here independently of the engine.
+#[test]
+fn an_owned_key_admits_exactly_one_device_under_the_signed_name() {
+    let (objs, local) = genesis();
+    let w = world();
+    let recs: [(&str, Rec); 6] = [
+        ("o1", ("x1", 3, 2, true, "pop")),
+        ("o1", ("ci1", 4, 3, true, "dvps")),
+        ("o1", ("ci1", 5, 3, false, "dvps")),
+        ("o1", ("ci1", 6, 3, true, "ci1")),
+        ("o1", ("ci1", 7, 11, true, "pop")),
+        ("o2", ("ci1", 8, 4, true, "x1")),
+    ];
+    let mut cases = 0;
+    for mask in 0u32..(1 << recs.len()) {
+        let subset: Vec<&(&str, Rec)> = recs.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, r)| r).collect();
+        for revoke_at in [None, Some(1i64), Some(3)] {
+            for freeze in [None, Some("pop"), Some("x1")] {
+                for enrol_x1 in [false, true] {
+                    cases += 1;
+                    let mut o = objs.clone();
+                    o.push(ownedkey("o1", "build-2"));
+                    o.push(ownedkey("o2", "build-3"));
+                    o.extend(subset.iter().map(|(k, r)| redeem(k, r)));
+                    if let Some(at) = revoke_at {
+                        o.push(Object::KeyRevoke { key_id: "o1".into(), at, signer: cred("pk1") });
+                    }
+                    if let Some(f) = freeze {
+                        o.push(Object::Freeze(Freeze { device: f.into(), signer: cred("pk1") }));
+                    }
+                    if enrol_x1 {
+                        o.push(Object::Enrol { device: "x1".into(), until: FOREVER, signer: cred("pk1") });
+                    }
+                    let e = Engine::new(&o, &local, &w, 5);
+                    let witness = |r: &str| freeze != Some(r) && (r == "pop" || r == "dvps" || (r == "x1" && enrol_x1));
+                    let mut expect: BTreeMap<String, String> = BTreeMap::new();
+                    for (kid, name, rev) in [("o1", "build-2", revoke_at), ("o2", "build-3", None)] {
+                        let first = subset
+                            .iter()
+                            .filter(|(k, r)| *k == kid && r.3 && r.2 < 10 && rev.is_none_or(|v| r.2 < v) && witness(r.4))
+                            .map(|(_, r)| (r.2, r.0))
+                            .min();
+                        if let Some((_, d)) = first {
+                            if freeze != Some(d) {
+                                expect.insert(d.to_string(), name.to_string());
+                            }
+                        }
+                    }
+                    let got: BTreeMap<String, String> = ["mac", "pop", "dvps", "phone", "x1", "ci1"]
+                        .iter()
+                        .filter_map(|d| e.owned_name(d).map(|n| (d.to_string(), n.clone())))
+                        .collect();
+                    assert_eq!(got, expect, "case {mask} revoke={revoke_at:?} freeze={freeze:?} enrol_x1={enrol_x1}");
+                    for d in got.keys() {
+                        assert!(e.owner_enrolled(d) && e.in_mesh(d) && e.everyone(d), "{d} is not an owner device");
+                    }
+                    assert!(freeze.is_none_or(|f| !got.contains_key(f)), "a cut device was admitted");
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 64 * 3 * 3 * 2);
+}

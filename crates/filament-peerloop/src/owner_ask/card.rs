@@ -360,6 +360,15 @@ impl Words<'_, '_> {
                 let line = format!("For {}, {uses}, until {}", shown.join(", "), self.end(*expires)?);
                 Shown { title: "Make a join key".to_string(), detail: vec![line.clone()], warn: None, scope: Some(line) }
             }
+            Object::OwnedKey { name, expires, .. } => {
+                // The name as signed, or no card: it is the name the joining
+                // device is given.
+                if !shows_as_signed(name) {
+                    return Err(NotShown::Unsupported);
+                }
+                let line = format!("For one of your own devices, named {}, 1 use, until {}", isolate(name), self.end(*expires)?);
+                Shown { title: "Make a join key".to_string(), detail: vec![line.clone()], warn: None, scope: Some(line) }
+            }
             _ => return Err(NotShown::Unsupported),
         })
     }

@@ -134,6 +134,9 @@ pub struct Engine<'a> {
     /// decision cost a millisecond and a listing of every device minutes.
     /// Only filled after `new` returns, from state that no longer changes.
     admissions: std::sync::OnceLock<Vec<(usize, Option<Admissions>)>>,
+    /// The devices owned keys admitted, each with the name its key's signer
+    /// wrote and that key's ID ([`Engine::owned_key_admits`]).
+    owned: std::sync::OnceLock<BTreeMap<Id, (Id, Id)>>,
 }
 
 /// One auth key's admissions: device, first redemption time, admitted by the
@@ -208,6 +211,7 @@ impl<'a> Engine<'a> {
             revoked_allowances: Vec::new(),
             mesh_until: 0,
             admissions: std::sync::OnceLock::new(),
+            owned: std::sync::OnceLock::new(),
         };
         e.ranks();
         e.live_empty = e.anchor_set(&BTreeSet::new());
@@ -237,6 +241,7 @@ impl<'a> Engine<'a> {
         // Nothing asked during construction is kept: the admissions are
         // computed from the finished engine.
         e.admissions = std::sync::OnceLock::new();
+        e.owned = std::sync::OnceLock::new();
         e
     }
 
@@ -652,13 +657,82 @@ impl<'a> Engine<'a> {
             .collect()
     }
 
-    /// When `d`'s enrolment with owner proof (not by key) ends; 0 if it has
-    /// none or is cut.
-    pub fn owner_enrolled_until(&self, d: &str) -> Time {
+    /// When `d`'s `Enrol`, signed with owner proof, ends; 0 if it has none or
+    /// is cut. The only enrolment that lets a device WITNESS a redemption: a
+    /// device an owned key admitted is an owner device everywhere else, but
+    /// witnesses nothing until an owner device has signed its `Enrol`. That
+    /// breaks the cycle key -> witness -> key.
+    pub fn direct_enrolled_until(&self, d: &str) -> Time {
         if !self.device_ok(d) {
             return 0;
         }
         self.enrolments(d).into_iter().max().map_or(0, |e| e.min(self.mesh_until))
+    }
+
+    /// When `d`'s enrolment with owner proof, or by an owned key, ends; 0 if it
+    /// has none or is cut.
+    pub fn owner_enrolled_until(&self, d: &str) -> Time {
+        if !self.device_ok(d) {
+            return 0;
+        }
+        let mut e = self.enrolments(d);
+        if self.owned_key_admits().contains_key(d) {
+            e.push(FOREVER);
+        }
+        e.into_iter().max().map_or(0, |e| e.min(self.mesh_until))
+    }
+
+    /// The device each owned key admitted, with the name its signer wrote
+    /// (OWNEDKEY): one device per key, the earliest valid redemption (by first
+    /// sight here, then recorder time, then device), proved by the key's
+    /// secret, witnessed by a directly enrolled device, strictly before the
+    /// key's expiry and before it was revoked. A key revoked before any
+    /// redemption admits nobody; a device cut afterwards stays cut and does
+    /// not free the key's one use.
+    pub fn owned_key_admits(&self) -> &BTreeMap<Id, (Id, Id)> {
+        self.owned.get_or_init(|| {
+            let mut out = BTreeMap::new();
+            for k in &self.objs {
+                let Object::OwnedKey { key_id, name, expires, public, signer } = k else { continue };
+                if !self.cred_ok(signer) {
+                    continue;
+                }
+                let revoked_at = self.key_revoked_at(key_id);
+                let first = self
+                    .objs
+                    .iter()
+                    .filter_map(|r| match r {
+                        Object::Redeem { key_id: rkid, device, at, signed_by, recorder, .. }
+                            if rkid == key_id
+                                && signed_by.as_ref() == Some(public)
+                                && self.direct_enrolled_until(recorder) > self.now
+                                && *at < *expires
+                                && *at < revoked_at =>
+                        {
+                            let sight = self.world.first_sight.get(&(key_id.clone(), device.clone())).copied().unwrap_or(Time::MAX);
+                            Some((sight, *at, device.clone()))
+                        }
+                        _ => None,
+                    })
+                    .min();
+                if let Some((_, _, device)) = first {
+                    out.insert(device, (name.clone(), key_id.clone()));
+                }
+            }
+            out
+        })
+    }
+
+    /// The name the owner signed in the owned key that admitted `d`, if one did
+    /// and `d` is not cut.
+    pub fn owned_name(&self, d: &str) -> Option<&Id> {
+        self.device_ok(d).then(|| self.owned_key_admits().get(d).map(|(n, _)| n)).flatten()
+    }
+
+    /// The device an owned key admitted, if any (cut or not: the key's one use
+    /// is spent either way).
+    pub fn owned_key_device(&self, key_id: &str) -> Option<&Id> {
+        self.owned_key_admits().iter().find(|(_, (_, k))| k == key_id).map(|(d, _)| d)
     }
 
     /// Enrolled with owner proof (not by key), live, not cut.
@@ -686,13 +760,13 @@ impl<'a> Engine<'a> {
         let mut firsts: BTreeMap<&Id, (Time, Time)> = BTreeMap::new();
         for r in &self.objs {
             let Object::Redeem { key_id: rkid, device, at, signed_by, recorder, .. } = r else { continue };
-            if rkid != key_id || signed_by.as_ref() != Some(public) || !self.owner_enrolled(recorder) {
+            if rkid != key_id || signed_by.as_ref() != Some(public) || self.direct_enrolled_until(recorder) <= self.now {
                 continue;
             }
             if *at >= *expires || *at >= revoked_at {
                 continue;
             }
-            let rec_end = self.owner_enrolled_until(recorder);
+            let rec_end = self.direct_enrolled_until(recorder);
             let e = firsts.entry(device).or_insert((*at, rec_end));
             *e = (e.0.min(*at), e.1.min(rec_end));
         }
@@ -836,6 +910,9 @@ impl<'a> Engine<'a> {
             return 0;
         }
         let mut e = self.enrolments(d);
+        if self.owned_key_admits().contains_key(d) {
+            e.push(FOREVER);
+        }
         if let Some((until, _)) = self.key_join(d) {
             e.push(until);
         }

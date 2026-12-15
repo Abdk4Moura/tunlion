@@ -198,6 +198,9 @@ pub(crate) fn sentence(o: &Object, names: &Names, now: u64, tz: &FixedOffset) ->
         Object::AuthKey { groups, expires, .. } => {
             format!("Make a join key for groups {}, {}", groups.join(", "), until(Some(*expires)))
         }
+        Object::OwnedKey { name, expires, .. } => {
+            format!("Make a join key for your own device {name}, {}", until(Some(*expires)))
+        }
         other => describe_object(other),
     };
     crate::access_target::shown(&text)

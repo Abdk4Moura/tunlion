@@ -151,7 +151,7 @@ impl Store {
             Object::Genesis { cred } | Object::CredAdd { cred } => {
                 self.credentials.entry(cred.key.clone()).or_default().insert(cred.kind);
             }
-            Object::AuthKey { key_id, public, .. } => self.authkeys.entry(*key_id).or_default().push(*public),
+            Object::AuthKey { key_id, public, .. } | Object::OwnedKey { key_id, public, .. } => self.authkeys.entry(*key_id).or_default().push(*public),
             Object::Batch { items } => {
                 for (i, it) in items.iter().enumerate() {
                     self.items.entry(Signed::item_name(&it.object, &s.signer)).or_insert((h, i));
@@ -259,7 +259,7 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
             me().into_iter().collect()
         }
         Object::Grant(g) | Object::Request { grant: g, .. } => grant_target(&g.target).into_iter().collect(),
-        Object::AuthKey { key_id, .. } | Object::Redeem { key_id, .. } | Object::KeyRevoke { key_id, .. } => {
+        Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } | Object::Redeem { key_id, .. } | Object::KeyRevoke { key_id, .. } => {
             vec![Ref::AuthKey(*key_id)]
         }
         Object::Batch { items } => items.iter().flat_map(|i| refs(&i.object, signer)).collect(),

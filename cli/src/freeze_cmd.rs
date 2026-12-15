@@ -321,7 +321,7 @@ pub(crate) fn default_keep(o: &Object, protected: &BTreeSet<DeviceKey>) -> bool 
 /// never batched (added again on their own), and a join key's secret was on
 /// the removed device, so it is made again rather than kept. Pure.
 pub(crate) fn keepable(o: &Object) -> bool {
-    tunlion_owner_proof::batch::batchable(o.kind()).is_ok() && !matches!(o.kind(), Kind::Batch | Kind::AuthKey)
+    tunlion_owner_proof::batch::batchable(o.kind()).is_ok() && !matches!(o.kind(), Kind::Batch | Kind::AuthKey | Kind::OwnedKey)
 }
 
 /// Whether an item was already undone, so removal never offers it: a freeze
@@ -437,7 +437,7 @@ pub(crate) async fn remove_cmd(
                         let resting = ps.store().iter().filter(|(_, x)| x.signer == cred.key).count();
                         format!("a credential, added again on its own; {resting} object(s) signed with it stop counting")
                     }
-                    Object::AuthKey { .. } => "a join key, made again rather than kept".to_string(),
+                    Object::AuthKey { .. } | Object::OwnedKey { .. } => "a join key, made again rather than kept".to_string(),
                     _ => "cannot be re-signed here".to_string(),
                 };
                 ui::say(&format!("    {}  {what}  (remove: {why})", owner_sign::short(&it.name)));
@@ -563,6 +563,7 @@ mod tests {
             devices: vec![],
             expires: u64::MAX,
             ephemeral: false,
+            owned: None,
             revoked,
             revoked_at: None,
             expired: false,

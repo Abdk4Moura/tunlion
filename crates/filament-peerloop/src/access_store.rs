@@ -718,13 +718,20 @@ fn convert_object(
                 signer,
             })
         }
+        Object::OwnedKey { key_id, public, name, expires } => Some(AccessObject::OwnedKey {
+            key_id: key_id_str(key_id),
+            name: name.clone(),
+            expires: to_time(Some(*expires)),
+            public: hash_id(public),
+            signer,
+        }),
         Object::Redeem { key_id, device, nonce, at, proof } => {
             let recorder = signer_pk.device_key()?;
             let msg = redeem_bytes(key_id, device, *nonce, *at);
             let signed_by = store
                 .about(&Ref::AuthKey(*key_id))
                 .find_map(|(_, ak)| match &ak.object {
-                    Object::AuthKey { public, .. }
+                    Object::AuthKey { public, .. } | Object::OwnedKey { public, .. }
                         if UnparsedPublicKey::new(&ED25519, public).verify(&msg, proof).is_ok() =>
                     {
                         Some(hash_id(public))
@@ -952,12 +959,19 @@ pub fn owner_enrolled_devices(
     let now = effective_now(clock_now, store, local_device, local_state);
     let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    // A device an owned key admitted has a `Redeem` and no `Enrol` of its own
+    // until an owner device signs one; the engine decides which redemptions
+    // make an owner device.
     let named: BTreeSet<DeviceKey> = store
         .of_kind(Kind::Enrol)
         .filter_map(|(_, s)| match &s.object {
             Object::Enrol { device, .. } => Some(*device),
             _ => None,
         })
+        .chain(store.of_kind(Kind::Redeem).filter_map(|(_, s)| match &s.object {
+            Object::Redeem { device, .. } => Some(*device),
+            _ => None,
+        }))
         .chain(store.of_kind(Kind::Batch).flat_map(|(_, s)| match &s.object {
             Object::Batch { items } => items
                 .iter()
@@ -985,10 +999,23 @@ pub fn owner_given_names(
     clock_now: u64,
 ) -> BTreeMap<DeviceKey, String> {
     let enrolled = owner_enrolled_devices(store, local_device, local_state, clock_now);
-    let enrols = store.of_kind(Kind::Enrol).filter_map(|(h, s)| match &s.object {
-        Object::Enrol { device, name: Some(n), .. } => Some((*h, *device, n.clone())),
-        _ => None,
-    });
+    // The name the owner wrote in the owned key a device joined with is that
+    // device's `Enrol` name until an `Enrol` or a `Rename` says otherwise
+    // (the zero hash sorts below every real one).
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let bridged = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&bridged.objects, &bridged.local, &bridged.world, now.min(i64::MAX as u64) as i64);
+    let by_key: Vec<(Hash, DeviceKey, String)> = enrolled
+        .iter()
+        .filter_map(|d| engine.owned_name(&device_id(d)).map(|n| ([0u8; 32], *d, n.clone())))
+        .collect();
+    let enrols = store
+        .of_kind(Kind::Enrol)
+        .filter_map(|(h, s)| match &s.object {
+            Object::Enrol { device, name: Some(n), .. } => Some((*h, *device, n.clone())),
+            _ => None,
+        })
+        .chain(by_key);
     let batched = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
         Object::Batch { items } => items
             .iter()
@@ -2043,7 +2070,7 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
 fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
     match &s.object {
         Object::History { .. } | Object::OwnerAsk { .. } => false,
-        Object::AuthKey { key_id, .. } => store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| {
+        Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } => store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| {
             matches!(&r.object, Object::Redeem { device, .. } if device == peer)
         }),
         _ => true,
@@ -2585,6 +2612,7 @@ fn is_membership_object(obj: &Object) -> bool {
         | Object::CredRm { .. }
         | Object::Enrol { .. }
         | Object::AuthKey { .. }
+        | Object::OwnedKey { .. }
         | Object::Redeem { .. }
         | Object::Unfreeze { .. } => true,
         Object::Batch { items } => items.iter().any(|i| is_membership_object(&i.object)),
@@ -2710,6 +2738,7 @@ fn is_phase1_gossip_object(obj: &Object) -> bool {
             | Object::Never { .. }
             | Object::Exception { .. }
             | Object::AuthKey { .. }
+            | Object::OwnedKey { .. }
             | Object::Redeem { .. }
             | Object::KeyRevoke { .. }
             | Object::Batch { .. }
@@ -7148,6 +7177,61 @@ mod tests {
         assert!(got.contains(&laptop), "a frozen member is cut");
         assert!(got.contains(&runner), "a runner whose recorder is frozen is cut");
         assert!(!got.contains(&guest), "the expired guest is still not reported as cut");
+    }
+
+    /// OWNEDKEY end to end through the store: a device that redeems an owned
+    /// key, recorded by a directly enrolled device, is an owner device under
+    /// the name the owner signed in the key, with no owner key signing at
+    /// admission; a second redemption of the one-use key admits nobody; the
+    /// device does not witness a redemption until an owner Enrol names it; an
+    /// owner `Rename` outranks the key's name.
+    #[test]
+    fn an_owned_key_makes_an_owner_device_under_the_signed_name() {
+        let dir = TempDir::new("owned-key-store");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, srv) = gen_ed25519();
+        let (rec_kp, rec) = gen_ed25519();
+        let (box_kp, boxkey) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let key_id: KeyId = [0x44; 8];
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: srv, until: None, name: Some("srv".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None, name: Some("rec".into()) }),
+            sign_phrase(&phrase, Object::OwnedKey { key_id, public: ak_pub, name: "build-2".into(), expires: 10_000 }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let redeem = |who: DeviceKey, nonce: u64| {
+            let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &who, nonce, 50)).as_ref().try_into().unwrap();
+            sign_ed(&rec_kp, Object::Redeem { key_id, device: who, nonce, at: 50, proof })
+        };
+        let enrolled = |ps: &PersistentAccessStore| owner_enrolled_devices(ps.store(), Some(&srv), ps.local_state(), 100);
+        let names = |ps: &PersistentAccessStore| owner_given_names(ps.store(), Some(&srv), ps.local_state(), 100);
+        assert!(!enrolled(&ps).contains(&boxkey), "no redemption yet");
+        ps.insert_signed(&redeem(boxkey, 1)).unwrap();
+        assert!(enrolled(&ps).contains(&boxkey), "the redeemer is an owner device");
+        assert_eq!(names(&ps).get(&boxkey).map(String::as_str), Some("build-2"), "under the name the key carries");
+        assert!(is_owner_enrolled(ps.store(), Some(&srv), ps.local_state(), &boxkey, 100));
+        // One use: the next redeemer is not admitted.
+        ps.insert_signed(&redeem(other, 2)).unwrap();
+        assert!(!enrolled(&ps).contains(&other), "an owned key admits one device");
+        // WITNESS: the admitted device does not witness a redemption yet.
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &other, 3, 51)).as_ref().try_into().unwrap();
+        let by_box = sign_ed(&box_kp, Object::Redeem { key_id, device: other, nonce: 3, at: 51, proof });
+        ps.insert_signed(&by_box).unwrap();
+        assert!(!enrolled(&ps).contains(&other), "a key-admitted device is no witness until an owner Enrol");
+        // A rename outranks the key's name.
+        ps.insert_signed(&sign_phrase(&phrase, Object::Rename { device: boxkey, name: "ci-box".into(), at: 60 })).unwrap();
+        assert_eq!(names(&ps).get(&boxkey).map(String::as_str), Some("ci-box"));
     }
 
     /// Grants and freezes confirmed in a batch (every `pending confirm`, and

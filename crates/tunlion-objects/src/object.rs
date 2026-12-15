@@ -231,6 +231,17 @@ pub enum Object {
         expires: Time,
         ephemeral: bool,
     },
+    /// A key that admits ONE device as an owner device under `name`. The owner
+    /// signs it when the key is made, so the choice (own devices, not a group)
+    /// and the name are bound then; redeeming it needs no owner online.
+    OwnedKey {
+        key_id: KeyId,
+        /// The Ed25519 public key derived from the key's secret.
+        public: [u8; 32],
+        /// The name the device is given.
+        name: String,
+        expires: Time,
+    },
     /// A redemption, recorded (signed) by the admitting member. `proof` is the
     /// joiner's Ed25519 signature over [`crate::redeem_bytes`] with the key
     /// derived from the secret.
@@ -294,6 +305,7 @@ kinds! {
     Never "never" Owner,
     Exception "exception" Owner,
     AuthKey "authkey" Owner,
+    OwnedKey "ownedkey" Owner,
     Redeem "redeem" Device,
     KeyRevoke "keyrevoke" Owner,
     Left "left" Device,
@@ -341,6 +353,7 @@ impl Object {
             Object::Never { .. } => Kind::Never,
             Object::Exception { .. } => Kind::Exception,
             Object::AuthKey { .. } => Kind::AuthKey,
+            Object::OwnedKey { .. } => Kind::OwnedKey,
             Object::Redeem { .. } => Kind::Redeem,
             Object::KeyRevoke { .. } => Kind::KeyRevoke,
             Object::Left { .. } => Kind::Left,
@@ -393,6 +406,11 @@ impl Object {
                 .opt("uses", uses.map(uint))
                 .put("expires", uint(*expires))
                 .put("ephemeral", Value::Bool(*ephemeral)),
+            Object::OwnedKey { key_id, public, name, expires } => m
+                .put("key_id", bytes(key_id))
+                .put("public", bytes(public))
+                .put("name", text(name))
+                .put("expires", uint(*expires)),
             Object::Redeem { key_id, device, nonce, at, proof } => m
                 .put("key_id", bytes(key_id))
                 .put("device", bytes(device))
@@ -513,6 +531,12 @@ impl Object {
                     Value::Bool(b) => *b,
                     _ => return Err(Refusal::Malformed),
                 },
+            },
+            Kind::OwnedKey => Object::OwnedKey {
+                key_id: arr(f.req("key_id")?)?,
+                public: arr(f.req("public")?)?,
+                name: get_text(f.req("name")?)?,
+                expires: get_uint(f.req("expires")?)?,
             },
             Kind::Redeem => Object::Redeem {
                 key_id: arr(f.req("key_id")?)?,

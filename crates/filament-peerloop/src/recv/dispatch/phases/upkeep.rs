@@ -553,6 +553,27 @@ impl RecvLoop<'_> {
                 // departure; the two views can differ on an L3-only link. It
                 // covers key-joined members, which never gossip with us.
                 let _ = ps.record_seen(self_key.as_ref(), &last_seen_snap, raw_now);
+                // A device an owned key admitted gets its owner Enrol from any
+                // owner device that sees it, with no prompt (the key carried
+                // the owner's consent). A device with no owner key here does
+                // nothing; another owner device will.
+                if let Ok(kp) = crate::owner_authority::load_owner_device_signer_in(&config_dir, ps) {
+                    use ring::signature::KeyPair as _;
+                    if let Ok(public) = <[u8; 32]>::try_from(kp.public_key().as_ref()) {
+                        for dk in crate::authkey_access::enrol_owned_devices(
+                            ps,
+                            self_key.as_ref(),
+                            tunlion_objects::PublicKey::ed25519(public),
+                            |m| kp.sign(m).as_ref().to_vec(),
+                            now,
+                        ) {
+                            log_for_lane.say(&format!(
+                                "enrolled {}, which joined with an owned key",
+                                &crate::access_store::device_id(&dk)[..16]
+                            ));
+                        }
+                    }
+                }
                 if let Some(sk) = self_key.filter(|_| !signaling_down) {
                     let due = crate::authkey_access::due_ephemeral_departures(
                         ps.store(),

@@ -60,6 +60,46 @@ pub(crate) fn key_expiry(raw: &str, now: u64) -> Result<u64> {
     }
 }
 
+/// How long a key for one of your own devices lives when `--expires` is not
+/// given, and the longest it may: it makes an owner device, so it is short.
+pub(crate) const OWNED_DEFAULT_EXPIRES: &str = "1h";
+pub(crate) const OWNED_MAX_SECS: u64 = 7 * 86_400;
+
+/// When an owned key made at `now` stops admitting: `--expires`, else 1h, and
+/// never more than 7 days out. Pure.
+pub(crate) fn owned_expiry(raw: Option<&str>, now: u64) -> Result<u64> {
+    let end = key_expiry(raw.unwrap_or(OWNED_DEFAULT_EXPIRES), now)?;
+    if end > now.saturating_add(OWNED_MAX_SECS) {
+        bail_usage!("--expires {}: a key for your own devices lasts at most 7d", raw.unwrap_or_default());
+    }
+    Ok(end)
+}
+
+/// The name an owned key gives the device that joins with it, bound when the
+/// owner signs the key: a usable label that no device of the mesh holds now.
+/// Pure over the names `taken`.
+pub(crate) fn owned_key_name(input: &str, taken: &[String]) -> Result<String> {
+    let Some(label) = crate::device_names::user_label(input) else {
+        bail_usage!("--name '{input}' has no letters or digits to name a device with; use letters, digits and dashes, e.g. build-2");
+    };
+    if filament_peerloop::device_ref::DeviceRef::is_key_name(&label) {
+        bail_usage!("--name '{label}' is shaped like a device key name; give it a name with other letters, e.g. build-2");
+    }
+    if taken.iter().any(|t| t.eq_ignore_ascii_case(&label)) {
+        bail_usage!("--name {label}: a device of this mesh already has that name");
+    }
+    Ok(label)
+}
+
+/// The Touch ID prompt's words for an owned key: it names the device it
+/// makes, so one touch never makes a different key than the person read.
+pub(crate) fn owned_key_reason(name: &str, expires: u64) -> String {
+    let until = chrono::DateTime::from_timestamp(expires as i64, 0)
+        .map(|t| t.with_timezone(&chrono::Local).format("%a %-d %b %Y %H:%M").to_string())
+        .unwrap_or_default();
+    format!("{KEY_REASON} for one of your own devices, named {name}: 1 device, until {until}")
+}
+
 /// Group names a key may carry: non-empty, no whitespace, at most 64 bytes,
 /// no duplicates. Pure.
 pub(crate) fn key_groups(groups: &[String]) -> Result<Vec<String>> {
@@ -84,6 +124,7 @@ fn summary_json(k: &AuthKeySummary) -> Value {
     json!({
         "key_id": k.key_id,
         "groups": k.groups,
+        "owned": k.owned,
         "uses": k.uses,
         "used": k.used,
         "devices": k.devices,
@@ -175,6 +216,7 @@ pub(crate) const GROUP_QUESTION: &str =
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn key_create_cmd(
     groups: Vec<String>,
+    own: Option<String>,
     uses: Option<u64>,
     reusable: bool,
     expires: Option<String>,
@@ -187,7 +229,7 @@ pub(crate) async fn key_create_cmd(
     crate::lockdown_off::served_refusal(crate::lockdown_off::served_marked(), KEY_SERVED)?;
     // From the main menu (or typed bare) at a terminal: ask for the group
     // instead of refusing. Without a terminal, --group stays required.
-    let groups = if groups.is_empty() && !json_output && interactive_allowed() {
+    let groups = if own.is_none() && groups.is_empty() && !json_output && interactive_allowed() {
         let g = crate::prompt_line(GROUP_QUESTION)?;
         let g = g.trim();
         if g.is_empty() {
@@ -198,10 +240,22 @@ pub(crate) async fn key_create_cmd(
     } else {
         groups
     };
-    let groups = key_groups(&groups)?;
-    let uses = key_uses(uses, reusable)?;
+    // ONE EXPLICIT CHOICE at creation: group members, or one of your own
+    // devices. Neither is a default, and they share no flags.
+    let owned_name = match &own {
+        Some(raw) => {
+            let taken: Vec<String> = crate::device_names::given_names_here().into_values().collect();
+            Some(owned_key_name(raw, &taken)?)
+        }
+        None => None,
+    };
+    let groups = if owned_name.is_some() { Vec::new() } else { key_groups(&groups)? };
+    let uses = if owned_name.is_some() { Some(1) } else { key_uses(uses, reusable)? };
     let now = now_utc_secs();
-    let expires_at = key_expiry(expires.as_deref().unwrap_or(DEFAULT_EXPIRES), now)?;
+    let expires_at = match owned_name {
+        Some(_) => owned_expiry(expires.as_deref(), now)?,
+        None => key_expiry(expires.as_deref().unwrap_or(DEFAULT_EXPIRES), now)?,
+    };
     if auth.challenge {
         bail_usage!(
             "join-key create cannot print a passkey challenge ahead of time (the record carries a key made at signing); confirm interactively, or pass --phrase-file or --assertion-file"
@@ -221,13 +275,21 @@ pub(crate) async fn key_create_cmd(
     let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
     let root = *ps.store().root();
     let token = AuthKeyToken::generate(&root)?;
-    let object = Object::AuthKey {
-        key_id: token.key_id,
-        public: token.public_key()?,
-        groups: groups.clone(),
-        uses,
-        expires: expires_at,
-        ephemeral,
+    let object = match &owned_name {
+        Some(name) => Object::OwnedKey {
+            key_id: token.key_id,
+            public: token.public_key()?,
+            name: name.clone(),
+            expires: expires_at,
+        },
+        None => Object::AuthKey {
+            key_id: token.key_id,
+            public: token.public_key()?,
+            groups: groups.clone(),
+            uses,
+            expires: expires_at,
+            ephemeral,
+        },
     };
     // Without a terminal (`--json`, the desktop app) and with no proof
     // named on the command line, only the Secure Enclave key signs: it asks a
@@ -262,7 +324,10 @@ pub(crate) async fn key_create_cmd(
         if crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none() {
             return Err(err(ExitKind::Denied, KEY_NEEDS_TOUCH_ID));
         }
-        let reason = key_reason(&groups, uses, expires_at, ephemeral);
+        let reason = match &owned_name {
+            Some(name) => owned_key_reason(name, expires_at),
+            None => key_reason(&groups, uses, expires_at, ephemeral),
+        };
         let signed = crate::touchid::sign_object_for(&config_dir, object, &verifier, &reason)
             .map_err(|e| err(ExitKind::Denied, format!("refused: no join key was made: {e}")))?;
         (signed, None)
@@ -283,6 +348,7 @@ pub(crate) async fn key_create_cmd(
             "key_id": key_id,
             "token": tlk.as_str(),
             "groups": groups,
+            "owned": owned_name,
             "uses": uses,
             "expires": expires_at,
             "ephemeral": ephemeral,
@@ -292,7 +358,10 @@ pub(crate) async fn key_create_cmd(
         ui::say(&format!(
             "{} Join key {key_id} for {} ({}, expires {}{})",
             ui::paint(ui::Tone::Ok, "ok"),
-            groups.join(", "),
+            match &owned_name {
+                Some(name) => format!("your own device {name}"),
+                None => groups.join(", "),
+            },
             match uses {
                 Some(n) => format!("{n} use{}", if n == 1 { "" } else { "s" }),
                 None => "reusable".to_string(),
@@ -322,7 +391,7 @@ pub(crate) fn keys_cmd(json_output: bool) -> Result<()> {
         return Ok(());
     }
     if keys.is_empty() {
-        ui::say("No join keys. Create one with `tunlion join-key create --group <new-group>`.");
+        ui::say("No join keys. Create one with `tunlion join-key create --group <new-group>` (members of a group) or `--own-devices --name <name>` (one of your own devices).");
         return Ok(());
     }
     for k in &keys {
@@ -330,7 +399,10 @@ pub(crate) fn keys_cmd(json_output: bool) -> Result<()> {
             "{}  {:<9} {}  {}  expires {}{}",
             k.key_id,
             state_text(k),
-            k.groups.join(","),
+            match &k.owned {
+                Some(name) => format!("own device {name}"),
+                None => k.groups.join(","),
+            },
             uses_text(k),
             crate::ask_window::end_text(k.expires),
             if k.ephemeral { "  ephemeral" } else { "" },
@@ -538,10 +610,6 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
         }
         return Ok(());
     }
-    // The join-time choice: one of my devices, or temporary. Asked only of a
-    // person at a terminal, before anything is sent; Enter, a pipe and
-    // `--json` are temporary, as a key join always was.
-    let mine = !json_output && ask_mine()?;
     let self_key = crate::overlay::overlay_pubkey_bytes().context("this device's key")?;
     // No key, device or mesh ID in this output: `up` runs in CI logs. `status
     // --json` names them for a caller that needs them.
@@ -563,14 +631,27 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
     .await
     .map_err(|e| err(ExitKind::Denied, format!("key join refused: {e}")))?;
     if !json_output {
-        ui::say(&format!(
-            "  {} joined the key's mesh (groups: {}{})",
-            ui::paint(ui::Tone::Ok, "ok"),
-            outcome.groups.join(", "),
-            if outcome.ephemeral { "; ephemeral: ends on `tunlion down`" } else { "" },
-        ));
-        if mine {
-            file_mine(&config_dir);
+        if outcome.groups.is_empty() {
+            // An owned key: one of the owner's devices, under the name the
+            // owner signed. There is nothing left to choose.
+            let name = crate::device_names::given_names_here().get(&self_key).cloned().unwrap_or_default();
+            ui::say(&format!(
+                "  {} joined as one of your own devices{}",
+                ui::paint(ui::Tone::Ok, "ok"),
+                if name.is_empty() { String::new() } else { format!(": {name}") },
+            ));
+        } else {
+            ui::say(&format!(
+                "  {} joined the key's mesh (groups: {}{})",
+                ui::paint(ui::Tone::Ok, "ok"),
+                outcome.groups.join(", "),
+                if outcome.ephemeral { "; ephemeral: ends on `tunlion down`" } else { "" },
+            ));
+            // The join-time choice, only for a group member and only with a
+            // person at the prompt: one of my devices, or temporary.
+            if ask_mine()? {
+                file_mine(&config_dir);
+            }
         }
     }
     Ok(())
@@ -622,6 +703,45 @@ fn file_mine(config_dir: &std::path::Path) {
     match filament_peerloop::join_mine::file(config_dir, now_utc_secs()) {
         Ok(filed) => ui::say(&format!("  {}", filament_peerloop::join_mine::words::waiting(&filed))),
         Err(e) => ui::say(&format!("  {e:#}. This device stays temporary.")),
+    }
+}
+
+#[cfg(test)]
+mod owned_key_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parses(words: &[&str]) -> bool {
+        crate::Cli::try_parse_from(std::iter::once("tunlion").chain(words.iter().copied())).is_ok()
+    }
+
+    /// The choice at creation is explicit and exclusive: `--own-devices` takes
+    /// a name and none of the group-key flags (single use, no ephemeral, no
+    /// count), and `--name` means nothing without it.
+    #[test]
+    fn an_owned_key_is_its_own_choice_with_none_of_the_group_flags() {
+        assert!(parses(&["join-key", "create", "--own-devices", "--name", "build-2"]));
+        assert!(parses(&["join-key", "create", "--own-devices", "--name", "build-2", "--expires", "2h"]));
+        assert!(parses(&["join-key", "create", "--group", "ci", "--reusable"]));
+        assert!(!parses(&["join-key", "create", "--own-devices"]), "the name is bound at creation");
+        assert!(!parses(&["join-key", "create", "--name", "build-2"]));
+        for refused in [["--group", "ci"], ["--uses", "3"], ["--reusable", ""], ["--ephemeral", ""]] {
+            let mut w = vec!["join-key", "create", "--own-devices", "--name", "build-2"];
+            w.extend(refused.iter().filter(|x| !x.is_empty()));
+            assert!(!parses(&w), "{refused:?} is refused with --own-devices");
+        }
+    }
+
+    #[test]
+    fn an_owned_key_is_short_lived_and_named_once() {
+        assert_eq!(owned_expiry(None, 1_000).unwrap(), 1_000 + 3_600, "one hour by default");
+        assert_eq!(owned_expiry(Some("7d"), 1_000).unwrap(), 1_000 + 7 * 86_400);
+        assert!(owned_expiry(Some("8d"), 1_000).is_err(), "never more than 7 days");
+        assert_eq!(owned_key_name("Build 2", &[]).unwrap(), "build-2");
+        assert!(owned_key_name("build-2", &["Build-2".to_string()]).is_err(), "a name a device holds is refused");
+        assert!(owned_key_name("???", &[]).is_err());
+        assert!(owned_key_name(&"ab".repeat(10), &[]).is_err(), "not shaped like a key name");
+        assert!(owned_key_reason("build-2", 2_000_000_000).contains("one of your own devices, named build-2"));
     }
 }
 

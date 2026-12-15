@@ -122,7 +122,8 @@ fn object_offered(o: &Object, asker: &DeviceKey) -> bool {
         | Object::Remove { .. }
         | Object::Grant(_)
         | Object::Exception { .. }
-        | Object::AuthKey { .. } => true,
+        | Object::AuthKey { .. }
+        | Object::OwnedKey { .. } => true,
         // D8: only a key held on the asker, and never a phrase or a key held
         // elsewhere (those need the phrase).
         Object::CredAdd { cred } => cred.kind != CredKind::Phrase && cred.held_on.as_ref() == Some(asker),

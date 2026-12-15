@@ -316,6 +316,7 @@ fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
         Object::AuthKey { groups, uses, expires, ephemeral, .. } => {
             crate::auth_keys::key_reason(groups, *uses, *expires, *ephemeral)
         }
+        Object::OwnedKey { name, expires, .. } => crate::auth_keys::owned_key_reason(name, *expires),
         // A join ask's approval: the prompt names the device in words, as
         // the card did (one title for every surface).
         Object::Enrol { device, until: None, .. } => crate::join_mine_cmd::title_from(device, name),
@@ -437,6 +438,10 @@ fn describe_object_raw(obj: &Object) -> String {
             hex::encode(key_id),
             groups.join(","),
             uses
+        ),
+        Object::OwnedKey { key_id, name, expires, .. } => format!(
+            "create join key {} for one of your own devices named {name} (1 use, expires {expires})",
+            hex::encode(key_id)
         ),
         Object::KeyRevoke { key_id, at } => {
             format!("revoke join key {} at {at}", hex::encode(key_id))

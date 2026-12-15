@@ -1339,6 +1339,15 @@ pub(crate) enum KeyAction {
         /// devices are in these groups only, never in Everyone.
         #[arg(long = "group", value_name = "NAME")]
         groups: Vec<String>,
+        /// Make the key for ONE OF YOUR OWN devices instead of a group: the
+        /// device that joins with it becomes one of your devices (it lists and
+        /// reaches everything yours do), named NAME, with no owner online at
+        /// 3 a.m. Single use, shown once, 1h by default (7d at most).
+        #[arg(long = "own-devices", conflicts_with_all = ["groups", "uses", "reusable", "ephemeral"], requires = "name")]
+        own_devices: bool,
+        /// The name the device that joins is given (with --own-devices).
+        #[arg(long, value_name = "NAME", requires = "own_devices")]
+        name: Option<String>,
         /// How many devices may join with it (default 1).
         #[arg(long, value_name = "N")]
         uses: Option<u64>,
@@ -1346,7 +1355,7 @@ pub(crate) enum KeyAction {
         #[arg(long)]
         reusable: bool,
         /// When it stops admitting: a duration (30d, 12h) or a UTC date
-        /// (2026-12-31). Default 90d.
+        /// (2026-12-31). Default 90d (1h with --own-devices).
         #[arg(long, value_name = "WHEN")]
         expires: Option<String>,
         /// A joined device's membership ends on `tunlion down`, or after 30

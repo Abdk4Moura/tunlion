@@ -384,6 +384,8 @@ def in_prefix(addr, prefix):
 #   ("revoke", grant_obj, s)   ("never", T, verb, s)
 #   ("exception", T, S, verb, until, s)        an allowance: rank 2 or more; until None stands until revoked
 #   ("authkey", kid, groups, uses, expires, ephemeral, pub, s)
+#   ("ownedkey", kid, name, expires, pub, s)   a key that admits ONE device as an
+#                                              owner device under `name` (OWNEDKEY)
 #   ("redeem", kid, dev, nonce, at, proof, recorder)   proof = "sig:"+pub
 #   ("keyrevoke", kid, at, s)
 #   ("batch", items, digest, s)
@@ -754,12 +756,66 @@ class Engine:
     def mesh_until(self):
         return max([o[1] for o in self.of("mesh") if self.cred_ok(o[-1])], default=0)
 
-    def owner_enrolled_until(self, d):
-        """When d's enrolment with owner proof (not by key) ends; 0 if it has
-        none or is cut."""
+    def direct_enrolled_until(self, d):
+        """When d's Enrol signed with owner proof ends; 0 if it has none or is
+        cut. The only enrolment that lets a device witness a redemption
+        (WITNESS): a device admitted by an owned key counts as an owner device
+        everywhere else, but is not itself a witness until an owner device
+        has signed its Enrol, which breaks the cycle key -> witness -> key."""
         if not self.device_ok(d):
             return 0
         e = [o[2] for o in self.of("enrol") if o[1] == d and self.cred_ok(o[-1])]
+        return min(max(e), self.mesh_until()) if e else 0
+
+    def owned_key_admits(self):
+        memo = getattr(self, "_owned_memo", None)
+        if memo is None:
+            memo = self._owned_memo = self._owned_key_admits()
+        return memo
+
+    def _owned_key_admits(self):
+        """{device: name} admitted by owned keys: the earliest valid redemption
+        of each key (by first sight, then recorder time, then device: exactly one
+        device per key), proved by the key's secret, witnessed by a directly
+        enrolled device, before the key's expiry and revocation. The name is the
+        one the owner signed in the key."""
+        out = {}
+        for k in self.of("ownedkey"):
+            _, kid, name, expires, pub, ks = k
+            if not self.cred_ok(ks):
+                continue
+            revoked_at = min([x[2] for x in self.of("keyrevoke") if x[1] == kid and self.cred_ok(x[-1])],
+                             default=FOREVER * 10)
+            valid = []
+            for r in self.of("redeem"):
+                _, rkid, dev, nonce, at, proof, rec = r
+                if rkid != kid:
+                    continue
+                if proof != "sig:" + pub and MUTANT != "owned-unvalidated":
+                    continue
+                if self.direct_enrolled_until(rec) <= self.now and MUTANT != "owned-any-recorder":
+                    continue
+                if (at >= expires or at >= revoked_at) and MUTANT != "owned-no-expiry":
+                    continue
+                valid.append((self.sight.get((kid, dev), FOREVER * 10), at, dev))
+            if not valid:
+                continue
+            for _, _, dev in (sorted(valid) if MUTANT == "owned-many" else sorted(valid)[:1]):
+                out[dev] = name if MUTANT != "owned-own-name" else dev
+        return out
+
+    def owned_name(self, d):
+        """The name the owner signed for the key that admitted d, or None."""
+        return self.owned_key_admits().get(d) if self.device_ok(d) else None
+
+    def owner_enrolled_until(self, d):
+        """When d's enrolment with owner proof (or an owned key) ends; 0 if it
+        has none or is cut."""
+        if not self.device_ok(d):
+            return 0
+        e = [o[2] for o in self.of("enrol") if o[1] == d and self.cred_ok(o[-1])]
+        if d in self.owned_key_admits():
+            e.append(FOREVER)
         if MUTANT == "fleet-counts":
             e += [o[2] for o in self.of("fleetcert") if o[1] == d]
         if MUTANT == "key-ask-enrols":
@@ -787,7 +843,7 @@ class Engine:
                     continue
                 if proof != "sig:" + pub and MUTANT != "unvalidated-key":
                     continue
-                if not self.owner_enrolled(rec) and MUTANT != "any-recorder":
+                if self.direct_enrolled_until(rec) <= self.now and MUTANT != "any-recorder":
                     continue
                 if (at >= expires or at >= revoked_at) and MUTANT != "key-no-expiry":
                     continue
@@ -814,7 +870,7 @@ class Engine:
             # d's first redemption later, never admit it longer).
             until = FOREVER
             if MUTANT != "any-recorder":
-                until = min(self.owner_enrolled_until(rec) for _, dev, rec in valid if dev == d)
+                until = min(self.direct_enrolled_until(rec) for _, dev, rec in valid if dev == d)
             if ephemeral and MUTANT != "ephemeral-forever":
                 # ends on `tunlion down`, or when a member's departure record
                 # counts in this view (DEPARTURE)
@@ -873,6 +929,8 @@ class Engine:
         if not self.device_ok(d):
             return 0
         e = [o[2] for o in self.of("enrol") if o[1] == d and self.cred_ok(o[-1])]
+        if d in self.owned_key_admits():
+            e.append(FOREVER)
         kj = self.key_join(d)
         if kj:
             e.append(kj[0])
@@ -2803,6 +2861,99 @@ def authkey_check():
                     if any(r[4] < min(x[4] for x in mine) and r[2] != d for r in good):
                         return n, f"KEYJOIN violated: {d} took a use another device claimed earlier"
     return n, None
+
+
+# --- OWNEDKEY: a key that admits one device as an owner device ----------------
+# ("ownedkey", kid, name, expires, pub, signer) is signed by an owner credential
+# when the key is made: the owner chose, at creation, that whoever redeems it
+# becomes one of the owner's devices under `name`. Membership needs no owner
+# online: it is derived from that signed object plus the redemption proof,
+# exactly like a key-joined member, but into the owner's devices.
+#
+# OWNEDKEY  A key admits exactly ONE device (the earliest valid redemption), as
+#           an owner device (enrolled, in the mesh, in everyone), under exactly
+#           the name the key's signer wrote, and only for a redemption proved by
+#           the key's secret, witnessed by a directly enrolled device, strictly
+#           before the key's expiry and before it was revoked. A key revoked
+#           before any redemption admits nobody. A device cut after admission
+#           stays cut and does not free the key's one use.
+# WITNESS   A device admitted by an owned key is a member and an owner device
+#           in every view, but is not itself a witness of a redemption until an
+#           owner-signed Enrol names it (which owner devices sign on their own
+#           when they next see it, with no prompt: the key already carried the
+#           owner's authority); so no admission chain rests on key-admitted
+#           witnesses alone.
+
+OWNED_NAME = "build-2"
+
+
+def ownedkey_check(mutant=None):
+    """Exhaustive over small sets of redemptions, revocation times, a cut
+    winner and a later owner Enrol of the first admitted device."""
+    objs, local = genesis()
+    key = ("ownedkey", "o1", OWNED_NAME, 10, "pub-o1", "pk1")
+    key2 = ("ownedkey", "o2", "build-3", 10, "pub-o2", "pk1")
+    recs = [("redeem", "o1", "x1", 3, 2, "sig:pub-o1", "pop"),            # earliest valid
+            ("redeem", "o1", "ci1", 4, 3, "sig:pub-o1", "dvps"),          # second device: no second use
+            ("redeem", "o1", "ci1", 5, 3, "forged", "dvps"),
+            ("redeem", "o1", "ci1", 6, 3, "sig:pub-o1", "ci1"),           # recorded by itself
+            ("redeem", "o1", "ci1", 7, 11, "sig:pub-o1", "pop"),          # after expiry
+            ("redeem", "o2", "ci1", 8, 4, "sig:pub-o2", "x1")]            # witnessed by a key-admitted device
+    n = 0
+    for k in range(len(recs) + 1):
+        for subset in itertools.combinations(recs, k):
+            for revoke_at in (None, 1, 3):
+                for freeze in (None, "pop", "x1"):
+                    for enrol_x1 in (False, True):
+                        n += 1
+                        o = objs + [key, key2] + list(subset)
+                        if revoke_at is not None:
+                            o.append(("keyrevoke", "o1", revoke_at, "pk1"))
+                        if freeze:
+                            o.append(("freeze", freeze, "pk1"))
+                        if enrol_x1:
+                            o.append(("enrol", "x1", FOREVER, "pk1"))
+                        e = Engine(o, local, 5)
+                        err = _ownedkey_verdict(e, subset, revoke_at, freeze, enrol_x1)
+                        if err:
+                            return n, "OWNEDKEY violated: " + err
+    return n, None
+
+
+def _ownedkey_verdict(e, subset, revoke_at, freeze, enrol_x1):
+    def witness(r):
+        if r == freeze:
+            return False
+        return r in ("pop", "dvps") or (r == "x1" and enrol_x1)
+    expect = {}
+    for kid, name, exp, pub, rev in (("o1", OWNED_NAME, 10, "pub-o1", revoke_at), ("o2", "build-3", 10, "pub-o2", None)):
+        good = sorted((r[4], r[2]) for r in subset
+                      if r[1] == kid and r[5] == "sig:" + pub and r[4] < exp
+                      and (rev is None or r[4] < rev) and witness(r[6]))
+        if good and good[0][1] != freeze:
+            expect[good[0][1]] = name
+    got = {d: e.owned_name(d) for d in OWN if e.owned_name(d)}
+    if got != expect:
+        return f"admitted {got}, expected {expect} for {subset} revoke={revoke_at} freeze={freeze} enrol_x1={enrol_x1}"
+    for d in got:
+        if not (e.owner_enrolled(d) and e.in_mesh(d) and e.everyone(d)):
+            return f"{d} admitted but not an owner device in the mesh"
+    for d in OWN:
+        if d not in got and d != freeze and not any(o[0] == "enrol" and o[1] == d for o in e.objs) \
+                and e.owner_enrolled(d) and d not in ("mac", "pop", "dvps", "phone"):
+            return f"{d} is an owner device with no admission"
+    if freeze in got:
+        return f"cut device {freeze} admitted"
+    return None
+
+
+OWNEDKEY_MUTANTS = [
+    ("owned-many", "a key admits every valid redeemer, not one device"),
+    ("owned-no-expiry", "a redemption after the key's expiry or revocation counts"),
+    ("owned-unvalidated", "a redemption without the key's secret counts"),
+    ("owned-any-recorder", "a redemption recorded by a device that is not directly enrolled counts"),
+    ("owned-own-name", "the device takes a name other than the one the owner signed"),
+]
 
 
 # --- KEYMINE: a join key, and "one of my devices" (option B) ---------------------
@@ -5483,7 +5634,7 @@ def main(argv):
               ("requests", request_check), ("req-life", request_route_check), ("ask", ask_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
               ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check),
-              ("keymine", keymine_check)]
+              ("keymine", keymine_check), ("ownedkey", ownedkey_check)]
     for name, fn in checks:
         n_cases, e = fn()
         if e:
@@ -5584,6 +5735,8 @@ def main(argv):
             ok &= report(m, "FILTER", what, filter_check(m)[1])
         for m, what in OWNADD_MUTANTS:
             ok &= report(m, "OWNADD|ADOPT", what, with_mutant(m, lambda: own_add_check(m))[1])
+        for m, what in OWNEDKEY_MUTANTS:
+            ok &= report(m, "OWNEDKEY", what, with_mutant(m, ownedkey_check)[1])
         for m, what in KEYMINE_MUTANTS:
             ok &= report(m, "KEYMINE", what, with_mutant(m, lambda: keymine_check(m))[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")

@@ -293,10 +293,19 @@ pub fn root_fingerprint(dir: &Path) -> Option<[u8; 32]> {
 pub fn load_owner_device_signer(
     dir: &Path,
 ) -> Result<ring::signature::Ed25519KeyPair, OwnerSignerError> {
-    use ring::signature::KeyPair as _;
     let ps = open_rooted(dir)?.ok_or_else(|| {
         OwnerSignerError::Refused("this device has no rooted owner-key registry".into())
     })?;
+    load_owner_device_signer_in(dir, &ps)
+}
+
+/// [`load_owner_device_signer`] over a store the caller already holds open
+/// (the daemon's access tick signs inside the store's own lane).
+pub fn load_owner_device_signer_in(
+    dir: &Path,
+    ps: &PersistentAccessStore,
+) -> Result<ring::signature::Ed25519KeyPair, OwnerSignerError> {
+    use ring::signature::KeyPair as _;
     let me = self_device(dir)
         .ok_or_else(|| OwnerSignerError::Identity("this device has no device key".into()))?;
     let path = dir.join("access").join("owner-device.pkcs8");

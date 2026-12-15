@@ -195,7 +195,7 @@ def make(kind, body, sk, pub):
 
 VERBS = ("files", "folders", "shell")
 OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "rename", "remove", "freeze", "unfreeze", "tag", "svctag", "link",
-         "never", "exception", "authkey", "keyrevoke", "batch"}
+         "never", "exception", "authkey", "ownedkey", "keyrevoke", "batch"}
 DEVICE = {"pair", "publish", "history", "request", "left", "redeem", "owner_ask"}
 EITHER = {"grant", "revoke", "answer"}
 CRED_KINDS = {"genesis", "cred_add", "cred_rm"}
@@ -227,6 +227,8 @@ SCHEMA = {
     "exception": [("device", "dev", 1), ("subject", "dev", 1), ("verb", "verb", 1), ("until", "uint", 0)],
     "authkey": [("key_id", "keyid", 1), ("public", "dev", 1), ("groups", "groups", 1), ("uses", "uint", 0),
                 ("expires", "uint", 1), ("ephemeral", "bool", 1)],
+    # a key that admits one device as an owner device, under `name`
+    "ownedkey": [("key_id", "keyid", 1), ("public", "dev", 1), ("name", "text", 1), ("expires", "uint", 1)],
     "redeem": [("key_id", "keyid", 1), ("device", "dev", 1), ("nonce", "uint", 1), ("at", "uint", 1),
                ("proof", "sig64", 1)],
     "keyrevoke": [("key_id", "keyid", 1), ("at", "uint", 1)],
@@ -393,7 +395,7 @@ class Store:
         self.objs[h] = (kind, body, signer)
         if kind in ("genesis", "cred_add"):
             self.creds.setdefault(enc(body["cred"]["key"]), set()).add(body["cred"]["kind"])
-        if kind == "authkey":
+        if kind in ("authkey", "ownedkey"):
             self.authkeys.setdefault(body["key_id"], []).append(body["public"])
         return "new", h
 
@@ -460,6 +462,9 @@ _, BOB_OWNER_PUB = key(30)
 _, SPARE_PUB = key(40)     # named only by the second batch
 KEY_ID = bytes.fromhex("0102030405060708")
 KEY_SECRET = bytes(range(16))
+OKEY_ID = bytes.fromhex("0807060504030201")
+OKEY_SECRET = bytes(range(16, 32))
+OK_PUB = None
 AK, AK_PUB = None, None
 
 
@@ -468,7 +473,8 @@ def ed(pub):
 
 
 def samples():
-    global AK, AK_PUB
+    global AK, AK_PUB, OK_PUB
+    OK_PUB = Ed25519PrivateKey.from_private_bytes(authkey_seed(OKEY_ID, OKEY_SECRET)).public_key().public_bytes_raw()
     AK = Ed25519PrivateKey.from_private_bytes(authkey_seed(KEY_ID, KEY_SECRET))
     AK_PUB = AK.public_key().public_bytes_raw()
     P = (PHRASE, PHRASE_PUB)
@@ -523,6 +529,7 @@ def samples():
     proof = AK.sign(redeem_bytes(KEY_ID, CI1_PUB, 77, NOW))
     add("redeem", "redeem", {"key_id": KEY_ID, "device": CI1_PUB, "nonce": 77, "at": NOW, "proof": proof},
         (DVPS, DVPS_PUB))
+    add("ownedkey", "ownedkey", {"key_id": OKEY_ID, "public": OK_PUB, "name": "build-2", "expires": NOW + 3600}, P)
     add("keyrevoke", "keyrevoke", {"key_id": KEY_ID, "at": NOW + DAY}, P)
     add("left", "left", {"device": CI1_PUB, "at": NOW + 600}, (DVPS, DVPS_PUB))
     add("batch", "batch", {"items": [["freeze", MAC_PUB, {"device": X1_PUB}],
@@ -697,6 +704,7 @@ def build():
                  "mac owner key 3, mac primary-device key 4, mac 10, pop 11, dvps 12, x1 13, ci1 14, ana 20, bob's owner 30",
         "owner_fp": root.hex(),
         "authkey": {"key_id": KEY_ID.hex(), "secret": KEY_SECRET.hex(), "public": AK_PUB.hex()},
+        "ownedkey": {"key_id": OKEY_ID.hex(), "secret": OKEY_SECRET.hex(), "public": OK_PUB.hex()},
         "objects": objs,
         "refusals": refs,
         "history_heads": [{"len": i + 1, "hash": h["hash"]} for i, h in enumerate(hist)],

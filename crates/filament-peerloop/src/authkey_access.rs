@@ -78,8 +78,9 @@ pub fn store_holds_key(store: &Store, token: &AuthKeyToken) -> bool {
         return false;
     }
     let Ok(public) = token.public_key() else { return false };
-    store.of_kind(Kind::AuthKey).any(|(_, r)| {
-        matches!(&r.object, Object::AuthKey { key_id, public: p, .. } if *key_id == token.key_id && p[..] == public[..])
+    store.of_kind(Kind::AuthKey).chain(store.of_kind(Kind::OwnedKey)).any(|(_, r)| {
+        matches!(&r.object, Object::AuthKey { key_id, public: p, .. } | Object::OwnedKey { key_id, public: p, .. }
+            if *key_id == token.key_id && p[..] == public[..])
     })
 }
 
@@ -344,6 +345,9 @@ pub struct AuthKeySummary {
     pub devices: Vec<String>,
     pub expires: u64,
     pub ephemeral: bool,
+    /// The name the owner signed for the device this key admits as an owner
+    /// device; `None` for a key that admits group members.
+    pub owned: Option<String>,
     pub revoked: bool,
     /// When a live credential revoked it, if one did.
     pub revoked_at: Option<u64>,
@@ -423,9 +427,37 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySu
             devices,
             expires: *expires,
             ephemeral: *ephemeral,
+            owned: None,
             revoked: revoked_at <= now as i64,
             revoked_at: (revoked_at != tunlion_access::FOREVER).then(|| revoked_at.max(0) as u64),
             used_up_at,
+            expired: *expires <= now,
+            signer_live,
+            created_by: creator_id.clone(),
+            created_on: engine.holder_of(&creator_id),
+        });
+    }
+    // Owned keys: one use, no groups; the admitted device is the engine's.
+    for (_, s) in store.of_kind(Kind::OwnedKey) {
+        let Object::OwnedKey { key_id, public, name, expires } = &s.object else { continue };
+        let kid = key_id_str(key_id);
+        let creator_id = cred_id(&s.signer);
+        let signer_live = engine.cred_ok(&tunlion_access::Signer::Credential(creator_id.clone()));
+        let admitted = engine.owned_key_device(&kid).cloned();
+        let revoked_at = engine.key_revoked_at(&kid);
+        out.push(AuthKeySummary {
+            key_id: kid,
+            public: *public,
+            groups: Vec::new(),
+            uses: Some(1),
+            used: usize::from(admitted.is_some()),
+            devices: admitted.filter(|d| engine.owner_enrolled(d)).into_iter().collect(),
+            expires: *expires,
+            ephemeral: false,
+            owned: Some(name.clone()),
+            revoked: revoked_at <= now as i64,
+            revoked_at: (revoked_at != tunlion_access::FOREVER).then(|| revoked_at.max(0) as u64),
+            used_up_at: None,
             expired: *expires <= now,
             signer_live,
             created_by: creator_id.clone(),
@@ -471,10 +503,11 @@ pub fn active_authkey_channels(
     let Some(dk) = local_device else {
         return Vec::new();
     };
-    if !is_owner_enrolled(store, Some(dk), local_state, dk, clock_now) {
+    let now = effective_now(clock_now, store, Some(dk), local_state);
+    // Only a directly enrolled device records a redemption (WITNESS).
+    if !with_engine(store, Some(dk), local_state, clock_now, |e, now| e.direct_enrolled_until(&device_id(dk)) > now as i64) {
         return Vec::new();
     }
-    let now = effective_now(clock_now, store, Some(dk), local_state);
     list_auth_keys(store, Some(dk), local_state, clock_now)
         .into_iter()
         .filter(|k| k.answered_at(now))
@@ -575,6 +608,59 @@ pub struct AdmitterState {
 
 /// Why this device refuses a hello for `key_id` now, if it does. Only the key's
 /// standing: nothing about the device asking, which has proved nothing yet.
+/// Devices an owned key admitted that no owner `Enrol` names yet, each with the
+/// name its key carries. Until one is signed the device is an owner device
+/// everywhere but is no witness of a redemption (WITNESS); an owner device
+/// signs it on its own, because the owner already authorised exactly this
+/// when it signed the key: this device, this name, no expiry. A cut device, or
+/// one the owner has ever enrolled (even to an end), is not due.
+pub fn owned_enrols_due(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Vec<(DeviceKey, String)> {
+    with_engine(store, local_device, local_state, clock_now, |e, _| {
+        e.owned_key_admits()
+            .iter()
+            .filter(|(d, _)| e.device_ok(d) && e.direct_enrolled_until(d) == 0)
+            .filter_map(|(d, (name, _))| Some((parse_device_id(d)?, name.clone())))
+            .collect()
+    })
+}
+
+/// Sign and store the `Enrol` of each device [`owned_enrols_due`] names, as the
+/// signer given (an owner credential live on this device). Returns the
+/// devices enrolled. No prompt: the owned key's own signature is the consent.
+pub fn enrol_owned_devices(
+    ps: &mut PersistentAccessStore,
+    local_device: Option<&DeviceKey>,
+    signer: PublicKey,
+    sign: impl Fn(&[u8]) -> Vec<u8>,
+    clock_now: u64,
+) -> Vec<DeviceKey> {
+    let due = owned_enrols_due(ps.store(), local_device, ps.local_state(), clock_now);
+    let mut done = Vec::new();
+    for (device, name) in due {
+        let enrol = Object::Enrol { device, until: None, name: Some(name) };
+        if ps.insert_signed(&Signed::sign(enrol, signer.clone(), &sign)).is_ok() {
+            done.push(device);
+        }
+    }
+    done
+}
+
+/// What a redemption of `device` made it, now: a group member (its groups), or
+/// one of the owner's devices (no groups, `true`), or nothing.
+fn admitted_by_key(e: &Engine<'_>, device: &str, now: u64) -> Option<(BTreeSet<String>, bool)> {
+    if e.owned_name(device).is_some() && e.owner_enrolled_until(device) > now as i64 {
+        return Some((BTreeSet::new(), true));
+    }
+    e.key_join(device)
+        .filter(|(until, _)| *until > now as i64 && e.device_ok(device))
+        .map(|(_, g)| (g, false))
+}
+
 fn key_refusal(
     store: &Store,
     self_key: &DeviceKey,
@@ -583,7 +669,9 @@ fn key_refusal(
     clock_now: u64,
 ) -> Option<&'static str> {
     with_engine(store, Some(self_key), local_state, clock_now, |engine, now| {
-        if !engine.owner_enrolled(&device_id(self_key)) {
+        // A witness is directly enrolled (WITNESS): a key-admitted device
+        // records nothing until an owner Enrol names it.
+        if engine.direct_enrolled_until(&device_id(self_key)) <= now as i64 {
             return Some("this device cannot admit join keys");
         }
         let kid = key_id_str(key_id);
@@ -650,8 +738,8 @@ impl AdmitterState {
         let sig = v.get("sig").and_then(Value::as_str).and_then(|s| B64.decode(s).ok());
         let signed = sig.is_some_and(|sig| {
             let msg = hello_signing_bytes(&key_id, &device);
-            ps.store().of_kind(Kind::AuthKey).any(|(_, r)| match &r.object {
-                Object::AuthKey { key_id: k, public, .. } if *k == key_id => {
+            ps.store().of_kind(Kind::AuthKey).chain(ps.store().of_kind(Kind::OwnedKey)).any(|(_, r)| match &r.object {
+                Object::AuthKey { key_id: k, public, .. } | Object::OwnedKey { key_id: k, public, .. } if *k == key_id => {
                     UnparsedPublicKey::new(&ED25519, public).verify(&msg, &sig).is_ok()
                 }
                 _ => false,
@@ -736,20 +824,24 @@ impl AdmitterState {
         // Admitted only if the engine now says so (the record is the one
         // whose public key verified the proof, and the use count holds).
         let joined = with_engine(ps.store(), Some(self_key), ps.local_state(), now, |e, now| {
-            e.key_join(&device_id(&ch.device))
-                .filter(|(until, _)| *until > now as i64)
-                .map(|(_, g)| g)
+            admitted_by_key(e, &device_id(&ch.device), now)
         });
-        let Some(groups) = joined else {
+        let Some((groups, owned)) = joined else {
             return make_deny_msg("this key was used up");
         };
         let ephemeral = list_auth_keys(ps.store(), Some(self_key), ps.local_state(), now)
             .iter()
             .any(|k| k.ephemeral && k.devices.contains(&device_id(&ch.device)));
         // What a key-joined device may hold: no history, and no other key's record.
+        // An owned device is one of the owner's devices: it holds what any
+        // of them holds.
         let objects: Vec<String> = crate::access_store::visible_hashes(
             ps.store(),
-            crate::access_store::GossipPeerScope::KeyJoined(ch.device),
+            if owned {
+                crate::access_store::GossipPeerScope::OwnerEnrolled
+            } else {
+                crate::access_store::GossipPeerScope::KeyJoined(ch.device)
+            },
         )
         .iter()
         .filter_map(|h| ps.store().get(h))
@@ -840,9 +932,7 @@ pub fn apply_redeem_ack(
     let _ = mem.insert_many(&refs, &verifier);
     let _ = mem.insert_many(&refs, &verifier);
     let joined = with_engine(&mem, Some(self_key), &LocalState::default(), now, |e, now| {
-        e.key_join(&device_id(self_key))
-            .filter(|(until, _)| *until > now as i64 && e.device_ok(&device_id(self_key)))
-            .map(|(_, g)| g)
+        admitted_by_key(e, &device_id(self_key), now).map(|(g, _)| g)
     });
     let Some(groups) = joined else {
         bail!("the admitting device did not establish a membership for this device");
@@ -1469,6 +1559,71 @@ mod tests {
         let swapped = if last == '2' { '3' } else { '2' };
         let tampered = format!("{}{swapped}", &enc[..enc.len() - 1]);
         assert!(AuthKeyToken::parse(&tampered).map_or(true, |t| !t.made_in(&root)));
+    }
+
+    /// OWNEDKEY through the whole handshake: the member that admits needs no
+    /// owner key (only its own Enrol), the joiner ends up one of the owner's
+    /// devices under the name the key carries, a second redeemer is refused,
+    /// and the admitted device admits nobody until an owner Enrol names it.
+    #[test]
+    fn an_owned_key_admits_one_device_as_an_owner_device_with_no_owner_online() {
+        let (adm_kp, adm) = gen_ed25519();
+        let (j1_kp, j1) = gen_ed25519();
+        let (j2_kp, j2) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let tok = AuthKeyToken::generate(&mesh.root).unwrap();
+        let rec = sign_phrase(
+            &mesh.phrase,
+            Object::OwnedKey { key_id: tok.key_id, public: tok.public_key().unwrap(), name: "build-2".into(), expires: 10_000 },
+        );
+        let d_adm = TempDir::new("owned-adm");
+        let mut ps = mesh.store(&d_adm.0);
+        ps.insert_signed(&rec).unwrap();
+        // The key is listed as an owned key, open, named.
+        let listed = list_auth_keys(ps.store(), Some(&adm), ps.local_state(), 1000);
+        assert_eq!((listed.len(), listed[0].owned.as_deref(), listed[0].uses), (1, Some("build-2"), Some(1)));
+        assert!(listed[0].open_for_joins());
+        assert_eq!(active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 1000).len(), 1);
+
+        let mut state = AdmitterState::default();
+        let (ack, root) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j1_kp, &j1), "p1", 1000);
+        assert_eq!(ack["type"], AUTHKEY_ACK_TYPE, "{ack}");
+        assert_eq!(ack["groups"], serde_json::json!([]), "an owned device joins no group");
+        let d_j1 = TempDir::new("owned-j1");
+        let (groups, eph) = apply_redeem_ack(&d_j1.0, &j1, &root.unwrap(), &ack, 1001).unwrap();
+        assert!(groups.is_empty() && !eph);
+        let j1s = PersistentAccessStore::open(&d_j1.0).unwrap();
+        with_engine(j1s.store(), Some(&j1), j1s.local_state(), 1001, |e, _| {
+            let me = device_id(&j1);
+            assert!(e.owner_enrolled(&me) && e.everyone(&me), "an owner device in its own view");
+            assert_eq!(e.owned_name(&me).map(String::as_str), Some("build-2"));
+        });
+        // One use: the key is spent, and says so.
+        let deny = state.handle_hello(&ps, &adm, "p2", &make_hello_msg(&tok, &j2).unwrap(), 1002);
+        assert_eq!(deny["reason"], "this key was used up", "{deny}");
+        let listed = list_auth_keys(ps.store(), Some(&adm), ps.local_state(), 1002);
+        assert_eq!((listed[0].used, listed[0].devices.len()), (1, 1));
+        // WITNESS: the admitted device is no admitter until an owner Enrol names it.
+        let d_member = TempDir::new("owned-j1-as-member");
+        let mut j1p = mesh.store(&d_member.0);
+        j1p.insert_signed(&rec).unwrap();
+        for r in ps.store().of_kind(Kind::Redeem) {
+            j1p.insert_signed(r.1).unwrap();
+        }
+        assert!(active_authkey_channels(j1p.store(), Some(&j1), j1p.local_state(), 1002).is_empty());
+        j1p.insert_signed(&sign_phrase(&mesh.phrase, Object::Enrol { device: j1, until: None, name: None })).unwrap();
+        assert_eq!(active_authkey_channels(j1p.store(), Some(&j1), j1p.local_state(), 1002).len(), 1);
+        let _ = j2_kp;
+        // An owner device that sees it signs the Enrol itself: this device,
+        // the key's name, no end, once.
+        assert_eq!(owned_enrols_due(ps.store(), Some(&adm), ps.local_state(), 1003), vec![(j1, "build-2".to_string())]);
+        let sk = mesh.phrase.signing_key();
+        let done = enrol_owned_devices(&mut ps, Some(&adm), sk.public_key(), |m| sk.sign(m).to_vec(), 1003);
+        assert_eq!(done, vec![j1]);
+        assert!(owned_enrols_due(ps.store(), Some(&adm), ps.local_state(), 1004).is_empty(), "signed once");
+        let named = crate::access_store::owner_given_names(ps.store(), Some(&adm), ps.local_state(), 1004);
+        assert_eq!(named.get(&j1).map(String::as_str), Some("build-2"));
+        assert_eq!(active_authkey_channels(ps.store(), Some(&j1), ps.local_state(), 1004).len(), 1, "now it witnesses");
     }
 
     #[test]
