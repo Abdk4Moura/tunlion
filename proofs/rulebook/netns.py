@@ -136,7 +136,7 @@ class NetnsMesh(LocalMesh):
                     r = subprocess.run(self.prefix(d) + ["curl", "-sv", "-g", "-m", "5", f"http://[{peer.addr}]:{peer.port}/"], capture_output=True, text=True)
                     f.write(f"$ curl {peer.label} (rc {r.returncode})\n{r.stdout}{r.stderr}\n")
                 for peer in self.devs.values():
-                    if peer is d or not peer.addr_known():
+                    if not peer.addr_known():
                         continue
                     label = (self.j(d, ["status"]).get("names") or {}).get("label")
                     for n in (peer.label, f"{peer.label}.{label}"):
