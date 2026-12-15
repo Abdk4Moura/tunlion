@@ -240,20 +240,15 @@
       "guard_gap": "the rule book's own oracle and journeys are the guard (proofs/rulebook/journeys.py, J1)"
     },
     "owner_ceremony": {
-      "status": "PLANNED",
-      "says": "Every owner-signed action (remove, rename, add, grant, revoke) is one state machine: request, consent, sign behind the OS gate, result with the real reason. NOT BUILT: today remove asks twice and each command signs by itself.",
+      "says": "Every owner-signed action (freeze, unfreeze, rename, remove, grant, revoke, never, owner enrol, join keys, credential add) goes through one ceremony: begin (mode from terminal and flags), ask (one consent, per-item choices), finish (sign behind the owner key / queue / challenge), result.",
       "model": null,
-      "model_gap": "the ceremony is not in the model yet",
-      "code": [],
-      "guard": null,
-      "second_sources": [
-        {
-          "surface": "cli",
-          "pattern": "owner_sign::sign_now\\(",
-          "allow": [],
-          "why": "a command signing an owner object outside the one ceremony (to be removed when it is built)"
-        }
-      ]
+      "model_gap": "the ceremony's states (consent, signed, queued) are not in the model yet; the invariant is 'one consent per ceremony'",
+      "code": [
+        "cli/src/owner_ceremony.rs::begin",
+        "cli/src/owner_ceremony.rs::sign_blocking"
+      ],
+      "guard": "cli/src/owner_ceremony.rs::no_command_signs_an_owner_object_outside_the_ceremony",
+      "second_sources": []
     },
     "owner_authority": {
       "says": "Owner authority has one owner: nothing else reads the owner signing key files or re-derives 'is the owner key here'.",

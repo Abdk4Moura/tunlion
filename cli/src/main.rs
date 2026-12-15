@@ -20,6 +20,7 @@
 mod build_profile;
 mod doc_commands;
 mod codeentry;
+mod owner_ceremony;
 mod keys;
 mod armed;
 mod ask_window;

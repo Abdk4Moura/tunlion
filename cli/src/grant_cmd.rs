@@ -227,24 +227,24 @@ pub(crate) async fn grant_cmd(
         say_warning(warning, json_out);
         return Ok(());
     }
-    match owner_sign::mode_here(json_out, yes, &auth)? {
-        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
-        Mode::Queue => {
-            let (added, count, review) = owner_sign::queue(&[object], me)?;
-            report_queued("grant", &text, added, count, review, json_out)
-        }
-        Mode::Sign => {
-            ui::say(&format!("Grant {text}?"));
-            ui::say("  This is not this device's own access, so it needs owner proof.");
-            if !confirm_yes_no("  Sign it now? [Y/n]: ", true)? {
-                return Err(err(ExitKind::Usage, "cancelled"));
-            }
-            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
-            report_signed("grant", &text, signed.hash(), "owner proof", json_out)?;
-            say_warning(warning, json_out);
-            Ok(())
-        }
+    if let Some(signed) = through_the_ceremony(
+        &mut ps,
+        object,
+        me,
+        &auth,
+        json_out,
+        yes,
+        "grant",
+        &text,
+        vec![format!("Grant {text}?"), "  This is not this device's own access, so it needs owner proof.".into()],
+        "  Sign it now?",
+    )
+    .await?
+    {
+        report_signed("grant", &text, signed.hash(), "owner proof", json_out)?;
+        say_warning(warning, json_out);
     }
+    Ok(())
 }
 
 /// The devices whose enrolment waits in `pending` (a grant queued with it
@@ -316,6 +316,35 @@ pub(crate) fn attach_intro(
         (a, b) => a.or(b),
     };
     Ok(())
+}
+
+/// The owner-proof path every fleet-layer grant, revoke and never takes: ONE
+/// consent (the screen's question), then the ceremony signs, queues or prints
+/// the challenge. `Ok(None)`: the challenge was printed and nothing signed.
+#[allow(clippy::too_many_arguments)]
+async fn through_the_ceremony(
+    ps: &mut filament_peerloop::access_store::PersistentAccessStore,
+    object: Object,
+    me: DeviceKey,
+    auth: &OwnerAuthArgs,
+    json_out: bool,
+    yes: bool,
+    action: &str,
+    text: &str,
+    say: Vec<String>,
+    question: &str,
+) -> Result<Option<tunlion_objects::Signed>> {
+    use crate::owner_ceremony::{Ceremony, Entry, Outcome, Screen};
+    let c = Ceremony::begin(json_out, yes, auth)?;
+    c.ask(&Screen { entries: say.into_iter().map(Entry::Say).collect(), question: question.into(), default_yes: true })?;
+    match c.finish(ps, std::slice::from_ref(&object), me, auth, json_out, true).await? {
+        Outcome::Challenged => Ok(None),
+        Outcome::Queued { added, count, review } => {
+            report_queued(action, text, added, count, review, json_out)?;
+            unreachable!("a queued report always returns the queued exit")
+        }
+        Outcome::Signed(signed) => Ok(Some(signed)),
+    }
 }
 
 fn report_signed(action: &str, text: &str, hash: Hash, by: &str, json_out: bool) -> Result<()> {
@@ -472,21 +501,23 @@ pub(crate) async fn revoke_cmd(grant: String, auth: OwnerAuthArgs, json_out: boo
         let signed = owner_sign::sign_as_device(&mut ps, object).await?;
         return report_signed("revoke", &text, signed.hash(), "this device", json_out);
     }
-    match owner_sign::mode_here(json_out, yes, &auth)? {
-        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
-        Mode::Queue => {
-            let (added, count, review) = owner_sign::queue(&[object], me)?;
-            report_queued("revoke", &text, added, count, review, json_out)
-        }
-        Mode::Sign => {
-            ui::say(&format!("Revoke: {text}?"));
-            if !confirm_yes_no("  Sign the revoke with owner proof? [Y/n]: ", true)? {
-                return Err(err(ExitKind::Usage, "cancelled"));
-            }
-            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
-            report_signed("revoke", &text, signed.hash(), "owner proof", json_out)
-        }
+    if let Some(signed) = through_the_ceremony(
+        &mut ps,
+        object,
+        me,
+        &auth,
+        json_out,
+        yes,
+        "revoke",
+        &text,
+        vec![format!("Revoke: {text}?")],
+        "  Sign the revoke with owner proof?",
+    )
+    .await?
+    {
+        report_signed("revoke", &text, signed.hash(), "owner proof", json_out)?;
     }
+    Ok(())
 }
 
 fn verb_name(v: Verb) -> &'static str {
@@ -539,22 +570,23 @@ pub(crate) async fn never_cmd(
     }
     let object = Object::Never { device: dev, verb: v };
     let text = format!("never {name} on {} ({})", label(&dev), device_id(&dev));
-    match owner_sign::mode_here(json_out, yes, &auth)? {
-        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
-        Mode::Queue => {
-            let (added, count, review) = owner_sign::queue(&[object], me)?;
-            report_queued("never", &text, added, count, review, json_out)
-        }
-        Mode::Sign => {
-            ui::say(&format!("Switch {text} on?"));
-            ui::say("  It wins over every rule. Only that device can switch it off again.");
-            if !confirm_yes_no("  Sign it with owner proof? [Y/n]: ", true)? {
-                return Err(err(ExitKind::Usage, "cancelled"));
-            }
-            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
-            report_signed("never", &describe_object(&signed.object), signed.hash(), "owner proof", json_out)
-        }
+    if let Some(signed) = through_the_ceremony(
+        &mut ps,
+        object,
+        me,
+        &auth,
+        json_out,
+        yes,
+        "never",
+        &text,
+        vec![format!("Switch {text} on?"), "  It wins over every rule. Only that device can switch it off again.".into()],
+        "  Sign it with owner proof?",
+    )
+    .await?
+    {
+        report_signed("never", &describe_object(&signed.object), signed.hash(), "owner proof", json_out)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
