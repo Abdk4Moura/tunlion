@@ -248,13 +248,6 @@ fn observe(k: &WorldKey, labels: &[String]) -> Value {
         .collect();
     let mut l3 = serde_json::Map::new();
     for a in &k.running {
-        // OPEN DIVERGENCE, not yet decided: a removed device's own daemon
-        // keeps admitting overlay routes to members over relay links (the
-        // members do not admit it). The rule book says a revoked device has
-        // none. Its view is left out until the rule book or the daemon moves.
-        if k.removed.contains(a) {
-            continue;
-        }
         for b in labels.iter().filter(|b| *b != a) {
             let has = routes.get(a.as_str()).is_some_and(|r| r.contains(b.as_str()));
             l3.insert(format!("{a}>{b}"), json!(has));
@@ -451,5 +444,22 @@ fn rulebook_journeys() {
             Ok(Some((step, bad))) => panic!("journey {name} diverged at step {step}: {}", serde_json::to_string(&bad).unwrap()),
             Err(step) => panic!("journey {name}: the rule book refuses step {step}"),
         }
+    }
+}
+
+/// KNOWN BUG, red until the daemon is fixed: a removed device must hold no
+/// overlay routes, but its own daemon keeps the ones it admitted (over relay
+/// links) after the owner removes it. Found by `rulebook_fuzz` (seed 1) and
+/// shrunk to these three steps.
+#[test]
+fn a_removed_device_holds_no_overlay_routes() {
+    let seq: Vec<Action> = vec![
+        ("setup".into(), json!({"d": "b"})),
+        ("owned_join".into(), json!({"d": "c"})),
+        ("remove".into(), json!({"d": "c"})),
+    ];
+    let mut d = Driver::new(vec!["a".into(), "b".into(), "c".into()]);
+    if let Ok(Some((step, bad))) = d.run(&seq) {
+        panic!("step {step}: {}", serde_json::to_string(&bad).unwrap());
     }
 }

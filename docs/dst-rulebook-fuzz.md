@@ -39,16 +39,18 @@ Observed: `l3` (the admission decision, no packets). Not observed, so not
 compared: `dns`, `names`, `exec`, `send`, `links`, `members`,
 `reset_empty`. The simulator has no data plane and no exec server.
 
-## Open divergence
+## Known failing case (a daemon bug, the model is right)
 
-A removed device's own daemon keeps admitting overlay routes to members over
-relay links (the members do not admit it). The rule book says a revoked
-device has none. The driver leaves that device's own view out until the rule
-book or the daemon changes.
+A removed device must hold no overlay routes. Its own daemon keeps the ones
+it admitted over relay links after the owner removes it. `rulebook_fuzz`
+(seed 1, 10,000 sequences) finds it and shrinks it to
+`setup b`, `owned_join c`, `remove c` (`l3 c>b`: model false, real true).
+`a_removed_device_holds_no_overlay_routes` pins it and stays red until the
+daemon drops its routes when it learns it is revoked.
 
 ## Known bug it catches
 
 On `aebf1777` (the announce waits on the fleet certificate) the relay
 variant fails: `setup a`, `group_join c` shrinks to those two steps, and the
-journey `code_join_then_owner_add` fails at step 1. On `14dca12b` and later
-10,000 sequences pass.
+journey `code_join_then_owner_add` fails at step 1. On `14dca12b` the
+routing decisions pass; only the failing case above remains.
