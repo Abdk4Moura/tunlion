@@ -1131,12 +1131,18 @@ fn spawn_detached_inner(
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let mut fds = [0i32; 2];
         // SAFETY: pipe2/pipe with two-element array.
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [r.as_raw_fd(), w.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 {
+                unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+            }
+        }
         let w_raw = w.as_raw_fd();
         cmd.env(READY_PIPE_ENV, w_raw.to_string());
         use std::os::unix::process::CommandExt;
