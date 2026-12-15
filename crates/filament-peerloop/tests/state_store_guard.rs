@@ -47,6 +47,19 @@ fn collect_all_tokens(tokens: TokenStream, lits: &mut Vec<String>, idents: &mut 
                         iter.next();
                         continue;
                     }
+                    // `#[cfg(test)]` items are not production code: skip the
+                    // attribute and the item it gates, through its braces.
+                    if g.delimiter() == Delimiter::Bracket && is_cfg_test_attr(g.stream()) {
+                        iter.next();
+                        for t in iter.by_ref() {
+                            if matches!(&t, TokenTree::Group(b) if b.delimiter() == Delimiter::Brace)
+                                || matches!(&t, TokenTree::Punct(p) if p.as_char() == ';')
+                            {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                 }
             }
         }
@@ -66,6 +79,12 @@ fn collect_all_tokens(tokens: TokenStream, lits: &mut Vec<String>, idents: &mut 
             _ => {}
         }
     }
+}
+
+fn is_cfg_test_attr(stream: TokenStream) -> bool {
+    let mut it = stream.into_iter();
+    let (Some(TokenTree::Ident(c)), Some(TokenTree::Group(g))) = (it.next(), it.next()) else { return false };
+    c == "cfg" && g.stream().to_string() == "test"
 }
 
 fn is_doc_attr(stream: TokenStream) -> bool {

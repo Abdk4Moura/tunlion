@@ -1588,17 +1588,30 @@ mod tests {
             concat!("RootKey", "Store"),
             concat!("LegacyU", "serKey"),
         ];
-        let out = std::process::Command::new("git")
-            .args(["ls-files", "crates", "cli", "android", "scripts"])
-            .current_dir(root)
-            .output()
-            .expect("git ls-files must run");
-        assert!(out.status.success(), "git ls-files failed");
-        let listing = String::from_utf8(out.stdout).expect("utf-8 git ls-files");
-        let files: Vec<&str> = listing.lines().filter(|l| !l.is_empty()).collect();
+        // The source tree, walked on disk (the crate spawns no process, so
+        // no console window can flash on Windows). Build output and vendored
+        // trees are not source.
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                if p.is_dir() {
+                    if !matches!(name.as_str(), "target" | "node_modules" | "build" | ".gradle" | ".git") {
+                        walk(&p, root, out);
+                    }
+                } else if let Ok(rel) = p.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        let mut files: Vec<String> = Vec::new();
+        for top in ["crates", "cli", "android", "scripts"] {
+            walk(&root.join(top), root, &mut files);
+        }
         assert!(!files.is_empty(), "guard scanned zero files");
         let mut hits = Vec::new();
-        for rel in files {
+        for rel in &files {
             let p = root.join(rel);
             let is_source = p.extension().is_some_and(|e| {
                 matches!(e.to_str(), Some("rs" | "kt" | "sh" | "py" | "toml" | "md"))

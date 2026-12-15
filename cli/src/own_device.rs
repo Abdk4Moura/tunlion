@@ -715,6 +715,8 @@ mod tests {
         let mut found = Vec::new();
         for f in files {
             let text = std::fs::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+            // A Windows checkout has CRLF line ends: split on one form of them.
+            let text = text.replace("\r\n", "\n");
             let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
             for q in second_questions {
                 if code.contains(q) {
