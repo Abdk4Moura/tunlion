@@ -101,14 +101,8 @@ fn certified_by_line(raw_owner: &str) -> String {
     format!("Certified by {}'s owner key", ui::paint(ui::Tone::Bold, &name))
 }
 
-/// The device that certified this one in a code pairing, as the inviter a
-/// consent may record: the grant's owner certificate, under the same fleet
-/// key as this device's new certificate, both verifying now. Pure.
 fn grant_inviter(grant: &Value, now: u64) -> Option<filament_peerloop::own_enrol::Inviter> {
-    let mine = identity::DeviceCert::from_json(&grant["device_cert"])?;
-    let owner = identity::DeviceCert::from_json(&grant["owner_cert"])?;
-    (owner.user_pub == mine.user_pub && owner.verify(now).is_ok() && mine.verify(now).is_ok())
-        .then_some(filament_peerloop::own_enrol::Inviter { device: owner.device_pub, fleet_user: owner.user_pub })
+    filament_peerloop::own_enrol::inviter_of_grant(grant, now)
 }
 
 /// The one-line dim banner shown right before we open the guided entry on a
