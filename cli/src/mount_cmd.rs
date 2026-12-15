@@ -50,12 +50,15 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
     )?;
 
     let cfg = crate::settings::config_dir();
+    if let Some(what) = not_a_config_dir(&cfg, crate::platform::Paths::home_dir_known().as_deref()) {
+        bail!("refusing to reset: the config dir is {what} ({}). Check TUNLION_CONFIG_DIR.", cfg.display());
+    }
     let mut wiped: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
-    // 3. Remove tunlion's own state files (RESET_STATE). Every failure is
-    //    collected and reported: a reset that silently leaves state behind
-    //    must not call itself a clean slate.
+    // 3. Empty the config dir. Every failure is collected and reported: a
+    //    reset that silently leaves state behind must not call itself a clean
+    //    slate.
     let outcome = reset_state_in(&cfg, &reset_remove);
     wiped.extend(outcome.wiped);
     failed.extend(outcome.failed);
@@ -90,92 +93,6 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
     Ok(())
 }
 
-/// Every piece of tunlion's OWN state under the config dir, with the label
-/// `reset` reports for it. An explicit list (NOT a blanket rmdir of the config
-/// dir) so a mis-set TUNLION_CONFIG_DIR can never take out unrelated files.
-/// A writer that adds a file to the config dir must add it here, or `reset`
-/// stops being the clean slate it says it is. Lock sidecars come last.
-pub(crate) const RESET_STATE: &[(&str, &str)] = &[
-    ("identity", "local device certificate (identity/)"),
-    (filament_peerloop::recv::store::OVERLAY_KEY_FILE, "overlay key"),
-    ("overlay.announce-seq", "overlay announce sequence"),
-    ("device.id", "install id"),
-    (filament_peerloop::recv::store::DEVICES_FILE, "paired-device store (device certs)"),
-    (
-        crate::fleet_support::KEY_REVOCATIONS_FILE,
-        "revoked device keys (forgotten certificate holders)",
-    ),
-    (crate::state_files::CAPS_FILE, "capability store"),
-    ("requests.json", "pending consent requests"),
-    ("expose.json", "exposed-service records"),
-    ("mounts.json", "mount records"),
-    ("l2-allow.json", "L2 forward allowlist"),
-    (filament_transport::net::SIGNALING_DNS_CACHE_FILE, "signaling DNS cache"),
-    ("fleet.rv", "fleet rendezvous secret"),
-    (filament_peerloop::recv::store::ROSTER_FILE, "fleet roster"),
-    ("roster-state.json", "fleet roster state"),
-    (filament_peerloop::recv::store::ARMED_FILE, "armed invitations"),
-    // Safe to remove only because reset also removes the owner key above: an
-    // invitation signed by the old key cannot verify against a new one.
-    (
-        crate::invite_burn::USED_INVITATIONS_FILE,
-        "used invitations (one-use counts)",
-    ),
-    ("ssh_ca_issued.json", "ssh certificate issuance log"),
-    ("ssh_ca_serial", "ssh certificate serial counter"),
-    ("peerconf", "per-peer settings"),
-    ("config", "global settings"),
-    ("diag.jsonl", "diagnostics log"),
-    ("up.log", "daemon session log"),
-    ("daemon.log", "daemon console log"),
-    ("up.pid", "daemon pidfile"),
-    // The daemon's other run-state: its executable record, its single-instance
-    // lock and the local proxy's token. A reset that left these behind was
-    // not a clean slate.
-    ("up.exe", "daemon executable record"),
-    ("up.version", "daemon build record"),
-    ("up.lock", "daemon single-instance lock"),
-    // The inbox the last daemon served (written by `up`; status and doctor
-    // read it). `reset -y` said "clean slate" and kept it.
-    ("up.inbox", "last daemon's inbox marker"),
-    // Process groups the daemon is serving for `exec`, swept at its next
-    // start when it died without ending them.
-    (
-        crate::exec_recv::SERVED_GROUPS_FILE,
-        "served exec process groups",
-    ),
-    ("proxy.token", "local proxy token"),
-    // What the local proxy and the transfer history record. `reset` called the
-    // machine a clean slate while both survived it: proxy.json names the
-    // proxy's address and user, transfers.json every file sent or received,
-    // with peers and digests.
-    ("proxy.json", "local proxy record"),
-    (filament_peerloop::recv::store::TRANSFERS_FILE, "transfer history"),
-    ("down.marker", "last `tunlion down` marker"),
-    ("control.sock", "daemon control socket"),
-    ("mount-profiles", "saved mount profiles"),
-    // tunlion's ssh material (known_hosts pins, bootstrap cache) lives under
-    // {config}/ssh, distinct from the user's ~/.ssh.
-    ("ssh", "ssh host-key pins and bootstrap cache"),
-    ("permissions-migration", "permissions migration stamp"),
-    // The mesh registry (its log, local state, the owner device key, join
-    // codes) and the keys and records the daemon keeps beside it. `join` and
-    // `setup` refuse a config dir that still holds a registry, and a key left
-    // here keeps its old trust.
-    ("access", "mesh registry and owner keys (access/)"),
-    ("identity.ed25519", "device key"),
-    ("expose-bound.json", "bound exposed-service record"),
-    ("l3-state.json", "overlay state"),
-    ("lan.key", "local-network key"),
-    ("lan-port", "local-network port"),
-    ("lan-state.json", "local-network state"),
-    ("names-checked.json", "device-name check cache"),
-    ("names-known.json", "known device names"),
-    ("identity.lock", "identity lock file"),
-    (filament_peerloop::recv::store::DEVICES_LOCK_FILE, "device store lock file"),
-    (filament_peerloop::recv::store::USED_INVITATIONS_LOCK_FILE, "invitation use lock file"),
-];
-
 /// What a reset removed, and what it could not.
 #[derive(Debug, Default)]
 pub(crate) struct ResetOutcome {
@@ -183,63 +100,48 @@ pub(crate) struct ResetOutcome {
     pub(crate) failed: Vec<String>,
 }
 
-/// Remove every RESET_STATE entry under `cfg` through `remove` (Ok(true)
-/// removed, Ok(false) absent, Err could not). Split from `reset_cmd` so the
-/// list and the failure reporting are testable on a temp dir.
+/// Why `cfg` cannot be a tunlion config dir, when it cannot: the filesystem
+/// root or the user's home. The config dir belongs to tunlion entirely, so a
+/// reset empties it; a mis-set `TUNLION_CONFIG_DIR` pointing at one of these
+/// would empty something that is not tunlion's. Pure.
+pub(crate) fn not_a_config_dir(cfg: &std::path::Path, home: Option<&std::path::Path>) -> Option<&'static str> {
+    if cfg.parent().is_none() {
+        return Some("the filesystem root");
+    }
+    if home.is_some_and(|h| h == cfg) {
+        return Some("your home directory");
+    }
+    None
+}
+
+/// Empty `cfg`: remove everything inside it through `remove` (Ok(true)
+/// removed, Ok(false) absent, Err could not). The config dir is tunlion's
+/// alone, so there is no list of names to keep in step with the writers:
+/// whatever a writer puts there is state, and reset removes it. The directory
+/// itself stays (a service may hold it). Split from `reset_cmd` so the failure
+/// reporting is testable on a temp dir.
 pub(crate) fn reset_state_in(
     cfg: &std::path::Path,
     remove: &dyn Fn(&std::path::Path) -> std::io::Result<bool>,
 ) -> ResetOutcome {
     let mut out = ResetOutcome::default();
-    // Files named per peer, which a fixed list cannot spell: the provisional
-    // identity records a code-based transfer writes (`provisional_peer-<id>.json`,
-    // each holding a peer's device key, certificate and user key). One per
-    // transfer piled up, and `reset` called the machine a clean slate while
-    // every one of them survived. Swept before the fixed list, by prefix.
-    let mut per_peer: Vec<std::path::PathBuf> = std::fs::read_dir(cfg)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(is_provisional_identity_file)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    per_peer.sort();
-    let mut provisional = 0usize;
-    for path in &per_peer {
-        match remove(path) {
-            Ok(true) => provisional += 1,
-            Ok(false) => {}
-            Err(e) => out.failed.push(format!("provisional peer identity  ({}): {e}", path.display())),
+    let mut entries: Vec<std::path::PathBuf> = match std::fs::read_dir(cfg) {
+        Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            out.failed.push(format!("config dir  ({}): {e}", cfg.display()));
+            return out;
         }
-    }
-    if provisional > 0 {
-        out.wiped.push(format!(
-            "provisional peer identities: {provisional} file(s)  ({}/provisional_*.json)",
-            cfg.display()
-        ));
-    }
-    for (name, label) in RESET_STATE {
-        // An entry's lock and backup siblings go with it, so a writer that
-        // keeps one beside its file cannot leave it behind.
-        for suffix in ["", ".lock", ".bak"] {
-            let path = cfg.join(format!("{name}{suffix}"));
-            match remove(&path) {
-                Ok(true) => out.wiped.push(format!("{label}  ({})", path.display())),
-                Ok(false) => {}
-                Err(e) => out.failed.push(format!("{label}  ({}): {e}", path.display())),
-            }
+    };
+    entries.sort();
+    for path in entries {
+        match remove(&path) {
+            Ok(true) => out.wiped.push(path.display().to_string()),
+            Ok(false) => {}
+            Err(e) => out.failed.push(format!("{}: {e}", path.display())),
         }
     }
     out
-}
-
-/// A provisional peer identity record: `provisional_<name>.json`. Pure.
-pub(crate) fn is_provisional_identity_file(name: &str) -> bool {
-    name.starts_with("provisional_") && name.ends_with(".json")
 }
 
 pub(crate) fn resolve_mount_plan(
@@ -497,142 +399,63 @@ mod reset_tests {
         dir
     }
 
-    fn populate(dir: &std::path::Path) {
-        for (name, _) in RESET_STATE {
-            let p = dir.join(name);
-            if matches!(*name, "identity" | "ssh" | "mount-profiles") {
-                std::fs::create_dir_all(&p).unwrap();
-                std::fs::write(p.join("inner"), b"x").unwrap();
-            } else {
-                std::fs::write(&p, b"x").unwrap();
+    fn write_all(dir: &std::path::Path, files: &[&str]) {
+        for f in files {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        }
+    }
+
+    fn everything_in(dir: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        fn walk(d: &std::path::Path, base: &std::path::Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                out.push(p.strip_prefix(base).unwrap().display().to_string());
+                if p.is_dir() {
+                    walk(&p, base, out);
+                }
             }
         }
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
     }
 
-    // The files the audit found `reset` leaving behind are on the list.
+    // The config dir is tunlion's alone: after a reset it is EMPTY, whatever
+    // the writers put in it. File names here are those real runs left (an
+    // owner, a joined device and a device made by the previous release, with
+    // lock, temp and backup siblings) plus names no list could know. Nothing
+    // keeps a list of names to fall out of step with the writers.
     #[test]
-    fn reset_list_covers_every_config_dir_writer() {
-        let names: Vec<&str> = RESET_STATE.iter().map(|(n, _)| *n).collect();
-        for must in [
-            "fleet.rv",
-            filament_peerloop::recv::store::ROSTER_FILE,
-            "roster-state.json",
-            filament_peerloop::recv::store::ARMED_FILE,
-            "up.log",
-            "daemon.log",
-            "ssh_ca_issued.json",
-            "ssh_ca_serial",
-            "device.id",
-            "overlay.announce-seq",
-            "up.pid",
-            "up.exe",
-            "up.version",
-            "up.lock",
-            "up.inbox",
-            "exec.groups",
-            "proxy.token",
-            "proxy.json",
-            filament_peerloop::recv::store::TRANSFERS_FILE,
-            "control.sock",
-            "identity",
-            filament_peerloop::recv::store::DEVICES_FILE,
-            crate::state_files::CAPS_FILE,
-            "ssh",
-            filament_peerloop::recv::store::KEY_REVOCATIONS_FILE,
-            filament_peerloop::recv::store::USED_INVITATIONS_FILE,
-            filament_peerloop::recv::store::USED_INVITATIONS_LOCK_FILE,
-        ] {
-            assert!(names.contains(&must), "reset does not remove {must}");
-        }
-    }
-
-    // Per-peer provisional identity records (peer device key, certificate and
-    // user key, one per code-based transfer) are swept by prefix: a reset that
-    // left them was not the clean slate it said it was.
-    #[test]
-    fn reset_removes_every_provisional_peer_identity() {
-        let dir = temp_cfg("prov");
-        for id in ["peer-hNZONFIoto2k9bQ9ABGV", "peer-abc", "bravo"] {
-            std::fs::write(dir.join(format!("provisional_{id}.json")), b"{}").unwrap();
-        }
-        std::fs::write(dir.join("provisional-notes.txt"), b"keep").unwrap();
+    fn after_reset_the_config_dir_is_empty() {
+        let dir = temp_cfg("empty");
+        write_all(&dir, &[
+            "access/access.lock", "access/active", "access/join-codes.json", "access/local.json",
+            "access/local.json.bak", "access/objects.log", "access/owner-device.pkcs8",
+            "identity/device-cert.json", "identity.ed25519", "overlay.ed25519", "config", "config.lock",
+            "devices.json", "devices.json.lock", "caps.json", "armed.json", "fleet.rv", "ssh/known_hosts",
+            "lan.key", "l3-state.json", "up.pid", "provisional_peer-x.json",
+            "a-file-no-writer-has-been-written-for-yet", "nested/deeper/still",
+        ]);
         let out = reset_state_in(&dir, &crate::reset_remove);
         assert!(out.failed.is_empty(), "{:?}", out.failed);
-        assert!(out.wiped.iter().any(|w| w.contains("3 file(s)")), "{:?}", out.wiped);
-        let left: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
-        assert_eq!(left, vec!["provisional-notes.txt".to_string()], "{left:?}");
-        assert!(super::is_provisional_identity_file("provisional_peer-x.json"));
-        assert!(!super::is_provisional_identity_file("provisional_peer-x.json.tmp"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // A real directory: everything on the list goes, nothing else does.
-    #[test]
-    fn reset_removes_all_state_and_only_state() {
-        let dir = temp_cfg("all");
-        populate(&dir);
-        std::fs::write(dir.join("not-ours.txt"), b"keep").unwrap();
-        let out = reset_state_in(&dir, &crate::reset_remove);
-        assert!(out.failed.is_empty(), "{:?}", out.failed);
-        assert_eq!(out.wiped.len(), RESET_STATE.len());
-        for (name, _) in RESET_STATE {
-            assert!(!dir.join(name).exists(), "{name} survived reset");
-        }
-        assert!(dir.join("not-ours.txt").exists(), "reset removed a file it does not own");
+        assert_eq!(everything_in(&dir), Vec::<String>::new(), "reset left something behind");
+        assert!(dir.is_dir(), "the config dir itself stays");
         // Idempotent: a second run finds nothing and fails nothing.
         let again = reset_state_in(&dir, &crate::reset_remove);
         assert!(again.wiped.is_empty() && again.failed.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // The state a real device holds, by the file names real runs left (an
-    // owner, a joined device and a device made by the previous release, with
-    // their lock, temp and backup siblings): after `reset` nothing of it is
-    // left, so a following `join` or `setup` starts from nothing and no old key
-    // or registry keeps old trust. Only a file that is not tunlion's survives.
+    // A dir that does not exist is a clean slate, not an error.
     #[test]
-    fn reset_leaves_none_of_the_state_real_devices_hold() {
-        let dir = temp_cfg("real");
-        let files = [
-            "access/access.lock", "access/active", "access/join-codes.json", "access/join-codes.lock",
-            "access/local.json", "access/local.json.bak", "access/objects.log", "access/pending.json",
-            "access/owner-device.pkcs8", "identity/device-cert.json", "identity.ed25519",
-            "overlay.ed25519", "config", "config.lock", "config.bak", "device.id", "devices.json",
-            "devices.json.lock", "devices.json.bak", "caps.json", "caps.json.lock", "revoked-keys.json",
-            "armed.json", "roster.json", "roster-state.json", "transfers.json", "transfers.json.lock",
-            "used-invitations.json", "used-invitations.json.lock", "fleet.rv", "ssh/known_hosts",
-            "ssh_ca_issued.json", "ssh_ca_serial", "expose-bound.json", "l3-state.json", "lan.key",
-            "lan-port", "lan-state.json", "names-checked.json", "names-known.json",
-            "overlay.announce-seq", "permissions-migration", "proxy.json", "proxy.token", "up.exe",
-            "up.inbox", "up.lock", "up.log", "up.pid", "up.version", "provisional_peer-x.json",
-        ];
-        for f in files {
-            let p = dir.join(f);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, b"x").unwrap();
-        }
-        std::fs::write(dir.join("not-ours.txt"), b"keep").unwrap();
-        let out = reset_state_in(&dir, &crate::reset_remove);
-        assert!(out.failed.is_empty(), "{:?}", out.failed);
-        let mut left = Vec::new();
-        fn walk(d: &std::path::Path, base: &std::path::Path, left: &mut Vec<String>) {
-            for e in std::fs::read_dir(d).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, base, left);
-                } else {
-                    left.push(p.strip_prefix(base).unwrap().display().to_string());
-                }
-            }
-        }
-        walk(&dir, &dir, &mut left);
-        left.sort();
-        assert_eq!(left, ["not-ours.txt"], "reset left tunlion state behind: {left:?}");
+    fn reset_of_a_missing_config_dir_is_empty_and_fine() {
+        let dir = temp_cfg("missing");
         let _ = std::fs::remove_dir_all(&dir);
+        let out = reset_state_in(&dir, &crate::reset_remove);
+        assert!(out.wiped.is_empty() && out.failed.is_empty());
     }
 
     // A deletion that fails is reported, never swallowed: this is what lets
@@ -640,7 +463,7 @@ mod reset_tests {
     #[test]
     fn reset_reports_every_failed_deletion() {
         let dir = temp_cfg("fail");
-        populate(&dir);
+        write_all(&dir, &["fleet.rv", "ssh/known_hosts", "config", "access/active"]);
         let failing = |p: &std::path::Path| -> std::io::Result<bool> {
             if p.ends_with("fleet.rv") || p.ends_with("ssh") {
                 Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
@@ -652,8 +475,18 @@ mod reset_tests {
         assert_eq!(out.failed.len(), 2, "{:?}", out.failed);
         assert!(out.failed.iter().any(|f| f.contains("fleet.rv") && f.contains("denied")));
         assert!(out.failed.iter().any(|f| f.contains("ssh")));
-        assert_eq!(out.wiped.len(), RESET_STATE.len() - 2);
+        assert_eq!(out.wiped.len(), 2, "{:?}", out.wiped);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The one thing reset will not empty: a dir that cannot be tunlion's.
+    #[test]
+    fn reset_refuses_the_root_and_the_home_directory() {
+        let home = std::path::PathBuf::from("/home/someone");
+        assert!(not_a_config_dir(std::path::Path::new("/"), Some(&home)).is_some());
+        assert!(not_a_config_dir(&home, Some(&home)).is_some());
+        assert!(not_a_config_dir(&home.join(".config/tunlion"), Some(&home)).is_none());
+        assert!(not_a_config_dir(std::path::Path::new("/tmp/fm/mac"), None).is_none());
     }
 
     // reset_remove's outcomes: absent is Ok(false), removed is Ok(true) (the

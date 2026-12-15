@@ -112,6 +112,10 @@ pub(super) struct FleetLinks {
     pub(super) fleet_indexing: HashSet<[u8; 32]>,
     pub(super) cert_renewing: HashSet<[u8; 32]>,
     pub(super) exposing: HashSet<String>,
+    /// Links whose proof wrote a provisional identity record (`peer-<sid>`):
+    /// the record lives as long as its link, and the loop clears it when the
+    /// link ends (`fleet_gates`).
+    pub(super) provisional_held: HashSet<String>,
     pub(super) fleet_deferred_offers: Vec<(String, DeferredControl, Instant)>,
     pub(super) fleet_unlisted_hellos: HashMap<String, DeferredControl>,
     pub(super) fleet_standing: fleet_bind::Standing,

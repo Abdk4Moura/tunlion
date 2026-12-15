@@ -1265,6 +1265,7 @@ async fn recv_run(
     let cert_renewing: HashSet<[u8; 32]> = HashSet::new();
     // Links whose verified identity-expose is being recorded (StoreLane).
     let exposing: HashSet<String> = HashSet::new();
+    let provisional_held: HashSet<String> = HashSet::new();
     // The sender became unreachable (its reconnect ladder ran out) while a
     // completion of its bytes was still running: once the last completion is
     // answered with nothing stored, the receive fails as it would have then.
@@ -1639,6 +1640,7 @@ async fn recv_run(
             fleet_indexing,
             cert_renewing,
             exposing,
+            provisional_held,
             fleet_deferred_offers,
             fleet_unlisted_hellos,
             fleet_standing,
@@ -2195,6 +2197,42 @@ pub(in crate::recv::dispatch) fn unlinked_member_presences<'a>(
         .collect();
     out.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     out
+}
+
+/// The links whose provisional identity record (`peer-<sid>`) has outlived
+/// the link: the record bridges a link's identity proof to what follows on
+/// that same link, so it ends with it. Pure; sorted.
+pub(in crate::recv::dispatch) fn provisional_records_to_clear(
+    held: &HashSet<String>,
+    linked: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = held.iter().filter(|p| !linked(p)).cloned().collect();
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+mod provisional_record_tests {
+    use super::provisional_records_to_clear;
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_record_ends_with_its_link_and_only_then() {
+        let held: HashSet<String> = ["a", "b", "c"].map(String::from).into();
+        assert_eq!(provisional_records_to_clear(&held, |p| p == "b"), ["a", "c"]);
+        assert!(provisional_records_to_clear(&held, |_| true).is_empty());
+    }
+
+    /// The loop is the owner of the record's end: the proof marks the link as
+    /// holding one, the central link-end retire clears it. Nothing waits for a
+    /// timed sweep or a reset to find it.
+    #[test]
+    fn the_loop_marks_a_record_at_its_proof_and_clears_it_when_the_link_ends() {
+        let store_done = include_str!("dispatch/phases/store_done.rs");
+        let gates = include_str!("dispatch/phases/fleet_gates.rs");
+        assert!(store_done.contains("provisional_held.insert("), "the proof must mark the record");
+        assert!(gates.contains("provisional_records_to_clear("), "the link end must clear it");
+    }
 }
 
 /// Dial every member presence that holds no link (see

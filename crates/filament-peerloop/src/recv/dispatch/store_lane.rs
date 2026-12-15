@@ -69,6 +69,8 @@ pub(super) enum StoreDone {
     /// Requesting side: a renewal ack was judged and, if accepted, written
     /// as this device's certificate record.
     CertAdopted,
+    /// A link's provisional identity record was cleared when the link ended.
+    ProvisionalCleared,
     /// A verified `identity-expose` was recorded (the provisional identity
     /// record). The loop marks the link proven only now,
     /// after the write, and only while the challenge it answered (`nonce`)

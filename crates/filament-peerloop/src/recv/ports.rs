@@ -176,6 +176,11 @@ pub trait RecvIdentity: Send + Sync {
     fn store_provisional_identity(&self, name: &str, cert: &DeviceCert) -> anyhow::Result<()>;
     fn load_provisional_identity(&self, name: &str) -> Option<DeviceCert>;
     fn clear_provisional_identity(&self, name: &str);
+    /// The record `record_exposed_identity` wrote for link `pid` ends with the
+    /// link. BLOCKING (a file removal): the dispatch runs it off its loop.
+    fn forget_exposed_identity(&self, pid: &str) {
+        self.clear_provisional_identity(&format!("peer-{pid}"));
+    }
     fn local_device_cert(&self) -> Option<DeviceCert>;
     async fn maybe_request_cert_renewal(&self, conn: &Conn, pid: &str);
     /// OWNER SIDE of a renewal asked for by `device_pub`, already proven on

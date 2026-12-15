@@ -43,6 +43,7 @@ impl RecvLoop<'_> {
                 ref mut fleet_indexing,
                 ref mut cert_renewing,
                 ref mut exposing,
+                ref mut provisional_held,
                 ref mut fleet_deferred_offers,
                 ref mut fleet_unlisted_hellos,
                 ref mut fleet_standing,
@@ -323,8 +324,12 @@ impl RecvLoop<'_> {
                     }
                 }
                 StoreDone::CertAdopted => {}
+                StoreDone::ProvisionalCleared => {}
                 StoreDone::IdentityExposed { pid, nonce, cert, record, fps } => {
                     exposing.remove(&pid);
+                    // The proof's record is on disk whether or not the link is
+                    // still the one it answered; its end clears it.
+                    provisional_held.insert(pid.clone());
                     // The proof answered the challenge held for this link
                     // when it was checked. A challenge re-issued since (a
                     // replaced transport, an expired hold) gets its own
