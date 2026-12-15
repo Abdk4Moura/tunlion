@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 import time
@@ -73,7 +74,10 @@ def main():
         steps += len(seq)
         print(json.dumps({"seq": i, "steps": len(seq), "result": "PASS" if r is None else "FAIL"}), flush=True)
         if r is not None:
-            minimal = oracle.shrink(mk, labels, seq) if r.get("divergences") and __import__("os").environ.get("RULEBOOK_SHRINK", "1") != "0" else seq
+            # Each shrink step starts a whole mesh: shrink the first RULEBOOK_SHRINK_MAX
+            # failures of a shard (default 2); the rest are reported as run.
+            budget = int(os.environ.get("RULEBOOK_SHRINK_MAX", "2"))
+            minimal = oracle.shrink(mk, labels, seq) if r.get("divergences") and len(failures) < budget else seq
             failures.append({"seq": i, "failure": r, "sequence": seq, "minimal": minimal})
             print(json.dumps({"failure": r, "minimal": minimal}, default=str), flush=True)
     rep = cov.report()
