@@ -58,14 +58,14 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
     // function keeps no list of its own. A name is known when it is a device's
     // name or the name its requests go under.
     let devices = crate::device_names::known_devices();
+    // A device the owner removed or froze is known (it keeps its name), and
+    // refused in the owner's words before anything is dialled, for every verb
+    // that asks here, whether or not a record of it is left.
+    if let Some(why) = crate::device_names::named_standing_refusal(name) {
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, format!("'{name}' refused: {why}")));
+    }
     if devices.iter().any(|k| k.name == name || k.addr.as_deref() == Some(name)) {
-        // A device the owner removed or froze is known, and refused in the
-        // owner's words before anything is dialled, for every verb that
-        // asks here.
-        return match crate::device_names::named_standing_refusal(name) {
-            Some(why) => Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, format!("'{name}' refused: {why}"))),
-            None => Ok(()),
-        };
+        return Ok(());
     }
     let known: Vec<String> = devices.into_iter().map(|k| k.name).collect();
     // Classified, not left to the text: an unknown device is exit 3 for every

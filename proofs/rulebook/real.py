@@ -419,7 +419,7 @@ class LocalMesh:
             return "ok"
         if "not granted" in o or "no shell access" in o or "capability not granted" in o:
             return "not-granted"
-        if "revoked" in o:
+        if "revoked" in o or "was removed from this mesh" in o:   # the owner removed it: the product says "removed"
             return "revoked"
         if "unknown device" in o or "no device named" in o or "not a member" in o or "holds no record" in o:
             return "not-member"
