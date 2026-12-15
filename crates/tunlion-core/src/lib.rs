@@ -23,6 +23,7 @@ mod devices;
 mod engine_log;
 mod enrollment;
 mod join_codes;
+mod join_input;
 mod lifecycle;
 mod recovery;
 mod link;
@@ -55,6 +56,7 @@ pub use join_codes::{
     OWN_DEVICE_DEFAULT_SECS, SHORT_DEFAULT_SECS,
 };
 pub use recovery::{RecoveryPhraseCheck, RecoveryPhraseProblem, RestoreReceipt};
+pub use join_input::{classify_join_text, format_join_text, JoinTextKind, JoinTextView};
 pub use link::{DeviceFacts, LinkProbe};
 pub use lifecycle::{
     CapabilityOutcome, CapabilityReceipt, EnrollmentStatus, EnrollmentSupport, LiftedKeyBlock,

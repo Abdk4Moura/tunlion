@@ -19,7 +19,6 @@ class DemoCore : TunlionCore {
         demo("ci-runner-7", null, null, CoreRelationship.TEMPORARY, send = CoreAccessState.BLOCKED, expiry = "ends today at 18:00"),
     )
     private var running = true
-    override val demoConsentQuestion: String = "The invitation says its owner is \"Ada\" (owner key 1a2b3c4d). Joining as one of its devices gives that owner full control of this device. Continue?"
     private val demoAsks = DemoAsks()
     override suspend fun ownerAsks(utcOffsetMinutes: Int): CoreOwnerAsks? = demoAsks.asks()
     override suspend fun ownerAskGeneration(): Long = demoAsks.generation()
@@ -36,11 +35,10 @@ class DemoCore : TunlionCore {
     override fun discardIdentity() = Unit
     override suspend fun start(): CoreResult { running = true; return CoreResult.Success }
     override suspend fun stop(): CoreResult { running = false; return CoreResult.Success }
-    override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = CoreJoinOutcome.Failed(no())
+    override suspend fun joinCode(code: String, name: String): CoreJoinOutcome = CoreJoinOutcome.Failed(no())
     override suspend fun receiveCode(code: String): CoreResult = no()
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = InvitationPreviewResult.Failed(no())
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome = CoreJoinOutcome.Failed(no())
-    override suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer = CoreOwnerAnswer.Answered(if (yes) CoreOwnerOutcome.RECORDED else CoreOwnerOutcome.DECLINED)
     override suspend fun devicePolicy(name: String): CoreDevicePolicyResult {
         val d = devices.firstOrNull { it.name == name } ?: return CoreDevicePolicyResult.Failed(no())
         return CoreDevicePolicyResult.Loaded(CoreDevicePolicy(d.name, null, d.relationship, null, d.revoked,

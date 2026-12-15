@@ -137,7 +137,7 @@ internal fun deviceNote(device: CoreDevice): String? {
     return when {
         device.revoked -> "cut off"
         device.expiry != null -> device.expiry
-        send == CoreAccessState.BLOCKED || send == CoreAccessState.PENDING -> "can't send yet"
+        !device.canSendFiles && send != null -> device.actions.first { it.kind == CoreActionKind.SEND }.reason.takeIf { send == CoreAccessState.BLOCKED }
         else -> null
     }
 }

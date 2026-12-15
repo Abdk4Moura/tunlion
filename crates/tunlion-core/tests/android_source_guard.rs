@@ -1,0 +1,117 @@
+//! The Android app renders what the core answers; it decides nothing. This
+//! guard reads the app's Kotlin sources and fails on the patterns of a second
+//! source: a ceremony step the core owns, "online" from a timestamp, a name
+//! made from a key, a permission worked out locally, the rules of what a typed
+//! join text is, a device list read from a file. Each rule names the core
+//! answer to render instead. An allowed use is listed by file with its reason.
+
+use std::path::{Path, PathBuf};
+
+struct Rule {
+    /// The text that marks the pattern (matched on code lines, comments skipped).
+    needle: &'static str,
+    /// Only a line that also holds this, when set.
+    also: Option<&'static str>,
+    /// What the core answers instead.
+    use_instead: &'static str,
+    /// Files (by name) where the pattern is a rendering detail, with the reason in the entry.
+    allowed: &'static [&'static str],
+}
+
+const RULES: &[Rule] = &[
+    Rule { needle: "pendingOwnerConsent", also: None, use_instead: "the core's joining_line (the joiner is told, not asked)", allowed: &[] },
+    Rule { needle: "answerOwner(", also: None, use_instead: "no joiner question exists; the owner's yes is the one consent", allowed: &[] },
+    Rule { needle: "OwnerConsentScreen", also: None, use_instead: "the core's joining_line, shown on the joined screen", allowed: &[] },
+    Rule { needle: "ConsentOutcome", also: None, use_instead: "the core's joining_line", allowed: &[] },
+    Rule { needle: "lastSeen >", also: None, use_instead: "DeviceAccess.presence from the core, never a timestamp", allowed: &[] },
+    Rule { needle: "lastSeen <", also: None, use_instead: "DeviceAccess.presence from the core, never a timestamp", allowed: &[] },
+    Rule { needle: "- lastSeen", also: None, use_instead: "DeviceAccess.presence from the core, never a timestamp", allowed: &[] },
+    Rule {
+        needle: "currentTimeMillis",
+        also: None,
+        use_instead: "a core answer; the wall clock decides no state on the phone",
+        // Connect.kt: the countdown of a code the core gave an end time for.
+        // DevicePage.kt: how long a probe has been waited for.
+        // AskMyPhone.kt: the zone offset the core asks for to word times.
+        // Feedback.kt: the time stamped on a report file name.
+        allowed: &["Connect.kt", "DevicePage.kt", "AskMyPhone.kt", "Feedback.kt"],
+    },
+    Rule { needle: "chunked(4)", also: None, use_instead: "the key words the core gives (DeviceFacts), never formatted from a key here", allowed: &[] },
+    Rule { needle: "canAttemptSend", also: None, use_instead: "DeviceAccess.may_send from the core", allowed: &[] },
+    Rule { needle: "isEffective(", also: None, use_instead: "DeviceAccess.may_send / may_shell from the core", allowed: &[] },
+    Rule { needle: "isPairingCode", also: None, use_instead: "classify_join_text from the core", allowed: &[] },
+    Rule { needle: "isTransferCode", also: None, use_instead: "classify_join_text from the core", allowed: &[] },
+    Rule { needle: "base58", also: None, use_instead: "classify_join_text from the core", allowed: &[] },
+    Rule { needle: "\"filament-invite:", also: None, use_instead: "classify_join_text from the core", allowed: &[] },
+    Rule { needle: "\"tlk_", also: None, use_instead: "classify_join_text from the core", allowed: &[] },
+    Rule { needle: "devices.json", also: None, use_instead: "the core's device list", allowed: &[] },
+    Rule { needle: "access/local.json", also: None, use_instead: "the core's status", allowed: &[] },
+];
+
+fn kotlin_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            // The generated bindings are the core's own surface, not app code.
+            if path.file_name().is_some_and(|n| n == "uniffi") {
+                continue;
+            }
+            kotlin_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "kt") {
+            out.push(path);
+        }
+    }
+}
+
+fn is_comment(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("//") || t.starts_with("/*") || t.starts_with('*')
+}
+
+/// Every violation in `source`: `(line, needle, use_instead)`. Pure.
+fn violations(file: &str, source: &str) -> Vec<(usize, &'static str, &'static str)> {
+    let mut hits = Vec::new();
+    for (i, line) in source.lines().enumerate() {
+        if is_comment(line) {
+            continue;
+        }
+        for rule in RULES {
+            if rule.allowed.contains(&file) || !line.contains(rule.needle) {
+                continue;
+            }
+            if rule.also.is_some_and(|also| !line.to_lowercase().contains(also)) {
+                continue;
+            }
+            hits.push((i + 1, rule.needle, rule.use_instead));
+        }
+    }
+    hits
+}
+
+#[test]
+fn the_guard_sees_each_known_second_source() {
+    let sample = "val a = core.pendingOwnerConsent()\nval b = f.deviceKey?.take(8)?.chunked(4)\nval o = lastSeen > now - 60\nval c = x.canAttemptSend\n// answerOwner( in a comment is fine\n";
+    let found: Vec<&str> = violations("X.kt", sample).iter().map(|v| v.1).collect();
+    assert_eq!(found, ["pendingOwnerConsent", "chunked(4)", "lastSeen >", "canAttemptSend"]);
+}
+
+#[test]
+fn android_renders_the_core_and_decides_nothing() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let mut files = Vec::new();
+    // The debug demo core fabricates sample data and is not shipped.
+    for tree in ["android/app/src/main"] {
+        kotlin_files(&root.join(tree), &mut files);
+    }
+    assert!(!files.is_empty(), "no Kotlin sources found under android/app/src");
+    let mut report = Vec::new();
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let source = std::fs::read_to_string(&path).unwrap();
+        for (line, needle, instead) in violations(&name, &source) {
+            report.push(format!("{}:{line}: `{needle}`; render {instead}", path.strip_prefix(root).unwrap().display()));
+        }
+    }
+    assert!(report.is_empty(), "second sources in the Android app:\n{}", report.join("\n"));
+}

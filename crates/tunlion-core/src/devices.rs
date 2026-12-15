@@ -185,6 +185,11 @@ pub struct DeviceAccess {
     pub revoked: bool,
     pub presence: DevicePresence,
     pub actions: Vec<EffectiveAction>,
+    /// This phone offers to send to the device: the send action is allowed or
+    /// left to the receiver, and not blocked. Clients render it; none decides.
+    pub may_send: bool,
+    /// The terminal is effective for this device here.
+    pub may_shell: bool,
 }
 
 fn action(action: ActionKind, state: AccessState, source: PolicySource, reason: &str) -> ActionPolicy {
@@ -219,7 +224,7 @@ impl Core {
     /// device's access store; no store means nothing is held.
     pub fn devices(&self) -> Result<Vec<DeviceAccess>, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let records = store.devices_snapshot().map_err(crate::store_err)?;
+        let entries = device_entries(&self.dir, &store)?;
         let (granted, enrolled) = engine_access(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         let now = filament_id::now_secs();
@@ -227,10 +232,10 @@ impl Core {
         // Which devices the running engine holds a present link to now: the
         // engine's passive snapshot, never a probe. No engine: all unknown.
         let live = self.live_links();
-        records
+        entries
             .iter()
-            .map(|record| {
-                project_with(record, &store, owner, &granted, &enrolled, now, &profile)
+            .map(|entry| {
+                project_with(&entry.record, &store, owner, &granted, &enrolled, now, &profile, entry.member_key)
                     .map(access_from_policy)
                     .map(|mut access| {
                         if is_live(&access, &live) {
@@ -244,26 +249,102 @@ impl Core {
 
     /// One device's typed policy. Strict: a corrupt devices store is an error,
     /// not a silent "no policy". Read-only and local; no network
-    /// work and no identity bootstrap.
+    /// work and no identity bootstrap. `name` is the name the device list
+    /// shows, or the name its stored record carries.
     pub fn device_policy(&self, name: &str) -> Result<DevicePolicy, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let records = store.devices_snapshot().map_err(crate::store_err)?;
-        let record = records
+        let entries = device_entries(&self.dir, &store)?;
+        let entry = entries
             .iter()
-            .find(|record| record["name"].as_str() == Some(name))
+            .find(|entry| entry.record["name"].as_str() == Some(name))
+            .or_else(|| entries.iter().find(|entry| entry.record["recordName"].as_str() == Some(name)))
             .ok_or_else(|| CoreError::Usage(format!("no known device named '{name}'")))?;
         let (granted, enrolled) = engine_access(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         project_with(
-            record,
+            &entry.record,
             &store,
             owner,
             &granted,
             &enrolled,
             filament_id::now_secs(),
             &ProfileFacts::reduced(),
+            entry.member_key,
         )
     }
+}
+
+/// One row of the device list before projection: a stored record, or a member
+/// the access engine counts that no record holds.
+pub(crate) struct DeviceEntry {
+    pub(crate) record: Value,
+    pub(crate) member_key: Option<[u8; 32]>,
+}
+
+/// The one device list: every stored record, plus every device the access
+/// engine counts a member of this mesh (an owner's enrolled device, a device
+/// admitted by a key) that no record holds, each under the name its owner
+/// signed. The CLI's `devices` reads the same stores through the same
+/// engine functions; a client renders this and keeps no list of its own.
+pub(crate) fn device_entries(dir: &std::path::Path, store: &DeviceStore) -> Result<Vec<DeviceEntry>, CoreError> {
+    use filament_peerloop::access_store::{is_owner_enrolled, owner_enrolled_devices, owner_given_names, PersistentAccessStore};
+    use filament_peerloop::authkey_access::key_members;
+    let records = store.devices_snapshot().map_err(crate::store_err)?;
+    let opened = PersistentAccessStore::has_files(dir).then(|| PersistentAccessStore::open(dir).ok()).flatten();
+    let me = opened.as_ref().and_then(|_| {
+        crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path())
+            .and_then(|k| k.public_key_bytes().ok())
+    });
+    let now = filament_id::now_secs();
+    let (given, enrolled, keyed) = match (opened.as_ref(), me.as_ref()) {
+        (Some(ps), Some(me)) => {
+            let given = owner_given_names(ps.store(), Some(me), ps.local_state(), now);
+            // A device lists the owner's devices only when it is one of them
+            // itself: a temporary member is not shown them as its own.
+            let enrolled = if is_owner_enrolled(ps.store(), Some(me), ps.local_state(), me, now) {
+                owner_enrolled_devices(ps.store(), Some(me), ps.local_state(), now)
+            } else {
+                Vec::new()
+            };
+            let keyed = key_members(ps.store(), Some(me), ps.local_state(), now);
+            (given, enrolled, keyed)
+        }
+        _ => Default::default(),
+    };
+    let key_of = |record: &Value| -> Option<[u8; 32]> { DeviceCert::from_json(&record["deviceCert"]).map(|c| c.device_pub) };
+    let mut out = Vec::new();
+    let mut seen: Vec<[u8; 32]> = Vec::new();
+    for record in records {
+        let mut record = record;
+        if let Some(key) = key_of(&record) {
+            seen.push(key);
+            if let (Some(given), Some(old)) = (given.get(&key), record["name"].as_str().map(str::to_string)) {
+                if *given != old {
+                    record["recordName"] = Value::String(old);
+                    record["name"] = Value::String(given.clone());
+                }
+            }
+        }
+        out.push(DeviceEntry { record, member_key: None });
+    }
+    let mut extra: Vec<([u8; 32], bool)> = enrolled.into_iter().map(|k| (k, false)).collect();
+    extra.extend(keyed.iter().map(|m| (m.device, m.ephemeral)));
+    for (key, ephemeral) in extra {
+        if Some(key) == me || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let name = given
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name);
+        let mut record = serde_json::json!({ "name": name });
+        if ephemeral {
+            record["ephemeral"] = Value::Bool(true);
+        }
+        out.push(DeviceEntry { record, member_key: Some(key) });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -277,6 +358,7 @@ fn project(record: &Value, store: &DeviceStore, now: u64) -> Result<DeviceAccess
         &|_: &[u8; 32]| false,
         now,
         &ProfileFacts::reduced(),
+        None,
     )
     .map(access_from_policy)
 }
@@ -289,13 +371,14 @@ fn project_with(
     enrolled: &dyn Fn(&[u8; 32]) -> bool,
     now: u64,
     profile: &ProfileFacts,
+    member_key: Option<[u8; 32]>,
 ) -> Result<DevicePolicy, CoreError> {
     let name = record["name"]
         .as_str()
         .filter(|name| !name.is_empty())
         .ok_or_else(|| CoreError::Config("device record has no name".into()))?;
     let cert = DeviceCert::from_json(&record["deviceCert"]);
-    let key = cert.as_ref().map(|cert| cert.device_pub);
+    let key = cert.as_ref().map(|cert| cert.device_pub).or(member_key);
     let record_revoked = record_is_revoked(record);
     let key_blocked = key
         .as_ref()
@@ -536,7 +619,12 @@ fn project_with(
 }
 
 fn access_from_policy(policy: DevicePolicy) -> DeviceAccess {
+    let state_of = |kind: ActionKind| policy.actions.iter().find(|a| a.action == kind).map(|a| a.state);
+    let may_send = matches!(state_of(ActionKind::Send), Some(AccessState::Available | AccessState::Unknown));
+    let may_shell = state_of(ActionKind::Terminal) == Some(AccessState::Available);
     DeviceAccess {
+        may_send,
+        may_shell,
         name: policy.name,
         device_key: policy.device_key,
         relationship: policy.relationship,
@@ -737,7 +825,7 @@ mod tests {
         };
         // The access engine allows this key a shell here.
         let granted = |k: &[u8; 32], c: &str| *k == [7u8; 32] && c == "shell";
-        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, 10, &profile).unwrap();
+        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, 10, &profile, None).unwrap();
         let terminal = &policy.actions[2];
         assert_eq!(terminal.action, ActionKind::Terminal);
         assert_eq!(terminal.state, AccessState::Pending);
@@ -767,6 +855,7 @@ mod tests {
             &|_: &[u8; 32]| false,
             10,
             &ProfileFacts::reduced(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -821,5 +910,50 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let core = Core::open(root.path()).unwrap();
         assert!(matches!(core.device_policy("ghost"), Err(CoreError::Usage(_))));
+    }
+
+    /// The Pixel showed two of its four devices: members the owner enrolled
+    /// that no record on this phone holds were missing from the list. The
+    /// list is the access engine's, under the names the owner signed.
+    #[test]
+    fn the_list_holds_every_enrolled_member_under_its_signed_name() {
+        use tunlion_objects::{CredKind, Credential, Object, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        let dir = tempfile::tempdir().unwrap();
+        let me = filament_peerloop::recv::store::OverlayKey::new(
+            dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE),
+        )
+        .public_key_bytes()
+        .unwrap();
+        let (dovm, build1) = ([0xd0u8; 32], [0xb1u8; 32]);
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+        let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(dir.path()).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        let cred = Credential { kind: CredKind::Phrase, key: pk.clone(), label: "phrase".into(), held_on: None };
+        for o in [
+            Object::Genesis { cred },
+            Object::Mesh { window: 7 * 24 * 3600, until: None },
+            Object::Enrol { device: me, until: None, name: Some("pixel".into()) },
+            Object::Enrol { device: dovm, until: None, name: Some("dovm".into()) },
+            Object::Enrol { device: build1, until: None, name: None },
+        ] {
+            ps.insert_signed(&by_owner(o)).unwrap();
+        }
+        ps.record_heard(filament_peerloop::access_store::now_utc_secs()).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        drop(ps);
+        let core = Core::open(dir.path()).unwrap();
+        let list = core.devices().unwrap();
+        let mut names: Vec<&str> = list.iter().map(|d| d.name.as_str()).collect();
+        names.sort();
+        assert_eq!(list.len(), 2, "this device is not its own row: {names:?}");
+        assert!(names.contains(&"dovm"), "{names:?}");
+        assert!(list.iter().all(|d| d.relationship == DeviceRelationship::Fleet), "{list:?}");
+        assert!(list.iter().all(|d| d.device_key.is_some()));
+        let policy = core.device_policy("dovm").unwrap();
+        assert_eq!(policy.device_key.as_deref(), Some(hex::encode(dovm).as_str()));
     }
 }
