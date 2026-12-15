@@ -150,7 +150,7 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
             if !sent_expose {
                 if let Some(cert) = my_cert.as_ref() {
                     let sign = |m: &[u8]| crate::overlay::overlay_sign_possession(m).ok();
-                    if let Some(payload) = crate::pair_cmd::build_identity_expose(
+                    if let Some(payload) = crate::pake_ceremony::build_identity_expose(
                         cer.k().map(|k| k.as_slice()).expect("a confirmed ceremony holds its session key"),
                         &my_fp,
                         &their_fp,
@@ -213,7 +213,7 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
                     bail!("pairing REFUSED: a certificate arrived before key confirmation");
                 };
                 let own = crate::overlay::overlay_pubkey_bytes().ok();
-                let cert = crate::pair_cmd::open_identity_expose(
+                let cert = crate::pake_ceremony::open_identity_expose(
                     &frame,
                     k,
                     Some(fps),
@@ -226,7 +226,7 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
                 peer_cert = Some(cert);
                 if cer.peer_acks_expose() {
                     if let Some(of) = frame["nonce"].as_str() {
-                        if let Some(ack) = crate::pair_cmd::seal_expose_ack(k, of) {
+                        if let Some(ack) = crate::pake_ceremony::seal_expose_ack(k, of) {
                             pair_write(&mut link.send, &ack).await?;
                         }
                     }
@@ -234,7 +234,7 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
             }
             "identity-expose-ack" => {
                 let Some(k) = cer.k() else { continue };
-                if let Some(of) = crate::pair_cmd::open_expose_ack(k, &frame) {
+                if let Some(of) = crate::pake_ceremony::open_expose_ack(k, &frame) {
                     if our_expose_nonce.as_deref() == Some(of.as_str()) {
                         our_expose_acked = true;
                     }
@@ -422,11 +422,9 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
             bail!("{requested} paired, but its certified key is refused here (forgotten or revoked). To let it back in, on your primary device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
         }
     }
-    let records: Vec<Value> = match std::fs::read_to_string(crate::devices_path()) {
-        Ok(raw) => serde_json::from_str(&raw).context("devices.json is not a JSON list")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(anyhow!("cannot read devices.json: {e}")),
-    };
+    let records: Vec<Value> = crate::devices_store::store()
+        .devices_snapshot()
+        .map_err(crate::devices_store::map_error)?;
     if records.iter().any(|d| d["name"].as_str() == Some(&requested)) && crate::device_view::device_record_revoked(&requested) {
         bail!("{requested} paired, but it is REVOKED on this device, so it stays refused. To let it back in, on your primary device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
     }
@@ -724,7 +722,7 @@ pub async fn host_standalone(words: String, nameplate: String) -> Result<()> {
     let full = format!("{words}-{nameplate}");
     ui::say("");
     ui::say(&format!("      {}", ui::paint(ui::Tone::Brand, &full.to_uppercase())));
-    ui::say(&format!("  nearby: {}  (compare with the other screen)", code.label()));
+    // No nearby number is shown (owner ruling): the PAKE code authenticates.
     ui::say(&ui::paint(ui::Tone::Dim, "  waiting for the other device... Ctrl-C cancels"));
 
     let (pair_tx, mut pair_rx) = mpsc::channel::<PairLink>(2);

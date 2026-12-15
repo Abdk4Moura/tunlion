@@ -199,9 +199,9 @@ pub(crate) fn known_from(
         match known.iter_mut().find(|k| k.key.as_ref() == Some(key)) {
             // A record names it, but no pairing proves that name on a link:
             // requests go by its key name.
-            Some(k) if !paired.contains(&k.name) => k.addr = Some(filament_peerloop::petname::key_name(key)),
+            Some(k) if !paired.contains(&k.name) => k.addr = Some(filament_peerloop::device_ref::DeviceRef::for_key(key, None).key_name),
             Some(_) => {}
-            None => known.push(Known { name: filament_peerloop::petname::key_name(key), key: Some(*key), addr: None }),
+            None => known.push(Known { name: filament_peerloop::device_ref::DeviceRef::for_key(key, None).key_name, key: Some(*key), addr: None }),
         }
     }
     known
@@ -211,10 +211,7 @@ pub(crate) fn known_from(
 /// pair secret), each sibling on the owner-signed roster, and each device
 /// that is a member of this mesh through a join key.
 pub(crate) fn known_devices() -> Vec<Known> {
-    let records: Vec<serde_json::Value> = std::fs::read_to_string(crate::devices_store::devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let records = crate::devices_store::store().devices_records();
     let paired: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
     let keys: Vec<[u8; 32]> = key_members_here().iter().map(|m| m.device).collect();
     known_from(&records, &paired, &crate::roster::roster_device_names(), &keys)
@@ -239,7 +236,7 @@ pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
     let mut hits: Vec<&Known> = Vec::new();
     for k in known {
         let Some(key) = k.key else { continue };
-        if filament_peerloop::petname::key_name_matches(input, &key) && !hits.iter().any(|h| h.key == Some(key)) {
+        if filament_peerloop::device_ref::DeviceRef::matches_key(input, &key) && !hits.iter().any(|h| h.key == Some(key)) {
             hits.push(k);
         }
     }
@@ -285,7 +282,7 @@ pub(crate) fn is_key_member_only(name: &str) -> bool {
     if crate::devices_load().iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
         return false;
     }
-    key_members_here().iter().any(|m| filament_peerloop::petname::key_name(&m.device) == name)
+    key_members_here().iter().any(|m| filament_peerloop::device_ref::DeviceRef::for_key(&m.device, None).key_name == name)
 }
 
 /// Normalize a name the person is GIVING a device. Says the final name when it
@@ -300,7 +297,7 @@ pub(crate) fn normalize_new_name(input: &str) -> Result<String> {
             "'{input}' has no letters or digits to name a device with; use letters, digits and dashes, e.g. home-box"
         );
     };
-    if filament_peerloop::petname::is_key_name(&label) {
+    if filament_peerloop::device_ref::DeviceRef::is_key_name(&label) {
         crate::bail_usage!(
             "'{label}' is shaped like a device key name (20 to 64 hex characters), which always means the device holding that key; give it a name with other letters, e.g. home-box"
         );
@@ -617,7 +614,7 @@ mod tests {
         b[31] = 2;
         let known = known_from(&[], &[], &[], &[a, b]);
         // Both have the same key name, so the key name alone is ambiguous too.
-        let kn = filament_peerloop::petname::key_name(&a);
+        let kn = filament_peerloop::device_ref::DeviceRef::for_key(&a, None).key_name;
         assert!(matches!(resolve_known(&kn, &known), Resolution::Ambiguous(_)), "one name, two keys");
         let err = resolve_arg_in(&hex::encode(a)[..40], &known).unwrap_err();
         assert_eq!(crate::exit_codes::classify(&err), crate::exit_codes::ExitKind::UnknownDevice);

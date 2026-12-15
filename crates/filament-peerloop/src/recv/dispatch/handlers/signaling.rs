@@ -117,9 +117,9 @@ impl RecvLoop<'_> {
                 conn.file_roster_entry(p);
                 let r = conn.maybe_adopt(p, true).await;
                 peer_step(daemon, &pid, "access channel digest adoption", r, log.as_ref())?;
-            } else if let Some(uk) = host.user_key() {
+            } else if let Some(pub_bytes) = host.owner_pub() {
                 let enroll_channel =
-                    ports.identity.enroll_channel(&uk.public_key_bytes());
+                    ports.identity.enroll_channel(&pub_bytes);
                 if p["channel"].as_str() == Some(enroll_channel.as_str()) {
                     let r = conn.maybe_adopt(p, true).await;
                     let pid = p["id"].as_str().unwrap_or_default();
@@ -264,7 +264,7 @@ impl RecvLoop<'_> {
             for pid in channel_gone {
                 let name = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
                 // Drop first: its close releases a sync task parked in a write.
-                conn.drop_link(&pid);
+                conn.retire_link(&pid, crate::conn::DropReason::PeerGone);
                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                 // A stale duplicate of a peer that is still linked is
                 // housekeeping, not a departure: it printed "ok alpha
@@ -362,7 +362,7 @@ impl RecvLoop<'_> {
             for pid in gone {
                 let name = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
                 // Drop first: its close releases a sync task parked in a write.
-                conn.drop_link(&pid);
+                conn.retire_link(&pid, crate::conn::DropReason::PeerGone);
                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                 // A stale duplicate of a peer that is still linked is
                 // housekeeping, not a departure: it printed "ok alpha
@@ -799,11 +799,11 @@ impl RecvLoop<'_> {
             let pid = v["id"].as_str().unwrap_or_default().to_string();
             let r = conn.maybe_adopt(&v, true).await;
             peer_step(daemon, &pid, "access channel adoption", r, log.as_ref())?;
-        } else if let Some(uk) = host.user_key() {
+        } else if let Some(pub_bytes) = host.owner_pub() {
             // Enrollment channel: an ephemeral device appeared on
             // enroll_channel(own_owner_pub). Dial it (channel-presence
             // path, no room-join) so the auth-key handshake can run.
-            let ek = ports.identity.enroll_channel(&uk.public_key_bytes());
+            let ek = ports.identity.enroll_channel(&pub_bytes);
             if v["channel"].as_str() == Some(&ek) {
                 let pid = v["id"].as_str().unwrap_or_default().to_string();
                 if !conn.links.contains_key(&pid) && !conn.direct_pending.contains_key(&pid)

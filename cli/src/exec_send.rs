@@ -143,9 +143,6 @@ async fn hang_up_remote(
     sig: Option<TreeSignal>,
     why: &str,
 ) {
-    if t.is_dead() {
-        return;
-    }
     if let Some(sig) = sig {
         let _ = t
             .send_control(&json!({ "type": "exec-signal", "sid": sid, "signal": sig.wire() }))
@@ -204,7 +201,6 @@ const EXEC_OUTPUT_CLOSED: i32 = 141;
 /// healthy idle session hears something every two seconds. A daemon killed
 /// outright used to be noticed only when the transport itself timed out, up
 /// to ~35 s later.
-const EXEC_PEER_SILENT: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// The daemon closed this session's link because it no longer recognizes
 /// this device (`devices forget`, a revocation). A refusal, not a dead link.
@@ -314,9 +310,7 @@ pub(crate) async fn exec_cmd(server: &str, peer: &str, relay: bool, opts: ExecOp
                     && settle_retryable(&e) =>
             {
                 if attempt <= 2 {
-                    crate::ui::say(&format!(
-                        "tunlion: {e} -- re-establishing the link (attempt {attempt})"
-                    ));
+                    crate::render::exec_retrying(&e, attempt);
                 } else {
                     crate::ui::debug(&format!("tunlion: {e} -- retry {attempt}"));
                 }
@@ -488,7 +482,7 @@ async fn exec_once(
     };
     // The acceptor names an end within its warning window (#881).
     if let Some(end) = ack["ends"].as_u64() {
-        crate::ui::say(&ends_soon_line(peer, end, crate::capability::now_secs()));
+        crate::render::exec_ends_soon(peer, end, crate::capability::now_secs());
     }
     // Heartbeats, on their own task so a pump blocked on a slow local
     // consumer never looks like a dead initiator: the acceptor ends the
@@ -536,8 +530,6 @@ async fn exec_once(
         let want_err: Option<u64>;
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
         ticker.tick().await;
-        // Last time anything arrived from the daemon (see EXEC_PEER_SILENT).
-        let mut last_heard = std::time::Instant::now();
         loop {
             tokio::select! {
                 item = out_pipe.recv() => match item {
@@ -553,7 +545,6 @@ async fn exec_once(
                         }
                         // Stamped AFTER the write: time spent blocked on a
                         // slow local reader is not silence from the peer.
-                        last_heard = std::time::Instant::now();
                         ledger.consumed(false);
                         if ledger.due() {
                             let _ = t.send_control(&ledger.grant(sid)).await;
@@ -588,7 +579,6 @@ async fn exec_once(
                             local_closed = true;
                             return local_output_failed(e);
                         }
-                        last_heard = std::time::Instant::now();
                         ledger.consumed(true);
                         if ledger.due() {
                             let _ = t.send_control(&ledger.grant(sid)).await;
@@ -618,7 +608,6 @@ async fn exec_once(
                 },
                 ev = crate::l2::recv_selected_event(&mut rx, t.source_id()) => match ev {
                     Some(crate::net::Ev::Control(_pid, v)) => {
-                        last_heard = std::time::Instant::now();
                         // Forgotten or revoked there while this ran: the daemon
                         // says so before closing the link, and that is a
                         // refusal (exit 4), not a link that died.
@@ -665,7 +654,6 @@ async fn exec_once(
                         }
                     }
                     Some(crate::net::Ev::Chunk(_pid, got, _offset, data)) => {
-                        last_heard = std::time::Instant::now();
                         mux.on_frame(got, data).await;
                     }
                     // Bring-up's LOSER keeps emitting on this shared channel after
@@ -686,12 +674,6 @@ async fn exec_once(
                     // connection is otherwise usable.
                     if mux.transport().is_dead() {
                         return Err(crate::identity_flow::link_died_error(peer, "during exec (the connection is closed)"));
-                    }
-                    if last_heard.elapsed() >= EXEC_PEER_SILENT {
-                        return Err(crate::identity_flow::link_died_error(
-                            peer,
-                            &format!("during exec: no answer for {}s", EXEC_PEER_SILENT.as_secs()),
-                        ));
                     }
                 }
             }

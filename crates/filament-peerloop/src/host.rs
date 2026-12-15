@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use filament_cap::capability::PrincipalKind;
-use filament_id::{DeviceCert, UserKey};
+use filament_id::DeviceCert;
 #[cfg(feature = "mesh")]
 use filament_overlay::Identity;
 use serde_json::Value;
@@ -331,7 +331,7 @@ pub trait HostServices: Send + Sync + 'static {
     }
     /// The owner user key, when this machine holds one. A joined device holds
     /// no user signing key, so this is `None` there.
-    fn user_key(&self) -> Option<UserKey> {
+    fn owner_pub(&self) -> Option<[u8; 32]> {
         None
     }
     /// Create the receiving inbox, applying the host's own permissions policy
@@ -443,14 +443,16 @@ pub trait HostServices: Send + Sync + 'static {
     /// than pretending a route exists. Implementing this and
     /// [`hostname`](HostServices::hostname) is what turns the feature on.
     #[cfg(feature = "mesh")]
-    fn l3_start(
-        &self,
-        _cidr: &str,
+    fn l3_start<'a>(
+        &'a self,
+        _cidr: &'a str,
         _mtu: u32,
         _identity: Option<Identity>,
         _mode: L3Mode,
-    ) -> Result<Arc<dyn MeshTunnel>, String> {
-        Err("this host has no mesh overlay endpoint".to_string())
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Arc<dyn MeshTunnel>, String>> + Send + 'a>,
+    > {
+        Box::pin(async { Err("this host has no mesh overlay endpoint".to_string()) })
     }
     /// Publish the machine-readable L3 state (`state`/`mode`/`reason`) for
     /// sibling processes (`addr --json`, `devices --json`, `expose`).
@@ -915,7 +917,7 @@ mod tests {
         assert_eq!(host.settings_get_str_for("k", Some("peer")), None);
         assert!(!host.settings_get_bool("k"));
         assert_eq!(host.config_dir(), std::path::PathBuf::new());
-        assert!(host.user_key().is_none());
+        assert!(host.owner_pub().is_none());
         assert_eq!(host.serving_user(), None);
         assert_eq!(host.free_space(std::path::Path::new(".")), None);
         assert!(host
@@ -952,8 +954,8 @@ mod tests {
     }
 
     #[cfg(feature = "mesh")]
-    #[test]
-    fn nohost_refuses_mesh_endpoints_and_overlay_keys() {
+    #[tokio::test]
+    async fn nohost_refuses_mesh_endpoints_and_overlay_keys() {
         let host = NoHost;
         assert_eq!(host.hostname(), "");
         assert!(host.overlay_identity().is_err());
@@ -961,6 +963,7 @@ mod tests {
         assert!(host.overlay_sign_possession(b"m").is_err());
         assert!(host
             .l3_start("fd00::1/128", 1280, None, L3Mode::Auto)
+            .await
             .is_err());
     }
 

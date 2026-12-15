@@ -41,7 +41,15 @@ impl RecvLoop<'_> {
             let dead: Vec<String> = conn
                 .links
                 .iter()
-                .filter(|(_, l)| l.transport.as_ref().is_some_and(|t| !t.is_alive()))
+                // The manager verdict only: Down covers a closed transport
+                // and a heartbeat-silent one alike; an open transport the
+                // verdict still holds Up is never reaped here.
+                .filter(|(pid, _)| {
+                    matches!(
+                        conn.link_liveness(pid),
+                        crate::link_manager::liveness::Liveness::Down
+                    )
+                })
                 .map(|(pid, _)| pid.clone())
                 .collect();
             for pid in dead {
@@ -49,7 +57,7 @@ impl RecvLoop<'_> {
                     "tunlion: link to '{pid}' died, dropping so it can re-connect"
                 ));
                 // Drop first: its close releases a sync task parked in a write.
-                conn.drop_link(&pid);
+                conn.retire_link(&pid, crate::conn::DropReason::VerdictDown);
                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                 // Removing the mux is not ending its streams: every served
                 // session holds its own Arc, so a bare remove left a remote
@@ -98,16 +106,13 @@ impl RecvLoop<'_> {
             let live: Vec<String> = conn
                 .links
                 .iter()
-                // Present, not merely open: a relay link to a stopped or wiped
-                // peer stays `is_alive()` while our own keepalive writes keep
-                // succeeding, and touching it here kept that device "last seen
-                // just now" forever. See daemon_ctl::peer_present.
-                .filter(|(_, l)| {
-                    l.transport.as_ref().is_some_and(|t| {
-                        ports
-                            .daemon
-                            .peer_present(t.is_alive(), l.direct, t.heard_ms(), t.idle_ms())
-                    })
+                // At the manager's Up verdict only: identity proven and
+                // heartbeat answering on this generation.
+                .filter(|(pid, _)| {
+                    matches!(
+                        conn.link_liveness(pid),
+                        crate::link_manager::liveness::Liveness::Up { .. }
+                    )
                 })
                 // Only under a proved name: a name a peer gave itself must
                 // not keep another device's record "last seen".
@@ -359,9 +364,14 @@ impl RecvLoop<'_> {
             *last_renewal_check = Instant::now();
             let live: Vec<String> = conn
                 .links
-                .iter()
-                .filter(|(_, l)| l.transport.as_ref().is_some_and(|t| t.is_alive()))
-                .map(|(pid, _)| pid.clone())
+                .keys()
+                .filter(|pid| {
+                    matches!(
+                        conn.link_liveness(pid),
+                        crate::link_manager::liveness::Liveness::Up { .. }
+                    )
+                })
+                .cloned()
                 .collect();
             for pid in live {
                 ports.identity.maybe_request_cert_renewal(&conn, &pid).await;
@@ -480,7 +490,10 @@ impl RecvLoop<'_> {
         crate::recv::dispatch::prune_mesh_backoff(mesh_backoff, Instant::now());
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
-            if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
+            if !matches!(
+                conn.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            ) {
                 continue;
             }
             let dk = crate::access_gate::peer_device_key(l);
@@ -850,11 +863,10 @@ impl RecvLoop<'_> {
             fleet_arm_owed.iter().map(|(p, a)| (p.clone(), a.clone())).collect();
         owed.sort_by(|a, b| a.0.cmp(&b.0));
         for (pid, arm) in owed {
-            let link_live = conn
-                .links
-                .get(&pid)
-                .and_then(|l| l.transport.as_ref())
-                .is_some_and(|t| !t.is_dead());
+            let link_live = matches!(
+                conn.link_liveness(&pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            );
             match owed_arm_step(
                 fleet_arm_at.get(&pid).copied(),
                 now,
@@ -1074,19 +1086,32 @@ impl RecvLoop<'_> {
     }
 
     /// The L3 endpoint's state and its record (budget phase `l3-tick`).
-    pub(in crate::recv::dispatch) fn l3_tick(&mut self) {
+    pub(in crate::recv::dispatch) async fn l3_tick(&mut self) {
         let RecvLoop {
+            ref log,
             #[cfg(feature = "mesh")]
             ref host,
+            ref mut conn,
             ref mut loop_budget,
             run: RunArgs {
                 #[cfg(feature = "mesh")]
                 daemon,
                 ..
             },
+            fleet: FleetLinks {
+                #[cfg(feature = "mesh")]
+                ref bind_ours,
+                ..
+            },
             mesh: MeshState {
                 #[cfg(feature = "mesh")]
                 ref l3,
+                #[cfg(feature = "mesh")]
+                ref l3_seen,
+                #[cfg(feature = "mesh")]
+                ref l3_verified,
+                #[cfg(feature = "mesh")]
+                ref mut l3_bound,
                 #[cfg(feature = "mesh")]
                 ref mut l3_status,
                 #[cfg(feature = "mesh")]
@@ -1124,6 +1149,68 @@ impl RecvLoop<'_> {
                         let host = host.clone();
                         *l3_state_job =
                             Some(tokio::task::spawn_blocking(move || host.l3_state_report(&text)));
+                    }
+                }
+                // Rebind verified peers to their current Up generation:
+                // the route table and datagram pump follow the link state,
+                // so a replacement transport takes over without waiting
+                // for a fresh announce and without a daemon restart. A
+                // peer whose link left Up asks for its redial here too
+                // (the route-miss reaction), coalesced by the dial paths.
+                let verified: Vec<(String, [u8; 32])> =
+                    l3_verified.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                for (pid, pubkey) in verified {
+                    let bound = {
+                        let Some(link) = conn.link(&pid) else { continue };
+                        let verdict = conn.link_liveness(&pid);
+                        (link.transport_id, link.transport.clone(), link.verified_name.clone(), verdict)
+                    };
+                    let (transport_id, transport, verified_name, verdict) = bound;
+                    match verdict {
+                        crate::link_manager::liveness::Liveness::Up { .. }
+                            if l3_bound.get(&pid) != Some(&transport_id) =>
+                        {
+                            let (Some(ann), Some(t)) =
+                                (l3_seen.get(&pid).cloned(), transport)
+                            else {
+                                continue;
+                            };
+                            if crate::recv::fleet_bind::is_own_device(
+                                &ann.pubkey,
+                                host.overlay_pubkey().ok(),
+                            ) {
+                                continue;
+                            }
+                            let fps = link_fingerprints(conn, &pid).await;
+                            let Some(cb) = in_binding(&t, &pid, bind_ours, fps.as_ref())
+                            else {
+                                continue;
+                            };
+                            if let Ok(ip) = ann.verify(&cb) {
+                                let name =
+                                    crate::mesh::l3_peer_name(verified_name.as_deref(), &pubkey);
+                                let v4 = ann.addr_v4();
+                                m.add_peer(
+                                    &pid,
+                                    &name,
+                                    ip.into(),
+                                    Some(v4),
+                                    Some(pubkey),
+                                    t,
+                                )
+                                .await;
+                                l3_bound.insert(pid.clone(), transport_id);
+                                log.say_folded(&format!(
+                                    "  {} L3 peer {name} rebound to the live link",
+                                    log.paint(Tone::Ok, log.glyph_ok())
+                                ));
+                            }
+                        }
+                        crate::link_manager::liveness::Liveness::Suspect
+                        | crate::link_manager::liveness::Liveness::Down => {
+                            conn.redial_pid(&pid).await;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1175,7 +1262,10 @@ impl RecvLoop<'_> {
             .filter(|(pid, l)| {
                 self.fleet.fleet_verified.contains(*pid)
                     && l.fleet_admitted()
-                    && l.transport.as_ref().is_some_and(|t| t.is_alive())
+                    && matches!(
+                        self.conn.link_liveness(pid),
+                        crate::link_manager::liveness::Liveness::Up { .. }
+                    )
             })
             .filter_map(|(pid, l)| crate::access_gate::peer_device_key(l).map(|d| (d, pid.clone())))
             .collect();

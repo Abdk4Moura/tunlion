@@ -185,10 +185,6 @@ impl filament_overlay::SeqStore for SimStore {
 }
 
 impl RecvStore for SimStore {
-    fn devices_path(&self) -> PathBuf {
-        PathBuf::new()
-    }
-
     fn devices_touch(
         &self,
         _name: &str,

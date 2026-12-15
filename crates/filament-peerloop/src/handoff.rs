@@ -195,6 +195,18 @@ impl Transport for HandoffTransport {
     fn is_alive(&self) -> bool {
         self.current().is_alive()
     }
+
+    fn heartbeat_ready(&self) -> bool {
+        self.current().heartbeat_ready()
+    }
+
+    fn send_heartbeat(&self, nonce: u64) -> Result<()> {
+        self.current().send_heartbeat(nonce)
+    }
+
+    fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
+        self.current().take_heartbeat_ack()
+    }
     fn supports_datagrams(&self) -> bool {
         self.current().supports_datagrams()
     }

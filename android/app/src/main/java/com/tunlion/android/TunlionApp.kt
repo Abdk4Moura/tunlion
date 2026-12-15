@@ -58,6 +58,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
      * picker). No caller passes it yet: opening an invitation file with tunlion is not wired up.
      */
     openedInvitation: ByteArray? = null,
+    /** Code carried by a join link (https://tunlion.net/j#<code>) that opened the app. */
+    openedJoinCode: String? = null,
     /** Debug demo only: open one screen with sample data for design review (MainActivity passes it only in demo mode). */
     demoScreen: String? = null) {
     val navigation = rememberNavController()
@@ -113,6 +115,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             }
             if (now != null && now.state != CoreApprovalState.WAITING) break
         }
+    }
+    // A join link opened the app: land on the join screen with its code filled.
+    LaunchedEffect(openedJoinCode) {
+        if (openedJoinCode != null) navigation.navigate(Screen.PAIR.name) { launchSingleTop = true }
     }
     LaunchedEffect(demoScreen) {
         when (demoScreen) {
@@ -249,7 +255,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             navigate(Screen.CONSENT)
                         }
                         try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
-                        if (question == null) { joinedAs = joinAs; joinedDone = true }
+                        if (question == null) { joinedAs = if (result.owned) joinAs else null; joinedDone = true }
                     }
                     is CoreJoinOutcome.AwaitingApproval -> {
                         approval = result.approval
@@ -495,6 +501,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         Screen.PAIR, Screen.CONNECT -> if (joinedDone) JoinedState(joinedAs) { joinedDone = false; joinedAs = null; navigate(Screen.HOME) }
                         else JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
                             status.deviceName, openedInvitation, waitingForApproval = joinWaiting, approval = approval,
+                            initialText = openedJoinCode.orEmpty(),
                             available = enginePhase == EnginePhase.AVAILABLE,
                             onMakeAvailable = { requestNotifications(); perform({ core.start() }) },
                             connectTail = if (destination != Screen.CONNECT) null else { pickFile ->
@@ -505,12 +512,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     onSetUpPhone = { navigate(Screen.SETUP) })
                             }, onJoinCode = { code, name, joinAs ->
                                 requestNotifications()
-                                performJoin(joinAs) {
-                                    when (val result = core.joinCode(code, true)) {
-                                        is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
-                                        else -> CoreJoinOutcome.Joined(ownerConsent = null, devicePub = "")
-                                    }
-                                }
+                                performJoin(joinAs) { core.joinCode(code, name, joinAs) }
                             }, onJoinKey = { token, name, joinAs ->
                                 requestNotifications()
                                 performJoin(joinAs) { core.joinWithKey(token, name, joinAs) }

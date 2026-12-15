@@ -51,7 +51,7 @@ pub fn covered_bytes(file: &[u8]) -> Result<Vec<u8>, &'static str> {
     for _ in 0..ncmds {
         let cmd = u32_at(file, at).ok_or("truncated load command")?;
         let size = u32_at(file, at + 4).ok_or("truncated load command")? as usize;
-        if size < 8 || size % 8 != 0 || at.checked_add(size).is_none_or(|e| e > cmds_end) {
+        if size < 8 || !size.is_multiple_of(8) || at.checked_add(size).is_none_or(|e| e > cmds_end) {
             return Err("malformed load command size");
         }
         match cmd {

@@ -148,13 +148,10 @@ pub fn access_inputs() -> HostAccess {
         std::sync::OnceLock::new();
     let cache = ACCESS_CACHE.get_or_init(filament_peerloop::access_store::SharedAccessStore::new);
     let config_dir = crate::platform::Paths::config_dir();
-    let has_local_user_key = matches!(
-        crate::identity::UserKey::load(&crate::platform::PlatformKeyStore),
-        Ok(Some(_))
-    );
+    let has_local_owner = filament_peerloop::owner_authority::owner_pub(&config_dir).is_some();
     let self_key = crate::overlay::overlay_pubkey_bytes().ok();
     let now_utc = crate::identity::now_secs();
-    access_inputs_for(cache, &config_dir, self_key, has_local_user_key, now_utc)
+    access_inputs_for(cache, &config_dir, self_key, has_local_owner, now_utc)
 }
 
 /// This machine's short hostname (MagicDNS, the `init` name suggestion, the

@@ -31,7 +31,7 @@ fn feed_char(
     }
     match c {
         '\r' => {
-            crate::ui::say("");
+            crate::render::blank_line();
             let _ = tx.send(Ev::StdinLine(line.trim().to_string()));
             line.clear();
             *last_was_cr = true;
@@ -41,7 +41,7 @@ fn feed_char(
                 *last_was_cr = false;
                 return;
             }
-            crate::ui::say("");
+            crate::render::blank_line();
             let _ = tx.send(Ev::StdinLine(line.trim().to_string()));
             line.clear();
         }

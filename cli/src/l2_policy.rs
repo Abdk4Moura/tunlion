@@ -8,7 +8,7 @@
 //! CLI name for the receive path; the open gate is called directly from the
 //! library by forward admission and the gate matrix.
 
-use crate::devices_store::devices_path;
+use crate::platform::Paths;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -17,7 +17,7 @@ pub(crate) use filament_peerloop::l2::policy::l2_target_allowed_in;
 /// Opt-in non-loopback forward allowlist: `{config_dir}/l2-allow.json`. Absent or
 /// malformed file => no entries => loopback-only (the default SSRF posture).
 fn l2_allow_path() -> PathBuf {
-    devices_path().with_file_name("l2-allow.json")
+    Paths::config_path("l2-allow.json")
 }
 
 fn l2_allow_load() -> Value {

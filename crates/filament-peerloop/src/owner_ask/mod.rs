@@ -58,7 +58,7 @@ pub fn bridged(store: &Store, me: Option<&DeviceKey>, local: &LocalState, clock_
 }
 
 pub fn engine_of(b: &BridgeOutput, now: u64) -> Engine<'_> {
-    Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64)
+    b.engine(now)
 }
 
 /// ASK-ROUTE, the asker's half: a device may ask only while it is owner-enrolled
@@ -246,7 +246,7 @@ fn io(e: std::io::Error) -> AskError {
 }
 
 fn own_key(dir: &Path) -> Result<(crate::recv::store::OverlayKey, DeviceKey), AskError> {
-    let key = crate::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
+    let key = crate::recv::store::OverlayKey::in_dir(dir);
     let me = key.public_key_bytes().map_err(|_| AskError::NotReady("this device has no device key yet".into()))?;
     Ok((key, me))
 }

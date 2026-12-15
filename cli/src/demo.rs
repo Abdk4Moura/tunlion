@@ -1013,14 +1013,14 @@ pub(crate) async fn demo_cmd(opts: Opts) -> Result<()> {
         if tokio::signal::ctrl_c().await.is_ok() {
             restore_terminal();
             cleanup();
-            std::process::exit(crate::exit_codes::INTERRUPTED);
+            crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED);
         }
     });
     tokio::spawn(async {
         crate::platform::terminate_requested().await;
         restore_terminal();
         cleanup();
-        std::process::exit(crate::exit_codes::TERMINATED);
+        crate::exit_codes::interrupted_exit(crate::exit_codes::TERMINATED);
     });
     let from = opts.step.map(|s| s - 1).unwrap_or(0);
     let (auto, speed) = (opts.auto, opts.speed);
@@ -1039,7 +1039,7 @@ pub(crate) async fn demo_cmd(opts: Opts) -> Result<()> {
         Ok(Err(Stop::Interrupt)) => {
             // End the tour's last line; it is the tour's own stdout, not a log.
             let _ = writeln!(std::io::stdout());
-            std::process::exit(crate::exit_codes::INTERRUPTED)
+            Err(crate::exit_codes::exit_with(crate::exit_codes::INTERRUPTED))
         }
         Err(e) => Err(anyhow::anyhow!("the demo stopped unexpectedly: {e}")),
     }

@@ -37,10 +37,10 @@ impl LogSink for CliLog {
         crate::ui::trace(line);
     }
     fn say(&self, line: &str) {
-        crate::ui::say(line);
+        crate::render::line(line);
     }
     fn say_folded(&self, line: &str) {
-        crate::ui::say_folded(line);
+        crate::render::line_folded(line);
     }
     fn critical(&self, line: &str) {
         crate::ui::critical(line);
@@ -153,10 +153,8 @@ impl HostServices for CliHost {
             let _ = writeln!(f, "{line}");
         }
     }
-    fn user_key(&self) -> Option<crate::identity::UserKey> {
-        crate::identity::UserKey::load(&crate::platform::PlatformKeyStore)
-            .ok()
-            .flatten()
+    fn owner_pub(&self) -> Option<[u8; 32]> {
+        filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
     }
     fn create_inbox_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
         crate::platform::create_inbox_dir(dir)
@@ -189,7 +187,7 @@ impl HostServices for CliHost {
         crate::channel_of(secret)
     }
     fn roster_snapshot_json(&self) -> Option<String> {
-        let owner = crate::load_owner_key()?;
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&crate::settings::config_dir()).ok()?;
         let now = crate::identity::now_secs();
         let (blob, _changed) = crate::roster::mint_roster(&owner, now).ok()?;
         serde_json::to_string(&blob).ok()
@@ -219,13 +217,19 @@ impl HostServices for CliHost {
             .map_err(|e| e.to_string())
     }
     #[cfg(l3)]
-    fn l3_start(
-        &self,
-        cidr: &str,
+    fn l3_start<'a>(
+        &'a self,
+        cidr: &'a str,
         mtu: u32,
         identity: Option<filament_overlay::Identity>,
         mode: filament_peerloop::mesh::L3Mode,
-    ) -> Result<std::sync::Arc<dyn MeshTunnel>, String> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<std::sync::Arc<dyn MeshTunnel>, String>>
+                + Send
+                + 'a,
+        >,
+    > {
         // Host facts travel in, rather than the library reading CLI settings:
         // the prefixes to advertise, the signaling addresses to carve out of an
         // exit route, the terminal sink, and the PERSISTED announce sequence.
@@ -240,9 +244,12 @@ impl HostServices for CliHost {
             access: Arc::new(crate::l3::access_inputs),
             names_cache: Some(crate::settings::config_dir().join("names-checked.json")),
         };
-        let mesh = filament_peerloop::l3::L3::start_with(cidr, mtu, identity, mode, opts)
-            .map_err(|e| e.to_string())?;
-        Ok(mesh)
+        Box::pin(async move {
+            filament_peerloop::l3::L3::start_with(cidr, mtu, identity, mode, opts)
+                .await
+                .map(|m| m as std::sync::Arc<dyn MeshTunnel>)
+                .map_err(|e| e.to_string())
+        })
     }
     #[cfg(l3)]
     fn l3_state_report(&self, status_json: &str) {

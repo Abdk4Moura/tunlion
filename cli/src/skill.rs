@@ -284,10 +284,7 @@ pub(crate) fn skill_cmd(action: SkillAction, json_out: bool) -> Result<()> {
                     }),
                 ));
             } else {
-                for p in &installed {
-                    let how = if updated.contains(p) { "updated" } else { "installed" };
-                    println!("{how} {}", p.display());
-                }
+                crate::render::skill_installed(&installed, &updated);
             }
         }
         SkillAction::Uninstall { target } => {
@@ -298,18 +295,7 @@ pub(crate) fn skill_cmd(action: SkillAction, json_out: bool) -> Result<()> {
                     json!({ "removed": paths(&removed), "skipped": paths(&skipped) }),
                 ));
             } else {
-                for p in &removed {
-                    println!("removed {}", p.display());
-                }
-                for p in &skipped {
-                    crate::ui::say(&format!(
-                        "left {} alone: it has no {MARKER} marker, so this CLI did not install it",
-                        p.display()
-                    ));
-                }
-                if removed.is_empty() {
-                    crate::ui::say("nothing to remove: this CLI found no skill it had installed");
-                }
+                crate::render::skill_uninstalled(&removed, &skipped, MARKER);
             }
         }
     }

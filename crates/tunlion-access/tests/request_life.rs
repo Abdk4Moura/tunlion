@@ -68,11 +68,11 @@ fn a_request_lives_24_hours_and_an_ask_with_a_shell_1_hour() {
     assert_eq!(ttl(Verb::Folders), 24 * H);
     assert_eq!(ttl(Verb::Shell), H);
     let f = req("f", Verb::Files, T);
-    assert_eq!(expires_at(&f, &[f.clone()]), T + 24 * H);
+    assert_eq!(expires_at(&f, std::slice::from_ref(&f)), T + 24 * H);
     // One ask for files and a shell (two requests, one signed `at`) lives
     // 1 hour: each request carries the ask's verb set in its note.
     let noted = req_noted("nf", Verb::Files, T, "ask:files,shell");
-    assert_eq!(expires_at(&noted, &[noted.clone()]), T + H);
+    assert_eq!(expires_at(&noted, std::slice::from_ref(&noted)), T + H);
     // A sibling in the store changes nothing; the signed note is the carrier.
     let s = req("s", Verb::Shell, T);
     assert_eq!(expires_at(&f, &[f.clone(), s]), T + 24 * H);
@@ -83,14 +83,14 @@ fn a_request_lives_24_hours_and_an_ask_with_a_shell_1_hour() {
 fn the_card_bound_allows_the_longest_length_and_clock_skew() {
     let f = req("f", Verb::Files, T);
     assert_eq!(SKEW, 15 * 60);
-    assert_eq!(card_max_end(&f, &[f.clone()]), T + 24 * H + 30 * D + SKEW);
+    assert_eq!(card_max_end(&f, std::slice::from_ref(&f)), T + 24 * H + 30 * D + SKEW);
     let mut long = req("l", Verb::Files, T);
     long.until = Some(T + 45 * D);
-    assert_eq!(card_max_end(&long, &[long.clone()]), T + 24 * H + 45 * D + SKEW);
+    assert_eq!(card_max_end(&long, std::slice::from_ref(&long)), T + 24 * H + 45 * D + SKEW);
     long.until = Some(T + 366 * D);
-    assert_eq!(card_max_end(&long, &[long.clone()]), T + 24 * H + 30 * D + SKEW);
+    assert_eq!(card_max_end(&long, std::slice::from_ref(&long)), T + 24 * H + 30 * D + SKEW);
     let s = req("s", Verb::Shell, T);
-    assert_eq!(card_max_end(&s, &[s.clone()]), T + H + 30 * D + SKEW);
+    assert_eq!(card_max_end(&s, std::slice::from_ref(&s)), T + H + 30 * D + SKEW);
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn an_old_store_keeps_every_grant() {
             from: AnswerFrom::Target,
             scope: Some(scope(verb, Some(at + 30 * D))),
         };
-        assert_eq!(state(&r, &[r.clone()], &[a.clone()], now), accepted(&a.id, at + 30 * D), "{verb:?}");
+        assert_eq!(state(&r, std::slice::from_ref(&r), std::slice::from_ref(&a), now), accepted(&a.id, at + 30 * D), "{verb:?}");
     }
 }
 
@@ -250,13 +250,13 @@ fn a_two_verb_ask_carries_its_ttl_in_the_note() {
         assert_eq!(expires_at(&f, &rs), T + H);
         assert_eq!(expires_at(&s, &rs), T + H);
     }
-    assert_eq!(card_max_end(&f, &[f.clone()]), T + H + 30 * D + SKEW);
+    assert_eq!(card_max_end(&f, std::slice::from_ref(&f)), T + H + 30 * D + SKEW);
     // An end only a 24 h ask could sign no longer fits.
     let end = scope(Verb::Files, Some(T + 24 * H + 30 * D));
-    assert!(!scope_fits(&f, &[f.clone()], &end));
+    assert!(!scope_fits(&f, std::slice::from_ref(&f), &end));
     // A note naming only its own verb is its own single-verb ask.
     let lone = req_noted("l", Verb::Files, T, "ask:files");
-    assert_eq!(expires_at(&lone, &[lone.clone()]), T + 24 * H);
+    assert_eq!(expires_at(&lone, std::slice::from_ref(&lone)), T + 24 * H);
     // No prefix, or a malformed one: the verb's own TTL.
     for bad in [
         "for movie night",
@@ -268,17 +268,17 @@ fn a_two_verb_ask_carries_its_ttl_in_the_note() {
         " ask:files,shell",
     ] {
         let r = req_noted("b", Verb::Files, T, bad);
-        assert_eq!(expires_at(&r, &[r.clone()]), T + 24 * H, "{bad}");
+        assert_eq!(expires_at(&r, std::slice::from_ref(&r)), T + 24 * H, "{bad}");
     }
     // A prefix that does not name this request's verb is no prefix.
     let wrong = req_noted("w", Verb::Files, T, "ask:shell");
-    assert_eq!(expires_at(&wrong, &[wrong.clone()]), T + 24 * H);
+    assert_eq!(expires_at(&wrong, std::slice::from_ref(&wrong)), T + 24 * H);
     // The optional for: token rides the same line and does not disturb the
     // verbs or the TTL.
     let with_token = req_noted("wt", Verb::Shell, T, "ask:files,shell for:3d\nfor movie night");
-    assert_eq!(expires_at(&with_token, &[with_token.clone()]), T + H);
+    assert_eq!(expires_at(&with_token, std::slice::from_ref(&with_token)), T + H);
     let crlf = req_noted("crlf", Verb::Shell, T, "ask:files,shell\r\nfor movie night");
-    assert_eq!(expires_at(&crlf, &[crlf.clone()]), T + H);
+    assert_eq!(expires_at(&crlf, std::slice::from_ref(&crlf)), T + H);
     // The model's TTL is the shortest of the noted verbs.
     assert_eq!(ask_ttl(&f, &[]), H);
     assert_eq!(ask_ttl(&req_noted("x", Verb::Folders, T, "ask:folders,shell"), &[]), H);
@@ -401,8 +401,8 @@ fn a_card_end_is_one_of_the_offered_lengths() {
     let mut odd = req("o", Verb::Files, T);
     odd.until = Some(T + 345601); // four days and a second
     assert_eq!(odd.plain_asked(), None);
-    assert_eq!(card_max_end(&odd, &[odd.clone()]), T + 24 * H + 30 * D + SKEW);
-    assert!(!scope_fits(&odd, &[odd.clone()], &scope(Verb::Files, Some(T + 345601))));
+    assert_eq!(card_max_end(&odd, std::slice::from_ref(&odd)), T + 24 * H + 30 * D + SKEW);
+    assert!(!scope_fits(&odd, std::slice::from_ref(&odd), &scope(Verb::Files, Some(T + 345601))));
 }
 
 /// The asked `--for` token rides the note's machine line, so "today" is not
@@ -423,7 +423,7 @@ fn the_asked_token_survives_the_today_round_trip() {
         scope: Some(scope(Verb::Files, Some(T + 14 * H))),
     };
     assert_eq!(
-        state(&r, &[r.clone()], &[a], T + H),
+        state(&r, std::slice::from_ref(&r), &[a], T + H),
         RequestState::Accepted { answer: "a1".into(), until: T + 14 * H }
     );
     // Plain lengths, no end, and the fallbacks.

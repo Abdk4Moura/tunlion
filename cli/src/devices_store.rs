@@ -31,13 +31,14 @@ pub(crate) fn store() -> DeviceStore {
 /// Map the library's typed corrupt-store error to the CLI's exit kind, so a
 /// damaged `devices.json` is still exit 2 / `corrupt_state`, not a generic
 /// failure. Every other error passes through untouched.
-fn map_error(error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn map_error(error: anyhow::Error) -> anyhow::Error {
     match error.downcast::<CorruptStore>() {
         Ok(corrupt) => exit_codes::CorruptState(corrupt.message()).into(),
         Err(other) => other,
     }
 }
 
+#[cfg(test)]
 pub(crate) fn devices_path() -> PathBuf {
     store().devices_path()
 }

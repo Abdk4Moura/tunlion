@@ -4,13 +4,13 @@ use anyhow::{bail, Result};
 
 /// Issue a DeviceCert only when the possession-proven key is the overlay key.
 pub fn issue(
-    owner: &crate::identity::UserKey,
+    owner: &ring::signature::Ed25519KeyPair,
     possession_device_pub: [u8; 32],
     overlay_pub: [u8; 32],
     now: u64,
 ) -> Result<crate::identity::DeviceCert> {
     ensure_same_device_key(possession_device_pub, overlay_pub)?;
-    crate::identity::DeviceCert::certify(
+    crate::identity::DeviceCert::certify_with(
         owner,
         possession_device_pub,
         now,

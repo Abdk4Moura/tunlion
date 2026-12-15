@@ -675,7 +675,7 @@ pub fn with_decider<R>(
         now,
     );
     apply_lockdown(&mut b.local, &me);
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
     f(&|peer: &DeviceKey, ask: &Ask| {
         if matches!(ask, Ask::Route(_)) && !own.known {
             return Verdict::refused(Reason::NoGrant);
@@ -735,7 +735,7 @@ pub fn peer_device_key(link: &Link) -> Option<DeviceKey> {
 /// that proved a record's name is decided by the key the record holds and
 /// nothing else, so an announce never stands in for it. Pure.
 pub fn announced_for_name(verified_name: Option<&str>, announced: Option<DeviceKey>) -> Option<DeviceKey> {
-    announced.filter(|a| verified_name.is_none_or(|n| crate::petname::key_name_matches(n, a)))
+    announced.filter(|a| verified_name.is_none_or(|n| crate::device_ref::DeviceRef::matches_key(n, a)))
 }
 
 /// Every device key a link names: its identity key, resolved or not, and the
@@ -789,7 +789,7 @@ pub fn route_via_in(
     let Ok(prefix) = norm.parse::<tunlion_access::Prefix>() else { return false };
     let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return false };
     let b = access_store::bridge_store(store, Some(self_key), local, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
     engine.route_prefix_allowed(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
 }
 
@@ -818,6 +818,12 @@ pub fn routes_via(
         return Ok(none());
     }
     let now = host.now_secs();
+    if let Some(snap) = cache.decision_snapshot(&dir) {
+        return Ok(cidrs
+            .iter()
+            .map(|c| route_via_in(&snap.store, &snap.local, &self_key, &via, c, now))
+            .collect());
+    }
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
         Ok(cidrs.iter().map(|c| route_via_in(ps.store(), ps.local_state(), &self_key, &via, c, now)).collect())
     }) {
@@ -830,38 +836,40 @@ pub fn routes_via(
 /// Ask the store this device holds. No store, no device key, a store that
 /// cannot be read, or no trusted time: refused.
 ///
-/// The store is waited for at most `DECISION_WAIT`: a lock held elsewhere
-/// (another process) never holds the calling thread, which may be the
-/// daemon's event loop. A busy store refuses, as an unreadable one does.
+/// Decisions read the lane-published snapshot; a cold handle opens the
+/// store once and publishes. An unreadable store refuses. An ADMISSION
+/// additionally refuses while the store lock is held (its outcome is not
+/// in any snapshot yet) instead of answering from the last revision.
 pub fn decide_for(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
     peer: Option<DeviceKey>,
     ask: &Ask,
 ) -> Verdict {
-    decide_or_busy(host, cache, peer, ask).unwrap_or(Verdict::refused(Reason::NoChain))
+    decide_or_busy(host, cache, peer, ask, true).unwrap_or(Verdict::refused(Reason::NoChain))
 }
 
-/// A RECHECK of something already admitted: `None` when the store is busy,
-/// so the caller keeps its last answer and asks again on its next recheck. A
-/// lock held for a moment must not end a live session; a cut written under
-/// that lock is seen by the first recheck after it is released. Every other
-/// answer, a refusal included, is `decide_for`'s.
+/// A RECHECK of something already admitted, against the published
+/// snapshot: a cut is seen by the rechecks after the lane publishes it.
+/// Every answer, a refusal included, is `decide_for`'s.
 pub fn decide_for_recheck(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
     peer: Option<DeviceKey>,
     ask: &Ask,
 ) -> Option<Verdict> {
-    decide_or_busy(host, cache, peer, ask).ok()
+    decide_or_busy(host, cache, peer, ask, false).ok()
 }
 
-/// `Err(Busy)` only when the store was not free within `DECISION_WAIT`.
+/// `Err(Busy)` when the store was not free within `DECISION_WAIT`: on the
+/// cold path for a recheck, and on either path for an admission while a
+/// writer holds the lock (the bounded wait below decides it or refuses).
 fn decide_or_busy(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
     peer: Option<DeviceKey>,
     ask: &Ask,
+    admission: bool,
 ) -> std::result::Result<Verdict, StoreBusy> {
     let Some(peer) = peer else { return Ok(Verdict::refused(Reason::NoChain)) };
     if locally_refused(host, &peer) {
@@ -875,6 +883,21 @@ fn decide_or_busy(
     let now = host.now_secs();
     // Only a Route ask needs this host's addresses; enumerate them live.
     let own = if matches!(ask, Ask::Route(_)) { OwnAddrs::live() } else { OwnAddrs::default() };
+    // Snapshot first: the lane-published revision needs no lock at all.
+    // Except an admission while a writer holds the lock: its outcome is
+    // not in the snapshot yet, so the bounded wait below decides or
+    // refuses busy instead of admitting on the last revision. No
+    // snapshot (or a stale one) means this handle has not published
+    // yet: open and reload here, which publishes for the next caller. In
+    // the daemon that cold path is unreachable after startup.
+    let snap = if admission && !cache.lock_free(&dir) {
+        None
+    } else {
+        cache.decision_snapshot(&dir)
+    };
+    if let Some(snap) = snap {
+        return Ok(decide_in_at(&snap.store, &snap.local, &self_key, &peer, ask, now, &own));
+    }
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
         Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own))
     }) {
@@ -1385,12 +1408,12 @@ mod tests {
     #[test]
     fn an_announce_never_stands_in_on_a_link_that_proved_a_record_name() {
         let b = [2u8; 32];
-        let kn = crate::petname::key_name(&b);
+        let kn = crate::device_ref::DeviceRef::for_key(&b, None).key_name;
         assert_eq!(announced_for_name(None, Some(b)), Some(b));
         assert_eq!(announced_for_name(Some(&kn), Some(b)), Some(b));
         assert_eq!(announced_for_name(Some(&hex::encode(b)), Some(b)), Some(b));
         assert_eq!(announced_for_name(Some("laptop"), Some(b)), None);
-        assert_eq!(announced_for_name(Some(&crate::petname::key_name(&[1u8; 32])), Some(b)), None);
+        assert_eq!(announced_for_name(Some(&crate::device_ref::DeviceRef::for_key(&[1u8; 32], None).key_name), Some(b)), None);
         use crate::shell_gate::link_fixture::link;
         let host: std::sync::Arc<dyn crate::host::HostServices> = std::sync::Arc::new(crate::host::NoHost);
         let mut l = link(host, None, None);
@@ -1487,8 +1510,8 @@ mod tests {
         let mut m = Mesh::new();
         m.grant(GrantVerb::Use(ObjVerb::Shell));
         let before = [m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))];
-        crate::lockdown_remote::note_state("ag-peer", &crate::petname::key_name(&m.peer), true);
-        crate::lockdown_remote::note_state("ag-me", &crate::petname::key_name(&m.me), true);
+        crate::lockdown_remote::note_state("ag-peer", &crate::device_ref::DeviceRef::for_key(&m.peer, None).key_name, true);
+        crate::lockdown_remote::note_state("ag-me", &crate::device_ref::DeviceRef::for_key(&m.me, None).key_name, true);
         assert_eq!([m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))], before);
     }
 

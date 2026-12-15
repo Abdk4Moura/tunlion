@@ -129,7 +129,7 @@ pub fn advertised_prefixes(setting: Option<&str>) -> Vec<String> {
 pub fn l3_peer_name(verified_name: Option<&str>, key: &[u8; 32]) -> String {
     match verified_name {
         Some(n) => n.to_string(),
-        None => crate::petname::key_name(key),
+        None => crate::device_ref::DeviceRef::for_key(key, None).key_name,
     }
 }
 
@@ -150,7 +150,7 @@ pub fn resolve_dial_peer(name: &str, peers: &[(Option<String>, [u8; 32])]) -> Op
     for (proved, key) in peers {
         // DNS names are case-insensitive: `NAS` and `nas` are one name.
         let by_name = proved.as_deref().is_some_and(|n| sanitize_host(n).eq_ignore_ascii_case(&want));
-        let by_key = crate::petname::key_name_matches(name, key);
+        let by_key = crate::device_ref::DeviceRef::matches_key(name, key);
         if !(by_name || by_key) {
             continue;
         }

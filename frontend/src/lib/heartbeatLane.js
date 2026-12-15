@@ -10,9 +10,10 @@ const PACKET_LEN = FRAME_LEN + 32
 export class HeartbeatLane {
   // `writer(frame)` seals and sends (PeerLink owns every channel write,
   // as it does for control); this lane only frames and demultiplexes.
-  constructor(keys, onAck, writer) {
+  constructor(keys, onAck, onEcho, writer) {
     this.keys = keys
     this.onAck = onAck
+    this.onEcho = onEcho
     this.writer = writer
   }
 
@@ -34,7 +35,9 @@ export class HeartbeatLane {
       const frame = this.keys.openHeartbeat(new Uint8Array(data))
       if (frame?.length !== FRAME_LEN || !MAGIC.every((value, i) => frame[i] === value)) return
       const nonce = new DataView(frame.buffer, frame.byteOffset, FRAME_LEN).getBigUint64(6)
-      if (frame[5] === 0) this.send(1, nonce)
+      if (frame[5] === 0) {
+        if (this.send(1, nonce)) this.onEcho?.()
+      }
       else if (frame[5] === 1) this.onAck(nonce, receivedMs)
     }
   }

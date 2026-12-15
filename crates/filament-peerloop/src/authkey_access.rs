@@ -325,7 +325,7 @@ fn with_engine<R>(
         Vec::new(),
         now,
     );
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
     f(&engine, now)
 }
 
@@ -454,7 +454,7 @@ pub fn list_auth_keys(
         Vec::new(),
         now,
     );
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
     summarize_keys(store, &engine, now)
 }
 

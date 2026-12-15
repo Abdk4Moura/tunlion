@@ -675,7 +675,7 @@ mod tests {
         let(fixture,_host,handle,_recipient,_other)=pair(AccessSpec::default());
         let observer=handle.observer();for _ in 0..140{observer.publish(AccessView{phase:AccessPhase::Review,agreement:None,peer_acknowledged_end:false,failure:None});}
         let events=observer.events(0).unwrap();assert!(events.reset_required);assert_eq!(events.events.len(),128);assert!(!observer.events(events.latest).unwrap().reset_required);
-        assert!(!fixture.0.join("devices.json").exists());assert!(!fixture.0.join("caps.json").exists());
+        assert!(!fixture.0.join(crate::recv::store::DEVICES_FILE).exists());assert!(!fixture.0.join(crate::access_store::LEGACY_CAPS_FILE).exists());
     }
 
     #[tokio::test]
@@ -703,7 +703,7 @@ mod tests {
         assert_eq!(socket.read(&mut bytes).await.unwrap(),0);
         let _=tokio::time::timeout(Duration::from_secs(3),hosttask).await.unwrap().unwrap();let _=tokio::time::timeout(Duration::from_secs(3),recipienttask).await.unwrap().unwrap();
         assert_eq!(rh.snapshot().unwrap().phase,AccessPhase::Ended);
-        assert!(!fixture.0.join("devices.json").exists());assert!(!fixture.0.join("caps.json").exists());
+        assert!(!fixture.0.join(crate::recv::store::DEVICES_FILE).exists());assert!(!fixture.0.join(crate::access_store::LEGACY_CAPS_FILE).exists());
     }
 
     #[tokio::test]
@@ -933,7 +933,7 @@ mod tests {
             until(||session.dead.load(Ordering::Acquire)).await;
             let closed=tokio::time::timeout(Duration::from_secs(3),async{loop{match pty.stream.as_mut().unwrap().recv().await{None|Some(None)=>return,Some(Some(_))=>panic!("unexpected bytes after end")}}}).await;
             assert!(closed.is_ok(),"end closes the terminal stream");
-            assert!(!fixture.0.join("devices.json").exists());assert!(!fixture.0.join("caps.json").exists());
+            assert!(!fixture.0.join(crate::recv::store::DEVICES_FILE).exists());assert!(!fixture.0.join(crate::access_store::LEGACY_CAPS_FILE).exists());
         }
     }
 }

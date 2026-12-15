@@ -11,7 +11,6 @@
 
 use crate::{Core, CoreError};
 use filament_cap::ephemeral::Reuse;
-use filament_id::UserKey;
 use filament_peerloop::invitation::{
     self as policy, InvitationKind, InvitationRequest, Outstanding,
 };
@@ -324,16 +323,9 @@ impl Core {
         request: CoreInvitationInput,
     ) -> Result<Vec<u8>, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let owner = UserKey::load(&store.keystore())
-            .map_err(|e| CoreError::Identity(format!("{e:#}")))?
-            .ok_or_else(|| {
-                CoreError::Identity(
-                    "this device has no owner identity; create one before minting an invitation"
-                        .into(),
-                )
-            })?;
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.dir)?;
         let request = input_to_policy(request)?;
-        let minted = policy::mint_armed(&store, owner.keypair(), &request, filament_id::now_secs())
+        let minted = policy::mint_armed(&store, &owner, &request, filament_id::now_secs())
             .map_err(|e| CoreError::Usage(format!("{e:#}")))?;
         Ok(minted.token_text().into_bytes())
     }
@@ -645,7 +637,7 @@ impl Core {
             .try_acquire_engine_lease()
             .map_err(|e| CoreError::Engine(format!("engine lease: {e}")))?
             .ok_or(CoreError::EngineLease)?;
-        let overlay = OverlayKey::new(self.dir.join("overlay.ed25519"));
+        let overlay = OverlayKey::in_dir(&self.dir);
         let log: Arc<dyn LogSink> = Arc::new(NoLog);
         let host: Arc<dyn HostServices> = Arc::new(CoreHost::new(
             self.dir.clone(),
@@ -656,7 +648,7 @@ impl Core {
         let settings_for_peer = settings.clone();
         let settings_for_membership = settings.clone();
         let transport_context = TransportContext::new(
-            Some(self.dir.join("signaling-dns.json")),
+            Some(filament_transport::net::signaling_dns_cache_path(&self.dir)),
             move |key, peer| settings_for_peer.setting(key, peer),
             move |peer| settings_for_membership.membership(peer),
         );
@@ -827,7 +819,7 @@ mod tests {
         use filament_peerloop::own_enrol::{hold_pending_inviter, Inviter};
         let owner = tempfile::tempdir().unwrap();
         let owner_core = Core::open(owner.path()).unwrap();
-        UserKey::generate(&DeviceStore::open(owner.path()).keystore()).unwrap();
+        crate::owner_key::bootstrap_registry(owner.path()).unwrap();
         let token = owner_core.create_invitation(input(CoreInvitationKind::Device)).unwrap();
 
         let root = tempfile::tempdir().unwrap();
@@ -848,8 +840,7 @@ mod tests {
     fn the_preview_cleans_the_owner_name() {
         let root = tempfile::tempdir().unwrap();
         let core = Core::open(root.path()).unwrap();
-        let store = DeviceStore::open(root.path());
-        UserKey::generate(&store.keystore()).unwrap();
+        crate::owner_key::bootstrap_registry(root.path()).unwrap();
         let mut request = input(CoreInvitationKind::Device);
         // Minting refuses control characters, but a bidi override is a format
         // character the token parser lets through: the preview must not print it.
@@ -867,8 +858,8 @@ mod tests {
         assert_eq!(preview.requested_capabilities, vec!["transfer".to_string()]);
         assert_eq!(preview.relationship, EnrollmentRelationship::OwnDevice);
         assert!(preview.max_uses == Some(1));
-        assert!(!root.path().join("armed.json").exists());
-        assert!(!root.path().join("identity.ed25519").exists());
+        assert!(!root.path().join(filament_peerloop::recv::store::ARMED_FILE).exists());
+        assert!(!root.path().join("access").exists());
     }
 
     #[test]
@@ -876,8 +867,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let core = Core::open(root.path()).unwrap();
         assert!(core.create_invitation(input(CoreInvitationKind::Device)).is_err());
-        let store = DeviceStore::open(root.path());
-        UserKey::generate(&store.keystore()).unwrap();
+        crate::owner_key::bootstrap_registry(root.path()).unwrap();
         let token = core.create_invitation(input(CoreInvitationKind::Device)).unwrap();
         let preview = core.preview_invitation(token).unwrap();
         assert_eq!(preview.owner_name, "alice");
@@ -909,7 +899,7 @@ mod tests {
             .join_invitation(b"not an invitation".to_vec(), "phone".into(), Some(1))
             .unwrap_err();
         assert!(matches!(&error, CoreError::Usage(_)), "{error:?}");
-        assert!(!root.path().join("identity.ed25519").exists());
+        assert!(!root.path().join("access").exists());
         assert!(!root.path().join("identity/device-cert.json").exists());
     }
 

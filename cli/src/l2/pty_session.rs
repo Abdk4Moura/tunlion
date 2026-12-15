@@ -192,7 +192,7 @@ pub struct PtySessionHandle {
 static SESSION_GENERATION: AtomicUsize = AtomicUsize::new(1);
 
 impl PtySessionHandle {
-    pub fn is_dead(&self) -> bool {
+    pub fn is_ended(&self) -> bool {
         self.dead.load(Ordering::Acquire)
     }
     pub fn feed_input(&self, bytes: Vec<u8>) {
@@ -238,7 +238,7 @@ impl PtySessionHandle {
             .end_cleanup
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.is_dead() {
+        if self.is_ended() {
             return false;
         }
         *slot = Some(cleanup);
@@ -264,7 +264,7 @@ impl PtySessions {
     pub async fn get_live(&self, id: &str) -> Option<PtySessionHandle> {
         let mut map = self.map.lock().await;
         match map.get(id) {
-            Some(h) if !h.is_dead() => Some(h.clone()),
+            Some(h) if !h.is_ended() => Some(h.clone()),
             Some(_) => {
                 map.remove(id);
                 None
@@ -327,7 +327,7 @@ impl PtySessions {
                 .iter()
                 .filter(|(id, h)| {
                     id.as_str() != session_id
-                        && !h.is_dead()
+                        && !h.is_ended()
                         && filament_peerloop::l2::pty_session_scope(id) == scope
                 })
                 .filter_map(|(id, h)| h.detached_since().map(|t| (t, id.clone())))

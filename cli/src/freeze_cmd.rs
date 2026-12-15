@@ -34,7 +34,7 @@ fn cut_state(ps: &PersistentAccessStore, me: &DeviceKey, dev: &DeviceKey) -> (bo
     let clock = now_utc_secs();
     let now = effective_now(clock, ps.store(), Some(me), ps.local_state());
     let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), clock);
-    let e = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let e = b.engine(now);
     let id = device_id(dev);
     (e.is_frozen(&id), e.is_cut_final(&id), !e.device_ok(&id))
 }
@@ -369,7 +369,7 @@ fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet<Dev
     let clock = now_utc_secs();
     let now = effective_now(clock, ps.store(), Some(me), ps.local_state());
     let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), clock);
-    let e = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let e = b.engine(now);
     let mut out: BTreeSet<DeviceKey> = ps
         .store()
         .iter()

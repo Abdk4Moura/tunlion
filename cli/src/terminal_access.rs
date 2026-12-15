@@ -186,11 +186,7 @@ impl TerminalJob {
         self.input = None;
         self.pipe = None;
         self.ack = None;
-        match &outcome {
-            Ok(()) if self.detached => crate::ui::say("  Shared terminal detached here; the host session was closed."),
-            Ok(()) => crate::ui::say("  Shared terminal ended; the host session is closed."),
-            Err(error) => crate::ui::say(&format!("  Shared terminal closed: {}", crate::access_ui::terminal_label(error))),
-        }
+        crate::render::shared_terminal_closed(self.detached, &outcome);
         if let Some(reply) = self.reply.take() { let _ = reply.send(outcome); }
     }
 

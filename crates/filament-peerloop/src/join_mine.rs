@@ -277,7 +277,7 @@ pub struct Filed {
 }
 
 fn self_key(dir: &Path) -> Result<(crate::recv::store::OverlayKey, DeviceKey)> {
-    let key = crate::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
+    let key = crate::recv::store::OverlayKey::in_dir(dir);
     let me = key.public_key_bytes().map_err(|e| anyhow!("this device's key: {e}"))?;
     Ok((key, me))
 }

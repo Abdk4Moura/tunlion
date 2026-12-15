@@ -232,7 +232,7 @@ impl AskUi for TermUi {
     }
 
     fn say(&mut self, line: &str) {
-        crate::ui::say(&format!("  {line}"));
+        crate::render::indented_line(line);
     }
 
     fn pick(&mut self, rows: &[Way]) -> Pick {
@@ -2034,8 +2034,8 @@ mod bridge_e2e {
             let _ = std::fs::remove_dir_all(d);
             std::fs::create_dir_all(d.join("access")).unwrap();
         }
-        let asker = OverlayKey::new(asker_dir.join("overlay.ed25519")).public_key_bytes().unwrap();
-        let phone = OverlayKey::new(phone_dir.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let asker = OverlayKey::in_dir(&asker_dir).public_key_bytes().unwrap();
+        let phone = OverlayKey::in_dir(&phone_dir).public_key_bytes().unwrap();
         let chip = crate::owner_proof::gen_p256();
         let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(PHRASE).unwrap();
         let sk = phrase.signing_key();
@@ -2076,7 +2076,7 @@ mod bridge_e2e {
         fn deliver_ask(&self) -> Hash {
             let frames = link::due_frames(&self.asker_dir, &[(self.phone, "to-phone".into())]);
             let (_, frame) = frames.iter().find(|(_, f)| f["type"] == link::ASK).expect("the asker pushes its ask");
-            let key = OverlayKey::new(self.phone_dir.join("overlay.ed25519"));
+            let key = OverlayKey::in_dir(&self.phone_dir);
             let (_, outcome) = link::on_ask(
                 &self.phone_dir,
                 &self.phone,
@@ -2121,7 +2121,7 @@ mod bridge_e2e {
         }
 
         fn decline(&self, id: &Hash) -> serde_json::Value {
-            let key = OverlayKey::new(self.phone_dir.join("overlay.ed25519"));
+            let key = OverlayKey::in_dir(&self.phone_dir);
             let d = Signed::sign(link::decline_object(id), PublicKey::ed25519(self.phone), |m| key.sign(m).unwrap().to_vec());
             link::decline_frame(id, &d, api::DeclineReason::Declined)
         }

@@ -1039,7 +1039,7 @@ pub fn run_get(
         } else if !json_out {
             // Empty effective value → exit 1 with nothing on stdout, like
             // `git config <key>`. JSON still answers (with an empty value).
-            std::process::exit(1);
+            return Err(crate::exit_codes::exit_with(1));
         }
     }
     if json_out {
@@ -1783,8 +1783,11 @@ mod tests {
     fn peer_override_beats_global_and_is_scoped() {
         with_tmp_cfg(|| {
             // a known device is required for set --peer; write devices.json
-            let devs = config_dir().join("devices.json");
-            std::fs::write(&devs, r#"[{"name":"laptop","secret":"x"}]"#).unwrap();
+            crate::devices_store::with_devices_mut(|arr| {
+                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                Ok(())
+            })
+            .unwrap();
             global_put("auto-extract", "off").unwrap();
             set("auto-extract", "on", Some("laptop")).unwrap();
             assert!(get_bool("auto-extract", Some("laptop")));
@@ -1796,8 +1799,11 @@ mod tests {
     #[test]
     fn global_only_rejects_peer_scope() {
         with_tmp_cfg(|| {
-            let devs = config_dir().join("devices.json");
-            std::fs::write(&devs, r#"[{"name":"laptop","secret":"x"}]"#).unwrap();
+            crate::devices_store::with_devices_mut(|arr| {
+                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                Ok(())
+            })
+            .unwrap();
             assert!(set("server", "https://x", Some("laptop")).is_err());
         });
     }
@@ -1903,8 +1909,11 @@ mod tests {
     #[test]
     fn avoid_resolve_matches_what_was_set() {
         with_tmp_cfg(|| {
-            let devs = config_dir().join("devices.json");
-            std::fs::write(&devs, r#"[{"name":"laptop","secret":"x"}]"#).unwrap();
+            crate::devices_store::with_devices_mut(|arr| {
+                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                Ok(())
+            })
+            .unwrap();
 
             // The stored membership form, written directly so this pins the
             // DECODE half; the encode half is interactive_and_flag_paths_store_identical_values.
@@ -1917,8 +1926,11 @@ mod tests {
     #[test]
     fn fix_overlap_removes_from_other_key() {
         with_tmp_cfg(|| {
-            let devs = config_dir().join("devices.json");
-            std::fs::write(&devs, r#"[{"name":"laptop","secret":"x"}]"#).unwrap();
+            crate::devices_store::with_devices_mut(|arr| {
+                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                Ok(())
+            })
+            .unwrap();
 
             // Set prefer, then fix_overlap for avoid: items in avoid are removed from prefer
             set("prefer", "wl1,tailscale0", None).unwrap();
@@ -1932,8 +1944,11 @@ mod tests {
     #[test]
     fn fix_overlap_clears_other_when_all_removed() {
         with_tmp_cfg(|| {
-            let devs = config_dir().join("devices.json");
-            std::fs::write(&devs, r#"[{"name":"laptop","secret":"x"}]"#).unwrap();
+            crate::devices_store::with_devices_mut(|arr| {
+                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                Ok(())
+            })
+            .unwrap();
 
             set("avoid", "wl1", None).unwrap();
             set("prefer", "wl1", None).unwrap();

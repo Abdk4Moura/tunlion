@@ -147,6 +147,7 @@ enum Phase {
 pub struct LoopWatchdog {
     phase: Phase,
     last_tick_ms: Arc<AtomicU64>,
+    tick_count: Arc<AtomicU64>,
     stop: Option<mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     observe_every: std::time::Duration,
@@ -185,6 +186,7 @@ impl LoopWatchdog {
         Self {
             phase: Phase::Idle,
             last_tick_ms: Arc::new(AtomicU64::new(0)),
+            tick_count: Arc::new(AtomicU64::new(0)),
             stop: None,
             thread: None,
             observe_every,
@@ -214,6 +216,11 @@ impl LoopWatchdog {
         )
     }
 
+    /// Monotonic event-loop iteration counter.
+    pub fn tick_count(&self) -> u64 {
+        self.tick_count.load(Ordering::Relaxed)
+    }
+
     /// Stamp this iteration. The first call starts the observer; later calls
     /// only move the heartbeat. Once stopped, this is a no-op: a stale tick
     /// must not start a second observer.
@@ -221,6 +228,7 @@ impl LoopWatchdog {
         if !matches!(self.phase, Phase::Idle | Phase::Running) {
             return;
         }
+        self.tick_count.fetch_add(1, Ordering::Relaxed);
         if crate::sim_rt::is_sim_watchdog_disabled() {
             self.last_tick_ms
                 .store(filament_transport::clock::now_ms(), Ordering::Relaxed);

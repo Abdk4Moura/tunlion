@@ -16,7 +16,7 @@
 //! `TUNLION_ROSTER_TTL_SECS` adapter, and Core supplies its own value.
 
 use anyhow::{anyhow, bail, Result};
-use filament_id::{DeviceCert, MeshRoster, RosterDevice, UserKey};
+use filament_id::{DeviceCert, MeshRoster, RosterDevice};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -26,7 +26,7 @@ use crate::recv::store::{
 };
 
 pub const ROSTER_STATE_FILE: &str = "roster-state.json";
-pub const ROSTER_FILE: &str = "roster.json";
+pub use crate::recv::store::ROSTER_FILE;
 
 #[derive(Default)]
 struct OwnerState {
@@ -148,12 +148,13 @@ pub fn next_roster_mark(
 /// content changed vs the last mint (epoch bumped, or `valid_until` refreshed).
 pub fn mint_roster(
     store: &DeviceStore,
-    owner: &UserKey,
+    owner: &ring::signature::Ed25519KeyPair,
     now: u64,
     self_pub: Option<&[u8; 32]>,
     ttl_secs: u64,
 ) -> Result<(Value, bool)> {
-    let owner_pub = owner.public_key_bytes();
+    use ring::signature::KeyPair as _;
+    let owner_pub: [u8; 32] = owner.public_key().as_ref().try_into().map_err(|_| anyhow!("bad owner key"))?;
     let devices = owner_snapshot(store, &owner_pub, self_pub, now);
     let hash = snapshot_hash(&devices);
     let state = load_owner_state(store);
@@ -166,7 +167,7 @@ pub fn mint_roster(
         valid_until,
         devices,
     };
-    let sig = roster.sign(owner.keypair())?;
+    let sig = roster.sign(owner)?;
     let mut blob = roster.to_json();
     blob["sig"] = json!(hex::encode(sig));
 
@@ -305,6 +306,7 @@ pub fn roster_staleness(store: &DeviceStore, now: u64) -> RosterStaleness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::signature::KeyPair;
 
     fn temp(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -319,25 +321,26 @@ mod tests {
         dir
     }
 
-    fn owner() -> UserKey {
-        UserKey::from_seed(&[9u8; 32]).unwrap()
+    fn owner() -> ring::signature::Ed25519KeyPair {
+        ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap()
     }
 
     #[test]
     fn a_replayed_roster_is_not_stored_and_an_older_one_cannot_win() {
+        use ring::signature::KeyPair;
         let dir = temp("replay");
         let store = DeviceStore::open(&dir);
         let owner = owner();
         let (first, changed) = mint_roster(&store, &owner, 100, None, 900).unwrap();
         assert!(changed);
-        assert!(verify_and_store_roster(&store, &first, &owner.public_key_bytes(), 100).unwrap());
+        assert!(verify_and_store_roster(&store, &first, &owner.public_key().as_ref().try_into().unwrap(), 100).unwrap());
         // Same blob again: strictly-newer rule rejects it.
-        assert!(!verify_and_store_roster(&store, &first, &owner.public_key_bytes(), 101).unwrap());
+        assert!(!verify_and_store_roster(&store, &first, &owner.public_key().as_ref().try_into().unwrap(), 101).unwrap());
         // A valid_until refresh at the same epoch is accepted once the old
         // roster is inside its refresh horizon.
         let (refreshed, _) = mint_roster(&store, &owner, 600, None, 900).unwrap();
         assert!(
-            verify_and_store_roster(&store, &refreshed, &owner.public_key_bytes(), 200).unwrap()
+            verify_and_store_roster(&store, &refreshed, &owner.public_key().as_ref().try_into().unwrap(), 200).unwrap()
         );
         assert!(stored_roster(&store).is_some());
         let _ = std::fs::remove_dir_all(&dir);
@@ -345,11 +348,12 @@ mod tests {
 
     #[test]
     fn an_expired_or_wrong_owner_roster_is_refused() {
+        use ring::signature::KeyPair;
         let dir = temp("wrong");
         let store = DeviceStore::open(&dir);
         let owner = owner();
         let (blob, _) = mint_roster(&store, &owner, 100, None, 10).unwrap();
-        assert!(!verify_and_store_roster(&store, &blob, &owner.public_key_bytes(), 200).unwrap());
+        assert!(!verify_and_store_roster(&store, &blob, &owner.public_key().as_ref().try_into().unwrap(), 200).unwrap());
         assert!(stored_roster(&store).is_none());
         assert!(verify_and_store_roster(&store, &blob, &[3u8; 32], 100).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -357,10 +361,11 @@ mod tests {
 
     #[test]
     fn an_expired_newer_roster_never_replaces_a_valid_one() {
+        use ring::signature::KeyPair;
         let dir = temp("expired-replace");
         let store = DeviceStore::open(&dir);
         let owner = owner();
-        let owner_pub = owner.public_key_bytes();
+        let owner_pub = owner.public_key().as_ref().try_into().unwrap();
         let (valid, _) = mint_roster(&store, &owner, 100, None, 900).unwrap();
         assert!(verify_and_store_roster(&store, &valid, &owner_pub, 100).unwrap());
         let stored = stored_roster(&store).unwrap();
@@ -373,7 +378,7 @@ mod tests {
             devices: Vec::new(),
         };
         let mut blob = expired.to_json();
-        blob["sig"] = json!(hex::encode(expired.sign(owner.keypair()).unwrap()));
+        blob["sig"] = json!(hex::encode(expired.sign(&owner).unwrap()));
         assert!(!verify_and_store_roster(&store, &blob, &owner_pub, 100).unwrap());
         assert_eq!(stored_roster(&store), Some(stored));
         let _ = std::fs::remove_dir_all(&dir);
@@ -384,9 +389,9 @@ mod tests {
         let dir = temp("revoked-filter");
         let store = DeviceStore::open(&dir);
         let owner = owner();
-        let active = DeviceCert::certify(&owner, [1u8; 32], 100, 900).unwrap();
-        let cert_revoked = DeviceCert::certify(&owner, [2u8; 32], 100, 900).unwrap();
-        let principal_revoked = DeviceCert::certify(&owner, [3u8; 32], 100, 900).unwrap();
+        let active = DeviceCert::certify_with(&owner, [1u8; 32], 100, 900).unwrap();
+        let cert_revoked = DeviceCert::certify_with(&owner, [2u8; 32], 100, 900).unwrap();
+        let principal_revoked = DeviceCert::certify_with(&owner, [3u8; 32], 100, 900).unwrap();
         for (name, cert) in [
             ("active", &active),
             ("cert-revoked", &cert_revoked),
@@ -419,7 +424,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let names: Vec<String> = owner_snapshot(&store, &owner.public_key_bytes(), None, 100)
+        let names: Vec<String> = owner_snapshot(&store, &owner.public_key().as_ref().try_into().unwrap(), None, 100)
             .into_iter()
             .map(|d| d.petname)
             .collect();
@@ -437,10 +442,10 @@ mod tests {
         let owner = owner();
         let now = 10_000;
         let certs = [
-            ("active", DeviceCert::certify(&owner, [1u8; 32], now, 900).unwrap()),
-            ("ephemeral", DeviceCert::certify(&owner, [2u8; 32], now, 900).unwrap()),
-            ("lapsed", DeviceCert::certify(&owner, [3u8; 32], now, 900).unwrap()),
-            ("expired", DeviceCert::certify(&owner, [4u8; 32], now - 1000, 900).unwrap()),
+            ("active", DeviceCert::certify_with(&owner, [1u8; 32], now, 900).unwrap()),
+            ("ephemeral", DeviceCert::certify_with(&owner, [2u8; 32], now, 900).unwrap()),
+            ("lapsed", DeviceCert::certify_with(&owner, [3u8; 32], now, 900).unwrap()),
+            ("expired", DeviceCert::certify_with(&owner, [4u8; 32], now - 1000, 900).unwrap()),
         ];
         for (name, cert) in &certs {
             store
@@ -468,7 +473,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let names: Vec<String> = owner_snapshot(&store, &owner.public_key_bytes(), None, now)
+        let names: Vec<String> = owner_snapshot(&store, &owner.public_key().as_ref().try_into().unwrap(), None, now)
             .into_iter()
             .map(|d| d.petname)
             .collect();
@@ -484,7 +489,7 @@ mod tests {
         let b = DeviceStore::open(&b_dir);
         let owner = owner();
         let (blob, _) = mint_roster(&a, &owner, 100, None, 900).unwrap();
-        assert!(verify_and_store_roster(&a, &blob, &owner.public_key_bytes(), 100).unwrap());
+        assert!(verify_and_store_roster(&a, &blob, &owner.public_key().as_ref().try_into().unwrap(), 100).unwrap());
         assert!(stored_roster(&b).is_none());
         assert_eq!(
             roster_staleness(&a, 101),

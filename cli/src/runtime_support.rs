@@ -102,51 +102,34 @@ pub(crate) fn recover_identity(
     words_file: Option<PathBuf>,
     words_fd: Option<i32>,
 ) -> Result<()> {
-    if identity::UserKey::load(&crate::platform::PlatformKeyStore)?.is_some() {
-        bail!("an identity already exists; recovery will not overwrite it");
-    }
+    let cfg = crate::settings::config_dir();
     let phrase = Zeroizing::new(if let Some(path) = words_file.as_deref() {
         read_owner_only_file(path)?
     } else if let Some(fd) = words_fd {
         read_owner_only_fd(fd)?
     } else if caps.interactive {
         crate::codeentry::enter_alt_screen()?;
-        eprintln!("  Enter your 12 recovery words.");
-        eprintln!(
-            "  They remain visible while you correct them; this screen is cleared afterward."
-        );
+        crate::render::recovery_prompt_banner();
         let result = prompt_line("\n  words: ");
         crate::codeentry::leave_alt_screen();
         result?
     } else {
         bail!("non-interactive recovery requires --words-file <path> or --words-fd <fd>");
     });
-    let user_key =
-        identity::UserKey::restore(
-            &crate::platform::PlatformKeyStore,
-            crate::identity_flow::recovery_words(phrase.as_str()),
-        )?;
-    certify_local_device(&user_key, &display_name())?;
+    let words = crate::identity_flow::recovery_words(phrase.as_str());
+    let root = tunlion_core::owner_key::recover_registry_with_phrase(&cfg, &words)?;
+    let fp = hex::encode(&root[..4]);
+    let signer = filament_peerloop::owner_authority::load_owner_device_signer(&cfg)?;
+    certify_local_device(&signer, &display_name())?;
     if caps.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": true,
-                "identity": user_key.fingerprint(),
-                "restored": true,
-                "revokedStolenDevices": false,
-            }))?
-        );
+        crate::render::json_pretty_value(&json!({
+            "ok": true,
+            "identity": fp,
+            "restored": true,
+            "revokedStolenDevices": false,
+        }))?;
     } else {
-        ui::say(&format!(
-            "  {} identity restored: {}",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-            user_key.fingerprint()
-        ));
-        ui::say(&ui::paint(
-            ui::Tone::Warn,
-            "  Recovery does not revoke a stolen device or a key it already holds.",
-        ));
+        crate::render::recovery_restored(&fp);
     }
     Ok(())
 }
@@ -163,10 +146,7 @@ pub(crate) fn add_pending_request(
     while requests.iter().filter(|r| r.status == "pending").count() >= MAX_PENDING {
         if let Some(pos) = requests.iter().position(|r| r.status == "pending") {
             let evicted = &requests[pos];
-            ui::say(&format!(
-                "consent queue full ({}), evicting oldest pending: id={} peer={} cap={}",
-                MAX_PENDING, evicted.id, evicted.peer, evicted.capability
-            ));
+            crate::render::consent_queue_evicted(MAX_PENDING, evicted.id, &evicted.peer, &evicted.capability);
             requests.remove(pos);
         } else {
             break;

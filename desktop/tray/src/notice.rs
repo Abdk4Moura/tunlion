@@ -613,7 +613,7 @@ mod tests {
         // device name (12 characters) and the longest capability.
         let a = vec![ask(1, "macbook-pro2", "transfer", Some("never")), ask(2, "macbook-pro2", "transfer", Some("30m"))];
         let snap = Snapshot {
-            status: Some(DaemonStatus { running: true, responding: true, pid: Some(7), info: None }),
+            status: Some(DaemonStatus { running: true, responding: true, pid: Some(7), health: Some("serving".into()), info: None }),
             requests: Some(report(a.clone())),
             ..Default::default()
         };

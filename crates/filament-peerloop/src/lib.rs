@@ -71,6 +71,7 @@ pub mod conn;
 pub mod consent;
 pub mod control;
 pub mod daemon_ctl;
+pub mod device_ref;
 pub mod driver;
 pub mod download_output;
 pub mod exec_frame;
@@ -103,6 +104,7 @@ pub mod mount;
 pub mod mount_proto;
 #[cfg(feature = "mesh")]
 pub mod mesh;
+pub mod owner_authority;
 pub mod petname;
 pub mod present;
 pub mod process;

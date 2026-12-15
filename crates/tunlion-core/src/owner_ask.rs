@@ -150,7 +150,7 @@ pub mod lines {
 }
 
 fn me(dir: &Path) -> Result<(filament_peerloop::recv::store::OverlayKey, DeviceKey), CoreError> {
-    let key = filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
+    let key = filament_peerloop::recv::store::OverlayKey::in_dir(dir);
     let me = key.public_key_bytes().map_err(|_| CoreError::Identity("this phone has no device key yet".into()))?;
     Ok((key, me))
 }
@@ -511,7 +511,7 @@ mod tests {
         let pk = sk.public_key();
         let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
         let dev = |dir: &Path| {
-            filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519")).public_key_bytes().unwrap()
+            filament_peerloop::recv::store::OverlayKey::new(dir.join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap()
         };
         let (phone_dir, mac_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (phone, mac) = (dev(phone_dir.path()), dev(mac_dir.path()));
@@ -543,7 +543,7 @@ mod tests {
     }
 
     fn device_sign(dir: &Path) -> impl Fn(&[u8]) -> Option<[u8; 64]> + '_ {
-        move |m: &[u8]| filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519")).sign(m).ok()
+        move |m: &[u8]| filament_peerloop::recv::store::OverlayKey::new(dir.join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)).sign(m).ok()
     }
 
     /// One trip: the Mac's daemon pushes its open ask, the phone takes it.
@@ -862,7 +862,7 @@ mod tests {
     fn a_stranger_gets_no_card() {
         let (phone_dir, phone, _mac_dir, _mac, _chip) = pair();
         let stranger_dir = tempfile::tempdir().unwrap();
-        let k = filament_peerloop::recv::store::OverlayKey::new(stranger_dir.path().join("overlay.ed25519"));
+        let k = filament_peerloop::recv::store::OverlayKey::new(stranger_dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let stranger = k.public_key_bytes().unwrap();
         let ask = Signed::sign(
             Object::OwnerAsk { at: filament_peerloop::access_store::now_utc_secs(), nonce: [1; 16], ask: AskPayload::Object(Box::new(Object::Freeze { device: [4; 32] })) },
@@ -926,7 +926,7 @@ mod tests {
             "seed" => {
                 let (asker_dir, phone_dir) = (PathBuf::from(env("TL_ASKER_DIR")), PathBuf::from(env("TL_PHONE_DIR")));
                 let dev = |dir: &Path| {
-                    filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519")).public_key_bytes().unwrap()
+                    filament_peerloop::recv::store::OverlayKey::new(dir.join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap()
                 };
                 let (asker, phone) = (dev(&asker_dir), dev(&phone_dir));
                 let phrase = RecoveryPhrase::generate().unwrap();

@@ -327,7 +327,7 @@ pub fn ask_ttl(req: &HeldRequest, _requests: &[HeldRequest]) -> Time {
 pub fn ask_verbs(note: Option<&str>) -> Option<Vec<Verb>> {
     let rest = note?.strip_prefix("ask:")?;
     let list = rest
-        .split(|c: char| c == ' ' || c == '\n' || c == '\r')
+        .split([' ', '\n', '\r'])
         .next()
         .unwrap_or("");
     parse_verb_list(list)

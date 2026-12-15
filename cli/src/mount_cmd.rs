@@ -14,7 +14,6 @@ use crate::default_mount_point;
 use crate::device_view::device_cert_for;
 use crate::devices_store::devices_load;
 use crate::interactive_requested;
-use crate::load_owner_key;
 use crate::mount_proto;
 use crate::principal_ceiling_for;
 use crate::prompt_line;
@@ -97,26 +96,25 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
 /// A writer that adds a file to the config dir must add it here, or `reset`
 /// stops being the clean slate it says it is. Lock sidecars come last.
 pub(crate) const RESET_STATE: &[(&str, &str)] = &[
-    ("identity.ed25519", "user identity key"),
     ("identity", "local device certificate (identity/)"),
-    ("overlay.ed25519", "overlay key"),
+    (filament_peerloop::recv::store::OVERLAY_KEY_FILE, "overlay key"),
     ("overlay.announce-seq", "overlay announce sequence"),
     ("device.id", "install id"),
-    ("devices.json", "paired-device store (device certs)"),
+    (filament_peerloop::recv::store::DEVICES_FILE, "paired-device store (device certs)"),
     (
         crate::fleet_support::KEY_REVOCATIONS_FILE,
         "revoked device keys (forgotten certificate holders)",
     ),
-    ("caps.json", "capability store"),
+    (crate::state_files::CAPS_FILE, "capability store"),
     ("requests.json", "pending consent requests"),
     ("expose.json", "exposed-service records"),
     ("mounts.json", "mount records"),
     ("l2-allow.json", "L2 forward allowlist"),
-    ("signaling-dns.json", "signaling DNS cache"),
+    (filament_transport::net::SIGNALING_DNS_CACHE_FILE, "signaling DNS cache"),
     ("fleet.rv", "fleet rendezvous secret"),
-    ("roster.json", "fleet roster"),
+    (filament_peerloop::recv::store::ROSTER_FILE, "fleet roster"),
     ("roster-state.json", "fleet roster state"),
-    ("armed.json", "armed invitations"),
+    (filament_peerloop::recv::store::ARMED_FILE, "armed invitations"),
     // Safe to remove only because reset also removes the owner key above: an
     // invitation signed by the old key cannot verify against a new one.
     (
@@ -131,13 +129,11 @@ pub(crate) const RESET_STATE: &[(&str, &str)] = &[
     ("up.log", "daemon session log"),
     ("daemon.log", "daemon console log"),
     ("up.pid", "daemon pidfile"),
-    // The daemon's other run-state: its executable record, its readiness
-    // marker, its single-instance lock and the local proxy's token. A reset
-    // that left these behind was not a clean slate (the hostile-env test
-    // found up.ready, up.exe and proxy.token surviving `reset -y`).
+    // The daemon's other run-state: its executable record, its single-instance
+    // lock and the local proxy's token. A reset that left these behind was
+    // not a clean slate.
     ("up.exe", "daemon executable record"),
     ("up.version", "daemon build record"),
-    ("up.ready", "daemon readiness marker"),
     ("up.lock", "daemon single-instance lock"),
     // The inbox the last daemon served (written by `up`; status and doctor
     // read it). `reset -y` said "clean slate" and kept it.
@@ -154,7 +150,7 @@ pub(crate) const RESET_STATE: &[(&str, &str)] = &[
     // proxy's address and user, transfers.json every file sent or received,
     // with peers and digests.
     ("proxy.json", "local proxy record"),
-    ("transfers.json", "transfer history"),
+    (filament_peerloop::recv::store::TRANSFERS_FILE, "transfer history"),
     ("down.marker", "last `tunlion down` marker"),
     ("control.sock", "daemon control socket"),
     ("mount-profiles", "saved mount profiles"),
@@ -163,8 +159,8 @@ pub(crate) const RESET_STATE: &[(&str, &str)] = &[
     ("ssh", "ssh host-key pins and bootstrap cache"),
     ("permissions-migration", "permissions migration stamp"),
     ("identity.lock", "identity lock file"),
-    ("devices.json.lock", "device store lock file"),
-    ("used-invitations.json.lock", "invitation use lock file"),
+    (filament_peerloop::recv::store::DEVICES_LOCK_FILE, "device store lock file"),
+    (filament_peerloop::recv::store::USED_INVITATIONS_LOCK_FILE, "invitation use lock file"),
 ];
 
 /// What a reset removed, and what it could not.
@@ -265,7 +261,8 @@ pub(crate) fn resolve_mount_plan(
             .map(|(name, _)| {
                 let relation = device_cert_for(name)
                     .and_then(|cert| {
-                        load_owner_key().map(|owner| cert.user_pub == owner.public_key_bytes())
+                        filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
+                            .map(|owner| cert.user_pub == owner)
                     })
                     .map(|mine| if mine { "MY DEVICE" } else { "EXTERNAL" })
                     .unwrap_or("PAIRED");
@@ -501,9 +498,9 @@ mod reset_tests {
         let names: Vec<&str> = RESET_STATE.iter().map(|(n, _)| *n).collect();
         for must in [
             "fleet.rv",
-            "roster.json",
+            filament_peerloop::recv::store::ROSTER_FILE,
             "roster-state.json",
-            "armed.json",
+            filament_peerloop::recv::store::ARMED_FILE,
             "up.log",
             "daemon.log",
             "ssh_ca_issued.json",
@@ -513,21 +510,20 @@ mod reset_tests {
             "up.pid",
             "up.exe",
             "up.version",
-            "up.ready",
             "up.lock",
             "up.inbox",
             "exec.groups",
             "proxy.token",
             "proxy.json",
-            "transfers.json",
+            filament_peerloop::recv::store::TRANSFERS_FILE,
             "control.sock",
             "identity",
-            "devices.json",
-            "caps.json",
+            filament_peerloop::recv::store::DEVICES_FILE,
+            crate::state_files::CAPS_FILE,
             "ssh",
-            "revoked-keys.json",
-            "used-invitations.json",
-            "used-invitations.json.lock",
+            filament_peerloop::recv::store::KEY_REVOCATIONS_FILE,
+            filament_peerloop::recv::store::USED_INVITATIONS_FILE,
+            filament_peerloop::recv::store::USED_INVITATIONS_LOCK_FILE,
         ] {
             assert!(names.contains(&must), "reset does not remove {must}");
         }

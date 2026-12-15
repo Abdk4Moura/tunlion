@@ -47,6 +47,22 @@ internal object JoinEntry {
 
     fun isInvitation(raw: String): Boolean = raw.trimStart().startsWith(INVITE_PREFIX)
 
+    /** The join link every QR carries: `https://tunlion.net/j#<code>`, the code in the fragment. */
+    const val JOIN_LINK_PREFIX = "https://tunlion.net/j#"
+
+    /**
+     * The code inside a join link, cleaned as typed words are, or null when
+     * [raw] is not one. The fragment is the code alone: no path, query or
+     * second fragment may follow it.
+     */
+    fun linkCode(raw: String): String? {
+        val t = raw.trim()
+        if (!t.startsWith(JOIN_LINK_PREFIX)) return null
+        val fragment = t.removePrefix(JOIN_LINK_PREFIX)
+        if (fragment.isEmpty() || fragment.any { it == '/' || it == '?' || it == '#' || it.isWhitespace() }) return null
+        return canonical(fragment).takeIf { it.isNotEmpty() }
+    }
+
     /** Text that is secret material, held whole and never drawn: an invitation or a join key. */
     fun isSecret(raw: String): Boolean = raw.trimStart().let { it.startsWith(INVITE_PREFIX) || it.startsWith(KEY_PREFIX) }
 
@@ -91,6 +107,9 @@ internal object JoinEntry {
     fun classify(raw: String): Input {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return Input.Empty
+        // A join link is the code it carries: classify the fragment exactly
+        // as if the words had been typed.
+        linkCode(trimmed)?.let { return classify(it) }
         val code = if (isSecret(trimmed)) trimmed else canonical(trimmed)
         if (code.isEmpty()) return Input.Empty
         return when (joinText(code)) {
@@ -141,6 +160,7 @@ internal object JoinEntry {
         if (text.isEmpty()) return Paste.Refuse(JoinStrings.CLIP_EMPTY)
         if (text.startsWith(INVITE_PREFIX)) return Paste.Fill(text)
         if (text.startsWith(KEY_PREFIX)) return if (isJoinKey(text)) Paste.Fill(text) else Paste.Refuse(JoinStrings.KEY_CUT)
+        linkCode(text)?.let { return Paste.Fill(it) }
         // A code is short; a long paste that is not an invitation is something else (a link, a note).
         if (text.length > MAX_CODE + 16) return Paste.Refuse(JoinStrings.CLIP_NOT_CODE)
         val code = canonical(text)

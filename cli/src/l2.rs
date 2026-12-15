@@ -374,23 +374,13 @@ async fn verify_fleet_identity_inner(
     let hello = crate::fleet::make_hello(&cb, &crate::display_name())?;
     t.send_control(&hello).await?;
     let source = t.source_id();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        // A peer that drops the link (it bound the proof to a different
-        // connection of a simultaneous open) says so by closing, not by
-        // answering; notice that instead of waiting out the deadline.
         if t.is_dead() {
             bail!("link closed before '{expected}' presented a certificate");
         }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            bail!("'{expected}' never presented a certificate");
-        }
-        let tick = (deadline - now).min(Duration::from_millis(250));
-        let ev = match tokio::time::timeout(tick, rx.recv()).await {
-            Err(_) => continue,
-            Ok(None) => bail!("link closed before '{expected}' presented a certificate"),
-            Ok(Some(ev)) => ev,
+        let ev = match rx.recv().await {
+            None => bail!("link closed before '{expected}' presented a certificate"),
+            Some(ev) => ev,
         };
         let v = match control_for_link(&ev, link, source) {
             Some(v) => v,
@@ -849,10 +839,7 @@ async fn bring_up_to_known_in_span(
     // `forward` reports its link in its own view, so it skips the opening
     // line; it keeps the heartbeat and the offline hint below.
     if !silent && role != "exec" && role != "forward" {
-        crate::ui::say(&match role {
-            "bootstrap" => format!("tunlion: authenticating with '{peer_name}'..."),
-            _ => format!("\rtunlion: waiting for known device '{peer_name}'..."),
-        });
+        crate::render::l2_opening(role, peer_name);
     }
 
     // Presence re-subscribe cadence: while we have NOT yet discovered a candidate
@@ -1016,10 +1003,7 @@ async fn bring_up_to_known_in_span(
                 } else if role != "doctor" && !silent {
                     // A reconnect is silent at every level: the terminal is
                     // the remote display (see terminal.rs PtyOutcome::Dropped).
-                    crate::ui::say(&format!(
-                        "tunlion: still reaching '{peer_name}'... ({}s)",
-                        connect_started.elapsed().as_secs()
-                    ));
+                    crate::render::l2_still_reaching(peer_name, connect_started.elapsed().as_secs());
                 }
                 continue;
             }
@@ -1029,7 +1013,7 @@ async fn bring_up_to_known_in_span(
                     if role == "exec" {
                         wait_line.show(&crate::conn::offline_hint(peer_name));
                     } else if role != "doctor" && !silent {
-                        crate::ui::say(&crate::conn::offline_hint(peer_name));
+                        crate::render::line(&crate::conn::offline_hint(peer_name));
                     }
                 }
                 // `exec` is a one-shot command: a peer that has not said a
@@ -2086,7 +2070,7 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
                     ),
                 ],
             );
-            std::process::exit(1);
+            return Err(crate::exit_codes::exit_with(1));
         }
     };
     guard.forget(); // long-lived tunnel, keep the link alive for the process
@@ -2709,7 +2693,7 @@ pub async fn forward_cmd(
                 panel_teardown(&view);
                 crate::ui::critical(&forward_denied_line(peer, rport, &reason));
                 crate::ui::flush_stderr(Duration::from_millis(800));
-                std::process::exit(FORWARD_DENIED_EXIT);
+                return Err(crate::exit_codes::exit_with(FORWARD_DENIED_EXIT));
             }
             Some(key) = async {
                 match keys_rx.as_mut() {
@@ -2720,7 +2704,7 @@ pub async fn forward_cmd(
                 match key {
                     PanelKey::Quit => {
                         panel_teardown(&view);
-                        std::process::exit(0);
+                        return Ok(());
                     }
                     PanelKey::Copy => {
                         let addr = format!("localhost:{lport}");

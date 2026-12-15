@@ -108,7 +108,7 @@ fn v4_mask(prefix: u8) -> u32 {
 /// (except for /31 and /32) and without `own`. Empty when the prefix is
 /// shorter than [`SWEEP_MIN_PREFIX_V4`].
 pub fn sweep_hosts(net: Ipv4Addr, prefix: u8, own: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
-    if prefix < SWEEP_MIN_PREFIX_V4 || prefix > 32 {
+    if !(SWEEP_MIN_PREFIX_V4..=32).contains(&prefix) {
         return Vec::new();
     }
     let mask = v4_mask(prefix);

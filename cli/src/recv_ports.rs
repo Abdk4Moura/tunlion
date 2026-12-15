@@ -72,7 +72,7 @@ fn fleet_service() -> FleetService {
     let fleet = FleetService::new(
         crate::devices_store::store(),
         filament_peerloop::recv::store::OverlayKey::new(
-            crate::platform::Paths::config_path("overlay.ed25519"),
+            crate::overlay::key_path(),
         ),
         crate::platform::Paths::config_path("overlay.announce-seq"),
         crate::display_name(),
@@ -88,7 +88,7 @@ fn enrollment_service(log: Arc<dyn LogSink>) -> EnrollmentService {
     EnrollmentService::new(
         crate::devices_store::store(),
         filament_peerloop::recv::store::OverlayKey::new(
-            crate::platform::Paths::config_path("overlay.ed25519"),
+            crate::overlay::key_path(),
         ),
         crate::display_name(),
         log,
@@ -424,8 +424,11 @@ impl RecvIdentity for CliRecv {
 
 #[async_trait::async_trait]
 impl RecvStore for CliRecv {
-    fn devices_path(&self) -> PathBuf {
-        crate::devices_store::devices_path()
+    fn devices_records(&self) -> Vec<Value> {
+        crate::devices_store::store().devices_records()
+    }
+    fn devices_snapshot(&self) -> anyhow::Result<Vec<Value>> {
+        crate::devices_store::store().devices_snapshot()
     }
     fn read_snapshot_paths(&self) -> Vec<PathBuf> {
         crate::devices_store::store().read_snapshot_paths()

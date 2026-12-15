@@ -10,7 +10,7 @@
 //! decided by the access engine like everywhere else.
 
 use async_trait::async_trait;
-use filament_id::{now_secs, DeviceCert, UserKey};
+use filament_id::{now_secs, DeviceCert};
 use filament_peerloop::conn::Conn;
 use filament_peerloop::control::Req;
 use filament_peerloop::daemon_ctl::LivenessProbes;
@@ -262,7 +262,7 @@ impl HostServices for CoreHost {
 
 
     fn persisted_principal_for_cert(&self, cert: &DeviceCert) -> PersistedPrincipal {
-        let owner = self.store.owner_pub_from_keystore();
+        let owner = filament_peerloop::owner_authority::owner_pub(self.store.root());
         let (kind, not_after, max_offline, last_seen) = self
             .store
             .persisted_principal_for_cert(cert, owner.as_ref());
@@ -300,8 +300,8 @@ impl HostServices for CoreHost {
         self.settings.bool(key)
     }
 
-    fn user_key(&self) -> Option<UserKey> {
-        UserKey::load(&self.store.keystore()).ok().flatten()
+    fn owner_pub(&self) -> Option<[u8; 32]> {
+        filament_peerloop::owner_authority::owner_pub(&self.root)
     }
 
     fn create_inbox_dir(&self, dir: &Path) -> std::io::Result<()> {
@@ -315,7 +315,9 @@ impl HostServices for CoreHost {
     fn record_received_file(&self, record: &filament_peerloop::recv::store::ReceivedFileRecord) {
         // History is best-effort, like the CLI adapter. The verified completion
         // summary remains the synchronous receipt if the journal cannot write.
-        if let Err(error) = self.store.record_received_file(record) {
+        if let Err(error) = filament_peerloop::recv::store::TransferStore::open(self.store.root())
+            .record_received_file(record)
+        {
             eprintln!("receive history could not be persisted: {error}");
         }
     }
@@ -349,7 +351,7 @@ impl HostServices for CoreHost {
     }
 
     fn roster_snapshot_json(&self) -> Option<String> {
-        let owner = self.user_key()?;
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.root).ok()?;
         let self_pub = self.overlay.public_key_bytes().ok();
         let ttl = self.settings.u64("roster.ttl").unwrap_or(15 * 60);
         let (blob, _) = filament_peerloop::recv::roster::mint_roster(
@@ -396,7 +398,10 @@ impl HostServices for CoreHost {
 
     fn cert_forgotten_for(&self, device_pub: Option<&[u8; 32]>) -> bool {
         device_pub
-            .map(|p| self.store.device_key_revoked(p, now_secs()))
+            .map(|p| {
+                filament_peerloop::recv::store::RevocationStore::open(self.store.root())
+                    .device_key_revoked(p, now_secs())
+            })
             .unwrap_or(false)
     }
 
@@ -446,7 +451,9 @@ impl HostServices for CoreHost {
         let idev = idev?;
         // The forget block first: `device_cert_revoked` folds it in, and a
         // forgotten device must read "not recognized", not "device revoked".
-        if self.store.device_key_revoked(idev, now_secs()) {
+        if filament_peerloop::recv::store::RevocationStore::open(self.store.root())
+            .device_key_revoked(idev, now_secs())
+        {
             return Some(LiveCut {
                 cause: LiveCutCause::Forgotten,
                 expires_at: None,
@@ -850,7 +857,8 @@ impl filament_peerloop::recv::ports::RevocationReads for CoreRevocationReads {
         self.0.prune_held(held)
     }
     fn key_listed(&self, device_pub: &[u8; 32]) -> bool {
-        self.0.device_key_revoked(device_pub, now_secs())
+        filament_peerloop::recv::store::RevocationStore::open(self.0.root())
+            .device_key_revoked(device_pub, now_secs())
     }
 }
 
@@ -965,7 +973,7 @@ impl RecvDaemon for CoreDaemon {
         filament_cap::ephemeral::enroll_channel(public_key)
     }
     fn is_armed(&self) -> bool {
-        self.store.is_armed()
+        filament_peerloop::recv::store::ArmedStore::open(self.store.root()).is_armed()
     }
     fn verify_and_store_roster(
         &self,
@@ -1085,7 +1093,7 @@ mod tests {
             dir.clone(),
             DeviceStore::open(&dir),
             CoreSettings::default(),
-            OverlayKey::new(dir.join("overlay.ed25519")),
+            OverlayKey::new(dir.join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)),
         )
     }
 
@@ -1095,7 +1103,7 @@ mod tests {
     #[test]
     fn the_core_host_signs_and_names_itself_with_the_device_key() {
         let h = host();
-        let path = h.config_dir().join("overlay.ed25519");
+        let path = h.config_dir().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE);
         assert_eq!(h.device_pubkey_bytes(), None);
         assert!(h.device_sign_bytes(b"m").is_err());
         assert!(!path.exists(), "asking for the key must not create it");
@@ -1133,14 +1141,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         std::fs::write(
-            root.join("devices.json"),
+            root.join(filament_peerloop::recv::store::DEVICES_FILE),
             r#"[{"name":"a","secret":"s-a"}]"#,
         )
         .unwrap();
         let daemon = CoreDaemon::new(
             root.clone(),
             DeviceStore::open(&root),
-            OverlayKey::new(root.join("overlay.ed25519")),
+            OverlayKey::new(root.join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)),
         );
         assert!(
             daemon.revocation_snapshot().is_some(),

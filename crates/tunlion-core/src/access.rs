@@ -26,7 +26,7 @@ impl Core {
         if claim_expires_at<=now || matches!(lifetime,Lifetime::ExpiresAt(at) if at<=now){return Err(AccessError::Expired.into());}
         let store=DeviceStore::open(&self.dir);
         super::ensure_identity_unless_key_joined(&self.dir,&store)?;
-        let key=OverlayKey::new(self.dir.join("overlay.ed25519"));
+        let key=OverlayKey::in_dir(&self.dir);
         let local=key.public_key_bytes().map_err(super::id_err)?;
         let binding=filament_peerloop::send::ceremony::TemporaryBinding::new(local,&spec,lifetime,claim_expires_at)?;
         let settings=super::host::CoreSettings::load(&self.dir).map_err(super::io_err)?;
@@ -55,7 +55,7 @@ impl Core {
     fn begin_access(&self,connection:AuthenticatedAccessConnection,draft:Option<AccessOfferDraft>)->Result<AccessHandle,AccessApiError>{
         let mut claim=StartClaim::acquire(self)?;
         let (parts,lease)=self.prepare_send()?;
-        let key=OverlayKey::new(self.dir.join("overlay.ed25519"));
+        let key=OverlayKey::in_dir(&self.dir);
         let names=parts.ports.host.devices_load().into_iter().map(|(name,_)|name).collect();
         let (dispatch,access)=AccessDispatch::new(connection,key,parts.ports.host,draft,names)?;
         let observer=access.observer();let generation=claim.generation();
@@ -90,7 +90,7 @@ mod tests{
         let root=tempfile::tempdir().unwrap();let core=Core::open(root.path()).unwrap();
         assert!(core.access_snapshot().unwrap().is_none());assert!(core.access_events(0).is_err());
         assert!(core.prepare_access_offer(AccessSpec{shell:true,..AccessSpec::default()},Lifetime::UntilEnded,u64::MAX).is_err());
-        assert!(!root.path().join("identity.ed25519").exists());assert!(!root.path().join("overlay.ed25519").exists());assert!(!root.path().join("devices.json").exists());
+        assert!(!root.path().join("access").exists());assert!(!root.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE).exists());assert!(!root.path().join(filament_peerloop::recv::store::DEVICES_FILE).exists());
     }
     #[cfg(feature="access-endpoints")]
     #[test]
@@ -99,6 +99,6 @@ mod tests{
         let scope=AccessSpec{services:vec![ServiceAccess{id:"web".into(),target:"127.0.0.1:8080".parse().unwrap(),protocol:ServiceProtocol::Tcp}],..AccessSpec::default()};
         let draft=core.prepare_access_offer(scope.clone(),Lifetime::UntilEnded,filament_id::now_secs()+600).unwrap();
         let again=core.prepare_access_offer(scope,Lifetime::UntilEnded,filament_id::now_secs()+600).unwrap();assert_eq!(draft.binding.host_peer,again.binding.host_peer);assert_ne!(draft.binding.offer_id,again.binding.offer_id);
-        assert!(!root.path().join("devices.json").exists());assert!(!root.path().join("caps.json").exists());assert!(core.access_snapshot().unwrap().is_none());
+        assert!(!root.path().join(filament_peerloop::recv::store::DEVICES_FILE).exists());assert!(!root.path().join(filament_peerloop::access_store::LEGACY_CAPS_FILE).exists());assert!(core.access_snapshot().unwrap().is_none());
     }
 }

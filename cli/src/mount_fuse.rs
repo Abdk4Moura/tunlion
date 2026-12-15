@@ -729,7 +729,7 @@ mod tests {
     #[test]
     fn upsert_peer_record_writes_secret_and_cert_together() {
         // Hand-crafted certs (from_json only parses fields — no signature check — so this
-        // structural test needs no UserKey/disk/env and is fully deterministic).
+        // structural test needs no owner key/disk/env and is fully deterministic).
         let mk_cert = |dpub: u8| -> identity::DeviceCert {
             identity::DeviceCert::from_json(&serde_json::json!({
                 "devicePub": hex::encode([dpub; 32]),

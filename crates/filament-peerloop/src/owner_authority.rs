@@ -1,0 +1,338 @@
+//! Single owner of owner-authority resolution and owner-device signer loading.
+//!
+//! Every caller that asks "what owner authority does this device hold?", "what
+//! is the mesh owner public key?", "what is the root fingerprint?", or "load
+//! the local owner-device signer" goes through this module.
+
+use std::path::Path;
+
+use tunlion_objects::DeviceKey;
+use tunlion_access::Engine;
+use tunlion_objects::{CredKind, Kind, Object, PublicKey};
+
+use crate::access_store::{
+    bridge_store, cred_id, device_id, effective_now, now_utc_secs, PersistentAccessStore,
+};
+use crate::own_enrol::claimed_name;
+use crate::recv::store::DeviceStore;
+
+/// Owner authority this device can exercise, read exclusively from the
+/// owner-key registry (`PersistentAccessStore` `held_on` records).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerAuthority {
+    /// Live `CredKind::Device` (`owner-device`) credential held on this device.
+    OwnerDevice,
+    /// Live `CredKind::Passkey` (Touch ID / chip key) held on this device.
+    PasskeyHere,
+    /// Blank device: no joined cert file and no rooted access store yet.
+    Bootstrap,
+    /// No authority here; live credentials are held on these named devices.
+    Elsewhere(Vec<String>),
+    /// Joined-only device with no owner authority reachable here or elsewhere.
+    None,
+}
+
+impl OwnerAuthority {
+    /// Whether this device may honour "Another device I own" and enrol.
+    pub fn can_enrol_own_device(&self) -> bool {
+        matches!(self, Self::OwnerDevice | Self::PasskeyHere | Self::Bootstrap)
+    }
+}
+
+/// Errors returned when loading the local owner-device signer or opening the
+/// rooted access store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerSignerError {
+    /// Access store could not be opened.
+    Io(String),
+    /// Device key or signer file is missing or malformed.
+    Identity(String),
+    /// Device holds no live owner-device credential in the registry.
+    Refused(String),
+}
+
+impl std::fmt::Display for OwnerSignerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(s) | Self::Identity(s) | Self::Refused(s) => f.write_str(s),
+        }
+    }
+}
+
+impl std::error::Error for OwnerSignerError {}
+
+fn self_device(dir: &Path) -> Option<DeviceKey> {
+    DeviceStore::open(dir).overlay_key().public_key_bytes().ok()
+}
+
+fn short(key: &DeviceKey) -> String {
+    hex::encode(&key[..4])
+}
+
+fn device_label(dir: &Path, key: &DeviceKey) -> String {
+    let named = DeviceStore::open(dir)
+        .devices_snapshot()
+        .ok()
+        .and_then(|records| {
+            records.iter().find_map(|r| {
+                let cert = filament_id::DeviceCert::from_json(&r["deviceCert"])?;
+                (cert.device_pub == *key).then(|| r["name"].as_str().map(claimed_name))?
+            })
+        });
+    format!("{} ({})", named.unwrap_or_else(|| "a device".into()), short(key))
+}
+
+fn open_rooted(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerError> {
+    if !PersistentAccessStore::has_files(dir) {
+        return Ok(None);
+    }
+    let ps = PersistentAccessStore::open(dir).map_err(|e| {
+        OwnerSignerError::Io(format!(
+            "the access store in {} could not be opened: {e:#}",
+            dir.display()
+        ))
+    })?;
+    let rooted = ps.store().of_kind(Kind::Genesis).next().is_some();
+    Ok(rooted.then_some(ps))
+}
+
+fn owner_device_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
+    use ring::signature::KeyPair as _;
+    let path = dir.join("access").join("owner-device.pkcs8");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let Ok(kp) = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes) else {
+        return false;
+    };
+    let Ok(pub_bytes): Result<[u8; 32], _> = kp.public_key().as_ref().try_into() else {
+        return false;
+    };
+    *expected == PublicKey::ed25519(pub_bytes)
+}
+
+/// Whether the sealed passkey file exists and its public half equals `expected`.
+pub fn passkey_files_match(
+    dir: &Path,
+    sealed_file: &str,
+    pub_file: &str,
+    expected: &PublicKey,
+) -> bool {
+    let access = dir.join("access");
+    if !access.join(sealed_file).is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(access.join(pub_file)) else {
+        return false;
+    };
+    let Ok(bytes) = hex::decode(raw.trim()) else {
+        return false;
+    };
+    bytes.len() == 33
+        && *expected
+            == PublicKey {
+                alg: tunlion_objects::Alg::P256,
+                key: bytes,
+            }
+}
+
+fn passkey_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
+    if cfg!(target_os = "macos") {
+        return passkey_files_match(dir, "touchid-key.bin", "touchid-key.pub", expected);
+    }
+    false
+}
+
+/// True only when `path` is proven not to exist (any other metadata error is not absence).
+pub fn is_proven_absent(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Answer what owner authority this device can exercise, from the owner-key
+/// registry (`held_on` records) and local signer availability.
+/// Fails closed on any store or key read error; returns `Bootstrap` only on
+/// a proven blank state.
+pub fn owner_authority(dir: &Path) -> OwnerAuthority {
+    let store = DeviceStore::open(dir);
+    let ps = match open_rooted(dir) {
+        Ok(Some(ps)) => ps,
+        Ok(None) => {
+            let blank = !PersistentAccessStore::has_files(dir)
+                && is_proven_absent(&dir.join("access"))
+                && is_proven_absent(&store.local_device_cert_path());
+            return if blank {
+                OwnerAuthority::Bootstrap
+            } else {
+                OwnerAuthority::None
+            };
+        }
+        Err(_) => return OwnerAuthority::None,
+    };
+    let Some(me) = self_device(dir) else {
+        return OwnerAuthority::None;
+    };
+    let me_id = device_id(&me);
+    let clock = now_utc_secs();
+    let now = effective_now(clock, ps.store(), Some(&me), ps.local_state());
+    let b = bridge_store(
+        ps.store(),
+        Some(&me),
+        ps.local_state(),
+        Default::default(),
+        Default::default(),
+        Vec::new(),
+        now,
+    );
+    let engine = b.engine(now);
+    let mut has_device = false;
+    let mut has_passkey = false;
+    let mut elsewhere = Vec::new();
+    for (_, s) in ps.store().iter() {
+        if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
+            let (live, declared) = engine.credential(&cred_id(&cred.key));
+            if !live {
+                continue;
+            }
+            let holder = declared.and_then(|(_, h)| h);
+            match holder.as_deref() {
+                Some(h) if h == me_id => match cred.kind {
+                    CredKind::Device if owner_device_signer_matches(dir, &cred.key) => {
+                        has_device = true;
+                    }
+                    CredKind::Passkey if passkey_signer_matches(dir, &cred.key) => {
+                        has_passkey = true;
+                    }
+                    _ => {}
+                },
+                Some(h) => {
+                    if let Some(dk) = crate::access_store::parse_device_id(h) {
+                        let label = device_label(dir, &dk);
+                        if !elsewhere.contains(&label) {
+                            elsewhere.push(label);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    if has_device {
+        OwnerAuthority::OwnerDevice
+    } else if has_passkey {
+        OwnerAuthority::PasskeyHere
+    } else if !elsewhere.is_empty() {
+        OwnerAuthority::Elsewhere(elsewhere)
+    } else {
+        OwnerAuthority::None
+    }
+}
+
+/// The mesh owner public key when this device holds live owner authority
+/// (`OwnerDevice` or `PasskeyHere`).
+pub fn owner_pub(dir: &Path) -> Option<[u8; 32]> {
+    use ring::signature::KeyPair as _;
+    match owner_authority(dir) {
+        OwnerAuthority::OwnerDevice => {
+            let kp = load_owner_device_signer(dir).ok()?;
+            kp.public_key().as_ref().try_into().ok()
+        }
+        OwnerAuthority::PasskeyHere => {
+            let ps = open_rooted(dir).ok().flatten()?;
+            let me = self_device(dir)?;
+            let now = effective_now(now_utc_secs(), ps.store(), Some(&me), ps.local_state());
+            let b = bridge_store(
+                ps.store(),
+                Some(&me),
+                ps.local_state(),
+                Default::default(),
+                Default::default(),
+                Vec::new(),
+                now,
+            );
+            let engine = b.engine(now);
+            let found = ps.store().iter().find_map(|(_, s)| match &s.object {
+                Object::Genesis { cred } | Object::CredAdd { cred }
+                    if matches!(cred.kind, CredKind::Device | CredKind::Phrase)
+                        && engine.credential(&cred_id(&cred.key)).0 =>
+                {
+                    cred.key.device_key()
+                }
+                _ => None,
+            });
+            found
+        }
+        _ => None,
+    }
+}
+
+/// The mesh root fingerprint (`owner_fingerprint(&genesis_pk)`), if this
+/// device holds live owner authority in the registry.
+pub fn root_fingerprint(dir: &Path) -> Option<[u8; 32]> {
+    if !matches!(
+        owner_authority(dir),
+        OwnerAuthority::OwnerDevice | OwnerAuthority::PasskeyHere
+    ) {
+        return None;
+    }
+    let ps = open_rooted(dir).ok().flatten()?;
+    Some(*ps.store().root())
+}
+
+/// Load the local `owner-device.pkcs8` Ed25519 signer, verifying in one pass
+/// that it is a live `CredKind::Device` credential `held_on` this device in
+/// `PersistentAccessStore`.
+pub fn load_owner_device_signer(
+    dir: &Path,
+) -> Result<ring::signature::Ed25519KeyPair, OwnerSignerError> {
+    use ring::signature::KeyPair as _;
+    let ps = open_rooted(dir)?.ok_or_else(|| {
+        OwnerSignerError::Refused("this device has no rooted owner-key registry".into())
+    })?;
+    let me = self_device(dir)
+        .ok_or_else(|| OwnerSignerError::Identity("this device has no device key".into()))?;
+    let path = dir.join("access").join("owner-device.pkcs8");
+    let bytes = std::fs::read(&path).map_err(|_| {
+        OwnerSignerError::Refused("this device holds no owner-device signing key".into())
+    })?;
+    let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes)
+        .map_err(|_| OwnerSignerError::Identity("owner-device.pkcs8 is corrupt".into()))?;
+    let pub_bytes: [u8; 32] = kp
+        .public_key()
+        .as_ref()
+        .try_into()
+        .map_err(|_| OwnerSignerError::Identity("bad owner-device public key".into()))?;
+    let expected = PublicKey::ed25519(pub_bytes);
+    let me_id = device_id(&me);
+    let clock = now_utc_secs();
+    let now = effective_now(clock, ps.store(), Some(&me), ps.local_state());
+    let b = bridge_store(
+        ps.store(),
+        Some(&me),
+        ps.local_state(),
+        Default::default(),
+        Default::default(),
+        Vec::new(),
+        now,
+    );
+    let engine = b.engine(now);
+    let live_here = ps.store().iter().any(|(_, s)| {
+        if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
+            if cred.kind != CredKind::Device || cred.key != expected {
+                return false;
+            }
+            let (live, declared) = engine.credential(&cred_id(&cred.key));
+            live && declared.and_then(|(_, h)| h).as_deref() == Some(me_id.as_str())
+        } else {
+            false
+        }
+    });
+    if !live_here {
+        return Err(OwnerSignerError::Refused(
+            "owner-device.pkcs8 is not a live owner credential held on this device".into(),
+        ));
+    }
+    Ok(kp)
+}

@@ -524,7 +524,7 @@ pub(crate) fn collect_credentials(
         Vec::new(),
         now,
     );
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
 
     let mut explicitly_removed: BTreeSet<PublicKey> = BTreeSet::new();
     // The keys each removed key's removals keep, by removed key.
@@ -1944,7 +1944,7 @@ fn own_declaration_due(
     let key = PublicKey::ed25519(*key_pub);
     let now = effective_now(now, store, Some(self_dev), local_state);
     let b = bridge_store(store, Some(self_dev), local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
-    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let engine = b.engine(now);
     if engine.declaration_state(&cred_id(&key)) != DeclState::NeedsOwn {
         return None;
     }
@@ -3085,7 +3085,7 @@ pub(crate) async fn setup_cmd(
 
     let overlay_id = crate::overlay::load_identity()
         .context("load or create local overlay device key")?;
-    let self_dev = overlay_id.public_key_bytes();
+    let self_dev = overlay_id.pubkey().as_ref().try_into().unwrap();
     let sk = phrase.signing_key();
     let genesis_pk = sk.public_key();
     let root = owner_fingerprint(&genesis_pk);
@@ -3128,7 +3128,7 @@ pub(crate) async fn setup_cmd(
     let now = now_utc_secs();
     let fleet_records = crate::devices_store::store().devices_records();
     let legacy_hints = collect_legacy_device_hints(self_dev, &fleet_records);
-    let legacy_key_present = crate::identity::user_key_path(&crate::platform::PlatformKeyStore).exists();
+    let legacy_key_present = false;
     let join_code_count = join_codes.unwrap_or(legacy_hints.len());
     let minted_join_codes = create_and_store_join_codes(
         &config_dir,
@@ -3320,8 +3320,7 @@ pub(crate) async fn setup_cmd(
             ui::say("  accept:   run `tunlion owner accept-join` here while those devices join");
         }
         if legacy_key_present {
-            ui::say("  note:     legacy identity.ed25519 is kept untouched while legacy services remain active");
-        }
+                    }
         if migration.exposed > 0 || migration.routes > 0 {
             ui::say(&format!(
                 "  migrated: {} exposed port(s), {} advertised route(s)",
@@ -4638,7 +4637,7 @@ pub(crate) async fn join_mesh_cmd(
     let code = MeshJoinCode::parse(code_str).map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
     let channel = code.channel();
     let overlay_id = crate::overlay::load_identity()?;
-    let self_dev = overlay_id.public_key_bytes();
+    let self_dev = overlay_id.pubkey().as_ref().try_into().unwrap();
     let joiner_nonce = random_32()?;
     let joiner_name = sanitize_peer_label(name.as_deref().or(Some(&crate::display_name())));
     let mesh_id = hash_id(&code.root);
@@ -4996,8 +4995,7 @@ fn nothing_queued_here(config_dir: &Path) -> Vec<String> {
     if unenrolled.is_empty() {
         return Vec::new();
     }
-    let key = crate::own_device::owner_key_at(config_dir)
-        .unwrap_or(crate::own_device::OwnerKeyAt::Elsewhere(Vec::new()));
+    let key = filament_peerloop::owner_authority::owner_authority(config_dir);
     crate::own_device::nothing_queued_lines(&unenrolled, &key)
 }
 
@@ -6076,7 +6074,7 @@ mod tests {
     #[test]
     fn collect_legacy_device_hints_lists_non_self_durable_peers() {
         let now = now_utc_secs();
-        let owner = crate::identity::UserKey::from_seed(&[0x31; 32]).unwrap();
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x31; 32]).unwrap();
         let (_, self_dev) = gen_ed();
         let (_, sibling_ok) = gen_ed();
         let (_, guest_dev) = gen_ed();
@@ -6084,7 +6082,7 @@ mod tests {
         let (_, eph_dev) = gen_ed();
 
         let make_cert = |dev: [u8; 32]| {
-            crate::identity::DeviceCert::certify(&owner, dev, now.saturating_sub(10), 3600)
+            crate::identity::DeviceCert::certify_with(&owner, dev, now.saturating_sub(10), 3600)
                 .unwrap()
                 .to_json()
         };

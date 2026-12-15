@@ -12,10 +12,9 @@
 //! here and re-exported from the crate root in one unconditional group. The stray
 //! #[test] fn that sat between mint_capability and mark_lapsed_now stayed in main.rs.
 use crate::device_view::device_cert_revoked;
-use crate::devices_store::{devices_load, devices_path, with_devices_mut};
+use crate::devices_store::{devices_load, with_devices_mut};
 use crate::{
-    DeadlineClock, PRINCIPAL_STATE_LAPSED, fleet_ui, identity,
-    load_owner_key, ui,
+    DeadlineClock, PRINCIPAL_STATE_LAPSED, fleet_ui, identity, ui,
 };
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -32,7 +31,7 @@ pub(crate) fn persisted_principal_for_cert(
     Option<u64>,
     Option<u64>,
 ) {
-    let own_user_pub = load_owner_key().map(|owner| owner.public_key_bytes());
+    let own_user_pub = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir());
     crate::devices_store::store().persisted_principal_for_cert(cert, own_user_pub.as_ref())
 }
 
@@ -67,7 +66,7 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
     // Members through a join key, by petname or key name: reached over the
     // link the daemon holds with them (what they may do is the engine's call).
     for m in crate::device_names::key_members_here() {
-        let n = filament_peerloop::petname::key_name(&m.device);
+        let n = filament_peerloop::device_ref::DeviceRef::for_key(&m.device, None).key_name;
         if !known.iter().any(|k| k == &n) {
             known.push(n);
         }
@@ -190,12 +189,12 @@ pub(crate) fn set_device_revoked(name: &str, revoked: bool) -> Result<()> {
 }
 
 pub(crate) fn certify_local_device(
-    user_key: &identity::UserKey,
+    owner: &ring::signature::Ed25519KeyPair,
     name: &str,
 ) -> Result<identity::DeviceCert> {
     let device_pub = crate::overlay::overlay_pubkey_bytes()?;
-    let cert = identity::DeviceCert::certify(
-        user_key,
+    let cert = identity::DeviceCert::certify_with(
+        owner,
         device_pub,
         identity::now_secs(),
         identity::CERT_TTL_SECS,
@@ -259,10 +258,8 @@ pub(crate) fn ceiling_refusal_here(verb: &str, peer: &str, capability: &str, cei
 /// delegated (joined) device. None for an owner device or a plain pair, which
 /// are not ceiling-restricted.
 pub(crate) fn principal_ceiling_for(name: &str) -> Option<Vec<String>> {
-    let raw = std::fs::read_to_string(devices_path()).ok()?;
-    let arr = serde_json::from_str::<Value>(&raw).ok()?;
+    let arr = crate::devices_store::store().devices_records();
     let record = arr
-        .as_array()?
         .iter()
         .find(|d| d["name"].as_str() == Some(name))?;
     if record["principalKind"].as_str() != Some("delegated") {
@@ -336,13 +333,8 @@ pub(crate) fn delegated_access_from_record(record: &Value) -> Option<DelegatedAc
 
 /// The delegated access of the device with this key, read fresh from the store.
 pub(crate) fn delegated_access_for(device_pub: &[u8; 32]) -> Option<DelegatedAccess> {
-    let hex = hex::encode(device_pub);
-    let raw = std::fs::read_to_string(devices_path()).ok()?;
-    let arr: Vec<Value> = serde_json::from_str(&raw).ok()?;
-    let record = arr
-        .iter()
-        .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))?;
-    delegated_access_from_record(record)
+    let record = crate::devices_store::store().devices_find_by_device_pub(device_pub)?;
+    delegated_access_from_record(&record)
 }
 
 /// What to re-invite an expired delegated device with: the ceiling it was
@@ -427,12 +419,7 @@ pub(crate) fn live_session_cut(idev: Option<&[u8; 32]>) -> Option<LiveCut> {
 /// revocation has its own check. Some(false) ends the session.
 pub(crate) fn peer_liveness_alive(idev: Option<&[u8; 32]>) -> Option<bool> {
     let idev = idev?;
-    let hex = hex::encode(idev);
-    let raw = std::fs::read_to_string(devices_path()).ok()?;
-    let arr: Vec<Value> = serde_json::from_str(&raw).ok()?;
-    let record = arr
-        .iter()
-        .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))?;
+    let record = crate::devices_store::store().devices_find_by_device_pub(idev)?;
     let cert = identity::DeviceCert::from_json(&record["deviceCert"])?;
     let now = crate::identity::now_secs();
     if cert.verify(now).is_err() {
@@ -656,8 +643,10 @@ mod forgotten_admission_tests {
         let key = [0x5bu8; 32];
         let hex = hex::encode(key);
         let now = crate::identity::now_secs();
+        let devices_file = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
+        let rev_file = filament_peerloop::recv::store::RevocationStore::open(&dir).path();
         std::fs::write(
-            dir.join("devices.json"),
+            &devices_file,
             serde_json::to_string(&serde_json::json!([
                 {"name": "guest", "deviceCert": {"devicePub": hex}, "caps": []},
             ]))
@@ -665,7 +654,7 @@ mod forgotten_admission_tests {
         )
         .unwrap();
         std::fs::write(
-            dir.join(crate::fleet_support::KEY_REVOCATIONS_FILE),
+            &rev_file,
             serde_json::to_string(&serde_json::json!([
                 {"devicePub": hex, "certExpires": now + 3600, "revokedAt": now, "name": "guest"},
             ]))
@@ -681,9 +670,9 @@ mod forgotten_admission_tests {
 
         // A device revoked in place: the record stays,
         // marked certRevoked, and no key block is written.
-        std::fs::remove_file(dir.join(crate::fleet_support::KEY_REVOCATIONS_FILE)).unwrap();
+        std::fs::remove_file(&rev_file).unwrap();
         std::fs::write(
-            dir.join("devices.json"),
+            &devices_file,
             serde_json::to_string(&serde_json::json!([
                 {
                     "name": "guest",

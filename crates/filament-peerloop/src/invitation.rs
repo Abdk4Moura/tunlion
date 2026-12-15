@@ -328,17 +328,17 @@ pub fn mint_armed(
     }
     caps.sort();
     caps.dedup();
-    let invitation = Invitation::mint(
-        owner_key,
-        seed,
+    let invitation = Invitation::mint(filament_cap::ephemeral::MintParams {
+        owner_uk: owner_key,
+        enroll_private_key: seed,
         caps,
-        preview.expires,
-        preview.max_offline,
-        preview.reuse.clone(),
-        preview.ephemeral,
-        preview.owner_name.clone(),
-        preview.routes.clone(),
-    )?;
+        expires: preview.expires,
+        max_offline: preview.max_offline,
+        reuse: preview.reuse.clone(),
+        ephemeral: preview.ephemeral,
+        owner_name: preview.owner_name.clone(),
+        routes: preview.routes.clone(),
+    })?;
     // The kind is signed: a joiner asks its person to join as one of the
     // owner's devices only when the token says so (crate::own_enrol).
     let invitation = if request.kind == InvitationKind::Person && !preview.ephemeral {
@@ -347,7 +347,7 @@ pub fn mint_armed(
         invitation
     };
     let token = invitation.to_token();
-    store.arm_invitation(
+    crate::recv::store::ArmedStore::open(store.root()).arm_invitation(
         ArmedInvitation {
             key_id: hex::encode(invitation.enroll_pub),
             expires: preview.expires,
@@ -476,7 +476,9 @@ fn outstanding_from(
 /// Every invitation that can still be claimed on this device, oldest first.
 pub fn outstanding(store: &DeviceStore, now: u64) -> Vec<Outstanding> {
     let ledger = store.invitation_ledger(now);
-    let entries = store.armed_invitations(now).unwrap_or_default();
+    let entries = crate::recv::store::ArmedStore::open(store.root())
+        .armed_invitations(now)
+        .unwrap_or_default();
     outstanding_from(&entries, &ledger, now)
 }
 
@@ -597,7 +599,7 @@ mod tests {
     fn the_joiner_preview_reads_the_signed_kind_not_the_ceiling() {
         let o = owner();
         let mint = |kind_person: bool, caps: Vec<String>| {
-            let inv = Invitation::mint(&o, [4u8; 32], caps, 4_000_000_000, 600, Reuse::Once, false, "alice".into(), Vec::new()).unwrap();
+            let inv = Invitation::mint(filament_cap::ephemeral::MintParams { owner_uk: &o, enroll_private_key: [4u8; 32], caps, expires: 4_000_000_000, max_offline: 600, reuse: Reuse::Once, ephemeral: false, owner_name: "alice".into(), routes: Vec::new() }).unwrap();
             if kind_person { inv.for_person(&o).unwrap() } else { inv }
         };
         let person_with_mount = mint(true, vec!["transfer".into(), "mount".into()]);
@@ -750,7 +752,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         withdraw(&store, &listed[0], now + 1).unwrap();
         assert!(outstanding(&store, now + 2).is_empty());
-        assert!(store.is_armed(), "the receiver must answer a late claimer");
+        assert!(crate::recv::store::ArmedStore::open(store.root()).is_armed(), "the receiver must answer a late claimer");
         assert_eq!(
             store.record_invitation_use(
                 &hex::encode(minted.invitation.enroll_pub),

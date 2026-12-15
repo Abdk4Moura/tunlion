@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// may go by one. Pure.
 pub fn sanitize_device_name(name: &str) -> String {
     let clean = strip_device_name(name);
-    if crate::petname::is_key_name(&clean) {
+    if crate::device_ref::DeviceRef::is_key_name(&clean) {
         format!("{clean}-device")
     } else {
         clean

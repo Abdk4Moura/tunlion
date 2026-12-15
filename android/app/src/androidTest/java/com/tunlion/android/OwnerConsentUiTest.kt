@@ -112,7 +112,7 @@ class OwnerConsentUiTest {
         override fun discardIdentity() = Unit
         override suspend fun start(): CoreResult = no()
         override suspend fun stop(): CoreResult = no()
-        override suspend fun joinCode(code: String, remember: Boolean): CoreResult = no()
+        override suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome = CoreJoinOutcome.Failed(no())
         override suspend fun receiveCode(code: String): CoreResult = no()
         override suspend fun devicePolicy(name: String): CoreDevicePolicyResult = no()
         override suspend fun forgetDevice(name: String): CoreRemovalResult = no()

@@ -53,7 +53,6 @@ use crate::invite_path_for;
 use crate::join_cmd;
 use crate::l2;
 use crate::l3;
-use crate::load_owner_key;
 use crate::local_device_cert;
 use crate::local_device_cert_path;
 use crate::membership::{depart_cmd, introduce_cmd};
@@ -98,6 +97,37 @@ pub(crate) use devices_view::devices_json_rows_from;
 use devices_view::answering_links;
 pub(crate) use gating::json_supported;
 use gating::state_check_exempt;
+
+/// Whether picking "Another device I own" on THIS device can be honoured:
+/// it holds the owner key, or it holds no joined certificate file yet (the
+/// ceremony bootstraps its identity on first use). A joined-only device
+/// refuses loudly instead of silently pairing: the inviter's choice
+/// decides, and this device cannot honour it. The joined test is the
+/// certificate FILE, never `local_device_cert()`, which mints a self-cert
+/// on demand and would refuse even a blank device that could bootstrap.
+/// Pure.
+/// Whether picking "Another device I own" on THIS device can be honoured,
+/// using the single `filament_peerloop::owner_authority::OwnerAuthority` from the owner-key registry.
+/// Pure.
+pub(crate) fn own_device_choice_for_authority(auth: &filament_peerloop::owner_authority::OwnerAuthority) -> Result<(), String> {
+    use filament_peerloop::owner_authority::OwnerAuthority as A;
+    match auth {
+        A::OwnerDevice | A::PasskeyHere | A::Bootstrap => Ok(()),
+        A::Elsewhere(holders) => {
+            let list = crate::owner_proof::and_list(holders);
+            Err(format!(
+                "This device cannot make another device one of yours: your owner key is on {list}, \
+                 not here. Run `tunlion add` on {list}, and choose Another device I own there."
+            ))
+        }
+        A::None => Err(
+            "This device cannot make another device one of yours: it holds no owner key \
+             (it joined through another device). Run `tunlion add` on the device that \
+             holds your owner key, and choose Another device I own there."
+                .to_string(),
+        ),
+    }
+}
 
 /// The menu's "Turn lockdown off on <device>" entries: one per own device
 /// whose last word was that it is locked down. Pure.
@@ -269,7 +299,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         "  {}  open a shell on the device",
                         ui::paint(ui::Tone::Dim, &format!("{shell_cmd:width$}"))
                     );
-                    std::process::exit(2);
+                    return Err(crate::exit_codes::exit_with(2));
                 }
                 BareTarget::Unknown => {
                     // Not a command, path, code, or paired device. Give a tunlion-native
@@ -294,7 +324,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         eprintln!(
                             "  did you mean '{h}'?  the command was renamed; `tunlion --help` lists everything"
                         );
-                        std::process::exit(2);
+                        return Err(crate::exit_codes::exit_with(2));
                     }
                     let mut cands: Vec<String> = cmd_names.iter().cloned().collect();
                     cands.extend(devices_load().into_iter().map(|(n, _)| n));
@@ -311,7 +341,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     eprintln!(
                         "  see what you can do:  tunlion  ·  tunlion --help  ·  tunlion devices"
                     );
-                    std::process::exit(2);
+                    return Err(crate::exit_codes::exit_with(2));
                 }
             }
         }
@@ -328,7 +358,7 @@ pub(crate) async fn async_main() -> Result<()> {
             Some(name) => eprintln!("  did you mean `tunlion devices forget {}`?", crate::refusal::word(name)),
             None => eprintln!("  did you mean to forget a device? `tunlion devices` lists their names"),
         }
-        std::process::exit(2);
+        return Err(crate::exit_codes::exit_with(2));
     }
     if argv.len() == 1 && std::io::stdin().is_terminal() {
         let device_count = devices_load().len();
@@ -344,7 +374,7 @@ pub(crate) async fn async_main() -> Result<()> {
         } else {
             format!("TUNLION  /  {devices}")
         };
-        let owner = identity::UserKey::load(&crate::platform::PlatformKeyStore)?.is_some();
+        let owner = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_some();
         let joined = !owner && local_device_cert().is_some();
         // Connect to signaling while the person reads the menu, so a pairing
         // code is ready the moment they ask for one (see preconnect.rs).
@@ -398,7 +428,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 // Under the Start Menu launcher, tell it the menu was closed (not
                 // an action finished), so it closes instead of offering "back".
                 if std::env::var_os(crate::first_screen::HOME_CHILD_ENV).is_some() {
-                    std::process::exit(i32::from(crate::first_screen::HOME_CLOSED));
+                    return Err(crate::exit_codes::exit_with(i32::from(crate::first_screen::HOME_CLOSED)));
                 }
                 return Ok(());
             }
@@ -860,7 +890,9 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
                 return Ok(());
             };
-            crate::mesh_name::set_cmd(&name, ui_caps.json || cli.json)
+            let queued = crate::mesh_name::set_cmd(&name, ui_caps.json || cli.json)?;
+            crate::render::mesh_name_queued(queued.as_deref());
+            Ok(())
         }
         Cmd::Set {
             key,
@@ -1028,8 +1060,8 @@ pub(crate) async fn async_main() -> Result<()> {
                     // refusing the machine for already having an identity.
                     // A keyless device gets the answer every read-only verb
                     // gives: no identity yet, exit 9 (exit_codes::NoIdentity).
-                    let key = identity::UserKey::load(&crate::platform::PlatformKeyStore)?;
-                    match key {
+                    let owner_pub = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir());
+                    match owner_pub {
                         None => {
                             if let Ok(raw) = std::fs::read_to_string(local_device_cert_path()) {
                                 if let Ok(record) = serde_json::from_str::<Value>(&raw) {
@@ -1116,8 +1148,9 @@ pub(crate) async fn async_main() -> Result<()> {
                                 return Err(crate::identity_flow::no_identity(ui_caps.json));
                             }
                         }
-                        Some(uk) => {
-                            let uk_pub = uk.public_key_bytes();
+                        Some(uk_pub) => {
+                            let fp = hex::encode(&uk_pub[..4]);
+                            let pub_hex = hex::encode(uk_pub);
                             let certified = certified_device_names(&uk_pub);
                             if ui_caps.json {
                                 let devices = certified
@@ -1139,9 +1172,9 @@ pub(crate) async fn async_main() -> Result<()> {
                                         // device and the window call it.
                                         "name": crate::display_name(),
                                         "configured": true,
-                                        "identity": uk.fingerprint(),
-                                        "fingerprint": uk.fingerprint(),
-                                        "publicKey": uk.public_key_hex(),
+                                        "identity": fp,
+                                        "fingerprint": fp,
+                                        "publicKey": pub_hex,
                                         "role": "owner",
                                         "holdsOwnerSigningKey": true,
                                         "devices": devices,
@@ -1151,11 +1184,11 @@ pub(crate) async fn async_main() -> Result<()> {
                             }
                             crate::outln!(
                                 "  user fingerprint: {}",
-                                ui::paint(ui::Tone::Bold, &uk.fingerprint())
+                                ui::paint(ui::Tone::Bold, &fp)
                             );
                             crate::outln!(
                                 "  public key:       {}",
-                                ui::paint(ui::Tone::Dim, &uk.public_key_hex())
+                                ui::paint(ui::Tone::Dim, &pub_hex)
                             );
                             let mut found = 0usize;
                             for (name, cert) in certified {
@@ -1357,10 +1390,11 @@ pub(crate) async fn async_main() -> Result<()> {
                     // holds no owner key to enrol with, so it keeps the ordinary
                     // pair it always had here.
                     Some(0) => {
-                        let owner = identity::UserKey::load(&crate::platform::PlatformKeyStore)?.is_some();
-                        if owner || local_device_cert().is_none() {
-                            for_ = Some("device".to_string());
-                        }
+                        let auth = filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir());
+                        own_device_choice_for_authority(&auth).map_err(|msg| {
+                            crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, msg)
+                        })?;
+                        for_ = Some("device".to_string());
                     }
                     Some(1) => for_ = Some("person".to_string()),
                     Some(_) => {
@@ -1546,6 +1580,12 @@ pub(crate) async fn async_main() -> Result<()> {
                     return add_for_cmd(&ui_caps, Some(kind), invitee, allow, expires, reuse, Some(path)).await;
                 }
                 let internal = kind == "device";
+                if internal {
+                    let auth = filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir());
+                    own_device_choice_for_authority(&auth).map_err(|msg| {
+                        crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, msg)
+                    })?;
+                }
                 crate::pair_cmd::FOR_PERSON
                     .store(kind == "person", std::sync::atomic::Ordering::Relaxed);
                 // The ceremony securely bootstraps only when it is ready to
@@ -1716,14 +1756,9 @@ pub(crate) async fn async_main() -> Result<()> {
                         ui::json_out(&envelope);
                     } else {
                         // "online" on this screen means what it means in
-                        // --json (device_view::presence): the device answered
-                        // a liveness ping on the held link just now (or the
-                        // link reaches one of its command processes), or, with
-                        // no daemon link at all, a process here saw it lately.
-                        // A held link alone showed a SIGSTOPped, stopped or
-                        // wiped peer as "online (last seen just now)" while
-                        // every send to it failed; a link that fails its ping
-                        // is offline whatever lastSeen says (split_by_ping).
+                        // --json (device_view::presence): the daemon lists
+                        // an Up link to the device right now. Seen recently
+                        // is shown as lastSeen, never as online.
                         let warm = answering_links(ctl::try_list_warm().await).await;
                         let pending = ctl::try_list_pending().await;
                         let now = identity::now_secs();
@@ -1756,7 +1791,7 @@ pub(crate) async fn async_main() -> Result<()> {
                             &entries,
                             pending_request_count(pending.as_ref()),
                             roster_heading,
-                            load_owner_key().is_some(),
+                            filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_some(),
                             w,
                         );
                         // Outstanding invitations, beside the devices they may
@@ -2027,7 +2062,7 @@ pub(crate) async fn async_main() -> Result<()> {
             .await?;
             match code {
                 0 => Ok(()),
-                code => std::process::exit(code),
+                code => Err(crate::exit_codes::exit_with(code)),
             }
         }
         Cmd::Sync {
@@ -2049,7 +2084,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     "the destination is <device>:<remote-dir>",
                     &["tunlion sync ./photos laptop:photos".to_string()],
                 );
-                std::process::exit(2);
+                return Err(crate::exit_codes::exit_with(2));
             };
             let opts = crate::sync_cmd::SyncOpts {
                 delete,
@@ -2059,7 +2094,7 @@ pub(crate) async fn async_main() -> Result<()> {
             };
             match crate::sync_cmd::run(&server, &local, peer, remote_dir, relay, opts).await {
                 0 => Ok(()),
-                code => std::process::exit(code),
+                code => Err(crate::exit_codes::exit_with(code)),
             }
         }
         Cmd::Reach { dev, until_direct, timeout, json, socks } => {

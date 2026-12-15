@@ -39,7 +39,7 @@ pub(crate) use filament_peerloop::recv::identity::VOUCH_CERT_SCOPE;
 pub(crate) fn service_with_log(log: Arc<dyn LogSink>) -> IdentityService {
     IdentityService::new(
         crate::devices_store::store(),
-        OverlayKey::new(crate::platform::Paths::config_path("overlay.ed25519")),
+        crate::overlay::key(),
         crate::display_name(),
         crate::identity_state::gate_settle_ms(),
         log,
@@ -138,7 +138,8 @@ mod provisional_sweep_tests {
         write("peer-old", now - PROVISIONAL_TTL_SECS - 1);
         write("peer-older", 1);
         write("peer-fresh", now - 5);
-        std::fs::write(dir.join("devices.json"), b"[]").unwrap();
+        let devices_file = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
+        std::fs::write(&devices_file, b"[]").unwrap();
         assert_eq!(sweep_stale_provisional(&dir, now), 2);
         assert!(
             dir.join("provisional_peer-fresh.json").exists(),
@@ -146,7 +147,7 @@ mod provisional_sweep_tests {
         );
         assert!(!dir.join("provisional_peer-old.json").exists());
         assert!(
-            dir.join("devices.json").exists(),
+            devices_file.exists(),
             "only provisional records are swept"
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -10,6 +10,8 @@ impl RecvLoop<'_> {
             #[cfg(unix)]
             ref log,
             #[cfg(unix)]
+            ref cleanup,
+            #[cfg(unix)]
             ref host,
             ref mut ports,
             ref mut conn,
@@ -176,7 +178,10 @@ impl RecvLoop<'_> {
                     let self_key = host.device_pubkey_bytes();
                     let mut connected: Vec<(String, [u8; 32])> = Vec::new();
                     for (pid, l) in &conn.links {
-                        if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
+                        if !matches!(
+                            conn.link_liveness(pid),
+                            crate::link_manager::liveness::Liveness::Up { .. }
+                        ) {
                             continue;
                         }
                         let dk = crate::access_gate::peer_device_key(l);
@@ -321,16 +326,24 @@ impl RecvLoop<'_> {
                     {
                         if let Some(self_key) = host.device_pubkey_bytes() {
                             let now = crate::access_store::now_utc_secs();
-                            let is_eph = access_cache
-                                .with_store_within(&config_dir, crate::access_store::DECISION_WAIT, |ps| {
-                                    Ok(crate::authkey_access::is_self_ephemeral_key_joined(
-                                        ps.store(),
-                                        &self_key,
-                                        ps.local_state(),
-                                        now,
-                                    ))
-                                })
-                                .unwrap_or(false);
+                            let is_eph = match access_cache.decision_snapshot(&config_dir) {
+                                Some(snap) => crate::authkey_access::is_self_ephemeral_key_joined(
+                                    &snap.store,
+                                    &self_key,
+                                    &snap.local,
+                                    now,
+                                ),
+                                None => access_cache
+                                    .with_store_within(&config_dir, crate::access_store::DECISION_WAIT, |ps| {
+                                        Ok(crate::authkey_access::is_self_ephemeral_key_joined(
+                                            ps.store(),
+                                            &self_key,
+                                            ps.local_state(),
+                                            now,
+                                        ))
+                                    })
+                                    .unwrap_or(false),
+                            };
                             if is_eph {
                                 depart_frames.push(crate::authkey_access::build_depart_msg(
                                     &self_key,
@@ -341,8 +354,14 @@ impl RecvLoop<'_> {
                         }
                     }
                     for frame in &depart_frames {
-                        for l in conn.links.values() {
-                            let Some(t) = l.transport.as_ref().filter(|t| t.is_alive()) else {
+                        for (pid, l) in &conn.links {
+                            if !matches!(
+                                conn.link_liveness(pid),
+                                crate::link_manager::liveness::Liveness::Up { .. }
+                            ) {
+                                continue;
+                            }
+                            let Some(t) = l.transport.as_ref() else {
                                 continue;
                             };
                             let sent = tokio::time::timeout(Duration::from_secs(2), async {
@@ -476,6 +495,7 @@ impl RecvLoop<'_> {
                 } else if matches!(&req.kind, ReqKind::CapStatus) {
                     req.reply(&json!({
                         "ok": true,
+                        "loop_tick": cleanup.watchdog.tick_count(),
                         // The signaling link as the serving loop sees it, so
                         // `status` and `doctor` can tell a daemon that answers
                         // here but is off the server (or keeps dropping) from a

@@ -322,7 +322,7 @@ where
             if !ctx.interactive {
                 return Err(err(ExitKind::Denied, not_asked_text(&refused, ctx.verb)));
             }
-            ui::say(&refused.head);
+            crate::render::line(&refused.head);
             let Some(ask) = choose(&ctx.peer)? else {
                 return Err(err(ExitKind::Denied, "Cancelled; nothing was asked."));
             };
@@ -346,11 +346,11 @@ where
             format!("{}\n  '{peer}' did not record an access request (it may run an older tunlion). {then}", refused.head),
         ));
     };
-    ui::say(&format!("  {}", queued_text(&ctx.peer, id)));
+    crate::render::indented_line(&queued_text(&ctx.peer, id));
     let deadline = tokio::time::Instant::now() + wait_window();
     let live = ui::caps().live;
     if !live {
-        ui::say(&format!("  {}", waiting_line(&ctx.peer, ask)));
+        crate::render::indented_line(&waiting_line(&ctx.peer, ask));
     }
     loop {
         if live {
@@ -371,8 +371,8 @@ where
             _ = tokio::time::sleep(POLL) => {}
             _ = tokio::signal::ctrl_c() => {
                 ui::clear_status();
-                ui::say(&format!("  Stopped waiting. Request {id} is still waiting on '{}'.", ctx.peer));
-                std::process::exit(130);
+                crate::render::access_stopped_waiting(id, &ctx.peer);
+                return Err(crate::exit_codes::exit_with(crate::exit_codes::INTERRUPTED));
             }
         }
         ui::clear_status();

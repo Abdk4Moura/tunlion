@@ -714,7 +714,7 @@ fn revoked_device_first_transfer_is_denied() {
         "deviceCert": a_cert,
     }]);
     std::fs::write(
-        h.b_dir.join("devices.json"),
+        h.b_dir.join(filament_peerloop::recv::store::DEVICES_FILE),
         serde_json::to_string_pretty(&a_record).unwrap(),
     )
     .expect("write b devices.json");
@@ -889,7 +889,7 @@ fn access_freeze(bin: &Path, config_dir: &Path, subject_dir: &Path) {
 /// Read a config dir's devices.json, dumping the dir listing on failure so a
 /// missing store (a real setup finding) names what actually exists.
 fn read_devices_json(config_dir: &Path) -> Value {
-    let p = config_dir.join("devices.json");
+    let p = config_dir.join(filament_peerloop::recv::store::DEVICES_FILE);
     let raw = match std::fs::read_to_string(&p) {
         Ok(raw) => raw,
         Err(e) => {
@@ -2629,7 +2629,7 @@ fn write_owner_only(path: &Path, contents: &str) -> std::io::Result<()> {
 }
 
 /// A fresh, clean joiner config dir: no identity, no certificate. `join` only
-/// proceeds from this state (main.rs join_cmd refuses if a UserKey or cert
+/// proceeds from this state (join refuses if a registry or cert
 /// exists), so every invitation-lifecycle test claims from here.
 fn clean_joiner_dir(h: &Harness, name: &str) -> PathBuf {
     let dir = h.work_dir.join(name);

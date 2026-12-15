@@ -29,7 +29,7 @@ use crate::recv::store::{
     PRINCIPAL_STATE_REVOKED,
 };
 use filament_cap::capability::{BindingStrength, IdentityState, PrincipalKind};
-use filament_id::{now_secs, DeviceCert, IntroScope, UserKey, CERT_TTL_SECS};
+use filament_id::{now_secs, DeviceCert, IntroScope, CERT_TTL_SECS};
 use filament_transport::net::Transport;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -255,7 +255,7 @@ impl IdentityService {
         let _ = self
             .store
             .store_provisional_identity(&format!("peer-{pid}"), cert);
-        let own_user_pub = self.store.owner_pub_from_keystore();
+        let own_user_pub = crate::owner_authority::owner_pub(self.store.root());
         let (principal_kind, not_after, max_offline, last_seen) = self
             .store
             .persisted_principal_for_cert(cert, own_user_pub.as_ref());
@@ -403,7 +403,7 @@ impl IdentityService {
     /// Ask a peer to renew our certificate, if it is time and we are a fleet
     /// member. Cheap and idempotent.
     pub async fn maybe_request_cert_renewal(&self, conn: &Conn, pid: &str) {
-        if self.store.owner_pub_from_keystore().is_some() {
+        if crate::owner_authority::owner_pub(self.store.root()).is_some() {
             return;
         }
         let Some(cert) = self.local_device_cert() else {
@@ -447,10 +447,12 @@ impl IdentityService {
     /// result, so the ack never goes out before the write.
     pub fn renew_device_cert(&self, device_pub: &[u8; 32]) -> CertRenewal {
         let device_pub = *device_pub;
-        let Some(owner_key) = UserKey::load(&self.store.keystore()).ok().flatten() else {
-            self.log
-                .debug("  cert renewal declined: this device holds no owner signing key");
-            return CertRenewal::Refused;
+        let owner_kp = match crate::owner_authority::load_owner_device_signer(self.store.root()) {
+            Ok(kp) => kp,
+            Err(e) => {
+                self.log.debug(&format!("  cert renewal declined: {e}"));
+                return CertRenewal::Refused;
+            }
         };
         let standing = self.renewal_standing_for(&device_pub);
         match renewal::owner_decides(&standing, device_pub) {
@@ -479,7 +481,7 @@ impl IdentityService {
                     return CertRenewal::Refused;
                 };
                 let ttl = expires.saturating_sub(now);
-                let Ok(fresh) = DeviceCert::certify(&owner_key, device_pub, now, ttl) else {
+                let Ok(fresh) = DeviceCert::certify_with(&owner_kp, device_pub, now, ttl) else {
                     self.log.debug("  cert renewal failed: could not sign");
                     return CertRenewal::Unsigned;
                 };
@@ -497,7 +499,7 @@ impl IdentityService {
                         );
                     }
                 }
-                let own_user_pub = self.store.owner_pub_from_keystore();
+                let own_user_pub = crate::owner_authority::owner_pub(self.store.root());
                 let (_, not_after, max_offline, last_seen) = self
                     .store
                     .persisted_principal_for_cert(&fresh, own_user_pub.as_ref());
@@ -556,7 +558,7 @@ impl IdentityService {
     /// it stops. Only on a joined device (no owner key here) whose local
     /// certificate record says it joined with a runner invitation.
     pub fn ephemeral_depart_frame(&self) -> Option<Value> {
-        if self.store.owner_pub_from_keystore().is_some() {
+        if crate::owner_authority::owner_pub(self.store.root()).is_some() {
             return None;
         }
         let record = self.store.local_device_cert_record()?;
@@ -598,7 +600,7 @@ impl IdentityService {
     }
 
     pub fn is_armed(&self) -> bool {
-        self.store.is_armed()
+        crate::recv::store::ArmedStore::open(self.store.root()).is_armed()
     }
 }
 
@@ -621,10 +623,16 @@ pub fn local_device_cert(
     if let Some(cert) = store.local_device_cert(overlay_pub.as_ref(), display_name) {
         return Some(cert);
     }
-    if let (Ok(Some(user_key)), Ok(overlay_pub)) =
-        (UserKey::load(&store.keystore()), overlay.public_key_bytes())
-    {
-        if let Ok(cert) = DeviceCert::certify(&user_key, overlay_pub, now_secs(), CERT_TTL_SECS) {
+    if let (Some(overlay_pub), Ok(owner_kp)) = (
+        overlay_pub,
+        crate::owner_authority::load_owner_device_signer(store.root()),
+    ) {
+        if let Ok(cert) = DeviceCert::certify_with(&owner_kp, overlay_pub, now_secs(), CERT_TTL_SECS) {
+            return Some(cert);
+        }
+    }
+    if let Ok(kp) = overlay.keypair() {
+        if let Ok(cert) = DeviceCert::self_certify(&kp, now_secs(), CERT_TTL_SECS) {
             return Some(cert);
         }
     }
@@ -1034,7 +1042,7 @@ mod tests {
     #[test]
     fn a_device_without_an_owner_proves_its_key_only_on_the_link() {
         let root = std::env::temp_dir().join(format!("fil-id-self-{}-{}", std::process::id(), line!()));
-        let key = OverlayKey::new(root.join("overlay.ed25519"));
+        let key = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         let kp = key.keypair().unwrap();
         let cert = DeviceCert::self_certify(&kp, now_secs(), SELF_CERT_TTL_SECS).unwrap();
         assert!(cert.is_self_cert() && cert.verify(now_secs()).is_ok());
@@ -1055,8 +1063,9 @@ mod tests {
             PROOF_FROM_OLDER
         );
         // Denied: it is no owner's certificate.
-        let owner = UserKey::from_seed(&[3u8; 32]).unwrap();
-        assert!(cert.verify_chain(&owner.public_key_bytes(), now_secs()).is_err());
+        use ring::signature::KeyPair;
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[3u8; 32]).unwrap();
+        assert!(cert.verify_chain(&owner.public_key().as_ref().try_into().unwrap(), now_secs()).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1134,7 +1143,7 @@ mod tests {
     async fn an_ownerless_device_proves_its_key_only_on_the_link() {
         let root = tmp("ownerless");
         let svc = service(&root, Arc::new(VecLog::new()));
-        let me = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let me = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let v = answer(&svc, Some(LINK)).await;
         assert_eq!(v["type"], "identity-expose");
         assert_eq!(v["binding_type"], 0x03);
@@ -1157,7 +1166,7 @@ mod tests {
     async fn a_remember_takes_a_proof_only_from_the_code_confirmed_link() {
         let root = tmp("remember-authority");
         let svc = service(&root, Arc::new(VecLog::new()));
-        let me = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let me = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let v = answer(&svc, Some(LINK)).await;
         let cert = check_remember_expose(true, &v, &NONCE, Some(CHALLENGER), Some(LINK)).expect("the confirmed link");
         assert_eq!(cert.device_pub, me);
@@ -1173,18 +1182,59 @@ mod tests {
     /// it proves its key under that certificate, bound to the link, and says
     /// identity-unavailable where the link has no binding (never a proof bound
     /// only to the challenger's key).
+    fn write_owner_genesis(root: &std::path::Path) -> ring::signature::Ed25519KeyPair {
+        use ring::signature::KeyPair;
+        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let phrase_sk = phrase.signing_key();
+        let phrase_pk = phrase_sk.public_key();
+        let cred = tunlion_objects::Credential {
+            kind: tunlion_objects::CredKind::Phrase,
+            key: phrase_pk.clone(),
+            label: "recovery phrase".into(),
+            held_on: None,
+        };
+        let obj = tunlion_objects::Object::Genesis { cred };
+        let signed = tunlion_objects::Signed::sign(obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec());
+        let mut ps = crate::access_store::PersistentAccessStore::open(root).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&phrase_pk)).unwrap();
+        ps.insert_signed(&signed).unwrap();
+        let self_dev = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
+        let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
+        ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
+        let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
+        ps.insert_signed(&tunlion_objects::Signed::sign(enrol_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
+        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        let pk = tunlion_objects::PublicKey::ed25519(pub_bytes);
+        let dev_cred = tunlion_objects::Credential {
+            kind: tunlion_objects::CredKind::Device,
+            key: pk,
+            label: "owner-device".into(),
+            held_on: Some(self_dev),
+        };
+        let add_obj = tunlion_objects::Object::CredAdd { cred: dev_cred };
+        let add_signed = tunlion_objects::Signed::sign(add_obj, phrase_pk, |m| phrase_sk.sign(m).to_vec());
+        ps.insert_signed(&add_signed).unwrap();
+        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
+        std::fs::write(root.join("access").join("owner-device.pkcs8"), doc.as_ref()).unwrap();
+        kp
+    }
+
     #[tokio::test]
     async fn an_owned_or_joined_device_proves_under_its_certificate_on_the_link() {
+        use ring::signature::KeyPair;
         // Owned: the owner key is on this device.
         let root = tmp("owned");
-        let store = DeviceStore::open(&root);
-        let owner = UserKey::generate(&store.keystore()).unwrap();
+        let _store = DeviceStore::open(&root);
+        let owner = write_owner_genesis(&root);
         let svc = service(&root, Arc::new(VecLog::new()));
         let v = answer(&svc, Some(LINK)).await;
         assert_eq!(v["binding_type"], 0x03);
         let cert = check_expose(&v, &NONCE, Some(CHALLENGER), Some(LINK)).unwrap();
         assert!(!cert.is_self_cert());
-        assert_eq!(cert.user_pub, owner.public_key_bytes());
+        let expected: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
+        assert_eq!(cert.user_pub, expected);
         assert!(check_expose(&v, &NONCE, Some(CHALLENGER), Some(OTHER_LINK)).is_err());
         assert_eq!(answer(&svc, None).await["type"], "identity-unavailable");
         let _ = std::fs::remove_dir_all(&root);
@@ -1192,16 +1242,17 @@ mod tests {
         // Joined: a certificate from another owner, no owner key here.
         let root = tmp("joined");
         let store = DeviceStore::open(&root);
-        let me = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let me = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let other = tmp("joined-owner");
-        let owner = UserKey::generate(&DeviceStore::open(&other).keystore()).unwrap();
-        let joined = DeviceCert::certify(&owner, me, now_secs(), 3600).unwrap();
+        let owner = write_owner_genesis(&other);
+        let joined = DeviceCert::certify_with(&owner, me, now_secs(), 3600).unwrap();
         store.write_local_device_cert_record(&json!({ "name": "test-device", "cert": joined.to_json() })).unwrap();
         let svc = service(&root, Arc::new(VecLog::new()));
         let v = answer(&svc, Some(LINK)).await;
         let cert = check_expose(&v, &NONCE, Some(CHALLENGER), Some(LINK)).unwrap();
         assert!(!cert.is_self_cert(), "a joined device answers under its certificate");
-        assert_eq!(cert.user_pub, owner.public_key_bytes());
+        let expected: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
+        assert_eq!(cert.user_pub, expected);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&other);
     }
@@ -1211,11 +1262,11 @@ mod tests {
     #[tokio::test]
     async fn a_proof_not_bound_to_the_link_is_refused() {
         let root = tmp("unbound");
-        let store = DeviceStore::open(&root);
-        let _owner = UserKey::generate(&store.keystore()).unwrap();
+        let _store = DeviceStore::open(&root);
+        let _owner = write_owner_genesis(&root);
         let svc = service(&root, Arc::new(VecLog::new()));
         let cert = svc.local_device_cert().unwrap();
-        let key = OverlayKey::new(root.join("overlay.ed25519"));
+        let key = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         let mut other = expose_answer(&NONCE, &cert, &key.sign(&possession_message(&NONCE, &cert, &CHALLENGER)).unwrap());
         other["binding_type"] = json!(0x02);
         assert_eq!(
@@ -1299,11 +1350,11 @@ mod tests {
         const LINK: (&str, &str) = ("SHA-256 AA:01", "SHA-256 BB:02");
 
         /// A device key and its certificate from `owner`.
-        fn device(seed: u8, owner: &UserKey) -> (Ed25519KeyPair, DeviceCert) {
+        fn device(seed: u8, owner: &ring::signature::Ed25519KeyPair) -> (Ed25519KeyPair, DeviceCert) {
             let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
             let mut dpub = [0u8; 32];
             dpub.copy_from_slice(kp.public_key().as_ref());
-            let cert = DeviceCert::certify(owner, dpub, now_secs(), 3600).unwrap();
+            let cert = DeviceCert::certify_with(owner, dpub, now_secs(), 3600).unwrap();
             (kp, cert)
         }
 
@@ -1445,7 +1496,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_named_link_is_proven_only_by_the_key_its_record_holds() {
-            let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
+            let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
             let paired = device(10, &owner);
             let other = device(11, &owner);
             let rig = Rig::new(line!(), Some(&paired.1));
@@ -1465,7 +1516,7 @@ mod tests {
         /// proves.
         #[tokio::test]
         async fn a_proof_is_checked_against_the_record_as_it_is_now() {
-            let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
+            let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
             let before = device(22, &owner);
             let now = device(23, &owner);
             let rig = Rig::new(line!(), Some(&before.1));
@@ -1484,7 +1535,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_named_link_whose_record_holds_no_key_takes_none_from_a_proof() {
-            let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
+            let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
             let any = device(12, &owner);
             let rig = Rig::new(line!(), None);
             let (mut conn, _far) = rig.link().await;
@@ -1498,7 +1549,7 @@ mod tests {
         /// none), and a later answer for the earlier key is refused.
         #[tokio::test]
         async fn a_key_proven_before_the_name_does_not_outlive_the_naming() {
-            let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
+            let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
             let paired = device(16, &owner);
             let other = device(17, &owner);
             for record in [Some(&paired.1), None] {
@@ -1526,7 +1577,7 @@ mod tests {
         /// admitted on.
         #[tokio::test]
         async fn an_unnamed_link_and_an_admitted_sibling_still_prove() {
-            let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
+            let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
             let peer = device(13, &owner);
             let sib = device(14, &owner);
             let rig = Rig::new(line!(), None);
@@ -1537,7 +1588,7 @@ mod tests {
             let (mut conn, _far) = rig.link().await;
             {
                 let l = conn.link_mut(PID).unwrap();
-                l.admit_fleet(owner.public_key_bytes(), sib.1.device_pub, sib.1.expires);
+                l.admit_fleet(owner.public_key().as_ref().try_into().unwrap(), sib.1.device_pub, sib.1.expires);
                 l.verified_name = Some(NAME.to_string());
             }
             assert!(!rig.prove(&mut conn, &peer), "another key on an admitted sibling link");
@@ -1557,7 +1608,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&root);
             let rig = Rig::new(line!(), None);
             // This device's own owner key certifies the peer.
-            let owner = UserKey::generate(&rig.svc.store().keystore()).unwrap();
+            let owner = write_owner_genesis(rig.svc.store().root());
             let peer = device(18, &owner);
             let shell = |conn: &Conn| crate::shell_gate::shell_gate(conn, PID);
             let files = |conn: &Conn| {
@@ -1593,8 +1644,8 @@ mod tests {
         /// key on that link is refused and admits nothing.
         #[tokio::test]
         async fn a_remembered_record_keys_its_next_link_and_refuses_another_key() {
-            let ceremony = device(20, &UserKey::from_seed(&[2u8; 32]).unwrap());
-            let impostor = device(21, &UserKey::from_seed(&[2u8; 32]).unwrap());
+            let ceremony = device(20, &ring::signature::Ed25519KeyPair::from_seed_unchecked(&[2u8; 32]).unwrap());
+            let impostor = device(21, &ring::signature::Ed25519KeyPair::from_seed_unchecked(&[2u8; 32]).unwrap());
             let rig = Rig::remembered(line!(), &ceremony.1);
             let files = |conn: &Conn| {
                 crate::access_gate::decide_for(
@@ -1636,7 +1687,7 @@ mod tests {
         /// handled, and the link is not proven as the key the proof named.
         #[tokio::test]
         async fn a_proof_pins_nothing_onto_a_certless_record() {
-            let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
+            let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
             let other = device(15, &owner);
             let rig = Rig::new(line!(), None);
             // Named first, then unnamed: neither writes the record.
@@ -1654,7 +1705,7 @@ mod tests {
     fn service(root: &std::path::Path, log: Arc<VecLog>) -> IdentityService {
         IdentityService::new(
             DeviceStore::open(root),
-            OverlayKey::new(root.join("overlay.ed25519")),
+            OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)),
             "test-device",
             0,
             log,

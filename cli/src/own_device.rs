@@ -143,7 +143,7 @@ pub(crate) fn to_offer<'a>(
 /// The device records here, read for the offer. Empty unless this device
 /// holds the fleet owner key (only the owner offers).
 fn candidates(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<Candidate> {
-    let Some(owner) = crate::load_owner_key().map(|k| k.public_key_bytes()) else {
+    let Some(owner) = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()) else {
         return Vec::new();
     };
     candidates_for(ps, me, owner)
@@ -151,10 +151,7 @@ fn candidates(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<Candidate> {
 
 /// The device records here, `own_cert` meaning certified by `owner`.
 fn candidates_for(ps: &PersistentAccessStore, me: &DeviceKey, owner: [u8; 32]) -> Vec<Candidate> {
-    let records: Vec<Value> = std::fs::read_to_string(crate::devices_store::devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-        .unwrap_or_default();
+    let records = crate::devices_store::store().devices_records();
     let now = now_utc_secs();
     records
         .iter()
@@ -193,7 +190,7 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
     let asked: Vec<(String, DeviceKey, u64)> =
         to_ask(&cands, &me, &offered, now).iter().map(|c| (c.name.clone(), c.key, c.last_seen)).collect();
     if !asked.is_empty() {
-        ui::say(ASK_INTRO);
+        crate::render::line(ASK_INTRO);
     }
     for (name, key, seen) in asked {
         if confirm_yes_no(&ask_question(&name, seen, now), false)? {
@@ -244,16 +241,11 @@ pub(crate) fn consent_and_record(
     let question = filament_peerloop::own_enrol::consent_question(owner_name, &inviter.fleet_user, by);
     let name = filament_peerloop::own_enrol::claimed_name(owner_name);
     if !confirm_yes_no(&format!("  {question} [y/N]: "), false)? {
-        ui::say(&format!(
-            "  This device stays outside \"{name}\"'s mesh: that owner can still grant it access, but never controls it."
-        ));
+        crate::render::own_device_declined_consent(&name);
         return Ok(false);
     }
     filament_peerloop::own_enrol::record_inviter(&crate::settings::config_dir(), inviter)?;
-    ui::say(&format!(
-        "{} this device takes \"{name}\"'s mesh once that owner enrols it with owner proof",
-        ui::paint(ui::Tone::Ok, "ok")
-    ));
+    crate::render::own_device_accepted_consent(&name);
     Ok(true)
 }
 
@@ -293,52 +285,26 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     };
     mark_offered(&config_dir, &[dev])?;
     match signed {
-        Ok(_) => ui::say(&format!("{} {name} is enrolled", ui::paint(ui::Tone::Ok, "ok"))),
+        Ok(_) => crate::render::own_device_enrolled(name),
         Err(e) => match after_no_proof(&e) {
             // The ask's own last line ("Declined on ...", "Cancelled ...")
             // is already on screen.
-            AfterNoProof::Declined(_) => ui::say(&format!("  {}", declined_line(name))),
+            AfterNoProof::Declined(_) => crate::render::indented_line(&declined_line(name)),
             AfterNoProof::Queue => {
                 owner_sign::queue(std::slice::from_ref(&object), me)?;
                 // Nothing here could sign it: say where the owner key is.
-                match (proof_at_hand(touchid, owner_key, phone), owner_key_at(&config_dir)) {
-                    (false, Some(OwnerKeyAt::Elsewhere(hs))) => {
+                match (proof_at_hand(touchid, owner_key, phone), filament_peerloop::owner_authority::owner_authority(&config_dir)) {
+                    (false, filament_peerloop::owner_authority::OwnerAuthority::Elsewhere(hs)) => {
                         for line in joined_without_key_lines(name, &hs) {
-                            ui::say(&line);
+                            crate::render::line(&line);
                         }
                     }
-                    _ => ui::say(&format!("  {}", queued_line(name, &why_not_signed(&e)))),
+                    _ => crate::render::indented_line(&queued_line(name, &why_not_signed(&e))),
                 }
             }
         },
     }
     Ok(())
-}
-
-/// Where owner proof can come from, seen from this device.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum OwnerKeyAt {
-    /// A live owner key or Touch ID key is held here.
-    Here,
-    /// None here; the devices that hold one, by this device's names (may be
-    /// empty when the store names none).
-    Elsewhere(Vec<String>),
-}
-
-/// Where owner proof is, from this device's store. None without a store.
-pub(crate) fn owner_key_at(config_dir: &Path) -> Option<OwnerKeyAt> {
-    if !PersistentAccessStore::exists(config_dir) {
-        return None;
-    }
-    let me = crate::overlay::overlay_pubkey_bytes().ok()?;
-    let ps = open_initialized_store(config_dir, OwnerVerifier::tunlion()).ok()?;
-    let here = offered_touchid_key(config_dir, &ps, Some(&me), &OwnerVerifier::tunlion()).is_some()
-        || offered_owner_device_key(config_dir, &ps, Some(&me)).is_some();
-    if here {
-        return Some(OwnerKeyAt::Here);
-    }
-    let creds = crate::owner_proof::collect_credentials(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
-    Some(OwnerKeyAt::Elsewhere(crate::owner_proof::owner_key_holders(&creds, crate::access_target::label)))
 }
 
 /// The line `add --for device` prints before the invitation when this
@@ -404,7 +370,7 @@ pub(crate) fn unenrolled_own_here(config_dir: &Path) -> Vec<String> {
 /// The lines `pending` prints when nothing is queued here but own devices
 /// are not enrolled: their enrolments wait where they were added, and how to
 /// enrol them with the owner key. Empty when there is nothing to say. Pure.
-pub(crate) fn nothing_queued_lines(unenrolled: &[String], key: &OwnerKeyAt) -> Vec<String> {
+pub(crate) fn nothing_queued_lines(unenrolled: &[String], key: &filament_peerloop::owner_authority::OwnerAuthority) -> Vec<String> {
     if unenrolled.is_empty() {
         return Vec::new();
     }
@@ -416,11 +382,13 @@ pub(crate) fn nothing_queued_lines(unenrolled: &[String], key: &OwnerKeyAt) -> V
         if names.len() == 1 { "device" } else { "devices" },
     )];
     out.push(match key {
-        OwnerKeyAt::Here => format!("  To enrol {them} here with your owner key:"),
-        OwnerKeyAt::Elsewhere(hs) if !hs.is_empty() => {
+        filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice | filament_peerloop::owner_authority::OwnerAuthority::PasskeyHere => {
+            format!("  To enrol {them} here with your owner key:")
+        }
+        filament_peerloop::owner_authority::OwnerAuthority::Elsewhere(hs) if !hs.is_empty() => {
             format!("  Your owner key is on {}; to enrol {them}, run there:", crate::owner_proof::and_list(hs))
         }
-        OwnerKeyAt::Elsewhere(_) => format!("  To enrol {them}, run on a device that holds your owner key:"),
+        _ => format!("  To enrol {them}, run on a device that holds your owner key:"),
     });
     out.extend(names.iter().map(|n| format!("    tunlion enrol {n}")));
     out
@@ -593,7 +561,7 @@ mod tests {
     fn golden_nothing_queued_here_says_where_and_how() {
         let names = vec!["pixel".to_string(), "build-1".to_string()];
         assert_eq!(
-            nothing_queued_lines(&names, &OwnerKeyAt::Here),
+            nothing_queued_lines(&names, &filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice),
             [
                 "Nothing is queued on this device. pixel and build-1 are your devices but not in your mesh yet; a change queued where they were added waits on that device.",
                 "  To enrol them here with your owner key:",
@@ -602,14 +570,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            nothing_queued_lines(&names[..1], &OwnerKeyAt::Elsewhere(vec!["macs-macbook-pro".into()])),
+            nothing_queued_lines(&names[..1], &filament_peerloop::owner_authority::OwnerAuthority::Elsewhere(vec!["macs-macbook-pro".into()])),
             [
                 "Nothing is queued on this device. pixel is your device but not in your mesh yet; a change queued where it was added waits on that device.",
                 "  Your owner key is on macs-macbook-pro; to enrol it, run there:",
                 "    tunlion enrol pixel",
             ]
         );
-        assert!(nothing_queued_lines(&[], &OwnerKeyAt::Here).is_empty());
+        assert!(nothing_queued_lines(&[], &filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice).is_empty());
     }
 
     #[test]

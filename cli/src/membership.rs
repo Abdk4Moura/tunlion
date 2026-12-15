@@ -80,6 +80,7 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
     let mut acked = false;
     loop {
         conn.pump_builds();
+        conn.observe_heartbeats();
         let slice = Duration::from_secs(2).min(deadline.saturating_sub(started.elapsed()));
         let ev = match tokio::time::timeout(slice, rx.recv()).await {
             Ok(Some(ev)) => Some(ev),
@@ -89,10 +90,13 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
         sess.tick(&sio).await;
         if !sent {
             let goodbye = conn.links.iter().find_map(|(pid, l)| {
-                l.transport
-                    .as_ref()
-                    .filter(|t| t.is_alive())
-                    .map(|t| (pid.clone(), t.clone()))
+                if !matches!(
+                    conn.link_liveness(pid),
+                    filament_peerloop::link_manager::liveness::Liveness::Up { .. }
+                ) {
+                    return None;
+                }
+                l.transport.as_ref().map(|t| (pid.clone(), t.clone()))
             });
             if let Some((_, t)) = goodbye {
                 let _ = t
@@ -104,10 +108,7 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
                     }))
                     .await;
                 sent = true;
-                ui::say(&format!(
-                    "  {} told {owner_name} you are departing",
-                    ui::paint(ui::Tone::Dim, "->")
-                ));
+                crate::render::membership_departed(&owner_name);
             }
         }
         let Some(ev) = ev else { continue };
@@ -190,17 +191,7 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
         }
     }
     let _ = sio.disconnect().await;
-    if acked {
-        ui::say(&format!(
-            "  {} {owner_name} acknowledged; your slot is freed",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok())
-        ));
-    } else {
-        ui::say(&format!(
-            "  {} departure advisory: if {owner_name} was unreachable, the offline budget still lapses you",
-            ui::paint(ui::Tone::Dim, "·")
-        ));
-    }
+    crate::render::membership_depart_ack(&owner_name, acked);
     Ok(())
 }
 
@@ -288,7 +279,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
             ));
         }
         VouchDecision::Introduce => {
-            ui::say(&ui::paint(
+            crate::render::line(&ui::paint(
                 ui::Tone::Dim,
                 &vouch_introduce_msg(a, b),
             ));
@@ -327,11 +318,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
         json!({ "channels": [channel_of(&a_sec), channel_of(&b_sec)] }),
     )
     .await;
-    ui::say(&format!(
-        "  waiting for {} and {} to be online...",
-        ui::paint(ui::Tone::Bold, &a_name),
-        ui::paint(ui::Tone::Bold, &b_name)
-    ));
+    crate::render::membership_waiting_pair(&a_name, &b_name);
 
     let mut conn = Conn::for_command(
         transport_context,
@@ -427,7 +414,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
                     }
                     for pid in gone {
                         channel_digest_absent.remove(&pid);
-                        conn.drop_link(&pid);
+                        conn.retire_link(&pid, filament_peerloop::conn::DropReason::PeerGone);
                         who.remove(&pid);
                     }
                 }
@@ -490,11 +477,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
                         }))
                         .await?;
                         sent[is_b as usize] = true;
-                        ui::say(&format!(
-                            "  {} vouched to {}",
-                            ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-                            ui::paint(ui::Tone::Bold, dev_name)
-                        ));
+                        crate::render::membership_vouched_to(dev_name);
                     }
                 }
                 if sent[0] && sent[1] {
@@ -558,7 +541,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
                             // Send challenges via data channel (control) - only nonce + receiver_device_pub per correction A
                             let _ = t_b.send_control(&challenge_a_to_b).await;
                             let _ = t_a.send_control(&challenge_b_to_a).await;
-                            ui::say(&ui::paint(
+                            crate::render::line(&ui::paint(
                                 ui::Tone::Dim,
                                 "  identity challenge exchanged, waiting for sealed certs...",
                             ));
@@ -568,12 +551,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(800)).await; // let intros flush
-                    ui::say(&format!(
-                        "  {} {} and {} now know each other (no codes needed)",
-                        ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-                        a_name,
-                        b_name,
-                    ));
+                    crate::render::membership_vouch_done(&a_name, &b_name);
                     let _ = sio.disconnect().await;
                     return Ok(());
                 }

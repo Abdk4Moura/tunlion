@@ -59,12 +59,7 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
             .unwrap_or(false)
     };
 
-    ui::say(&format!(
-        "tunlion: installing system service at {unit_path}"
-    ));
-    if !am_root {
-        ui::say("  (one-time sudo for the system unit; updates afterward need none)");
-    }
+    crate::render::service_installing(unit_path, am_root);
     // Write the unit as root by PIPING it to `tee` under the privileged runner.
     // Deliberately NO on-disk staging: a predictable, world-writable temp file
     // (e.g. /tmp/tunlion.service.tmp) is a TOCTOU - another local user could
@@ -103,12 +98,7 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
         let _ = run_priv(&["chmod", "644", unit_path]);
     }
     if !wrote {
-        ui::say("tunlion: could not elevate; install the system unit by hand:");
-        ui::say(&format!(
-            "  sudo tee {unit_path} >/dev/null <<'UNIT'\n{unit}UNIT"
-        ));
-        ui::say(&format!("  sudo setcap -r {exe} 2>/dev/null || true"));
-        ui::say("  sudo systemctl daemon-reload && sudo systemctl enable --now tunlion");
+        crate::render::service_manual_install(unit_path, &unit, &exe);
         anyhow::bail!("the system service was not installed (could not write {unit_path})");
     }
     // Drop any stale file cap (ambient replaces it; keeps updates clean); retire a
@@ -120,15 +110,11 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     let enabled = run_priv(&["systemctl", "daemon-reload"])
         && run_priv(&["systemctl", "enable", "--now", crate::platform::SYSTEMD_UNIT]);
     if enabled {
-        ui::say(&format!(
-            "  {} system service enabled; CAP_NET_ADMIN comes from systemd, so no setcap on update",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok())
-        ));
-        ui::say("  logs: journalctl -u tunlion");
+        crate::render::service_enabled();
     } else {
         // Not "installed": the unit is on disk but nothing runs it. Say what
         // failed and stop, so the exit code tells a script the same thing.
-        ui::say("  wrote the unit, but `systemctl daemon-reload` / `enable --now tunlion` failed");
+        crate::render::service_enable_failed();
         anyhow::bail!(
             "the system service is not running; enable it by hand: sudo systemctl daemon-reload && sudo systemctl enable --now tunlion"
         );
@@ -179,13 +165,10 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     if wrote_sudoers {
         let _ = run_priv(&["chmod", "0440", sudoers_path]);
         if run_priv(&["visudo", "-cf", sudoers_path]) {
-            ui::say(&format!(
-                "  {} passwordless `systemctl restart tunlion` for {user}",
-                ui::paint(ui::Tone::Ok, ui::glyph_ok())
-            ));
+            crate::render::service_sudoers_ok(&user);
         } else {
             let _ = run_priv(&["rm", "-f", sudoers_path]);
-            ui::say("  (skipped the restart sudoers rule: visudo validation failed)");
+            crate::render::service_sudoers_skipped();
         }
     }
     Ok(())
@@ -203,9 +186,6 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     }
     let exe = std::env::current_exe()?;
     host.install_system(&exe, argv)?;
-    crate::ui::say(&format!(
-        "  {} installed as a system service (autostart at boot)",
-        crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
-    ));
+    crate::render::service_macos_ok();
     Ok(())
 }

@@ -56,7 +56,7 @@ class NativeCoreAcceptanceTest {
                 val worker = devices.single { it.name == "worker" }
                 assertEquals(DeviceRelationship.TEMPORARY, worker.relationship)
                 assertEquals(AccessState.BLOCKED, worker.actions.single { it.action == ActionKind.RECEIVE_INBOX }.state)
-                assertFalse(File(config, "identity.ed25519").exists())
+                assertFalse(File(config, "access").exists())
                 assertFalse(File(config, "overlay.ed25519").exists())
                 assertFalse(devices.toString().contains("must-not-cross-ffi"))
                 File(config, "devices.json").writeText("[")

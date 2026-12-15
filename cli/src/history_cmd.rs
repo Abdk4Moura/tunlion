@@ -63,31 +63,13 @@ pub(crate) fn history_cmd(device: Option<String>, json_out: bool) -> Result<()> 
                 _ => None,
             })
             .max();
-        ui::say(&format!(
-            "{} {name}'s history was changed{} ({kind} at entry {seq}).",
-            ui::paint(ui::Tone::Warn, "!"),
-            after.map(|t| [" after ", crate::ask_window::end_text(t).as_str()].concat()).unwrap_or_default()
-        ));
-        ui::say(&format!(
-            "  {} entries are held, none verified. Nothing is frozen automatically: check {name}, then decide.",
-            links.len()
-        ));
+        crate::render::history_changed(&name, &kind, seq, after, links.len());
         return Ok(());
     }
-    if verified.is_empty() {
-        ui::say(&format!("No history from {name} here yet."));
-        return Ok(());
-    }
-    ui::say(&format!(
-        "History of {name} ({} entries, chain verified{}):",
-        verified.len(),
-        if held.is_some() { " against the head held here" } else { "" }
-    ));
-    for (_, at, subject, verb, outcome) in &verified {
-        ui::say(&format!("  {}  {subject:<16} {verb:<8} {outcome}", crate::ask_window::end_text(*at)));
-    }
-    if let Some(t) = last_ok {
-        ui::say(&format!("  latest: {}", crate::ask_window::end_text(t)));
-    }
+    let rows: Vec<(u64, &str, &str, &str)> = verified
+        .iter()
+        .map(|(_, at, subject, verb, outcome)| (*at, subject.as_str(), verb.as_str(), outcome.as_str()))
+        .collect();
+    crate::render::history_entries(&name, &rows, held.is_some(), last_ok);
     Ok(())
 }

@@ -123,6 +123,27 @@ impl KernelTun {
         } else {
             utun_helper::client_open(cidr, mtu)?
         };
+        Self::finish_open(owned, name)
+    }
+
+    /// Async counterpart of [`KernelTun::open`] for callers inside a Tokio runtime.
+    pub async fn open_async(_requested: &str, cidr: &str, mtu: u32) -> Result<KernelTun> {
+        let (owned, name) = if is_root() {
+            let cidr = cidr.to_string();
+            tokio::task::spawn_blocking(move || {
+                let (owned, name) = create_utun()?;
+                configure(&name, &cidr, mtu)?;
+                Ok::<_, anyhow::Error>((owned, name))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("utun open task failed: {e}"))??
+        } else {
+            utun_helper::client_open_async(cidr, mtu).await?
+        };
+        Self::finish_open(owned, name)
+    }
+
+    fn finish_open(owned: OwnedFd, name: String) -> Result<KernelTun> {
         // Non-blocking so AsyncFd drives readiness instead of blocking reads.
         unsafe {
             let flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL, 0);
@@ -218,6 +239,19 @@ pub fn add_route(cidr: &str, dev: &str) -> Result<()> {
     route(true, cidr, dev)
 }
 
+/// Non-blocking `add_route`: goes through the helper's dedicated blocking
+/// worker channel (or `spawn_blocking` when root) so async event loops never
+/// stall on helper socket I/O.
+pub async fn add_route_async(cidr: &str, dev: &str) -> Result<()> {
+    if !is_root() {
+        return utun_helper::client().request(format!("route add {cidr}")).await;
+    }
+    let (cidr, dev) = (cidr.to_string(), dev.to_string());
+    tokio::task::spawn_blocking(move || route(true, &cidr, &dev))
+        .await
+        .map_err(|e| anyhow::anyhow!("route task failed: {e}"))?
+}
+
 /// Route the mesh label and the local mesh name (at most two domains; empty
 /// withdraws) to the device-name responder, through the network helper when
 /// not root.
@@ -241,6 +275,17 @@ pub fn del_route(cidr: &str, dev: &str) -> Result<()> {
         return utun_helper::client_request(&format!("route del {cidr}"));
     }
     route(false, cidr, dev)
+}
+
+/// Non-blocking `del_route` via the helper's dedicated worker channel.
+pub async fn del_route_async(cidr: &str, dev: &str) -> Result<()> {
+    if !is_root() {
+        return utun_helper::client().request(format!("route del {cidr}")).await;
+    }
+    let (cidr, dev) = (cidr.to_string(), dev.to_string());
+    tokio::task::spawn_blocking(move || route(false, &cidr, &dev))
+        .await
+        .map_err(|e| anyhow::anyhow!("route task failed: {e}"))?
 }
 
 /// Add or delete the route `cidr` on `dev`. Needs root.
@@ -278,6 +323,17 @@ pub fn add_addr(cidr: &str, dev: &str) -> Result<()> {
         return utun_helper::client_request(&format!("addr {cidr}"));
     }
     alias(cidr, dev)
+}
+
+/// Non-blocking `add_addr` via the helper's dedicated worker channel.
+pub async fn add_addr_async(cidr: &str, dev: &str) -> Result<()> {
+    if !is_root() {
+        return utun_helper::client().request(format!("addr {cidr}")).await;
+    }
+    let (cidr, dev) = (cidr.to_string(), dev.to_string());
+    tokio::task::spawn_blocking(move || alias(&cidr, &dev))
+        .await
+        .map_err(|e| anyhow::anyhow!("addr task failed: {e}"))?
 }
 
 /// The root half of `add_addr`.

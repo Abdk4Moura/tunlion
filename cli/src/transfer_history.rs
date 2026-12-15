@@ -9,7 +9,6 @@
 //! [`MAX_RECORDS`], so it never grows without limit.
 
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// How many records are kept. Old ones fall off the front.
@@ -58,10 +57,6 @@ pub(crate) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn path() -> PathBuf {
-    crate::settings::config_dir().join("transfers.json")
-}
-
 /// Append `records` to `existing` and keep the newest `MAX_RECORDS`. Pure.
 pub(crate) fn appended(mut existing: Vec<Value>, records: &[Record]) -> Vec<Value> {
     existing.extend(records.iter().map(Record::to_json));
@@ -72,26 +67,9 @@ pub(crate) fn appended(mut existing: Vec<Value>, records: &[Record]) -> Vec<Valu
     existing
 }
 
-fn load_from(p: &std::path::Path) -> Vec<Value> {
-    std::fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-}
-
-// The data file is atomically replaced, so lock a stable sidecar rather than
-// its inode. The in-process mutex alone cannot coordinate separate senders.
-fn writer_lock(p: &std::path::Path) -> anyhow::Result<crate::platform::DevicesFileLock> {
-    if let Some(parent) = p.parent() {
-        crate::platform::create_private_dir_all(parent)?;
-    }
-    crate::platform::DevicesFileLock::acquire_at(&p.with_extension("json.lock"))
-}
-
 /// Every stored record, oldest first.
 pub(crate) fn load() -> Vec<Value> {
-    load_from(&path())
+    filament_peerloop::recv::store::TransferStore::open(crate::platform::Paths::config_dir()).load()
 }
 
 /// Record finished transfers. Best-effort: history never fails a transfer.
@@ -99,13 +77,8 @@ pub(crate) fn append(records: &[Record]) {
     if records.is_empty() {
         return;
     }
-    let _g = LOCK.lock();
-    let p = path();
-    let Ok(_writer_lock) = writer_lock(&p) else { return };
-    let all = appended(load_from(&p), records);
-    if let Ok(body) = serde_json::to_string(&Value::Array(all)) {
-        let _ = crate::platform::SecretFile::write_str(&p, &body);
-    }
+    let values: Vec<Value> = records.iter().map(Record::to_json).collect();
+    append_values(values);
 }
 
 /// Append already-shaped records, keeping the newest [`MAX_RECORDS`].
@@ -114,17 +87,8 @@ pub(crate) fn append_values(values: Vec<Value>) {
         return;
     }
     let _g = LOCK.lock();
-    let p = path();
-    let Ok(_writer_lock) = writer_lock(&p) else { return };
-    let mut all = load_from(&p);
-    all.extend(values);
-    if all.len() > MAX_RECORDS {
-        let drop = all.len() - MAX_RECORDS;
-        all.drain(..drop);
-    }
-    if let Ok(body) = serde_json::to_string(&Value::Array(all)) {
-        let _ = crate::platform::SecretFile::write_str(&p, &body);
-    }
+    filament_peerloop::recv::store::TransferStore::open(crate::platform::Paths::config_dir())
+        .append_values(values);
 }
 
 /// Records for a send that failed before any file was offered (its source
@@ -187,6 +151,7 @@ pub(crate) fn human_line(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn rec(i: u64) -> Record {
         Record {
@@ -298,13 +263,13 @@ mod tests {
                 SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
             )));
             std::fs::create_dir(&dir.0).unwrap();
-            let history = dir.0.join("transfers.json");
+            let history = filament_peerloop::recv::store::TransferStore::open(&dir.0).path();
             crate::platform::SecretFile::write_str(&history, "[]").unwrap();
             // Hold the same stable sidecar used by a cooperating writer. The
             // worker must wait BEFORE loading history. While it waits, publish
             // our outcome; its subsequent append must preserve both records.
             let lock = crate::platform::DevicesFileLock::acquire_at(
-                &dir.0.join("transfers.json.lock"),
+                &history.with_extension("json.lock"),
             ).unwrap();
             let mut writer = Writer(crate::platform::command(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "transfer_history::tests::history_writer_child"])
@@ -346,7 +311,8 @@ mod tests {
             };
             assert!(status.success(), "{mode} writer failed: {status}");
             assert_eq!(
-                load_from(&history), vec![rec(1).to_json(), rec(2).to_json()],
+                filament_peerloop::recv::store::TransferStore::open(&dir.0).load(),
+                vec![rec(1).to_json(), rec(2).to_json()],
                 "{mode}: writer completed while sidecar held: {premature:?}; lost an outcome",
             );
             assert!(premature.is_none(), "{mode}: writer bypassed the process lock");

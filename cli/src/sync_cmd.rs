@@ -298,12 +298,12 @@ impl Report {
                 d["reason"] = json!(r);
             }
             if self.json_lines {
-                println!("{}", json!({ "ok": true, "verb": "sync", "data": d }));
+                crate::render::json_line_value(&json!({ "ok": true, "verb": "sync", "data": d }));
             } else {
                 self.files.push(d);
             }
         } else {
-            ui::say(&format!("  {}", file_result_text(state, p, bytes, reason)));
+            crate::render::indented_line(&file_result_text(state, p, bytes, reason));
         }
     }
 }
@@ -361,46 +361,22 @@ pub(crate) async fn run(
                 } else {
                     rep.tally.bytes_moved
                 };
-                ui::say(&format!(
-                    "  {} {} of {} {}{}: {} sent, {} updated, {} same, {} skipped{}{}",
-                    if partial {
-                        ui::glyph_warn()
-                    } else {
-                        ui::glyph_ok()
-                    },
-                    crate::human(moved),
-                    crate::human(total),
-                    if opts.dry_run { "would move" } else { "moved" },
-                    if opts.dry_run {
-                        " (dry run, nothing moved)"
-                    } else {
-                        ""
-                    },
+                let dest = sync_destination(peer, remote_dir, rep.dest.as_deref());
+                let kept_line = kept_on_peer_line(rep.kept_on_peer, peer);
+                crate::render::sync_summary(
+                    partial,
+                    &crate::human(moved),
+                    &crate::human(total),
+                    opts.dry_run,
                     c("sent") + c("would send"),
                     c("updated") + c("would update"),
                     c("same"),
                     c("skipped"),
-                    if c("deleted") + c("would delete") > 0 {
-                        format!(", {} deleted", c("deleted") + c("would delete"))
-                    } else {
-                        String::new()
-                    },
-                    if partial {
-                        format!(", {} FAILED", c("failed"))
-                    } else {
-                        String::new()
-                    },
-                ));
-                // Say WHERE: `sync dir peer:proj` lands under the peer's drop
-                // folder, which the output never said, so the files looked lost.
-                ui::say(&format!(
-                    "  {} {}",
-                    if opts.dry_run { "would land in" } else { "on" },
-                    sync_destination(peer, remote_dir, rep.dest.as_deref())
-                ));
-                if let Some(line) = kept_on_peer_line(rep.kept_on_peer, peer) {
-                    ui::say(&line);
-                }
+                    c("deleted") + c("would delete"),
+                    c("failed"),
+                    &dest,
+                    kept_line.as_deref(),
+                );
             }
             exit
         }

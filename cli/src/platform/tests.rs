@@ -641,7 +641,7 @@ fn repairs_preexisting_world_readable_caps_store() {
     let dir = std::env::temp_dir().join(format!("filament-perm-repair-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let caps = dir.join("caps.json");
+    let caps = dir.join(crate::state_files::CAPS_FILE);
     std::fs::write(&caps, "[]").unwrap();
     std::fs::set_permissions(&caps, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(std::fs::metadata(&caps).unwrap().permissions().mode() & 0o777, 0o644);
@@ -668,8 +668,8 @@ fn the_config_dir_is_tunlion_and_never_the_filament_dir() {
     let work = std::env::temp_dir().join(format!("tl-cfg-{uid}"));
     let home = work.join("home");
     let other = home.join(".config").join("filament");
-    std::fs::create_dir_all(&other).unwrap();
-    std::fs::write(other.join("identity.ed25519"), b"filament's key").unwrap();
+    std::fs::create_dir_all(other.join("access")).unwrap();
+    std::fs::write(other.join("access/owner-device.pkcs8"), b"filament's key").unwrap();
 
     let _guard = crate::tests::lock_test_config();
     let old_home = std::env::var_os("HOME");
@@ -695,7 +695,7 @@ fn the_config_dir_is_tunlion_and_never_the_filament_dir() {
     assert!(!names.iter().any(|n| n == "filament"), "config dir is filament's: {dir:?}");
     assert_ne!(dir, other);
     assert_eq!(
-        std::fs::read(other.join("identity.ed25519")).unwrap(),
+        std::fs::read(other.join("access/owner-device.pkcs8")).unwrap(),
         b"filament's key",
         "filament's config must be left exactly as it was"
     );
@@ -795,7 +795,7 @@ mod hostile_env_tests {
     #[test]
     fn stale_temp_files_of_dead_writers_are_swept_and_live_ones_kept() {
         assert_eq!(stale_temp_pid("config.tmp.1234"), Some(1234));
-        assert_eq!(stale_temp_pid("devices.json.tmp.99"), Some(99));
+        assert_eq!(stale_temp_pid(&format!("{}.tmp.99", filament_peerloop::recv::store::DEVICES_FILE)), Some(99));
         assert_eq!(stale_temp_pid("config.tmp."), None);
         assert_eq!(stale_temp_pid(".tmp.12"), None);
         assert_eq!(stale_temp_pid("notes.tmp.txt"), None);
@@ -804,7 +804,7 @@ mod hostile_env_tests {
         std::fs::create_dir_all(&d).unwrap();
         // A pid that cannot be running: above any real pid_max.
         let dead = d.join("config.tmp.4194999");
-        let mine = d.join(format!("armed.json.tmp.{}", std::process::id()));
+        let mine = d.join(format!("{}.tmp.{}", filament_peerloop::recv::store::ARMED_FILE, std::process::id()));
         let unrelated = d.join("config");
         for p in [&dead, &mine, &unrelated] {
             std::fs::write(p, "x").unwrap();

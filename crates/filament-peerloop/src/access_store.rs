@@ -15,6 +15,9 @@
 //!   append-only log (`<config_dir>/access/objects.log`) and local device state
 //!   in `<config_dir>/access/local.json`, serialized by an exclusive lock.
 
+/// Legacy capability store file name, kept only for corrupt-state checks and cleanup assertions.
+pub const LEGACY_CAPS_FILE: &str = "caps.json";
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -314,6 +317,23 @@ pub struct BridgeOutput {
     pub objects: Vec<AccessObject>,
     pub world: World,
     pub local: BTreeMap<String, Local>,
+}
+
+impl BridgeOutput {
+    /// Evaluate decisions over this immutable snapshot at `now` (UTC seconds).
+    pub fn engine(&self, now: u64) -> Engine<'_> {
+        Engine::new(&self.objects, &self.local, &self.world, clamp_time(now))
+    }
+}
+
+/// Evaluate decisions over pre-built immutable snapshot parts at `now`.
+pub fn engine_from_parts<'a>(
+    objects: &'a [AccessObject],
+    local: &'a BTreeMap<String, Local>,
+    world: &'a World,
+    now: i64,
+) -> Engine<'a> {
+    Engine::new(objects, local, world, now)
 }
 
 /// Translate the verified `tunlion_objects::Store` and local state into inputs
@@ -843,7 +863,7 @@ pub fn member_keys(
 /// The one member whose device key starts with `name` (20 to 64 hex
 /// characters); `None` for any other name, no match, or more than one.
 pub fn member_by_key_name(members: &[DeviceKey], name: &str) -> Option<DeviceKey> {
-    let mut hits = members.iter().filter(|k| crate::petname::key_name_matches(name, k));
+    let mut hits = members.iter().filter(|k| crate::device_ref::DeviceRef::matches_key(name, k));
     let first = *hits.next()?;
     hits.next().is_none().then_some(first)
 }
@@ -3117,6 +3137,25 @@ pub struct PersistentAccessStore {
     revision: u64,
 }
 
+/// An immutable decision snapshot: the verified store and local state at
+/// one revision, published by the store lane after every reload or write
+/// that changed the revision. Loop decisions read this and nothing else:
+/// no store lock, no file lock, no wait. A simulator supplies one directly
+/// (pre-published grant/cut state, revision chosen by the scenario) with
+/// no `access.lock` involved.
+pub struct DecisionSnapshot {
+    pub revision: u64,
+    pub store: Store,
+    pub local: LocalState,
+    /// The object log this snapshot was read from (inode, byte offset,
+    /// generation). A mismatch against the files on disk means another
+    /// writer appended since publication: the snapshot is stale and
+    /// readers fall back to a bounded reload (which republishes).
+    pub log_ino: Option<u64>,
+    pub log_offset: u64,
+    pub log_gen: u64,
+}
+
 /// Process-local handle that reuses one verified `PersistentAccessStore` and
 /// reloads only appended frames from disk.
 #[derive(Clone, Default)]
@@ -3129,6 +3168,11 @@ pub struct SharedAccessStore {
     /// [`mesh_members`], published off the event loop with the cut snapshot;
     /// `None` until published, and whenever the store is inactive or unread.
     mesh_members: Arc<RwLock<Option<BTreeSet<DeviceKey>>>>,
+    /// The latest decision snapshot, published under the store lock after
+    /// a reload or write changed the revision. Readers take this briefly
+    /// and never touch disk or lock files.
+    decision: Arc<RwLock<Option<Arc<DecisionSnapshot>>>>,
+    decision_revision: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SharedAccessStore {
@@ -3324,7 +3368,79 @@ impl SharedAccessStore {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::with_guard(guard, config_dir, f)
+        self.with_guard(guard, config_dir, f)
+    }
+
+    /// Whether the store lock is free right now (a non-blocking try).
+    /// Admission decisions use this to refuse while a writer holds the
+    /// lock (its outcome is not yet in any snapshot); rechecks do not.
+    pub fn lock_free(&self, config_dir: &Path) -> bool {
+        let lock_path = config_dir.join(ACCESS_DIR).join(LOCK_FILE);
+        matches!(AccessLock::acquire_mode(&lock_path, false), Ok(Some(_)))
+    }
+
+    /// The latest published decision snapshot, if it is still the store
+    /// on disk: the object log's inode, length and generation must match
+    /// what the snapshot was read from (another process appending makes
+    /// it stale, and the caller reloads bounded instead). Taking it
+    /// touches no lock file; the stat is the only syscall.
+    pub fn decision_snapshot(&self, config_dir: &Path) -> Option<Arc<DecisionSnapshot>> {
+        let snap = match self.decision.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }?;
+        let dir = config_dir.join(ACCESS_DIR);
+        let objects = dir.join(OBJECTS_LOG);
+        let meta = match std::fs::metadata(&objects) {
+            Ok(m) => m,
+            // A store that has never been written has no log file yet; an
+            // offset-zero snapshot is still the store on disk.
+            Err(_) if snap.log_offset == 0 && snap.log_ino.is_none() => return Some(snap),
+            Err(_) => return None,
+        };
+        let gen = read_log_gen(&dir.join(LOG_GEN_FILE)).ok()?;
+        if snap.log_ino == file_ino(&objects)
+            && snap.log_offset == meta.len()
+            && snap.log_gen == gen
+        {
+            Some(snap)
+        } else {
+            None
+        }
+    }
+
+    /// Install a caller-built snapshot (a simulator scenario, or a test
+    /// fixture): readers see it exactly as a lane publication.
+    pub fn install_decision_snapshot(&self, snapshot: Arc<DecisionSnapshot>) {
+        self.decision_revision
+            .store(snapshot.revision, std::sync::atomic::Ordering::SeqCst);
+        match self.decision.write() {
+            Ok(mut g) => *g = Some(snapshot),
+            Err(poisoned) => *poisoned.into_inner() = Some(snapshot),
+        }
+    }
+
+    fn publish_decision(&self, ps: &PersistentAccessStore) {
+        let revision = ps.revision;
+        if self
+            .decision_revision
+            .swap(revision, std::sync::atomic::Ordering::SeqCst)
+            == revision
+        {
+            return;
+        }
+        let snapshot = Arc::new(DecisionSnapshot {
+            revision,
+            store: ps.store.clone(),
+            local: ps.local_state.clone(),
+            log_ino: ps.loaded_log_ino,
+            log_offset: ps.loaded_log_offset,
+            log_gen: ps.loaded_log_gen,
+        });
+        match self.decision.write() {
+            Ok(mut g) => *g = Some(snapshot),
+            Err(poisoned) => *poisoned.into_inner() = Some(snapshot),
+        }
     }
 
     /// [`with_store`](Self::with_store), giving up as busy ([`is_busy`]) when
@@ -3346,10 +3462,11 @@ impl SharedAccessStore {
             Err(std::sync::TryLockError::Poisoned(p)) => Ok(Some(p.into_inner())),
             Err(std::sync::TryLockError::WouldBlock) => Ok(None),
         })?;
-        Self::with_guard(guard, config_dir, f)
+        self.with_guard(guard, config_dir, f)
     }
 
     fn with_guard<R>(
+        &self,
         mut guard: std::sync::MutexGuard<'_, Option<(PathBuf, PersistentAccessStore)>>,
         config_dir: &Path,
         f: impl FnOnce(&mut PersistentAccessStore) -> Result<R>,
@@ -3375,7 +3492,10 @@ impl SharedAccessStore {
             return Err(e);
         }
         match f(ps) {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                self.publish_decision(ps);
+                Ok(v)
+            }
             Err(e) => {
                 // Clear cache so any in-memory mutation before a failed write cannot linger.
                 *guard = None;
@@ -3388,6 +3508,10 @@ impl SharedAccessStore {
         if let Ok(mut guard) = self.inner.lock() {
             *guard = None;
         }
+        if let Ok(mut decision) = self.decision.write() {
+            *decision = None;
+        }
+        self.decision_revision.store(0, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut meta) = self.cut_cache_meta.lock() {
             *meta = (0, 0);
         }
@@ -4987,17 +5111,13 @@ pub fn open_mesh_join_bundle(
 /// receives the initial bundle from the owner device. Fails closed with no files
 /// written unless Genesis verifies with `owner_fingerprint(cred.key) == expected_root`,
 /// Mesh exists, and a self `Enrol` object exists for `self_key`.
-pub fn activate_from_join_bundle(
-    config_dir: &Path,
+fn validate_join_bundle(
     self_key: &DeviceKey,
     expected_root: Hash,
     objects: &[Vec<u8>],
     now: u64,
     verifier: &dyn Verifier,
-) -> Result<PersistentAccessStore> {
-    if PersistentAccessStore::exists(config_dir) || PersistentAccessStore::has_files(config_dir) {
-        bail!("access store already exists here; run `tunlion reset` first");
-    }
+) -> Result<Store> {
     let mut mem = Store::new(expected_root);
     let capped: Vec<&[u8]> = objects
         .iter()
@@ -5021,7 +5141,16 @@ pub fn activate_from_join_bundle(
     if !is_owner_enrolled(&mem, Some(self_key), &LocalState::default(), self_key, now) {
         bail!("the join bundle does not enrol this device with owner proof");
     }
+    Ok(mem)
+}
 
+fn activate_validated_join_bundle(
+    config_dir: &Path,
+    self_key: &DeviceKey,
+    expected_root: Hash,
+    mem: &Store,
+    now: u64,
+) -> Result<PersistentAccessStore> {
     let mut ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))?;
     ps.set_root_cas(expected_root)?;
     let frames: Vec<Vec<u8>> = mem.iter().map(|(_, s)| s.encode()).collect();
@@ -5031,6 +5160,51 @@ pub fn activate_from_join_bundle(
     }
     ps.mark_setup_complete_and_activate(self_key)?;
     Ok(ps)
+}
+
+pub fn activate_from_join_bundle(
+    config_dir: &Path,
+    self_key: &DeviceKey,
+    expected_root: Hash,
+    objects: &[Vec<u8>],
+    now: u64,
+    verifier: &dyn Verifier,
+) -> Result<PersistentAccessStore> {
+    if PersistentAccessStore::exists(config_dir) || PersistentAccessStore::has_files(config_dir) {
+        bail!("access store already exists here; run `tunlion reset` first");
+    }
+    let mem = validate_join_bundle(self_key, expected_root, objects, now, verifier)?;
+    activate_validated_join_bundle(config_dir, self_key, expected_root, &mem, now)
+}
+
+/// Validate a join bundle and activate it on disk, replacing any stale
+/// non-owner access store files (`objects.log`, `local.json`, `active`) once
+/// the new bundle verifies for `self_key`. Refuses if this device holds an
+/// owner-device key in `access/`.
+pub fn replace_from_join_bundle(
+    config_dir: &Path,
+    self_key: &DeviceKey,
+    expected_root: Hash,
+    objects: &[Vec<u8>],
+    now: u64,
+    verifier: &dyn Verifier,
+) -> Result<PersistentAccessStore> {
+    let access_dir = config_dir.join(ACCESS_DIR);
+    if matches!(
+        crate::owner_authority::owner_authority(config_dir),
+        crate::owner_authority::OwnerAuthority::OwnerDevice
+            | crate::owner_authority::OwnerAuthority::PasskeyHere
+    ) {
+        bail!("this device holds an owner key; refusing to replace its access store");
+    }
+    let mem = validate_join_bundle(self_key, expected_root, objects, now, verifier)?;
+    for name in [OBJECTS_LOG, LOCAL_FILE, ACTIVE_MARKER] {
+        let path = access_dir.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    activate_validated_join_bundle(config_dir, self_key, expected_root, &mem, now)
 }
 
 fn read_log_gen(path: &Path) -> Result<u64> {
@@ -9181,5 +9355,39 @@ mod tests {
         go_tx.send(()).unwrap();
         t.join().unwrap();
         cache.with_store_within(&dir.0, std::time::Duration::from_millis(100), |_| Ok(())).expect("free again");
+    }
+
+    /// The published decision snapshot answers while the cache lock and
+    /// the file lock are both held elsewhere: no wait, no busy refusal.
+    #[test]
+    fn the_decision_snapshot_answers_while_the_store_is_locked() {
+        let dir = TempDir::new("decision-snapshot");
+        let cache = SharedAccessStore::new();
+        let revision = cache
+            .with_store(&dir.0, |ps| Ok(ps.revision()))
+            .expect("an empty store opens");
+        let snap = cache.decision_snapshot(&dir.0).expect("published on open");
+        assert_eq!(snap.revision, revision);
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let other = cache.clone();
+        let dir2 = dir.0.clone();
+        let t = std::thread::spawn(move || {
+            other
+                .with_store(&dir2, |_| {
+                    held_tx.send(()).unwrap();
+                    let _ = go_rx.recv();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        held_rx.recv().unwrap();
+        let at = std::time::Instant::now();
+        let snap = cache.decision_snapshot(&dir.0).expect("snapshot reads under both locks");
+        assert_eq!(snap.revision, revision);
+        assert!(at.elapsed() < std::time::Duration::from_secs(1), "{:?}", at.elapsed());
+        go_tx.send(()).unwrap();
+        t.join().unwrap();
     }
 }

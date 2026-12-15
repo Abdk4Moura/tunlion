@@ -32,7 +32,7 @@ fn add_bootstraps_once_without_init_or_name_wizard() {
     let first = store.0.join("first.invite");
     let result = store.run(&["add", "--for", "device", "--out", first.to_str().unwrap(), "--json"]);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    let identity = store.0.join("identity.ed25519");
+    let identity = store.0.join("access");
     let original = std::fs::read(&identity).unwrap();
     assert!(first.is_file());
     let second = store.0.join("second.invite");
@@ -40,7 +40,7 @@ fn add_bootstraps_once_without_init_or_name_wizard() {
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(original, std::fs::read(&identity).unwrap(), "add replaced existing identity");
     assert!(!store.0.join("up.pid").exists(), "noninteractive add started a daemon");
-    assert!(!store.0.join("devices.json").exists(), "issuing invitation remembered a device");
+    assert!(!store.0.join(filament_peerloop::recv::store::DEVICES_FILE).exists(), "issuing invitation remembered a device");
     #[cfg(unix)] {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(identity).unwrap().permissions().mode() & 0o777, 0o600);
@@ -53,7 +53,7 @@ fn read_only_and_invalid_add_do_not_mint_identity() {
     for args in [vec!["id", "--json"], vec!["devices", "--json"],
         vec!["add", "--for", "device", "--expires", "invalid", "--out", "unused.invite"]] {
         let _ = store.run(&args);
-        assert!(!store.0.join("identity.ed25519").exists(), "inspection or invalid input created keys: {args:?}");
+        assert!(!store.0.join("access").exists(), "inspection or invalid input created keys: {args:?}");
     }
 }
 
@@ -68,7 +68,7 @@ fn joined_identity_is_not_replaced_by_bootstrap() {
     let out = store.0.join("not-created.invite");
     let result = store.run(&["add", "--for", "device", "--out", out.to_str().unwrap(), "--json"]);
     assert!(!result.status.success());
-    assert!(!store.0.join("identity.ed25519").exists());
+    assert!(!store.0.join("access").exists());
     assert!(!out.exists());
     assert_eq!(std::fs::read(cert).unwrap(), b"existing joined certificate");
 }

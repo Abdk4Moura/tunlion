@@ -534,7 +534,7 @@ async fn session_survives_detach_and_reattaches_with_replay() {
     // Link A drops: detach (the shell MUST keep running).
     sess.detach();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!sess.is_dead(), "detach must NOT kill the session");
+    assert!(!sess.is_ended(), "detach must NOT kill the session");
 
     // Reconnect: attach link B with the same session, new sid. The buffer
     // (including "before-drop") replays to sid_b.
@@ -1075,10 +1075,10 @@ async fn detached_sessions_are_bounded_per_peer_oldest_first() {
     for (n, (id, h)) in mine.iter().enumerate() {
         let gone = sessions.get_live(id).await.is_none();
         assert_eq!(gone, n < extra, "{id}: the OLDEST detached sessions end first");
-        assert_eq!(h.is_dead(), n < extra, "{id}");
+        assert_eq!(h.is_ended(), n < extra, "{id}");
     }
     assert!(sessions.get_live("phone\u{1}live").await.is_some(), "an attached shell is never evicted");
-    assert!(!attached.is_dead());
+    assert!(!attached.is_ended());
     assert!(sessions.get_live("laptop\u{1}gone").await.is_some(), "another peer's shell is never evicted");
 
     // A full cap takes exactly one more, the oldest remaining.
@@ -1117,7 +1117,7 @@ async fn a_reattached_session_leaves_the_eviction_pool() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(h.detached_since().is_none(), "an attach clears the mark");
     assert_eq!(sessions.evict_detached("phone\u{1}other", Eviction::ForSlot).await, 0);
-    assert!(!h.is_dead());
+    assert!(!h.is_ended());
     h.end();
     assert!(h.wait_ended(Duration::from_secs(3)).await);
 }
@@ -1146,8 +1146,8 @@ async fn an_ending_session_never_removes_the_session_that_reused_its_key() {
         .get_live("phone\u{1}named")
         .await
         .expect("the new session is still in the store after the old one cleaned up");
-    assert!(!live.is_dead());
-    assert!(!new.is_dead());
+    assert!(!live.is_ended());
+    assert!(!new.is_ended());
     // Control: the new session's own end still removes it.
     new.end();
     assert!(new.wait_ended(Duration::from_secs(3)).await);
@@ -1179,7 +1179,7 @@ async fn cutting_a_device_ends_all_its_sessions_and_no_others() {
     assert!(detached.wait_ended(Duration::from_secs(3)).await, "the detached session ended");
     assert!(sessions.get_live("bravo\u{1}a").await.is_none());
     assert!(sessions.get_live("bravo\u{1}d").await.is_none());
-    assert!(!survivor.is_dead(), "another device's detached session survives");
+    assert!(!survivor.is_ended(), "another device's detached session survives");
     assert!(sessions.get_live("charlie\u{1}d").await.is_some());
     survivor.end();
     assert!(survivor.wait_ended(Duration::from_secs(3)).await);
@@ -1248,7 +1248,7 @@ async fn the_session_ticker_ends_a_device_cut_in_the_access_store() {
     );
     let kept_key = [6u8; 32];
     assert!(
-        !kept.is_dead(),
+        !kept.is_ended(),
         "an uncut device's detached shell is untouched; it died. ticker checks now: live_session_cut={:?} peer_liveness_alive={:?}; config dir {:?} holds {:?}",
         crate::identity_state::live_session_cut(Some(&kept_key)),
         crate::identity_state::peer_liveness_alive(Some(&kept_key)),

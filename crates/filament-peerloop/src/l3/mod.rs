@@ -354,7 +354,7 @@ pub struct L3 {
     /// reconciliation can withdraw one that is no longer advertised. Tracked
     /// rather than re-read from the kernel so tunlion only ever deletes routes
     /// it created, and never a route the operator put there.
-    kernel_subnets: Mutex<std::collections::HashSet<String>>,
+    kernel_subnets: Arc<Mutex<std::collections::HashSet<String>>>,
     /// The active exit-route install plan, or a plan awaiting successful teardown.
     exit_route_state: Mutex<Option<ExitRouteState>>,
     /// Highest announce sequence ACCEPTED from each peer identity, so a stale
@@ -487,14 +487,14 @@ impl L3 {
     /// kernel TUN and silently falls back to the userspace netstack if it can't be
     /// created (no cap, no /dev/net/tun, container without `ip`, locked netns).
     /// `TUNLION_L3_USERSPACE=1` forces Userspace regardless of `mode`.
-    pub fn start(cidr: &str, mtu: u32, identity: Option<Identity>, mode: L3Mode) -> Result<Arc<L3>> {
-        Self::start_with(cidr, mtu, identity, mode, L3Options::default())
+    pub async fn start(cidr: &str, mtu: u32, identity: Option<Identity>, mode: L3Mode) -> Result<Arc<L3>> {
+        Self::start_with(cidr, mtu, identity, mode, L3Options::default()).await
     }
 
     /// [`start`](L3::start) with the host's prefixes, signaling carve-outs,
     /// terminal sink and PERSISTED announce sequence. The CLI daemon uses this;
     /// an embedder that has none of those can call `start` directly.
-    pub fn start_with(
+    pub async fn start_with(
         cidr: &str,
         mtu: u32,
         identity: Option<Identity>,
@@ -529,8 +529,8 @@ impl L3 {
         };
         let (tun, netstack): (Arc<dyn TunDevice>, Option<Arc<NetstackTun>>) = match mode {
             L3Mode::Userspace => open_netstack()?,
-            L3Mode::Kernel => (open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref())?, None),
-            L3Mode::Auto => match open_kernel(cidr, mtu, crypto, my_v4, false, log.as_ref()) {
+            L3Mode::Kernel => (open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await?, None),
+            L3Mode::Auto => match open_kernel(cidr, mtu, crypto, my_v4, false, log.as_ref()).await {
                 Ok(t) => (t, None),
                 Err(e) => {
                     log.say(&format!(
@@ -588,7 +588,7 @@ impl L3 {
             readers: Mutex::new(HashMap::new()),
             by_pid: Mutex::new(HashMap::new()),
             identity,
-            kernel_subnets: Mutex::new(std::collections::HashSet::new()),
+            kernel_subnets: Arc::new(Mutex::new(std::collections::HashSet::new())),
             exit_route_state: Mutex::new(None),
             seen_seq: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
@@ -880,7 +880,7 @@ impl L3 {
         if let Some(old) = self.by_pid.lock().await.insert(pid.to_string(), ips.clone()) {
             for ip in old {
                 if !ips.contains(&ip) {
-                    self.retract_route(ip).await;
+                    self.routes.lock().await.remove_host_owned_by(&ip, pid);
                 }
             }
         }
@@ -1201,24 +1201,47 @@ impl L3 {
         self.sync_exit_route(&live_defaults).await;
         let desired: std::collections::HashSet<String> =
             subnets.into_iter().map(|(n, l)| format!("{n}/{l}")).collect();
-        let mut installed = self.kernel_subnets.lock().await;
-        // The device's real name: macOS assigns `utunN`, not `tunlion0`.
         let dev = self.tun.name().to_string();
-        for (operation, cidr, error) in reconcile_installed_routes(
-            &mut installed,
-            &desired,
-            |cidr| tun::add_route(cidr, &dev).map_err(|e| e.to_string()),
-            |cidr| tun::del_route(cidr, &dev).map_err(|e| e.to_string()),
-        ) {
-            let verb = if operation == "add" { "install" } else { "withdraw" };
-            self.log.debug(&format!("  could not {verb} route {cidr}: {error}"));
-        }
+        self.sync_kernel_subnets_with(
+            desired,
+            move |cidr| {
+                let dev = dev.clone();
+                async move { tun::add_route_async(&cidr, &dev).await.map_err(|e| e.to_string()) }
+            },
+            {
+                let dev = self.tun.name().to_string();
+                move |cidr| {
+                    let dev = dev.clone();
+                    async move { tun::del_route_async(&cidr, &dev).await.map_err(|e| e.to_string()) }
+                }
+            },
+        );
     }
 
-    /// Drop the route for a specific overlay IP. The datagram pump is keyed by pid,
-    /// not by IP, so it is aborted separately (add_peer supersede / remove_by_pid).
-    async fn retract_route(&self, ip: IpAddr) {
-        self.routes.lock().await.remove_host(&ip);
+    /// Reconcile `kernel_subnets` off the event loop so blocking helper I/O
+    /// never stalls `RecvLoop` or `status` queries.
+    fn sync_kernel_subnets_with<A, AF, D, DF>(
+        &self,
+        desired: std::collections::HashSet<String>,
+        mut add: A,
+        mut del: D,
+    ) where
+        A: FnMut(String) -> AF + Send + 'static,
+        AF: std::future::Future<Output = std::result::Result<(), String>> + Send,
+        D: FnMut(String) -> DF + Send + 'static,
+        DF: std::future::Future<Output = std::result::Result<(), String>> + Send,
+    {
+        let installed = Arc::clone(&self.kernel_subnets);
+        let log = Arc::clone(&self.log);
+        tokio::spawn(async move {
+            let mut installed = installed.lock().await;
+            for (operation, cidr, error) in
+                reconcile_installed_routes_async(&mut installed, &desired, &mut add, &mut del).await
+            {
+                let verb = if operation == "add" { "install" } else { "withdraw" };
+                log.debug(&format!("  could not {verb} route {cidr}: {error}"));
+            }
+        });
     }
 
     /// Retract every route a link (by pid) installed and abort its pump. NOT called
@@ -1230,7 +1253,7 @@ impl L3 {
         if let Some(ips) = self.by_pid.lock().await.remove(pid) {
             let mut map = self.routes.lock().await;
             for ip in ips {
-                map.remove_host(&ip);
+                map.remove_host_owned_by(&ip, pid);
             }
         }
         if let Some(r) = self.readers.lock().await.remove(pid) {
@@ -1405,7 +1428,7 @@ fn native_v4_outcome(required: bool, problem: Option<String>) -> Result<Option<S
 /// no `ip`, locked netns); doing them together lets `L3Mode::Auto` catch ANY failure
 /// and fall back to the userspace netstack instead of dropping off the overlay.
 /// `v4_required` (explicit kernel mode) makes a missing native IPv4 fatal too.
-fn open_kernel(
+async fn open_kernel(
     cidr: &str,
     mtu: u32,
     crypto: bool,
@@ -1413,13 +1436,13 @@ fn open_kernel(
     v4_required: bool,
     log: &dyn LogSink,
 ) -> Result<Arc<dyn TunDevice>> {
-    let tun: Arc<dyn TunDevice> = Arc::new(KernelTun::open(IFNAME, cidr, mtu)?);
+    let tun: Arc<dyn TunDevice> = Arc::new(tun::open_kernel_tun_async(IFNAME, cidr, mtu).await?);
     // Route by the device's ACTUAL name: Linux honors `tunlion0`, but macOS assigns
     // `utunN` (utun devices can't be renamed). Crypto mode scatters /128s across the
     // shared ULA prefix, so route the whole prefix to the TUN (userspace demuxes).
     if crypto {
         let name = tun.name().to_string();
-        tun::add_route(&filament_overlay::prefix_cidr(), &name)?;
+        tun::add_route_async(&filament_overlay::prefix_cidr(), &name).await?;
         // Dual-stack v4 is ADDITIVE and BEST-EFFORT. The v6 ULA is the load-bearing,
         // self-certifying stack; a v4 quirk on any platform must never knock a working
         // overlay off the kernel path (that would force a needless userspace fallback).
@@ -1430,10 +1453,10 @@ fn open_kernel(
             // is exactly what made native IPv4 traffic fail while `addr --v4`
             // still printed the derived address (incident: a Windows device). Say it at a
             // level a person sees, with the captured cause.
-            let problem = if let Err(e) = tun::add_addr(&format!("{v4}/32"), &name) {
+            let problem = if let Err(e) = tun::add_addr_async(&format!("{v4}/32"), &name).await {
                 log.critical(&format!("  ! native IPv4 {v4} was NOT installed on {name}: {e:#}. IPv6 overlay unaffected; IPv4 overlay traffic will not use this adapter."));
                 Some(format!("IPv4 {v4} not installed on {name}: {e:#}"))
-            } else if let Err(e) = tun::add_route(&filament_overlay::prefix_v4_cidr(), &name) {
+            } else if let Err(e) = tun::add_route_async(&filament_overlay::prefix_v4_cidr(), &name).await {
                 log.critical(&format!("  ! native IPv4 route {} was NOT installed on {name}: {e:#}. IPv6 overlay unaffected.", filament_overlay::prefix_v4_cidr()));
                 Some(format!("IPv4 route {} not installed on {name}: {e:#}", filament_overlay::prefix_v4_cidr()))
             } else {
@@ -1461,7 +1484,7 @@ pub async fn run_point_to_point(
     tun_addr: &str,
     mtu: u32,
 ) -> Result<()> {
-    let tun: Arc<dyn TunDevice> = Arc::new(KernelTun::open(dev, tun_addr, mtu)?);
+    let tun: Arc<dyn TunDevice> = Arc::new(tun::open_kernel_tun_async(dev, tun_addr, mtu).await?);
     // datagram -> TUN (background)
     let c = conn.clone();
     let t = tun.clone();
@@ -1576,8 +1599,12 @@ impl RouteTable {
         self.hosts.insert(ip, (t, pid.to_string()));
     }
 
-    fn remove_host(&mut self, ip: &IpAddr) {
-        self.hosts.remove(ip);
+    fn remove_host_owned_by(&mut self, ip: &IpAddr, pid: &str) {
+        // The same verified address can move to a new signaling session.
+        // Cleanup from the old session may only retract its own binding.
+        if self.hosts.get(ip).is_some_and(|(_, owner)| owner == pid) {
+            self.hosts.remove(ip);
+        }
     }
 
     fn contains_host(&self, ip: &IpAddr) -> bool {
@@ -1632,6 +1659,40 @@ fn dest_ip(pkt: &[u8]) -> Option<IpAddr> {
 /// State changes only after a successful OS operation: particularly, a failed
 /// delete remains tracked so a later reconciliation retries rather than silently
 /// forgetting a route that may still be present in the kernel.
+async fn reconcile_installed_routes_async<A, AF, D, DF>(
+    installed: &mut std::collections::HashSet<String>,
+    desired: &std::collections::HashSet<String>,
+    add: &mut A,
+    del: &mut D,
+) -> Vec<(&'static str, String, String)>
+where
+    A: FnMut(String) -> AF,
+    AF: std::future::Future<Output = std::result::Result<(), String>>,
+    D: FnMut(String) -> DF,
+    DF: std::future::Future<Output = std::result::Result<(), String>>,
+{
+    let mut errors = Vec::new();
+    let to_remove: Vec<String> = installed.difference(desired).cloned().collect();
+    for cidr in to_remove {
+        match del(cidr.clone()).await {
+            Ok(()) => {
+                installed.remove(&cidr);
+            }
+            Err(e) => errors.push(("del", cidr, e)),
+        }
+    }
+    let to_add: Vec<String> = desired.difference(installed).cloned().collect();
+    for cidr in to_add {
+        match add(cidr.clone()).await {
+            Ok(()) => {
+                installed.insert(cidr);
+            }
+            Err(e) => errors.push(("add", cidr, e)),
+        }
+    }
+    errors
+}
+
 fn reconcile_installed_routes<A, D>(
     installed: &mut std::collections::HashSet<String>,
     desired: &std::collections::HashSet<String>,
@@ -2126,7 +2187,7 @@ mod tests {
         // Host routes are untouched by subnet churn, which is the whole point of
         // keeping them in a separate map.
         assert!(Arc::ptr_eq(&rt.lookup(v4("10.1.0.7")).unwrap(), &c));
-        rt.remove_host(&v4("10.1.0.7"));
+        rt.remove_host_owned_by(&v4("10.1.0.7"), "host");
         assert!(Arc::ptr_eq(&rt.lookup(v4("10.1.0.7")).unwrap(), &b), "now covered by the /16");
     }
 
@@ -2222,7 +2283,7 @@ mod tests {
             readers: tokio::sync::Mutex::new(HashMap::new()),
             by_pid: tokio::sync::Mutex::new(HashMap::new()),
             identity: None,
-            kernel_subnets: tokio::sync::Mutex::new(std::collections::HashSet::new()),
+            kernel_subnets: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             exit_route_state: tokio::sync::Mutex::new(None),
             seen_seq: Mutex::new(HashMap::new()),
             names: tokio::sync::Mutex::new(HashMap::new()),
@@ -2314,6 +2375,113 @@ mod tests {
         });
     }
 
+    #[tokio::test]
+    async fn old_pid_cleanup_preserves_the_replacement_overlay_routes() {
+        let l3 = test_l3();
+        let v6 = "fdf1:1af7:c30d::1".parse().unwrap();
+        let v4 = "198.18.5.6".parse().unwrap();
+        let old: Arc<dyn Transport> = Arc::new(DgramTransport);
+        let replacement: Arc<dyn Transport> = Arc::new(DgramTransport);
+
+        l3.add_peer("old", "peer", v6, Some(v4), None, old).await;
+        l3.add_peer("new", "peer", v6, Some(v4), None, replacement.clone()).await;
+        l3.remove_by_pid("old").await;
+
+        let table = l3.routes.lock().await;
+        for addr in [v6, v4] {
+            let (transport, pid) = table.lookup_with_pid(addr).expect("replacement route removed");
+            assert_eq!(pid, "new");
+            assert!(Arc::ptr_eq(&transport, &replacement));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_add_route_helper_does_not_stall_loop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let started = Arc::new(AtomicBool::new(false));
+        let started_worker = Arc::clone(&started);
+        let helper = Arc::new(super::tun::utun_helper::HelperClient::spawn_with(move |op| {
+            if let super::tun::utun_helper::HelperOp::Request { req, reply } = op {
+                if req.starts_with("route add ") {
+                    started_worker.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                let _ = reply.send(Ok(()));
+            }
+        }));
+
+        let l3 = test_l3();
+        let desired: std::collections::HashSet<String> = ["10.99.0.0/24".to_string()].into_iter().collect();
+
+        // Status probe on the same single-threaded runtime: must keep answering
+        // within 200ms even while the 5s add_route helper block is in flight.
+        let status_task = tokio::spawn(async {
+            let t0 = Instant::now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            t0.elapsed()
+        });
+
+        let helper_c = Arc::clone(&helper);
+        let t0 = Instant::now();
+        l3.sync_kernel_subnets_with(
+            desired,
+            move |cidr| {
+                let helper = Arc::clone(&helper_c);
+                async move {
+                    helper
+                        .request(format!("route add {cidr}"))
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            },
+            |_| async { Ok(()) },
+        );
+        let loop_elapsed = t0.elapsed();
+
+        let status_elapsed = tokio::time::timeout(Duration::from_millis(200), status_task)
+            .await
+            .expect("status stalled behind 5s add_route helper")
+            .expect("status task panicked");
+        assert!(
+            loop_elapsed < Duration::from_millis(200),
+            "event loop stalled for {loop_elapsed:?} on 5s add_route helper"
+        );
+        assert!(
+            status_elapsed < Duration::from_millis(200),
+            "status probe delayed {status_elapsed:?}"
+        );
+        // Confirm the helper worker actually entered the 5s block.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(started.load(Ordering::Acquire), "fake helper add_route never ran");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn helper_open_inside_tokio_runtime_does_not_panic_and_returns() {
+        let helper = super::tun::utun_helper::HelperClient::spawn_with(|op| {
+            if let super::tun::utun_helper::HelperOp::Open { reply, .. } = op {
+                let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+                let _ = reply.send(Ok((sock.into(), "utun99".to_string())));
+            }
+        });
+        let (_fd, name) = helper
+            .open("fd00::1/128", 1280)
+            .await
+            .expect("helper open inside tokio runtime");
+        assert_eq!(name, "utun99");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    #[should_panic(expected = "HelperClient::open_blocking must not be called from a Tokio runtime")]
+    async fn helper_blocking_panics_inside_tokio_runtime() {
+        let helper = super::tun::utun_helper::HelperClient::spawn_with(|_| {});
+        let _ = helper.open_blocking("fd00::1/128", 1280);
+    }
+
     #[test]
     fn magicdns_same_name_different_peers_publishes_neither() {
         use super::Transport;
@@ -2374,7 +2542,7 @@ mod tests {
         let identity = Identity::from_pkcs8(doc.as_ref()).unwrap();
         let expected_v4 = identity.addr_v4();
         let cidr = format!("{}/128", identity.addr());
-        let l3 = L3::start(&cidr, 1280, Some(identity), L3Mode::Userspace).unwrap();
+        let l3 = L3::start(&cidr, 1280, Some(identity), L3Mode::Userspace).await.unwrap();
         assert!(l3.is_userspace(), "should be userspace mode");
         assert_eq!(l3.my_addr_v4(), Some(expected_v4), "v4 address from identity");
         let ns = l3.netstack.as_ref().unwrap();
@@ -2512,6 +2680,7 @@ mod peerlink_tests {
             Some(a_id),
             L3Mode::Userspace,
         )
+        .await
         .expect("A userspace L3 starts with no TUN");
         // B shares 19110 with A in its access store; 19111 is bound but not shared.
         let b = L3::start_with(
@@ -2529,6 +2698,7 @@ mod peerlink_tests {
                 ..L3Options::default()
             },
         )
+        .await
         .expect("B userspace L3 starts with no TUN");
         assert!(a.is_userspace() && b.is_userspace());
 
@@ -2604,7 +2774,9 @@ mod peerlink_tests {
             1280,
             Some(id),
             L3Mode::Kernel,
-        ) {
+        )
+        .await
+        {
             Ok(l3) => assert!(!l3.is_userspace(), "Kernel mode must not report userspace"),
             Err(e) => {
                 let msg = e.to_string();
@@ -2620,7 +2792,7 @@ mod peerlink_tests {
     async fn the_bind_set_is_both_overlay_addresses_and_nothing_else() {
         let id = identity();
         let (v6, v4) = (id.addr(), id.addr_v4());
-        let l3 = L3::start(&format!("{v6}/128"), 1280, Some(id), L3Mode::Userspace).expect("userspace L3");
+        let l3 = L3::start(&format!("{v6}/128"), 1280, Some(id), L3Mode::Userspace).await.expect("userspace L3");
         assert_eq!(l3.listen_addrs(), vec![IpAddr::V6(v6), IpAddr::V4(v4)]);
         let tunnel: Arc<dyn MeshTunnel> = l3.clone();
         assert_eq!(tunnel.listen_addrs(), l3.listen_addrs(), "the trait reads the same set");
@@ -2645,7 +2817,7 @@ mod peerlink_tests {
         }
         let id = identity();
         let (v6, v4) = (id.addr(), id.addr_v4());
-        let l3 = L3::start(&format!("{v6}/128"), 1280, Some(id), L3Mode::Kernel).expect("kernel L3 starts");
+        let l3 = L3::start(&format!("{v6}/128"), 1280, Some(id), L3Mode::Kernel).await.expect("kernel L3 starts");
         assert!(!l3.is_userspace());
         assert_eq!(native_v4_problem(), None, "the v4 overlay address is installed");
         let addrs = l3.listen_addrs();

@@ -552,8 +552,108 @@ pub fn installed() -> bool {
     std::path::Path::new(PLIST).exists()
 }
 
+/// One serialized blocking client for the network helper. All requests run on
+/// a single dedicated OS thread (`utun-helper-client`) and reply through a
+/// `oneshot` channel, so async event loops never block on helper socket I/O.
+#[cfg(unix)]
+pub enum HelperOp {
+    Open {
+        cidr: String,
+        mtu: u32,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<(std::os::fd::OwnedFd, String)>>,
+    },
+    Request {
+        req: String,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
+}
+
+#[cfg(unix)]
+pub struct HelperClient {
+    tx: std::sync::mpsc::Sender<HelperOp>,
+}
+
+#[cfg(unix)]
+impl HelperClient {
+    /// Spawn one dedicated blocking worker thread running `handler` for each
+    /// queued operation.
+    pub fn spawn_with<F>(mut handler: F) -> Self
+    where
+        F: FnMut(HelperOp) + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel::<HelperOp>();
+        std::thread::Builder::new()
+            .name("utun-helper-client".into())
+            .spawn(move || {
+                while let Ok(op) = rx.recv() {
+                    handler(op);
+                }
+            })
+            .expect("spawn utun-helper-client worker");
+        Self { tx }
+    }
+
+    pub async fn request(&self, req: impl Into<String>) -> anyhow::Result<()> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(HelperOp::Request {
+                req: req.into(),
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("utun-helper-client worker exited"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
+    }
+
+    pub async fn open(&self, cidr: &str, mtu: u32) -> anyhow::Result<(std::os::fd::OwnedFd, String)> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(HelperOp::Open {
+                cidr: cidr.to_string(),
+                mtu,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("utun-helper-client worker exited"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
+    }
+
+    pub fn request_blocking(&self, req: impl Into<String>) -> anyhow::Result<()> {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "HelperClient::request_blocking must not be called from a Tokio runtime; use request().await"
+        );
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(HelperOp::Request {
+                req: req.into(),
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("utun-helper-client worker exited"))?;
+        rx.blocking_recv()
+            .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
+    }
+
+    pub fn open_blocking(&self, cidr: &str, mtu: u32) -> anyhow::Result<(std::os::fd::OwnedFd, String)> {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "HelperClient::open_blocking must not be called from a Tokio runtime; use open().await"
+        );
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(HelperOp::Open {
+                cidr: cidr.to_string(),
+                mtu,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("utun-helper-client worker exited"))?;
+        rx.blocking_recv()
+            .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
+    }
+}
+
 #[cfg(target_os = "macos")]
-pub use shell::{apply_dns, client_open, client_request, serve};
+pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, serve};
 
 #[cfg(target_os = "macos")]
 mod shell {
@@ -564,7 +664,7 @@ mod shell {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
     // ---- the helper (root) ----------------------------------------------
 
@@ -846,14 +946,27 @@ mod shell {
 
     // ---- the daemon (user) ----------------------------------------------
 
-    /// The daemon's open connection to the helper. Its routes and addresses
-    /// apply to the utun it opened; replaced when the overlay is reopened.
-    static SESSION: Mutex<Option<UnixStream>> = Mutex::new(None);
+    /// The ONE helper client for this process: its worker thread owns the
+    /// `UnixStream` session and serves all `open` / `addr` / `route` / `dns`
+    /// requests sequentially, returning via `oneshot`.
+    pub fn client() -> &'static super::HelperClient {
+        static CLIENT: std::sync::OnceLock<super::HelperClient> = std::sync::OnceLock::new();
+        CLIENT.get_or_init(|| {
+            let mut session: Option<UnixStream> = None;
+            super::HelperClient::spawn_with(move |op| match op {
+                super::HelperOp::Open { cidr, mtu, reply } => {
+                    let _ = reply.send(open_on_worker(&mut session, &cidr, mtu));
+                }
+                super::HelperOp::Request { req, reply } => {
+                    let _ = reply.send(request_on_worker(&mut session, &req));
+                }
+            })
+        })
+    }
 
-    /// Ask the helper for a utun carrying `cidr` (`<overlay v6>/128`).
-    pub fn client_open(cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+    fn open_on_worker(session: &mut Option<UnixStream>, cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
         // The helper serves one session: end ours before asking for another.
-        drop(SESSION.lock().unwrap_or_else(|p| p.into_inner()).take());
+        drop(session.take());
         let mut s = match UnixStream::connect(SOCKET) {
             Ok(s) => s,
             Err(_) if !installed() => bail!(
@@ -869,14 +982,14 @@ mod shell {
             .ok_or_else(|| anyhow!("the network helper refused: {}", reply.trim_start_matches("err ")))?
             .to_string();
         let fd = fd.ok_or_else(|| anyhow!("the network helper sent no descriptor"))?;
-        *SESSION.lock().unwrap_or_else(|p| p.into_inner()) = Some(s);
+        *session = Some(s);
         Ok((fd, name))
     }
 
-    /// Send one `addr`/`route` request over the open session.
-    pub fn client_request(req: &str) -> Result<()> {
-        let mut guard = SESSION.lock().unwrap_or_else(|p| p.into_inner());
-        let s = guard.as_mut().ok_or_else(|| anyhow!("no network helper session (not root, no helper utun)"))?;
+    fn request_on_worker(session: &mut Option<UnixStream>, req: &str) -> Result<()> {
+        let s = session
+            .as_mut()
+            .ok_or_else(|| anyhow!("no network helper session (not root, no helper utun)"))?;
         s.write_all(format!("{req}\n").as_bytes())?;
         let reply = read_line(s)
             .ok_or_else(|| anyhow!("the network helper closed the connection"))?
@@ -885,6 +998,26 @@ mod shell {
             "ok" => Ok(()),
             r => Err(super::Refused { request: req.to_string(), reason: r.trim_start_matches("err ").to_string() }.into()),
         }
+    }
+
+    /// Ask the helper for a utun carrying `cidr` (`<overlay v6>/128`).
+    pub fn client_open(cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+        client().open_blocking(cidr, mtu)
+    }
+
+    /// Async counterpart of [`client_open`] for callers inside a Tokio runtime.
+    pub async fn client_open_async(cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+        client().open(cidr, mtu).await
+    }
+
+    /// Send one `addr`/`route` request over the open session.
+    pub fn client_request(req: &str) -> Result<()> {
+        client().request_blocking(req)
+    }
+
+    /// Async counterpart of [`client_request`] for callers inside a Tokio runtime.
+    pub async fn client_request_async(req: &str) -> Result<()> {
+        client().request(req).await
     }
 
     /// Read the `open` reply: its line and, with `ok`, the descriptor.

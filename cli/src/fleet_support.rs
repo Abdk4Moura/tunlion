@@ -12,11 +12,10 @@ use crate::config_get;
 use crate::conn::Conn;
 use crate::default_drop_dir;
 use crate::device_view::device_cert_for;
-use crate::devices_store::devices_path;
+use crate::devices_store;
 use crate::display_name;
 use crate::fleet;
 use crate::identity;
-use crate::load_owner_key;
 use crate::platform;
 use crate::recv_files::{IncomingFile, RecvReport, finalize_incoming};
 use crate::session;
@@ -122,18 +121,19 @@ pub(crate) use filament_peerloop::removal::{
     load_key_revocations_at, record_key_revocation_at, KEY_REVOCATIONS_FILE,
 };
 
-fn key_revocations_path() -> PathBuf {
-    crate::platform::Paths::config_path(KEY_REVOCATIONS_FILE)
-}
-
 /// Is this device key revoked by a revocation kept apart from any record?
 pub(crate) fn device_key_revoked(device_pub: &[u8; 32], now: u64) -> bool {
-    crate::devices_store::store().device_key_revoked(device_pub, now)
+    filament_peerloop::recv::store::RevocationStore::open(crate::platform::Paths::config_dir())
+        .device_key_revoked(device_pub, now)
 }
 
 /// Lift the block a `forget` left on `device_pub`, for an explicit re-add.
 pub(crate) fn lift_key_revocation(device_pub: &[u8; 32]) -> Result<Vec<(String, u64, String)>> {
-    lift_key_revocations_at(&key_revocations_path(), Some(device_pub), None)
+    let path = filament_peerloop::recv::store::RevocationStore::open(
+        crate::platform::Paths::config_dir(),
+    )
+    .path();
+    lift_key_revocations_at(&path, Some(device_pub), None)
 }
 
 /// A date for a revocation line. Pure.
@@ -340,13 +340,7 @@ pub(crate) fn fleet_identity_pending(
 }
 
 pub(crate) fn fleet_indexed_name(name: &str) -> bool {
-    let Ok(raw) = std::fs::read_to_string(devices_path()) else {
-        return false;
-    };
-    let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) else {
-        return false;
-    };
-    arr.iter().any(|d| {
+    devices_store::store().devices_records().iter().any(|d| {
         d["name"]
             .as_str()
             .map(|n| n.eq_ignore_ascii_case(name))
@@ -486,13 +480,7 @@ pub(crate) async fn sweep_completed_streams(
             } else {
                 None
             };
-            ui::say(&ui::paint(
-                ui::Tone::Dim,
-                &format!(
-                    "  ({} fully received, sender left before file-end; finalizing)",
-                    inc.name
-                ),
-            ));
+            crate::render::orphan_transfer_finalized(&inc.name);
             if finalize_incoming(inc, dir, rename_to.as_deref(), daemon, "", report).await? {
                 *completed += 1;
             }

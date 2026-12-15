@@ -126,7 +126,7 @@ else
 fi
 
 # -------------------------------------------------------- K3 the joiner's state
-if [ -d "$DJ/access" ] && [ ! -f "$DJ/identity.ed25519" ]; then
+if [ -d "$DJ/access" ] && [ ! -f "$DJ/access/owner-device.pkcs8" ]; then
   ok "K3: the joiner holds the key's mesh and minted no owner key"
 else
   find "$DJ" -maxdepth 2 -printf '%P\n' | sort

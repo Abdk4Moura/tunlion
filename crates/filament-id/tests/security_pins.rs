@@ -9,27 +9,6 @@
 use filament_id::*;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use std::path::{Path, PathBuf};
-
-struct TempStore(tempfile::TempDir);
-
-impl TempStore {
-    fn new() -> Self {
-        Self(tempfile::tempdir().unwrap())
-    }
-}
-
-impl KeyStore for TempStore {
-    fn write_secret(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
-        std::fs::write(path, data)
-    }
-    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        std::fs::read(path)
-    }
-    fn config_path(&self, relative: &str) -> PathBuf {
-        self.0.path().join(relative)
-    }
-}
 
 fn random_seed() -> [u8; 32] {
     use ring::rand::SecureRandom;
@@ -38,8 +17,8 @@ fn random_seed() -> [u8; 32] {
     s
 }
 
-fn user() -> UserKey {
-    UserKey::from_seed(&random_seed()).unwrap()
+fn user() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&random_seed()).unwrap()
 }
 
 fn device_pub() -> [u8; 32] {
@@ -48,60 +27,12 @@ fn device_pub() -> [u8; 32] {
 }
 
 // ---------------------------------------------------------------------------
-// Recovery: every new identity is a different key
-// ---------------------------------------------------------------------------
-
-/// Two freshly generated recoverable identities must be two different keys.
-/// The existing round-trip test compares an identity with its own restore, so a
-/// derivation that ignored the recovery entropy (every user gets the same key,
-/// i.e. anyone can sign as anyone) passed it unchanged.
-#[test]
-fn independent_identities_are_different_keys() {
-    let (sa, sb) = (TempStore::new(), TempStore::new());
-    let a = PendingIdentity::generate().unwrap();
-    let b = PendingIdentity::generate().unwrap();
-    assert_ne!(a.mnemonic().to_string(), b.mnemonic().to_string());
-    let ka = a.commit(&sa).unwrap();
-    let kb = b.commit(&sb).unwrap();
-    assert_ne!(
-        ka.public_key_bytes(),
-        kb.public_key_bytes(),
-        "two recovery phrases derived the same identity key"
-    );
-    assert_ne!(ka.fingerprint(), kb.fingerprint());
-}
-
-/// The fingerprint a user compares out of band is the start of the real public
-/// key, and `public_key_hex` is that key. A constant or empty fingerprint made
-/// the recovery round-trip test compare "" with "" and pass.
-#[test]
-fn fingerprint_and_hex_name_the_actual_key() {
-    let k = user();
-    assert_eq!(k.public_key_hex(), hex::encode(k.public_key_bytes()));
-    assert_eq!(k.fingerprint().len(), 8);
-    assert!(k.public_key_hex().starts_with(&k.fingerprint()));
-}
-
-/// Restoring a phrase gives back exactly the identity it was issued for, and a
-/// different phrase does not.
-#[test]
-fn restore_is_bound_to_its_phrase() {
-    let a = PendingIdentity::generate().unwrap();
-    let b = PendingIdentity::generate().unwrap();
-    let (pa, pb) = (a.mnemonic().to_string(), b.mnemonic().to_string());
-    let ka = a.commit(&TempStore::new()).unwrap().public_key_bytes();
-    let kb = b.commit(&TempStore::new()).unwrap().public_key_bytes();
-    assert_eq!(UserKey::restore(&TempStore::new(), &pa).unwrap().public_key_bytes(), ka);
-    assert_eq!(UserKey::restore(&TempStore::new(), &pb).unwrap().public_key_bytes(), kb);
-}
-
-// ---------------------------------------------------------------------------
 // Mesh roster: the signature covers the content
 // ---------------------------------------------------------------------------
 
-fn roster(owner: &UserKey) -> MeshRoster {
+fn roster(owner: &Ed25519KeyPair) -> MeshRoster {
     MeshRoster {
-        owner_pub: owner.public_key_bytes(),
+        owner_pub: owner.public_key().as_ref().try_into().unwrap(),
         epoch: 7,
         valid_until: now_secs() + 1000,
         devices: vec![RosterDevice { device_pub: [3u8; 32], petname: "laptop".into() }],
@@ -117,7 +48,7 @@ fn roster(owner: &UserKey) -> MeshRoster {
 fn roster_signature_covers_every_field() {
     let owner = user();
     let r = roster(&owner);
-    let sig = r.sign(owner.keypair()).unwrap();
+    let sig = r.sign(&owner).unwrap();
     r.verify(&sig).unwrap();
 
     let mut m = r.clone();
@@ -147,7 +78,7 @@ fn roster_signature_covers_every_field() {
 fn roster_wire_roundtrip_preserves_the_signed_content() {
     let owner = user();
     let r = roster(&owner);
-    let sig = r.sign(owner.keypair()).unwrap();
+    let sig = r.sign(&owner).unwrap();
     let back = MeshRoster::from_json(&r.to_json()).expect("roster JSON parses back");
     assert_eq!(back, r);
     back.verify(&sig).unwrap();
@@ -169,7 +100,7 @@ fn record(name: &str, cert: &DeviceCert) -> serde_json::Value {
 fn overlay_with_a_key_other_than_the_pinned_one_is_refused() {
     let u = user();
     let pinned = device_pub();
-    let cert = DeviceCert::certify(&u, pinned, now_secs(), CERT_TTL_SECS).unwrap();
+    let cert = DeviceCert::certify_with(&u, pinned, now_secs(), CERT_TTL_SECS).unwrap();
     let arr = vec![record("laptop", &cert)];
     check_overlay_against_pinned_cert(&arr, "laptop", &pinned).unwrap();
     let err = check_overlay_against_pinned_cert(&arr, "laptop", &device_pub())
@@ -184,8 +115,8 @@ fn overlay_with_a_key_other_than_the_pinned_one_is_refused() {
 fn overlay_pin_is_looked_up_by_name() {
     let u = user();
     let (ka, kb) = (device_pub(), device_pub());
-    let ca = DeviceCert::certify(&u, ka, now_secs(), CERT_TTL_SECS).unwrap();
-    let cb = DeviceCert::certify(&u, kb, now_secs(), CERT_TTL_SECS).unwrap();
+    let ca = DeviceCert::certify_with(&u, ka, now_secs(), CERT_TTL_SECS).unwrap();
+    let cb = DeviceCert::certify_with(&u, kb, now_secs(), CERT_TTL_SECS).unwrap();
     let arr = vec![record("a", &ca), record("b", &cb)];
     check_overlay_against_pinned_cert(&arr, "b", &kb).unwrap();
     assert!(
@@ -210,19 +141,19 @@ fn overlay_pin_is_looked_up_by_name() {
 #[test]
 fn first_identity_for_an_unknown_peer_becomes_its_anchor() {
     let u = user();
-    let cert = DeviceCert::certify(&u, device_pub(), now_secs(), CERT_TTL_SECS).unwrap();
+    let cert = DeviceCert::certify_with(&u, device_pub(), now_secs(), CERT_TTL_SECS).unwrap();
     let mut arr: Vec<serde_json::Value> = vec![];
     apply_peer_identity(&mut arr, "phone", &cert, 0x00).unwrap();
     assert_eq!(arr.len(), 1, "the anchor was not recorded exactly once");
     assert_eq!(arr[0]["name"], "phone");
-    assert_eq!(arr[0]["userKey"], hex::encode(u.public_key_bytes()));
+    assert_eq!(arr[0]["userKey"], hex::encode(u.public_key().as_ref()));
 
     assert!(
         check_fail_closed(&arr, "phone", None).is_err(),
         "a peer that exposed identity once may not silently drop it"
     );
     let other = user();
-    let cert2 = DeviceCert::certify(&other, device_pub(), now_secs(), CERT_TTL_SECS).unwrap();
+    let cert2 = DeviceCert::certify_with(&other, device_pub(), now_secs(), CERT_TTL_SECS).unwrap();
     assert!(
         apply_peer_identity(&mut arr, "phone", &cert2, 0x00).is_err(),
         "a different user key took over an anchored name"

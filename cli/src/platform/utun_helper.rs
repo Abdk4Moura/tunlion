@@ -221,7 +221,7 @@ fn install(owner: u32, allow: &[Prefix]) -> Result<()> {
     run("/bin/launchctl", &["bootstrap", "system", PLIST])?;
     for _ in 0..50 {
         if Path::new(SOCKET).exists() {
-            ui::say(&format!("network helper installed: {BINARY}, serving uid {owner} on {SOCKET}"));
+            crate::render::utun_helper_installed(BINARY, owner, SOCKET);
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -236,7 +236,7 @@ fn uninstall() -> Result<()> {
     // The helper removes its DNS keys on SIGTERM; remove them here as well
     // (removing an absent key is not an error), so none outlives it.
     if let Err(e) = filament_peerloop::l3::tun::utun_helper::apply_dns(None) {
-        ui::say(&format!("  could not remove the helper's DNS keys: {e:#}"));
+        crate::render::utun_helper_dns_cleanup_failed(&e);
     }
     let stale = format!("{BINARY}.new");
     for p in [PLIST, BINARY, SOCKET, LOG, stale.as_str()] {
@@ -245,7 +245,7 @@ fn uninstall() -> Result<()> {
             _ => {}
         }
     }
-    ui::say("network helper removed");
+    crate::render::line("network helper removed");
     Ok(())
 }
 
@@ -278,26 +278,21 @@ pub(crate) fn offer(caps: &UiCapability) {
     if installed() {
         match stale_note() {
             None => {
-                ui::say("  network helper: installed (kernel overlay)");
+                crate::render::line("  network helper: installed (kernel overlay)");
                 return;
             }
-            Some(note) => ui::say(&format!("  {} {note}", ui::paint(ui::Tone::Warn, "!"))),
+            Some(note) => crate::render::utun_helper_warn_note(&note),
         }
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| "tunlion".into());
     let owner = unsafe { libc::getuid() };
     for line in plan(&exe, owner) {
-        ui::say(&format!("  {line}"));
+        crate::render::indented_line(&line);
     }
     // A reinstall keeps the allowlist the installer chose last time.
     let kept = installed_allow();
     if !agreed(caps, "install the network helper") {
-        ui::say(&format!(
-            "  {} network helper not installed{}: the overlay stays userspace-only. To add it later: {}",
-            ui::paint(ui::Tone::Dim, "·"),
-            if caps.interactive { "" } else { " (non-interactive; pass --yes to install it with sudo -n)" },
-            install_command(&exe, owner)
-        ));
+        crate::render::utun_helper_not_installed(caps.interactive, &install_command(&exe, owner));
         return;
     }
     let owner_arg = owner.to_string();
@@ -308,15 +303,8 @@ pub(crate) fn offer(caps: &UiCapability) {
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match sudo(caps, &args) {
-        Ok(()) => ui::say(&format!(
-            "  {} network helper installed: the daemon gets a kernel overlay",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok())
-        )),
-        Err(e) => ui::say(&format!(
-            "  {} network helper not installed: {e:#}. The overlay stays userspace-only. To retry: {}",
-            ui::paint(ui::Tone::Warn, "!"),
-            install_command(&exe, owner)
-        )),
+        Ok(()) => crate::render::utun_helper_offer_installed(),
+        Err(e) => crate::render::utun_helper_offer_failed(&e, &install_command(&exe, owner)),
     }
 }
 
@@ -329,10 +317,7 @@ pub(crate) fn remove(caps: &UiCapability) -> Result<()> {
         return uninstall();
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| "tunlion".into());
-    ui::say(&format!(
-        "  Removing the network helper runs, as root: launchctl bootout system/{LABEL}, then deletes \
-         {PLIST}, {BINARY}, {SOCKET} and {LOG}."
-    ));
+    crate::render::utun_helper_removing(LABEL, PLIST, BINARY, SOCKET, LOG);
     if !agreed(caps, "remove the network helper") {
         bail!(
             "the network helper was not removed{}. Run: sudo {} utun-helper uninstall",

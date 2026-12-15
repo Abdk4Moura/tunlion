@@ -305,7 +305,7 @@ mod tests {
             dir.clone(),
             DeviceStore::open(&dir),
             crate::host::CoreSettings::default(),
-            filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519")),
+            filament_peerloop::recv::store::OverlayKey::in_dir(&dir),
         )
         .with_control(slot.clone());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -352,7 +352,7 @@ mod tests {
             sig: [0; 64],
         };
         std::fs::write(
-            root.path().join("devices.json"),
+            root.path().join(filament_peerloop::recv::store::DEVICES_FILE),
             json!([
                 {
                     "name": "beta",

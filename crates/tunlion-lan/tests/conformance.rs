@@ -36,7 +36,7 @@ fn recognize_vectors() {
     for case in vectors()["recognize"].as_array().unwrap() {
         let raw: [u8; 34] = h(&case["beacon"]);
         let b = wire::Beacon::decode(&raw).unwrap();
-        let keys: Vec<[u8; 32]> = case["keys"].as_array().unwrap().iter().map(|k| h::<32>(k)).collect();
+        let keys: Vec<[u8; 32]> = case["keys"].as_array().unwrap().iter().map(h::<32>).collect();
         let got = wire::recognize(&b, &keys, case["unix"].as_u64().unwrap());
         assert_eq!(got.map(|i| i as u64), case["match"].as_u64(), "case {case}");
     }

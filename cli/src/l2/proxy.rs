@@ -149,9 +149,7 @@ pub async fn proxy_cmd(
     // `status`, `addr` and `expose` read this to say where the proxy is and how
     // to use it; daemon.log was the only place that said so.
     crate::proxy_state::record(bind, port);
-    crate::ui::say(&format!(
-        "tunlion: SOCKS5 proxy on {bind}:{port} (no TUN, no sudo)"
-    ));
+    crate::render::proxy_socks_listening(bind, port);
     proxy_serve(server, listener, bind, port, http_port, relay, token).await
 }
 
@@ -185,20 +183,13 @@ pub async fn proxy_serve(
     relay: bool,
     token: Arc<str>,
 ) -> Result<()> {
-    crate::ui::say(&format!(
-        "  point apps here; {} rides the mesh, everything else connects directly",
-        crate::l3::device_host("<device>", crate::l3::mesh_name().as_deref())
-    ));
-    for line in proxy_usage_lines(bind, port) {
-        crate::ui::say(&line);
-    }
+    let host_example = crate::l3::device_host("<device>", crate::l3::mesh_name().as_deref());
+    let usage = proxy_usage_lines(bind, port);
     #[cfg(unix)]
-    if !crate::ctl::daemon_present().await {
-        crate::ui::say(&crate::ui::paint(
-            crate::ui::Tone::Dim,
-            "  note: no local daemon; each device connection brings up its own link. `tunlion up` makes them instant.",
-        ));
-    }
+    let no_daemon = !crate::ctl::daemon_present().await;
+    #[cfg(not(unix))]
+    let no_daemon = false;
+    crate::render::proxy_serve_banner(&host_example, &usage, no_daemon);
     // Per-peer self-healing cold links, started lazily on first use of a peer (only
     // when the warm daemon path misses), mirroring `forward`'s cold manager.
     let cold: Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<Arc<Mux>>>>>> =
@@ -223,16 +214,7 @@ pub async fn proxy_serve(
             .local_addr()
             .map(|a| a.port())
             .unwrap_or(requested);
-        crate::ui::say(&format!(
-            "tunlion: HTTP CONNECT proxy on {bind}:{http_port}"
-        ));
-        crate::ui::say(&format!(
-            "  PAC file: http://127.0.0.1:{http_port}/proxy.pac (browsers ask for the same user/password)"
-        ));
-        crate::ui::say(&format!(
-            "  e.g.  curl -x \"http://{PROXY_USER}:$(cat '{}')@127.0.0.1:{http_port}\" https://<device>",
-            proxy_token_path().display()
-        ));
+        crate::render::proxy_http_banner(bind, http_port, PROXY_USER, &proxy_token_path());
         let cold_http = cold.clone();
         let server_http = server.to_string();
         let token_http = token.clone();
@@ -1067,7 +1049,7 @@ pub(super) async fn manage_cold_link(
         backoff_ms = 500;
         attempt = 0;
         if had_link && fwd.is_none() {
-            crate::ui::say(&format!("tunlion: link to {peer} recovered"));
+            crate::render::proxy_link_recovered(&peer);
         }
         // A RE-connected link gets one probe of the far port, off this loop
         // (a probe waits on the peer, the liveness watch must not). The first

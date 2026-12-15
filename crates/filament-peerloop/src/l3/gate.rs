@@ -195,7 +195,7 @@ impl View {
             return false;
         }
         let subject = access_store::device_id(&dk);
-        let e = Engine::new(&self.objects, &self.local, &self.world, self.now);
+        let e = access_store::engine_from_parts(&self.objects, &self.local, &self.world, self.now);
         match key {
             Key::Port(p) => e.port_allowed(&self.self_id, &subject, p).0,
             Key::LoopbackPort(p) => e.decide(&self.self_id, &subject, &Ask::Connect(tunlion_access::Service::Loopback(p))).0,

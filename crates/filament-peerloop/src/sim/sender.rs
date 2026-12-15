@@ -91,10 +91,19 @@ async fn run(
         net.record_trace(format!("send:abandoned:{tag}:{stop}"));
         tokio::time::sleep(RESUME_PAUSE).await;
     }
-    if session(net, ctl, s, n, tag, &data, None).await? {
-        return Ok(());
+    // Retry the warm session like the prod CLI reruns a send: a link switch
+    // (sender-proposed relay, receiver parked) kills the warm session with
+    // warm-error; the next session resumes from the receiver's offset.
+    let mut last_err = "abandoned".to_string();
+    for _attempt in 0..12 {
+        match session(net, ctl, s, n, tag, &data, None).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => last_err = "abandoned".into(),
+            Err(why) => last_err = why,
+        }
+        tokio::time::sleep(RESUME_PAUSE).await;
     }
-    Err("abandoned".into())
+    Err(last_err)
 }
 
 /// One warm send of the transfer: offer, data from the accepted offset and

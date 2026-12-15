@@ -53,18 +53,13 @@ pub(crate) fn tour_cmd() -> Result<()> {
         )),
     }
     let n = devices_load().len();
-    let identity = identity::UserKey::load(&crate::platform::PlatformKeyStore)?;
+    let owner_fp = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
+        .map(|p| hex::encode(&p[..4]));
     ui::say(&format!("  {n} device{}", if n == 1 { "" } else { "s" }));
-    // U1: this screen READS the identity, it does not mint one. Bare `tunlion`
-    // is the command people run to see what tunlion is, and it must not write
-    // a private key as a side effect of being looked at, nor fail on the two
-    // devices that cannot mint (joined, opt-out set). What U1 changes here is
-    // the verdict: a missing identity stopped being a warning, because `init`
-    // stopped being a precondition and the next verb creates the key itself.
-    match identity {
-        Some(key) => ui::say(&format!(
+    match owner_fp {
+        Some(fp) => ui::say(&format!(
             "  identity {}",
-            ui::paint_when(color, ui::Tone::Bold, &key.fingerprint())
+            ui::paint_when(color, ui::Tone::Bold, &fp)
         )),
         None if local_device_cert().is_some() => ui::say(&format!(
             "  identity {}",
@@ -109,9 +104,9 @@ pub(crate) fn tour_cmd() -> Result<()> {
 /// key), "joined-device" (`id --json`'s spelling) or null. `identity` used to be
 /// a fingerprint on one device and the string "joined" on another.
 pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> (Value, Value) {
-    match identity::UserKey::load(&crate::platform::PlatformKeyStore) {
-        Ok(Some(key)) => (json!(key.fingerprint()), json!("owner")),
-        _ => match local_device_cert() {
+    match filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()) {
+        Some(pub_bytes) => (json!(owner_fingerprint(&pub_bytes)), json!("owner")),
+        None => match local_device_cert() {
             Some(cert) => (json!(owner_fingerprint(&cert.user_pub)), json!("joined-device")),
             // Joined with a join key: no owner key, no certificate. The
             // device belongs to a mesh, not to an owner fingerprint it holds.
@@ -126,7 +121,7 @@ pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> 
 /// `status --json`'s `device`: this device's key and key name. Pure.
 pub(crate) fn device_json(key: Option<&[u8; 32]>) -> Value {
     match key {
-        Some(k) => json!({ "key": hex::encode(k), "keyName": filament_peerloop::petname::key_name(k) }),
+        Some(k) => json!({ "key": hex::encode(k), "keyName": filament_peerloop::device_ref::DeviceRef::for_key(k, None).key_name }),
         None => Value::Null,
     }
 }
@@ -184,7 +179,7 @@ pub(crate) fn id_key_member_view(m: Option<&(SelfMembership, String)>, name: &st
     ))
 }
 
-/// The fingerprint of an owner public key, as `UserKey::fingerprint` renders
+/// The fingerprint of an owner public key, as `owner_fingerprint` renders
 /// it. Pure.
 pub(crate) fn owner_fingerprint(user_pub: &[u8; 32]) -> String {
     hex::encode(user_pub).chars().take(8).collect()
@@ -214,43 +209,14 @@ pub(crate) fn lockdown_problem_line(problem: &str) -> String {
 pub(crate) const LOCKDOWN_LINE: &str = "Locked down: no remote access to this device";
 
 pub(crate) async fn status_cmd(json: bool) -> Result<()> {
-    // A live pid is not a working daemon. Ask it something, briefly: a stopped
-    // (SIGSTOP) or wedged daemon, or one whose control socket could not be
-    // created, keeps its pid and used to be reported "up".
-    let pid_alive = daemon_alive();
-    let responding = match pid_alive {
-        Some(_) => crate::ctl::daemon_responds(STATUS_PROBE).await,
-        None => Some(false),
-    };
-    // Suspended (SIGSTOP) is told apart from wedged where the kernel says so.
-    let suspended = pid_alive.is_some_and(|p| crate::platform::process_stopped(p) == Some(true));
-    // A daemon on its way up (or down) is neither "not running" nor wedged.
-    // `up` takes the election lock first and writes its pidfile only after
-    // the inbox and the sweep of what a previous daemon left, and it opens
-    // its control socket after that. A `status` in the first window found no
-    // pidfile and said "not running" right after `launchctl kickstart`; in
-    // the second it found a pid that did not answer and said "wedged". The
-    // first is the lock held with no pidfile (a daemon that is stopping is
-    // in it too: it removes its pidfile before it lets go of the lock); the
-    // second is a pidfile younger than the start grace `up` itself allows.
-    let starting = match pid_alive {
-        None => crate::daemon_stop::election_holder(),
-        Some(p) if responding == Some(false) && !suspended && crate::up_logs::pidfile_is_young() => Some(p),
-        Some(_) => None,
-    };
-    // Answering is not serving either: a daemon whose signaling link is down
-    // or flapping answers here while no peer can reach it. It reports its link.
-    // Nor does a daemon whose store reads have stopped coming back (its read
-    // lane is stuck): peers' events and warm-link requests wait behind it.
-    let (signaling, read_lane) = if responding == Some(true) {
-        crate::daemon_health::health().await
-    } else {
-        (None, None)
-    };
-    let degraded = signaling
-        .as_ref()
-        .and_then(crate::daemon_health::degraded_reason)
-        .or_else(|| read_lane.as_ref().and_then(crate::daemon_health::read_lane_reason));
+    let h = crate::daemon_health::check().await;
+    let pid_alive = h.pid;
+    let responding = h.responding;
+    let suspended = h.suspended;
+    let starting = h.starting;
+    let signaling = h.signaling.clone();
+    let read_lane = h.read_lane.clone();
+    let degraded = h.degraded.clone();
     // The peers it holds a live link to: those links do not need the server,
     // so while it is off the server they are what still works (#940).
     let warm = if responding == Some(true) { crate::ctl::try_list_warm().await } else { None };
@@ -260,14 +226,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     let refused = crate::daemon_health::refused_links(warm.as_ref());
     let off_server = signaling.as_ref().is_some_and(|s| s["state"] != "connected");
     // The verdict comes first, before anything is printed: the human text, the
-    // JSON and the exit code are three renderings of ONE answer. `--json` used
-    // to say `"ok": true` with exit 0 for a daemon that was down or frozen,
-    // while the same question without `--json` exited 11 or 6.
+    // JSON and the exit code are three renderings of ONE answer.
     let membership = crate::auth_keys::self_membership();
-    let code = status_identity_code(
-        status_exit_code(pid_alive.is_some(), responding),
-        crate::identity_flow::has_identity() || membership.is_some(),
-    );
+    let code = h.exit_code(crate::identity_flow::has_identity() || membership.is_some());
     // ...and a reader that closes the pipe early (`status | head -1`) must not
     // turn that answer into 0: the closed-pipe exit is this code (ui.rs).
     crate::ui::exit_code_on_closed_pipe(code);
@@ -281,7 +242,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         // `bound` is what the daemon actually serves, read from its own record
         // AND the live endpoint. The record alone is history: a matching PID
         // with L3 down was reported as serving by both outputs.
-        let bound = expose::bound_state(serving_pid(pid_alive, responding));
+        let bound = expose::bound_state(h.serving_pid());
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
         let runners = expose::reachers().iter().filter(|r| r.kind == expose::Kind::Runner).count();
@@ -314,6 +275,8 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // `ok` is the exit code's answer: true only when a daemon
                 // serves this config dir and answers. `error` names why not.
                 "ok": code == 0,
+                "health": h.state.as_str(),
+                "stall_reason": h.stall_reason,
                 "error": departed_error(status_error(code, pid, starting), crate::auth_keys::departed_at()),
                 "running": pid.is_some(),
                 "pid": pid,
@@ -393,7 +356,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             }));
         return match code {
             0 => Ok(()),
-            code => std::process::exit(code),
+            code => Err(crate::exit_codes::exit_with(code)),
         };
     }
     if !crate::identity_flow::has_identity() && membership.is_none() {
@@ -508,7 +471,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     }
     let exposed = expose::load();
     if !exposed.is_empty() {
-        let bound = expose::bound_state(serving_pid(pid_alive, responding));
+        let bound = expose::bound_state(h.serving_pid());
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
         let runners = expose::reachers().iter().filter(|r| r.kind == expose::Kind::Runner).count();
@@ -569,7 +532,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     }
     match code {
         0 => Ok(()),
-        code => std::process::exit(code),
+        code => Err(crate::exit_codes::exit_with(code)),
     }
 }
 
@@ -1265,7 +1228,7 @@ fn request_reply_missing(id: u64, verb: &str) -> anyhow::Error {
 /// ephemeral peer holds a certificate for one session and never receives
 /// `fleet_rv`, so it cannot take part in the fleet's standing presence.
 pub(crate) fn mesh_enrolment(
-    owner_key: &identity::UserKey,
+    owner_key: &ring::signature::Ed25519KeyPair,
     device_pub: [u8; 32],
     caps: &[String],
     expires: u64,
@@ -1274,7 +1237,7 @@ pub(crate) fn mesh_enrolment(
     filament_peerloop::recv::enrollment::build_enrolment(
         &crate::devices_store::store(),
         &filament_peerloop::recv::store::OverlayKey::new(
-            crate::platform::Paths::config_path("overlay.ed25519"),
+            crate::overlay::key_path(),
         ),
         &crate::display_name(),
         owner_key,
@@ -1330,40 +1293,37 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
     // For the startup-death message below: a `down` that ran after this
     // moment is the likely reason a fresh daemon died by a signal.
     let spawned_at = std::time::SystemTime::now();
-    let mut child = crate::platform::spawn_detached(&exe, &args, &log_path)?;
+    let (mut child, ready_pipe) = crate::platform::spawn_detached_with_ready(&exe, &args, &log_path)?;
     let pid = child.id();
-    // "ok daemon detached" used to mean only "a pidfile appeared", and `up`
-    // writes its pidfile before it has done anything, so a daemon that died a
-    // moment later (no network, a bad --dir) was reported as running and this
-    // exited 0. Wait, bounded, for the daemon to say it is SERVING (the ready
-    // marker it writes beside sd_notify READY=1, or its control socket), or to
-    // exit, whichever comes first.
-    let deadline = std::time::Instant::now() + DETACH_READY_WAIT;
-    let outcome = loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            break DetachOutcome::Exited(status.code());
+    // Wait on the inherited ready pipe (the daemon writes once it is serving,
+    // or closes on exit), bounded by DETACH_READY_WAIT.
+    let edge = match ready_pipe {
+        Some(mut reader) => {
+            tokio::task::spawn_blocking(move || reader.wait_until_ready(DETACH_READY_WAIT))
+                .await
+                .unwrap_or(crate::platform::ReadyEdge::Timeout)
         }
-        if crate::file_io::ready_marker_pid() == Some(pid)
-            || (crate::ctl::daemon_present().await && daemon_alive() == Some(pid))
-        {
-            break DetachOutcome::Ready;
-        }
-        if std::time::Instant::now() >= deadline {
-            break DetachOutcome::NotReadyYet;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        None => crate::platform::ReadyEdge::Timeout,
     };
-    // Re-check before claiming "serving": a `down` racing this start can stop
-    // the daemon after it signalled ready (the ready marker outlives it), and
-    // "detached and serving (pid N)" was then printed for a pid already gone.
+    let outcome = match edge {
+        crate::platform::ReadyEdge::Ready => DetachOutcome::Ready,
+        crate::platform::ReadyEdge::Closed => {
+            // Child exited (or closed the pipe) before signaling ready.
+            DetachOutcome::Exited(child.try_wait().ok().flatten().and_then(|s| s.code()))
+        }
+        crate::platform::ReadyEdge::Timeout => match child.try_wait() {
+            Ok(Some(status)) => DetachOutcome::Exited(status.code()),
+            _ => DetachOutcome::NotReadyYet,
+        },
+    };
+    // Re-check via daemon_health before claiming "serving": a `down` racing
+    // this start can stop the daemon right as it signals ready.
     let outcome = match outcome {
         DetachOutcome::Ready => match child.try_wait() {
             Ok(Some(status)) => DetachOutcome::Exited(status.code()),
-            // A `down` since the spawn vetoes "serving" even while the
-            // stopping daemon is still alive with its pidfile in place.
             _ if !may_claim_detached(
                 true,
-                daemon_alive() == Some(pid),
+                crate::daemon_health::check().await.pid == Some(pid),
                 crate::daemon_stop::stopped_by_down_since(spawned_at),
             ) =>
             {
@@ -1379,8 +1339,9 @@ pub(crate) async fn detach_up(daemon_argv: &[String]) -> Result<()> {
     // be serving (gate 21).
     let outcome = match outcome {
         DetachOutcome::Ready
-            if crate::daemon_health::signaling()
+            if crate::daemon_health::check()
                 .await
+                .signaling
                 .is_some_and(|s| s["state"].as_str() == Some("reconnecting")) =>
         {
             DetachOutcome::NotReadyYet

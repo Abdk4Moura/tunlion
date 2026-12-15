@@ -522,9 +522,9 @@ mod imp {
             std::fs::create_dir_all(&dir).unwrap();
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
-            let server = tokio::spawn(serve_at(path.clone(), tx, None));
-
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
+            ready_rx.await.expect("ctl listener ready");
             let p = path.clone();
             let client = tokio::spawn(async move { try_open_at(&p, "homebox", 22).await });
 
@@ -560,8 +560,9 @@ mod imp {
             std::fs::create_dir_all(&dir).unwrap();
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
-            let server = tokio::spawn(serve_at(path.clone(), tx, None));
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
+            ready_rx.await.expect("ctl listener ready");
 
             let p = path.clone();
             let client = tokio::spawn(async move { try_list_warm_at(&p).await });
@@ -594,8 +595,9 @@ mod imp {
             std::fs::create_dir_all(&dir).unwrap();
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
-            let server = tokio::spawn(serve_at(path.clone(), tx, None));
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
+            ready_rx.await.expect("ctl listener ready");
 
             let mut s = UnixStream::connect(&path).await.unwrap();
             s.write_all(b"{\"op\":\"exec-cap\"}\n").await.unwrap();
@@ -622,8 +624,9 @@ mod imp {
             std::fs::create_dir_all(&dir).unwrap();
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
-            let server = tokio::spawn(serve_at(path.clone(), tx, None));
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
+            ready_rx.await.expect("ctl listener ready");
 
             let mut s = UnixStream::connect(&path).await.unwrap();
             let line = json!({
@@ -664,8 +667,9 @@ mod imp {
             std::fs::create_dir_all(&dir).unwrap();
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
-            let server = tokio::spawn(serve_at(path.clone(), tx, None));
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
+            ready_rx.await.expect("ctl listener ready");
 
             let mut s = UnixStream::connect(&path).await.unwrap();
             let line = json!({ "op": "exec", "peer": "box", "argv": [] }).to_string() + "\n";
@@ -687,8 +691,9 @@ mod imp {
             std::fs::create_dir_all(&dir).unwrap();
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
-            let server = tokio::spawn(serve_at(path.clone(), tx, None));
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
+            ready_rx.await.expect("ctl listener ready");
             let p = path.clone();
             let client = tokio::spawn(async move { try_open_at(&p, "nope", 22).await });
             let req = rx.recv().await.unwrap();

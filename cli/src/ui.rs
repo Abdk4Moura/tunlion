@@ -888,7 +888,7 @@ pub fn exit_quietly_on_broken_pipe() {
             .or_else(|| info.payload().downcast_ref::<&str>().copied())
             .unwrap_or("");
         if is_broken_pipe_print(payload) {
-            std::process::exit(CLOSED_PIPE_EXIT.load(Ordering::Relaxed));
+            crate::exit_codes::terminate_process(CLOSED_PIPE_EXIT.load(Ordering::Relaxed));
         }
         previous(info);
     }));

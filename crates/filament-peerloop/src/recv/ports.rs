@@ -252,7 +252,14 @@ pub trait RecvIdentity: Send + Sync {
 /// duplicated here.
 #[async_trait]
 pub trait RecvStore: Send + Sync {
-    fn devices_path(&self) -> PathBuf;
+    /// The parsed device records (empty when absent or unreadable).
+    fn devices_records(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    /// The parsed device records, fail-closed on corrupt/unreadable files.
+    fn devices_snapshot(&self) -> anyhow::Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
     /// The store files a `ReadSnapshot` covers for a decision the daemon loop
     /// makes on a read done off the loop. A store without files has none.
     fn read_snapshot_paths(&self) -> Vec<PathBuf> {
@@ -512,8 +519,9 @@ pub trait RawMode: Send {}
 /// What cleanup achieved for the owned stdin reader. `Detached` is a real
 /// outcome, never a success: a future Core must not publish fully-stopped with
 /// a live reader thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StdinOutcome {
+    #[default]
     NotStarted,
     Joined,
     /// An adapter deliberately keeps a process-lifetime reader that the engine
@@ -521,12 +529,6 @@ pub enum StdinOutcome {
     /// remains external, never "joined".
     External(&'static str),
     Detached(&'static str),
-}
-
-impl Default for StdinOutcome {
-    fn default() -> Self {
-        Self::NotStarted
-    }
 }
 
 /// An owned stdin reader. `join` reports the structured outcome; an adapter
@@ -729,9 +731,6 @@ pub mod test_support {
     }
 
     impl RecvStore for NoStore {
-        fn devices_path(&self) -> PathBuf {
-            PathBuf::new()
-        }
         fn devices_touch(
             &self,
             _: &str,

@@ -11,7 +11,7 @@
 //! `prompt_line`) is private at the root and therefore already visible to this
 //! module. There are no cfg branches, no spawns and no awaits in these bodies.
 use crate::{
-    UiCapability, Zeroizing, cancelled, codeentry, daemon_alive, devices_path, display_name,
+    UiCapability, Zeroizing, cancelled, codeentry, daemon_alive, display_name,
     fmt_short_duration, format_approval_expiry, identity, invite_path_for, mint_capability,
     parse_mint_ttl, prompt_line, resolve_for_kind, ui, write_owner_only_file,
 };
@@ -27,10 +27,8 @@ use std::time::{Duration, Instant};
 fn report_invitation_uptake(ttl_abs: u64) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let joined: Vec<(String, Vec<String>)> = std::fs::read_to_string(devices_path())
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-            .unwrap_or_default()
+        let joined: Vec<(String, Vec<String>)> = crate::devices_store::store()
+            .devices_records()
             .into_iter()
             .filter(|d| d["principalExpires"].as_u64() == Some(ttl_abs))
             .filter_map(|d| {
@@ -280,16 +278,16 @@ pub(crate) async fn add_for_cmd(
     // Your own device is enrolled with owner proof when it joins. Say now,
     // before the code, when that proof is on another device.
     if kind == "device" && !caps.json {
-        if let Some(crate::own_device::OwnerKeyAt::Elsewhere(holders)) =
-            crate::own_device::owner_key_at(&crate::settings::config_dir())
+        if let filament_peerloop::owner_authority::OwnerAuthority::Elsewhere(holders) =
+            filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir())
         {
             ui::say(&crate::own_device::needs_owner_device_line(&holders));
         }
     }
-    let owner_key = crate::identity_flow::ensure_user_key(caps.json)?;
+    let owner_key = crate::identity_flow::ensure_owner_device_signer(caps.json)?;
     let minted = filament_peerloop::invitation::mint_armed(
         &crate::devices_store::store(),
-        owner_key.keypair(),
+        &owner_key,
         &request,
         identity::now_secs(),
     )?;
@@ -488,10 +486,8 @@ pub(crate) async fn add_for_cmd(
 /// this names who came in on it. A temporary runner keeps no record, so it is
 /// never listed here.
 pub(crate) fn joined_with(expires: u64) -> Vec<String> {
-    std::fs::read_to_string(devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-        .unwrap_or_default()
+    crate::devices_store::store()
+        .devices_records()
         .into_iter()
         .filter(|d| d["principalExpires"].as_u64() == Some(expires))
         .filter_map(|d| d["name"].as_str().map(str::to_string))
@@ -975,17 +971,17 @@ mod reuse_tests {
         let mut seed = [0u8; 32];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed).unwrap();
         let owner = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
-        Invitation::mint(
-            &owner,
-            seed,
-            vec!["transfer".to_string()],
-            1_800_000_000,
-            3600,
+        Invitation::mint(filament_cap::ephemeral::MintParams {
+            owner_uk: &owner,
+            enroll_private_key: seed,
+            caps: vec!["transfer".to_string()],
+            expires: 1_800_000_000,
+            max_offline: 3600,
             reuse,
-            true,
-            "owner".into(),
-            Vec::new(),
-        )
+            ephemeral: true,
+            owner_name: "owner".into(),
+            routes: Vec::new(),
+        })
         .unwrap()
     }
 
@@ -1012,7 +1008,7 @@ mod reuse_tests {
         ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d.join("used-invitations.json")
+        d.join(crate::invite_burn::USED_INVITATIONS_FILE)
     }
 
     #[test]
@@ -1171,7 +1167,7 @@ mod reuse_tests {
     #[test]
     fn cancelling_a_runner_prompt_returns_before_a_mint() {
         // These are the three exits the runner prompts can take; all happen
-        // before `ensure_user_key` and `Invitation::mint`, so a cancel leaves
+        // before `ensure_owner_device_signer` and `Invitation::mint`, so a cancel leaves
         // no token and no file. The destination below is proof the path was
         // never opened by any of them.
         let p = scratch("cancel");

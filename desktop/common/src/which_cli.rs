@@ -525,7 +525,7 @@ mod tests {
             supervised: None,
             version: "99.0.0".into(),
         };
-        let st = DaemonStatus { running: true, responding: true, pid: Some(pid), info: Some(info(pid)) };
+        let st = DaemonStatus { running: true, responding: true, pid: Some(pid), health: Some("serving".into()), info: Some(info(pid)) };
         let mut r = Resolver::new();
         let (c, why) = r.update(Some(&st));
         assert_eq!(c.cli, None, "{why:?}");

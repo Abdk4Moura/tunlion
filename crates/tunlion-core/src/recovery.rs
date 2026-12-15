@@ -9,7 +9,7 @@
 //! here. A refusal is a sentence that says what happened and that nothing was
 //! restored; it never repeats a word.
 
-use filament_id::{check_recovery_phrase, normalize_recovery_input, PhraseProblem, UserKey};
+use filament_id::{check_recovery_phrase, normalize_recovery_input, PhraseProblem};
 use filament_peerloop::recv::store::{DeviceStore, OverlayKey};
 
 use crate::host::CoreSettings;
@@ -110,47 +110,14 @@ impl Core {
         if let Err(p) = check_recovery_phrase(&normalized) {
             return Err(CoreError::Usage(problem_message(p.into())));
         }
-        let store = DeviceStore::open(&self.dir);
-        if UserKey::load(&store.keystore())
-            .map_err(|e| CoreError::Identity(format!("{e:#}")))?
-            .is_some()
-        {
-            return Err(CoreError::AlreadyExists);
-        }
-        let restored = UserKey::public_key_for_phrase(&normalized)
-            .map_err(|e| CoreError::Identity(format!("{e:#}")))?;
-        if store.local_cert_owner().is_some_and(|owner| owner != restored) {
-            return Err(CoreError::Refused(OTHER_OWNER.into()));
-        }
         let device_name = CoreSettings::load(&self.dir)
             .ok()
             .and_then(|s| s.get("name"))
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| "device".to_string());
-        let device_pub = OverlayKey::new(self.dir.join("overlay.ed25519"))
-            .public_key_bytes()
-            .map_err(|e| CoreError::Identity(format!("{e:#}")))?;
-        let user = store
-            .restore_identity(&normalized, &device_name, device_pub)
-            .map_err(|e| {
-                // The lock-held re-check lost a race with another writer.
-                if UserKey::load(&store.keystore()).ok().flatten().is_some() {
-                    CoreError::Identity(ALREADY_HERE.into())
-                } else {
-                    CoreError::Identity(format!("{e:#}"))
-                }
-            })?;
-        // From here the identity is written. If a crashed first-owner
-        // commit left THIS phrase's Genesis in the store, completing its
-        // missing Mesh/Enrol is recovery of that explicit creation, not
-        // a new root: no matching Genesis, nothing is completed and the
-        // phone stays rootless for adoption.
-        crate::owner_key::complete_rooted_store(&self.dir, &device_pub, &normalized).map_err(|e| {
-            CoreError::Identity(format!(
-                "the identity was restored, but completing its rooted store failed: {e}"
-            ))
-        })?;
-        Ok(RestoreReceipt { fingerprint: user.fingerprint(), device_name })
+        let root = crate::owner_key::recover_registry_with_phrase(&self.dir, &normalized)?;
+        let fingerprint = hex::encode(&root[..4]);
+        Ok(RestoreReceipt { fingerprint, device_name })
     }
 }
 
@@ -160,7 +127,14 @@ mod tests {
 
     const WORDS: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-    const OWNER: &str = "2562276a8902accb0bff0b4f09bc8014bf10639be6734fb4c2ceda9594964205";
+
+    fn expected_root_fp() -> String {
+        let pk = tunlion_owner_proof::phrase::RecoveryPhrase::parse(WORDS)
+            .unwrap()
+            .signing_key()
+            .public_key();
+        hex::encode(&tunlion_objects::owner_fingerprint(&pk)[..4])
+    }
 
     fn core() -> (tempfile::TempDir, Core) {
         let dir = tempfile::tempdir().unwrap();
@@ -174,16 +148,23 @@ mod tests {
         let typed = "Abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about ";
         assert_eq!(core.check_recovery_phrase(typed), RecoveryPhraseCheck { problem: None, message: None });
         let receipt = core.restore_identity(typed).unwrap();
-        assert_eq!(receipt.fingerprint, OWNER[..8]);
-        assert_eq!(core.fingerprint().unwrap().as_deref(), Some(&OWNER[..8]));
+        let expected_fp = expected_root_fp();
+        assert_eq!(receipt.fingerprint, expected_fp);
+        assert_eq!(core.fingerprint().unwrap().as_deref(), Some(expected_fp.as_str()));
         let store = DeviceStore::open(core.config_dir());
-        let owner = store.local_cert_owner().expect("this device is certified");
-        assert_eq!(hex::encode(owner), OWNER);
-        let me = OverlayKey::new(core.config_dir().join("overlay.ed25519")).public_key_bytes().unwrap();
-        let raw = std::fs::read_to_string(store.local_device_cert_path()).unwrap();
-        let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let cert = filament_id::DeviceCert::from_json(&record["cert"]).unwrap();
+        let overlay = OverlayKey::in_dir(core.config_dir());
+        let me = overlay.public_key_bytes().unwrap();
+        let owner_kp = filament_peerloop::owner_authority::load_owner_device_signer(core.config_dir())
+            .expect("owner device signer restored");
+        let owner_pub: [u8; 32] = ring::signature::KeyPair::public_key(&owner_kp)
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let cert = filament_peerloop::recv::identity::local_device_cert(&store, &overlay, "device")
+            .expect("this device is certified");
         assert_eq!(cert.device_pub, me);
+        assert_eq!(cert.user_pub, owner_pub);
+        assert!(!cert.is_self_cert());
         assert!(cert.verify(filament_id::now_secs()).is_ok());
     }
 
@@ -191,7 +172,7 @@ mod tests {
     fn the_sheet_qr_restores_the_same_owner() {
         for scanned in [WORDS.to_string(), format!("{}{WORDS}", filament_id::RECOVERY_QR_PREFIX)] {
             let (_dir, core) = core();
-            assert_eq!(core.restore_identity(&scanned).unwrap().fingerprint, OWNER[..8]);
+            assert_eq!(core.restore_identity(&scanned).unwrap().fingerprint, expected_root_fp());
         }
     }
 
@@ -210,7 +191,7 @@ mod tests {
             assert!(message.ends_with("Nothing was restored."), "{message}");
             assert!(!message.contains("abandon") && !message.contains('\u{2014}'), "{message}");
             assert_eq!(core.restore_identity(&words), Err(CoreError::Usage(message)));
-            assert!(!core.config_dir().join("identity.ed25519").exists());
+            assert!(!core.config_dir().join("access").exists());
             assert!(!DeviceStore::open(core.config_dir()).local_device_cert_path().exists());
         }
     }
@@ -229,12 +210,12 @@ mod tests {
     fn another_owners_device_is_not_taken_over() {
         let (_dir, core) = core();
         let store = DeviceStore::open(core.config_dir());
-        let other = UserKey::from_seed(&[7u8; 32]).unwrap();
-        let cert = filament_id::DeviceCert::certify(&other, [9u8; 32], filament_id::now_secs(), 3600).unwrap();
+        let other = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let cert = filament_id::DeviceCert::certify_with(&other, [9u8; 32], filament_id::now_secs(), 3600).unwrap();
         store
             .write_local_device_cert_record(&serde_json::json!({ "name": "phone", "cert": cert.to_json() }))
             .unwrap();
         assert_eq!(core.restore_identity(WORDS), Err(CoreError::Refused(OTHER_OWNER.into())));
-        assert!(!core.config_dir().join("identity.ed25519").exists());
+        assert!(!core.config_dir().join("access").exists());
     }
 }

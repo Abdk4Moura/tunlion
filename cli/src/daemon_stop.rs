@@ -442,10 +442,7 @@ pub(crate) fn report_holder(h: Holder, lock_path: &Path) -> Result<()> {
             Ok(())
         }
         Holder::Starting(pid) => {
-            crate::ui::say(&format!(
-                "  {} daemon already running (pid {pid}, still starting); nothing to do",
-                crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
-            ));
+            crate::render::daemon_holder_starting(pid);
             Ok(())
         }
         Holder::Stopped(pid) => bail!(

@@ -267,7 +267,7 @@ impl Core {
             .ok_or_else(|| CoreError::Usage(format!("'{device}' has no device key to grant to")))?;
         let verb = filament_peerloop::access_gate::verb_of_request(capability)
             .ok_or_else(|| CoreError::Usage(format!("'{capability}' cannot be granted")))?;
-        let overlay = filament_peerloop::recv::store::OverlayKey::new(self.dir.join("overlay.ed25519"));
+        let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(&self.dir);
         let self_key = overlay.public_key_bytes().map_err(|e| CoreError::Config(e.to_string()))?;
         let keypair = overlay.keypair().map_err(|e| CoreError::Config(e.to_string()))?;
         let sign = |m: &[u8]| -> Result<[u8; 64], String> {
@@ -311,8 +311,8 @@ impl Core {
 }
 
 fn key_block_named(store: &DeviceStore, name: &str) -> Result<bool, CoreError> {
-    Ok(store
-        .key_revocation_entries()
+    Ok(filament_peerloop::recv::store::RevocationStore::open(store.root())
+        .entries()
         .map_err(crate::store_err)?
         .iter()
         .any(|entry| {
@@ -331,22 +331,20 @@ fn key_block_named(store: &DeviceStore, name: &str) -> Result<bool, CoreError> {
 mod tests {
     use super::*;
     use crate::{AccessState, EnrollmentKind};
-    use filament_id::UserKey;
     use serde_json::{json, Value};
     use std::path::Path;
 
-    fn enrolled(root: &Path) -> (Core, UserKey) {
+    fn enrolled(root: &Path) -> (Core, ring::signature::Ed25519KeyPair) {
         let core = Core::open(root).unwrap();
-        let store = DeviceStore::open(root);
-        store.ensure_identity_on_mutation().unwrap();
-        let owner = UserKey::load(&store.keystore()).unwrap().unwrap();
+        crate::owner_key::bootstrap_registry(root).unwrap();
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(root).unwrap();
         (core, owner)
     }
 
     fn write_record(root: &Path, record: Value) {
         let store = DeviceStore::open(root);
         std::fs::write(
-            store.devices_path(),
+            store.root().join(filament_peerloop::recv::store::DEVICES_FILE),
             serde_json::to_string(&json!([record])).unwrap(),
         )
         .unwrap();
@@ -354,7 +352,7 @@ mod tests {
 
     fn read_records(root: &Path) -> Vec<Value> {
         serde_json::from_str(
-            &std::fs::read_to_string(DeviceStore::open(root).devices_path()).unwrap(),
+            &std::fs::read_to_string(root.join(filament_peerloop::recv::store::DEVICES_FILE)).unwrap(),
         )
         .unwrap()
     }
@@ -365,7 +363,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (core, owner) = enrolled(root.path());
         let now = now_secs();
-        let cert = DeviceCert::certify(&owner, [0x11; 32], now, 10_000).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [0x11; 32], now, 10_000).unwrap();
         write_record(
             root.path(),
             json!({"name":"beta", "secret":"s".repeat(64), "deviceCert": cert.to_json()}),
@@ -380,7 +378,7 @@ mod tests {
         assert_eq!(receipt.sessions, SessionsSummary::EndsOnRecheck);
         assert!(read_records(root.path()).is_empty());
         let keys: Value = serde_json::from_str(
-            &std::fs::read_to_string(root.path().join("revoked-keys.json")).unwrap(),
+            &std::fs::read_to_string(root.path().join(filament_peerloop::recv::store::KEY_REVOCATIONS_FILE)).unwrap(),
         )
         .unwrap();
         assert_eq!(keys.as_array().unwrap().len(), 1);
@@ -391,7 +389,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (core, owner) = enrolled(root.path());
         let now = now_secs();
-        let cert = DeviceCert::certify(&owner, [0x12; 32], now, 10_000).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [0x12; 32], now, 10_000).unwrap();
         write_record(
             root.path(),
             json!({"name":"beta", "secret":"s".repeat(64), "deviceCert": cert.to_json()}),
@@ -404,7 +402,7 @@ mod tests {
         let records = read_records(root.path());
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["certRevoked"], json!(true));
-        assert!(!root.path().join("revoked-keys.json").exists());
+        assert!(!root.path().join(filament_peerloop::recv::store::KEY_REVOCATIONS_FILE).exists());
     }
 
     #[test]
@@ -412,7 +410,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (core, owner) = enrolled(root.path());
         let now = now_secs();
-        let cert = DeviceCert::certify(&owner, [0x13; 32], now, 10_000).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [0x13; 32], now, 10_000).unwrap();
         write_record(
             root.path(),
             json!({"name":"beta", "secret":"s".repeat(64), "deviceCert": cert.to_json()}),
@@ -430,7 +428,7 @@ mod tests {
         assert!(receipt.local_only);
         assert!(read_records(root.path()).is_empty());
         let keys: Value = serde_json::from_str(
-            &std::fs::read_to_string(root.path().join("revoked-keys.json")).unwrap(),
+            &std::fs::read_to_string(root.path().join(filament_peerloop::recv::store::KEY_REVOCATIONS_FILE)).unwrap(),
         )
         .unwrap();
         assert!(keys.as_array().unwrap().is_empty());
@@ -452,7 +450,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (core, owner) = enrolled(root.path());
         let now = now_secs();
-        let cert = DeviceCert::certify(&owner, [0x23; 32], now, 10_000).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [0x23; 32], now, 10_000).unwrap();
         write_record(
             root.path(),
             json!({
@@ -477,7 +475,7 @@ mod tests {
         assert_eq!(not_held.outcome, CapabilityOutcome::NotHeld);
         // The rejected edits wrote nothing.
         assert!(read_records(root.path())[0].get("caps").is_none());
-        assert!(!root.path().join("caps.json").exists());
+        assert!(!root.path().join(filament_peerloop::access_store::LEGACY_CAPS_FILE).exists());
 
         let policy = core.device_policy("guest").unwrap();
         assert_eq!(policy.enrollment.kind, EnrollmentKind::Delegated);

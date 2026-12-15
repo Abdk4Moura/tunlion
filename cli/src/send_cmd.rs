@@ -33,7 +33,6 @@ use crate::interactive_allowed;
 use crate::interactive_requested;
 use crate::is_self_uid;
 use crate::link_nonce;
-use crate::load_owner_key;
 use crate::maybe_hint_local_wedge;
 use crate::mk_uid;
 use crate::next_ev;
@@ -313,7 +312,8 @@ pub(crate) async fn send_cmd(
                 .map(|name| {
                     let relation = device_cert_for(name)
                         .and_then(|cert| {
-                            load_owner_key().map(|owner| cert.user_pub == owner.public_key_bytes())
+                            filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
+                                .map(|owner| cert.user_pub == owner)
                         })
                         .map(|mine| if mine { "MY DEVICE" } else { "EXTERNAL" })
                         .unwrap_or("PAIRED");
@@ -860,7 +860,7 @@ pub(crate) async fn send_cmd(
     // out the presence window and say "offline ... Is `tunlion up` running
     // there?", sending the user to check a machine this one has cut off.
     if let Some((n, _)) = &known_target {
-        if let Some(why) = revoked_send_refusal(n, &devices_records()) {
+        if let Some(why) = revoked_send_refusal(n, &crate::devices_store::store().devices_records()) {
             return Err(exit_codes::err(ExitKind::Denied, why));
         }
     }
@@ -1268,7 +1268,7 @@ pub(crate) async fn send_cmd(
                 ui::debug(&format!(
                     "send: the local daemon's warm link ended ({why}); asking it for the repaired one"
                 ));
-                conn.drop_link(&wp);
+                conn.retire_link(&wp, filament_peerloop::conn::DropReason::VerdictDown);
                 if conn.is_active(&wp) {
                     conn.active = None;
                 }
@@ -1380,29 +1380,38 @@ pub(crate) async fn send_cmd(
         // that comes back restarts the clock only once it stays up
         // (LINK_UP_CONFIRM), and a receiver that keepalives but has been silent
         // for the whole window counts as down.
+        conn.observe_heartbeats();
         let down_window = crate::send_liveness::link_down_window(
             conn.rejoin.rejoin_window,
             conn.rejoin.waiting_rejoin.is_some(),
             conn.rejoin.away.as_ref().is_some_and(|(_, until)| *until > Instant::now()),
         );
-        let (transport_down, silent) = match conn.active.as_ref().and_then(|p| conn.transport_of(p)) {
-            Some(t) => {
-                let heard = t.heard_ms();
-                (
-                    !t.is_alive()
-                        || t.is_dead()
-                        || heard == Some(u64::MAX)
-                        || heard.is_some_and(|ms| ms > conn.rejoin.rejoin_window.as_millis() as u64),
-                    match (t.keepalive_silence_ms(), heard) {
-                        (Some(ms), _) => Some(Duration::from_millis(ms)),
-                        // Tracks nothing itself: what this loop heard on it.
-                        (None, None) => Some(link_heard.silence(
-                            crate::send_liveness::link_identity(&t),
-                            Instant::now(),
-                        )),
-                        (None, Some(_)) => None,
-                    },
-                )
+        let (transport_down, silent) = match conn.active.as_deref() {
+            Some(p) => {
+                let up = matches!(
+                    conn.link_liveness(p),
+                    filament_peerloop::link_manager::liveness::Liveness::Up { .. }
+                );
+                match conn.transport_of(p) {
+                    Some(t) => {
+                        let heard = t.heard_ms();
+                        (
+                            !up
+                                || heard == Some(u64::MAX)
+                                || heard.is_some_and(|ms| ms > conn.rejoin.rejoin_window.as_millis() as u64),
+                            match (t.keepalive_silence_ms(), heard) {
+                                (Some(ms), _) => Some(Duration::from_millis(ms)),
+                                // Tracks nothing itself: what this loop heard on it.
+                                (None, None) => Some(link_heard.silence(
+                                    crate::send_liveness::link_identity(&t),
+                                    Instant::now(),
+                                )),
+                                (None, Some(_)) => None,
+                            },
+                        )
+                    }
+                    None => (!up, None),
+                }
             }
             None => (established, None),
         };
@@ -1697,7 +1706,7 @@ pub(crate) async fn send_cmd(
                 if conn.is_active(&p) {
                     conn.active = None;
                 }
-                conn.drop_link(&p);
+                conn.retire_link(&p, filament_peerloop::conn::DropReason::Refused);
                 established = false;
             }
         }
@@ -2001,7 +2010,7 @@ pub(crate) async fn send_cmd(
                             .collect();
                         for pid in stale {
                             channel_digest_absent.remove(&pid);
-                            conn.drop_link(&pid);
+                            conn.retire_link(&pid, filament_peerloop::conn::DropReason::PeerGone);
                         }
                         for p in &roster.channel_peers {
                             if p["channel"].as_str() != Some(channel.as_str())
@@ -2157,11 +2166,10 @@ pub(crate) async fn send_cmd(
                         }
                         // Liveness-aware: skip only if a healthy link already exists.
                         // If the link is dead or absent, re-establish (reconnect-after-loss).
-                        let link_alive = conn
-                            .link(&pid)
-                            .and_then(|l| l.transport.as_ref())
-                            .map(|t| !t.is_dead())
-                            .unwrap_or(false);
+                        let link_alive = matches!(
+                            conn.link_liveness(&pid),
+                            filament_peerloop::link_manager::liveness::Liveness::Up { .. }
+                        );
                         if link_alive {
                             if !saw_known_peer.contains(n) {
                                 saw_known_peer.insert(n.clone());
@@ -2496,7 +2504,7 @@ pub(crate) async fn send_cmd(
                     if conn.is_active(&pid) {
                         conn.active = None;
                     }
-                    conn.drop_link(&pid);
+                    conn.retire_link(&pid, filament_peerloop::conn::DropReason::Refused);
                     continue;
                 }
                 conn.mark_ready(&pid, &t, false);
@@ -2520,10 +2528,12 @@ pub(crate) async fn send_cmd(
                 // can rebuild (a LAN pid is not on the server), until the down
                 // clock ended the send with its receiver online and linked
                 // (chaos corpus send-lan-link-lost-during-server-outage, 12/12).
-                let active_lost = conn
-                    .active
-                    .as_ref()
-                    .is_none_or(|a| !conn.transport_of(a).is_some_and(|t| t.is_alive() && !t.is_dead()));
+                let active_lost = conn.active.as_ref().is_none_or(|a| {
+                    !matches!(
+                        conn.link_liveness(a),
+                        filament_peerloop::link_manager::liveness::Liveness::Up { .. }
+                    )
+                });
                 if !conn.is_active(&pid) && (!established || warm_fell_back || active_lost) && !use_code && !fleet_target {
                     // A pair-proof link matches on `expected_secret`; a LAN link
                     // matches on its exact authenticated DEVICE reservation while
@@ -2580,7 +2590,7 @@ pub(crate) async fn send_cmd(
                                 "send: {pid} connected as the target; releasing the slot held by {old}, {}",
                                 if established { "whose link is gone" } else { "which never did" }
                             ));
-                            conn.drop_link(&old);
+                            conn.retire_link(&old, filament_peerloop::conn::DropReason::ReplacementProven);
                         }
                         conn.active = Some(pid.clone());
                         warm_fell_back = false;
@@ -2742,7 +2752,7 @@ pub(crate) async fn send_cmd(
                             // before this write is lost, not the send's end.
                             if let Err(e) = t.send_control(&proof).await {
                                 ui::debug(&format!("send: proving identity on {pid} failed ({e}); the link is lost"));
-                                conn.drop_link(&pid);
+                                conn.retire_link(&pid, filament_peerloop::conn::DropReason::VerdictDown);
                                 if conn.is_active(&pid) {
                                     conn.active = None;
                                 }
@@ -2863,7 +2873,7 @@ pub(crate) async fn send_cmd(
                             // The warm link's death is handled at the top of the
                             // loop (repaired link, then our own); any other link
                             // goes the way a dead link does.
-                            conn.drop_link(&pid);
+                            conn.retire_link(&pid, filament_peerloop::conn::DropReason::VerdictDown);
                             if conn.is_active(&pid) {
                                 conn.active = None;
                             }
@@ -2945,7 +2955,7 @@ pub(crate) async fn send_cmd(
                             if conn.is_active(&pid) {
                                 conn.active = None;
                             }
-                            conn.drop_link(&pid);
+                            conn.retire_link(&pid, filament_peerloop::conn::DropReason::Refused);
                             established = false;
                             continue;
                         }
@@ -3151,7 +3161,7 @@ pub(crate) async fn send_cmd(
                             ui::debug(&format!(
                                 "send: {pid} proved it is the target; releasing the slot held by {old}"
                             ));
-                            conn.drop_link(&old);
+                            conn.retire_link(&old, filament_peerloop::conn::DropReason::ReplacementProven);
                         }
                         conn.active = Some(pid.clone());
                         warm_fell_back = false;
@@ -3593,6 +3603,27 @@ pub(crate) async fn send_cmd(
                             }
                         }
                     }));
+                }
+                // The receiver has no stream for this sid (the link switched
+                // under the transfer): surface it at once into the stall
+                // ladder's resume instead of streaming into the void until
+                // the idle watchdog notices.
+                Some("l2-close") => {
+                    let sid = v["sid"].as_u64().unwrap_or(0) as u32;
+                    let hit = {
+                        let out = outgoing.lock().await;
+                        out.iter().any(|o| o.sid == sid && o.accepted_once && !o.done)
+                    };
+                    if hit {
+                        ui::critical(&ui::paint(
+                            ui::Tone::Warn,
+                            &format!(
+                                "  receiver has no stream {sid} (link switched under the transfer); resuming from its offset"
+                            ),
+                        ));
+                        warm_stall_since =
+                            Some(Instant::now() - (WARM_STALL_GRACE + Duration::from_secs(1)));
+                    }
                 }
                 Some("file-decline") => {
                     let holds = !use_code || conn.holds_code_authority(&pid).await;
@@ -4386,14 +4417,6 @@ async fn bounded_flush(t: &Arc<dyn Transport>, warm: bool) -> Result<()> {
 
 /// Event wait while a code ceremony is in flight (see the send loop).
 const CEREMONY_TICK: Duration = Duration::from_millis(100);
-
-/// The raw device records (empty when there is no store). Read only.
-fn devices_records() -> Vec<serde_json::Value> {
-    std::fs::read_to_string(crate::devices_store::devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
-        .unwrap_or_default()
-}
 
 /// The connect span of one `send` to a known device. A send that returns
 /// before its channel opened (offline, timed out, refused) records `fail`

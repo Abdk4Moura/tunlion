@@ -5,7 +5,7 @@
 //! config/self key and forwards; there is no second accept rule.
 
 use anyhow::Result;
-use filament_id::{RosterDevice, UserKey};
+use filament_id::RosterDevice;
 use serde_json::Value;
 
 pub(crate) use filament_peerloop::recv::roster::{RosterStaleness, roster_is_newer};
@@ -38,7 +38,7 @@ pub fn owner_snapshot(owner_pub: &[u8; 32]) -> Vec<RosterDevice> {
     )
 }
 
-pub fn mint_roster(owner: &UserKey, now: u64) -> Result<(Value, bool)> {
+pub fn mint_roster(owner: &ring::signature::Ed25519KeyPair, now: u64) -> Result<(Value, bool)> {
     filament_peerloop::recv::roster::mint_roster(
         &store(),
         owner,

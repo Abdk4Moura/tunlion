@@ -338,10 +338,7 @@ impl RecvLoop<'_> {
                 // and adopts; a phone holding some other owner's key (for
                 // example a random implicit-identity key) does not, even
                 // when a later join wrote it a certificate from this owner.
-                let loaded_pub = filament_id::UserKey::load(&devices.keystore())
-                    .ok()
-                    .flatten()
-                    .map(|k| k.public_key_bytes());
+                let loaded_pub = crate::owner_authority::owner_pub(devices.root());
                 let owner_here = match (loaded_pub, inviter) {
                     (Some(p), Some(inv)) => p != inv.fleet_user,
                     (Some(_), None) => true,

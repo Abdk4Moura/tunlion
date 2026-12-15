@@ -212,14 +212,14 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
 fn reaches_peer(l: &LinkObs<'_>, peer: &str) -> bool {
     (l.identity_known && l.verified_name.is_some_and(|n| n.eq_ignore_ascii_case(peer)))
         || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer))
-        || l.device_key.is_some_and(|k| crate::petname::key_name_matches(peer, &k))
+        || l.device_key.is_some_and(|k| crate::device_ref::DeviceRef::matches_key(peer, &k))
 }
 
 /// Does the key name `peer` reach links of more than one device among
 /// `links`: two authenticated keys, or a key on one link and a proved name
 /// (equal to that key name) on a link that names another key or none? Pure.
 pub fn key_name_ambiguous(peer: &str, links: &[LinkObs<'_>]) -> bool {
-    if !crate::petname::is_key_name(peer) {
+    if !crate::device_ref::DeviceRef::is_key_name(peer) {
         return false;
     }
     let mut ids = links.iter().filter(|l| reaches_peer(l, peer)).map(|l| l.device_key);
@@ -395,49 +395,9 @@ pub fn warm_decide(
 // UPGRADE: has a direct standby earned the cutover from relay?
 // ============================================================================
 
-/// What to do with a connected direct standby on this verify tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VerifyAction {
-    /// First look at this standby: start the verify window now.
-    StartWindow,
-    /// The heartbeat failed or the path went idle past the guard: discard the
-    /// standby, stay on relay, back off (the no-flap guard).
-    Discard,
-    /// Still inside the window and holding: keep watching.
-    Wait,
-    /// Moved data continuously for the whole window: cut over to direct.
-    Upgrade,
-}
-
-/// Judge a direct standby. Pure.
-///
-///   elapsed_ms     time since the verify window started; None = not started
-///   beat_ok        this tick's bounded heartbeat over the standby succeeded
-///   idle_ms        the standby's idle time right now
-///   verify_idle_ms the idle guard: at or past it the standby has regressed
-///   verify_ms      how long it must hold before the cutover
-///
-/// The window starts on the first look whatever that look saw; every later look
-/// discards on a failed beat or an idle path before it can upgrade.
-pub fn decide_upgrade_verify(
-    elapsed_ms: Option<u64>,
-    beat_ok: bool,
-    idle_ms: u64,
-    verify_idle_ms: u64,
-    verify_ms: u64,
-) -> VerifyAction {
-    let Some(elapsed) = elapsed_ms else {
-        return VerifyAction::StartWindow;
-    };
-    if !beat_ok || idle_ms >= verify_idle_ms {
-        return VerifyAction::Discard;
-    }
-    if elapsed >= verify_ms {
-        VerifyAction::Upgrade
-    } else {
-        VerifyAction::Wait
-    }
-}
+/// The verify decision lives in filament-proto (`link_verify`) so the
+/// tunlion-simulator replays the production rule; re-exported for callers.
+pub use filament_proto::link_verify::{decide_upgrade_verify, VerifyAction, MIN_VERIFY_BEATS};
 
 // ============================================================================
 // DIRECT FLAP MEMORY: which transport a device's next link is chosen on.
@@ -651,7 +611,7 @@ mod tests {
         let mut a = [0u8; 32];
         a[0] = 0xab;
         let full = hex::encode(a);
-        let kn = crate::petname::key_name(&a);
+        let kn = crate::device_ref::DeviceRef::for_key(&a, None).key_name;
         let link = keyed("runner", a);
         for name in [kn.as_str(), full.as_str(), &full[..32], &kn.to_ascii_uppercase()] {
             assert_eq!(
@@ -680,8 +640,8 @@ mod tests {
         let mut b = [0u8; 32];
         a[31] = 1;
         b[31] = 2;
-        let kn = crate::petname::key_name(&a);
-        assert_eq!(kn, crate::petname::key_name(&b));
+        let kn = crate::device_ref::DeviceRef::for_key(&a, None).key_name;
+        assert_eq!(kn, crate::device_ref::DeviceRef::for_key(&b, None).key_name);
         let links = [keyed("a", a), keyed("b", b)];
         assert_eq!(place(Work::Interactive, &kn, &links), Placement::Establish);
         // The full key picks exactly one.
@@ -1186,17 +1146,207 @@ mod tests {
         assert_eq!(warm_decide("mac", Some("ch"), &[], &[], 0), WarmDecision::Absent);
     }
 
+    /// Every production `drop_link` call names its `DropReason` on the
+    /// same line, and every reason in the closed set is used: a new
+    /// teardown path cannot appear without saying why it may drop.
+    #[test]
+    fn every_drop_link_names_its_reason() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        fn production_text(text: &str) -> &str {
+            // Cut at the LAST cfg(test) module: earlier ones may be submodule
+            // declarations with production code below them.
+            let mut cut = text.len();
+            let mut from = 0;
+            while let Some(rel) = text[from..].find("#[cfg(") {
+                let at = from + rel;
+                if let Some(end) = text[at..].find(")]") {
+                    let gate = &text[at..at + end];
+                    let rest = text[at + end + 2..].trim_start();
+                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
+                        cut = at;
+                    }
+                }
+                from = at + 1;
+            }
+            &text[..cut]
+        }
+        let root = std::path::PathBuf::from("src");
+        assert!(root.join("conn.rs").is_file(), "run from the crate directory (cargo test does)");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        let mut sites = 0usize;
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for path in &files {
+            let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else { continue };
+            for raw in production_text(&text).lines() {
+                let line = raw.trim();
+                if line.starts_with("//") || !(line.contains(".drop_link(") || line.contains(".retire_link(")) {
+                    continue;
+                }
+                if line.contains("fn drop_link(") || line.contains("fn retire_link(") {
+                    continue;
+                }
+                if line.contains("self.drop_link(pid, reason)") {
+                    continue; // retire_link's forwarding definition
+                }
+                sites += 1;
+                assert!(
+                    line.contains("DropReason::"),
+                    "{}: drop_link without a DropReason: {line}",
+                    path.display()
+                );
+                if let Some(at) = line.find("DropReason::") {
+                    let name: String = line[at + "DropReason::".len()..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    used.insert(name);
+                }
+            }
+        }
+        assert!(sites > 0, "the scan found no drop_link sites (vacuous)");
+        for variant in [
+            "Refused",
+            "OwnerCut",
+            "VerdictDown",
+            "ReplacementProven",
+            "Replaced",
+            "StuckLadder",
+            "WedgedLink",
+            "StallTeardown",
+            "PeerGone",
+            "TestRepro",
+        ] {
+            assert!(used.contains(variant), "DropReason::{variant} is in the set but no caller uses it");
+        }
+    }
+
+
+    /// Lifecycle ownership guard: `drop_link` (the gate + unlink) may be
+    /// called only from the link state machine's own modules. Every other
+    /// caller goes through `retire_link`, the manager entry that applies the
+    /// same gate, so no rule outside the verdict owner can tear a link down
+    /// (or cancel its build through unlink) on its own judgement. Scans the
+    /// CLI crate too: its call sites are outside this crate's old walk.
+    /// `TestRepro` exists only in test builds: the variant is cfg-gated and
+    /// its only production reference sits in the test-hooks repro block.
+    #[test]
+    fn drop_link_stays_inside_the_link_manager() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        fn production_text(text: &str) -> &str {
+            let mut cut = text.len();
+            let mut from = 0;
+            while let Some(rel) = text[from..].find("#[cfg(") {
+                let at = from + rel;
+                if let Some(end) = text[at..].find(")]") {
+                    let gate = &text[at..at + end];
+                    let rest = text[at + end + 2..].trim_start();
+                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
+                        cut = at;
+                    }
+                }
+                from = at + 1;
+            }
+            &text[..cut]
+        }
+        fn is_test_file(path: &std::path::Path) -> bool {
+            let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests")
+        }
+        fn inside_manager(path: &std::path::Path) -> bool {
+            let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            if parts.ends_with(&["src".to_string(), "conn.rs".to_string()]) {
+                return true;
+            }
+            if parts.ends_with(&["heartbeat.rs".to_string()])
+                && parts.windows(2).any(|w| w == ["conn", "heartbeat.rs"])
+            {
+                return true;
+            }
+            parts.iter().any(|c| c == "link_manager" || c == "link_manager.rs")
+        }
+        let mut files = Vec::new();
+        walk(&std::path::PathBuf::from("src"), &mut files);
+        walk(&std::path::PathBuf::from("../../cli/src"), &mut files);
+        assert!(files.len() > 50, "the scan found too few files (vacuous): {}", files.len());
+        let mut offenders: Vec<String> = Vec::new();
+        let mut test_repro_refs: Vec<String> = Vec::new();
+        for path in &files {
+            if is_test_file(path) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else { continue };
+            for raw in production_text(&text).lines() {
+                let line = raw.trim();
+                if line.starts_with("//") {
+                    continue;
+                }
+                if line.contains(".drop_link(")
+                    && !line.contains("fn drop_link(")
+                    && !inside_manager(path)
+                {
+                    offenders.push(format!("{}: {line}", path.display()));
+                }
+                if line.contains("DropReason::TestRepro") {
+                    test_repro_refs.push(format!("{}: {line}", path.display()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "drop_link called outside the link manager (use retire_link):\n{}",
+            offenders.join("\n")
+        );
+        let conn_text = std::fs::read_to_string("src/conn.rs").expect("conn.rs");
+        assert!(
+            conn_text.contains("#[cfg(any(test, feature = \"test-hooks\"))]"),
+            "TestRepro must be cfg(test/test-hooks) only, absent from release builds"
+        );
+        for refr in &test_repro_refs {
+            assert!(
+                refr.starts_with("src/conn.rs") || refr.contains("store_done.rs"),
+                "TestRepro referenced outside the repro block: {refr}"
+            );
+        }
+    }
+
     #[test]
     fn upgrade_verify_window() {
         const IDLE: u64 = 2_000;
         const HOLD: u64 = 3_000;
         // First look always starts the window, even if this look looks bad.
-        assert_eq!(decide_upgrade_verify(None, false, u64::MAX, IDLE, HOLD), VerifyAction::StartWindow);
-        assert_eq!(decide_upgrade_verify(Some(0), true, 0, IDLE, HOLD), VerifyAction::Wait);
-        assert_eq!(decide_upgrade_verify(Some(HOLD), true, 0, IDLE, HOLD), VerifyAction::Upgrade);
+        assert_eq!(decide_upgrade_verify(None, false, u64::MAX, IDLE, HOLD, 0, MIN_VERIFY_BEATS), VerifyAction::StartWindow);
+        assert_eq!(decide_upgrade_verify(Some(0), true, 0, IDLE, HOLD, 0, MIN_VERIFY_BEATS), VerifyAction::Wait);
+        // Elapsed time alone no longer upgrades: the sustained-beat floor must hold too.
+        assert_eq!(decide_upgrade_verify(Some(HOLD), true, 0, IDLE, HOLD, MIN_VERIFY_BEATS - 1, MIN_VERIFY_BEATS), VerifyAction::Wait);
+        assert_eq!(decide_upgrade_verify(Some(HOLD), true, 0, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Upgrade);
         // Any regression discards, however long it held.
-        assert_eq!(decide_upgrade_verify(Some(HOLD * 9), false, 0, IDLE, HOLD), VerifyAction::Discard);
-        assert_eq!(decide_upgrade_verify(Some(HOLD * 9), true, IDLE, IDLE, HOLD), VerifyAction::Discard);
-        assert_eq!(decide_upgrade_verify(Some(HOLD - 1), true, IDLE - 1, IDLE, HOLD), VerifyAction::Wait);
+        assert_eq!(decide_upgrade_verify(Some(HOLD * 9), false, 0, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Discard);
+        assert_eq!(decide_upgrade_verify(Some(HOLD * 9), true, IDLE, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Discard);
+        assert_eq!(decide_upgrade_verify(Some(HOLD - 1), true, IDLE - 1, IDLE, HOLD, MIN_VERIFY_BEATS, MIN_VERIFY_BEATS), VerifyAction::Wait);
     }
 }

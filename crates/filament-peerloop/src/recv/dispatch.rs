@@ -483,6 +483,8 @@ async fn recv_run(
     let writer_tasks = cleanup.writers.clone();
     let st = cleanup.state.insert(RecvState {
         by_sid: HashMap::new(),
+        unknown_sid_last_close: HashMap::new(),
+        verdict_bad: Default::default(),
         completing: HashMap::new(),
         verify_fails: HashMap::new(),
         completed: 0usize,
@@ -693,8 +695,8 @@ async fn recv_run(
                 log.debug("enrollment closed (no armed keys: mint or arm a join-key to open)");
             }
             let enroll = if ports.identity.is_armed() {
-                host.user_key()
-                    .map(|uk| ports.identity.enroll_channel(&uk.public_key_bytes()))
+                host.owner_pub()
+                    .map(|pub_bytes| ports.identity.enroll_channel(&pub_bytes))
             } else {
                 None
             };
@@ -921,7 +923,7 @@ async fn recv_run(
                         let mut report = |text: &str| host.l3_state_report(text);
                         l3_start_begin(mode, &mut report)
                     };
-                    match host.l3_start(&cidr, 1280, identity, mode) {
+                    match host.l3_start(&cidr, 1280, identity, mode).await {
                         Ok(m) => {
                             l3_status = L3Status::ready(l3_mode_word(m.is_userspace()))
                                 .with_v4_problem(m.native_v4_problem());
@@ -1705,6 +1707,8 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_verified,
             #[cfg(feature = "mesh")]
+            l3_bound: HashMap::new(),
+            #[cfg(feature = "mesh")]
             l3_status,
             l3_status_json,
             #[cfg(feature = "mesh")]
@@ -2124,6 +2128,10 @@ mod fleet_arm_wiring_tests;
 #[cfg(test)]
 #[path = "dispatch/tests/state_ping_off_loop_tests.rs"]
 mod state_ping_off_loop_tests;
+
+#[cfg(all(test, feature = "mesh"))]
+#[path = "dispatch/tests/announce_store_check_tests.rs"]
+mod announce_store_check_tests;
 
 #[cfg(test)]
 #[path = "dispatch/tests/devices_scan_tests.rs"]

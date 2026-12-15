@@ -62,7 +62,7 @@ pub fn remember_received(
         let _ = store.devices_remove(&stored);
         anyhow::bail!("could not record the device key: {e}");
     }
-    let overlay = OverlayKey::new(config_dir.join("overlay.ed25519"));
+    let overlay = OverlayKey::in_dir(config_dir);
     match crate::access_gate::introduce_as(
         config_dir,
         &overlay,
@@ -109,7 +109,7 @@ mod tests {
     fn a_sender_with_no_link_bound_key_is_not_remembered() {
         let dir = root("nokey");
         let store = DeviceStore::open(&dir);
-        let me = OverlayKey::new(dir.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let me = OverlayKey::new(dir.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let err = remember_received(&store, &dir, "boxa", &"ab".repeat(32), None, now_utc_secs()).unwrap_err();
         assert!(err.to_string().contains("has not proved its device key"), "{err:#}");
         assert!(store.devices_records().is_empty(), "nothing is remembered");
@@ -122,7 +122,7 @@ mod tests {
     fn a_proven_sender_is_remembered_with_files_for_a_day() {
         let dir = root("proven");
         let store = DeviceStore::open(&dir);
-        let me = OverlayKey::new(dir.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let me = OverlayKey::new(dir.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let cert = sender(9);
         let peer = cert.device_pub;
         let now = now_utc_secs();
@@ -154,7 +154,7 @@ mod tests {
     fn a_remember_never_narrows_a_live_pairing() {
         let dir = root("keep");
         let store = DeviceStore::open(&dir);
-        let key = OverlayKey::new(dir.join("overlay.ed25519"));
+        let key = OverlayKey::new(dir.join(crate::recv::store::OVERLAY_KEY_FILE));
         let me = key.public_key_bytes().unwrap();
         let cert = sender(9);
         let peer = cert.device_pub;
@@ -225,7 +225,7 @@ mod tests {
     fn a_remember_records_only_the_ceremony_s_key() {
         let dir = root("rekey");
         let store = DeviceStore::open(&dir);
-        let me = OverlayKey::new(dir.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let me = OverlayKey::new(dir.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let (first, other) = (sender(9), sender(10));
         let secret = "ab".repeat(32);
         store.devices_store("boxa", &secret).unwrap();

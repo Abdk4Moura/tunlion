@@ -36,12 +36,9 @@ fn stall_exit() -> filament_peerloop::recv::lifecycle::StallExit {
     filament_peerloop::recv::lifecycle::StallExit {
         after_secs,
         on_stall: Arc::new(|secs| {
-            eprintln!(
-                "tunlion: daemon exiting with code {} after a {secs}s event-loop stall",
-                exit_codes::DAEMON_LOOP_STALLED
-            );
+            crate::render::daemon_loop_stalled(exit_codes::DAEMON_LOOP_STALLED, secs);
             crate::file_io::remove_pidfile_if_ours();
-            std::process::exit(exit_codes::DAEMON_LOOP_STALLED);
+            crate::exit_codes::terminate_process(exit_codes::DAEMON_LOOP_STALLED);
         }),
     }
 }
