@@ -13,6 +13,7 @@ const NEEDLES: &[&str] = &[
     "open_blocking(",
     "request_blocking(",
     "std::sync::mpsc",
+    "KernelTun::open(",
 ];
 
 const LOOP_DIRS: &[&str] = &[
@@ -22,6 +23,22 @@ const LOOP_DIRS: &[&str] = &[
 const LOOP_FILES: &[&str] = &[
     "crates/filament-peerloop/src/l3/mod.rs",
     "crates/filament-peerloop/src/send/engine.rs",
+];
+
+// `utun_helper.rs` uses `std::sync::mpsc` for its dedicated worker thread, so
+// scan `l3/tun` helper/platform files for blocking runtime calls (`blocking_recv`,
+// `*_blocking`, `utun_helper::client_*`, `apply_dns`) without banning `mpsc`.
+const TUN_BLOCKING_NEEDLES: &[&str] = &[
+    "utun_helper::client_",
+    "apply_dns(",
+    "blocking_recv(",
+    "open_blocking(",
+    "request_blocking(",
+];
+
+const TUN_FILES: &[&str] = &[
+    "crates/filament-peerloop/src/l3/tun/utun_helper.rs",
+    "crates/filament-peerloop/src/l3/tun/macos.rs",
 ];
 
 fn production_text(text: &str) -> String {
@@ -57,15 +74,17 @@ fn no_blocking_helper_or_store_io_in_async_loop() {
         if !rel.ends_with(".rs") {
             continue;
         }
-        let in_scope = LOOP_FILES.contains(&rel)
+        let is_loop = LOOP_FILES.contains(&rel)
             || LOOP_DIRS.iter().any(|d| rel.starts_with(d));
-        if !in_scope {
+        let is_tun = TUN_FILES.contains(&rel);
+        if !is_loop && !is_tun {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(root.join(rel)) else { continue };
         scanned += 1;
+        let needles = if is_loop { NEEDLES } else { TUN_BLOCKING_NEEDLES };
         for (i, line) in production_text(&text).lines().enumerate() {
-            for n in NEEDLES {
+            for n in needles {
                 if line.contains(n) {
                     hits.push(format!("{rel}:{}: {n}", i + 1));
                 }
