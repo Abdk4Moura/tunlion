@@ -827,7 +827,12 @@ pub(crate) fn display_name() -> String {
 /// (`laptop`, not `robin@laptop.home.lan`). Kept separate so the settings
 /// readout can show the true default.
 pub(crate) fn default_display_name() -> String {
-    short_host_label(&crate::platform::os_hostname().unwrap_or_default())
+    let label = short_host_label(&crate::platform::os_hostname().unwrap_or_default());
+    // A host name the mesh cannot serve (`localhost`, `b`) takes the key suffix.
+    match crate::overlay::overlay_pubkey_bytes() {
+        Ok(k) => filament_peerloop::access_store::servable_name(&label, &k),
+        Err(_) => label,
+    }
 }
 
 /// `Robin-MacBook.local` -> `robin-macbook`. The first DNS label, lowercased,

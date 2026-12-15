@@ -1094,7 +1094,19 @@ pub fn unique_device_name(taken: &BTreeMap<DeviceKey, String>, device: &DeviceKe
     if taken.iter().any(|(d, n)| d != device && n == want) {
         format!("{want}-{}", &device_id(device)[..4])
     } else {
+        servable_name(want, device)
+    }
+}
+
+/// `want` as a name the mesh can serve: itself, or with the first four hex
+/// digits of `device`'s key when the mesh cannot serve it (`localhost`, the
+/// search label `b`, digits only). The same suffix the clash rule adds, so
+/// no name is ever silently unserved. Pure.
+pub fn servable_name(want: &str, device: &DeviceKey) -> String {
+    if crate::dns::servable(want) {
         want.to_string()
+    } else {
+        format!("{want}-{}", &device_id(device)[..4])
     }
 }
 
@@ -5133,6 +5145,25 @@ mod given_name_tests {
         assert_eq!(unique_device_name(&taken, &a, "dovm"), "dovm");
         assert_eq!(unique_device_name(&taken, &b, "dovm"), "dovm-b2b2");
         assert_eq!(unique_device_name(&taken, &b, "build-1"), "build-1");
+    }
+}
+
+#[cfg(test)]
+mod servable_name_tests {
+    use super::*;
+
+    /// Every name the deriver or the clash rule produces is one the mesh serves.
+    #[test]
+    fn every_derived_name_is_servable() {
+        let key = [0x1a; 32];
+        for want in ["b", "B", "localhost", "ip6-loopback", "12345", "laptop", "home-box"] {
+            let n = servable_name(&want.to_ascii_lowercase(), &key);
+            assert!(crate::dns::servable(&n), "{want} -> {n}");
+            let u = unique_device_name(&BTreeMap::new(), &key, &want.to_ascii_lowercase());
+            assert!(crate::dns::servable(&u), "{want} -> {u}");
+        }
+        assert_eq!(servable_name("localhost", &key), "localhost-1a1a");
+        assert_eq!(servable_name("laptop", &key), "laptop");
     }
 }
 
