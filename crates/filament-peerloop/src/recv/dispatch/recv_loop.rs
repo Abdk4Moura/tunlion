@@ -262,6 +262,9 @@ pub(super) struct Ticks {
     pub(super) last_roster_push: Instant,
     pub(super) last_gossip: Instant,
     pub(super) gossip_cursor: usize,
+    /// The transport each link was last sent a fingerprint hello on: one
+    /// hello per link instance, decided in one place (`link_sync`).
+    pub(super) hello_sent: std::collections::HashMap<String, u64>,
     pub(super) settle_ticks: u32,
 }
 
@@ -395,6 +398,7 @@ impl RecvLoop<'_> {
         self.cert_renewal().await;
         self.roster_push();
         self.note_link_attempts();
+        self.link_sync();
         self.object_gossip();
         self.mount_health().await;
         self.lan_dial().await;

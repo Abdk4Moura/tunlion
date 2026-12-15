@@ -616,9 +616,6 @@ impl RecvLoop<'_> {
                 return Ok(());
             }
         }
-        if let Some(dk) = self.gossip_peer_key(&pid) {
-            self.queue_gossip_hello(&pid, dk);
-        }
         Ok(())
     }
 }

@@ -89,6 +89,8 @@ pub struct SimOutcome {
     pub cap_status_results: Vec<CapStatusResult>,
     pub exec_results: Vec<CapStatusResult>,
     pub list_warm_results: Vec<CapStatusResult>,
+    /// `(node, at_ms, holds the owner's rename)` for each `store_probes` entry.
+    pub store_probe_results: Vec<(String, u64, bool)>,
     pub telemetry: sim_rt::SimTelemetry,
     pub assertions: AssertionReport,
     pub state_edges: BTreeSet<StateEdge>,
@@ -137,6 +139,13 @@ pub struct SimConfig {
     pub exec_queries: Vec<(String, String, u64)>,
     /// `list-warm` status queries `(node, at_ms)` routed via `handle_list_warm`.
     pub list_warm_queries: Vec<(String, u64)>,
+    /// With `fleet`: `(node, at_ms)`: the owner signs a rename of the OTHER
+    /// members into `node`'s access store and `node`'s daemon is told, as the
+    /// CLI does after any owner action (`access-sync`).
+    pub owner_signs: Vec<(String, u64)>,
+    /// With `fleet`: `(node, at_ms)`: does `node`'s access store hold the
+    /// owner's rename yet? Answered in `SimOutcome::store_probe_results`.
+    pub store_probes: Vec<(String, u64)>,
     /// Keep peer transports half-open (`is_alive() == true`) on peer restart.
     pub half_open_on_restart: bool,
 }
@@ -1103,6 +1112,33 @@ impl NodeState {
         Some(dir)
     }
 
+    /// The owner signs a rename of every other member into `node`'s store,
+    /// as a CLI on that device would. False when the store cannot be written.
+    fn sign_owner_rename(&self, node: &str) -> bool {
+        let Some(fleet) = self.fleet.as_ref() else { return false };
+        let Some(dir) = self.access_dir(node) else { return false };
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::from_entropy(&[7u8; 16]);
+        let sk = phrase.signing_key();
+        let Ok(mut ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
+        for other in fleet.member_names().filter(|n| n.as_str() != node) {
+            if let Some(m) = fleet.member(other) {
+                let o = tunlion_objects::Object::Rename { device: m.device_pub(), name: format!("{other}-renamed"), at: SIM_ROSTER_NOW };
+                if ps.insert_signed(&tunlion_objects::Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec())).is_err() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Does `node`'s store hold a rename the owner signed?
+    fn holds_owner_rename(&self, node: &str) -> bool {
+        let Some(dir) = self.access_dir(node) else { return false };
+        let Ok(ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
+        let held = ps.store().of_kind(tunlion_objects::Kind::Rename).next().is_some();
+        held
+    }
+
     fn fleet_member(&self, node: &str) -> Option<(Arc<SimFleet>, Arc<SimFleetMember>)> {
         let f = self.fleet.as_ref()?;
         Some((f.clone(), f.member(node)?))
@@ -1279,6 +1315,7 @@ struct WorldTracker {
     cap_status_results: Vec<CapStatusResult>,
     exec_results: Vec<CapStatusResult>,
     list_warm_results: Vec<CapStatusResult>,
+    store_probe_results: Vec<(String, u64, bool)>,
     next_pid: u32,
 }
 
@@ -1677,6 +1714,8 @@ impl SimWorld {
                 QueryCapStatus(String),
                 QueryExec(String, String),
                 QueryListWarm(String),
+                OwnerSigns(String),
+                StoreProbe(String),
                 InjectInlineStall(u64),
                 OneShotDial(String),
                 Send(SimSend),
@@ -1698,6 +1737,12 @@ impl SimWorld {
             }
             for (name, at_ms) in &config.list_warm_queries {
                 timeline.push((*at_ms, Action::QueryListWarm(name.clone())));
+            }
+            for (name, at_ms) in &config.owner_signs {
+                timeline.push((*at_ms, Action::OwnerSigns(name.clone())));
+            }
+            for (name, at_ms) in &config.store_probes {
+                timeline.push((*at_ms, Action::StoreProbe(name.clone())));
             }
             if let Some((at_ms, stall_ms)) = config.inline_stall_injection {
                 timeline.push((at_ms, Action::InjectInlineStall(stall_ms)));
@@ -1771,6 +1816,22 @@ impl SimWorld {
                             }
                         }
                         cursor_ms = clock::now_ms();
+                    }
+                    Action::OwnerSigns(name) => {
+                        let slot = {
+                            let r = running.lock().unwrap_or_else(|e| e.into_inner());
+                            r.iter().find(|n| n.spec.name == name).map(|n| n.ctl_slot.clone())
+                        };
+                        if node_state.sign_owner_rename(&name) {
+                            if let Some(slot) = slot {
+                                let _ = send_ctl_req(&name, &slot, ReqKind::AccessSync).await;
+                            }
+                        }
+                        cursor_ms = clock::now_ms();
+                    }
+                    Action::StoreProbe(name) => {
+                        let held = node_state.holds_owner_rename(&name);
+                        tracker.lock().unwrap_or_else(|e| e.into_inner()).store_probe_results.push((name, at_ms, held));
                     }
                     Action::InjectInlineStall(stall_ms) => {
                         sim_rt::set_sim_inline_stall_ms(stall_ms);
@@ -1910,6 +1971,7 @@ impl SimWorld {
                 cap_status_results: final_tracker.cap_status_results,
                 exec_results: final_tracker.exec_results,
                 list_warm_results: final_tracker.list_warm_results,
+                store_probe_results: final_tracker.store_probe_results,
                 telemetry,
                 assertions,
                 state_edges,

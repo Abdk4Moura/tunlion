@@ -290,6 +290,25 @@
       ],
       "guard": "crates/filament-peerloop/tests/async_loop_guard.rs",
       "second_sources": []
+    },
+    "link_sync": {
+      "says": "When may a link be told to sync (fingerprint hello)? When it is Up and its peer's device key is known, whichever came last, once per link instance (pid and transport); the periodic gossip is only the backstop.",
+      "model_gap": "The model has no per-link sync: an owner action reaches every member (names/membership settle within the bound). The sim test checks a restarted device gets an object within 6 s, not on the 10 s gossip tick.",
+      "code": [
+        "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs::links_due_hello"
+      ],
+      "guard": "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs::a_replacement_link_is_a_new_instance_and_a_gone_link_is_forgotten",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "queue_gossip_hello\\(",
+          "allow": [
+            "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs",
+            "crates/filament-peerloop/src/recv/dispatch/handlers/control_links.rs"
+          ],
+          "why": "a gossip hello is queued only by link_sync (the definition lives in control_links.rs)"
+        }
+      ]
     }
   },
   "observations": {

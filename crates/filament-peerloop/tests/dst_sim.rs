@@ -1104,3 +1104,38 @@ fn test_silent_partition_of_a_member_reads_not_up_within_the_bound() {
         );
     }
 }
+
+/// A device that was down when the owner acted has the object as soon as its
+/// link to a holder is up again: the link's own hello (one decision, once per
+/// link instance) carries it, not the periodic gossip, which is only the
+/// backstop and comes every ten seconds.
+#[test]
+fn test_a_replaced_link_syncs_on_link_up_not_on_the_gossip_tick() {
+    let (ab, node) = ("s-ab".to_string(), |n: &str, u: &str, p: &str, s: &String| NodeSpec {
+        name: n.to_string(),
+        uid: u.to_string(),
+        peers: vec![(p.to_string(), s.clone())],
+    });
+    let (kill, restart, sign) = (10_000u64, 12_000u64, 11_000u64);
+    let mut cfg = SimConfig {
+        seed: 21,
+        duration_ms: 60_000,
+        nodes: vec![node("alpha", "uid-alpha", "bravo", &ab), node("bravo", "uid-bravo", "alpha", &ab)],
+        reach: true,
+        fleet: true,
+        restart_node: Some(("bravo".into(), kill, restart)),
+        owner_signs: vec![("alpha".into(), sign)],
+        identity_proofs: true,
+        ..Default::default()
+    };
+    cfg.store_probes = (0..=40).map(|i| ("bravo".to_string(), restart + i * 500)).collect();
+    let out = SimWorld::run(cfg);
+    let first = out.store_probe_results.iter().find(|(_, _, held)| *held).map(|(_, at, _)| *at);
+    eprintln!("bravo holds the rename from {first:?} (restart at {restart})");
+    let at = first.expect("bravo never received the owner's object");
+    assert!(
+        at - restart <= 6_000,
+        "bravo got the object {} ms after its restart; the link's hello must carry it within the push bound, the 10 s gossip is the backstop",
+        at - restart
+    );
+}
