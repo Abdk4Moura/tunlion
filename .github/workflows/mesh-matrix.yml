@@ -15,9 +15,6 @@ name: mesh-matrix
 # Another workflow can require it with `uses: ./.github/workflows/mesh-matrix.yml`.
 
 on:
-  # TEMPORARY: verify before this file is on the default branch.
-  push:
-    branches: [work/gate]
   workflow_dispatch:
     inputs:
       shards:
@@ -43,8 +40,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SHARDS: ${{ inputs.shards || '1' }}
-  SEQS_PER_SHARD: ${{ inputs.seqs_per_shard || '4' }}
+  SHARDS: ${{ inputs.shards || '5' }}
+  SEQS_PER_SHARD: ${{ inputs.seqs_per_shard || '20' }}
   SIM_SEQS: ${{ inputs.sim_seqs || '10000' }}
 
 jobs:
