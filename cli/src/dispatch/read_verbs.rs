@@ -1,0 +1,233 @@
+//! The read verbs (`devices --json`, `addr --json`, ...) answered by ONE path.
+//!
+//! When a daemon runs, the caller asks it over the control socket (owner only,
+//! 0600 in a 0700 directory); only when no daemon answers does the caller
+//! build the answer itself. Both ends call the same [`build`], so the rows are
+//! identical by construction, and no read verb opens the stores while a daemon
+//! answers (the guard at the bottom).
+
+use anyhow::{bail, Result};
+use serde_json::{json, Value};
+
+/// A query that changes nothing, as it travels the control socket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReadVerb {
+    Devices,
+    /// This device's own address, or the named device's.
+    Addr(Option<String>),
+    /// The health document; its exit code travels with it.
+    Status,
+}
+
+impl ReadVerb {
+    pub(crate) fn wire(&self) -> Value {
+        match self {
+            ReadVerb::Devices => json!({ "op": "read", "verb": "devices" }),
+            ReadVerb::Addr(d) => json!({ "op": "read", "verb": "addr", "device": d }),
+            ReadVerb::Status => json!({ "op": "read", "verb": "status" }),
+        }
+    }
+
+    /// The verb a request line names, or None for any other word: a client
+    /// cannot ask the daemon to build anything not listed here.
+    pub(crate) fn from_wire(v: &Value) -> Option<ReadVerb> {
+        match v["verb"].as_str()? {
+            "devices" => Some(ReadVerb::Devices),
+            "addr" => Some(ReadVerb::Addr(v["device"].as_str().map(str::to_string))),
+            "status" => Some(ReadVerb::Status),
+            _ => None,
+        }
+    }
+}
+
+/// Build the answer from the stores in THIS process. The daemon calls it to
+/// answer a socket request; a caller with no daemon calls it for itself.
+pub(crate) async fn build(verb: &ReadVerb) -> Result<Value> {
+    match verb {
+        ReadVerb::Devices => devices().await,
+        ReadVerb::Addr(device) => addr(device.as_deref()).await,
+        ReadVerb::Status => {
+            let (value, code) = crate::status_cmd::status_json().await;
+            Ok(json!({ "document": value, "code": code }))
+        }
+    }
+}
+
+/// `status --json`'s document and the exit code it carries, from the one path.
+pub(crate) async fn answer_status() -> Result<(Value, i32)> {
+    let v = answer(&ReadVerb::Status).await?;
+    Ok((v["document"].clone(), v["code"].as_i64().unwrap_or(1) as i32))
+}
+
+/// The answer to `verb`: from the running daemon when one answers (every
+/// caller, whoever they are), built here only when none does.
+pub(crate) async fn answer(verb: &ReadVerb) -> Result<Value> {
+    match crate::ctl::try_read(verb).await {
+        Some(reply) => reply,
+        None => build(verb).await,
+    }
+}
+
+/// How many other devices this one knows: the rows `devices` lists, counted
+/// from the same builder. `status` says no number of its own. No identity or
+/// nothing to list is none.
+pub(crate) async fn device_count() -> usize {
+    match devices().await {
+        Ok(v) => v["data"]["devices"].as_array().map_or(0, Vec::len),
+        Err(_) => 0,
+    }
+}
+
+async fn devices() -> Result<Value> {
+    let all = crate::devices_store::devices_load();
+    // Every row below reads the device and access stores through this one
+    // snapshot (`listing_snapshot`).
+    let listing = crate::listing_snapshot::Listing::new();
+    // Nothing to list and no identity: the same answer `id` gives (exit 9), not
+    // an empty list with exit 0 beside a `status` that exits nonzero.
+    let nothing_to_list = listing.run(|| {
+        crate::identity_flow::devices_has_nothing_to_list(
+            crate::identity_flow::has_identity_or_membership(),
+            crate::device_entries(None).len(),
+        )
+    });
+    if nothing_to_list {
+        return Err(crate::identity_flow::no_identity(true));
+    }
+    // ONE source of truth for "online": the same answering links and the same
+    // per-row rule the human list uses. `data.l3` makes the local endpoint's
+    // live state explicit.
+    let arr = super::devices_json_rows_in(&all, &listing).await;
+    let l3 = crate::l3_state::current().await;
+    let mut envelope = super::devices_json_envelope(arr, l3);
+    // Outstanding invitations: `[]` when there are none, so a script can tell
+    // "none" from "this version does not say".
+    envelope["data"]["invitations"] =
+        Value::Array(crate::armed::outstanding().iter().map(|o| o.to_json()).collect());
+    Ok(envelope)
+}
+
+async fn addr(device: Option<&str>) -> Result<Value> {
+    let l3_status = crate::l3_state::current().await;
+    let Some(name) = device else {
+        let id = crate::overlay::load_identity()?;
+        let my_name = crate::config_get("name").unwrap_or_else(crate::l3::hostname);
+        let mesh_name = crate::l3::sanitize_host(&my_name);
+        return Ok(json!({
+            "ok": true,
+            "verb": "addr",
+            "name": mesh_name,
+            "overlayV6": id.addr().to_string(),
+            "overlayV4": id.addr_v4().to_string(),
+            "host": crate::l3::device_host(&mesh_name, crate::l3::mesh_name().as_deref()),
+            // LIVE endpoint truth. `state:down` means the address above is
+            // identity-only: do not dial it.
+            "l3": l3_status,
+        }));
+    };
+    let all = crate::devices_store::devices_load();
+    let entry = all.iter().find(|(n, _)| n == name);
+    // A device is whatever the one resolver knows: a pairing record, an owner
+    // Enrol, a roster entry, a join-key member, this device. Its overlay
+    // address is derived from its key, so no record is needed to show it.
+    let known = crate::device_names::known_devices();
+    let given = crate::device_names::given_names_here();
+    let key = crate::device_names::key_named(&known, &given, name);
+    if entry.is_none() && key.is_none() && !crate::device_record_exists(name) {
+        bail!("no device named '{name}', see `tunlion devices`");
+    }
+    let shown = key.and_then(|k| given.get(&k).cloned()).unwrap_or_else(|| name.to_string());
+    // The effective caps (expiry and revocation folded in) with the fleet-safe
+    // channel: a fleet sibling has no pair secret and so no pair channel.
+    let caps = crate::device_access::effective_device_caps(name);
+    let channel = entry.map(|(_, secret)| crate::channel_of(secret)).unwrap_or_default();
+    let (last_seen, stored_v6, stored_v4) = crate::device_names::addr_facts(key, crate::devices_info(name));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last_seen_label = if last_seen == 0 {
+        "never".to_string()
+    } else {
+        let ago = now.saturating_sub(last_seen);
+        if ago < 60 {
+            "just now".to_string()
+        } else if ago < 3600 {
+            format!("{}m ago", ago / 60)
+        } else if ago < 86400 {
+            format!("{}h ago", ago / 3600)
+        } else {
+            format!("{}d ago", ago / 86400)
+        }
+    };
+    Ok(json!({
+        "ok": true,
+        "verb": "addr",
+        "name": shown,
+        "channel": channel,
+        "caps": caps,
+        "lastSeen": last_seen,
+        "lastSeenLabel": last_seen_label,
+        "overlayV6": stored_v6,
+        "overlayV4": stored_v4,
+        "host": crate::l3::device_host(&shown, crate::l3::mesh_name().as_deref()),
+        "l3": l3_status,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wire form round-trips, and a verb that is not listed is nothing: a
+    /// client cannot ask the daemon to build anything else.
+    #[test]
+    fn the_wire_names_exactly_the_read_verbs() {
+        for v in [ReadVerb::Devices, ReadVerb::Status, ReadVerb::Addr(None), ReadVerb::Addr(Some("mac".into()))] {
+            assert_eq!(ReadVerb::from_wire(&v.wire()), Some(v));
+        }
+        assert_eq!(ReadVerb::from_wire(&json!({ "op": "read", "verb": "remove" })), None);
+        assert_eq!(ReadVerb::from_wire(&json!({ "op": "read" })), None);
+        assert_eq!(ReadVerb::from_wire(&json!({ "op": "read", "verb": "status" })), Some(ReadVerb::Status));
+    }
+
+    /// A read verb asks the running daemon FIRST, before it opens any store:
+    /// a caller that cannot read the daemon's files (a `reader`) must get the
+    /// same rows as the owner, and two code paths building one answer drift
+    /// apart. The arms of `devices --json` and `addr` call `answer` and touch
+    /// no store themselves (the builder in this file does, in one place).
+    #[test]
+    fn a_read_verb_asks_the_daemon_before_it_opens_any_store() {
+        fn arm<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
+            let a = src.find(from).unwrap_or_else(|| panic!("{from} not found"));
+            let b = a + src[a..].find(to).unwrap_or_else(|| panic!("{to} not found"));
+            &src[a..b]
+        }
+        let src = include_str!("../dispatch.rs");
+        let arms = [
+            ("devices --json", arm(src, "None if json || ui_caps.json =>", "                None => {")),
+            ("addr", arm(src, "Cmd::Addr { device, v4 } =>", "Cmd::Id { action } =>")),
+            ("status --json", arm(include_str!("../status_cmd.rs"), "pub(crate) async fn status_cmd(json: bool)", "let Gathered {")),
+        ];
+        for (what, body) in arms {
+            assert!(body.contains("read_verbs::answer"), "{what}: does not use the one read path");
+            assert!(!body.contains("gather()"), "{what}: gathers the facts itself");
+            for store in ["devices_load(", "known_devices(", "given_names_here(", "PersistentAccessStore", "listing_snapshot", "config_get(", "load_identity("] {
+                assert!(!body.contains(store), "{what}: reads a store itself ({store}) instead of asking the daemon");
+            }
+        }
+    }
+
+    /// `status` says no count of its own: the number of devices is the rows
+    /// `devices` lists, counted from the one builder. (Two answers to the
+    /// same question: "0 known devices" beside five listed.)
+    #[test]
+    fn status_counts_the_rows_devices_lists() {
+        let src = include_str!("../status_cmd.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap();
+        for second in ["known_device_count", "count_others", "known_devices("] {
+            assert!(!production.contains(second), "status counts devices itself ({second})");
+        }
+        assert!(production.matches("read_verbs::device_count()").count() >= 2);
+    }
+}

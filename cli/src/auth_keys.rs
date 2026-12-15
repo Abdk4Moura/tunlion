@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::cli_def::OwnerAuthArgs;
 use crate::exit_codes::{ExitKind, err};
-use crate::owner_proof::{open_initialized_store, persist_counter_update, sign_with_owner_auth, verifier_from_args};
+use crate::owner_proof::{open_initialized_store, persist_counter_update, verifier_from_args};
 use crate::policy::interactive_allowed;
 use crate::{bail_usage, ui};
 
@@ -318,7 +318,7 @@ pub(crate) async fn key_create_cmd(
             crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none()
         });
     let (signed, counter) = if use_phone {
-        sign_with_owner_auth(&config_dir, &ps, object, &auth, can_prompt, true, &verifier)?
+        crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: can_prompt, touchid: true }, &verifier)?
     } else if !can_prompt && touch_id_only(&auth) {
         let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
         if crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none() {
@@ -332,7 +332,7 @@ pub(crate) async fn key_create_cmd(
             .map_err(|e| err(ExitKind::Denied, format!("refused: no join key was made: {e}")))?;
         (signed, None)
     } else {
-        sign_with_owner_auth(&config_dir, &ps, object, &auth, can_prompt, true, &verifier)?
+        crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: can_prompt, touchid: true }, &verifier)?
     };
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
@@ -432,7 +432,7 @@ pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_out
         return crate::owner_proof::print_or_json_challenge(&object, Some(&ps), &auth, &verifier, json_output, None, None);
     }
     // Revoking only narrows, so any owner proof may sign it.
-    let (signed, counter) = sign_with_owner_auth(&config_dir, &ps, object, &auth, true, true, &verifier)?;
+    let (signed, counter) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: true, touchid: true }, &verifier)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
     let _ = crate::ctl::try_access_sync().await;

@@ -91,13 +91,13 @@ assert doc["ceiling"] == ["transfer"], doc
 assert doc["ephemeral"] is False, doc
 assert len(doc["device_pub"]) == 64, doc
 assert "filament-invite:" not in os.environ["JOINED"], "join leaked the token"
-# An own-device invitation: the app must ask, and nothing is recorded yet.
-q = doc["owner_consent"]
-assert q and '"alpha"' in q and "full control of this device" in q and q.endswith("Continue?") and "[y/N]" not in q, doc
-assert not os.path.exists(os.path.join(os.environ["DG"], "own-inviter.json")), "recorded before any answer"
+# An own-device invitation: one information line, no question; the inviter is recorded.
+q = doc["joining_line"]
+assert q and q.startswith("Joining alpha's devices (owner key ") and q.endswith("): this device becomes theirs") and "?" not in q, doc
+assert os.path.exists(os.path.join(os.environ["DG"], "own-inviter.json")), "the inviter is recorded by the join"
 PY
 then
-  ok "J1: Core join completed with the stored transfer ceiling, and asks before taking the owner's mesh"
+  ok "J1: Core join completed with the stored transfer ceiling, and says whose devices it joined and records the inviter"
 else
   cat "$WORK/join.err"
   bad "J1: Core join did not complete"

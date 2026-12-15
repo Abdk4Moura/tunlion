@@ -1367,6 +1367,18 @@ pub fn warm_link_for_in(
     })
 }
 
+/// Does link `pid` reach `peer`, by the one rule placement uses
+/// ([`warm_link_for_in`]): its proven name, an exact authenticated LAN
+/// reservation, or the key name of the key it authenticated. A reach probe is
+/// answered on the link it was placed on, so the pong is matched with this and
+/// not with a second spelling of the link's name.
+pub fn link_reaches(conn: &Conn, pid: &str, peer: &str) -> bool {
+    let devices = conn.store_devices();
+    with_link_observations(conn, &devices, &|name: &str| conn.store_record_revoked(name), |links| {
+        links.iter().any(|l| l.pid == pid && crate::link_manager::reaches_peer(l, peer))
+    })
+}
+
 /// Does any live link reach `peer` (its proven name, or an exact
 /// authenticated LAN reservation), whichever process of that device holds
 /// it? Dedup only (`Conn::has_link_to`): "a link to this device exists, do

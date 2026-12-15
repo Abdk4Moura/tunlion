@@ -947,6 +947,42 @@ pub fn is_owner_enrolled(
     engine.owner_enrolled(&device_id(peer))
 }
 
+/// What the owner's signed objects say a device is to this mesh. The ONE
+/// membership answer every surface reads, with the reason it gives: a listing
+/// row, a refusal, a status line. Removed and frozen are different causes and
+/// say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Enrolled with owner proof and not cut.
+    InMesh,
+    /// Cut by a freeze (a phrase or a passkey lifts it).
+    Frozen,
+    /// Cut by a remove: it comes back only as a new device.
+    Removed,
+    /// Not an owner device and not cut: a stranger, or a paired device.
+    Outside,
+}
+
+pub fn standing_of(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    peer: &DeviceKey,
+    clock_now: u64,
+) -> Standing {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let id = device_id(peer);
+    if !engine.device_ok(&id) {
+        if engine.is_frozen(&id) { Standing::Frozen } else { Standing::Removed }
+    } else if engine.owner_enrolled(&id) {
+        Standing::InMesh
+    } else {
+        Standing::Outside
+    }
+}
+
 /// Every device enrolled with owner proof, live and not cut, in `store`, in
 /// key order: the owner's devices as the signed objects say, whichever
 /// device signed the `Enrol` (an approval on the phone, `enrol` on the Mac).
@@ -7233,6 +7269,41 @@ mod tests {
         assert_eq!(names(&ps).get(&boxkey).map(String::as_str), Some("ci-box"));
     }
 
+    /// The membership answer names its cause: an enrolled device is in the
+    /// mesh, a frozen one is frozen (not removed), a removed one is removed
+    /// (not "not granted"), a stranger is outside.
+    #[test]
+    fn the_standing_of_a_device_names_why_it_is_not_in_the_mesh() {
+        let dir = TempDir::new("standing");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let (_, c) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: Some("a".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: b, until: None, name: Some("b".into()) }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let at = |ps: &PersistentAccessStore, d: &DeviceKey| standing_of(ps.store(), Some(&me), ps.local_state(), d, 100);
+        assert_eq!(at(&ps, &a), Standing::InMesh);
+        assert_eq!(at(&ps, &c), Standing::Outside);
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: a })).unwrap();
+        assert_eq!(at(&ps, &a), Standing::Frozen);
+        ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: b })).unwrap();
+        assert_eq!(at(&ps, &b), Standing::Removed);
+    }
+
     /// ONE notion of "one of ours": a device the engine counts (an owner's
     /// device or a key member) is a member for the overlay as for a shell,
     /// whatever its fleet certificate did; a stranger is not. The device here
@@ -7262,6 +7333,12 @@ mod tests {
         let member = |p: &DeviceKey| crate::access_gate::peer_is_member_in(ps.store(), ps.local_state(), &me, p, 100);
         assert!(member(&enrolled), "an enrolled device is a member");
         assert!(!member(&stranger), "a device the registry does not hold is not");
+        let _ = member;
+        // The owner removes THIS device: it has no members to route to, though
+        // it still holds links to devices that remain enrolled.
+        ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: me })).unwrap();
+        let member = |p: &DeviceKey| crate::access_gate::peer_is_member_in(ps.store(), ps.local_state(), &me, p, 100);
+        assert!(!member(&enrolled), "a removed device counts no one a member, so it holds no overlay routes");
     }
 
     /// The overlay route is decided by that one notion: the announce handler

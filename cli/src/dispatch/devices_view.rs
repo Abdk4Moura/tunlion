@@ -227,8 +227,83 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
             row["name"] = json!(g);
         }
     }
+    let known = crate::device_names::known_devices();
+    let given = crate::device_names::given_names_here();
+    for row in arr.iter_mut() {
+        if row["address"].as_str().is_some_and(str::is_empty) {
+            if let Some(a) = row["name"].as_str().and_then(|n| address_of_row(n, &known, &given)) {
+                row["address"] = json!(a);
+            }
+        }
+    }
+    for row in arr.iter_mut() {
+        let key = row["name"].as_str().and_then(|n| crate::device_names::key_named(&known, &given, n));
+        complete_row(row, key);
+    }
     arr.extend(key_member_rows(&records, warm, &labels));
     arr
+}
+
+#[cfg(test)]
+mod row_fields_tests {
+    use super::*;
+
+    /// A row from a pair record (the shape the builder gives a paired device)
+    /// carries every field a roster-only row does.
+    #[test]
+    fn every_row_carries_the_full_field_set() {
+        let a = [7u8; 32];
+        let mut paired = json!({ "name": "pixel", "tier": "paired", "address": "", "online": true });
+        complete_row(&mut paired, Some(a));
+        for f in ROW_FIELDS {
+            assert!(paired.get(f).is_some_and(|v| !v.is_null() && v != ""), "row lacks {f}: {paired}");
+        }
+        assert_eq!(paired["key"], json!(hex::encode(a)));
+        assert_eq!(paired["membership"]["by"], json!("pair"));
+        assert_eq!(paired["address"], json!(filament_overlay::addr_from_pubkey(&a).to_string()));
+        // A row that already says how it is a member keeps it.
+        let mut owned = json!({ "name": "mac", "membership": { "by": "owner" }, "key": hex::encode(a) });
+        complete_row(&mut owned, Some(a));
+        assert_eq!(owned["membership"]["by"], json!("owner"));
+    }
+}
+
+/// The fields every `devices --json` row carries, whichever record the row
+/// came from (pair record, fleet sibling, owner roster, signed enrolment, join
+/// key). Consumers read these without asking which builder made the row.
+pub(crate) const ROW_FIELDS: [&str; 5] = ["name", "key", "keyName", "address", "membership"];
+
+/// Fill what a row lacks from the device key its name resolves to. A row built
+/// from a pair record had no `key` while a roster-only row had one: two
+/// builders, two field sets. Pure.
+pub(crate) fn complete_row(row: &mut Value, key: Option<DeviceKey>) {
+    let Some(key) = key else { return };
+    let missing = |row: &Value, f: &str| row.get(f).is_none_or(|v| v.is_null() || v == "");
+    if missing(row, "key") {
+        row["key"] = json!(hex::encode(key));
+    }
+    if missing(row, "keyName") {
+        row["keyName"] = json!(filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name);
+    }
+    if missing(row, "address") {
+        row["address"] = json!(filament_overlay::addr_from_pubkey(&key).to_string());
+    }
+    if missing(row, "membership") {
+        row["membership"] = json!({ "by": "pair" });
+    }
+}
+
+/// The overlay address a listed device has: derived from its device key by
+/// one rule, whoever lists it and however it came to be known (pair record,
+/// fleet sibling, owner roster, signed enrolment). A device the list can name
+/// has its key in the store, so the list never prints an address-less row for
+/// a member: the row says where the device is, as its own record would.
+pub(crate) fn address_of_row(
+    name: &str,
+    known: &[crate::device_names::Known],
+    given: &std::collections::HashMap<[u8; 32], String>,
+) -> Option<String> {
+    crate::device_names::key_named(known, given, name).map(|k| filament_overlay::addr_from_pubkey(&k).to_string())
 }
 
 /// The names this device's own non-key names take: every device it knows by
@@ -279,7 +354,6 @@ fn key_member_rows(
     labels: &std::collections::HashMap<DeviceKey, String>,
 ) -> Vec<Value> {
     let here = crate::warm_device_names(warm);
-    let silent = silent_names(warm);
     let members: Vec<_> = crate::device_names::key_members_here()
         .into_iter()
         .filter(|m| {
@@ -291,7 +365,7 @@ fn key_member_rows(
         .iter()
         .map(|m| {
             let device = DeviceRef::resolve(&m.device, labels);
-            let online = key_member_online(&device.key_name, warm.is_some(), &here, &silent);
+            let online = crate::device_view::presence(warm.map(|_| &here), &device.key_name);
             let mut row = key_member_row(
                 m,
                 &device.key_name,
@@ -424,23 +498,6 @@ pub(crate) fn key_members_text(rows: &[Value], w: usize) -> String {
     out.join("\n")
 }
 
-/// Online for a key member: its daemon link answered (true); the daemon
-/// answered and holds no answering link to it (false); no daemon (null). Pure.
-pub(crate) fn key_member_online(
-    name: &str,
-    daemon_answered: bool,
-    here: &std::collections::HashSet<String>,
-    silent: &std::collections::HashSet<String>,
-) -> Option<bool> {
-    if here.contains(name) {
-        Some(true)
-    } else if daemon_answered || silent.contains(name) {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 /// One `devices --json` row for a member through a join key. What it may do
 /// is the engine's call per request, so no caps are claimed here. Pure.
 pub(crate) fn key_member_row(
@@ -531,10 +588,11 @@ mod split_by_ping_tests {
         assert_eq!(r["caps"], json!([]));
         assert_eq!(r["status"], json!("online"));
         let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<_>>();
-        assert_eq!(key_member_online("k", true, &set(&["k"]), &set(&[])), Some(true));
-        assert_eq!(key_member_online("k", true, &set(&[]), &set(&[])), Some(false));
-        assert_eq!(key_member_online("k", true, &set(&[]), &set(&["k"])), Some(false));
-        assert_eq!(key_member_online("k", false, &set(&[]), &set(&[])), None);
+        // One online rule for every row (`device_view::presence`).
+        let (up, none) = (set(&["k"]), set(&[]));
+        assert_eq!(crate::device_view::presence(Some(&up), "k"), Some(true));
+        assert_eq!(crate::device_view::presence(Some(&none), "k"), Some(false));
+        assert_eq!(crate::device_view::presence(None, "k"), None);
     }
 
     /// Temporary key members are counted per group, not listed one by one:
@@ -607,8 +665,7 @@ mod split_by_ping_tests {
         let now = 1_800_000_000;
         let v = split_by_ping(warm(&["mac"]), &[("mac".into(), Err("warm link did not answer".into()))]);
         let here = crate::warm_device_names(Some(&v));
-        let silent = silent_names(Some(&v));
-        assert_eq!(crate::device_view::presence(Some(&here), &silent, "mac", now - 1, now), Some(false));
+        assert_eq!(crate::device_view::presence(Some(&here), "mac"), Some(false));
     }
 
     #[test]
@@ -730,5 +787,22 @@ mod key_member_label_tests {
                 "{field} must never be a key name: {text}"
             );
         }
+    }
+
+    /// A member the owner enrolled and this device never paired with is listed
+    /// WITH its overlay address, the one every other row carries and every
+    /// consumer (reach by address, the oracle, the apps) reads: a roster-only
+    /// row printed `address ""` while the same device's L3 peer was live.
+    #[test]
+    fn a_listed_member_always_has_the_address_its_key_derives() {
+        use crate::device_names::Known;
+        let key = [7u8; 32];
+        let known = vec![Known { name: "b".into(), key: Some(key), addr: None, is_self: false }];
+        let given = std::collections::HashMap::new();
+        assert_eq!(
+            address_of_row("b", &known, &given),
+            Some(filament_overlay::addr_from_pubkey(&key).to_string())
+        );
+        assert_eq!(address_of_row("nobody", &known, &given), None);
     }
 }

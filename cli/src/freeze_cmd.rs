@@ -25,7 +25,8 @@ use crate::access_target::{label, resolve_device_as};
 use crate::cli_def::OwnerAuthArgs;
 use crate::exit_codes::{ExitKind, err};
 use crate::owner_proof::{confirm_yes_no, describe_object, open_initialized_store};
-use crate::owner_sign::{self, Mode};
+use crate::owner_ceremony::{Ceremony, Entry, Outcome, Screen};
+use crate::owner_sign;
 use crate::ui;
 
 /// What the engine says about `dev` now: (frozen, cut for good, cut).
@@ -69,35 +70,33 @@ pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bo
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
-    let dev = resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
+    let c = Ceremony::begin(json_out, yes, &auth)?;
+    let dev = resolve_device_as(&device, ps.store(), c.attended())?;
     other_device(&dev, &me, "freeze")?;
     let now = now_utc_secs();
     let all_keys = list_auth_keys(ps.store(), Some(&me), ps.local_state(), now);
     let keys = keys_created_on(&all_keys, &dev);
     let name = label(&dev);
-    let mut revoke_keys = true;
-    if mode == Mode::Sign {
-        ui::say(&format!("Freeze {name}? ({})", crate::pending_view::fingerprint(&dev)));
-        ui::say("  Its sessions close everywhere now, and everything it added stops counting");
-        ui::say("  until you decide (keep or remove each one when you remove it).");
-        ui::say("  This is final: to use this device again later, you add it back as a new device.");
-        if !keys.is_empty() {
-            ui::say(&format!(
-                "  It created {} join key{}: {}",
-                keys.len(),
-                if keys.len() == 1 { "" } else { "s" },
-                keys.iter().map(|k| key_text(k)).collect::<Vec<_>>().join("; ")
-            ));
-            revoke_keys = confirm_yes_no(
-                &format!("  Revoke {} too? [Y/n]: ", if keys.len() == 1 { "it" } else { "them" }),
-                true,
-            )?;
-        }
-        if !confirm_yes_no(&format!("  Freeze {name} now? [y/N]: "), false)? {
-            return Err(err(ExitKind::Usage, "cancelled"));
-        }
+    let mut entries = vec![
+        Entry::Say(format!("Freeze {name}? ({})", crate::pending_view::fingerprint(&dev))),
+        Entry::Say("  Its sessions close everywhere now, and everything it added stops counting".into()),
+        Entry::Say("  until you decide (keep or remove each one when you remove it).".into()),
+        Entry::Say("  This is final: to use this device again later, you add it back as a new device.".into()),
+    ];
+    if !keys.is_empty() {
+        entries.push(Entry::Say(format!(
+            "  It created {} join key{}: {}",
+            keys.len(),
+            if keys.len() == 1 { "" } else { "s" },
+            keys.iter().map(|k| key_text(k)).collect::<Vec<_>>().join("; ")
+        )));
+        entries.push(Entry::Ask {
+            prompt: format!("  Revoke {} too?", if keys.len() == 1 { "it" } else { "them" }),
+            default_yes: true,
+        });
     }
+    let answers = c.ask(&Screen { entries, question: format!("  Freeze {name} now?"), default_yes: false })?;
+    let revoke_keys = if keys.is_empty() { true } else { answers[0] };
     let mut objects = vec![Object::Freeze { device: dev }];
     let mut revoked = Vec::new();
     if revoke_keys {
@@ -108,10 +107,9 @@ pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bo
             }
         }
     }
-    match mode {
-        Mode::Challenge => owner_sign::challenge(&ps, &objects, me, &auth, json_out),
-        Mode::Queue => {
-            let (added, count, review) = owner_sign::queue(&objects, me)?;
+    match c.finish(&mut ps, &objects, me, &auth, json_out, true).await? {
+        Outcome::Challenged => Ok(()),
+        Outcome::Queued { added, count, review } => {
             if json_out {
                 ui::json_out(&json!({
                     "ok": false, "error": owner_sign::queued_error(), "action": "freeze", "device": device_id(&dev), "queued": true,
@@ -123,8 +121,7 @@ pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bo
             }
             Err(owner_sign::queued_exit())
         }
-        Mode::Sign => {
-            let signed = owner_sign::sign_now(&mut ps, &objects, me, &auth, true).await?;
+        Outcome::Signed(signed) => {
             let freeze_name = owner_sign::names(&signed.object, &signed.signer, signed.hash())[0];
             if json_out {
                 ui::json_out(&json!({
@@ -202,18 +199,22 @@ pub(crate) async fn rename_cmd(device: String, new_name: String, auth: OwnerAuth
     }
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
-    let dev = crate::access_target::resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
+    let c = Ceremony::begin(json_out, yes, &auth)?;
+    let dev = crate::access_target::resolve_device_as(&device, ps.store(), c.attended())?;
     let taken: std::collections::BTreeMap<[u8; 32], String> = crate::device_names::given_names_here().into_iter().collect();
     let Some(object) = rename_object(&taken, dev, &new_name, now_utc_secs()) else {
         return Err(err(ExitKind::Usage, format!("'{new_name}' leaves no usable name (letters, digits and dashes)")));
     };
     let Object::Rename { name: to, .. } = object.clone() else { unreachable!() };
     let from = crate::access_target::label(&dev);
-    match mode {
-        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
-        Mode::Queue => {
-            let (added, count, review) = owner_sign::queue(&[object], me)?;
+    c.ask(&Screen {
+        entries: vec![Entry::Say(format!("Rename {from} ({}) to {to}.", crate::pending_view::fingerprint_long(&dev)))],
+        question: "  Rename it?".into(),
+        default_yes: false,
+    })?;
+    match c.finish(&mut ps, std::slice::from_ref(&object), me, &auth, json_out, true).await? {
+        Outcome::Challenged => Ok(()),
+        Outcome::Queued { added, count, review } => {
             if json_out {
                 ui::json_out(&json!({
                     "ok": false, "error": owner_sign::queued_error(), "action": "rename", "device": device_id(&dev), "queued": true,
@@ -225,12 +226,7 @@ pub(crate) async fn rename_cmd(device: String, new_name: String, auth: OwnerAuth
             }
             Err(owner_sign::queued_exit())
         }
-        Mode::Sign => {
-            ui::say(&format!("Rename {from} ({}) to {to}.", crate::pending_view::fingerprint_long(&dev)));
-            if !confirm_yes_no("  Rename it? [y/N]: ", false)? {
-                return Err(err(ExitKind::Usage, "cancelled"));
-            }
-            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
+        Outcome::Signed(signed) => {
             if json_out {
                 ui::json_out(&json!({ "ok": true, "action": "rename", "device": device_id(&dev), "name": to, "hash": hash_id(&signed.hash()) }));
             } else {
@@ -246,8 +242,8 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
-    let dev = resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
+    let c = Ceremony::begin(json_out, yes, &auth)?;
+    let dev = resolve_device_as(&device, ps.store(), c.attended())?;
     other_device(&dev, &me, "unfreeze")?;
     let name = label(&dev);
     let (frozen, final_cut, _) = cut_state(&ps, &me, &dev);
@@ -262,10 +258,18 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     }
     let objects: Vec<Object> =
         freezes_of(ps.store(), &dev).into_iter().map(|(h, _)| Object::Unfreeze { freeze: h }).collect();
-    match mode {
-        Mode::Challenge => owner_sign::challenge(&ps, &objects, me, &auth, json_out),
-        Mode::Queue => {
-            let (added, count, review) = owner_sign::queue(&objects, me)?;
+    c.ask(&Screen {
+        entries: vec![
+            Entry::Say(format!("Unfreeze {name}? ({})", crate::pending_view::fingerprint(&dev))),
+            Entry::Say("  Undo only a freeze you did not make (a stolen device's spite freeze).".into()),
+            Entry::Say("  A device you lost stays frozen: remove it instead.".into()),
+        ],
+        question: "  Unfreeze it?".into(),
+        default_yes: false,
+    })?;
+    match c.finish(&mut ps, &objects, me, &auth, json_out, true).await? {
+        Outcome::Challenged => Ok(()),
+        Outcome::Queued { added, count, review } => {
             if json_out {
                 ui::json_out(&json!({
                     "ok": false, "error": owner_sign::queued_error(), "action": "unfreeze", "device": device_id(&dev), "queued": true,
@@ -277,14 +281,7 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
             }
             Err(owner_sign::queued_exit())
         }
-        Mode::Sign => {
-            ui::say(&format!("Unfreeze {name}? ({})", crate::pending_view::fingerprint(&dev)));
-            ui::say("  Undo only a freeze you did not make (a stolen device's spite freeze).");
-            ui::say("  A device you lost stays frozen: remove it instead.");
-            if !confirm_yes_no("  Unfreeze it? [y/N]: ", false)? {
-                return Err(err(ExitKind::Usage, "cancelled"));
-            }
-            let signed = owner_sign::sign_now(&mut ps, &objects, me, &auth, true).await?;
+        Outcome::Signed(signed) => {
             let (still, _, _) = cut_state(&ps, &me, &dev);
             if json_out {
                 ui::json_out(&json!({
@@ -411,25 +408,28 @@ pub(crate) async fn remove_cmd(
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
-    let dev = resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
+    let c = Ceremony::begin(json_out, yes, &auth)?;
+    let dev = resolve_device_as(&device, ps.store(), c.attended())?;
     other_device(&dev, &me, "remove")?;
     let name = label(&dev);
     let items: Vec<AddedItem> =
         added_by_device(ps.store(), &dev).into_iter().filter(|it| !undone(ps.store(), it)).collect();
     let protected = protected_devices(&ps, &me);
-    let mut keeps = plan_keep(&items, &keep, &protected, mode == Mode::Sign);
-    if mode == Mode::Sign {
-        ui::say(&format!("Remove {name} ({})", crate::pending_view::fingerprint(&dev)));
-        ui::say("  Removal is permanent. A recovered device comes back only as a new device.");
-        if items.is_empty() {
-            ui::say("  It added nothing with an owner key.");
-        } else {
-            ui::say("  It added (with its owner key):");
-        }
+    let mut keeps = plan_keep(&items, &keep, &protected, c.attended());
+    if c.attended() {
+        let mut entries = vec![
+            Entry::Say(format!("Remove {name} ({})", crate::pending_view::fingerprint(&dev))),
+            Entry::Say("  Removal is permanent. A recovered device comes back only as a new device.".into()),
+            Entry::Say(if items.is_empty() {
+                "  It added nothing with an owner key.".into()
+            } else {
+                "  It added (with its owner key):".into()
+            }),
+        ];
         let names = crate::pending_view::Names::for_objects(items.iter().map(|it| &it.object), crate::access_target::petname_of);
         let (now, tz) = (now_utc_secs(), crate::pending_view::local_tz());
-        for (it, k) in items.iter().zip(keeps.iter_mut()) {
+        let mut asked = Vec::new();
+        for (idx, it) in items.iter().enumerate() {
             let what = crate::pending_view::sentence(&it.object, &names, now, &tz);
             if !keepable(&it.object) {
                 let why = match &it.object {
@@ -440,18 +440,20 @@ pub(crate) async fn remove_cmd(
                     Object::AuthKey { .. } | Object::OwnedKey { .. } => "a join key, made again rather than kept".to_string(),
                     _ => "cannot be re-signed here".to_string(),
                 };
-                ui::say(&format!("    {}  {what}  (remove: {why})", owner_sign::short(&it.name)));
+                entries.push(Entry::Say(format!("    {}  {what}  (remove: {why})", owner_sign::short(&it.name))));
                 continue;
             }
-            let q = format!(
-                "    {}  {what}  keep? [{}]: ",
-                owner_sign::short(&it.name),
-                if *k { "Y/n" } else { "y/N" }
-            );
-            *k = confirm_yes_no(&q, *k)?;
+            entries.push(Entry::Ask {
+                prompt: format!("    {}  {what}  keep?", owner_sign::short(&it.name)),
+                default_yes: keeps[idx],
+            });
+            asked.push(idx);
         }
-        if !confirm_yes_no(&format!("  Remove {name} now? [y/N]: "), false)? {
-            return Err(err(ExitKind::Usage, "cancelled"));
+        // ONE consent: the same question that signs, with the owner key behind
+        // the OS gate; no second "sign with this key?" follows.
+        let answers = c.ask(&Screen { entries, question: format!("  Remove {name} now?"), default_yes: false })?;
+        for (idx, a) in asked.into_iter().zip(answers) {
+            keeps[idx] = a;
         }
     }
     let mut objects = vec![Object::Remove { device: dev }];
@@ -465,10 +467,9 @@ pub(crate) async fn remove_cmd(
         .zip(&keeps)
         .map(|(it, k)| json!({ "name": hash_id(&it.name), "summary": describe_object(&it.object), "keep": k, "keepable": keepable(&it.object) }))
         .collect();
-    match mode {
-        Mode::Challenge => owner_sign::challenge(&ps, &objects, me, &auth, json_out),
-        Mode::Queue => {
-            let (added, count, review) = owner_sign::queue(&objects, me)?;
+    match c.finish(&mut ps, &objects, me, &auth, json_out, !needs_rank2(&objects)).await? {
+        Outcome::Challenged => Ok(()),
+        Outcome::Queued { added, count, review } => {
             if json_out {
                 ui::json_out(&json!({
                     "ok": false, "error": owner_sign::queued_error(), "action": "remove", "device": device_id(&dev), "queued": true, "items": item_json,
@@ -485,8 +486,7 @@ pub(crate) async fn remove_cmd(
             }
             Err(owner_sign::queued_exit())
         }
-        Mode::Sign => {
-            let signed = owner_sign::sign_now(&mut ps, &objects, me, &auth, !needs_rank2(&objects)).await?;
+        Outcome::Signed(signed) => {
             if json_out {
                 ui::json_out(&json!({
                     "ok": true, "action": "remove", "device": device_id(&dev), "hash": hash_id(&signed.hash()), "items": item_json,

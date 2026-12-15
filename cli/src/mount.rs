@@ -951,7 +951,7 @@ pub async fn interactive_mount_fancy(server: &str, relay: bool) -> Result<()> {
         prev_lines = render_mount_ui(&header, &display, sel, &filter, filter_active, prev_lines);
 
         // Read event
-        let ev = event::read()?;
+        let ev = crate::keys::read()?;
         let Event::Key(k) = ev else { continue };
         if k.kind == KeyEventKind::Release {
             continue;

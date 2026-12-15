@@ -663,6 +663,21 @@ async fn poll_loop(
             }
         }
 
+        // 3b. A listener nobody holds anymore (its `NetstackListener` was
+        // dropped, as `expose` does when it rebinds a port) retires its armed
+        // sockets BEFORE the stack runs: a SYN must never be answered by a
+        // socket whose accepted stream has nowhere to go.
+        let mut at = 0;
+        while at < socks.len() {
+            if socks[at].listen.as_ref().is_some_and(|(_, sink)| sink.is_closed()) {
+                let rec = socks.remove(at);
+                sockets.get_mut::<tcp::Socket>(rec.handle).abort();
+                sockets.remove(rec.handle);
+            } else {
+                at += 1;
+            }
+        }
+
         // 4. run the stack (packet-level panics on hostile input stay contained).
         let now = Instant::now();
         let polled = std::panic::AssertUnwindSafe(|| iface.poll(now, dev, sockets));
@@ -703,7 +718,9 @@ async fn poll_loop(
                         _ => OverlayAddr::V6(my_addr),
                     };
                     // Re-arm the port either way so it keeps serving other peers.
-                    new_listens.push((at, sink.clone()));
+                    if !sink.is_closed() {
+                        new_listens.push((at, sink.clone()));
+                    }
                     let over = total_socks >= MAX_SOCKETS
                         || *per_src.get(&src).unwrap_or(&0) >= MAX_PER_SOURCE;
                     if over {
@@ -1075,6 +1092,50 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0, "EOF, not data");
         server.await.unwrap();
+    }
+
+    /// `expose` rebinds a port when its peers change: the old listener is
+    /// dropped and a new one is bound on the same endpoint. The dropped
+    /// listener's armed sockets must go with it. They used to stay and re-arm
+    /// forever, so a SYN could land on one, its accepted stream went to a
+    /// receiver nobody held and was dropped, and the dialer saw the connection
+    /// close at once ("nothing is listening behind the exposed port") while the
+    /// new listener was bound and healthy.
+    #[tokio::test]
+    async fn a_rebound_listener_takes_every_connection_not_its_dropped_predecessor() {
+        let a_addr: Ipv6Addr = "fdf1:1af7:c30d:aad::1".parse().unwrap();
+        let b_addr: Ipv6Addr = "fdf1:1af7:c30d:bbd::1".parse().unwrap();
+        let a = Arc::new(NetstackTun::open("tunlion0", &format!("{a_addr}/128"), 1280).unwrap());
+        let b = Arc::new(NetstackTun::open("tunlion0", &format!("{b_addr}/128"), 1280).unwrap());
+        cross_wire(a.clone(), b.clone(), 0);
+        let first = b.listen_on(std::net::IpAddr::V6(b_addr), 9200).await.unwrap();
+        drop(first);
+        let second = b.listen_on(std::net::IpAddr::V6(b_addr), 9200).await.unwrap();
+        let server = tokio::spawn(async move {
+            let mut taken = 0usize;
+            while let Ok((mut s, _src)) = second.accept_v6().await {
+                use tokio::io::AsyncWriteExt;
+                let _ = s.write_all(b"hi").await;
+                taken += 1;
+                if taken == 12 {
+                    break;
+                }
+            }
+            taken
+        });
+        for i in 0..12 {
+            let mut client = tokio::time::timeout(Duration::from_secs(3), a.dial(b_addr, 9200))
+                .await
+                .expect("dial timed out")
+                .expect("dial failed");
+            let mut buf = [0u8; 2];
+            let n = tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("connection {i}: no answer"))
+                .unwrap_or_else(|e| panic!("connection {i} was closed by a dropped listener's socket: {e}"));
+            assert_eq!(n, 2);
+        }
+        assert_eq!(server.await.unwrap(), 12);
     }
 
     /// Cross-wire two stacks' datagram planes, optionally DROPPING every `drop_nth`

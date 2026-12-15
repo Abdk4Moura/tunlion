@@ -144,19 +144,22 @@ impl LivenessProbes {
     }
 
     /// A `reach-pong` arrived on link `pid`. Wake its waiter only when the
-    /// nonce, the link AND the peer the link names all match; an unknown,
-    /// late, peer-mismatched or other-link pong - or one on a link that no
-    /// longer names its peer - is ignored and leaves any waiter intact.
-    /// Returns whether a live waiter was woken (a send that fails because its
-    /// receiver is already gone returns `false`).
-    pub fn answered(&self, peer: Option<&str>, pid: &str, pong: &Value) -> bool {
+    /// nonce, the link AND the peer match, where "the link reaches the peer"
+    /// is `reaches`: the SAME predicate placement used to choose the link
+    /// (`conn::link_reaches`), so a probe the daemon placed by a device's key
+    /// name is answered by a link that proved that device by name, and the
+    /// other way round. An unknown, late, peer-mismatched or other-link pong
+    /// is ignored and leaves any waiter intact. Returns whether a live waiter
+    /// was woken (a send that fails because its receiver is already gone
+    /// returns `false`).
+    pub fn answered(&self, reaches: &dyn Fn(&str) -> bool, pid: &str, pong: &Value) -> bool {
         let Some(nonce) = pong["n"].as_u64() else {
             return false;
         };
         let tx = {
             let mut waiters = self.state.waiters.lock().unwrap_or_else(|e| e.into_inner());
             let matches = waiters.get(&nonce).is_some_and(|w| {
-                w.pid == pid && peer.is_some_and(|p| w.peer.eq_ignore_ascii_case(p))
+                w.pid == pid && reaches(&w.peer)
             });
             if matches {
                 waiters.remove(&nonce).map(|w| w.tx)
@@ -1307,13 +1310,13 @@ mod liveness_tests {
         assert_eq!(ping["type"], json!("reach-ping"));
         let pong = liveness_pong(&ping);
         assert_eq!(pong, json!({ "type": "reach-pong", "n": n }));
-        assert!(probes.answered(Some("alice"), "pid-a", &pong));
+        assert!(probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong));
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(1), first.answered()).await,
             Ok(true)
         ));
         assert!(
-            !probes.answered(Some("alice"), "pid-a", &pong),
+            !probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong),
             "a pong answers one waiter, never a second probe"
         );
         assert!(
@@ -1324,11 +1327,33 @@ mod liveness_tests {
             second.nonce()
         );
         assert_eq!(probes.outstanding(), 1);
-        assert!(!probes.answered(Some("alice"), "pid-a", &pong_reply(999_999_999)));
-        assert!(!probes.answered(Some("alice"), "pid-a", &json!({ "type": "reach-pong" })));
-        assert!(!probes.answered(Some("alice"), "pid-a", &pong_reply(0)));
+        assert!(!probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_reply(999_999_999)));
+        assert!(!probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &json!({ "type": "reach-pong" })));
+        assert!(!probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_reply(0)));
         assert_eq!(probes.outstanding(), 1);
         assert!(liveness_window() >= Duration::from_millis(1));
+    }
+
+    /// One rule decides whether a link reaches a peer: placement's. No host
+    /// matches a pong by the link's proven name (a second spelling that missed
+    /// whenever the probe was placed by key name). Source guard over the
+    /// three hosts' `reach_pong`, plus the detector run on the old shape.
+    #[test]
+    fn every_host_matches_a_pong_by_the_placement_rule() {
+        fn reach_pong_body(src: &str) -> String {
+            let at = src.find("async fn reach_pong").expect("a reach_pong");
+            let rest = &src[at..];
+            rest[..rest.find("\n    }\n").map_or(rest.len(), |e| e + 7)].to_string()
+        }
+        fn uses_name(body: &str) -> bool {
+            body.contains("link_peer_name")
+        }
+        assert!(uses_name("let peer = conn.link_peer_name(pid);\n self.liveness.answered(peer.as_deref(), pid, v);"), "the detector sees the old shape");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for f in ["src/sim/world.rs", "../tunlion-core/src/host.rs", "../../cli/src/recv_ports.rs"] {
+            let src = std::fs::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+            assert!(!uses_name(&reach_pong_body(&src)), "{f}: reach_pong matches by the link's name, not link_reaches");
+        }
     }
 
     /// A probe belongs to the peer and link it was sent on. A pong carrying the
@@ -1340,20 +1365,20 @@ mod liveness_tests {
         let mut wait = probes.register("Alice", "pid-a");
         let pong = pong_reply(wait.nonce());
         assert!(
-            !probes.answered(Some("bob"), "pid-a", &pong),
+            !probes.answered(&|p: &str| p.eq_ignore_ascii_case("bob"), "pid-a", &pong),
             "another peer's pong must not complete this probe"
         );
         assert!(
-            !probes.answered(Some("alice"), "pid-b", &pong),
+            !probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-b", &pong),
             "the same nonce on another link must not complete this probe"
         );
         assert!(
-            !probes.answered(None, "pid-a", &pong),
+            !probes.answered(&|_: &str| false, "pid-a", &pong),
             "a link that no longer names its peer cannot confirm a probe"
         );
         assert_eq!(probes.outstanding(), 1);
         assert!(
-            probes.answered(Some("alice"), "pid-a", &pong),
+            probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong),
             "peer names match case-insensitively, exactly as warm selection does"
         );
         assert!(matches!(
@@ -1382,7 +1407,7 @@ mod liveness_tests {
         let pong_b = pong_reply(probe_b.nonce());
 
         // B's pong is foreign to A: it matches no waiter there.
-        assert!(!engine_a.answered(Some("alice"), "pid-a", &pong_b));
+        assert!(!engine_a.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_b));
         assert_eq!(engine_a.outstanding(), 1);
         assert!(
             tokio::time::timeout(Duration::from_millis(20), probe_a.answered())
@@ -1392,7 +1417,7 @@ mod liveness_tests {
         );
 
         // B's own registry accepts it; A is still outstanding.
-        assert!(engine_b.answered(Some("alice"), "pid-a", &pong_b));
+        assert!(engine_b.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_b));
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(1), probe_b.answered()).await,
             Ok(true)
@@ -1401,10 +1426,10 @@ mod liveness_tests {
         assert_eq!(engine_a.outstanding(), 1);
 
         // A's pong is foreign to B for the same reason.
-        assert!(!engine_b.answered(Some("alice"), "pid-a", &pong_a));
+        assert!(!engine_b.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_a));
 
         // A's own registry accepts it; only now does A wake.
-        assert!(engine_a.answered(Some("alice"), "pid-a", &pong_a));
+        assert!(engine_a.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_a));
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(1), probe_a.answered()).await,
             Ok(true)
@@ -1422,7 +1447,7 @@ mod liveness_tests {
         drop(wait);
         assert_eq!(probes.outstanding(), 0);
         assert!(
-            !probes.answered(Some("alice"), "pid-a", &pong_reply(n)),
+            !probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_reply(n)),
             "a late pong cannot wake a dropped waiter"
         );
     }

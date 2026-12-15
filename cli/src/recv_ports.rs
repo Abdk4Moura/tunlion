@@ -793,13 +793,12 @@ impl RecvDaemon for CliRecv {
         }
     }
     async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        // A PROVEN name, else the exact current-store device binding of a LAN
-        // link. Never the display/roster name: a pong may only wake the probe
-        // for the peer that link actually reaches.
-        let peer = conn.link_peer_name(pid);
-        let answered = self.liveness.answered(peer.as_deref(), pid, v);
+        // A pong may only wake the probe for a peer that link actually
+        // reaches, by the one rule that placed the probe on it
+        // (`link_reaches`): never a display or roster name.
+        let answered = self.liveness.answered(&|peer: &str| filament_peerloop::conn::link_reaches(conn, pid, peer), pid, v);
         self.log.debug(&format!(
-            "reach-pong receive pid={pid} peer={peer:?} matched={answered} outstanding={}",
+            "reach-pong receive pid={pid} matched={answered} outstanding={}",
             self.liveness.outstanding(),
         ));
     }

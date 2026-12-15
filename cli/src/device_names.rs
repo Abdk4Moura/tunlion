@@ -158,6 +158,47 @@ pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
     PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or_default()
 }
 
+/// What the owner's signed objects say `key` is to this mesh ([`Standing`]):
+/// the one membership answer every surface reads (the listing's `state`, the
+/// refusal an initiator prints before it dials). `Outside` when this device
+/// holds no access store: it has no opinion.
+pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::Standing {
+    use filament_peerloop::access_store::{standing_of, PersistentAccessStore, Standing};
+    let now = crate::identity::now_secs();
+    let me = crate::overlay::overlay_pubkey_bytes().ok();
+    let read = |ps: &PersistentAccessStore| standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now);
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.unwrap_or(Standing::Outside);
+    }
+    let dir = crate::platform::Paths::config_dir();
+    if !PersistentAccessStore::exists(&dir) {
+        return Standing::Outside;
+    }
+    PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or(Standing::Outside)
+}
+
+/// The refusal for a command aimed at a device the owner removed or froze, in
+/// the cause's own words, before anything is dialled: the device would answer
+/// "not granted" about a mesh it no longer belongs to. None for any other
+/// standing. Pure.
+pub(crate) fn standing_refusal(name: &str, standing: filament_peerloop::access_store::Standing) -> Option<String> {
+    use filament_peerloop::access_store::Standing;
+    match standing {
+        Standing::Removed => Some(format!("{name} was removed from this mesh by its owner; it comes back only as a new device")),
+        Standing::Frozen => Some(format!("{name} is frozen by its owner; nothing reaches it until it is unfrozen")),
+        Standing::InMesh | Standing::Outside => None,
+    }
+}
+
+/// [`standing_refusal`] for a device named on the command line, by the key its
+/// name resolves to. None when the name is no known device or it is in good
+/// standing.
+pub(crate) fn named_standing_refusal(name: &str) -> Option<String> {
+    let known = known_devices();
+    let key = key_named(&known, &given_names_here(), name)?;
+    standing_refusal(name, standing_here(&key))
+}
+
 /// The names the owner gave their devices, by key, read from the owner-signed
 /// `Enrol` and `Rename` objects ([`filament_peerloop::access_store::owner_given_names`]):
 /// the same on every device, whether or not the device is online. Empty when
@@ -314,8 +355,14 @@ pub(crate) fn key_named(
 /// pair secret), each sibling on the owner-signed roster, and each device
 /// that is a member of this mesh through a join key.
 pub(crate) fn known_devices() -> Vec<Known> {
-    let records = crate::devices_store::store().devices_records();
-    let paired: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
+    // One read of the records (the listing's snapshot inside a scope): the
+    // paired names are the records holding a secret, as `devices_load` says.
+    let records = crate::listing_snapshot::device_records();
+    let paired: Vec<String> = records
+        .iter()
+        .filter(|d| d["secret"].as_str().is_some())
+        .filter_map(|d| d["name"].as_str().map(str::to_string))
+        .collect();
     let known = known_from(&records, &paired, &crate::roster::roster_device_names(), &member_keys_here());
     let given = given_names_here();
     let known = match crate::overlay::overlay_pubkey_bytes() {
@@ -706,6 +753,18 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_removed_or_frozen_device_is_refused_in_its_own_words() {
+        use filament_peerloop::access_store::Standing;
+        let removed = standing_refusal("b", Standing::Removed).unwrap();
+        assert!(removed.contains("removed") && !removed.contains("not granted"), "{removed}");
+        let frozen = standing_refusal("b", Standing::Frozen).unwrap();
+        assert!(frozen.contains("frozen"), "{frozen}");
+        assert_eq!(standing_refusal("b", Standing::InMesh), None);
+        assert_eq!(standing_refusal("b", Standing::Outside), None);
+    }
+
+
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
@@ -942,30 +1001,6 @@ mod addr_tests {
         for asked in ["dovm", key_name.as_str()] {
             assert_eq!(key_named(&known, &given, asked), Some(key), "{asked}");
         }
-    }
-}
-
-/// How many other devices this one knows: every device the one resolver
-/// lists (pairing records, owner Enrols, roster entries, join-key members),
-/// not only the pairing records. The one count `status` prints.
-pub(crate) fn known_device_count() -> usize {
-    count_others(&known_devices())
-}
-
-/// The devices of `known` other than this one. Pure.
-pub(crate) fn count_others(known: &[Known]) -> usize {
-    known.iter().filter(|k| !k.is_self).count()
-}
-
-#[cfg(test)]
-mod count_tests {
-    use super::*;
-
-    #[test]
-    fn the_count_includes_owner_enrolled_devices_and_not_this_one() {
-        let k = |n: &str, key: u8, me: bool| Known { name: n.into(), key: Some([key; 32]), addr: None, is_self: me };
-        assert_eq!(count_others(&[k("me", 1, true), k("dovm", 2, false), k("nas", 3, false)]), 2);
-        assert_eq!(count_others(&[k("me", 1, true)]), 0);
     }
 }
 

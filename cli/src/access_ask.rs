@@ -251,7 +251,7 @@ fn custom() -> Result<Option<Ask>> {
             ui::paint(ui::Tone::Dim, &preview),
             ui::paint(ui::Tone::Dim, "(enter to ask, esc back)")
         ));
-        let Event::Key(k) = event::read()? else { continue };
+        let Event::Key(k) = crate::keys::read()? else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
         }

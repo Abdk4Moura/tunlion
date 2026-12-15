@@ -543,7 +543,7 @@ pub(crate) const POLKIT_RESOLVED_RULE_PATH: &str = "/etc/polkit-1/rules.d/50-tun
 
 /// The polkit rule that lets the system service's user (not root, only
 /// CAP_NET_ADMIN) tell systemd-resolved about the overlay link's DNS: the four
-/// resolve1 actions `resolvectl` needs to point one link at the name responder,
+/// resolve1 actions the resolver adapter calls to point one link at the name responder,
 /// for that one user and nothing else. Without it resolved refuses a
 /// non-root caller and `ping dovm` cannot work. Pure.
 pub(crate) fn polkit_resolved_rule(user: &str) -> String {

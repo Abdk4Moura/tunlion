@@ -185,10 +185,7 @@ pub async fn proxy_serve(
 ) -> Result<()> {
     let host_example = crate::l3::device_host("<device>", crate::l3::mesh_name().as_deref());
     let usage = proxy_usage_lines(bind, port);
-    #[cfg(unix)]
-    let no_daemon = !crate::ctl::daemon_present().await;
-    #[cfg(not(unix))]
-    let no_daemon = false;
+    let no_daemon = crate::platform::warm_daemon_missing().await;
     crate::render::proxy_serve_banner(&host_example, &usage, no_daemon);
     // Per-peer self-healing cold links, started lazily on first use of a peer (only
     // when the warm daemon path misses), mirroring `forward`'s cold manager.
@@ -656,10 +653,15 @@ pub(crate) fn mesh_verdict(l2: Option<&str>, l3: Option<&str>) -> Option<MeshFai
     })
 }
 
-/// The mesh member a key name (20 to 64 hex characters) names in this
-/// device's access store, if exactly one does.
+/// The mesh member `peer` names in this device's access store, if exactly one
+/// does: by its signed name, its key name or any prefix of its key, resolved by
+/// the one name-to-key resolver (`resolve_expose_peer_device_key`, which every
+/// verb uses) and then required to be a member. The pair store is not asked: a
+/// device the owner enrolled and this one never paired with is dialled by
+/// membership, and a second, key-name-only reading of "who can I dial" left a
+/// sibling reachable by `exec` and `reach` but not by the proxy.
 fn access_member_for(peer: &str) -> Option<[u8; 32]> {
-    use filament_peerloop::access_store::{PersistentAccessStore, member_by_key_name, member_keys};
+    use filament_peerloop::access_store::{PersistentAccessStore, member_keys};
     let dir = crate::platform::Paths::config_dir();
     if !PersistentAccessStore::exists(&dir) {
         return None;
@@ -667,7 +669,7 @@ fn access_member_for(peer: &str) -> Option<[u8; 32]> {
     let ps = PersistentAccessStore::open(&dir).ok()?;
     let me = crate::overlay::overlay_pubkey_bytes().ok();
     let members = member_keys(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs());
-    member_by_key_name(&members, peer)
+    crate::owner_proof::resolve_expose_peer_device_key(peer).filter(|k| members.contains(k))
 }
 
 /// The device label a proxied host names, when it is one: `<label>.<mesh>`,

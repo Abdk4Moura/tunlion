@@ -61,7 +61,12 @@ def main():
     sp.add_argument("--devices", default="a,b,c")
     gp = sub.add_parser("graph")
     gp.add_argument("--devices", type=int, default=3)
+    sub.add_parser("mapping", help="check MAPPING.json against the tree")
+    sub.add_parser("discover", help="rewrite DISCOVERY.md from MAPPING.json")
     args = p.parse_args()
+    if args.cmd in ("mapping", "discover"):
+        from . import mapping_check
+        sys.exit(mapping_check.main([args.cmd] if args.cmd == "discover" else []))
     if args.cmd == "serve":
         serve(args.devices.split(","))
     else:

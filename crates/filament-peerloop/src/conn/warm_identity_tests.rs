@@ -483,6 +483,41 @@ async fn warm_reuse_rides_only_the_link_whose_far_end_is_the_daemon() {
     assert!(conn.has_link_to("studio"));
 }
 
+/// A reach probe is placed by a device's KEY NAME (the CLI resolves a signed
+/// name to the key) and the link that proved the device by name answers it:
+/// the pong must wake the probe by the rule that placed it. Matching the
+/// link's proven name against the probe's spelling left every reach to a
+/// sibling this device never paired with "unreachable" while exec, L3 and the
+/// daemon's own link to it were fine.
+#[tokio::test]
+async fn a_pong_on_the_link_that_placed_a_probe_wakes_it_whatever_the_spelling() {
+    let key = [9u8; 32];
+    let key_name = crate::device_ref::DeviceRef::for_key(&key, None).key_name;
+    let mut link = direct_link("sid-sib", "boxb", "boxb", FakeQuic::flowing());
+    link.peer_daemon = true;
+    link.identity_state = filament_cap::capability::IdentityState::Resolved;
+    link.identity_binding = filament_cap::capability::BindingStrength::Proven;
+    link.identity_device_pub = Some(key);
+    link.identity_proven_fps = None;
+    let host = Arc::new(TestHost::default());
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+    conn.links.insert("sid-sib".to_string(), link);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+
+    assert_eq!(conn.link_peer_name("sid-sib").as_deref(), Some("boxb"), "the link names the device by its proven name");
+    assert_ne!(conn.link_peer_name("sid-sib").as_deref(), Some(key_name.as_str()), "which is not the spelling the probe used");
+    assert!(warm_link_for(&conn, &key_name).is_some(), "placement finds the link by the key name");
+    let probes = crate::daemon_ctl::LivenessProbes::new();
+    let mut wait = probes.register(&key_name, "sid-sib");
+    let pong = crate::daemon_ctl::liveness_pong(&crate::daemon_ctl::liveness_ping(wait.nonce()));
+    assert!(
+        probes.answered(&|peer: &str| link_reaches(&conn, "sid-sib", peer), "sid-sib", &pong),
+        "the pong on the placed link must wake the probe"
+    );
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(1), wait.answered()).await, Ok(true)));
+}
+
 #[tokio::test]
 async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust() {
     fn lan_link(pid: &str) -> Link {

@@ -42,7 +42,7 @@ default = [
 mesh = ["dep:filament-overlay"]
 # The L3 packet plane: kernel TUN/Wintun and the userspace smoltcp netstack,
 # with the same start/dial/bind API the CLI daemon uses. Implies mesh.
-l3 = ["mesh", "dep:smoltcp", "dep:wintun"]
+l3 = ["mesh", "dep:smoltcp", "dep:wintun", "dep:zbus"]
 # The receive dispatch loop and its host capability traits. Default-on for the
 # CLI; a reduced consumer that only wants the mechanics can omit it.
 dispatch = []
@@ -139,6 +139,12 @@ smoltcp = { version = "0.12", default-features = false, features = ["std", "medi
 # arm is std-only (Windows mounts go through WinFsp). Same version as the CLI.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Linux: the one resolver adapter talks to systemd-resolved (org.freedesktop.
+# resolve1) over the system bus. No subprocess, so no dependence on which
+# flags the installed resolvectl knows. Pure Rust, blocking calls.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"], optional = true }
 
 # The receive `.part` open refuses a reparse point (symlink/junction) by reading
 # the handle's attributes, exactly as the CLI's copy did. Same pinned version and

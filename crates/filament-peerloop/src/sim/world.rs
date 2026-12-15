@@ -921,8 +921,7 @@ impl RecvDaemon for SimDaemon {
     }
 
     async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        let peer = conn.link_peer_name(pid);
-        self.liveness.answered(peer.as_deref(), pid, v);
+        self.liveness.answered(&|peer: &str| crate::conn::link_reaches(conn, pid, peer), pid, v);
     }
 
     fn peer_present(

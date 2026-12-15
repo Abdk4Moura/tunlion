@@ -184,6 +184,19 @@ pub(super) fn config_dir_key(dir: &Path) -> String {
 
 // ------------------------------------------------------------ serving user --
 
+/// Whether no warm daemon is here to carry a stream; a proxy says so in its
+/// banner. Windows has no warm path to miss, so it never says it.
+pub async fn warm_daemon_missing() -> bool {
+    #[cfg(unix)]
+    {
+        !crate::ctl::daemon_present().await
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// The login name of the user this process runs as, from the password database
 /// (`getpwuid_r(geteuid())`), falling back to `$USER` / `$LOGNAME`. The
 /// environment is the fallback, not the source: a daemon started from cron, a
