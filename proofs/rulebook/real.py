@@ -520,18 +520,13 @@ class LocalMesh:
                 for b in up:
                     if a != b:
                         l3[f"{a}>{b}"] = self._l3(a, b, names)
-<<<<<<< HEAD
                         dns[f"{a}>{b}"] = self._dns(a, b, names)
             obs["l3"], obs["dns"] = l3, dns
-            if time.time() > deadline or (all(l3[k] == want["l3"][k] for k in l3 if k in want["l3"])
-                                          and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])):
-=======
-            obs["l3"], obs["dns"] = l3, dict(l3)
             # Settled means every claim agrees, names included: a signed name
             # reaching a device is part of what the bound is about.
             obs["settled_after"] = round(time.time() - (deadline - BOUND), 1)
-            if time.time() > deadline or oracle.settled(want, l3, names):
->>>>>>> origin/work/fresh-mesh
+            if time.time() > deadline or (oracle.settled(want, l3, names)
+                                          and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])):
                 break
         if os.environ.get("RULEBOOK_TIMING"):
             import sys; print("settled_after", obs.get("settled_after"), file=sys.stderr, flush=True)
