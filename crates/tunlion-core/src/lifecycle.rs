@@ -170,6 +170,26 @@ impl Core {
     ) -> Result<RemovalReceipt, CoreError> {
         let store = DeviceStore::open(&self.dir);
         let records = store.devices_snapshot().map_err(crate::store_err)?;
+        // The one resolver: a name the list shows (the owner's signed name),
+        // or the name the record carries.
+        let shown = crate::devices::device_entries(&self.dir, &store)?;
+        let entry = shown.iter().find(|e| {
+            e.record["name"].as_str() == Some(name) || e.record["recordName"].as_str() == Some(name)
+        });
+        if let Some(entry) = entry.filter(|e| e.member_key.is_some()) {
+            // A member the owner enrolled and no record here holds: there is
+            // nothing on this device to remove. Only the owner's key removes it.
+            if mode != RemovalMode::Restore {
+                let shown_name = entry.record["name"].as_str().unwrap_or(name);
+                return Err(CoreError::Usage(format!(
+                    "'{shown_name}' is one of your owner's devices, so only a device that holds the owner key can remove it (tunlion remove {shown_name})"
+                )));
+            }
+        }
+        let record_name = entry
+            .and_then(|e| e.record["recordName"].as_str().map(str::to_string))
+            .unwrap_or_else(|| name.to_string());
+        let name = record_name.as_str();
         let record = records
             .iter()
             .find(|record| record["name"].as_str() == Some(name));

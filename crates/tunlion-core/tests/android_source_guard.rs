@@ -37,6 +37,8 @@ const RULES: &[Rule] = &[
         allowed: &["Connect.kt", "DevicePage.kt", "AskMyPhone.kt", "Feedback.kt"],
     },
     Rule { needle: "chunked(4)", also: None, use_instead: "the key words the core gives (DeviceFacts), never formatted from a key here", allowed: &[] },
+    Rule { needle: "Build.MODEL", also: None, use_instead: "Core.device_name(), the name the owner signed", allowed: &[] },
+    Rule { needle: "devices.count {", also: None, use_instead: "Core.device_counts(), the one count behind \"N of M online\"", allowed: &[] },
     Rule { needle: "canAttemptSend", also: None, use_instead: "DeviceAccess.may_send from the core", allowed: &[] },
     Rule { needle: "isEffective(", also: None, use_instead: "DeviceAccess.may_send / may_shell from the core", allowed: &[] },
     Rule { needle: "isPairingCode", also: None, use_instead: "classify_join_text from the core", allowed: &[] },

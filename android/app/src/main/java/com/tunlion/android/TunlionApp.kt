@@ -503,7 +503,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
                             }
                             SettingGroup("This phone") {
-                                SettingRow("Name", status.deviceName ?: android.os.Build.MODEL)
+                                SettingRow("Name", status.deviceName ?: "This phone")
                                 Hairline()
                                 SettingRow("Identity", identitySetting(role))
                                 Hairline()

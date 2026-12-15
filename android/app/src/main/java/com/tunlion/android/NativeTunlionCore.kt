@@ -3,7 +3,6 @@ package com.tunlion.android
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
 import java.io.File
@@ -48,7 +47,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     private var pending: PendingIdentity? = null
     @Volatile private var publicationError: String? = null
     @Volatile private var lastSend: CoreSendReport? = null
-    @Volatile private var cached = CoreStatus(deviceName = Build.MODEL)
+    @Volatile private var cached = CoreStatus()
     override fun status() = cached
 
     internal fun receivedFiles() = ReceivedFiles(context, config, inbox)
@@ -74,6 +73,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     override suspend fun refresh(): CoreStatus = withContext(Dispatchers.IO) {
         val snapshot = session.status()
         val devices = session.devices().map(::coreDevice)
+        val counts = session.deviceCounts()
         // The typed status is the only source for whether invitations are
         // linked. The binding exposing preview/join is not a claim that this
         // build enables enrollment, and a hardcoded true would be a guess.
@@ -85,7 +85,9 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             // the core's membership says it is set up.
             identityLoaded = identityLoadedFrom(snapshot.fingerprint, membership(snapshot.membership), devices.isNotEmpty()),
             membership = membership(snapshot.membership),
-            deviceName = Build.MODEL,
+            // The name the owner signed for this phone, or the one it was given: the core's, never the model.
+            deviceName = session.deviceName(),
+            devicesTotal = counts.total.toInt(), devicesOnline = counts.online?.toInt(),
             fingerprint = snapshot.fingerprint, engineLinked = true,
             engineRunning = EngineState.phase.value == EnginePhase.AVAILABLE && snapshot.engine == NativeEngineState.RUNNING,
             engineError = EngineState.error ?: publicationError,

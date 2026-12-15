@@ -61,8 +61,6 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
     val tl = LocalTl.current
     val view = LocalView.current
     val on = status.engineRunning
-    val online = status.devices.count { it.link is LinkState.Online }
-    val total = status.devices.size
     val moving = phase == EnginePhase.STARTING || phase == EnginePhase.STOPPING
     val word = when (phase) {
         EnginePhase.STARTING -> "Connecting…"
@@ -74,7 +72,7 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s16)) {
         LiveMark(on = on, busy = moving, modifier = Modifier.size(44.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(status.deviceName ?: android.os.Build.MODEL, style = TlType.title, color = tl.ink)
+            Text(status.deviceName ?: "This phone", style = TlType.title, color = tl.ink)
             // One text, so at large font sizes it wraps as a sentence rather than as two columns.
             AnimatedContent(word, transitionSpec = {
                 (fadeIn(tween(200, 60)) + slideInVertically(spring(stiffness = Spring.StiffnessMediumLow)) { it / 2 }) togetherWith
@@ -82,9 +80,10 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
             }, label = "state") { text ->
                 Text(androidx.compose.ui.text.buildAnnotatedString {
                     withStyle(androidx.compose.ui.text.SpanStyle(color = if (on) tl.ok else tl.sub, fontWeight = FontWeight.Medium)) { append(text) }
-                    // Only when the core knows presence for some device: unknown is not offline.
-                    if (total > 0 && status.devices.any { it.online != null })
-                        withStyle(androidx.compose.ui.text.SpanStyle(color = tl.sub)) { append("  ·  $online of $total online") }
+                    // The core's count; null online means the core cannot tell, which is not offline.
+                    status.devicesOnline?.takeIf { status.devicesTotal > 0 }?.let { online ->
+                        withStyle(androidx.compose.ui.text.SpanStyle(color = tl.sub)) { append("  ·  $online of ${status.devicesTotal} online") }
+                    }
                 }, style = TlType.small, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
@@ -174,8 +173,7 @@ internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Uni
     val quiet = remember(devices) { devices.filter { it.relationship == CoreRelationship.TEMPORARY || it.link is LinkState.Offline } }
     val shown = remember(devices, quiet) { devices - quiet.toSet() }
     val yours = remember(shown) { shown.filter { it.relationship == CoreRelationship.FLEET } }
-    val fleetCount = remember(devices) { devices.count { it.relationship == CoreRelationship.FLEET } }
-    LaunchedEffect(fleetCount) { if (fleetCount > 0) android.util.Log.i("TunlionEnrol", "HOME_FLEET count=$fleetCount") }
+    LaunchedEffect(devices.size) { if (devices.isNotEmpty()) android.util.Log.i("TunlionEnrol", "HOME_DEVICES count=${devices.size}") }
     val shared = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED || it.relationship == CoreRelationship.UNKNOWN } }
     var open by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s20)) {
