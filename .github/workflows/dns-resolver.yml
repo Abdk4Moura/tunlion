@@ -7,10 +7,6 @@ name: dns-resolver
 
 on:
   workflow_dispatch:
-  # TEMPORARY: a workflow not yet on the default branch cannot be dispatched.
-  push:
-    branches: [work/dns-resolver]
-    paths: [.github/workflows/dns-resolver.yml, scripts/dns-resolver-netns.sh]
 
 permissions:
   contents: read
