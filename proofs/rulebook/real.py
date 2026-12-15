@@ -317,10 +317,33 @@ class LocalMesh:
         assert rc == 0, out
 
     def do_remove(self, st, d):
+        """Owner remove as a person does it on a primary: at a terminal, the
+        screen, `y`, and the owner key signs (no phrase). Without a terminal the
+        command only queues for `pending confirm` (F35), so the oracle drives
+        the terminal ceremony the product has."""
         owner = self.owner_of(st)
-        rc, out = self.run(owner, ["remove", self._name_seen(owner, d), "--phrase-file", "-", "--yes"],
-                           stdin=self._phrase(st))
-        assert rc == 0, out
+        pid, fd = self._pty(owner, ["remove", self._name_seen(owner, d)])
+        got, buf = self._read_until(fd, r"now\? \[y/N\]", 60)
+        assert got, "remove never asked: " + buf[-300:]
+        self._answer(fd, "y")
+        # Today's terminal ceremony asks again to sign with the owner key and
+        # once per dependent object; the driver answers what it is asked until
+        # the command ends (the one owner_ceremony will ask once).
+        for _ in range(8):
+            got, buf = self._read_until(fd, r"\[Y/n\]", 6)
+            if not got:
+                break
+            self._answer(fd, "")
+        self._read_until(fd, r"\Z\A", 20)
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if not done:
+                os.kill(pid, signal.SIGTERM)
+                os.waitpid(pid, 0)
+                raise AssertionError("remove did not finish: " + buf[-300:])
+        except ChildProcessError:
+            pass
+        os.close(fd)
 
     def do_grant(self, st, a, b):
         tgt = self.devs[b]
