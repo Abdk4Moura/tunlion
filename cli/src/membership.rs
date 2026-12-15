@@ -254,7 +254,7 @@ pub(crate) fn vouch_needs_consent_msg(who: &str, a: &str, b: &str) -> String {
     let w = crate::refusal::word(who);
     format!(
         "{who} is not enrolled in your mesh right now (someone else's, only paired, or frozen), so nothing was introduced: an introduction adds a device it never agreed to.\n  \
-         If {who} is yours, enrol it first:  tunlion owner join-code, then  tunlion join <code>  on {w}\n  \
+         If {who} is yours, enrol it first:  tunlion add --for device, then  tunlion join <code>  on {w}\n  \
          If it is someone else's, its person agrees by pairing with a code (files only): on {other} run  tunlion add --for person --name {w}  and on {who}  tunlion join <code>"
     )
 }
@@ -600,7 +600,7 @@ mod depart_tests {
         assert!(msg.contains("certificates stay what makes them yours"), "{msg}");
         let msg = vouch_needs_consent_msg("carol", "laptop", "carol");
         assert!(msg.contains("tunlion add --for person --name carol"), "{msg}");
-        assert!(msg.contains("tunlion owner join-code"), "{msg}");
+        assert!(msg.contains("tunlion add --for device"), "{msg}");
     }
 
     use super::*;

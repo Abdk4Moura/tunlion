@@ -79,10 +79,10 @@ The cut budget counts only the owner's rank-2 cuts.
 
 STATE <-> CODE MAPPING (origin/main as of c54334b07, and what step 4 changes)
 ------------------------------------------------------------------------------
-  join            tunlion owner accept-join / tunlion join <code>
-                  (cli/src/owner_proof.rs: the Enrol is signed and inserted,
-                  then the sealed mesh-join-bundle carries every frame;
-                  access_store::activate_from_join_bundle on the joiner).
+  join            tunlion add --for device / tunlion join <code>
+                  (cli/src/pair_cmd.rs: the Enrol is signed and inserted,
+                  then the sealed enrol-grant carries every frame;
+                  access_store::replace_from_join_bundle on the joiner).
                   Delivery of that bundle is identity_expose_model.py's job.
   freeze/remove   Object::Freeze / Object::Remove signed with owner proof
                   (owner_proof.rs sign_with_owner_auth, pending batch)

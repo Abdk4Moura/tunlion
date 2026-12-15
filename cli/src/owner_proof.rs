@@ -10,29 +10,23 @@
 //!   logged or printed in `--json`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use filament_peerloop::access_store::{
-    AccessLock, DEFAULT_JOIN_CODE_TTL_SECS, HISTORY_DENIED_CAP, MAX_MESH_JOIN_BUNDLE_BYTES,
-    MAX_OWN_HISTORY_ENTRIES, MeshJoinCode, PersistentAccessStore, activate_from_join_bundle,
-    bridge_store, cred_id, device_id, effective_now, hash_id, mesh_join_bundle_sealed_len,
-    mesh_join_ack_mac, mesh_join_challenge_mac, mesh_join_device_signing_bytes, mesh_join_proof_mac,
-    now_utc_secs,
-    is_owner_enrolled, open_mesh_join_bundle, parse_device_id, repair_store, seal_mesh_join_bundle,
-    verify_mesh_join_challenge_mac, verify_mesh_join_proof,
+    HISTORY_DENIED_CAP, MAX_OWN_HISTORY_ENTRIES, PersistentAccessStore, bridge_store, cred_id, device_id,
+    effective_now, hash_id, is_owner_enrolled, now_utc_secs, parse_device_id, repair_store,
 };
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tunlion_access::{DeclState, Engine, Signer as AccessSigner};
+use tunlion_access::{DeclState, Signer as AccessSigner};
 use tunlion_objects::{
     Alg, BatchItem, CredKind, Credential, DeviceKey, Grant, GrantVerb, Grantee, Hash, Inserted,
     Kind, Object, Prefix, PublicKey, Signed, Store, Target, Verb, cbor, owner_fingerprint,
@@ -44,7 +38,6 @@ use zeroize::Zeroizing;
 
 use crate::cli_def::{OwnerAction, OwnerAuthArgs, PendingAction};
 use crate::exit_codes::{ExitKind, err};
-use crate::net::{self, Ev};
 use crate::platform::SecretFile;
 use crate::policy::interactive_allowed;
 use crate::{bail_usage, ui};
@@ -2099,407 +2092,6 @@ fn format_last_heard_ago(last_heard: u64, now: u64) -> String {
     }
 }
 
-/// List existing durable device records from legacy `devices.json` that still need
-/// an explicit `tunlion join <code>`. Does NOT inspect legacy keys or enrol any peer.
-fn collect_legacy_device_hints(self_dev: [u8; 32], records: &[Value]) -> Vec<(String, String)> {
-    let mut hints = Vec::new();
-    let mut seen = BTreeSet::new();
-    for rec in records {
-        if rec["revoked"].as_bool().unwrap_or(false)
-            || rec["certRevoked"].as_bool().unwrap_or(false)
-            || rec["ephemeral"].as_bool().unwrap_or(false)
-            || rec["invitedAs"].as_str() == Some("person")
-        {
-            continue;
-        }
-        let dev_pub = crate::identity::DeviceCert::from_json(&rec["deviceCert"])
-            .map(|c| c.device_pub)
-            .or_else(|| rec["overlayPub"].as_str().and_then(parse_device_id));
-        let Some(pk) = dev_pub else {
-            continue;
-        };
-        if pk == self_dev || !seen.insert(pk) {
-            continue;
-        }
-        let id_hex = device_id(&pk);
-        let name = rec["name"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| id_hex[..8].to_string());
-        hints.push((name, id_hex));
-    }
-    hints
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct StoredJoinCode {
-    id: String,
-    code: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    label: Option<String>,
-    created_at: u64,
-    expires_at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    claimed_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    claim_token: Option<String>,
-    #[serde(default)]
-    used: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    used_by: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct JoinCodesFile {
-    codes: Vec<StoredJoinCode>,
-}
-
-fn join_codes_path(config_dir: &Path) -> PathBuf {
-    access_dir(config_dir).join("join-codes.json")
-}
-
-fn join_codes_lock_path(config_dir: &Path) -> PathBuf {
-    access_dir(config_dir).join("join-codes.lock")
-}
-
-fn lock_join_codes(config_dir: &Path) -> Result<AccessLock> {
-    let lock_path = join_codes_lock_path(config_dir);
-    AccessLock::acquire(&lock_path)
-        .with_context(|| format!("lock {}", lock_path.display()))
-}
-
-fn load_join_codes(config_dir: &Path) -> Result<JoinCodesFile> {
-    let path = join_codes_path(config_dir);
-    if !path.exists() {
-        return Ok(JoinCodesFile::default());
-    }
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
-}
-
-fn save_join_codes(config_dir: &Path, file: &JoinCodesFile) -> Result<()> {
-    let path = join_codes_path(config_dir);
-    let raw = serde_json::to_string_pretty(file)?;
-    SecretFile::write_str(&path, &raw)
-        .with_context(|| format!("write {}", path.display()))
-}
-
-fn prune_expired_join_codes(file: &mut JoinCodesFile, now: u64) {
-    file.codes.retain(|c| !c.used && c.expires_at > now);
-}
-
-fn mint_stored_join_code(
-    root: Hash,
-    label: Option<String>,
-    now: u64,
-    ttl_secs: u64,
-) -> Result<StoredJoinCode> {
-    let code = MeshJoinCode::generate(root)?;
-    let mut id_bytes = [0u8; 8];
-    SystemRandom::new()
-        .fill(&mut id_bytes)
-        .map_err(|_| anyhow!("random failed"))?;
-    Ok(StoredJoinCode {
-        id: hex::encode(id_bytes),
-        code: code.encode(),
-        label,
-        created_at: now,
-        expires_at: now.saturating_add(ttl_secs),
-        claimed_by: None,
-        claim_token: None,
-        used: false,
-        used_by: None,
-    })
-}
-
-fn create_and_store_join_codes(
-    config_dir: &Path,
-    root: Hash,
-    count: usize,
-    hints: &[(String, String)],
-    now: u64,
-    ttl_secs: u64,
-) -> Result<Vec<StoredJoinCode>> {
-    let _lock = lock_join_codes(config_dir)?;
-    let mut file = load_join_codes(config_dir)?;
-    prune_expired_join_codes(&mut file, now);
-    let mut minted = Vec::with_capacity(count);
-    for idx in 0..count {
-        let label = hints.get(idx).map(|(name, _)| name.clone());
-        let entry = mint_stored_join_code(root, label, now, ttl_secs)?;
-        file.codes.push(entry.clone());
-        minted.push(entry);
-    }
-    save_join_codes(config_dir, &file)?;
-    Ok(minted)
-}
-
-fn active_join_codes(config_dir: &Path, now: u64) -> Result<Vec<StoredJoinCode>> {
-    let _lock = lock_join_codes(config_dir)?;
-    let mut file = load_join_codes(config_dir)?;
-    let before = file.codes.len();
-    prune_expired_join_codes(&mut file, now);
-    if file.codes.len() != before {
-        save_join_codes(config_dir, &file)?;
-    }
-    Ok(file
-        .codes
-        .into_iter()
-        .filter(|c| c.claimed_by.is_none() || is_queued_claim(c))
-        .collect())
-}
-
-/// The claim token of a code whose device was verified by an unattended
-/// `accept-join` and whose Enrol waits in `pending`. Only that device can
-/// use the code (a per-run token is 32 hex characters, never this).
-const QUEUED_CLAIM_TOKEN: &str = "queued";
-
-/// How long a queued claim keeps its code usable for the same device, so the
-/// device can fetch its bundle after a person confirms the Enrol.
-const QUEUED_CLAIM_TTL_SECS: u64 = 24 * 60 * 60;
-
-fn is_queued_claim(c: &StoredJoinCode) -> bool {
-    c.claimed_by.is_some() && c.claim_token.as_deref() == Some(QUEUED_CLAIM_TOKEN)
-}
-
-/// How often an unacknowledged join bundle is sent again, and how long the
-/// owner keeps trying before it reports the device as not delivered.
-pub(crate) const BUNDLE_RESEND_EVERY: Duration = Duration::from_secs(2);
-pub(crate) const BUNDLE_DELIVERY_DEADLINE: Duration = Duration::from_secs(30);
-/// How long a joiner stays after acknowledging, to answer a resent bundle
-/// whose first acknowledgement was lost.
-pub(crate) const JOIN_ACK_LINGER: Duration = Duration::from_secs(6);
-
-/// A sealed join bundle on its way to one joiner (signaling peer `peer`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BundleDelivery {
-    pub(crate) peer: String,
-    /// Names this exact bundle; the joiner computes it from the bytes it
-    /// received and its acknowledgement repeats it.
-    pub(crate) id: String,
-    /// The MAC the acknowledgement must carry (hex): under the code's MAC key,
-    /// over the joiner's nonce, its device key and `id`.
-    pub(crate) ack_mac: [u8; 32],
-    pub(crate) acked: bool,
-}
-
-/// The name of one sealed bundle: a hash of its nonce and ciphertext. Pure.
-pub(crate) fn bundle_id(nonce: &[u8; 12], ct: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"tunlion/mesh-join-bundle-id/v1\0");
-    h.update(nonce);
-    h.update(ct);
-    hex::encode(&h.finalize()[..16])
-}
-
-/// Constant-time comparison of two MACs: the time taken does not depend on
-/// where they differ.
-fn mac_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
-    std::hint::black_box(diff) == 0
-}
-
-/// Mark the delivery an acknowledgement is for: from that joiner, naming that
-/// bundle, with the MAC only the joiner can make. Anything else binds
-/// nothing. Pure.
-pub(crate) fn bind_join_ack(deliveries: &mut [BundleDelivery], from: &str, data: &Value) -> bool {
-    if data["type"].as_str() != Some("mesh-join-ack") {
-        return false;
-    }
-    let Some(id) = data["bundle"].as_str() else { return false };
-    let Some(mac) = data["mac"].as_str() else { return false };
-    let Ok(mac) = decode_hex_fixed::<32>(mac, "mac") else { return false };
-    match deliveries
-        .iter_mut()
-        .find(|d| d.peer == from && d.id == id && mac_eq(&d.ack_mac, &mac))
-    {
-        Some(d) => {
-            d.acked = true;
-            true
-        }
-        None => false,
-    }
-}
-
-/// Which deliveries to send again when the resend interval has passed. Pure.
-pub(crate) fn bundles_to_resend(deliveries: &[BundleDelivery], since_last_send: Duration) -> Vec<usize> {
-    if since_last_send < BUNDLE_RESEND_EVERY {
-        return Vec::new();
-    }
-    deliveries.iter().enumerate().filter(|(_, d)| !d.acked).map(|(i, _)| i).collect()
-}
-
-/// When a joiner that activated at `activated_at` may leave, given a copy
-/// acknowledged at `now`: a quiet spell after the last copy, but never later
-/// than the owner's whole resend window plus one spell, however long copies
-/// keep coming. Pure.
-pub(crate) fn joiner_linger_until(activated_at: Instant, now: Instant) -> Instant {
-    (now + JOIN_ACK_LINGER).min(activated_at + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER)
-}
-
-/// Whether a joiner that activated may stop: only after its linger, so a
-/// resent bundle (its acknowledgement lost) is still answered. Pure.
-pub(crate) fn joiner_may_leave(activated: bool, linger_until: Option<Instant>, now: Instant) -> bool {
-    activated && linger_until.is_some_and(|t| now >= t)
-}
-
-/// The owner's last word to a joiner whose acknowledgement it has bound: the
-/// bundle arrived, no copy will be sent again. Pure.
-pub(crate) fn join_done_signal(peer: &str, channel: &str, bundle: &str) -> Value {
-    json!({ "to": peer, "data": { "type": "mesh-join-done", "channel": channel, "bundle": bundle } })
-}
-
-/// Whether a `mesh-join-done` is the one that ends this joiner's wait: it comes
-/// from the signaling peer the bundle came from and names that bundle. Anything
-/// else changes nothing. Pure.
-pub(crate) fn is_join_done_for(activated: Option<&(String, String)>, from: &str, data: &Value) -> bool {
-    activated.is_some_and(|(peer, id)| peer == from && data["bundle"].as_str() == Some(id.as_str()))
-}
-
-/// Turn this run's claims into queued claims: still bound to the same device,
-/// no longer released by this run, and usable for up to a day so the device
-/// can fetch its bundle once its Enrol is confirmed.
-fn queue_join_code_claims(
-    config_dir: &Path,
-    claimed: &[(String, String)],
-    run_token: &str,
-    now: u64,
-) -> Result<()> {
-    if claimed.is_empty() {
-        return Ok(());
-    }
-    let _lock = lock_join_codes(config_dir)?;
-    let mut file = load_join_codes(config_dir)?;
-    prune_expired_join_codes(&mut file, now);
-    for entry in &mut file.codes {
-        if !entry.used
-            && entry.claim_token.as_deref() == Some(run_token)
-            && claimed
-                .iter()
-                .any(|(id, dev)| id == &entry.id && entry.claimed_by.as_deref() == Some(dev.as_str()))
-        {
-            entry.claim_token = Some(QUEUED_CLAIM_TOKEN.to_string());
-            entry.expires_at = entry.expires_at.max(now.saturating_add(QUEUED_CLAIM_TTL_SECS));
-        }
-    }
-    save_join_codes(config_dir, &file)?;
-    Ok(())
-}
-
-fn claim_join_code_atomic(
-    config_dir: &Path,
-    code_id: &str,
-    device_hex: &str,
-    run_token: &str,
-    now: u64,
-) -> Result<bool> {
-    let _lock = lock_join_codes(config_dir)?;
-    let mut file = load_join_codes(config_dir)?;
-    let before = file.codes.len();
-    prune_expired_join_codes(&mut file, now);
-    let mut dirty = file.codes.len() != before;
-    let outcome = match file.codes.iter_mut().find(|c| c.id == code_id) {
-        None => false,
-        Some(entry) => match entry.claimed_by.as_deref() {
-            Some(existing) => {
-                existing == device_hex && entry.claim_token.as_deref() == Some(run_token)
-            }
-            None => {
-                entry.claimed_by = Some(device_hex.to_string());
-                entry.claim_token = Some(run_token.to_string());
-                dirty = true;
-                true
-            }
-        },
-    };
-    if dirty {
-        save_join_codes(config_dir, &file)?;
-    }
-    Ok(outcome)
-}
-
-fn release_claimed_join_codes(
-    config_dir: &Path,
-    claimed: &[(String, String)],
-    run_token: &str,
-    now: u64,
-) -> Result<()> {
-    if claimed.is_empty() {
-        return Ok(());
-    }
-    let _lock = lock_join_codes(config_dir)?;
-    let mut file = load_join_codes(config_dir)?;
-    prune_expired_join_codes(&mut file, now);
-    for entry in &mut file.codes {
-        if !entry.used
-            && entry.claim_token.as_deref() == Some(run_token)
-            && claimed
-                .iter()
-                .any(|(id, dev)| id == &entry.id && entry.claimed_by.as_deref() == Some(dev.as_str()))
-        {
-            entry.claimed_by = None;
-            entry.claim_token = None;
-        }
-    }
-    save_join_codes(config_dir, &file)?;
-    Ok(())
-}
-
-fn burn_join_codes(config_dir: &Path, used_ids_and_devs: &[(String, String)], now: u64) -> Result<usize> {
-    let _lock = lock_join_codes(config_dir)?;
-    let mut file = load_join_codes(config_dir)?;
-    for entry in &mut file.codes {
-        if let Some((_, dev)) = used_ids_and_devs.iter().find(|(id, _)| id == &entry.id) {
-            entry.used = true;
-            entry.used_by = Some(dev.clone());
-        }
-    }
-    prune_expired_join_codes(&mut file, now);
-    let remaining = file.codes.len();
-    save_join_codes(config_dir, &file)?;
-    Ok(remaining)
-}
-
-/// How an `owner accept-join` run may enrol the devices it verifies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AcceptJoinMode {
-    /// A person at this terminal compares the keys and confirms; the run signs
-    /// the Enrol(s) itself (a rank-1 owner-device key is allowed).
-    Confirm,
-    /// No prompt (no TTY, `--json` or `--yes`): the run signs nothing. It
-    /// queues the Enrol(s) into `pending` for a person to confirm with
-    /// `tunlion pending confirm`, and delivers bundles only to devices whose
-    /// Enrol is already in force in the store.
-    Queue,
-}
-
-/// `--yes` skips only the prompt, never the key comparison: whenever the
-/// prompt is not shown, every joining device must be named by `--expect-key`.
-fn validate_accept_join_policy(
-    can_prompt: bool,
-    yes: bool,
-    expected_keys: &BTreeSet<[u8; 32]>,
-    auth: &OwnerAuthArgs,
-) -> Result<AcceptJoinMode> {
-    if can_prompt && !yes {
-        return Ok(AcceptJoinMode::Confirm);
-    }
-    if expected_keys.is_empty() {
-        bail_usage!(
-            "accept-join without its confirmation prompt (no terminal, --json or --yes) must compare keys: pass --expect-key <64-hex> for each joining device (the key `tunlion join` prints there); --yes skips only the prompt"
-        );
-    }
-    if auth.owner_device || auth.phrase_file.is_some() || auth.assertion_file.is_some() {
-        bail_usage!(
-            "accept-join without its confirmation prompt signs nothing: it queues the enrolment for `tunlion pending confirm`; drop --primary-device, --phrase-file and --assertion-file"
-        );
-    }
-    Ok(AcceptJoinMode::Queue)
-}
-
 /// Pure: may `pending confirm` sign with the on-disk rank-1 owner-device key?
 /// Only with a person at the prompt, whatever the batch holds: without one (no
 /// terminal or `--yes`) the key on disk would sign for whoever runs the
@@ -2552,100 +2144,6 @@ pub(crate) fn objects_allow_touchid(objects: &[Object]) -> bool {
 fn resigns_cut_narrowing(objects: &[Object]) -> bool {
     objects.iter().any(|o| matches!(o, Object::Remove { .. }))
         && objects.iter().filter(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. })).count() >= 2
-}
-
-/// What to do with one verified joiner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum JoinerPlan {
-    /// An owner-signed Enrol for this device is already in force: send the bundle.
-    Deliver,
-    /// Sign the Enrol in this run (Confirm mode only), then send the bundle.
-    Sign,
-    /// Queue the Enrol into `pending` (Queue mode, not yet queued).
-    Queue,
-    /// Queued by an earlier run and not confirmed yet: tell the device to wait.
-    AwaitConfirmation,
-}
-
-/// Pure: the plan for a verified joiner. A bundle is only ever sent when the
-/// device is owner-enrolled in the store, or right after this run signs its
-/// Enrol with a person confirming at the prompt.
-fn plan_joiner(mode: AcceptJoinMode, owner_enrolled: bool, already_queued: bool) -> JoinerPlan {
-    if owner_enrolled {
-        return JoinerPlan::Deliver;
-    }
-    if already_queued {
-        return JoinerPlan::AwaitConfirmation;
-    }
-    match mode {
-        AcceptJoinMode::Confirm => JoinerPlan::Sign,
-        AcceptJoinMode::Queue => JoinerPlan::Queue,
-    }
-}
-
-/// Pure: add one `Enrol` pending entry per device, sorted by device key,
-/// skipping any already queued. Returns the device keys newly queued.
-fn queue_enrol_entries(
-    entries: &mut Vec<PendingEntry>,
-    devices: &[([u8; 32], String)],
-    queued_by: DeviceKey,
-    queued_by_name: Option<String>,
-) -> Result<Vec<[u8; 32]>> {
-    let mut sorted: Vec<&([u8; 32], String)> = devices.iter().collect();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut added = Vec::new();
-    let mut taken: std::collections::BTreeMap<[u8; 32], String> =
-        crate::device_names::given_names_here().into_iter().collect();
-    for (dev, name) in sorted {
-        let mut entry = build_pending_entry(
-            &crate::device_names::enrol_named_among(&mut taken, *dev, None, name),
-            queued_by,
-            queued_by_name.clone(),
-        )?;
-        if entries
-            .iter()
-            .any(|e| e.kind == entry.kind && e.body_cbor_hex == entry.body_cbor_hex)
-        {
-            continue;
-        }
-        entry.note = Some(format!("join code; the device calls itself {name}"));
-        entries.push(entry);
-        added.push(*dev);
-    }
-    Ok(added)
-}
-
-fn sanitize_peer_label(raw: Option<&str>) -> String {
-    let cleaned: String = raw
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        return "(unnamed)".to_string();
-    }
-    trimmed.chars().take(64).collect()
-}
-
-fn random_32() -> Result<[u8; 32]> {
-    let mut out = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut out)
-        .map_err(|_| anyhow!("random failed"))?;
-    Ok(out)
-}
-
-fn mk_join_uid() -> String {
-    let mut buf = [0u8; 6];
-    let _ = SystemRandom::new().fill(&mut buf);
-    format!("mj-{}", hex::encode(buf))
-}
-
-fn decode_hex_fixed<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> {
-    let raw = hex::decode(s.trim()).with_context(|| format!("invalid hex for {what}"))?;
-    raw.try_into()
-        .map_err(|_| anyhow!("{what} must be {N} bytes"))
 }
 
 pub(crate) fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
@@ -2951,7 +2449,6 @@ pub(crate) async fn setup_cmd(
     phrase_file: Option<String>,
     add_passkey: Option<String>,
     passkey_label: String,
-    join_codes: Option<usize>,
     json_output: bool,
     yes: bool,
 ) -> Result<()> {
@@ -3132,19 +2629,6 @@ pub(crate) async fn setup_cmd(
     )?;
 
     let now = now_utc_secs();
-    let fleet_records = crate::devices_store::store().devices_records();
-    let legacy_hints = collect_legacy_device_hints(self_dev, &fleet_records);
-    let legacy_key_present = false;
-    let join_code_count = join_codes.unwrap_or(legacy_hints.len());
-    let minted_join_codes = create_and_store_join_codes(
-        &config_dir,
-        root,
-        join_code_count,
-        &legacy_hints,
-        now,
-        DEFAULT_JOIN_CODE_TTL_SECS,
-    )?;
-
     let mut grant_names = Vec::new();
     for v in posture.verbs() {
         grant_names.push(match v {
@@ -3264,18 +2748,6 @@ pub(crate) async fn setup_cmd(
             "phrase_public_key": phrase_pub_hex,
             "passkey_added": passkey_hex,
             "objects_inserted": inserted_count,
-            "join_code_ttl_secs": DEFAULT_JOIN_CODE_TTL_SECS,
-            "join_codes": minted_join_codes.iter().map(|c| json!({
-                "code": c.code,
-                "label": c.label,
-                "expires_at": c.expires_at,
-            })).collect::<Vec<_>>(),
-            "legacy_devices": legacy_hints.iter().map(|(n, id)| json!({
-                "name": n,
-                "device_key": id,
-                "status": "needs_join",
-            })).collect::<Vec<_>>(),
-            "legacy_key_present": legacy_key_present,
             "phrase_out_notice": (phrase_out.is_some() && !resumed).then_some(PHRASE_OUT_NOTICE.trim()),
             "migrated_exposed": migration.exposed,
             "migrated_routes": migration.routes,
@@ -3302,31 +2774,6 @@ pub(crate) async fn setup_cmd(
         if let Some(ref pk) = passkey_hex {
             ui::say(&format!("  passkey added: {}", &pk[..12]));
         }
-        if !legacy_hints.is_empty() {
-            ui::say(&format!(
-                "  legacy:   {} other device(s) still need `tunlion join <code>`:",
-                legacy_hints.len()
-            ));
-            for (n, _) in &legacy_hints {
-                ui::say(&format!("    * {n} -> still needs `tunlion join <code>`"));
-            }
-        }
-        if !minted_join_codes.is_empty() {
-            ui::say(&format!(
-                "  join codes (single-use, expires in {}m):",
-                DEFAULT_JOIN_CODE_TTL_SECS / 60
-            ));
-            for c in &minted_join_codes {
-                if let Some(ref label) = c.label {
-                    ui::say(&format!("    * [{label}] tunlion join {}", c.code));
-                } else {
-                    ui::say(&format!("    * tunlion join {}", c.code));
-                }
-            }
-            ui::say("  accept:   run `tunlion owner accept-join` here while those devices join");
-        }
-        if legacy_key_present {
-                    }
         if migration.exposed > 0 || migration.routes > 0 {
             ui::say(&format!(
                 "  migrated: {} exposed port(s), {} advertised route(s)",
@@ -3500,7 +2947,6 @@ async fn add_touchid_key_cmd(
 
 pub(crate) async fn owner_cmd(
     action: Option<OwnerAction>,
-    server: &str,
     json_output: bool,
     yes: bool,
 ) -> Result<()> {
@@ -3929,1016 +3375,7 @@ pub(crate) async fn owner_cmd(
             }
             Ok(())
         }
-        OwnerAction::JoinCode { label, expires_secs } => {
-            if expires_secs == 0 {
-                bail_usage!("--expires-secs must be greater than zero");
-            }
-            let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-            let root = *ps.store().root();
-            let entry = {
-                let _lock = lock_join_codes(&config_dir)?;
-                let now = now_utc_secs();
-                let mut file = load_join_codes(&config_dir)?;
-                prune_expired_join_codes(&mut file, now);
-                let entry = mint_stored_join_code(root, label.clone(), now, expires_secs)?;
-                file.codes.push(entry.clone());
-                save_join_codes(&config_dir, &file)?;
-                entry
-            };
-
-            if json_output {
-                ui::json_out(&json!({
-                    "ok": true,
-                    "action": "join-code",
-                    "mesh_id": hash_id(&root),
-                    "code": entry.code,
-                    "label": entry.label,
-                    "expires_at": entry.expires_at,
-                    "ttl_secs": expires_secs,
-                }));
-            } else {
-                ui::say(&format!(
-                    "{} Generated single-use join code (expires in {}s):",
-                    ui::paint(ui::Tone::Ok, "ok"),
-                    expires_secs
-                ));
-                if let Some(ref lbl) = entry.label {
-                    ui::say(&format!("  label: {}", lbl));
-                }
-                ui::say(&format!("  tunlion join {}", entry.code));
-                ui::say("  Run `tunlion owner accept-join` here to authorize joining device(s).");
-            }
-            Ok(())
-        }
-        OwnerAction::AcceptJoin {
-            auth,
-            expect,
-            expect_keys,
-            timeout_secs,
-        } => {
-            if timeout_secs == 0 {
-                bail_usage!("--timeout-secs must be greater than zero");
-            }
-            let mut parsed_expected_keys = BTreeSet::new();
-            for h in &expect_keys {
-                let dk = decode_hex_32(h, "--expect-key")?;
-                parsed_expected_keys.insert(dk);
-            }
-            if !expect_keys.is_empty() && parsed_expected_keys.len() != expect_keys.len() {
-                bail_usage!("duplicate key passed to --expect-key");
-            }
-            let can_prompt = !json_output && interactive_allowed();
-            let mode = validate_accept_join_policy(can_prompt, yes, &parsed_expected_keys, &auth)?;
-
-            let verifier = verifier_from_args(&auth)?;
-            let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
-            let root = *ps.store().root();
-            let self_dev = crate::overlay::overlay_pubkey_bytes()?;
-            let now = now_utc_secs();
-            let active = active_join_codes(&config_dir, now)?;
-            if active.is_empty() {
-                bail_usage!(
-                    "no active join codes found; generate one with `tunlion owner join-code`"
-                );
-            }
-            let target_count = match (expect, parsed_expected_keys.is_empty()) {
-                (Some(0), _) => bail_usage!("--expect must be greater than zero"),
-                (Some(n), false) if n != parsed_expected_keys.len() => {
-                    bail_usage!(
-                        "--expect {n} does not match {} --expect-key value(s)",
-                        parsed_expected_keys.len()
-                    );
-                }
-                (Some(n), _) => n,
-                (None, false) => parsed_expected_keys.len(),
-                (None, true) => active.len(),
-            };
-            if target_count > active.len() {
-                bail_usage!(
-                    "need {target_count} active join code(s), but only {} exist; generate more with `tunlion owner join-code`",
-                    active.len()
-                );
-            }
-
-            let existing_frames: Vec<Vec<u8>> = ps.store().iter().map(|(_, s)| s.encode()).collect();
-            if mesh_join_bundle_sealed_len(&existing_frames, 4 + 256 * target_count)
-                .is_none_or(|len| len > MAX_MESH_JOIN_BUNDLE_BYTES)
-            {
-                bail!(
-                    "access store exceeds mesh join bundle size limit ({MAX_MESH_JOIN_BUNDLE_BYTES} bytes); cannot enrol new device via join bundle"
-                );
-            }
-            let run_token = hex::encode(&random_32()?[..16]);
-
-            struct PendingSlot {
-                entry: StoredJoinCode,
-                parsed: MeshJoinCode,
-                channel: String,
-                owner_nonce: [u8; 32],
-                claimed_by: Option<[u8; 32]>,
-                /// A queued claim from an earlier unattended run: only this
-                /// device may use the code.
-                queued_for: Option<[u8; 32]>,
-            }
-            struct VerifiedJoiner {
-                slot_idx: usize,
-                peer_id: String,
-                channel: String,
-                owner_nonce: [u8; 32],
-                joiner_nonce: [u8; 32],
-                device_pub: [u8; 32],
-                name: String,
-                already_queued: bool,
-            }
-
-            let mut slots = Vec::with_capacity(active.len());
-            let mut channels = Vec::with_capacity(active.len());
-            let mut channel_to_slot: BTreeMap<String, usize> = BTreeMap::new();
-            for entry in active {
-                let parsed = MeshJoinCode::parse(&entry.code)?;
-                if parsed.root != root {
-                    continue;
-                }
-                let queued_for = if is_queued_claim(&entry) {
-                    match entry.claimed_by.as_deref().and_then(parse_device_id) {
-                        Some(dk) => Some(dk),
-                        None => continue,
-                    }
-                } else {
-                    None
-                };
-                let channel = parsed.channel();
-                channel_to_slot.insert(channel.clone(), slots.len());
-                channels.push(channel.clone());
-                slots.push(PendingSlot {
-                    entry,
-                    parsed,
-                    channel,
-                    owner_nonce: random_32()?,
-                    claimed_by: None,
-                    queued_for,
-                });
-            }
-            if slots.len() < target_count {
-                bail_usage!("fewer than {target_count} matching active join codes available");
-            }
-
-            let transport_context = crate::transport_context::for_root(&config_dir)?;
-            let my_uid = mk_join_uid();
-            let solo_room = format!("mesh-accept-{}", &hash_id(&root)[..12]);
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
-            let sio = net::connect_signaling(&transport_context, server, tx.clone()).await?;
-            let join_payload = json!({
-                "room": solo_room,
-                "name": crate::display_name(),
-                "uid": my_uid,
-            });
-            sio.emit("join", join_payload.clone()).await.ok();
-
-            if !json_output {
-                ui::say(&format!(
-                    "Waiting up to {timeout_secs}s for {target_count} device(s) to run `tunlion join <code>`..."
-                ));
-            }
-
-            let started = Instant::now();
-            let deadline = Duration::from_secs(timeout_secs);
-            let mut joined = false;
-            let mut verified: Vec<VerifiedJoiner> = Vec::new();
-            let mut claimed_in_run: Vec<(String, String)> = Vec::new();
-            let mut seen_devices: BTreeSet<[u8; 32]> = BTreeSet::new();
-            let mut tick = tokio::time::interval(Duration::from_secs(2));
-
-            let send_challenge = |slot: &PendingSlot| {
-                let mac = mesh_join_challenge_mac(&slot.parsed, &slot.owner_nonce);
-                json!({
-                    "type": "mesh-join-challenge",
-                    "channel": slot.channel,
-                    "owner_nonce": hex::encode(slot.owner_nonce),
-                    "challenge_mac": hex::encode(mac),
-                })
-            };
-
-            while verified.len() < target_count && started.elapsed() < deadline {
-                tokio::select! {
-                    _ = tick.tick() => {
-                        if !joined {
-                            sio.emit("join", join_payload.clone()).await.ok();
-                        } else {
-                            net::subscribe_with_ack(&sio, channels.clone(), tx.clone()).await;
-                        }
-                    }
-                    ev = rx.recv() => {
-                        let Some(ev) = ev else { break };
-                        match ev {
-                            Ev::Welcome(_) => {
-                                joined = true;
-                                net::subscribe_with_ack(&sio, channels.clone(), tx.clone()).await;
-                            }
-                            Ev::KnownPeer(v) => {
-                                if crate::is_self_uid(&my_uid, v["uid"].as_str()) {
-                                    continue;
-                                }
-                                let pid = v["id"].as_str().unwrap_or_default();
-                                let chan = v["channel"].as_str().unwrap_or_default();
-                                if pid.is_empty() {
-                                    continue;
-                                }
-                                if let Some(&idx) = channel_to_slot.get(chan) {
-                                    if slots[idx].claimed_by.is_none() {
-                                        let payload = send_challenge(&slots[idx]);
-                                        sio.emit("signal", json!({ "to": pid, "data": payload })).await.ok();
-                                    }
-                                }
-                            }
-                            Ev::Signal(v) => {
-                                let from = v["from"].as_str().unwrap_or_default().to_string();
-                                let data = &v["data"];
-                                if from.is_empty() {
-                                    continue;
-                                }
-                                match data["type"].as_str() {
-                                    Some("mesh-join-hello") => {
-                                        let chan = data["channel"].as_str().unwrap_or_default();
-                                        if let Some(&idx) = channel_to_slot.get(chan) {
-                                            if slots[idx].claimed_by.is_none() {
-                                                let payload = send_challenge(&slots[idx]);
-                                                sio.emit("signal", json!({ "to": from, "data": payload })).await.ok();
-                                            }
-                                        }
-                                    }
-                                    Some("mesh-join-proof") => {
-                                        let chan = data["channel"].as_str().unwrap_or_default();
-                                        let Some(&idx) = channel_to_slot.get(chan) else {
-                                            continue;
-                                        };
-                                        let Ok(ononce) = decode_hex_fixed::<32>(
-                                            data["owner_nonce"].as_str().unwrap_or_default(),
-                                            "owner_nonce",
-                                        ) else { continue };
-                                        if ononce != slots[idx].owner_nonce {
-                                            continue;
-                                        }
-                                        let Ok(jnonce) = decode_hex_fixed::<32>(
-                                            data["joiner_nonce"].as_str().unwrap_or_default(),
-                                            "joiner_nonce",
-                                        ) else { continue };
-                                        let Ok(dev_pub) = decode_hex_fixed::<32>(
-                                            data["device_pub"].as_str().unwrap_or_default(),
-                                            "device_pub",
-                                        ) else { continue };
-                                        let Ok(dev_sig) = decode_hex_fixed::<64>(
-                                            data["device_sig"].as_str().unwrap_or_default(),
-                                            "device_sig",
-                                        ) else { continue };
-                                        let Ok(pmac) = decode_hex_fixed::<32>(
-                                            data["proof_mac"].as_str().unwrap_or_default(),
-                                            "proof_mac",
-                                        ) else { continue };
-
-                                        if slots[idx].claimed_by == Some(dev_pub) {
-                                            if verify_mesh_join_proof(
-                                                &slots[idx].parsed,
-                                                &ononce,
-                                                &jnonce,
-                                                &dev_pub,
-                                                &dev_sig,
-                                                &pmac,
-                                            ).is_ok() {
-                                                let _ = sio.emit("signal", json!({
-                                                    "to": from,
-                                                    "data": { "type": "mesh-join-accepted", "channel": chan },
-                                                })).await;
-                                            }
-                                            continue;
-                                        }
-                                        if slots[idx].claimed_by.is_some()
-                                            || slots[idx].queued_for.is_some_and(|q| q != dev_pub)
-                                        {
-                                            let _ = sio.emit("signal", json!({
-                                                "to": from,
-                                                "data": { "type": "mesh-join-rejected", "channel": chan, "reason": "join code already used" },
-                                            })).await;
-                                            continue;
-                                        }
-
-                                        if verify_mesh_join_proof(
-                                            &slots[idx].parsed,
-                                            &ononce,
-                                            &jnonce,
-                                            &dev_pub,
-                                            &dev_sig,
-                                            &pmac,
-                                        ).is_err() {
-                                            let _ = sio.emit("signal", json!({
-                                                "to": from,
-                                                "data": { "type": "mesh-join-rejected", "channel": chan, "reason": "invalid join proof" },
-                                            })).await;
-                                            continue;
-                                        }
-                                        let dev_hex = device_id(&dev_pub);
-                                        if !parsed_expected_keys.is_empty()
-                                            && !parsed_expected_keys.contains(&dev_pub)
-                                        {
-                                            let _ = sio.emit("signal", json!({
-                                                "to": from,
-                                                "data": { "type": "mesh-join-rejected", "channel": chan, "reason": "device key does not match --expect-key" },
-                                            })).await;
-                                            continue;
-                                        }
-                                        let already_queued = slots[idx].queued_for == Some(dev_pub);
-                                        if !already_queued {
-                                            if !claim_join_code_atomic(
-                                                &config_dir,
-                                                &slots[idx].entry.id,
-                                                &dev_hex,
-                                                &run_token,
-                                                now_utc_secs(),
-                                            )? {
-                                                let _ = sio.emit("signal", json!({
-                                                    "to": from,
-                                                    "data": { "type": "mesh-join-rejected", "channel": chan, "reason": "join code already used" },
-                                                })).await;
-                                                continue;
-                                            }
-                                        }
-                                        if !seen_devices.insert(dev_pub) {
-                                            if !already_queued {
-                                                let _ = release_claimed_join_codes(
-                                                    &config_dir,
-                                                    &[(slots[idx].entry.id.clone(), dev_hex)],
-                                                    &run_token,
-                                                    now_utc_secs(),
-                                                );
-                                            }
-                                            continue;
-                                        }
-                                        slots[idx].claimed_by = Some(dev_pub);
-                                        if !already_queued {
-                                            claimed_in_run.push((slots[idx].entry.id.clone(), dev_hex.clone()));
-                                        }
-                                        let peer_name = sanitize_peer_label(data["name"].as_str());
-                                        if !json_output {
-                                            ui::say(&format!(
-                                                "  verified device ({}/{target_count}): {peer_name}",
-                                                verified.len() + 1,
-                                            ));
-                                            ui::say(&format!("    device {}", crate::pending_view::fingerprint_long(&dev_pub)));
-                                        }
-                                        let _ = sio.emit("signal", json!({
-                                            "to": from,
-                                            "data": { "type": "mesh-join-accepted", "channel": chan },
-                                        })).await;
-                                        verified.push(VerifiedJoiner {
-                                            slot_idx: idx,
-                                            peer_id: from,
-                                            channel: slots[idx].channel.clone(),
-                                            owner_nonce: ononce,
-                                            joiner_nonce: jnonce,
-                                            device_pub: dev_pub,
-                                            name: peer_name,
-                                            already_queued,
-                                        });
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            Ev::SignalingDown(reason, _) => {
-                                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
-                                bail!("signaling disconnected while accepting join: {reason}");
-                            }
-                            Ev::Interrupted => {
-                                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
-                                bail!("interrupted");
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-
-            if verified.is_empty() {
-                bail!("timed out waiting for devices to join");
-            }
-            if (expect.is_some() || !parsed_expected_keys.is_empty()) && verified.len() < target_count {
-                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
-                bail!(
-                    "timed out with {}/{target_count} verified joiner(s); aborting without enrolling",
-                    verified.len()
-                );
-            }
-
-            // Re-read the store: a person may have confirmed queued
-            // enrolments (`tunlion pending confirm`) while this run waited.
-            ps = open_initialized_store(&config_dir, verifier.clone())?;
-            let plan_now = now_utc_secs();
-            let plans: Vec<JoinerPlan> = verified
-                .iter()
-                .map(|j| {
-                    let enrolled = is_owner_enrolled(
-                        ps.store(),
-                        Some(&self_dev),
-                        ps.local_state(),
-                        &j.device_pub,
-                        plan_now,
-                    );
-                    plan_joiner(mode, enrolled, j.already_queued)
-                })
-                .collect();
-            let of_plan = |want: JoinerPlan| -> Vec<&VerifiedJoiner> {
-                verified
-                    .iter()
-                    .zip(&plans)
-                    .filter(|(_, p)| **p == want)
-                    .map(|(j, _)| j)
-                    .collect()
-            };
-            let to_sign = of_plan(JoinerPlan::Sign);
-            let to_queue = of_plan(JoinerPlan::Queue);
-            let to_wait = of_plan(JoinerPlan::AwaitConfirmation);
-            let mut to_deliver = of_plan(JoinerPlan::Deliver);
-
-            if !to_sign.is_empty() {
-                // Confirm mode only: a person compares and confirms here.
-                ui::say(&format!(
-                    "Ready to enrol {} device(s) (mesh {}):",
-                    to_sign.len(),
-                    &hash_id(&root)[..12]
-                ));
-                for j in &to_sign {
-                    ui::say(&format!("  * {}  ({})", j.name, crate::pending_view::fingerprint_long(&j.device_pub)));
-                }
-                if !confirm_yes_no(
-                    "  Compare each name and key with the joining device's screen. Enrol? [y/N]: ",
-                    false,
-                )? {
-                    let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
-                    bail!("enrolment cancelled");
-                }
-
-                // The name the owner confirmed on this screen goes into the signed
-                // Enrol: every device then shows the device by it.
-                let mut taken: std::collections::BTreeMap<[u8; 32], String> =
-                    crate::device_names::given_names_here().into_iter().collect();
-                let mut enrols: Vec<Object> = to_sign
-                    .iter()
-                    .map(|j| crate::device_names::enrol_named_among(&mut taken, j.device_pub, None, &j.name))
-                    .collect();
-                let sign_obj = if enrols.len() == 1 {
-                    enrols.remove(0)
-                } else {
-                    Object::Batch {
-                        items: enrols.into_iter().map(|object| BatchItem { queued_by: self_dev, object }).collect(),
-                    }
-                };
-
-                let dummy_signed = Signed::sign(sign_obj.clone(), PublicKey::ed25519([0u8; 32]), |_| {
-                    vec![0u8; 512]
-                });
-                let projected_extra = 4usize.saturating_add(dummy_signed.encode().len());
-                if mesh_join_bundle_sealed_len(&existing_frames, projected_extra)
-                    .is_none_or(|len| len > MAX_MESH_JOIN_BUNDLE_BYTES)
-                {
-                    let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
-                    bail!(
-                        "mesh join bundle would exceed maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes; aborting before signing"
-                    );
-                }
-
-                let (signed, counter_update) = match sign_with_owner_auth(
-                    &config_dir,
-                    &ps,
-                    sign_obj,
-                    &auth,
-                    true,
-                    true,
-                    &verifier,
-                ) {
-                    Ok(res) => res,
-                    Err(e) => {
-                        let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
-                        return Err(e);
-                    }
-                };
-                persist_counter_update(&config_dir, counter_update)?;
-                ps.insert_signed(&signed)?;
-                // Deliver only what the store now holds as enrolled.
-                let check_now = now_utc_secs();
-                for j in &to_sign {
-                    if is_owner_enrolled(ps.store(), Some(&self_dev), ps.local_state(), &j.device_pub, check_now) {
-                        to_deliver.push(*j);
-                    }
-                }
-            }
-
-            let mut queued_now: Vec<[u8; 32]> = Vec::new();
-            if !to_queue.is_empty() {
-                let mut entries = load_pending_entries(&config_dir)?;
-                let devices: Vec<([u8; 32], String)> =
-                    to_queue.iter().map(|j| (j.device_pub, j.name.clone())).collect();
-                queued_now = queue_enrol_entries(
-                    &mut entries,
-                    &devices,
-                    self_dev,
-                    Some(crate::display_name()),
-                )?;
-                // The queue as a whole must still make a valid batch.
-                build_batch_plan(&entries, &self_dev)?;
-                save_pending_entries(&config_dir, &entries)?;
-                let queued_claims: Vec<(String, String)> = to_queue
-                    .iter()
-                    .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
-                    .collect();
-                queue_join_code_claims(&config_dir, &queued_claims, &run_token, now_utc_secs())?;
-            }
-            for j in to_queue.iter().chain(to_wait.iter()) {
-                sio.emit(
-                    "signal",
-                    json!({
-                        "to": j.peer_id,
-                        "data": { "type": "mesh-join-pending", "channel": j.channel },
-                    }),
-                )
-                .await
-                .ok();
-            }
-
-            // Seal each bundle once; send it, and send it again until the
-            // joiner acknowledges THAT bundle or the deadline passes.
-            let all_frames: Vec<Vec<u8>> = ps.store().iter().map(|(_, s)| s.encode()).collect();
-            let mut deliveries: Vec<BundleDelivery> = Vec::with_capacity(to_deliver.len());
-            let mut messages: Vec<Value> = Vec::with_capacity(to_deliver.len());
-            for j in &to_deliver {
-                let (nonce, ct) = seal_mesh_join_bundle(
-                    &slots[j.slot_idx].parsed,
-                    &j.owner_nonce,
-                    &j.joiner_nonce,
-                    &j.device_pub,
-                    &all_frames,
-                )?;
-                let id = bundle_id(&nonce, &ct);
-                messages.push(json!({
-                    "to": j.peer_id,
-                    "data": {
-                        "type": "mesh-join-bundle",
-                        "channel": j.channel,
-                        "nonce": hex::encode(nonce),
-                        "bundle": URL_SAFE_NO_PAD.encode(&ct),
-                    }
-                }));
-                let ack_mac = mesh_join_ack_mac(
-                    &slots[j.slot_idx].parsed,
-                    &j.joiner_nonce,
-                    &j.device_pub,
-                    &id,
-                );
-                deliveries.push(BundleDelivery { peer: j.peer_id.clone(), id, ack_mac, acked: false });
-            }
-            for m in &messages {
-                sio.emit("signal", m.clone()).await.ok();
-            }
-            let delivery_deadline = Instant::now() + BUNDLE_DELIVERY_DEADLINE;
-            let mut last_send = Instant::now();
-            while deliveries.iter().any(|d| !d.acked) && Instant::now() < delivery_deadline {
-                let wait = BUNDLE_RESEND_EVERY
-                    .min(delivery_deadline.saturating_duration_since(Instant::now()));
-                match tokio::time::timeout(wait, rx.recv()).await {
-                    Ok(Some(Ev::Signal(v))) => {
-                        if let Some(from) = v["from"].as_str() {
-                            if bind_join_ack(&mut deliveries, from, &v["data"]) {
-                                if let (Some(channel), Some(bundle)) =
-                                    (v["data"]["channel"].as_str(), v["data"]["bundle"].as_str())
-                                {
-                                    sio.emit("signal", join_done_signal(from, channel, bundle)).await.ok();
-                                }
-                            }
-                        }
-                    }
-                    Ok(Some(_)) | Err(_) => {}
-                    Ok(None) => break,
-                }
-                let resend = bundles_to_resend(&deliveries, last_send.elapsed());
-                if !resend.is_empty() {
-                    for i in resend {
-                        sio.emit("signal", messages[i].clone()).await.ok();
-                    }
-                    last_send = Instant::now();
-                }
-            }
-            let delivered: Vec<&VerifiedJoiner> = to_deliver
-                .iter()
-                .zip(&deliveries)
-                .filter(|(_, d)| d.acked)
-                .map(|(j, _)| *j)
-                .collect();
-            let undelivered: Vec<&VerifiedJoiner> = to_deliver
-                .iter()
-                .zip(&deliveries)
-                .filter(|(_, d)| !d.acked)
-                .map(|(j, _)| *j)
-                .collect();
-            // A delivered code is spent. An undelivered one stays reserved for
-            // its device: its Enrol is signed, so a rerun of `tunlion join`
-            // gets the bundle without signing again.
-            let reserve: Vec<(String, String)> = undelivered
-                .iter()
-                .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
-                .collect();
-            queue_join_code_claims(&config_dir, &reserve, &run_token, now_utc_secs())?;
-            let remaining_codes = if delivered.is_empty() {
-                active_join_codes(&config_dir, now_utc_secs())?.len()
-            } else {
-                let used_list: Vec<(String, String)> = delivered
-                    .iter()
-                    .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
-                    .collect();
-                burn_join_codes(&config_dir, &used_list, now_utc_secs())?
-            };
-            if !to_deliver.is_empty() {
-                let _ = crate::ctl::try_access_sync().await;
-            }
-
-            let details = |js: &[&VerifiedJoiner]| -> Vec<Value> {
-                js.iter()
-                    .map(|j| json!({ "name": j.name, "device_key": device_id(&j.device_pub) }))
-                    .collect()
-            };
-            let awaiting: Vec<&VerifiedJoiner> =
-                to_queue.iter().chain(to_wait.iter()).copied().collect();
-            if json_output {
-                ui::json_out(&json!({
-                    "ok": undelivered.is_empty(),
-                    "action": "accept-join",
-                    "mesh_id": hash_id(&root),
-                    "enrolled_devices": delivered.iter().map(|j| device_id(&j.device_pub)).collect::<Vec<_>>(),
-                    "enrolled_details": details(&delivered),
-                    "undelivered_details": details(&undelivered),
-                    "queued_details": details(&awaiting),
-                    "newly_queued": queued_now.iter().map(device_id).collect::<Vec<_>>(),
-                    "remaining_join_codes": remaining_codes,
-                }));
-            } else {
-                if !delivered.is_empty() {
-                    ui::say(&format!(
-                        "{} Enrolled {} device(s)",
-                        ui::paint(ui::Tone::Ok, "ok"),
-                        delivered.len()
-                    ));
-                    for j in &delivered {
-                        ui::say(&format!("  enrolled: {} ({})", j.name, crate::pending_view::fingerprint(&j.device_pub)));
-                    }
-                }
-                if !undelivered.is_empty() {
-                    ui::say(&format!(
-                        "{} {} device(s) did not confirm their bundle; they may not have received it:",
-                        ui::paint(ui::Tone::Warn, "unconfirmed"),
-                        undelivered.len()
-                    ));
-                    for j in &undelivered {
-                        ui::say(&format!("  {} ({})", j.name, crate::pending_view::fingerprint(&j.device_pub)));
-                    }
-                    ui::say("  Each is already enrolled in your mesh. If one did not join, run `tunlion join <code>`");
-                    ui::say("  on it again with `tunlion owner accept-join` running here (its code stays reserved");
-                    ui::say("  for it); if it joined, nothing is left to do. If it should not be a member, remove it.");
-                }
-                if !awaiting.is_empty() {
-                    ui::say(&format!(
-                        "{} device(s) wait for owner confirmation:",
-                        awaiting.len()
-                    ));
-                    for j in &awaiting {
-                        ui::say(&format!("  queued:   {} ({})", j.name, crate::pending_view::fingerprint(&j.device_pub)));
-                    }
-                    ui::say("  Confirm with `tunlion pending confirm` (passkey or typed phrase), then run");
-                    ui::say("  `tunlion join <code>` again on each device with this command running here.");
-                }
-                if remaining_codes > 0 {
-                    ui::say(&format!(
-                        "  pending:  {remaining_codes} join code(s) still open"
-                    ));
-                }
-            }
-            if !undelivered.is_empty() {
-                // Said above (or in the JSON): exit as a delivery that did not land.
-                return Err(crate::exit_codes::reported(ExitKind::Network));
-            }
-            Ok(())
-        }
     }
-}
-
-pub(crate) async fn join_mesh_cmd(
-    server: &str,
-    code_str: &str,
-    name: Option<String>,
-    timeout_secs: u64,
-    json_output: bool,
-) -> Result<()> {
-    if timeout_secs == 0 {
-        bail_usage!("--timeout-secs must be greater than zero");
-    }
-    let config_dir = crate::settings::config_dir();
-    if PersistentAccessStore::exists(&config_dir) || PersistentAccessStore::has_files(&config_dir) {
-        bail_usage!("access mesh is already initialized here; run `tunlion reset` first");
-    }
-
-    let code = MeshJoinCode::parse(code_str).map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
-    let channel = code.channel();
-    let overlay_id = crate::overlay::load_identity()?;
-    let self_dev = overlay_id.pubkey().as_ref().try_into().unwrap();
-    let joiner_nonce = random_32()?;
-    let joiner_name = sanitize_peer_label(name.as_deref().or(Some(&crate::display_name())));
-    let mesh_id = hash_id(&code.root);
-    let dev_hex = device_id(&self_dev);
-
-    if !json_output {
-        ui::say(&format!("Joining mesh {}", &mesh_id[..12]));
-        ui::say(&format!("  device name: {joiner_name}"));
-        ui::say(&format!("  device:      {}", crate::pending_view::fingerprint_long(&self_dev)));
-        ui::say("  Compare this name and key with what the primary device shows before it confirms.");
-    }
-
-    let transport_context = crate::transport_context::for_root(&config_dir)?;
-    let my_uid = mk_join_uid();
-    let solo_room = format!("mesh-join-{}", &channel[..12]);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
-    let sio = net::connect_signaling(&transport_context, server, tx.clone()).await?;
-    let join_payload = json!({
-        "room": solo_room,
-        "name": &joiner_name,
-        "uid": my_uid,
-    });
-    sio.emit("join", join_payload.clone()).await.ok();
-
-    let started = Instant::now();
-    let deadline = Duration::from_secs(timeout_secs);
-    let mut joined = false;
-    let mut sent_proof_to: BTreeSet<String> = BTreeSet::new();
-    let mut owner_nonce_for_peer: BTreeMap<String, [u8; 32]> = BTreeMap::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
-    let mut activated_frames_len = 0usize;
-    let mut enrolled_by_owner = false;
-    // The bundle we activated from, and when we may leave: we stay a few
-    // seconds to acknowledge it again if the owner resends (the first
-    // acknowledgement can be lost).
-    let mut activated_bundle: Option<(String, String)> = None;
-    let mut linger_until: Option<Instant> = None;
-    let mut activated_at: Option<Instant> = None;
-    // Why the last bundle received was not taken, if one was refused.
-    let mut last_bundle_refusal: Option<String> = None;
-
-    while (started.elapsed() < deadline || enrolled_by_owner)
-        && !joiner_may_leave(enrolled_by_owner, linger_until, Instant::now())
-    {
-        tokio::select! {
-            _ = tick.tick() => {
-                if !joined {
-                    sio.emit("join", join_payload.clone()).await.ok();
-                } else if sent_proof_to.is_empty() {
-                    net::subscribe_with_ack(&sio, vec![channel.clone()], tx.clone()).await;
-                }
-            }
-            ev = rx.recv() => {
-                let Some(ev) = ev else { break };
-                match ev {
-                    Ev::Welcome(_) => {
-                        joined = true;
-                        net::subscribe_with_ack(&sio, vec![channel.clone()], tx.clone()).await;
-                    }
-                    Ev::KnownPeer(v) => {
-                        if crate::is_self_uid(&my_uid, v["uid"].as_str()) {
-                            continue;
-                        }
-                        let pid = v["id"].as_str().unwrap_or_default();
-                        if !pid.is_empty() && !sent_proof_to.contains(pid) {
-                            let _ = sio.emit("signal", json!({
-                                "to": pid,
-                                "data": { "type": "mesh-join-hello", "channel": channel },
-                            })).await;
-                        }
-                    }
-                    Ev::Signal(v) => {
-                        let from = v["from"].as_str().unwrap_or_default().to_string();
-                        let data = &v["data"];
-                        if from.is_empty() || data["channel"].as_str() != Some(channel.as_str()) {
-                            continue;
-                        }
-                        match data["type"].as_str() {
-                            Some("mesh-join-challenge") => {
-                                if sent_proof_to.contains(&from) {
-                                    continue;
-                                }
-                                let ononce = decode_hex_fixed::<32>(
-                                    data["owner_nonce"].as_str().unwrap_or_default(),
-                                    "owner_nonce",
-                                )?;
-                                let cmac = decode_hex_fixed::<32>(
-                                    data["challenge_mac"].as_str().unwrap_or_default(),
-                                    "challenge_mac",
-                                )?;
-                                if !verify_mesh_join_challenge_mac(&code, &ononce, &cmac) {
-                                    return Err(err(
-                                        ExitKind::Denied,
-                                        "join challenge failed: wrong mesh fingerprint or secret",
-                                    ));
-                                }
-                                let sign_msg = mesh_join_device_signing_bytes(
-                                    &code.root,
-                                    &ononce,
-                                    &joiner_nonce,
-                                    &self_dev,
-                                );
-                                let dev_sig = overlay_id.sign(&sign_msg);
-                                let pmac = mesh_join_proof_mac(
-                                    &code,
-                                    &ononce,
-                                    &joiner_nonce,
-                                    &self_dev,
-                                    &dev_sig,
-                                );
-                                owner_nonce_for_peer.insert(from.clone(), ononce);
-                                sent_proof_to.insert(from.clone());
-                                sio.emit(
-                                    "signal",
-                                    json!({
-                                        "to": from,
-                                        "data": {
-                                            "type": "mesh-join-proof",
-                                            "channel": channel,
-                                            "name": &joiner_name,
-                                            "owner_nonce": hex::encode(ononce),
-                                            "joiner_nonce": hex::encode(joiner_nonce),
-                                            "device_pub": hex::encode(self_dev),
-                                            "device_sig": hex::encode(dev_sig),
-                                            "proof_mac": hex::encode(pmac),
-                                        }
-                                    }),
-                                )
-                                .await
-                                .ok();
-                            }
-                            Some("mesh-join-rejected") => {
-                                let reason = data["reason"].as_str().unwrap_or("join rejected");
-                                return Err(err(ExitKind::Denied, reason));
-                            }
-                            Some("mesh-join-pending") => {
-                                // Only the owner run we sent a proof to may say so.
-                                if !sent_proof_to.contains(&from) {
-                                    continue;
-                                }
-                                return Err(err(
-                                    ExitKind::Denied,
-                                    "the owner queued this device's enrolment for confirmation; once they run `tunlion pending confirm` and `tunlion owner accept-join` again, run this same `tunlion join <code>` (the code stays reserved for this device for 24 hours)",
-                                ));
-                            }
-                            Some("mesh-join-bundle") => {
-                                // A frame that does not decode, open or verify
-                                // is dropped unacknowledged and the wait goes
-                                // on: whoever sent it, it changes nothing.
-                                // The reason is kept for the timeout message.
-                                let opened = (|| -> Result<(String, [u8; 12], Vec<u8>)> {
-                                    let nonce = decode_hex_fixed::<12>(
-                                        data["nonce"].as_str().unwrap_or_default(),
-                                        "nonce",
-                                    )?;
-                                    let ct_b64 = data["bundle"].as_str().unwrap_or_default();
-                                    let max_b64_len = (MAX_MESH_JOIN_BUNDLE_BYTES / 3 + 1) * 4;
-                                    if ct_b64.len() > max_b64_len {
-                                        bail!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes");
-                                    }
-                                    let ct = URL_SAFE_NO_PAD
-                                        .decode(ct_b64)
-                                        .context("decode mesh join bundle")?;
-                                    // Named here from the bytes received,
-                                    // never by the sender.
-                                    Ok((bundle_id(&nonce, &ct), nonce, ct))
-                                })();
-                                let (id, nonce, ct) = match opened {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        // Only a frame from the device that
-                                        // showed the code says why the join
-                                        // ended; a stranger's is just dropped.
-                                        if owner_nonce_for_peer.contains_key(&from) {
-                                            last_bundle_refusal = Some(format!("{e:#}"));
-                                        }
-                                        continue;
-                                    }
-                                };
-                                let ack = json!({
-                                    "to": from,
-                                    "data": {
-                                        "type": "mesh-join-ack",
-                                        "channel": channel,
-                                        "bundle": id,
-                                        "mac": hex::encode(mesh_join_ack_mac(&code, &joiner_nonce, &self_dev, &id)),
-                                    },
-                                });
-                                if let Some((ref peer, ref got)) = activated_bundle {
-                                    // A resend of the bundle we already hold:
-                                    // acknowledge it again and stay until the
-                                    // copies stop for a quiet spell.
-                                    if *peer == from && *got == id {
-                                        let _ = sio.emit("signal", ack).await;
-                                        if let Some(at) = activated_at {
-                                            linger_until = Some(joiner_linger_until(at, Instant::now()));
-                                        }
-                                    }
-                                    continue;
-                                }
-                                let Some(ononce) = owner_nonce_for_peer.get(&from).copied() else {
-                                    continue;
-                                };
-                                let activated = open_mesh_join_bundle(
-                                    &code,
-                                    &ononce,
-                                    &joiner_nonce,
-                                    &self_dev,
-                                    &nonce,
-                                    &ct,
-                                )
-                                .and_then(|frames| {
-                                    let verifier = OwnerVerifier::tunlion();
-                                    activate_from_join_bundle(
-                                        &config_dir,
-                                        &self_dev,
-                                        code.root,
-                                        &frames,
-                                        now_utc_secs(),
-                                        &verifier,
-                                    )?;
-                                    Ok(frames.len())
-                                });
-                                match activated {
-                                    Ok(n) => activated_frames_len = n,
-                                    Err(e) => {
-                                        last_bundle_refusal = Some(format!("{e:#}"));
-                                        continue;
-                                    }
-                                }
-                                enrolled_by_owner = true;
-                                let _ = sio.emit("signal", ack).await;
-                                activated_bundle = Some((from.clone(), id));
-                                let now = Instant::now();
-                                activated_at = Some(now);
-                                linger_until = Some(joiner_linger_until(now, now));
-                            }
-                            // The owner holds our acknowledgement: no copy will come, so
-                            // there is nothing left to wait for. (The linger stays as the
-                            // bound for an owner that never says this.)
-                            Some("mesh-join-done") if is_join_done_for(activated_bundle.as_ref(), &from, &data) => {
-                                linger_until = Some(Instant::now());
-                            }
-                            _ => {}
-                        }
-                    }
-                    Ev::SignalingDown(reason, _) => {
-                        bail!("signaling disconnected while joining: {reason}");
-                    }
-                    Ev::Interrupted => bail!("interrupted"),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    if !enrolled_by_owner {
-        if let Some(why) = last_bundle_refusal {
-            return Err(err(
-                ExitKind::Denied,
-                &format!("a join bundle arrived but was not taken ({why}); nothing was joined"),
-            ));
-        }
-        return Err(err(
-            ExitKind::Network,
-            "timed out waiting for owner to accept join code; check that `tunlion owner accept-join` is running with matching code",
-        ));
-    }
-
-    // The name this device joined as is the name it keeps: the owner enrolled
-    // it under that name and every device shows it, so a daemon started later
-    // must announce it, however `--name-as` reached this process (the global
-    // flag arrives as the environment, not as `name`).
-    crate::config_set("name", &joiner_name)?;
-    let _ = crate::ctl::try_access_sync().await;
-
-    if json_output {
-        ui::json_out(&json!({
-            "ok": true,
-            "mesh_id": mesh_id,
-            "device_key": dev_hex,
-            "device_name": joiner_name,
-            "objects_imported": activated_frames_len,
-        }));
-    } else {
-        ui::say(&format!(
-            "{} Joined mesh {} as {joiner_name} ({})",
-            ui::paint(ui::Tone::Ok, "ok"),
-            &mesh_id[..12],
-            crate::pending_view::fingerprint(&self_dev),
-        ));
-    }
-    Ok(())
 }
 
 /// Who queued a pending item, as a person reads it: `from dovm`, or for an
@@ -5343,6 +3780,7 @@ pub(crate) use tests::{gen_p256, sign_webauthn_assertion};
 
 #[cfg(test)]
 mod tests {
+    use tunlion_access::Engine;
     use super::*;
 
     /// `owner remove` takes a credential by its label, a unique prefix of its
@@ -5869,173 +4307,7 @@ mod tests {
         assert!(PersistentAccessStore::exists(&dir.0));
     }
 
-    #[test]
-    fn legacy_expose_and_routes_migrate_into_signed_store_objects() {
-        let dir = TempDir::new("migrate");
-        let phrase = RecoveryPhrase::generate().unwrap();
-        let sk = phrase.signing_key();
-        let owner_pk = sk.public_key();
-        let root = owner_fingerprint(&owner_pk);
-        let (self_kp, self_dev) = gen_ed();
-        let (_peer_kp, peer_ok) = gen_ed();
 
-        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
-        ps.set_root(root).unwrap();
-        ps.insert_signed(&sign_phrase(
-            &phrase,
-            Object::Genesis {
-                cred: Credential {
-                    kind: CredKind::Phrase,
-                    key: owner_pk.clone(),
-                    label: "phrase".into(),
-                    held_on: None,
-                },
-            },
-        ))
-        .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
-            .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None, name: None }))
-            .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: peer_ok, until: None, name: None }))
-            .unwrap();
-
-        let bindings = vec![
-            crate::expose::Binding {
-                port: 8080,
-                target: "127.0.0.1:8080".into(),
-                peers: None,
-            },
-            crate::expose::Binding {
-                port: 9090,
-                target: "127.0.0.1:9090".into(),
-                peers: Some(vec!["nas".into(), "missing-peer".into()]),
-            },
-        ];
-        let routes = vec!["10.42.0.0/24".to_string()];
-        let mut inserted = 0usize;
-        let summary = migrate_legacy_config_into_store(
-            &mut ps,
-            self_dev,
-            |m| self_kp.sign(m).as_ref().to_vec(),
-            &owner_pk,
-            |m| sk.sign(m).to_vec(),
-            &bindings,
-            &routes,
-            Some(true),
-            |name| (name == "nas").then_some(peer_ok),
-            &mut inserted,
-        )
-        .unwrap();
-
-        assert_eq!(summary.exposed, 2);
-        assert_eq!(summary.routes, 1);
-        assert_eq!(summary.skipped_expose_peers, vec![(9090, "missing-peer".to_string())]);
-        assert!(inserted >= 5);
-
-        ps.record_heard(100).unwrap();
-        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
-
-        let self_id = device_id(&self_dev);
-        let peer_id = device_id(&peer_ok);
-        let mut listening = BTreeMap::new();
-        listening.insert(
-            self_id.clone(),
-            tunlion_access::Ports::Only([8080, 9090].into_iter().collect()),
-        );
-        let mut interfaces = BTreeMap::new();
-        interfaces.insert(
-            self_id.clone(),
-            tunlion_access::Interfaces {
-                addrs: vec!["100.64.0.1".parse().unwrap()],
-                subnets: vec!["10.42.0.0/24".parse().unwrap()],
-            },
-        );
-        let overlays = vec!["100.64.0.0/10".parse().unwrap()];
-
-        let bridged = bridge_store(
-            ps.store(),
-            Some(&self_dev),
-            ps.local_state(),
-            listening.clone(),
-            interfaces.clone(),
-            overlays.clone(),
-            100,
-        );
-        let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, 100);
-        let (_other_kp, other_dev) = gen_ed();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None, name: None }))
-            .unwrap();
-        let bridged2 = bridge_store(
-            ps.store(),
-            Some(&self_dev),
-            ps.local_state(),
-            listening,
-            interfaces,
-            overlays,
-            100,
-        );
-        let eng2 = Engine::new(&bridged2.objects, &bridged2.local, &bridged2.world, 100);
-        let other_id = device_id(&other_dev);
-
-        assert!(eng.port_allowed(&self_id, &peer_id, 8080).0);
-        assert!(eng.port_allowed(&self_id, &peer_id, 9090).0);
-        assert!(!eng2.port_allowed(&self_id, &other_id, 9090).0);
-        assert!(eng.decide(&self_id, &peer_id, &tunlion_access::Ask::Route("10.42.0.5".parse().unwrap())).0);
-    }
-
-    #[test]
-    fn expose_on_a_store_shares_the_port_with_exactly_the_named_peers() {
-        let dir = TempDir::new("share");
-        let phrase = RecoveryPhrase::generate().unwrap();
-        let sk = phrase.signing_key();
-        let owner_pk = sk.public_key();
-        let (self_kp, self_dev) = gen_ed();
-        let (_a, alice) = gen_ed();
-        let (_b, bob) = gen_ed();
-        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
-        ps.set_root(owner_fingerprint(&owner_pk)).unwrap();
-        let genesis = Object::Genesis {
-            cred: Credential { kind: CredKind::Phrase, key: owner_pk.clone(), label: "phrase".into(), held_on: None },
-        };
-        ps.insert_signed(&sign_phrase(&phrase, genesis)).unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
-        for d in [self_dev, alice, bob] {
-            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
-        }
-        ps.record_heard(100).unwrap();
-        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
-        // Not explicit-only: the LAN rule would admit every member to a port
-        // on the overlay address. A relayed port is asked as localhost.
-        ps.update_local_settings(|ls| ls.explicit_only = Some(false)).unwrap();
-        let sign = |m: &[u8]| self_kp.sign(m).as_ref().to_vec();
-        let reach = |ps: &PersistentAccessStore, who: [u8; 32]| {
-            let me = device_id(&self_dev);
-            let listening = [(me.clone(), tunlion_access::Ports::Any)].into_iter().collect();
-            let b = bridge_store(ps.store(), Some(&self_dev), ps.local_state(), listening, BTreeMap::new(), Vec::new(), 100);
-            let eng = Engine::new(&b.objects, &b.local, &b.world, 100);
-            eng.decide(&me, &device_id(&who), &tunlion_access::Ask::Connect(tunlion_access::Service::Loopback(9090))).0
-        };
-        let alice_only = [Grantee::Device(alice)];
-
-        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
-        assert!(reach(&ps, alice), "the named peer reaches the share");
-        assert!(!reach(&ps, bob), "a member it does not name does not");
-
-        share_port_in_store(&mut ps, self_dev, sign, 9090, &[Grantee::All]).unwrap();
-        assert!(reach(&ps, alice) && reach(&ps, bob), "no --peer shares with every member");
-
-        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
-        assert!(reach(&ps, alice));
-        assert!(!reach(&ps, bob), "narrowing the share revokes the wider grant");
-
-        assert_eq!(unshare_port_in_store(&mut ps, self_dev, sign, 9090).unwrap(), 1);
-        assert!(!reach(&ps, alice), "unexpose revokes the share");
-
-        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
-        assert!(reach(&ps, alice), "exposing again after unexpose shares again");
-        assert!(!reach(&ps, bob));
-    }
 
     #[test]
     fn repair_store_recovers_valid_objects_and_restores_active_marker() {
@@ -6087,190 +4359,12 @@ mod tests {
         assert_eq!(reopened.store().len(), 3);
     }
 
-    #[test]
-    fn collect_legacy_device_hints_lists_non_self_durable_peers() {
-        let now = now_utc_secs();
-        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x31; 32]).unwrap();
-        let (_, self_dev) = gen_ed();
-        let (_, sibling_ok) = gen_ed();
-        let (_, guest_dev) = gen_ed();
-        let (_, revoked_dev) = gen_ed();
-        let (_, eph_dev) = gen_ed();
 
-        let make_cert = |dev: [u8; 32]| {
-            crate::identity::DeviceCert::certify_with(&owner, dev, now.saturating_sub(10), 3600)
-                .unwrap()
-                .to_json()
-        };
-        let records = vec![
-            json!({"name": "self-box", "deviceCert": make_cert(self_dev)}),
-            json!({"name": "sibling", "deviceCert": make_cert(sibling_ok)}),
-            json!({"name": "alice-laptop", "invitedAs": "person", "deviceCert": make_cert(guest_dev)}),
-            json!({"name": "revoked-sibling", "revoked": true, "deviceCert": make_cert(revoked_dev)}),
-            json!({"name": "runner", "ephemeral": true, "deviceCert": make_cert(eph_dev)}),
-        ];
-        let hints = collect_legacy_device_hints(self_dev, &records);
-        assert_eq!(hints, vec![("sibling".to_string(), device_id(&sibling_ok))]);
-    }
 
-    #[test]
-    fn join_codes_store_enforces_expiry_and_single_use() {
-        let dir = TempDir::new("join-codes");
-        let root = [0x44u8; 32];
-        let now = 1_700_000_000u64;
-        let hints = vec![("laptop".to_string(), "aa".repeat(32))];
-        let minted = create_and_store_join_codes(&dir.0, root, 2, &hints, now, 300).unwrap();
-        assert_eq!(minted.len(), 2);
-        assert_eq!(minted[0].label.as_deref(), Some("laptop"));
-        assert_eq!(minted[1].label, None);
-        assert_eq!(active_join_codes(&dir.0, now + 10).unwrap().len(), 2);
 
-        let dev_a = "aa".repeat(32);
-        let dev_b = "bb".repeat(32);
-        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, "run-1", now + 15).unwrap());
-        // Idempotent for same device AND same run token; rejected for other device or other run.
-        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, "run-1", now + 16).unwrap());
-        assert!(!claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, "run-2", now + 16).unwrap());
-        assert!(!claim_join_code_atomic(&dir.0, &minted[0].id, &dev_b, "run-2", now + 16).unwrap());
-        // Losing run release cannot clear run-1's claim; winning run-1 release does.
-        release_claimed_join_codes(&dir.0, &[(minted[0].id.clone(), dev_a.clone())], "run-2", now + 17).unwrap();
-        assert_eq!(active_join_codes(&dir.0, now + 17).unwrap().len(), 1);
-        release_claimed_join_codes(&dir.0, &[(minted[0].id.clone(), dev_a.clone())], "run-1", now + 18).unwrap();
-        assert_eq!(active_join_codes(&dir.0, now + 18).unwrap().len(), 2);
 
-        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, "run-3", now + 19).unwrap());
-        let active = active_join_codes(&dir.0, now + 19).unwrap();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].id, minted[1].id);
 
-        let rem = burn_join_codes(
-            &dir.0,
-            &[(minted[0].id.clone(), dev_a)],
-            now + 20,
-        )
-        .unwrap();
-        assert_eq!(rem, 1);
-        assert!(active_join_codes(&dir.0, now + 301).unwrap().is_empty());
-    }
 
-    #[test]
-    fn accept_join_yes_or_no_prompt_still_requires_expect_key() {
-        let no_keys = BTreeSet::new();
-        let empty_auth = OwnerAuthArgs::default();
-        for (can_prompt, yes) in [(true, true), (false, false), (false, true)] {
-            let e = validate_accept_join_policy(can_prompt, yes, &no_keys, &empty_auth)
-                .err()
-                .expect("skipping the comparison must fail");
-            let msg = e.to_string();
-            assert!(msg.contains("--expect-key"), "{msg}");
-        }
-    }
-
-    #[test]
-    fn accept_join_without_prompt_signs_nothing_and_refuses_owner_proof_flags() {
-        let mut with_key = BTreeSet::new();
-        with_key.insert([0x11u8; 32]);
-        let mut phrase_auth = OwnerAuthArgs::default();
-        phrase_auth.phrase_file = Some("-".to_string());
-        let mut dev_auth = OwnerAuthArgs::default();
-        dev_auth.owner_device = true;
-        let mut assert_auth = OwnerAuthArgs::default();
-        assert_auth.assertion_file = Some(PathBuf::from("a.json"));
-        for auth in [&phrase_auth, &dev_auth, &assert_auth] {
-            assert!(validate_accept_join_policy(false, false, &with_key, auth).is_err());
-            assert!(validate_accept_join_policy(true, true, &with_key, auth).is_err());
-        }
-        let empty_auth = OwnerAuthArgs::default();
-        assert_eq!(
-            validate_accept_join_policy(false, false, &with_key, &empty_auth).unwrap(),
-            AcceptJoinMode::Queue
-        );
-        assert_eq!(
-            validate_accept_join_policy(true, true, &with_key, &empty_auth).unwrap(),
-            AcceptJoinMode::Queue
-        );
-        // A person at the prompt confirms and signs, with or without keys named.
-        assert_eq!(
-            validate_accept_join_policy(true, false, &BTreeSet::new(), &dev_auth).unwrap(),
-            AcceptJoinMode::Confirm
-        );
-    }
-
-    #[test]
-    fn joiner_plan_delivers_only_to_enrolled_devices() {
-        use AcceptJoinMode::{Confirm, Queue as QueueMode};
-        use JoinerPlan::{AwaitConfirmation, Deliver, Queue, Sign};
-        assert_eq!(plan_joiner(QueueMode, false, false), Queue);
-        assert_eq!(plan_joiner(QueueMode, false, true), AwaitConfirmation);
-        assert_eq!(plan_joiner(QueueMode, true, true), Deliver);
-        assert_eq!(plan_joiner(QueueMode, true, false), Deliver);
-        assert_eq!(plan_joiner(Confirm, false, false), Sign);
-        assert_eq!(plan_joiner(Confirm, false, true), AwaitConfirmation);
-        assert_eq!(plan_joiner(Confirm, true, false), Deliver);
-    }
-
-    #[test]
-    fn queued_enrolments_are_sorted_by_device_key_deduped_and_batchable() {
-        let (_kp, me) = gen_ed();
-        let mut entries = Vec::new();
-        let devs = vec![([0x30u8; 32], "c".to_string()), ([0x10u8; 32], "a".to_string())];
-        let added = queue_enrol_entries(&mut entries, &devs, me, Some("owner".into())).unwrap();
-        assert_eq!(added, vec![[0x10u8; 32], [0x30u8; 32]]);
-        let again = queue_enrol_entries(
-            &mut entries,
-            &[([0x30u8; 32], "c".to_string()), ([0x20u8; 32], "b".to_string())],
-            me,
-            None,
-        )
-        .unwrap();
-        assert_eq!(again, vec![[0x20u8; 32]]);
-        assert_eq!(entries.len(), 3);
-        let plan = build_batch_plan(&entries, &me).unwrap();
-        let enrolled: Vec<[u8; 32]> = plan
-            .items
-            .iter()
-            .map(|i| match i.object {
-                Object::Enrol { device, .. } => device,
-                _ => panic!("only Enrol is queued"),
-            })
-            .collect();
-        assert_eq!(enrolled, vec![[0x10u8; 32], [0x30u8; 32], [0x20u8; 32]]);
-        assert!(plan.notes.iter().all(|n| n.as_deref().is_some_and(|n| n.contains("join code"))));
-    }
-
-    #[test]
-    fn queued_claim_survives_release_extends_life_and_binds_the_device() {
-        let dir = TempDir::new("queued-claim");
-        let root = [7u8; 32];
-        let now = 1_000_000u64;
-        let minted = create_and_store_join_codes(&dir.0, root, 2, &[], now, 300).unwrap();
-        let dev_a = device_id(&[0xaa; 32]);
-        let dev_b = device_id(&[0xbb; 32]);
-        let tok = "11".repeat(16);
-        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, &tok, now + 1).unwrap());
-        queue_join_code_claims(&dir.0, &[(minted[0].id.clone(), dev_a.clone())], &tok, now + 2)
-            .unwrap();
-        // This run's release no longer frees a queued claim.
-        release_claimed_join_codes(&dir.0, &[(minted[0].id.clone(), dev_a.clone())], &tok, now + 3)
-            .unwrap();
-        // Long after the 5-minute code life, the queued code is still listed.
-        let later = now + 3600;
-        let active = active_join_codes(&dir.0, later).unwrap();
-        assert_eq!(active.len(), 1, "unclaimed code expired, queued one kept");
-        assert!(is_queued_claim(&active[0]));
-        assert_eq!(active[0].claimed_by.as_deref(), Some(dev_a.as_str()));
-        // No other device, and no other run token, can claim it.
-        assert!(!claim_join_code_atomic(&dir.0, &minted[0].id, &dev_b, &"22".repeat(16), later).unwrap());
-        assert!(!claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, &"22".repeat(16), later).unwrap());
-        // Burned once delivered; gone afterwards; and it ends after a day.
-        burn_join_codes(&dir.0, &[(minted[0].id.clone(), dev_a.clone())], later).unwrap();
-        assert!(active_join_codes(&dir.0, later).unwrap().is_empty());
-
-        let minted2 = create_and_store_join_codes(&dir.0, root, 1, &[], now, 300).unwrap();
-        assert!(claim_join_code_atomic(&dir.0, &minted2[0].id, &dev_b, &tok, now + 1).unwrap());
-        queue_join_code_claims(&dir.0, &[(minted2[0].id.clone(), dev_b)], &tok, now + 2).unwrap();
-        assert!(active_join_codes(&dir.0, now + 2 + QUEUED_CLAIM_TTL_SECS + 1).unwrap().is_empty());
-    }
 
     #[test]
     fn pending_confirm_without_prompt_never_signs_with_the_owner_device_key() {
@@ -6308,7 +4402,6 @@ mod tests {
         use clap::Parser;
         for argv in [
             vec!["tunlion", "setup", "--phrase-file", "/tmp/p.txt"],
-            vec!["tunlion", "owner", "accept-join", "--phrase-file", "/tmp/p.txt"],
             vec!["tunlion", "pending", "confirm", "--phrase-file", "/tmp/p.txt"],
         ] {
             assert!(crate::Cli::try_parse_from(argv.iter().copied()).is_err(), "{argv:?} must be refused");
@@ -6321,83 +4414,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sanitize_peer_label_strips_control_chars_and_defaults_blank() {
-        assert_eq!(sanitize_peer_label(None), "(unnamed)");
-        assert_eq!(sanitize_peer_label(Some(" \n\t ")), "(unnamed)");
-        assert_eq!(sanitize_peer_label(Some("work\nstation\x1b[31m")), "workstation[31m");
-    }
 
-    #[test]
-    #[ignore = "subprocess helper invoked by concurrent_process_join_code_claim_allows_only_one_device"]
-    fn join_code_claim_child() {
-        let dir = PathBuf::from(std::env::var("TUNLION_JOIN_CLAIM_DIR").unwrap());
-        let code_id = std::env::var("TUNLION_JOIN_CLAIM_CODE_ID").unwrap();
-        let dev_hex = std::env::var("TUNLION_JOIN_CLAIM_DEV").unwrap();
-        let token = std::env::var("TUNLION_JOIN_CLAIM_TOKEN").unwrap();
-        let ready = PathBuf::from(std::env::var("TUNLION_JOIN_CLAIM_READY").unwrap());
-        let out = PathBuf::from(std::env::var("TUNLION_JOIN_CLAIM_OUT").unwrap());
-        std::fs::write(&ready, b"ready").unwrap();
-        let claimed = claim_join_code_atomic(&dir, &code_id, &dev_hex, &token, 1_700_000_010).unwrap();
-        std::fs::write(&out, if claimed { "claimed" } else { "rejected" }).unwrap();
-    }
 
-    #[test]
-    fn concurrent_process_join_code_claim_allows_only_one_device() {
-        let same_dev = "11".repeat(32);
-        for (mode, pairs) in [
-            ("distinct-devices", vec![("a", "11".repeat(32), "run-a"), ("b", "22".repeat(32), "run-b")]),
-            ("same-device-two-runs", vec![("sa", same_dev.clone(), "run-sa"), ("sb", same_dev, "run-sb")]),
-        ] {
-            let dir = TempDir::new(&format!("join-code-race-{mode}"));
-            let root = [0x55u8; 32];
-            let now = 1_700_000_000u64;
-            let minted = create_and_store_join_codes(&dir.0, root, 1, &[], now, 300).unwrap();
-            let code_id = minted[0].id.clone();
-
-            // Hold the join-codes lock while both child processes start and reach the lock boundary.
-            let lock = lock_join_codes(&dir.0).unwrap();
-            let mut children = Vec::new();
-            for (tag, dev_hex, token) in pairs {
-                let ready = dir.0.join(format!("ready-{tag}"));
-                let out = dir.0.join(format!("out-{tag}"));
-                let child = crate::platform::command(std::env::current_exe().unwrap())
-                    .args([
-                        "--ignored",
-                        "--exact",
-                        "owner_proof::tests::join_code_claim_child",
-                    ])
-                    .env("TUNLION_JOIN_CLAIM_DIR", &dir.0)
-                    .env("TUNLION_JOIN_CLAIM_CODE_ID", &code_id)
-                    .env("TUNLION_JOIN_CLAIM_DEV", &dev_hex)
-                    .env("TUNLION_JOIN_CLAIM_TOKEN", token)
-                    .env("TUNLION_JOIN_CLAIM_READY", &ready)
-                    .env("TUNLION_JOIN_CLAIM_OUT", &out)
-                    .spawn()
-                    .unwrap();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !ready.exists() {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "claim child {tag} never became ready"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                children.push((child, out));
-            }
-
-            // Release the lock so both child processes race concurrently.
-            drop(lock);
-            let mut outcomes = Vec::new();
-            for (mut child, out) in children {
-                let status = child.wait().unwrap();
-                assert!(status.success(), "claim child failed: {status}");
-                outcomes.push(std::fs::read_to_string(out).unwrap());
-            }
-            outcomes.sort();
-            assert_eq!(outcomes, vec!["claimed".to_string(), "rejected".to_string()], "mode={mode}");
-        }
-    }
 
     #[test]
     fn format_last_heard_ago_renders_human_durations() {
@@ -6569,91 +4587,7 @@ mod tests {
         assert_eq!(pending_note(&e, 5), None);
     }
 
-    #[test]
-    fn joiner_drops_a_bundle_it_cannot_take_and_keeps_waiting() {
-        // identity_expose_model: a frame that fails the receiver's check is
-        // dropped unacknowledged (P5). The joiner's bundle arm records the
-        // reason and continues; it does not return on open or activate.
-        // A Windows checkout has CRLF line endings.
-        let src = include_str!("owner_proof.rs").replace("\r\n", "\n");
-        let code = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests")).unwrap()];
-        let start = code.find(concat!("let opened = (|| -> Result<(String, [u8; 12], ", "Vec<u8>)>")).unwrap();
-        let end = start + code[start..].find("activated_bundle = Some((from.clone(), id));").unwrap();
-        let arm = &code[start..end];
-        let after_closure = &arm[arm.find("})();").unwrap()..];
-        assert_eq!(after_closure.matches("last_bundle_refusal = Some").count(), 2);
-        assert!(!after_closure.contains(")?;\n                                let verifier"));
-        assert!(!after_closure.contains("bail!("));
-        let open_at = after_closure.find("open_mesh_join_bundle(").unwrap();
-        assert!(after_closure[open_at..].starts_with("open_mesh_join_bundle(") && !after_closure[open_at..after_closure.find(".and_then(").unwrap()].contains("?"));
-        // A re-acknowledged copy extends the stay.
-        let r = after_closure.find("A resend of the bundle we already hold").unwrap();
-        let reack = &after_closure[r..r + after_closure[r..].find("continue;").unwrap()];
-        assert!(reack.contains("linger_until = Some(joiner_linger_until(at, Instant::now()))"));
-        // A refusal from a stranger is not recorded: the first is guarded.
-        let first = &after_closure[..after_closure.find("last_bundle_refusal = Some").unwrap()];
-        assert!(first.trim_end().ends_with("if owner_nonce_for_peer.contains_key(&from) {"));
-    }
 
-    #[test]
-    fn join_bundle_delivery_needs_a_bound_ack_resends_and_lingers() {
-        let code = MeshJoinCode { root: [1; 32], secret: [2; 16] };
-        let (jn1, jn2) = ([3u8; 32], [4u8; 32]);
-        let (dev1, dev2) = ([5u8; 32], [6u8; 32]);
-        let raw = |jn: &[u8; 32], dev: &[u8; 32], id: &str| mesh_join_ack_mac(&code, jn, dev, id);
-        let mac = |jn: &[u8; 32], dev: &[u8; 32], id: &str| hex::encode(raw(jn, dev, id));
-        let mut ds = vec![
-            BundleDelivery { peer: "p1".into(), id: "b1".into(), ack_mac: raw(&jn1, &dev1, "b1"), acked: false },
-            BundleDelivery { peer: "p2".into(), id: "b2".into(), ack_mac: raw(&jn2, &dev2, "b2"), acked: false },
-        ];
-        // A MAC that is not 32 bytes of hex binds nothing.
-        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b1", "mac": "zz"})));
-        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b1", "mac": &mac(&jn1, &dev1, "b1")[..62]})));
-        assert!(mac_eq(&raw(&jn1, &dev1, "b1"), &raw(&jn1, &dev1, "b1")));
-        assert!(!mac_eq(&raw(&jn1, &dev1, "b1"), &raw(&jn1, &dev1, "b2")));
-        let ack = |id: &str, m: &str| json!({"type": "mesh-join-ack", "bundle": id, "mac": m});
-        // Unbound acknowledgements bind nothing: no id, no MAC, another
-        // bundle's id, the right id from another peer, a MAC made by another
-        // joiner or over another id, or another message type.
-        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "mac": mac(&jn1, &dev1, "b1")})));
-        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b1"})));
-        assert!(!bind_join_ack(&mut ds, "p1", &ack("b2", &mac(&jn2, &dev2, "b2"))));
-        assert!(!bind_join_ack(&mut ds, "p2", &ack("b1", &mac(&jn1, &dev1, "b1"))));
-        assert!(!bind_join_ack(&mut ds, "p1", &ack("b1", &mac(&jn2, &dev2, "b1"))));
-        assert!(!bind_join_ack(&mut ds, "p1", &ack("b1", &mac(&jn1, &dev1, "b2"))));
-        assert!(!bind_join_ack(
-            &mut ds,
-            "p1",
-            &json!({"type": "mesh-join-pending", "bundle": "b1", "mac": mac(&jn1, &dev1, "b1")})
-        ));
-        assert!(ds.iter().all(|d| !d.acked), "nothing reported delivered without its ack");
-        // Unacked bundles are sent again once the interval passed, not before.
-        assert!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY / 2).is_empty());
-        assert_eq!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY), vec![0, 1]);
-        assert!(bind_join_ack(&mut ds, "p1", &ack("b1", &mac(&jn1, &dev1, "b1"))));
-        assert_eq!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY), vec![1]);
-        // A joiner that activated stays until its linger passes.
-        let now = Instant::now();
-        assert!(!joiner_may_leave(false, None, now));
-        assert!(!joiner_may_leave(true, Some(now + JOIN_ACK_LINGER), now));
-        assert!(joiner_may_leave(true, Some(now), now));
-        // Each copy moves the stay a quiet spell on, up to a hard cap.
-        assert_eq!(joiner_linger_until(now, now), now + JOIN_ACK_LINGER);
-        let late = now + BUNDLE_DELIVERY_DEADLINE;
-        assert_eq!(joiner_linger_until(now, late), now + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER);
-        let later = now + Duration::from_secs(3600);
-        assert_eq!(joiner_linger_until(now, later), now + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER);
-        // The owner's completion signal ends the wait only for the bundle held, from its sender.
-        let held = ("peer-a".to_string(), "id-1".to_string());
-        let done = join_done_signal("peer-a", "chan", "id-1");
-        assert!(is_join_done_for(Some(&held), "peer-a", &done["data"]));
-        assert!(!is_join_done_for(Some(&held), "peer-b", &done["data"]), "not from a stranger");
-        assert!(!is_join_done_for(Some(&held), "peer-a", &join_done_signal("peer-a", "chan", "id-2")["data"]), "not for another bundle");
-        assert!(!is_join_done_for(None, "peer-a", &done["data"]), "nothing to end before the bundle is held");
-        // Bundle ids name the exact bytes.
-        assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[0; 12], b"b"));
-        assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[1; 12], b"a"));
-    }
 
     /// A phrase-genesis store with this device enrolled, as `tunlion setup`
     /// leaves it without an owner-device key.
@@ -7657,6 +5591,174 @@ mod tests {
             assert!(e.to_string().contains("needs the recovery phrase"), "{e}");
         }
     }
+
+    #[test]
+    fn expose_on_a_store_shares_the_port_with_exactly_the_named_peers() {
+        let dir = TempDir::new("share");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let owner_pk = sk.public_key();
+        let (self_kp, self_dev) = gen_ed();
+        let (_a, alice) = gen_ed();
+        let (_b, bob) = gen_ed();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&owner_pk)).unwrap();
+        let genesis = Object::Genesis {
+            cred: Credential { kind: CredKind::Phrase, key: owner_pk.clone(), label: "phrase".into(), held_on: None },
+        };
+        ps.insert_signed(&sign_phrase(&phrase, genesis)).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [self_dev, alice, bob] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
+        }
+        ps.record_heard(100).unwrap();
+        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
+        // Not explicit-only: the LAN rule would admit every member to a port
+        // on the overlay address. A relayed port is asked as localhost.
+        ps.update_local_settings(|ls| ls.explicit_only = Some(false)).unwrap();
+        let sign = |m: &[u8]| self_kp.sign(m).as_ref().to_vec();
+        let reach = |ps: &PersistentAccessStore, who: [u8; 32]| {
+            let me = device_id(&self_dev);
+            let listening = [(me.clone(), tunlion_access::Ports::Any)].into_iter().collect();
+            let b = bridge_store(ps.store(), Some(&self_dev), ps.local_state(), listening, BTreeMap::new(), Vec::new(), 100);
+            let eng = Engine::new(&b.objects, &b.local, &b.world, 100);
+            eng.decide(&me, &device_id(&who), &tunlion_access::Ask::Connect(tunlion_access::Service::Loopback(9090))).0
+        };
+        let alice_only = [Grantee::Device(alice)];
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
+        assert!(reach(&ps, alice), "the named peer reaches the share");
+        assert!(!reach(&ps, bob), "a member it does not name does not");
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &[Grantee::All]).unwrap();
+        assert!(reach(&ps, alice) && reach(&ps, bob), "no --peer shares with every member");
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
+        assert!(reach(&ps, alice));
+        assert!(!reach(&ps, bob), "narrowing the share revokes the wider grant");
+
+        assert_eq!(unshare_port_in_store(&mut ps, self_dev, sign, 9090).unwrap(), 1);
+        assert!(!reach(&ps, alice), "unexpose revokes the share");
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
+        assert!(reach(&ps, alice), "exposing again after unexpose shares again");
+        assert!(!reach(&ps, bob));
+    }
+
+    #[test]
+    fn legacy_expose_and_routes_migrate_into_signed_store_objects() {
+        let dir = TempDir::new("migrate");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let owner_pk = sk.public_key();
+        let root = owner_fingerprint(&owner_pk);
+        let (self_kp, self_dev) = gen_ed();
+        let (_peer_kp, peer_ok) = gen_ed();
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential {
+                    kind: CredKind::Phrase,
+                    key: owner_pk.clone(),
+                    label: "phrase".into(),
+                    held_on: None,
+                },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+            .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None, name: None }))
+            .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: peer_ok, until: None, name: None }))
+            .unwrap();
+
+        let bindings = vec![
+            crate::expose::Binding {
+                port: 8080,
+                target: "127.0.0.1:8080".into(),
+                peers: None,
+            },
+            crate::expose::Binding {
+                port: 9090,
+                target: "127.0.0.1:9090".into(),
+                peers: Some(vec!["nas".into(), "missing-peer".into()]),
+            },
+        ];
+        let routes = vec!["10.42.0.0/24".to_string()];
+        let mut inserted = 0usize;
+        let summary = migrate_legacy_config_into_store(
+            &mut ps,
+            self_dev,
+            |m| self_kp.sign(m).as_ref().to_vec(),
+            &owner_pk,
+            |m| sk.sign(m).to_vec(),
+            &bindings,
+            &routes,
+            Some(true),
+            |name| (name == "nas").then_some(peer_ok),
+            &mut inserted,
+        )
+        .unwrap();
+
+        assert_eq!(summary.exposed, 2);
+        assert_eq!(summary.routes, 1);
+        assert_eq!(summary.skipped_expose_peers, vec![(9090, "missing-peer".to_string())]);
+        assert!(inserted >= 5);
+
+        ps.record_heard(100).unwrap();
+        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
+
+        let self_id = device_id(&self_dev);
+        let peer_id = device_id(&peer_ok);
+        let mut listening = BTreeMap::new();
+        listening.insert(
+            self_id.clone(),
+            tunlion_access::Ports::Only([8080, 9090].into_iter().collect()),
+        );
+        let mut interfaces = BTreeMap::new();
+        interfaces.insert(
+            self_id.clone(),
+            tunlion_access::Interfaces {
+                addrs: vec!["100.64.0.1".parse().unwrap()],
+                subnets: vec!["10.42.0.0/24".parse().unwrap()],
+            },
+        );
+        let overlays = vec!["100.64.0.0/10".parse().unwrap()];
+
+        let bridged = bridge_store(
+            ps.store(),
+            Some(&self_dev),
+            ps.local_state(),
+            listening.clone(),
+            interfaces.clone(),
+            overlays.clone(),
+            100,
+        );
+        let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, 100);
+        let (_other_kp, other_dev) = gen_ed();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None, name: None }))
+            .unwrap();
+        let bridged2 = bridge_store(
+            ps.store(),
+            Some(&self_dev),
+            ps.local_state(),
+            listening,
+            interfaces,
+            overlays,
+            100,
+        );
+        let eng2 = Engine::new(&bridged2.objects, &bridged2.local, &bridged2.world, 100);
+        let other_id = device_id(&other_dev);
+
+        assert!(eng.port_allowed(&self_id, &peer_id, 8080).0);
+        assert!(eng.port_allowed(&self_id, &peer_id, 9090).0);
+        assert!(!eng2.port_allowed(&self_id, &other_id, 9090).0);
+        assert!(eng.decide(&self_id, &peer_id, &tunlion_access::Ask::Route("10.42.0.5".parse().unwrap())).0);
+    }
 }
 
 #[cfg(test)]
@@ -7670,23 +5772,5 @@ mod phrase_read_tests {
     fn a_terminal_reads_one_hidden_line_and_a_pipe_reads_to_the_end() {
         assert_eq!(phrase_read(true), PhraseRead::HiddenLine);
         assert_eq!(phrase_read(false), PhraseRead::ToEnd);
-    }
-}
-
-
-#[cfg(test)]
-mod join_name_tests {
-    /// A join keeps the name it joined as, however the name was given: the
-    /// global `--name-as` reaches the join through the environment (`name` is
-    /// None there), and a daemon started afterwards announces the config name.
-    /// Persisting only an explicit `name` kept the hostname for every device
-    /// joined as `tunlion --name-as X join <code>` or `join <code> --name-as X`.
-    #[test]
-    fn a_join_persists_the_name_it_joined_as_not_only_an_explicit_argument() {
-        let src = include_str!("owner_proof.rs");
-        let join = &src[src.find("pub(crate) async fn join_mesh_cmd(").unwrap()..];
-        let join = &join[..join.find("\n}\n").unwrap()];
-        assert!(join.contains("config_set(\"name\", &joiner_name)"), "the join must persist the name it joined as");
-        assert!(!join.contains("if let Some(ref n) = name"), "persisting must not depend on the argument alone");
     }
 }

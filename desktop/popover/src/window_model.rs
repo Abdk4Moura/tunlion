@@ -1650,8 +1650,7 @@ pub fn code_end(exit: Option<i32>, result: Option<&Value>, cancelled: bool, show
 
 /// Is `code` a spoken pairing code: words, dashes, then the trailing number
 /// group (the nameplate, as the CLI's split_code reads it)? Not a file path
-/// (an invitation, whose summary `--json` would skip) and not a `tljoin1-`
-/// mesh code. Pure.
+/// (an invitation, whose summary `--json` would skip). Pure.
 pub fn pairing_code_shape(code: &str) -> bool {
     let parts: Vec<&str> = code.split('-').collect();
     let Some((last, words)) = parts.split_last() else { return false };
@@ -2372,7 +2371,7 @@ mod tests {
     #[test]
     fn join_and_rename_are_one_verb_each() {
         assert_eq!(join_args(" Brave-Otter-1234 ").unwrap(), ["join", "-y", "--json", "--", "brave-otter-1234"]);
-        for not_a_code in ["-x", "two words", "", "laptop.invite", "/tmp/a-1", "./x-1", "tljoin1-abc-123", "brave-otter", "1234", "brave--1"] {
+        for not_a_code in ["-x", "two words", "", "laptop.invite", "/tmp/a-1", "./x-1", "brave-otter", "1234", "brave--1"] {
             assert_eq!(join_args(not_a_code), None, "{not_a_code:?}");
         }
         assert_eq!(rename_args("studio", "studio-2").unwrap(), ["devices", "rename", "--", "studio", "studio-2"]);

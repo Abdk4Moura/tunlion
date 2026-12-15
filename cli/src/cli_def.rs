@@ -282,9 +282,6 @@ pub(crate) enum Cmd {
         /// Optional label for the passkey added via --add-passkey.
         #[arg(long, default_value = "passkey")]
         passkey_label: String,
-        /// Number of single-use join codes to generate (defaults to detected legacy devices).
-        #[arg(long, value_name = "N")]
-        join_codes: Option<usize>,
     },
     /// Inspect and manage owner credentials (passkeys, primary devices, recovery phrase).
     Owner {
@@ -496,6 +493,13 @@ pub(crate) enum Cmd {
         /// broadcast LAN. Each side lets the other send it files for 24 hours.
         #[arg(long)]
         nearby: bool,
+        /// With `--for device` and no terminal (a script, --json): the key of
+        /// the device you expect, as `tunlion join` prints it there (64 hex,
+        /// repeatable). Nothing is signed without a person: the Enrol is
+        /// queued for `tunlion pending confirm`, and the device joins when you
+        /// run `add --for device` and `join` again after confirming.
+        #[arg(long = "expect-key", value_name = "HEX")]
+        expect_key: Vec<String>,
         /// Withdraw an outstanding invitation so it can never be claimed
         /// again, here or by the running receiver: the name it was made for,
         /// or its id from `tunlion devices --json`. At a terminal with no name,
@@ -530,9 +534,9 @@ pub(crate) enum Cmd {
         invite_fd: Option<i32>,
         /// With a pairing code: what to call the device that showed the code
         /// (default: the name it announces); that device names this one. With
-        /// a mesh join code (`tljoin1-...`) or an invitation file: the name
-        /// this device proposes for itself (default: hostname), which the
-        /// owner sees beside this device's key when it confirms.
+        /// an invitation file: the name this device proposes for itself
+        /// (default: hostname), which the owner sees beside this device's key
+        /// when it confirms.
         #[arg(long)]
         name: Option<String>,
         /// Primary device display name when several owners are present.
@@ -543,9 +547,6 @@ pub(crate) enum Cmd {
         /// without this flag when stdin is not a terminal.
         #[arg(long)]
         nearby: bool,
-        /// Timeout in seconds when claiming a mesh join code (`tljoin1-...`).
-        #[arg(long, default_value_t = 60)]
-        timeout_secs: u64,
     },
     /// Tell the owner you are shutting down so it frees your slot now.
     /// Advisory only: if the owner is unreachable, the offline budget still
@@ -1446,37 +1447,6 @@ pub(crate) enum OwnerAction {
         key: String,
         #[command(flatten)]
         auth: OwnerAuthArgs,
-    },
-    /// Generate a single-use per-device join code (`tljoin1-...`) for this mesh.
-    JoinCode {
-        /// Human label for the device joining with this code.
-        #[arg(long = "for")]
-        label: Option<String>,
-        /// Validity period in seconds (default: 300).
-        #[arg(long, default_value_t = 300)]
-        expires_secs: u64,
-    },
-    /// Wait for devices running `tunlion join <code>`, enrol them, and deliver the mesh bundle.
-    ///
-    /// At a terminal it shows each device's name and full key and signs the
-    /// Enrol(s) once you confirm. Without the prompt (no terminal, --json or
-    /// --yes) it signs nothing: it needs --expect-key for every device, queues
-    /// the Enrol(s) for `tunlion pending confirm`, and delivers the bundle on a
-    /// later run once the enrolment is confirmed.
-    AcceptJoin {
-        #[command(flatten)]
-        auth: OwnerAuthArgs,
-        /// Wait until N devices verify (defaults to all currently active codes).
-        #[arg(long, value_name = "N")]
-        expect: Option<usize>,
-        /// Expected joining device key fingerprint (64-hex, repeatable), as
-        /// `tunlion join` prints it. Required whenever the confirmation prompt
-        /// is not shown, including with --yes (which skips only the prompt).
-        #[arg(long = "expect-key", value_name = "HEX")]
-        expect_keys: Vec<String>,
-        /// Seconds to listen before timing out (default: 300).
-        #[arg(long, default_value_t = 300)]
-        timeout_secs: u64,
     },
 }
 

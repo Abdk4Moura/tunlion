@@ -1004,7 +1004,7 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
     // `add "home box"` names the new device home-box-style, kind words untouched.
     match canonicalize_cmd(Cmd::Add {
         who: Some("Travel Laptop".into()), name: None, word: None, for_: Some(String::new()),
-        allow: vec![], expires: None, reuse: None, out: None, via: None, withdraw: None, nearby: false,
+        allow: vec![], expires: None, reuse: None, out: None, via: None, withdraw: None, nearby: false, expect_key: vec![],
     }).unwrap() {
         Cmd::Add { who, for_, .. } => {
             assert_eq!(who.as_deref(), Some("travel-laptop"));
@@ -1642,7 +1642,7 @@ fn join_yes_asks_nothing_and_other_yes_still_only_confirms() {
     let opted_out = |argv: &[&str]| crate::opts_out_of_prompts(&crate::Cli::try_parse_from(argv).unwrap());
     assert!(opted_out(&["tunlion", "join", "--invite-file", "inv.key", "--yes"]));
     assert!(opted_out(&["tunlion", "join", "comic-otter-1950", "-y"]));
-    assert!(opted_out(&["tunlion", "--yes", "join", "tljoin1-abc"]));
+    assert!(opted_out(&["tunlion", "--yes", "join", "brave-otter-1234"]));
     assert!(!opted_out(&["tunlion", "join", "--invite-file", "inv.key"]), "no --yes: the join may ask");
     for argv in [&["tunlion", "down", "--yes"][..], &["tunlion", "reset", "-y"], &["tunlion", "init", "--yes"]] {
         assert!(!opted_out(argv), "{argv:?}: --yes confirms, it does not close the terminal");
@@ -5818,4 +5818,91 @@ fn renaming_a_device_is_devices_rename_and_only_the_owner_signs_it() {
     let why = crate::freeze_cmd::not_the_owner_says(&dir).expect("a device with no owner key here is not the owner's");
     assert!(why.contains("only the owner names devices"), "{why}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `tunlion add --for device` (words, QR, link) is the one way to issue a code
+/// that brings a device in; `tunlion join` is the one way to take it. A second
+/// issuing path (the old `owner join-code` / `owner accept-join` pair with its
+/// own `tljoin1` format and `join-codes.json` store) must not come back.
+#[test]
+fn there_is_one_code_issuing_path() {
+    use clap::Parser;
+    for argv in [
+        vec!["tunlion", "owner", "join-code"],
+        vec!["tunlion", "owner", "join-code", "--for", "dovm"],
+        vec!["tunlion", "owner", "accept-join"],
+        vec!["tunlion", "owner", "accept-join", "--expect", "1"],
+        vec!["tunlion", "setup", "--join-codes", "2"],
+    ] {
+        assert!(crate::Cli::try_parse_from(argv.iter().copied()).is_err(), "{argv:?} must not parse: one issuing path");
+    }
+    assert!(crate::Cli::try_parse_from(["tunlion", "add", "--for", "device", "--expect-key", &"ab".repeat(32)]).is_ok());
+    assert!(crate::pair_cmd::expected_keys(&["nothex".into()]).is_err());
+    assert_eq!(crate::pair_cmd::expected_keys(&["ab".repeat(32)]).unwrap(), vec![[0xab; 32]]);
+
+    let needles = [
+        concat!("tl", "join1"),
+        concat!("Mesh", "JoinCode"),
+        concat!("join-codes", ".json"),
+        concat!("accept", "_join"),
+        concat!("Accept", "Join"),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let this = std::path::Path::new(file!()).file_name().unwrap().to_owned();
+    let mut hits = Vec::new();
+    let mut stack = vec![root.join("cli/src"), root.join("crates"), root.join("desktop")];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n == "target") {
+                    continue;
+                }
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") && p.file_name() != Some(this.as_os_str()) {
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    for n in needles {
+                        if text.contains(n) {
+                            hits.push(format!("{}: {n}", p.strip_prefix(root).unwrap().display()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(hits.is_empty(), "the second code flow is back: {hits:?}");
+}
+
+/// Every name form `tunlion devices` prints for a device resolves back to that
+/// device through the one resolver: its given name, its key label
+/// (`key 3d0d 9df3`), the unspaced form, and any unique key prefix of four or
+/// more hex characters. An ambiguous prefix is refused with the matches listed.
+#[test]
+fn every_name_form_the_listing_prints_resolves_back() {
+    use crate::device_names::{resolve_known, Known, Resolution};
+    use filament_peerloop::device_ref::{short_key, DeviceRef};
+    let (ka, kb, kc) = ([0x3du8; 32], { let mut k = [0x3du8; 32]; k[2] = 0x00; k }, [0x77u8; 32]);
+    let known = vec![
+        Known { name: "alpha".into(), key: Some(ka), addr: None },
+        Known { name: "beta".into(), key: Some(kb), addr: None },
+        Known { name: short_key(&kc), key: Some(kc), addr: Some(DeviceRef::for_key(&kc, None).key_name) },
+    ];
+    let addr = |k: &[u8; 32]| DeviceRef::for_key(k, None).key_name;
+    // The label the listing prints for a device that has no given name.
+    let label = short_key(&kc);
+    assert_eq!(label, "key 7777 7777");
+    for typed in [label.clone(), label.replace(' ', ""), "7777".to_string(), "77777777".to_string()] {
+        assert!(
+            matches!(resolve_known(&typed, &known), Resolution::Exact(n) | Resolution::Unique(n) if n == addr(&kc)),
+            "{typed}"
+        );
+    }
+    // A prefix two devices share is ambiguous and lists them; one more character settles it.
+    match resolve_known("3d3d", &known) {
+        Resolution::Ambiguous(m) => assert_eq!(m.len(), 2, "{m:?}"),
+        r => panic!("expected ambiguous, got {r:?}"),
+    }
+    assert_eq!(resolve_known("3d3d3d", &known), Resolution::Unique("alpha".into()));
+    assert_eq!(resolve_known("3d3", &known), Resolution::NoMatch, "under four characters is not a key");
 }

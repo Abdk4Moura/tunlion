@@ -44,6 +44,29 @@ pub fn key_name_matches(name: &str, key: &[u8; 32]) -> bool {
     is_key_name(name) && hex::encode(key).starts_with(&name.to_ascii_lowercase())
 }
 
+/// The fewest hex characters a person may type as a key prefix.
+pub const MIN_TYPED_KEY_HEX: usize = 4;
+
+/// The hex a person typed for a key, in any form the listing shows or a
+/// person would type: `key 3d0d 9df3` (the listing's label), `key3d0d9df3`,
+/// `3d0d 9df3`, or bare hex, at least [`MIN_TYPED_KEY_HEX`] characters and at
+/// most 64. Lower-cased. None for anything else. Pure.
+pub fn typed_key_hex(input: &str) -> Option<String> {
+    let t = input.trim();
+    let rest = match t.get(..3) {
+        Some(p) if p.eq_ignore_ascii_case("key") => &t[3..],
+        _ => t,
+    };
+    let hex: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+    ((MIN_TYPED_KEY_HEX..=64).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+
+/// Does what a person typed (see [`typed_key_hex`]) begin `key`? Pure.
+pub fn typed_key_matches(input: &str, key: &[u8; 32]) -> bool {
+    typed_key_hex(input).is_some_and(|h| hex::encode(key).starts_with(&h))
+}
+
 /// The two names the petname rule reads, so it can be stated without `Link`.
 pub trait LinkPetname {
     /// The devices.json petname this link PROVED as (`Link::verified_name`).
@@ -60,4 +83,21 @@ pub trait LinkPetname {
 /// whose pair secret it carries. `None` for an unproven, secretless link.
 pub fn link_petname<L: LinkPetname>(l: &L) -> Option<&str> {
     l.proven_petname().or_else(|| l.dialed_petname())
+}
+
+#[cfg(test)]
+mod typed_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_person_may_type_a_key_in_every_form_the_listing_shows() {
+        let mut key = [0u8; 32];
+        key[..6].copy_from_slice(&[0x3d, 0x0d, 0x9d, 0xf3, 0xf6, 0xe1]);
+        for typed in ["key 3d0d 9df3", "key3d0d9df3", "Key 3D0D 9DF3", "3d0d", "3d0d9df3", "3d0d 9df3", "3d0d9df3f6e1", &hex::encode(key)] {
+            assert!(typed_key_matches(typed, &key), "{typed}");
+        }
+        for typed in ["3d0", "key 3d0", "3d0e", "key", "", "key 3d0d 9df3 zz", "3d0d9df3f6e1ff"] {
+            assert!(!typed_key_matches(typed, &key), "{typed}");
+        }
+    }
 }

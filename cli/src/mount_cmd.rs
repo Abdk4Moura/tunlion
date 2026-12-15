@@ -432,7 +432,7 @@ mod reset_tests {
     fn after_reset_the_config_dir_is_empty() {
         let dir = temp_cfg("empty");
         write_all(&dir, &[
-            "access/access.lock", "access/active", "access/join-codes.json", "access/local.json",
+            "access/access.lock", "access/active", "access/local.json",
             "access/local.json.bak", "access/objects.log", "access/owner-device.pkcs8",
             "identity/device-cert.json", "overlay.ed25519", "config", "config.lock",
             "devices.json", "devices.json.lock", "caps.json", "armed.json", "fleet.rv", "ssh/known_hosts",

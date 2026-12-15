@@ -376,7 +376,8 @@ fn known_labelled(warm: Option<&serde_json::Value>) -> Vec<Known> {
 }
 
 /// Resolve `input` against `known`: a name first (exact, then forgiving, as
-/// [`resolve`]), else a key name or longer key prefix (20 to 64 hex) that
+/// [`resolve`]), else a key a person typed in any form the listing shows it
+/// (`key 3d0d 9df3`, `key3d0d9df3`, or a hex prefix of at least 4) that
 /// names exactly one known device key. A prefix of two devices' keys is
 /// ambiguous, never a guess. Pure.
 pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
@@ -394,7 +395,7 @@ pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
     let mut hits: Vec<&Known> = Vec::new();
     for k in known {
         let Some(key) = k.key else { continue };
-        if filament_peerloop::device_ref::DeviceRef::matches_key(input, &key) && !hits.iter().any(|h| h.key == Some(key)) {
+        if filament_peerloop::device_ref::DeviceRef::typed_matches_key(input, &key) && !hits.iter().any(|h| h.key == Some(key)) {
             hits.push(k);
         }
     }
@@ -584,7 +585,6 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
             phrase_file,
             add_passkey,
             passkey_label,
-            join_codes,
         } => Cmd::Setup {
             posture,
             name: name.map(|n| normalize_new_name(&n)).transpose()?,
@@ -594,14 +594,13 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
             phrase_file,
             add_passkey,
             passkey_label,
-            join_codes,
         },
         Cmd::Send { paths, code, word, remember, room, to, name, timeout, auth_key } => {
             let to = opt(to, &mut known)?;
             let remember = remember.map(|r| normalize_new_name(&r)).transpose()?;
             Cmd::Send { paths, code, word, remember, room, to, name, timeout, auth_key }
         }
-        Cmd::Add { who, name, word, for_, allow, expires, reuse, out, via, withdraw, nearby } => {
+        Cmd::Add { who, name, word, for_, allow, expires, reuse, out, via, withdraw, nearby, expect_key } => {
             // `add <who>` names a device of yours, or is a kind word. A name is
             // normalized, then matched to an existing device so `add homebox`
             // re-adds the `home-box` you already have instead of a second row.
@@ -629,11 +628,11 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
             // `--withdraw` names an INVITATION, not a device: it is matched
             // against the outstanding invitations, never resolved to a device
             // record (a joined device often carries the same name).
-            Cmd::Add { who, name, word, for_, allow, expires, reuse, out, via, withdraw, nearby }
+            Cmd::Add { who, name, word, for_, allow, expires, reuse, out, via, withdraw, nearby, expect_key }
         }
-        Cmd::Join { code, invite_file, invite_fd, name, to, nearby, timeout_secs } => {
+        Cmd::Join { code, invite_file, invite_fd, name, to, nearby } => {
             let name = name.map(|n| normalize_new_name(&n)).transpose()?;
-            Cmd::Join { code, invite_file, invite_fd, name, to, nearby, timeout_secs }
+            Cmd::Join { code, invite_file, invite_fd, name, to, nearby }
         }
         other => other,
     })
@@ -783,8 +782,9 @@ mod tests {
         // A key member a record names without a pairing goes by its key name.
         assert_eq!(resolve_known(&hex::encode(b), &known), Resolution::Unique("b2b2b2b2b2b2b2b2b2b2".into()));
         assert_eq!(resolve_known("runner-1", &known), Resolution::Exact("b2b2b2b2b2b2b2b2b2b2".into()));
-        // Shorter than a key name, or a prefix of nothing: no match.
-        assert_eq!(resolve_known(&full_a[..16], &known), Resolution::NoMatch);
+        // A key prefix of 4 or more characters is enough; fewer, or a prefix of nothing: no match.
+        assert_eq!(resolve_known(&full_a[..16], &known), Resolution::Unique("a1a1a1a1a1a1a1a1a1a1".into()));
+        assert_eq!(resolve_known(&full_a[..3], &known), Resolution::NoMatch);
         assert_eq!(resolve_known("cccccccccccccccccccc", &known), Resolution::NoMatch);
     }
 

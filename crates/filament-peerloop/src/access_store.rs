@@ -78,9 +78,7 @@ const LOG_GEN_FILE: &str = "log.gen";
 const LOCAL_FILE: &str = "local.json";
 pub const ACTIVE_MARKER: &str = "active";
 
-pub const DEFAULT_JOIN_CODE_TTL_SECS: u64 = 300;
 pub const MAX_MESH_JOIN_BUNDLE_BYTES: usize = 512 * 1024;
-pub const MESH_JOIN_CODE_PREFIX: &str = "tljoin1-";
 
 // ---- Canonical IDs ---------------------------------------------------------
 
@@ -4889,290 +4887,7 @@ pub fn repair_store(
     })
 }
 
-/// Single-use per-device join code binding an out-of-band `root` mesh
-/// fingerprint and a 128-bit secret for guided setup -> join migration.
-#[derive(Clone, PartialEq, Eq)]
-pub struct MeshJoinCode {
-    pub root: Hash,
-    pub secret: [u8; 16],
-}
-
-impl std::fmt::Debug for MeshJoinCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MeshJoinCode")
-            .field("root", &hash_id(&self.root))
-            .finish_non_exhaustive()
-    }
-}
-
-impl MeshJoinCode {
-    pub fn generate(root: Hash) -> Result<Self> {
-        let mut secret = [0u8; 16];
-        getrandom::getrandom(&mut secret)
-            .map_err(|e| anyhow!("generate join code secret: {e}"))?;
-        Ok(MeshJoinCode { root, secret })
-    }
-
-    pub fn looks_like(s: &str) -> bool {
-        s.trim().starts_with(MESH_JOIN_CODE_PREFIX)
-    }
-
-    pub fn encode(&self) -> String {
-        format!(
-            "{MESH_JOIN_CODE_PREFIX}{}-{}",
-            hash_id(&self.root),
-            hex::encode(self.secret)
-        )
-    }
-
-    pub fn parse(s: &str) -> Result<Self> {
-        let body = s
-            .trim()
-            .strip_prefix(MESH_JOIN_CODE_PREFIX)
-            .ok_or_else(|| anyhow!("join code must start with '{MESH_JOIN_CODE_PREFIX}'"))?;
-        let (root_hex, secret_hex) = body
-            .split_once('-')
-            .ok_or_else(|| anyhow!("invalid mesh join code format"))?;
-        let root = parse_hash_id(root_hex)
-            .ok_or_else(|| anyhow!("invalid mesh root fingerprint in join code"))?;
-        let sec_raw = hex::decode(secret_hex)
-            .map_err(|_| anyhow!("invalid secret bytes in join code"))?;
-        let secret: [u8; 16] = sec_raw
-            .try_into()
-            .map_err(|_| anyhow!("join code secret must be 16 bytes"))?;
-        Ok(MeshJoinCode { root, secret })
-    }
-
-    /// Signaling presence channel derived strictly from the one-time secret.
-    pub fn channel(&self) -> String {
-        let mut ctx = digest::Context::new(&digest::SHA256);
-        ctx.update(b"tunlion-mesh-join-chan-v1\0");
-        ctx.update(&self.secret);
-        hex::encode(ctx.finish().as_ref())
-    }
-
-    pub fn mac_key(&self) -> [u8; 32] {
-        let mut ctx = digest::Context::new(&digest::SHA256);
-        ctx.update(b"tunlion-mesh-join-mac-v1\0");
-        ctx.update(&self.root);
-        ctx.update(&self.secret);
-        let mut out = [0u8; 32];
-        out.copy_from_slice(ctx.finish().as_ref());
-        out
-    }
-
-    pub fn seal_key(&self) -> [u8; 32] {
-        let mut ctx = digest::Context::new(&digest::SHA256);
-        ctx.update(b"tunlion-mesh-join-seal-v1\0");
-        ctx.update(&self.root);
-        ctx.update(&self.secret);
-        let mut out = [0u8; 32];
-        out.copy_from_slice(ctx.finish().as_ref());
-        out
-    }
-}
-
-pub fn mesh_join_challenge_mac(code: &MeshJoinCode, owner_nonce: &[u8; 32]) -> [u8; 32] {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &code.mac_key());
-    let mut ctx = hmac::Context::with_key(&key);
-    ctx.update(b"challenge\0");
-    ctx.update(owner_nonce);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(ctx.sign().as_ref());
-    out
-}
-
-pub fn verify_mesh_join_challenge_mac(
-    code: &MeshJoinCode,
-    owner_nonce: &[u8; 32],
-    mac: &[u8; 32],
-) -> bool {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &code.mac_key());
-    let mut data = Vec::with_capacity(10 + 32);
-    data.extend_from_slice(b"challenge\0");
-    data.extend_from_slice(owner_nonce);
-    hmac::verify(&key, &data, mac).is_ok()
-}
-
-pub fn mesh_join_device_signing_bytes(
-    root: &Hash,
-    owner_nonce: &[u8; 32],
-    joiner_nonce: &[u8; 32],
-    device_pub: &DeviceKey,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(28 + 32 + 32 + 32 + 32);
-    out.extend_from_slice(b"tunlion-mesh-join-device-v1\0");
-    out.extend_from_slice(root);
-    out.extend_from_slice(owner_nonce);
-    out.extend_from_slice(joiner_nonce);
-    out.extend_from_slice(device_pub);
-    out
-}
-
-/// The joiner's acknowledgement that it opened the bundle `bundle_id`: a MAC
-/// under the code's MAC key, which only the owner run and the joiner hold
-/// (a relay or the signaling server cannot forge it), bound to the joiner's
-/// device key and nonce.
-pub fn mesh_join_ack_mac(
-    code: &MeshJoinCode,
-    joiner_nonce: &[u8; 32],
-    device_pub: &DeviceKey,
-    bundle_id: &str,
-) -> [u8; 32] {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &code.mac_key());
-    let mut ctx = hmac::Context::with_key(&key);
-    ctx.update(b"ack\0");
-    ctx.update(joiner_nonce);
-    ctx.update(device_pub);
-    ctx.update(bundle_id.as_bytes());
-    let mut out = [0u8; 32];
-    out.copy_from_slice(ctx.sign().as_ref());
-    out
-}
-
-pub fn mesh_join_proof_mac(
-    code: &MeshJoinCode,
-    owner_nonce: &[u8; 32],
-    joiner_nonce: &[u8; 32],
-    device_pub: &DeviceKey,
-    device_sig: &[u8; 64],
-) -> [u8; 32] {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &code.mac_key());
-    let mut ctx = hmac::Context::with_key(&key);
-    ctx.update(b"proof\0");
-    ctx.update(owner_nonce);
-    ctx.update(joiner_nonce);
-    ctx.update(device_pub);
-    ctx.update(device_sig);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(ctx.sign().as_ref());
-    out
-}
-
-pub fn verify_mesh_join_proof(
-    code: &MeshJoinCode,
-    owner_nonce: &[u8; 32],
-    joiner_nonce: &[u8; 32],
-    device_pub: &DeviceKey,
-    device_sig: &[u8; 64],
-    joiner_mac: &[u8; 32],
-) -> Result<()> {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &code.mac_key());
-    let mut mac_msg = Vec::with_capacity(6 + 32 + 32 + 32 + 64);
-    mac_msg.extend_from_slice(b"proof\0");
-    mac_msg.extend_from_slice(owner_nonce);
-    mac_msg.extend_from_slice(joiner_nonce);
-    mac_msg.extend_from_slice(device_pub);
-    mac_msg.extend_from_slice(device_sig);
-    hmac::verify(&key, &mac_msg, joiner_mac)
-        .map_err(|_| anyhow!("join proof secret check failed"))?;
-
-    let sig_msg = mesh_join_device_signing_bytes(&code.root, owner_nonce, joiner_nonce, device_pub);
-    UnparsedPublicKey::new(&ED25519, device_pub)
-        .verify(&sig_msg, device_sig)
-        .map_err(|_| anyhow!("joiner device signature failed"))?;
-    Ok(())
-}
-
-fn mesh_join_bundle_aad(
-    root: &Hash,
-    owner_nonce: &[u8; 32],
-    joiner_nonce: &[u8; 32],
-    device_pub: &DeviceKey,
-) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(28 + 32 + 32 + 32 + 32);
-    aad.extend_from_slice(b"tunlion-mesh-join-bundle-v1\0");
-    aad.extend_from_slice(root);
-    aad.extend_from_slice(owner_nonce);
-    aad.extend_from_slice(joiner_nonce);
-    aad.extend_from_slice(device_pub);
-    aad
-}
-
-/// Compute the sealed ciphertext byte length (including AEAD tag) for `objects`
-/// plus `extra_framed_bytes` of additional framed objects, returning `None` on overflow.
-pub fn mesh_join_bundle_sealed_len(objects: &[Vec<u8>], extra_framed_bytes: usize) -> Option<usize> {
-    let tag_len = CHACHA20_POLY1305.tag_len();
-    let base = objects
-        .iter()
-        .try_fold(0usize, |acc, raw| acc.checked_add(4)?.checked_add(raw.len()))?;
-    base.checked_add(extra_framed_bytes)?.checked_add(tag_len)
-}
-
-pub fn seal_mesh_join_bundle(
-    code: &MeshJoinCode,
-    owner_nonce: &[u8; 32],
-    joiner_nonce: &[u8; 32],
-    device_pub: &DeviceKey,
-    objects: &[Vec<u8>],
-) -> Result<([u8; 12], Vec<u8>)> {
-    let total_sealed_len = mesh_join_bundle_sealed_len(objects, 0)
-        .filter(|&len| len <= MAX_MESH_JOIN_BUNDLE_BYTES)
-        .ok_or_else(|| anyhow!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes"))?;
-    let mut pt = Vec::with_capacity(total_sealed_len);
-    for raw in objects {
-        let len: u32 = raw
-            .len()
-            .try_into()
-            .map_err(|_| anyhow!("object exceeds u32 length"))?;
-        pt.extend_from_slice(&len.to_be_bytes());
-        pt.extend_from_slice(raw);
-    }
-    let mut nonce_bytes = [0u8; 12];
-    getrandom::getrandom(&mut nonce_bytes)
-        .map_err(|e| anyhow!("generate bundle nonce: {e}"))?;
-    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &code.seal_key())
-        .map_err(|_| anyhow!("invalid bundle key"))?;
-    let key = LessSafeKey::new(unbound);
-    let aad = mesh_join_bundle_aad(&code.root, owner_nonce, joiner_nonce, device_pub);
-    key.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce_bytes),
-        Aad::from(&aad),
-        &mut pt,
-    )
-    .map_err(|_| anyhow!("seal mesh join bundle failed"))?;
-    Ok((nonce_bytes, pt))
-}
-
-pub fn open_mesh_join_bundle(
-    code: &MeshJoinCode,
-    owner_nonce: &[u8; 32],
-    joiner_nonce: &[u8; 32],
-    device_pub: &DeviceKey,
-    nonce: &[u8; 12],
-    ciphertext: &[u8],
-) -> Result<Vec<Vec<u8>>> {
-    if ciphertext.len() > MAX_MESH_JOIN_BUNDLE_BYTES {
-        bail!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes");
-    }
-    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &code.seal_key())
-        .map_err(|_| anyhow!("invalid bundle key"))?;
-    let key = LessSafeKey::new(unbound);
-    let aad = mesh_join_bundle_aad(&code.root, owner_nonce, joiner_nonce, device_pub);
-    let mut buf = ciphertext.to_vec();
-    let pt = key
-        .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(&aad), &mut buf)
-        .map_err(|_| anyhow!("failed to open mesh join bundle: wrong code or corrupted payload"))?;
-
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < pt.len() {
-        if pt.len() - pos < 4 {
-            bail!("truncated frame in mesh join bundle");
-        }
-        let len = u32::from_be_bytes([pt[pos], pt[pos + 1], pt[pos + 2], pt[pos + 3]]) as usize;
-        pos += 4;
-        if len == 0 || len > MAX_OBJECT || pt.len() - pos < len {
-            bail!("invalid frame length in mesh join bundle");
-        }
-        out.push(pt[pos..pos + len].to_vec());
-        pos += len;
-    }
-    Ok(out)
-}
-
-/// Activate an uninitialized access store for `self_key` after `tl join <code>`
-/// receives the initial bundle from the owner device. Fails closed with no files
+/// Validate a join bundle for `self_key`. Fails closed with no files
 /// written unless Genesis verifies with `owner_fingerprint(cred.key) == expected_root`,
 /// Mesh exists, and a self `Enrol` object exists for `self_key`.
 fn validate_join_bundle(
@@ -5224,21 +4939,6 @@ fn activate_validated_join_bundle(
     }
     ps.mark_setup_complete_and_activate(self_key)?;
     Ok(ps)
-}
-
-pub fn activate_from_join_bundle(
-    config_dir: &Path,
-    self_key: &DeviceKey,
-    expected_root: Hash,
-    objects: &[Vec<u8>],
-    now: u64,
-    verifier: &dyn Verifier,
-) -> Result<PersistentAccessStore> {
-    if PersistentAccessStore::exists(config_dir) || PersistentAccessStore::has_files(config_dir) {
-        bail!("access store already exists here; run `tunlion reset` first");
-    }
-    let mem = validate_join_bundle(self_key, expected_root, objects, now, verifier)?;
-    activate_validated_join_bundle(config_dir, self_key, expected_root, &mem, now)
 }
 
 /// Validate a join bundle and activate it on disk, replacing any stale
@@ -8555,53 +8255,7 @@ mod tests {
     }
 
     #[test]
-    fn mesh_join_code_round_trip_and_proof_verification() {
-        let phrase = RecoveryPhrase::generate().unwrap();
-        let root = owner_fingerprint(&phrase.signing_key().public_key());
-        let code = MeshJoinCode::generate(root).unwrap();
-        let encoded = code.encode();
-        assert!(MeshJoinCode::looks_like(&encoded));
-        let decoded = MeshJoinCode::parse(&encoded).unwrap();
-        assert_eq!(decoded, code);
-
-        let (joiner_kp, joiner_pub) = gen_ed25519();
-        let owner_nonce = [0x11u8; 32];
-        let joiner_nonce = [0x22u8; 32];
-
-        let chall_mac = mesh_join_challenge_mac(&decoded, &owner_nonce);
-        assert!(verify_mesh_join_challenge_mac(&code, &owner_nonce, &chall_mac));
-        let mut wrong_code = code.clone();
-        wrong_code.secret[0] ^= 0x01;
-        assert!(!verify_mesh_join_challenge_mac(&wrong_code, &owner_nonce, &chall_mac));
-
-        let sign_msg = mesh_join_device_signing_bytes(&code.root, &owner_nonce, &joiner_nonce, &joiner_pub);
-        let sig_vec = joiner_kp.sign(&sign_msg);
-        let sig: [u8; 64] = sig_vec.as_ref().try_into().unwrap();
-        let proof_mac = mesh_join_proof_mac(&decoded, &owner_nonce, &joiner_nonce, &joiner_pub, &sig);
-
-        verify_mesh_join_proof(&code, &owner_nonce, &joiner_nonce, &joiner_pub, &sig, &proof_mac)
-            .expect("valid join proof verifies");
-        assert!(verify_mesh_join_proof(&wrong_code, &owner_nonce, &joiner_nonce, &joiner_pub, &sig, &proof_mac).is_err());
-
-        let mut bad_nonce = owner_nonce;
-        bad_nonce[0] ^= 0x55;
-        assert!(verify_mesh_join_proof(&code, &bad_nonce, &joiner_nonce, &joiner_pub, &sig, &proof_mac).is_err());
-
-        let mut bad_sig = sig;
-        bad_sig[0] ^= 0xff;
-        let bad_sig_mac = mesh_join_proof_mac(&decoded, &owner_nonce, &joiner_nonce, &joiner_pub, &bad_sig);
-        assert!(verify_mesh_join_proof(&code, &owner_nonce, &joiner_nonce, &joiner_pub, &bad_sig, &bad_sig_mac).is_err());
-
-        let objs = vec![vec![1, 2, 3], vec![4, 5, 6, 7]];
-        let (nonce, ct) = seal_mesh_join_bundle(&code, &owner_nonce, &joiner_nonce, &joiner_pub, &objs).unwrap();
-        let opened = open_mesh_join_bundle(&decoded, &owner_nonce, &joiner_nonce, &joiner_pub, &nonce, &ct).unwrap();
-        assert_eq!(opened, objs);
-        assert!(open_mesh_join_bundle(&wrong_code, &owner_nonce, &joiner_nonce, &joiner_pub, &nonce, &ct).is_err());
-        assert!(open_mesh_join_bundle(&code, &bad_nonce, &joiner_nonce, &joiner_pub, &nonce, &ct).is_err());
-    }
-
-    #[test]
-    fn activate_from_join_bundle_refuses_wrong_genesis_fingerprint_and_activates_on_match() {
+    fn replace_from_join_bundle_refuses_wrong_genesis_fingerprint_and_activates_on_match() {
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let root = owner_fingerprint(&phrase_pk);
@@ -8623,7 +8277,7 @@ mod tests {
 
         // Missing self enrol leaves no files on disk.
         let dir = TempDir::new("join-activate");
-        let err = activate_from_join_bundle(&dir.0, &self_dev, root, &partial, 200, &verifier)
+        let err = replace_from_join_bundle(&dir.0, &self_dev, root, &partial, 200, &verifier)
             .err()
             .expect("missing self enrol must fail");
         assert!(err.to_string().contains("does not enrol this device"), "{err}");
@@ -8634,14 +8288,14 @@ mod tests {
         // the same bundle.
         let mut ended = partial.clone();
         ended.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: Some(250), name: None }).encode());
-        let err = activate_from_join_bundle(&dir.0, &self_dev, root, &ended, 300, &verifier)
+        let err = replace_from_join_bundle(&dir.0, &self_dev, root, &ended, 300, &verifier)
             .err()
             .expect("an ended enrolment must not activate");
         assert!(err.to_string().contains("does not enrol this device"), "{err}");
         let mut frozen = partial.clone();
         frozen.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None, name: None }).encode());
         frozen.push(sign_phrase(&phrase, Object::Freeze { device: self_dev }).encode());
-        let err = activate_from_join_bundle(&dir.0, &self_dev, root, &frozen, 300, &verifier)
+        let err = replace_from_join_bundle(&dir.0, &self_dev, root, &frozen, 300, &verifier)
             .err()
             .expect("a frozen device must not activate");
         assert!(err.to_string().contains("does not enrol this device"), "{err}");
@@ -8653,43 +8307,17 @@ mod tests {
 
         // Mismatched root fingerprint fails closed with no files written.
         let wrong_root = [0x99u8; 32];
-        let err = activate_from_join_bundle(&dir.0, &self_dev, wrong_root, &complete, 300, &verifier)
+        let err = replace_from_join_bundle(&dir.0, &self_dev, wrong_root, &complete, 300, &verifier)
             .err()
             .expect("wrong genesis fingerprint must fail");
         assert!(err.to_string().contains("fingerprint"), "{err}");
         assert!(!PersistentAccessStore::has_files(&dir.0));
 
         // Matching bundle activates store and sets setup_complete.
-        let ps = activate_from_join_bundle(&dir.0, &self_dev, root, &complete, 300, &verifier).unwrap();
+        let ps = replace_from_join_bundle(&dir.0, &self_dev, root, &complete, 300, &verifier).unwrap();
         assert!(PersistentAccessStore::exists(&dir.0));
         assert!(ps.local_state().setup_complete);
         assert!(is_device_cut(ps.store(), Some(&self_dev), ps.local_state(), &other_dev, 300));
-    }
-
-    #[test]
-    fn mesh_join_bundle_enforces_size_cap() {
-        let code = MeshJoinCode { root: [0x11u8; 32], secret: [0x22u8; 16] };
-        let owner_nonce = [0x33u8; 32];
-        let joiner_nonce = [0x44u8; 32];
-        let (_, joiner_pub) = gen_ed25519();
-
-        let near_cap = vec![vec![0xabu8; MAX_MESH_JOIN_BUNDLE_BYTES - 128]];
-        let projected_ok = mesh_join_bundle_sealed_len(&near_cap, 64).unwrap();
-        assert!(projected_ok <= MAX_MESH_JOIN_BUNDLE_BYTES);
-        let projected_over = mesh_join_bundle_sealed_len(&near_cap, 256).unwrap();
-        assert!(projected_over > MAX_MESH_JOIN_BUNDLE_BYTES);
-
-        let oversized_objs = vec![vec![0xabu8; MAX_MESH_JOIN_BUNDLE_BYTES]];
-        let err = seal_mesh_join_bundle(&code, &owner_nonce, &joiner_nonce, &joiner_pub, &oversized_objs)
-            .err()
-            .expect("oversized bundle must be refused on seal");
-        assert!(err.to_string().contains("maximum size"), "{err}");
-
-        let oversized_ct = vec![0u8; MAX_MESH_JOIN_BUNDLE_BYTES + 1];
-        let err = open_mesh_join_bundle(&code, &owner_nonce, &joiner_nonce, &joiner_pub, &[0u8; 12], &oversized_ct)
-            .err()
-            .expect("oversized bundle must be refused on open");
-        assert!(err.to_string().contains("maximum size"), "{err}");
     }
 
     /// A phrase-genesis mesh with `devices` enrolled and a mesh window, no

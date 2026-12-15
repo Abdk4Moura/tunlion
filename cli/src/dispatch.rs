@@ -610,7 +610,6 @@ pub(crate) async fn async_main() -> Result<()> {
             phrase_file,
             add_passkey,
             passkey_label,
-            join_codes,
         } => {
             crate::owner_proof::setup_cmd(
                 posture,
@@ -621,14 +620,13 @@ pub(crate) async fn async_main() -> Result<()> {
                 phrase_file,
                 add_passkey,
                 passkey_label,
-                join_codes,
                 ui_caps.json || cli.json,
                 cli.yes,
             )
             .await
         }
         Cmd::Owner { action } => {
-            crate::owner_proof::owner_cmd(action, &server, ui_caps.json || cli.json, cli.yes).await
+            crate::owner_proof::owner_cmd(action, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Pending { action } => {
             crate::owner_proof::pending_cmd(action, ui_caps.json || cli.json, cli.yes).await
@@ -1341,6 +1339,7 @@ pub(crate) async fn async_main() -> Result<()> {
             via,
             withdraw,
             nearby,
+            expect_key,
         } => {
             // The inverse of minting lives on the verb that mints: `add` hands
             // out an invitation, `add --withdraw` takes it back.
@@ -1605,6 +1604,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 if code.is_none() && word.is_none() && !crate::interactive_allowed() && !for_program {
                     return Err(add_code_needs_people(named.as_deref()));
                 }
+                let expected = crate::pair_cmd::expected_keys(&expect_key)?;
                 pair_cmd(
                     &server,
                     code,
@@ -1616,6 +1616,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     enrol_ttl,
                     quick,
                     nearby,
+                    expected,
                 )
                 .await
             } else {
@@ -1629,7 +1630,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 if args_given && code.is_none() && word.is_none() && !crate::interactive_allowed() {
                     return Err(add_code_needs_people(name.as_deref()));
                 }
-                pair_cmd(&server, code, name, word, relay, false, allow, pair_ttl, false, nearby).await
+                pair_cmd(&server, code, name, word, relay, false, allow, pair_ttl, false, nearby, Vec::new()).await
             }
         }
         Cmd::Join {
@@ -1639,7 +1640,6 @@ pub(crate) async fn async_main() -> Result<()> {
             name,
             to,
             nearby,
-            timeout_secs,
         } => {
             // ONE VERB FOR THE PERSON HOLDING THE THING. They were handed a code
             // or a file; making them know WHICH, and then pick between `join
@@ -1676,19 +1676,9 @@ pub(crate) async fn async_main() -> Result<()> {
                 if invite_file.is_some() || invite_fd.is_some() {
                     crate::bail_usage!("give a code or an invitation file, not both");
                 }
-                if filament_peerloop::access_store::MeshJoinCode::looks_like(&code) {
-                    return crate::owner_proof::join_mesh_cmd(
-                        &server,
-                        &code,
-                        name,
-                        timeout_secs,
-                        ui_caps.json || cli.json,
-                    )
-                    .await;
-                }
                 // Same ceremony `add <code>` runs: accepting a code confers no
                 // membership by itself, the offering side decides that.
-                pair_cmd(&server, Some(code), name, None, relay, false, Vec::new(), None, false, nearby).await
+                pair_cmd(&server, Some(code), name, None, relay, false, Vec::new(), None, false, nearby, Vec::new()).await
             } else if invite_file.is_none() && invite_fd.is_none() && ui_caps.interactive {
                 // Nothing given at a terminal: ONE prompt that takes a code, an
                 // invitation, or a file path, and runs whichever it is. The

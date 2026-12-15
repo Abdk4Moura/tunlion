@@ -554,7 +554,7 @@ pub(crate) async fn bring_up_to_known(
 pub(crate) fn key_member_unreachable(peer: &str, refused: &[(String, String, u64)]) -> String {
     if let Some((by, why, _)) = refused.first() {
         return format!(
-            "'{by}' refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>` from a device that holds an owner key, `tunlion owner join-code`). Nothing is wrong with the link to '{peer}'"
+            "'{by}' refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>`, with a code from `tunlion add --for device` on the owner's device). Nothing is wrong with the link to '{peer}'"
         );
     }
     format!(
