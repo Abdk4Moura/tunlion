@@ -545,7 +545,7 @@ pub(crate) async fn send_cmd(
         warm = crate::send_warm::try_send_link(n, &send_ids, key_target.is_some()).await;
     }
     if let (Some(n), None) = (key_target.as_deref(), warm.as_ref()) {
-        return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable(n)));
+        return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable_now(n).await));
     }
     // The daemon may hold a link that is not direct (a relay). Only direct
     // links are taken while the server works, because the send's own build
@@ -985,7 +985,7 @@ pub(crate) async fn send_cmd(
                     .await;
             }
             if let Some(n) = key_target.as_deref() {
-                return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable(n)));
+                return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable_now(n).await));
             }
         }
     }
@@ -1347,7 +1347,7 @@ pub(crate) async fn send_cmd(
             if go_cold {
                 let Some(sec) = sec else {
                     // A key-joined device: nothing to connect to on our own.
-                    return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable(&n)));
+                    return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable_now(&n).await));
                 };
                 ui::debug(&format!(
                     "send: the local daemon has no link to '{n}' to offer; connecting on our own"

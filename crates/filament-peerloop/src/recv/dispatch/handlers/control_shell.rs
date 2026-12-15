@@ -447,6 +447,19 @@ impl RecvLoop<'_> {
             &v,
         )
         .await;
+        // The peer cut this device and said why: keep it where `status` and the
+        // verbs read refusals, so the person is told, not left with a dead link.
+        if let Some(why) = v["reason"].as_str().filter(|w| !w.is_empty()) {
+            let name = conn
+                .link(&pid)
+                .map(|l| crate::conn::refused_name(l, &pid))
+                .unwrap_or_else(|| pid.clone());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            crate::conn::record_refusal(&mut conn.refused, name, why.to_string(), now);
+        }
         log.debug(&format!(
             "link-revoked from {pid}: {} (nonce {})",
             answer.describe(),

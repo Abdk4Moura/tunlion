@@ -2342,6 +2342,19 @@ pub(crate) fn joiner_may_leave(activated: bool, linger_until: Option<Instant>, n
     activated && linger_until.is_some_and(|t| now >= t)
 }
 
+/// The owner's last word to a joiner whose acknowledgement it has bound: the
+/// bundle arrived, no copy will be sent again. Pure.
+pub(crate) fn join_done_signal(peer: &str, channel: &str, bundle: &str) -> Value {
+    json!({ "to": peer, "data": { "type": "mesh-join-done", "channel": channel, "bundle": bundle } })
+}
+
+/// Whether a `mesh-join-done` is the one that ends this joiner's wait: it comes
+/// from the signaling peer the bundle came from and names that bundle. Anything
+/// else changes nothing. Pure.
+pub(crate) fn is_join_done_for(activated: Option<&(String, String)>, from: &str, data: &Value) -> bool {
+    activated.is_some_and(|(peer, id)| peer == from && data["bundle"].as_str() == Some(id.as_str()))
+}
+
 /// Turn this run's claims into queued claims: still bound to the same device,
 /// no longer released by this run, and usable for up to a day so the device
 /// can fetch its bundle once its Enrol is confirmed.
@@ -4503,7 +4516,13 @@ pub(crate) async fn owner_cmd(
                 match tokio::time::timeout(wait, rx.recv()).await {
                     Ok(Some(Ev::Signal(v))) => {
                         if let Some(from) = v["from"].as_str() {
-                            bind_join_ack(&mut deliveries, from, &v["data"]);
+                            if bind_join_ack(&mut deliveries, from, &v["data"]) {
+                                if let (Some(channel), Some(bundle)) =
+                                    (v["data"]["channel"].as_str(), v["data"]["bundle"].as_str())
+                                {
+                                    sio.emit("signal", join_done_signal(from, channel, bundle)).await.ok();
+                                }
+                            }
                         }
                     }
                     Ok(Some(_)) | Err(_) => {}
@@ -4888,6 +4907,12 @@ pub(crate) async fn join_mesh_cmd(
                                 let now = Instant::now();
                                 activated_at = Some(now);
                                 linger_until = Some(joiner_linger_until(now, now));
+                            }
+                            // The owner holds our acknowledgement: no copy will come, so
+                            // there is nothing left to wait for. (The linger stays as the
+                            // bound for an owner that never says this.)
+                            Some("mesh-join-done") if is_join_done_for(activated_bundle.as_ref(), &from, &data) => {
+                                linger_until = Some(Instant::now());
                             }
                             _ => {}
                         }
@@ -6641,6 +6666,13 @@ mod tests {
         assert_eq!(joiner_linger_until(now, late), now + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER);
         let later = now + Duration::from_secs(3600);
         assert_eq!(joiner_linger_until(now, later), now + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER);
+        // The owner's completion signal ends the wait only for the bundle held, from its sender.
+        let held = ("peer-a".to_string(), "id-1".to_string());
+        let done = join_done_signal("peer-a", "chan", "id-1");
+        assert!(is_join_done_for(Some(&held), "peer-a", &done["data"]));
+        assert!(!is_join_done_for(Some(&held), "peer-b", &done["data"]), "not from a stranger");
+        assert!(!is_join_done_for(Some(&held), "peer-a", &join_done_signal("peer-a", "chan", "id-2")["data"]), "not for another bundle");
+        assert!(!is_join_done_for(None, "peer-a", &done["data"]), "nothing to end before the bundle is held");
         // Bundle ids name the exact bytes.
         assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[0; 12], b"b"));
         assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[1; 12], b"a"));

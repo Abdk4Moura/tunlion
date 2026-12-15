@@ -1072,10 +1072,11 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
     // link to `peer`, open the PTY over it - no signaling, no establishment, ~0.2s
     // instead of seconds. A miss / no daemon / no warm link falls through to the
     // cold resumable path below. Skipped under --relay (the user forced relay; a
-    // warm link may be direct) and for non-tty stdio (scripted), except for a device
-    // that has no pairing at all: it has no cold path, so the warm link is its only one.
-    // Resumability
-    // lives on the cold path, where flaky peers (no warm link) need it anyway.
+    // warm link may be direct). It is the same for a typed session, a one-shot
+    // command and piped stdio: ONE decision (is there a link?), not one per kind of
+    // session. Only a typed session resumes after a drop; a scripted one ends there
+    // on either path. A device with no pairing has no cold path, so for it the warm
+    // link is the only path and a miss is its refusal or its absence, said as such.
     // Loop state up front so the warm path can hand off INTO the resumable loop
     // instead of returning (the old behavior, which re-logged-in on a warm drop).
     let mut ever_connected = false;
@@ -1107,7 +1108,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
     let mut received: u64 = 0;
 
     #[cfg(unix)]
-    if !relay && (interactive || !one_shot.is_empty() || crate::device_names::is_key_member_only(peer)) {
+    if !relay {
         match try_warm_pty(
             peer,
             &session_id,

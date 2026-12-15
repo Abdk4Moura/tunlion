@@ -545,13 +545,27 @@ pub(crate) async fn bring_up_to_known(
     Ok(up)
 }
 
-/// Why a device known here only through its join key could not be reached:
-/// it has no pair secret to dial, so it is reached only over the link this
-/// device's daemon holds with it, and there was none. Pure.
-pub(crate) fn key_member_unreachable(peer: &str) -> String {
+/// Why a device with no pairing here could not be reached: it is reached only
+/// over the link this device's daemon holds with it, and there was none. When
+/// the daemon holds a refusal (`refused`: name, reason), that is the cause, said
+/// first: an unreachable device and a device that REFUSED this one are different
+/// problems, and "check that `tunlion up` runs" sends the person the wrong way.
+/// Pure.
+pub(crate) fn key_member_unreachable(peer: &str, refused: &[(String, String, u64)]) -> String {
+    if let Some((by, why, _)) = refused.first() {
+        return format!(
+            "'{by}' refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>` from a device that holds an owner key, `tunlion owner join-code`). Nothing is wrong with the link to '{peer}'"
+        );
+    }
     format!(
         "'{peer}' is a member of this mesh without a pairing here (one of your devices, or a device that joined with a join key): it is reached over the link this device's daemon holds with it, and the daemon holds none now. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
     )
+}
+
+/// [`key_member_unreachable`] with what the daemon holds now.
+pub(crate) async fn key_member_unreachable_now(peer: &str) -> String {
+    let warm = crate::ctl::try_list_warm().await;
+    key_member_unreachable(peer, &crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default())
 }
 
 /// The ICE route of the last WebRTC link this process brought up, per peer
@@ -679,7 +693,7 @@ async fn bring_up_to_known_in_span(
                     _ if crate::device_names::is_key_member_only(peer_name) => {
                         return Err(crate::exit_codes::err(
                             crate::exit_codes::ExitKind::Unreachable,
-                            key_member_unreachable(peer_name),
+                            key_member_unreachable_now(peer_name).await,
                         ))
                     }
                     _ => bail!(
@@ -3018,6 +3032,23 @@ fn panel_teardown(view: &crate::forward_view::ForwardView) {
     // The last lines are queued (ui::queue_stderr): let them reach the
     // terminal, but never wait on a paused one (Ctrl-S, a stalled ssh).
     crate::ui::flush_stderr(Duration::from_millis(800));
+}
+
+#[cfg(test)]
+mod key_member_unreachable_tests {
+    use super::key_member_unreachable;
+
+    /// A removed device used to be told "check that `tunlion up` runs" for a
+    /// link that was refused on purpose. The daemon holds the refusal; the
+    /// sentence is that refusal.
+    #[test]
+    fn a_refusal_the_daemon_holds_is_the_reason_not_a_missing_link() {
+        let said = key_member_unreachable("dovm", &[("mac".into(), "device revoked".into(), 7)]);
+        assert!(said.contains("'mac' refused this device: device revoked"), "{said}");
+        assert!(!said.contains("Check that `tunlion up` runs"), "{said}");
+        let none = key_member_unreachable("dovm", &[]);
+        assert!(none.contains("holds none now"), "{none}");
+    }
 }
 
 #[cfg(test)]

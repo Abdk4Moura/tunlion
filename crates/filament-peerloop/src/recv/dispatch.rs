@@ -2175,6 +2175,28 @@ pub(in crate::recv::dispatch) fn prune_mesh_backoff(
     map.retain(|_, (until, _)| now < *until + MESH_BACKOFF_MAX);
 }
 
+/// The presences on an access channel that hold no link and are not backing
+/// off: the ones to dial when the registry learns a new member. Pure.
+pub(in crate::recv::dispatch) fn unlinked_member_presences<'a>(
+    roster: impl Iterator<Item = &'a serde_json::Value>,
+    linked: impl Fn(&str) -> bool,
+    on_access_channel: impl Fn(&str) -> bool,
+    backing_off: impl Fn(&str) -> bool,
+) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = roster
+        .filter(|v| {
+            let id = v["id"].as_str().unwrap_or_default();
+            !id.is_empty()
+                && !linked(id)
+                && v["channel"].as_str().is_some_and(&on_access_channel)
+                && !v["uid"].as_str().is_some_and(&backing_off)
+        })
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    out
+}
+
 /// Whether adopting the presence `uid` from an access channel waits for now.
 pub(in crate::recv::dispatch) fn mesh_backoff_active(
     map: &HashMap<String, (Instant, u32)>,
@@ -2184,6 +2206,31 @@ pub(in crate::recv::dispatch) fn mesh_backoff_active(
     uid.and_then(|u| map.get(u)).is_some_and(|(until, _)| now < *until)
 }
 
+
+#[cfg(test)]
+mod member_presence_tests {
+    use super::unlinked_member_presences;
+    use serde_json::json;
+
+    #[test]
+    fn only_unlinked_access_channel_presences_not_backing_off_are_dialled_when_membership_grows() {
+        let roster = vec![
+            json!({"id": "b", "uid": "ub", "channel": "mesh"}),
+            json!({"id": "a", "uid": "ua", "channel": "mesh"}),
+            json!({"id": "linked", "uid": "ul", "channel": "mesh"}),
+            json!({"id": "room", "uid": "ur", "channel": "other"}),
+            json!({"id": "wait", "uid": "uw", "channel": "mesh"}),
+        ];
+        let got = unlinked_member_presences(
+            roster.iter(),
+            |id| id == "linked",
+            |ch| ch == "mesh",
+            |uid| uid == "uw",
+        );
+        let ids: Vec<&str> = got.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+    }
+}
 
 #[cfg(test)]
 mod mesh_backoff_tests {

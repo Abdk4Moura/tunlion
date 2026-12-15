@@ -69,15 +69,17 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
         return Err(err(
             ExitKind::UnknownDevice,
             format!(
-                "no device named '{name}'. You have not paired any devices yet: `tunlion add` to pair one"
+                "no device named '{name}'. You have not paired any devices yet: `tunlion add` to pair one{}",
+                crate::device_names::daemon_refusal_note()
             ),
         ));
     }
     Err(err(
         ExitKind::UnknownDevice,
         format!(
-            "no device named '{name}'. Known devices: {}\n  tunlion devices   to see them\n  tunlion add       to pair a new one",
-            known.join(", ")
+            "no device named '{name}'. Known devices: {}\n  tunlion devices   to see them\n  tunlion add       to pair a new one{}",
+            known.join(", "),
+            crate::device_names::daemon_refusal_note()
         ),
     ))
 }

@@ -286,7 +286,34 @@ fn takes_device(cmd: &Cmd) -> bool {
 /// What the daemon's links call their devices, asked only for a verb that
 /// takes a device (a stalled daemon must not slow `setup` or `join`).
 pub(crate) async fn links_for(cmd: &Cmd) -> Option<serde_json::Value> {
-    if takes_device(cmd) { crate::ctl::try_list_warm().await } else { None }
+    if !takes_device(cmd) {
+        return None;
+    }
+    let warm = crate::ctl::try_list_warm().await;
+    // What the daemon was refused is part of why a device is not found: kept for
+    // the unknown-device answer (`identity_state::require_known_device`).
+    let _ = DAEMON_REFUSALS.set(crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default());
+    warm
+}
+
+/// The refusals the daemon held when this command started (name, reason, when).
+static DAEMON_REFUSALS: std::sync::OnceLock<Vec<(String, String, u64)>> = std::sync::OnceLock::new();
+
+/// The sentence for an unknown device when the daemon has been refused: this
+/// device may have been removed, which is not the same as a typo. Pure over
+/// the list; empty when there is nothing to say.
+pub(crate) fn refusal_note(refused: &[(String, String, u64)]) -> String {
+    match refused.first() {
+        None => String::new(),
+        Some((by, why, _)) => format!(
+            "\n  '{by}' refused this device: {why}. If its owner removed this device from the mesh it must join again (`tunlion join <code>`)"
+        ),
+    }
+}
+
+/// [`refusal_note`] for this command's daemon.
+pub(crate) fn daemon_refusal_note() -> String {
+    refusal_note(DAEMON_REFUSALS.get().map(Vec::as_slice).unwrap_or_default())
 }
 
 /// The one device list, labelled the way the listing labels it.
@@ -654,6 +681,13 @@ mod tests {
             to: Some("dovm".into()), name: None, timeout: None, auth_key: None,
         };
         assert!(takes_device(&send));
+    }
+
+    #[test]
+    fn an_unknown_device_says_so_when_this_device_was_refused() {
+        assert_eq!(refusal_note(&[]), "");
+        let said = refusal_note(&[("dovm (unverified)".into(), "device revoked".into(), 1)]);
+        assert!(said.contains("refused this device: device revoked") && said.contains("join again"), "{said}");
     }
 
     #[test]

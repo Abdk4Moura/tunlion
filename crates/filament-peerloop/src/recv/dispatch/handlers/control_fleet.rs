@@ -859,8 +859,18 @@ impl RecvLoop<'_> {
                         );
                         fleet_pending.remove(&pid);
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
-                        // Drop first: its close releases a sync task parked in a write.
-                        conn.retire_link(&pid, crate::conn::DropReason::Refused);
+                        // A device the owner cut redials until it is told why. Say so
+                        // (the same refusal the cut itself sends) instead of dropping
+                        // it unexplained, which it can only read as a dead link.
+                        let cut_claimant = identity::DeviceCert::from_json(&v["cert"])
+                            .map(|c| c.device_pub)
+                            .is_some_and(|k| access_cache.is_peer_cut(&k));
+                        if cut_claimant {
+                            super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                        } else {
+                            // Drop first: its close releases a sync task parked in a write.
+                            conn.retire_link(&pid, crate::conn::DropReason::Refused);
+                        }
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
                 }
