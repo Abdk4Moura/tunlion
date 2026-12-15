@@ -623,6 +623,14 @@ pub fn local_device_cert(
     if let Some(cert) = store.local_device_cert(overlay_pub.as_ref(), display_name) {
         return Some(cert);
     }
+    if let (Some(overlay_pub), Ok(owner_kp)) = (
+        overlay_pub,
+        crate::owner_authority::load_owner_device_signer(store.root()),
+    ) {
+        if let Ok(cert) = DeviceCert::certify_with(&owner_kp, overlay_pub, now_secs(), CERT_TTL_SECS) {
+            return Some(cert);
+        }
+    }
     if let Ok(kp) = overlay.keypair() {
         if let Ok(cert) = DeviceCert::self_certify(&kp, now_secs(), CERT_TTL_SECS) {
             return Some(cert);

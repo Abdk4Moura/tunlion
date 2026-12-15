@@ -221,14 +221,13 @@ fn no_handler_touches_disk_outside_the_allowlist() {
     //   helper itself, called only from the priority lane job.
     // - handlers/control_files.rs std::fs::: partial-file metadata and
     //   removal on the cancel/offer paths.
-    // - handlers/control_fleet.rs on_fleet_hello: devices read for the
-    //   name-taken check, and the upsert inside its StoreLane job.
+    // - handlers/control_fleet.rs on_fleet_hello: upsert inside its StoreLane job.
     // - handlers/control_pair.rs: provisional load on pair-keep, devices
-    //   read and store-new on pair-intro.
+    //   store-new on pair-intro.
     // - handlers/stdin.rs on_stdin_line devices_remove: a local command.
     // Class A (snapshot decisions) removes the store reads behind these
     // entries; until then a new site fails here instead of spreading.
-    let allowlist: [(&str, &str, &str); 20] = [
+    let allowlist: [(&str, &str, &str); 14] = [
         ("dispatch/code_stream.rs", "apply_code_stream_action", ".sync_all("),
         ("dispatch/fleet_link.rs", "fleet_trace_append", "std::fs::"),
         ("dispatch/handlers/channel_ready.rs", "on_channel_ready", "devices_touch("),
@@ -249,18 +248,12 @@ fn no_handler_touches_disk_outside_the_allowlist() {
             "announce_store_check",
             "promote_provisional_identity(",
         ),
-        ("dispatch/handlers/control_fleet.rs", "announce_store_check", "read_to_string"),
-        ("dispatch/handlers/control_fleet.rs", "announce_store_check", "std::fs::"),
         (
             "dispatch/handlers/control_fleet.rs",
             "on_fleet_hello",
             "devices_upsert_atomic(",
         ),
-        ("dispatch/handlers/control_fleet.rs", "on_fleet_hello", "read_to_string"),
-        ("dispatch/handlers/control_fleet.rs", "on_fleet_hello", "std::fs::"),
         ("dispatch/handlers/control_pair.rs", "on_pair_intro", "devices_store_new("),
-        ("dispatch/handlers/control_pair.rs", "on_pair_intro", "read_to_string"),
-        ("dispatch/handlers/control_pair.rs", "on_pair_intro", "std::fs::"),
         ("dispatch/handlers/control_pair.rs", "on_pair_keep", "load_provisional_identity("),
         ("dispatch/handlers/stdin.rs", "on_stdin_line", "devices_remove("),
         ("dispatch/phases/store_done.rs", "store_lane", "devices_touch("),

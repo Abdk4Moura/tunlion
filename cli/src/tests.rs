@@ -4273,6 +4273,13 @@ fn the_relink_chain_runs_against_a_store_and_keeps_the_old_key_revoked() {
     unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
     let uk = test_ed25519_key(0x56);
     let now = identity::now_secs();
+    let me = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path())
+        .public_key_bytes()
+        .unwrap();
+    let self_cert = identity::DeviceCert::certify_with(&uk, me, now, 30 * 86_400).unwrap();
+    crate::devices_store::store()
+        .write_local_device_cert_record(&serde_json::json!({ "cert": self_cert.to_json() }))
+        .unwrap();
     let old = identity::DeviceCert::certify_with(&uk, [0x51u8; 32], now, 30 * 86_400).unwrap();
     let new = identity::DeviceCert::certify_with(&uk, [0x52u8; 32], now, 30 * 86_400).unwrap();
     std::fs::write(
@@ -5060,6 +5067,13 @@ fn every_printed_relink_chain_runs_against_a_store() {
         unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
         let uk = test_ed25519_key(0x58);
         let now = identity::now_secs();
+        let me = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path())
+            .public_key_bytes()
+            .unwrap();
+        let self_cert = identity::DeviceCert::certify_with(&uk, me, now, 30 * 86_400).unwrap();
+        crate::devices_store::store()
+            .write_local_device_cert_record(&serde_json::json!({ "cert": self_cert.to_json() }))
+            .unwrap();
         let old = identity::DeviceCert::certify_with(&uk, [0x61u8; 32], now, 30 * 86_400).unwrap();
         let new = identity::DeviceCert::certify_with(&uk, [0x62u8; 32], now, 30 * 86_400).unwrap();
         std::fs::write(

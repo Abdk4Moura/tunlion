@@ -668,7 +668,7 @@ fn the_config_dir_is_tunlion_and_never_the_filament_dir() {
     let work = std::env::temp_dir().join(format!("tl-cfg-{uid}"));
     let home = work.join("home");
     let other = home.join(".config").join("filament");
-    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(other.join("access")).unwrap();
     std::fs::write(other.join("access/owner-device.pkcs8"), b"filament's key").unwrap();
 
     let _guard = crate::tests::lock_test_config();

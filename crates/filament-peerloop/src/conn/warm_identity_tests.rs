@@ -1563,10 +1563,12 @@ async fn known_peer_left_drops_the_sid_from_the_roster() {
         "sid-linked".into(),
         json!({ "id": "sid-linked", "name": "user@x", "channel": CH }),
     );
-    conn.links.insert(
-        "sid-linked".into(),
-        direct_link("sid-linked", "x", "user@x", FakeQuic::live()),
-    );
+    let t: Arc<dyn Transport> = FakeQuic::relay(0, 0);
+    let link = direct_link("sid-linked", "x", "user@x", t.clone());
+    let tid = link.transport_id;
+    conn.links.insert("sid-linked".into(), link);
+    conn.heartbeat.observe("sid-linked", tid, t.as_ref(), true, 0);
+    conn.heartbeat.observe("sid-linked", tid, t.as_ref(), true, 0);
     assert!(conn.on_known_peer_left(&json!({ "id": "sid-gone", "channel": CH })));
     assert!(!conn.roster.contains_key("sid-gone"));
     // A sid still carrying a live link keeps its entry (role election and
