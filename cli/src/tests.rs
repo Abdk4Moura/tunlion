@@ -912,6 +912,14 @@ fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
     let store = PersistentAccessStore::open(&dir).unwrap();
     assert_eq!(crate::access_target::resolve_device("dovm", store.store()).unwrap(), sibling, "owner commands take the given name");
     assert_eq!(crate::access_target::label(&sibling), "dovm");
+    // `expose --peer` is one more verb that takes a device: it asks the same
+    // resolver, by the key name the dispatcher gives it, by the given name, and
+    // by the full device key.
+    for name in [key_name.clone(), "dovm".to_string(), hex::encode(sibling)] {
+        let got = crate::owner_proof::expose_grantees(Some(std::slice::from_ref(&name)), &[]);
+        assert_eq!(got.as_deref().ok(), Some(&[tunlion_objects::Grantee::Device(sibling)][..]), "expose --peer {name}: {got:?}");
+    }
+    assert!(crate::owner_proof::expose_grantees(Some(&["zzz-not-a-device".to_string()]), &[]).is_err());
     let unknown = require_known_device("zzz-not-a-device").unwrap_err().to_string();
     assert!(!unknown.contains("not paired any devices yet"), "an enrolled device is a device: {unknown}");
     assert!(unknown.contains(&key_name), "the known list names the enrolled device: {unknown}");

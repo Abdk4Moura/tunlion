@@ -244,6 +244,31 @@ fn member_keys_here() -> Vec<[u8; 32]> {
     union_member_keys(&enrolled_members_here(), &keys)
 }
 
+/// The device key `name` addresses: a name this device gave (a petname), or a
+/// known device's own name or key name. A name that is not a known device's is
+/// None. Pure over the two lists, so `expose --peer`, owner commands and every
+/// verb turn a name into a key the same way.
+pub(crate) fn key_named(
+    known: &[Known],
+    petnames: &std::collections::HashMap<[u8; 32], String>,
+    name: &str,
+) -> Option<[u8; 32]> {
+    let norm = crate::sanitize_device_name(name);
+    let same = |n: &str| n == name || crate::sanitize_device_name(n) == norm;
+    let mut named: Vec<([u8; 32], &String)> = petnames.iter().map(|(k, n)| (*k, n)).collect();
+    named.sort();
+    named
+        .into_iter()
+        .find(|(_, n)| same(n))
+        .map(|(k, _)| k)
+        .or_else(|| {
+            known
+                .iter()
+                .find(|k| same(&k.name) || k.addr.as_deref().is_some_and(|a| same(a)))
+                .and_then(|k| k.key)
+        })
+}
+
 /// Every device this machine knows: each stored record (with or without a
 /// pair secret), each sibling on the owner-signed roster, and each device
 /// that is a member of this mesh through a join key.

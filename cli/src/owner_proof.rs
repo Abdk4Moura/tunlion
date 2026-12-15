@@ -2648,24 +2648,11 @@ pub(crate) fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
     if let Some(dk) = parse_device_id(trimmed) {
         return Some(dk);
     }
-    let records = crate::devices_store::store().devices_records();
-    let norm = crate::sanitize_device_name(trimmed);
-    let found = records
-        .iter()
-        .find(|d| d["name"].as_str() == Some(trimmed))
-        .or_else(|| {
-            records.iter().find(|d| {
-                d["name"]
-                    .as_str()
-                    .is_some_and(|n| crate::sanitize_device_name(n) == norm)
-            })
-        });
-    found.and_then(|d| {
-        d["deviceCert"]["devicePub"]
-            .as_str()
-            .and_then(parse_device_id)
-            .or_else(|| d["devicePub"].as_str().and_then(parse_device_id))
-    })
+    crate::device_names::key_named(
+        &crate::device_names::known_devices(),
+        &crate::device_names::petnames_here(),
+        trimmed,
+    )
 }
 
 /// The live (unrevoked) connect grants on this device's share `svc`.
@@ -4940,9 +4927,11 @@ pub(crate) async fn join_mesh_cmd(
         ));
     }
 
-    if let Some(ref n) = name {
-        crate::config_set("name", n)?;
-    }
+    // The name this device joined as is the name it keeps: the owner enrolled
+    // it under that name and every device shows it, so a daemon started later
+    // must announce it, however `--name-as` reached this process (the global
+    // flag arrives as the environment, not as `name`).
+    crate::config_set("name", &joiner_name)?;
     let _ = crate::ctl::try_access_sync().await;
 
     if json_output {
@@ -7693,5 +7682,23 @@ mod phrase_read_tests {
     fn a_terminal_reads_one_hidden_line_and_a_pipe_reads_to_the_end() {
         assert_eq!(phrase_read(true), PhraseRead::HiddenLine);
         assert_eq!(phrase_read(false), PhraseRead::ToEnd);
+    }
+}
+
+
+#[cfg(test)]
+mod join_name_tests {
+    /// A join keeps the name it joined as, however the name was given: the
+    /// global `--name-as` reaches the join through the environment (`name` is
+    /// None there), and a daemon started afterwards announces the config name.
+    /// Persisting only an explicit `name` kept the hostname for every device
+    /// joined as `tunlion --name-as X join <code>` or `join <code> --name-as X`.
+    #[test]
+    fn a_join_persists_the_name_it_joined_as_not_only_an_explicit_argument() {
+        let src = include_str!("owner_proof.rs");
+        let join = &src[src.find("pub(crate) async fn join_mesh_cmd(").unwrap()..];
+        let join = &join[..join.find("\n}\n").unwrap()];
+        assert!(join.contains("config_set(\"name\", &joiner_name)"), "the join must persist the name it joined as");
+        assert!(!join.contains("if let Some(ref n) = name"), "persisting must not depend on the argument alone");
     }
 }
