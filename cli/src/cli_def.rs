@@ -51,6 +51,7 @@ COMMANDS
     revoke <grant>         end a grant
     never <device> <verb>  a switch that wins over every grant
     enrol <device>         enrol a device into your mesh (owner proof)
+    rename <device> <name> rename one of your devices, everywhere (owner proof)
     freeze <device>        a lost device: its sessions close everywhere (owner proof)
     unfreeze <device>      undo a freeze you did not make
     remove <device>        remove it for good, keeping what you choose of what it added
@@ -980,6 +981,16 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
+    /// Rename one of your devices (owner proof): every device shows the new
+    /// name, offline ones too.
+    Rename {
+        /// The device: its current name, or its key (64 hex characters)
+        device: String,
+        /// The new name
+        name: String,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
     /// Undo a freeze you did not make (owner proof, not from the frozen
     /// device). A freeze made with a passkey or the phrase is final.
     Unfreeze {
@@ -1635,6 +1646,7 @@ mod tests {
                 "revoke" => vec!["revoke", "abcdef12"],
                 "never" => vec!["never", "studio", "shell"],
                 "freeze" | "unfreeze" | "remove" | "enrol" => vec![name, "laptop"],
+                "rename" => vec![name, "laptop", "dovm"],
                 other => vec![other],
             }
         }

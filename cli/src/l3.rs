@@ -239,8 +239,8 @@ mod tests {
             .unwrap();
             ps.insert_signed(&sign(Object::Mesh { window: 86_400, until: None }))
                 .unwrap();
-            ps.insert_signed(&sign(Object::Enrol { device: me, until: None })).unwrap();
-            ps.insert_signed(&sign(Object::Enrol { device: mem, until: None })).unwrap();
+            ps.insert_signed(&sign(Object::Enrol { device: me, until: None, name: None })).unwrap();
+            ps.insert_signed(&sign(Object::Enrol { device: mem, until: None, name: None })).unwrap();
             ps.record_heard(2000).unwrap();
             // Store files without the active marker are still a store: the
             // gate reads them (it never falls back to another source).

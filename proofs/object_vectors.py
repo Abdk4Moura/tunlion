@@ -194,7 +194,7 @@ def make(kind, body, sk, pub):
 # array of at most 256), items, grantbody.
 
 VERBS = ("files", "folders", "shell")
-OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "remove", "freeze", "unfreeze", "tag", "svctag", "link",
+OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "rename", "remove", "freeze", "unfreeze", "tag", "svctag", "link",
          "never", "exception", "authkey", "keyrevoke", "batch"}
 DEVICE = {"pair", "publish", "history", "request", "left", "redeem", "owner_ask"}
 EITHER = {"grant", "revoke", "answer"}
@@ -209,7 +209,9 @@ SCHEMA = {
     "cred_add": [("cred", "cred", 1)],
     # keep: the keys the removed key added that keep counting; absent when none
     "cred_rm": [("key", "pk", 1), ("keep", "keep", 0)],
-    "enrol": [("device", "dev", 1), ("until", "uint", 0)],
+    # name: the owner's name for the device; absent when none
+    "enrol": [("device", "dev", 1), ("until", "uint", 0), ("name", "text", 0)],
+    "rename": [("device", "dev", 1), ("name", "text", 1), ("at", "uint", 1)],
     "remove": [("device", "dev", 1)],
     "freeze": [("device", "dev", 1)],
     "unfreeze": [("freeze", "hash", 1)],
@@ -488,6 +490,8 @@ def samples():
     add("mesh", "mesh", {"window": DAY}, P)
     add("meshname", "meshname", {"name": "home", "at": NOW}, P)
     add("enrol-forever", "enrol", {"device": POP_PUB}, P)
+    add("enrol-named", "enrol", {"device": X1_PUB, "name": "dovm"}, P)
+    add("rename", "rename", {"device": X1_PUB, "name": "server", "at": NOW}, P)
     add("enrol-until", "enrol", {"device": X1_PUB, "until": NOW + 30 * DAY}, (OKMAC, OKMAC_PUB))
     add("remove", "remove", {"device": X1_PUB}, (PK1, PK1_PUB))
     fz = add("freeze", "freeze", {"device": MAC_PUB}, P)

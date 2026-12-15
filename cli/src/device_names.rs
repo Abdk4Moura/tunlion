@@ -156,13 +156,18 @@ pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
     PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or_default()
 }
 
-/// The names this device gave other devices (`LocalState::petnames`), by key.
-/// Empty when this device holds no access store. The one reader: the listing,
-/// every verb that takes a device, and the owner commands that sign all ask here.
-pub(crate) fn petnames_here() -> std::collections::HashMap<[u8; 32], String> {
-    use filament_peerloop::access_store::{parse_device_id, PersistentAccessStore};
+/// The names the owner gave their devices, by key, read from the owner-signed
+/// `Enrol` and `Rename` objects ([`filament_peerloop::access_store::owner_given_names`]):
+/// the same on every device, whether or not the device is online. Empty when
+/// this device holds no access store. The one reader: the listing, every verb
+/// that takes a device, and the owner commands that sign all ask here; a name
+/// a device announces about itself over a link is never one.
+pub(crate) fn given_names_here() -> std::collections::HashMap<[u8; 32], String> {
+    use filament_peerloop::access_store::{owner_given_names, PersistentAccessStore};
+    let now = crate::identity::now_secs();
+    let me = crate::overlay::overlay_pubkey_bytes().ok();
     let read = |ps: &PersistentAccessStore| -> std::collections::HashMap<[u8; 32], String> {
-        ps.local_state().petnames.iter().filter_map(|(id, n)| Some((parse_device_id(id)?, n.clone()))).collect()
+        owner_given_names(ps.store(), me.as_ref(), ps.local_state(), now).into_iter().collect()
     };
     if let Some(got) = crate::listing_snapshot::with_active_access(read) {
         return got.unwrap_or_default();
@@ -225,6 +230,30 @@ pub(crate) fn known_from(
     known
 }
 
+/// The `Enrol` the owner signs for `device`: with the name the owner confirmed
+/// (`want`, cleaned to a label), made distinct from every name already given
+/// ([`filament_peerloop::access_store::unique_device_name`]). No usable name
+/// leaves it unnamed. Reads the names given so far itself.
+pub(crate) fn enrol_named(device: [u8; 32], until: Option<u64>, want: &str) -> tunlion_objects::Object {
+    let mut taken: std::collections::BTreeMap<[u8; 32], String> = given_names_here().into_iter().collect();
+    enrol_named_among(&mut taken, device, until, want)
+}
+
+/// [`enrol_named`] among the `taken` names, which it extends (one batch of
+/// devices is named one after another). Pure.
+pub(crate) fn enrol_named_among(
+    taken: &mut std::collections::BTreeMap<[u8; 32], String>,
+    device: [u8; 32],
+    until: Option<u64>,
+    want: &str,
+) -> tunlion_objects::Object {
+    let name = user_label(want).map(|w| filament_peerloop::access_store::unique_device_name(taken, &device, &w));
+    if let Some(n) = &name {
+        taken.insert(device, n.clone());
+    }
+    tunlion_objects::Object::Enrol { device, until, name }
+}
+
 /// The keys of every device that is a member of this mesh without a pairing
 /// record: the owner's devices by their signed `Enrol`, and the members through
 /// a join key. The one place that unites the two, so no verb can see one kind
@@ -244,18 +273,18 @@ fn member_keys_here() -> Vec<[u8; 32]> {
     union_member_keys(&enrolled_members_here(), &keys)
 }
 
-/// The device key `name` addresses: a name this device gave (a petname), or a
+/// The device key `name` addresses: a name the owner gave, or a
 /// known device's own name or key name. A name that is not a known device's is
 /// None. Pure over the two lists, so `expose --peer`, owner commands and every
 /// verb turn a name into a key the same way.
 pub(crate) fn key_named(
     known: &[Known],
-    petnames: &std::collections::HashMap<[u8; 32], String>,
+    given: &std::collections::HashMap<[u8; 32], String>,
     name: &str,
 ) -> Option<[u8; 32]> {
     let norm = crate::sanitize_device_name(name);
     let same = |n: &str| n == name || crate::sanitize_device_name(n) == norm;
-    let mut named: Vec<([u8; 32], &String)> = petnames.iter().map(|(k, n)| (*k, n)).collect();
+    let mut named: Vec<([u8; 32], &String)> = given.iter().map(|(k, n)| (*k, n)).collect();
     named.sort();
     named
         .into_iter()

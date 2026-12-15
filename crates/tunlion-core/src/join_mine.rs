@@ -280,8 +280,8 @@ mod tests {
                 let base = [
                     Object::Genesis { cred },
                     Object::Mesh { window: 7 * 24 * 3600, until: None },
-                    Object::Enrol { device: phone, until: None },
-                    Object::Enrol { device: asker, until: None },
+                    Object::Enrol { device: phone, until: None, name: None },
+                    Object::Enrol { device: asker, until: None, name: None },
                     Object::AuthKey {
                         key_id: token.key_id,
                         public: token.public_key().unwrap(),

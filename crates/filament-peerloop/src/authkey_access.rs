@@ -1381,7 +1381,7 @@ mod tests {
                 sign_phrase(&phrase, Object::Mesh { window: 3600, until: None }),
             ];
             for m in members {
-                base.push(sign_phrase(&phrase, Object::Enrol { device: *m, until: None }));
+                base.push(sign_phrase(&phrase, Object::Enrol { device: *m, until: None, name: None }));
             }
             Mesh { phrase, root, base }
         }

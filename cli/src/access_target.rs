@@ -3,7 +3,7 @@
 //!
 //! A device is named by its full 64-hex key, by a unique hex prefix (at least
 //! 8 characters) of a key the store knows, or by a name this device gave it
-//! (a local petname), or this device's own name. A name another device
+//! (a name the owner gave it), or this device's own name. A name another device
 //! announced for itself is never used. Every screen that signs shows the full key next to the name.
 
 use std::collections::BTreeSet;
@@ -73,7 +73,7 @@ pub(crate) fn name_candidates(items: &[(String, String)]) -> String {
 
 /// The name this device gave `dk`, if it gave one.
 pub(crate) fn petname_of(dk: &DeviceKey) -> Option<String> {
-    if let Some(given) = crate::device_names::petnames_here().get(dk) {
+    if let Some(given) = crate::device_names::given_names_here().get(dk) {
         return Some(shown(given));
     }
     let id = device_id(dk);
@@ -84,7 +84,7 @@ pub(crate) fn petname_of(dk: &DeviceKey) -> Option<String> {
         .and_then(|d| d["name"].as_str().map(shown))
 }
 
-/// Resolve a device argument against the store's keys and local petnames.
+/// Resolve a device argument against the store's keys and the owner-given names.
 /// A key prefix is taken only when `prefix_ok`: the store's content decides
 /// which keys a prefix can reach, so a run nobody watches names the full key.
 /// Pure: `petname` is the local lookup.
@@ -125,7 +125,7 @@ pub(crate) fn resolve_device_in(
     bail_usage!("no device '{t}' here: use a name you gave it, or its key (at least {MIN_PREFIX} hex characters)")
 }
 
-/// Resolve a device argument against the store and this device's petnames.
+/// Resolve a device argument against the store and the owner-given names.
 /// This device's own name means this device.
 pub(crate) fn resolve_device(input: &str, store: &Store) -> Result<DeviceKey> {
     resolve_device_as(input, store, true)
@@ -141,7 +141,7 @@ pub(crate) fn resolve_device_as(input: &str, store: &Store, at_prompt: bool) -> 
             if n == crate::display_name() {
                 return crate::overlay::overlay_pubkey_bytes().ok();
             }
-            crate::device_names::petnames_here()
+            crate::device_names::given_names_here()
                 .into_iter()
                 .find(|(_, name)| name == n)
                 .map(|(key, _)| key)

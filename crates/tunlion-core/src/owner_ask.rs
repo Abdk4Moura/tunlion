@@ -519,8 +519,8 @@ mod tests {
         let base = [
             Object::Genesis { cred },
             Object::Mesh { window: 7 * 24 * 3600, until: None },
-            Object::Enrol { device: phone, until: None },
-            Object::Enrol { device: mac, until: None },
+            Object::Enrol { device: phone, until: None, name: None },
+            Object::Enrol { device: mac, until: None, name: None },
         ];
         for d in [phone_dir.path(), mac_dir.path()] {
             let mut ps = PersistentAccessStore::open(d).unwrap();
@@ -598,7 +598,7 @@ mod tests {
         let laptop: DeviceKey = [2; 32];
         let now = filament_peerloop::access_store::now_utc_secs();
         assert_eq!(oa::ask_receivers(m, now).iter().map(|r| r.device).collect::<Vec<_>>(), vec![phone]);
-        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Enrol { device: laptop, until: None })), now).unwrap();
+        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Enrol { device: laptop, until: None, name: None })), now).unwrap();
         assert_eq!(deliver_ask(m, mac, p, phone), "card");
         assert_eq!(deliver_ask(m, mac, p, phone), "duplicate", "a re-push shows nothing new");
 
@@ -621,7 +621,7 @@ mod tests {
         deliver_reply(p, phone, m, mac);
         match oa::poll_ask(m, &started.ask_id, now) {
             oa::AskEvent::Accepted { approval: oa::Approval::Object(s), .. } => {
-                assert_eq!(s.object, Object::Enrol { device: laptop, until: None }, "the exact object");
+                assert_eq!(s.object, Object::Enrol { device: laptop, until: None, name: None }, "the exact object");
                 assert_eq!(s.signer.key, chip.public().to_vec());
             }
             e => panic!("{e:?}"),
@@ -711,7 +711,7 @@ mod tests {
         let (p, m) = (phone_dir.path(), mac_dir.path());
         let now = filament_peerloop::access_store::now_utc_secs();
         let until = now + 3 * 86_400;
-        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Enrol { device: [5; 32], until: Some(until) })), now).unwrap();
+        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Enrol { device: [5; 32], until: Some(until), name: None })), now).unwrap();
         deliver_ask(m, mac, p, phone);
         let card = asks(p, 330).unwrap().cards.remove(0);
         answer(p, &card.ask_id, started.number, true, &chip).unwrap();
@@ -937,8 +937,8 @@ mod tests {
                 let base = [
                     Object::Genesis { cred },
                     Object::Mesh { window: 7 * 24 * 3600, until: None },
-                    Object::Enrol { device: phone, until: None },
-                    Object::Enrol { device: asker, until: None },
+                    Object::Enrol { device: phone, until: None, name: None },
+                    Object::Enrol { device: asker, until: None, name: None },
                 ];
                 for d in [&phone_dir, &asker_dir] {
                     let mut ps = PersistentAccessStore::open(d).unwrap();

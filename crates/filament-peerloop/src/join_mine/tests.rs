@@ -71,7 +71,7 @@ fn mesh(ephemeral: bool) -> Mesh {
     let objects = vec![
         by_phrase(&phrase, Object::Genesis { cred }),
         by_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
-        by_phrase(&phrase, Object::Enrol { device: mac, until: None }),
+        by_phrase(&phrase, Object::Enrol { device: mac, until: None, name: None }),
         by_phrase(&phrase, Object::AuthKey { key_id, public: ak_pub, uses: None, expires: 100_000, ephemeral, groups: vec!["ci".into()] }),
         by_device(&mac_kp, Object::Redeem { key_id, device: joiner, nonce: 1, at: 50, proof }),
     ];
@@ -124,14 +124,14 @@ fn a_key_and_an_ask_alone_never_make_an_own_device() {
 
     // An Enrol signed by a device key (the Mac's, not an owner credential)
     // is refused by the store: no owner proof, no own device.
-    let by_mac = by_device(&m.mac_kp, Object::Enrol { device: m.joiner, until: None });
+    let by_mac = by_device(&m.mac_kp, Object::Enrol { device: m.joiner, until: None, name: None });
     assert!(PersistentAccessStore::open(m.joiner_dir.path()).unwrap().insert_signed(&by_mac).is_err());
     assert!(!owner_enrolled(&m, &m.joiner));
 
     // The owner's approval is exactly the asked Enrol, signed with owner proof.
     let (dev, object) = approval_of(&m, &filed.ask, NOW).unwrap();
     assert_eq!(dev, m.joiner);
-    assert_eq!(object, Object::Enrol { device: m.joiner, until: None });
+    assert_eq!(object, Object::Enrol { device: m.joiner, until: None, name: None });
     insert(&m, &by_phrase(&m.phrase, object));
     assert!(owner_enrolled(&m, &m.joiner));
     assert_eq!(judged(&m, &filed.ask, NOW), Some(AskState::Approved));
@@ -195,11 +195,11 @@ fn an_unanswered_ask_expires_and_nothing_approves_it() {
 fn an_ask_counts_only_for_its_own_signer() {
     let m = mesh(false);
     let (other_kp, _) = gen();
-    let for_joiner = AskPayload::Object(Box::new(Object::Enrol { device: m.joiner, until: None }));
+    let for_joiner = AskPayload::Object(Box::new(Object::Enrol { device: m.joiner, until: None, name: None }));
     let forged = by_device(&other_kp, Object::OwnerAsk { at: NOW, nonce: [1; 16], ask: for_joiner });
     assert_eq!(subject(&forged), None, "another device asking for the joiner");
     let jk = crate::recv::store::OverlayKey::new(m.joiner_dir.path().join(crate::recv::store::OVERLAY_KEY_FILE)).keypair().unwrap();
-    let bounded = AskPayload::Object(Box::new(Object::Enrol { device: m.joiner, until: Some(5_000) }));
+    let bounded = AskPayload::Object(Box::new(Object::Enrol { device: m.joiner, until: Some(5_000), name: None }));
     assert_eq!(subject(&by_device(&jk, Object::OwnerAsk { at: NOW, nonce: [2; 16], ask: bounded })), None);
     let freeze = AskPayload::Object(Box::new(Object::Freeze { device: m.mac }));
     assert_eq!(subject(&by_device(&jk, Object::OwnerAsk { at: NOW, nonce: [3; 16], ask: freeze })), None);
@@ -218,7 +218,7 @@ fn only_a_lasting_temporary_member_asks() {
     let e = file(m.joiner_dir.path(), NOW).unwrap_err().to_string();
     assert!(e.contains("temporary devices only"), "{e}");
     let m = mesh(false);
-    insert(&m, &by_phrase(&m.phrase, Object::Enrol { device: m.joiner, until: None }));
+    insert(&m, &by_phrase(&m.phrase, Object::Enrol { device: m.joiner, until: None, name: None }));
     assert!(file(m.joiner_dir.path(), NOW).is_err());
 }
 

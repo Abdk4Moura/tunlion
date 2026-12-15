@@ -193,7 +193,14 @@ pub enum Object {
     /// else distinct keys in canonical order, never `key`, at most
     /// [`MAX_KEEP`].
     CredRm { key: PublicKey, keep: Vec<PublicKey> },
-    Enrol { device: DeviceKey, until: Option<Time> },
+    /// Makes `device` one of the owner's devices. `name` is the name the owner
+    /// gave it when approving it: the one name every device shows for it, read
+    /// from this signed object and never from what the device says of itself.
+    /// On the wire `name` is absent when `None`.
+    Enrol { device: DeviceKey, until: Option<Time>, name: Option<String> },
+    /// The owner renames `device`. The newest `at` holds over the name its
+    /// `Enrol` gave (ties by hash).
+    Rename { device: DeviceKey, name: String, at: Time },
     Remove { device: DeviceKey },
     Freeze { device: DeviceKey },
     /// Names the freeze it undoes by hash.
@@ -273,6 +280,7 @@ kinds! {
     CredAdd "cred_add" Owner,
     CredRm "cred_rm" Owner,
     Enrol "enrol" Owner,
+    Rename "rename" Owner,
     Remove "remove" Owner,
     Freeze "freeze" Owner,
     Unfreeze "unfreeze" Owner,
@@ -319,6 +327,7 @@ impl Object {
             Object::CredAdd { .. } => Kind::CredAdd,
             Object::CredRm { .. } => Kind::CredRm,
             Object::Enrol { .. } => Kind::Enrol,
+            Object::Rename { .. } => Kind::Rename,
             Object::Remove { .. } => Kind::Remove,
             Object::Freeze { .. } => Kind::Freeze,
             Object::Unfreeze { .. } => Kind::Unfreeze,
@@ -351,7 +360,10 @@ impl Object {
             Object::Mesh { window, until } => m.put("window", uint(*window)).opt("until", until.map(uint)),
             Object::MeshName { name, at } => m.put("name", text(name)).put("at", uint(*at)),
             Object::CredRm { key, keep } => m.put("key", key.value()).opt("keep", keep_value(keep)),
-            Object::Enrol { device, until } => m.put("device", bytes(device)).opt("until", until.map(uint)),
+            Object::Enrol { device, until, name } => {
+                m.put("device", bytes(device)).opt("until", until.map(uint)).opt("name", name.as_deref().map(text))
+            }
+            Object::Rename { device, name, at } => m.put("device", bytes(device)).put("name", text(name)).put("at", uint(*at)),
             Object::Remove { device } | Object::Freeze { device } => m.put("device", bytes(device)),
             Object::Unfreeze { freeze } => m.put("freeze", bytes(freeze)),
             Object::Tag { device, group } => m.put("device", bytes(device)).put("group", text(group)),
@@ -446,7 +458,16 @@ impl Object {
                 }
                 Object::CredRm { key, keep }
             }
-            Kind::Enrol => Object::Enrol { device: arr(f.req("device")?)?, until: f.opt("until", get_uint)? },
+            Kind::Enrol => Object::Enrol {
+                device: arr(f.req("device")?)?,
+                until: f.opt("until", get_uint)?,
+                name: f.opt("name", get_text)?,
+            },
+            Kind::Rename => Object::Rename {
+                device: arr(f.req("device")?)?,
+                name: get_text(f.req("name")?)?,
+                at: get_uint(f.req("at")?)?,
+            },
             Kind::Remove => Object::Remove { device: arr(f.req("device")?)? },
             Kind::Freeze => Object::Freeze { device: arr(f.req("device")?)? },
             Kind::Unfreeze => Object::Unfreeze { freeze: arr(f.req("freeze")?)? },

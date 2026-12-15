@@ -184,7 +184,7 @@ pub(crate) async fn enrol_cmd(device: String, until: Option<String>, auth: Owner
     let mode = owner_sign::mode_here(json_out, yes, &auth)?;
     let dev = crate::access_target::resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
     let until = crate::grant_cmd::grant_until(until.as_deref(), now_utc_secs())?;
-    let object = Object::Enrol { device: dev, until };
+    let object = Object::Enrol { device: dev, until, name: None };
     let id = device_id(&dev);
     let name = crate::access_target::label(&dev);
     match mode {
@@ -221,6 +221,63 @@ pub(crate) async fn enrol_cmd(device: String, until: Option<String>, auth: Owner
                 ui::json_out(&json!({ "ok": true, "action": "enrol", "device": id, "hash": hash_id(&signed.hash()) }));
             } else {
                 ui::say(&format!("{} {name} is enrolled", ui::paint(ui::Tone::Ok, "ok")));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The `Rename` the owner signs: `want` cleaned to a label, made distinct from
+/// every other device's name. None when no usable name is left. Pure over `taken`.
+pub(crate) fn rename_object(
+    taken: &std::collections::BTreeMap<[u8; 32], String>,
+    device: [u8; 32],
+    want: &str,
+    at: u64,
+) -> Option<Object> {
+    let name = filament_peerloop::access_store::unique_device_name(taken, &device, &crate::device_names::user_label(want)?);
+    Some(Object::Rename { device, name, at })
+}
+
+/// `tunlion rename <device> <name>`: the owner gives one of their devices a
+/// new name, as a signed object every device reads.
+pub(crate) async fn rename_cmd(device: String, new_name: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    let me = crate::overlay::overlay_pubkey_bytes()?;
+    let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
+    let dev = crate::access_target::resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
+    let taken: std::collections::BTreeMap<[u8; 32], String> = crate::device_names::given_names_here().into_iter().collect();
+    let Some(object) = rename_object(&taken, dev, &new_name, now_utc_secs()) else {
+        return Err(err(ExitKind::Usage, format!("'{new_name}' leaves no usable name (letters, digits and dashes)")));
+    };
+    let Object::Rename { name: to, .. } = object.clone() else { unreachable!() };
+    let from = crate::access_target::label(&dev);
+    match mode {
+        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
+        Mode::Queue => {
+            let (added, count, review) = owner_sign::queue(&[object], me)?;
+            if json_out {
+                ui::json_out(&json!({
+                    "ok": false, "error": owner_sign::queued_error(), "action": "rename", "device": device_id(&dev), "queued": true,
+                    "added": added, "pending": count, "needs_review": review,
+                }));
+            } else {
+                ui::say(&format!("{} rename {from} to {to}", ui::paint(ui::Tone::Ok, "ok")));
+                ui::say(&format!("  {}", owner_sign::queued_text(added, count)));
+            }
+            Err(owner_sign::queued_exit())
+        }
+        Mode::Sign => {
+            ui::say(&format!("Rename {from} ({}) to {to}.", crate::pending_view::fingerprint_long(&dev)));
+            if !confirm_yes_no("  Rename it? [y/N]: ", false)? {
+                return Err(err(ExitKind::Usage, "cancelled"));
+            }
+            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
+            if json_out {
+                ui::json_out(&json!({ "ok": true, "action": "rename", "device": device_id(&dev), "name": to, "hash": hash_id(&signed.hash()) }));
+            } else {
+                ui::say(&format!("{} {from} is now {to}", ui::paint(ui::Tone::Ok, "ok")));
             }
             Ok(())
         }
@@ -502,7 +559,7 @@ mod tests {
     #[test]
     fn only_freezes_and_removals_of_other_devices_keep_by_default_and_only_with_a_person() {
         let me = [7; 32];
-        let x1 = item(1, Object::Enrol { device: [1; 32], until: None });
+        let x1 = item(1, Object::Enrol { device: [1; 32], until: None, name: None });
         let fr = item(2, Object::Freeze { device: [2; 32] });
         let gr = item(3, Object::Grant(Grant {
             intro: None,
@@ -534,7 +591,7 @@ mod tests {
     fn a_kept_freeze_or_removal_needs_rank2() {
         let rm = Object::Remove { device: [1; 32] };
         assert!(!needs_rank2(std::slice::from_ref(&rm)));
-        assert!(!needs_rank2(&[rm.clone(), Object::Enrol { device: [2; 32], until: None }]));
+        assert!(!needs_rank2(&[rm.clone(), Object::Enrol { device: [2; 32], until: None, name: None }]));
         assert!(needs_rank2(&[rm.clone(), Object::Freeze { device: [2; 32] }]));
         assert!(needs_rank2(&[rm, Object::Remove { device: [3; 32] }]));
     }

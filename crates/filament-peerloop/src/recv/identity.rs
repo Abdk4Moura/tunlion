@@ -1250,7 +1250,7 @@ mod tests {
         let self_dev = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
         ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
-        let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
+        let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None, name: None };
         ps.insert_signed(&tunlion_objects::Signed::sign(enrol_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
         let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
         let pk = tunlion_objects::PublicKey::ed25519(pub_bytes);
@@ -1679,7 +1679,7 @@ mod tests {
             assert!(!shell(&conn).allowed(), "a proof alone opened the shell");
 
             // Allowed: the owner enrols the key and grants it.
-            rig.mesh.owner(tunlion_objects::Object::Enrol { device: peer.1.device_pub, until: None });
+            rig.mesh.owner(tunlion_objects::Object::Enrol { device: peer.1.device_pub, until: None, name: None });
             rig.mesh.grant(peer.1.device_pub, tunlion_objects::Verb::Files);
             assert!(files(&conn).allowed, "an enrolled, granted key on a proven link");
             let _ = std::fs::remove_dir_all(&root);

@@ -2645,7 +2645,7 @@ mod peerlink_tests {
         for o in [
             owner(Object::Genesis { cred }),
             owner(Object::Mesh { window: 3600, until: None }),
-            owner(Object::Enrol { device: me, until: None }),
+            owner(Object::Enrol { device: me, until: None, name: None }),
             pair,
             here(Object::Publish { service: "web".into(), port }),
             here(Object::Grant(Grant {

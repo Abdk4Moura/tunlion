@@ -200,7 +200,7 @@ mod tests {
         let self_dev = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
         let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
         ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
-        let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
+        let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None, name: None };
         ps.insert_signed(&tunlion_objects::Signed::sign(enrol_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
         let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let dev_kp = ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();

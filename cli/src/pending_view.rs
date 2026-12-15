@@ -174,7 +174,7 @@ pub(crate) fn sentence(o: &Object, names: &Names, now: u64, tz: &FixedOffset) ->
         Target::ServiceGroup(n) => format!("services in group {n}"),
     };
     let text = match o {
-        Object::Enrol { device, until: u } => format!("Make {} one of your devices, {}", d(device), until(*u)),
+        Object::Enrol { device, until: u, .. } => format!("Make {} one of your devices, {}", d(device), until(*u)),
         Object::Remove { device } => format!("Remove {} from your mesh for good", d(device)),
         Object::Freeze { device } => format!("Freeze {}: its sessions close everywhere", d(device)),
         Object::Tag { device, group } => format!("Put {} in group {group}", d(device)),
@@ -228,7 +228,7 @@ fn narrower(a: Option<u64>, b: Option<u64>) -> bool {
 /// are kept as they are, in their order. Pure.
 pub(crate) fn coalesce(entries: Vec<PendingEntry>) -> (Vec<PendingEntry>, Vec<Merged>) {
     let enrol_of = |e: &PendingEntry| match decode_pending_entry(e).map(|i| i.object) {
-        Ok(Object::Enrol { device, until }) => Some((device, until)),
+        Ok(Object::Enrol { device, until, .. }) => Some((device, until)),
         _ => None,
     };
     // The index kept for each device.
@@ -331,9 +331,9 @@ mod tests {
         let pixel = [0x81; 32];
         let build = [0xc4; 32];
         let objects = [
-            Object::Enrol { device: pixel, until: None },
-            Object::Enrol { device: build, until: Some(NOW + 7 * 86_400) },
-            Object::Enrol { device: [0x5e; 32], until: Some(NOW - 3600) },
+            Object::Enrol { device: pixel, until: None, name: None },
+            Object::Enrol { device: build, until: Some(NOW + 7 * 86_400), name: None },
+            Object::Enrol { device: [0x5e; 32], until: Some(NOW - 3600), name: None },
         ];
         let names = Names::for_objects(objects.iter(), named(&[(pixel, "pixel"), (build, "build-1")]));
         let got: Vec<String> = objects.iter().map(|o| sentence(o, &names, NOW, &utc())).collect();
@@ -377,9 +377,9 @@ mod tests {
         let pixel = [0x81; 32];
         let build = [0xc4; 32];
         let entries = vec![
-            entry(&Object::Enrol { device: pixel, until: None }, 1),
-            entry(&Object::Enrol { device: build, until: Some(NOW + 86_400) }, 2),
-            entry(&Object::Enrol { device: pixel, until: Some(NOW + 30 * 86_400) }, 3),
+            entry(&Object::Enrol { device: pixel, until: None, name: None }, 1),
+            entry(&Object::Enrol { device: build, until: Some(NOW + 86_400), name: None }, 2),
+            entry(&Object::Enrol { device: pixel, until: Some(NOW + 30 * 86_400), name: None }, 3),
             entry(&Object::Freeze { device: [9; 32] }, 4),
         ];
         let (kept, merged) = coalesce(entries);
@@ -397,8 +397,8 @@ mod tests {
     fn equal_limits_keep_the_latest_and_say_so_plainly() {
         let pixel = [0x81; 32];
         let entries = vec![
-            entry(&Object::Enrol { device: pixel, until: None }, 1),
-            entry(&Object::Enrol { device: pixel, until: None }, 2),
+            entry(&Object::Enrol { device: pixel, until: None, name: None }, 1),
+            entry(&Object::Enrol { device: pixel, until: None, name: None }, 2),
         ];
         let (kept, merged) = coalesce(entries);
         assert_eq!(kept.len(), 1);
@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn nothing_to_merge_changes_nothing() {
-        let entries = vec![entry(&Object::Enrol { device: [1; 32], until: None }, 1)];
+        let entries = vec![entry(&Object::Enrol { device: [1; 32], until: None, name: None }, 1)];
         let (kept, merged) = coalesce(entries.clone());
         assert_eq!(kept, entries);
         assert!(merged.is_empty());

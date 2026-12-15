@@ -516,7 +516,7 @@ mod tests {
             by_phrase(Object::Mesh { window: 86_400, until: None }),
         ];
         for d in [mac, phone, tablet, pc] {
-            objs.push(by_phrase(Object::Enrol { device: d, until: None }));
+            objs.push(by_phrase(Object::Enrol { device: d, until: None, name: None }));
         }
         objs.push(by_phrase(cred(CredKind::Passkey, p256(2), "Mac security chip", Some(mac))));
         objs.push(by_phrase(cred(CredKind::Passkey, p256(3), PHONE_CHIP_LABEL, Some(phone))));
@@ -587,7 +587,7 @@ mod tests {
             cred: Credential { kind: CredKind::Passkey, key: p256(9), label: "Touch ID".into(), held_on },
         };
         let offered = |o: Object| payload_offered(&AskPayload::Object(Box::new(o)), &mac);
-        assert!(offered(Object::Enrol { device: other, until: None }));
+        assert!(offered(Object::Enrol { device: other, until: None, name: None }));
         assert!(offered(Object::Freeze { device: other }));
         assert!(offered(Object::Remove { device: other }));
         assert!(offered(key(Some(mac))), "D8: a key held on the asker");

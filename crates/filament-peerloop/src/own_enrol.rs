@@ -74,6 +74,7 @@ const CORE: &[Kind] = &[
     Kind::Mesh,
     Kind::MeshName,
     Kind::Enrol,
+    Kind::Rename,
     Kind::Remove,
     Kind::Freeze,
     Kind::Unfreeze,
@@ -612,7 +613,7 @@ mod tests {
             by_owner(Object::Mesh { window: 7 * 24 * 3600, until: None }),
         ];
         for m in members {
-            out.push(by_owner(Object::Enrol { device: *m, until: None }));
+            out.push(by_owner(Object::Enrol { device: *m, until: None, name: None }));
         }
         (root, out)
     }

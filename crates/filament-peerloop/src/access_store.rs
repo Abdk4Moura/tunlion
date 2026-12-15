@@ -189,43 +189,9 @@ pub struct LocalState {
     /// kept: a rise is a floor jump, and the kept stamps move with it.
     #[serde(default)]
     pub seen_shift: u64,
-    /// The names THIS device gave other devices, by device ID. Local and
-    /// durable: a name a device announces about itself is never stored here, so
-    /// the name a person confirmed when enrolling a device survives that device
-    /// being offline, and is the only name a signing command accepts.
-    #[serde(default)]
-    pub petnames: BTreeMap<String, String>,
 }
 
 impl LocalState {
-    /// The name this device gave `device`, if it gave one. Pure.
-    pub fn petname_of(&self, device: &DeviceKey) -> Option<&str> {
-        self.petnames.get(&device_id(device)).map(String::as_str)
-    }
-
-    /// The device this device gave the name `name` (exact), if any. Pure.
-    pub fn device_named(&self, name: &str) -> Option<DeviceKey> {
-        self.petnames
-            .iter()
-            .find(|(_, n)| n.as_str() == name)
-            .and_then(|(id, _)| parse_device_id(id))
-    }
-
-    /// Give `device` the name `want`. One name, one device: a name another
-    /// device already holds is made distinct by the first four hex digits of
-    /// this device's key, so a name never silently moves between devices.
-    /// A device keeps the name it has. Returns the name it holds. Pure.
-    pub fn name_device(&mut self, device: &DeviceKey, want: &str) -> String {
-        let id = device_id(device);
-        if let Some(have) = self.petnames.get(&id) {
-            return have.clone();
-        }
-        let taken = |n: &str| self.petnames.values().any(|v| v == n);
-        let name = if taken(want) { format!("{want}-{}", &id[..4]) } else { want.to_string() };
-        self.petnames.insert(id, name.clone());
-        name
-    }
-
     pub fn root_hash(&self) -> Result<Option<Hash>> {
         match &self.root {
             None => Ok(None),
@@ -677,7 +643,7 @@ fn convert_object(
         Object::CredRm { key, keep } => {
             Some(AccessObject::CredRm { cred: cred_id(key), keep: keep.iter().map(cred_id).collect(), signer })
         }
-        Object::Enrol { device, until } => {
+        Object::Enrol { device, until, .. } => {
             Some(AccessObject::Enrol { device: device_id(device), until: to_time(*until), signer })
         }
         Object::Remove { device } => {
@@ -706,7 +672,7 @@ fn convert_object(
             signer,
         }),
         // A name is never authority: the engine never sees it.
-        Object::MeshName { .. } => None,
+        Object::MeshName { .. } | Object::Rename { .. } => None,
         Object::Link { mesh, until, .. } => Some(AccessObject::Link {
             mesh: hash_id(mesh),
             until: to_time(*until),
@@ -1006,6 +972,69 @@ pub fn owner_enrolled_devices(
         }))
         .collect();
     named.into_iter().filter(|d| engine.owner_enrolled(&device_id(d))).collect()
+}
+
+/// The name the owner gave each of their devices, from the signed objects
+/// alone: the `Rename` with the newest `at` (ties by hash), else the name in
+/// the device's `Enrol` (several: the greatest hash, so every device picks
+/// the same one). A device whose objects name it nothing has no entry. This
+/// is the one place a device name is read from: a name a device says of itself
+/// over a link is never one.
+pub fn owner_given_names(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> BTreeMap<DeviceKey, String> {
+    let enrolled = owner_enrolled_devices(store, local_device, local_state, clock_now);
+    let enrols = store.of_kind(Kind::Enrol).filter_map(|(h, s)| match &s.object {
+        Object::Enrol { device, name: Some(n), .. } => Some((*h, *device, n.clone())),
+        _ => None,
+    });
+    let batched = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
+        Object::Batch { items } => items
+            .iter()
+            .filter_map(|i| match &i.object {
+                Object::Enrol { device, name: Some(n), .. } => Some((*h, *device, n.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    });
+    let renames = store.of_kind(Kind::Rename).filter_map(|(h, s)| match &s.object {
+        Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
+        _ => None,
+    });
+    given_names(&enrolled, enrols.chain(batched).collect(), renames.collect())
+}
+
+/// [`owner_given_names`] over the objects' contents. Pure.
+pub fn given_names(
+    enrolled: &[DeviceKey],
+    enrols: Vec<(Hash, DeviceKey, String)>,
+    renames: Vec<(Hash, DeviceKey, String, u64)>,
+) -> BTreeMap<DeviceKey, String> {
+    let mut out = BTreeMap::new();
+    for d in enrolled {
+        let renamed = renames.iter().filter(|r| r.1 == *d).max_by_key(|r| (r.3, r.0)).map(|r| r.2.clone());
+        let enrolled_as = enrols.iter().filter(|e| e.1 == *d).max_by_key(|e| e.0).map(|e| e.2.clone());
+        if let Some(n) = renamed.or(enrolled_as) {
+            out.insert(*d, n);
+        }
+    }
+    out
+}
+
+/// The name to put in `device`'s `Enrol` or `Rename`: `want`, unless another
+/// device already holds it, then `want` with the first four hex digits of
+/// `device`'s key, so one name never means two devices. `taken` is every name
+/// given so far (including to the devices signed in the same batch). Pure.
+pub fn unique_device_name(taken: &BTreeMap<DeviceKey, String>, device: &DeviceKey, want: &str) -> String {
+    if taken.iter().any(|(d, n)| d != device && n == want) {
+        format!("{want}-{}", &device_id(device)[..4])
+    } else {
+        want.to_string()
+    }
 }
 
 /// Return every device key in `candidates` that is currently cut (frozen or
@@ -2670,6 +2699,7 @@ fn is_phase1_gossip_object(obj: &Object) -> bool {
         Object::Genesis { .. }
             | Object::Mesh { .. }
             | Object::MeshName { .. }
+            | Object::Rename { .. }
             | Object::CredAdd { .. }
             | Object::CredRm { .. }
             | Object::Enrol { .. }
@@ -5320,26 +5350,37 @@ fn append_object_log(path: &Path, frames: &[&[u8]]) -> Result<u64> {
 // ---- Tests -----------------------------------------------------------------
 
 #[cfg(test)]
-mod petname_tests {
+mod given_name_tests {
     use super::*;
 
-    /// The owner confirms a name when enrolling a device; that name is kept,
-    /// resolves back to the device, is never given to a second device, and is
-    /// not replaced by a later claim.
+    fn h(n: u8) -> Hash {
+        [n; 32]
+    }
+
+    /// The name is the signed state's: the Enrol names the device, a newer
+    /// Rename replaces it, the newest wins, and a device the owner has not
+    /// enrolled has none, whatever the objects say.
     #[test]
-    fn a_name_given_to_a_device_is_kept_and_belongs_to_one_device() {
+    fn a_device_name_comes_from_its_enrol_and_the_newest_rename() {
+        let (a, b, c) = ([0xa1; 32], [0xb2; 32], [0xc3; 32]);
+        let enrols = vec![(h(1), a, "dovm".to_string()), (h(2), b, "build-1".to_string()), (h(3), c, "ghost".to_string())];
+        let renames = vec![(h(9), a, "server".to_string(), 10), (h(8), a, "older".to_string(), 5)];
+        let got = given_names(&[a, b], enrols, renames);
+        assert_eq!(got.get(&a).map(String::as_str), Some("server"), "the newest rename holds");
+        assert_eq!(got.get(&b).map(String::as_str), Some("build-1"), "the Enrol's name stands with no rename");
+        assert_eq!(got.get(&c), None, "a device that is not enrolled has no name");
+    }
+
+    /// One name, one device: a name another device holds is made distinct by
+    /// the device's key, and a device may keep the name it already holds.
+    #[test]
+    fn a_name_belongs_to_one_device() {
         let (a, b) = ([0xa1; 32], [0xb2; 32]);
-        let mut local = LocalState::default();
-        assert_eq!(local.name_device(&a, "dovm"), "dovm");
-        assert_eq!(local.petname_of(&a), Some("dovm"));
-        assert_eq!(local.device_named("dovm"), Some(a));
-        assert_eq!(local.name_device(&a, "other"), "dovm", "a device keeps the name it has");
-        let second = local.name_device(&b, "dovm");
-        assert_ne!(second, "dovm", "a name never moves to a second device");
-        assert_eq!(local.device_named("dovm"), Some(a));
-        assert_eq!(local.device_named(&second), Some(b));
-        let round: LocalState = serde_json::from_str(&serde_json::to_string(&local).unwrap()).unwrap();
-        assert_eq!(round.petname_of(&a), Some("dovm"), "durable across a restart");
+        let mut taken = BTreeMap::new();
+        taken.insert(a, "dovm".to_string());
+        assert_eq!(unique_device_name(&taken, &a, "dovm"), "dovm");
+        assert_eq!(unique_device_name(&taken, &b, "dovm"), "dovm-b2b2");
+        assert_eq!(unique_device_name(&taken, &b, "build-1"), "build-1");
     }
 }
 
@@ -5444,7 +5485,7 @@ mod tests {
             for o in [
                 Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone()) },
                 Object::Mesh { window: 3600, until: None },
-                Object::Enrol { device: dev, until: None },
+                Object::Enrol { device: dev, until: None, name: None },
                 Object::CredAdd { cred: cred(CredKind::Passkey, passkey.clone()) },
             ] {
                 ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
@@ -5555,8 +5596,8 @@ mod tests {
             for o in [
                 Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone(), None) },
                 Object::Mesh { window: 3600, until: None },
-                Object::Enrol { device: x, until: None },
-                Object::Enrol { device: y, until: None },
+                Object::Enrol { device: x, until: None, name: None },
+                Object::Enrol { device: y, until: None, name: None },
                 Object::CredAdd { cred: cred(CredKind::Passkey, passkey.clone(), None) },
             ] {
                 ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
@@ -5634,14 +5675,14 @@ mod tests {
             for o in [
                 Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone()) },
                 Object::Mesh { window: 3600, until: None },
-                Object::Enrol { device: y, until: None },
+                Object::Enrol { device: y, until: None, name: None },
                 Object::CredAdd { cred: cred(CredKind::Passkey, passkey.clone()) },
             ] {
                 ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
             }
             // P enrols X with a touch alone; the phrase grants a shell on X;
             // X revokes that grant.
-            ps.insert_signed(&touch_only(Object::Enrol { device: x, until: None })).unwrap();
+            ps.insert_signed(&touch_only(Object::Enrol { device: x, until: None, name: None })).unwrap();
             let granted = sign_phrase(
                 &phrase,
                 Object::Grant(Grant {
@@ -5680,8 +5721,8 @@ mod tests {
         for o in [
             Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone(), None) },
             Object::Mesh { window: 3600, until: None },
-            Object::Enrol { device: srv, until: None },
-            Object::Enrol { device: mac, until: None },
+            Object::Enrol { device: srv, until: None, name: None },
+            Object::Enrol { device: mac, until: None, name: None },
             Object::Grant(Grant {
                 intro: None,
                 from: Grantee::All,
@@ -5751,7 +5792,7 @@ mod tests {
                 until: None,
             }),
         ];
-        objs.extend(devices.iter().map(|d| Object::Enrol { device: *d, until: None }));
+        objs.extend(devices.iter().map(|d| Object::Enrol { device: *d, until: None, name: None }));
         for o in objs {
             ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
         }
@@ -5783,7 +5824,7 @@ mod tests {
             cred: Credential { kind: CredKind::Device, key: okmac.clone(), label: "elsewhere".into(), held_on: Some(pop) },
         };
         ps.insert_signed(&sign_ed(&okmac_kp, redeclare)).unwrap();
-        ps.insert_signed(&sign_ed(&okmac_kp, Object::Enrol { device: x1, until: None })).unwrap();
+        ps.insert_signed(&sign_ed(&okmac_kp, Object::Enrol { device: x1, until: None, name: None })).unwrap();
         assert_eq!(engine_decides(&ps, &pop, &pop, &x1, AccessVerb::Shell), (true, Reason::Grant), "control: the Mac's key enrols x1");
         ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: mac })).unwrap();
         assert_ne!(
@@ -5986,10 +6027,10 @@ mod tests {
 
         // Enrol mac and srv, tag them, grant laptops -> shell on servers.
         pstore
-            .insert_signed(&sign_phrase(&phrase, Object::Enrol { device: mac_dev, until: None }))
+            .insert_signed(&sign_phrase(&phrase, Object::Enrol { device: mac_dev, until: None, name: None }))
             .unwrap();
         pstore
-            .insert_signed(&sign_phrase(&phrase, Object::Enrol { device: srv_dev, until: None }))
+            .insert_signed(&sign_phrase(&phrase, Object::Enrol { device: srv_dev, until: None, name: None }))
             .unwrap();
         pstore
             .insert_signed(&sign_ed(&mac_owner_kp, Object::Tag { device: mac_dev, group: "laptops".into() }))
@@ -6150,7 +6191,7 @@ mod tests {
 
         // Revoke resolves grant by hash (test on unfrozen peer and Folders verb so neither Never nor Freeze masks it).
         let (_u_kp, u_dev) = gen_ed25519();
-        pstore.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: u_dev, until: None })).unwrap();
+        pstore.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: u_dev, until: None, name: None })).unwrap();
         let u_grant = sign_phrase(
             &phrase,
             Object::Grant(Grant {
@@ -6275,8 +6316,8 @@ mod tests {
                 },
             },
         );
-        let enrol_a = sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None });
-        let enrol_b = sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None });
+        let enrol_a = sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None });
+        let enrol_b = sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None });
         let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
 
         let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
@@ -6916,7 +6957,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev, until: Some(2_000_000_000) }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev, until: Some(2_000_000_000), name: None }))
             .unwrap();
         // A device's own signed time is a claim, not a clock: it moves nothing.
         ps.append_history(&dev, 5000, other, "shell", "allowed", |m| kp.sign(m).as_ref().to_vec())
@@ -6962,9 +7003,9 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: srv_dev, until: Some(2_000_000_000) }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: srv_dev, until: Some(2_000_000_000), name: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: mac_dev, until: Some(2_000_000_000) }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: mac_dev, until: Some(2_000_000_000), name: None }))
             .unwrap();
         ps.insert_signed(&sign_phrase(
             &phrase,
@@ -7025,15 +7066,15 @@ mod tests {
         a.insert_signed(&genesis).unwrap();
         let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
         a.insert_signed(&mesh).unwrap();
-        a.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None })).unwrap();
-        a.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None })).unwrap();
+        a.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None })).unwrap();
+        a.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None })).unwrap();
 
         let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
         b.set_root(root).unwrap();
         b.insert_signed(&genesis).unwrap();
         b.insert_signed(&mesh).unwrap();
-        b.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None })).unwrap();
-        b.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None })).unwrap();
+        b.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None })).unwrap();
+        b.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None })).unwrap();
 
         // Gossip Fingerprint with matching store and NO history (HistoryAudit::Unchanged).
         let msg = make_fingerprint_msg(a.store(), Some(&a_dev), GossipPeerScope::OwnerEnrolled, 12_345);
@@ -7126,7 +7167,7 @@ mod tests {
             },
         ))
         .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }))
             .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: a_dev, group: "servers".into() }))
             .unwrap();
@@ -7222,7 +7263,7 @@ mod tests {
             },
         ))
         .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }))
             .unwrap();
         ps.insert_signed(&sign_phrase(
             &phrase,
@@ -7295,7 +7336,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
         for d in [srv, mac, ci1] {
-            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
         }
         ps.insert_signed(&sign_phrase(
             &phrase,
@@ -7304,7 +7345,7 @@ mod tests {
             },
         ))
         .unwrap();
-        ps.insert_signed(&sign_ed(&okmac_kp, Object::Enrol { device: x1, until: None })).unwrap();
+        ps.insert_signed(&sign_ed(&okmac_kp, Object::Enrol { device: x1, until: None, name: None })).unwrap();
         let cuts = |ps: &PersistentAccessStore| all_cut_devices(ps.store(), Some(&srv), ps.local_state(), 100);
         assert!(cuts(&ps).is_empty(), "nothing is cut before the freeze");
         ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: mac })).unwrap();
@@ -7325,8 +7366,8 @@ mod tests {
                 cred: Credential { kind: CredKind::Phrase, key: phrase.signing_key().public_key(), label: "p".into(), held_on: None },
             }),
             sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
-            sign_phrase(&phrase, Object::Enrol { device: rec, until: None }),
-            sign_phrase(&phrase, Object::Enrol { device: mac, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: mac, until: None, name: None }),
             sign_phrase(&phrase, Object::CredAdd {
                 cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac_pub), label: "mac".into(), held_on: Some(mac) },
             }),
@@ -7350,7 +7391,7 @@ mod tests {
         assert!(cuts(&ps).contains(&mac), "a freeze still cuts whatever pairs it holds");
 
         // the owner keeps x1 by re-signing its enrolment: it is a member again
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: x1, until: None })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: x1, until: None, name: None })).unwrap();
         assert!(!cuts(&ps).contains(&x1));
     }
 
@@ -7378,11 +7419,11 @@ mod tests {
                 cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
             }),
             sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
-            sign_phrase(&phrase, Object::Enrol { device: srv, until: None }),
-            sign_phrase(&phrase, Object::Enrol { device: laptop, until: None }),
-            sign_phrase(&phrase, Object::Enrol { device: rec, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: srv, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: laptop, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None, name: None }),
             // the guest's enrolment ends at 60; the clock below is 100
-            sign_phrase(&phrase, Object::Enrol { device: guest, until: Some(60) }),
+            sign_phrase(&phrase, Object::Enrol { device: guest, until: Some(60), name: None }),
             sign_phrase(&phrase, Object::AuthKey {
                 key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec!["ci".into()],
             }),
@@ -7435,7 +7476,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
         for d in [srv, laptop, mac, phone] {
-            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
         }
         ps.insert_signed(&sign_phrase(
             &phrase,
@@ -7511,7 +7552,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
         for d in [srv, laptop] {
-            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
         }
         let shell = Grant {
             intro: None,
@@ -7555,9 +7596,9 @@ mod tests {
             },
         ))
         .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: srv_dev, until: None })).unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: mac_dev, until: None })).unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: phone_dev, until: None })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: srv_dev, until: None, name: None })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: mac_dev, until: None, name: None })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: phone_dev, until: None, name: None })).unwrap();
         ps.insert_signed(&sign_phrase(
             &phrase,
             Object::CredAdd {
@@ -7630,7 +7671,7 @@ mod tests {
         )
         .unwrap();
         st.insert(
-            &sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }).encode(),
+            &sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }).encode(),
             &OwnerVerifier::tunlion(),
         )
         .unwrap();
@@ -7661,7 +7702,7 @@ mod tests {
 
         // Even once the store is at or above the global non-member cap, owner enrolments still pass.
         let owner_enrol =
-            vec![sign_phrase(&phrase, Object::Enrol { device: late_dev, until: None }).encode()];
+            vec![sign_phrase(&phrase, Object::Enrol { device: late_dev, until: None, name: None }).encode()];
         let enrol_filtered = filter_gossip_incoming_objects_with_caps(
             &st,
             GossipPeerScope::OwnerEnrolled,
@@ -7759,7 +7800,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }))
             .unwrap();
         ps.mark_setup_complete_and_activate(&a_dev).unwrap();
         let err = ps.set_root_cas(root).unwrap_err();
@@ -7811,9 +7852,9 @@ mod tests {
 
             ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
                 .unwrap();
-            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }))
                 .unwrap();
-            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None }))
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None }))
                 .unwrap();
             ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: b_dev }))
                 .unwrap();
@@ -7827,7 +7868,7 @@ mod tests {
         assert!(!cache.is_peer_cut(&a_dev));
 
         // Failing closure invalidates the cached handle instead of retaining uncommitted edits.
-        let mut stale_gen = sign_phrase(&phrase, Object::Enrol { device: [0x99u8; 32], until: None });
+        let mut stale_gen = sign_phrase(&phrase, Object::Enrol { device: [0x99u8; 32], until: None, name: None });
         stale_gen.sig[0] ^= 0xff;
         let _: anyhow::Result<()> = cache.with_store(&dir.0, |ps| {
             ps.local_state.history_full = true;
@@ -7883,7 +7924,7 @@ mod tests {
         )
         .unwrap();
         st.insert(
-            &sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }).encode(),
+            &sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }).encode(),
             &OwnerVerifier::tunlion(),
         )
         .unwrap();
@@ -7940,7 +7981,7 @@ mod tests {
             )
             .encode(),
             sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }).encode(),
-            sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }).encode(),
+            sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }).encode(),
             sign_phrase(
                 &phrase,
                 Object::AuthKey {
@@ -8019,7 +8060,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }))
             .unwrap();
         ps.insert_signed(&held_freeze).unwrap();
         ps.mark_setup_complete_and_activate(&a_dev).unwrap();
@@ -8118,7 +8159,7 @@ mod tests {
             .unwrap();
             ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
                 .unwrap();
-            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }))
                 .unwrap();
             ps.mark_setup_complete_and_activate(&a_dev).unwrap();
         }
@@ -8154,7 +8195,7 @@ mod tests {
             .unwrap();
             ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
                 .unwrap();
-            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }))
                 .unwrap();
             ps.update_local_settings(|ls| {
                 ls.never.insert("shell".into());
@@ -8208,7 +8249,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }))
             .unwrap();
         ps.mark_setup_complete_and_activate(&a_dev).unwrap();
         drop(ps);
@@ -8245,14 +8286,14 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None, name: None }))
             .unwrap();
 
         // Enrolling only another device cannot activate self.
         assert!(ps.mark_setup_complete_and_activate(&self_dev).is_err());
 
         // Even with self Enrol written, before marker/setup_complete repair refuses to activate.
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None, name: None }))
             .unwrap();
         drop(ps);
         let rep = repair_store(&dir.0, &self_dev, &OwnerVerifier::tunlion()).unwrap();
@@ -8577,7 +8618,7 @@ mod tests {
             )
             .encode(),
             sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }).encode(),
-            sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None }).encode(),
+            sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None, name: None }).encode(),
         ];
 
         // Missing self enrol leaves no files on disk.
@@ -8592,13 +8633,13 @@ mod tests {
         // is refused too: one already ended, or one for a device frozen in
         // the same bundle.
         let mut ended = partial.clone();
-        ended.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: Some(250) }).encode());
+        ended.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: Some(250), name: None }).encode());
         let err = activate_from_join_bundle(&dir.0, &self_dev, root, &ended, 300, &verifier)
             .err()
             .expect("an ended enrolment must not activate");
         assert!(err.to_string().contains("does not enrol this device"), "{err}");
         let mut frozen = partial.clone();
-        frozen.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None }).encode());
+        frozen.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None, name: None }).encode());
         frozen.push(sign_phrase(&phrase, Object::Freeze { device: self_dev }).encode());
         let err = activate_from_join_bundle(&dir.0, &self_dev, root, &frozen, 300, &verifier)
             .err()
@@ -8607,7 +8648,7 @@ mod tests {
         assert!(!PersistentAccessStore::has_files(&dir.0));
 
         let mut complete = partial;
-        complete.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None }).encode());
+        complete.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None, name: None }).encode());
         complete.push(sign_phrase(&phrase, Object::Freeze { device: other_dev }).encode());
 
         // Mismatched root fingerprint fails closed with no files written.
@@ -8666,7 +8707,7 @@ mod tests {
             ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
         }
         for d in devices {
-            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: *d, until: None })).unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: *d, until: None, name: None })).unwrap();
         }
         (ps, phrase)
     }
@@ -9343,9 +9384,9 @@ mod tests {
             ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
             for _ in 0..20 {
                 let (_, d) = gen_ed25519();
-                ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+                ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
             }
-            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None })).unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None })).unwrap();
         }
         let checks = Arc::new(AtomicUsize::new(0));
         let held = Arc::new(AtomicBool::new(false));

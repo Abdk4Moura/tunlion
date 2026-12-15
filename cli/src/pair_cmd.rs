@@ -694,12 +694,15 @@ fn seal_mesh_enrol_grant(
     dpub: [u8; 32],
     enrol_ttl: Option<u64>,
     already_confirmed: bool,
+    // The name the owner confirmed for the device: it goes into the signed Enrol.
+    name: Option<&str>,
 ) -> anyhow::Result<Value> {
     use base64::Engine as _;
     let config_dir = crate::settings::config_dir();
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
     let mut ps = crate::owner_proof::open_initialized_store(&config_dir, verifier.clone())?;
     let until = enrol_ttl.map(|ttl| filament_peerloop::access_store::now_utc_secs().saturating_add(ttl));
+    let enrol = crate::device_names::enrol_named(dpub, until, name.unwrap_or_default());
     let mut auth = crate::cli_def::OwnerAuthArgs::default();
     if matches!(
         filament_peerloop::owner_authority::owner_authority(&config_dir),
@@ -711,7 +714,7 @@ fn seal_mesh_enrol_grant(
         crate::owner_proof::sign_with_owner_auth_confirmed(
             &config_dir,
             &ps,
-            tunlion_objects::Object::Enrol { device: dpub, until },
+            enrol.clone(),
             &auth,
             true,
             true,
@@ -721,7 +724,7 @@ fn seal_mesh_enrol_grant(
         crate::owner_proof::sign_with_owner_auth(
             &config_dir,
             &ps,
-            tunlion_objects::Object::Enrol { device: dpub, until },
+            enrol.clone(),
             &auth,
             true,
             true,
@@ -1508,7 +1511,7 @@ async fn pair_with_purpose(
     // OWNER SIDE of "Is <device> one of your devices?": the question in flight
     // (off the event loop), and the offer it is about (peer sid, device key).
     let mut own_prompt: Option<tokio::task::JoinHandle<bool>> = None;
-    let mut pending_offer: Option<(String, [u8; 32])> = None;
+    let mut pending_offer: Option<(String, [u8; 32], Option<String>)> = None;
     // After a "yes": the device must say it stored the certificate before our
     // record says it is ours.
     let mut ack_deadline: Option<Instant> = None;
@@ -1677,14 +1680,14 @@ async fn pair_with_purpose(
         // The owner answered the question (owner side, see `enrol-offer`).
         if own_prompt.as_ref().is_some_and(|h| h.is_finished()) {
             let yes = own_prompt.take().expect("checked").await.unwrap_or(false);
-            if let Some((to, dpub)) = pending_offer.take() {
+            if let Some((to, dpub, enrol_name)) = pending_offer.take() {
                 let caps = default_device_ceiling();
                 match (yes, cer.k()) {
                     (true, Some(k)) if owner_authority_here() => {
                         let k_vec = k.to_vec();
                         let caps_c = caps.clone();
                         mesh_enrol_task = Some(tokio::task::spawn_blocking(move || {
-                            let res = seal_mesh_enrol_grant(&k_vec, dpub, enrol_ttl, true);
+                            let res = seal_mesh_enrol_grant(&k_vec, dpub, enrol_ttl, true, enrol_name.as_deref());
                             (to, dpub, caps_c, true, res)
                         }));
                     }
@@ -2703,8 +2706,9 @@ async fn pair_with_purpose(
                                 .k()
                                 .map(|k| k.to_vec())
                                 .expect("a confirmed ceremony holds its session key");
+                            let enrol_name = petname.clone().or_else(|| conn.link(&from).map(|l| l.name.clone()));
                             mesh_enrol_task = Some(tokio::task::spawn_blocking(move || {
-                                let res = seal_mesh_enrol_grant(&k_vec, dpub, enrol_ttl, false);
+                                let res = seal_mesh_enrol_grant(&k_vec, dpub, enrol_ttl, false, enrol_name.as_deref());
                                 (from, dpub, caps, wait_ack, res)
                             }));
                         }
@@ -2719,7 +2723,7 @@ async fn pair_with_purpose(
                                 .clone()
                                 .or_else(|| conn.link(&from).map(|l| l.name.clone()))
                                 .unwrap_or_else(|| "this device".to_string());
-                            pending_offer = Some((from.clone(), dpub));
+                            pending_offer = Some((from.clone(), dpub, Some(who.clone())));
                             own_prompt = Some(tokio::task::spawn_blocking(move || ask_is_own_device(&who)));
                         }
                         // Refused, or not ours to decide. ALWAYS answer an offer,

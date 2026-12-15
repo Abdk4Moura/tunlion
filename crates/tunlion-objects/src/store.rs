@@ -244,6 +244,7 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
         Object::Genesis { cred } | Object::CredAdd { cred } => vec![Ref::Credential(cred.key.clone())],
         Object::CredRm { key, keep } => std::iter::once(key).chain(keep).map(|k| Ref::Credential(k.clone())).collect(),
         Object::Enrol { device, .. }
+        | Object::Rename { device, .. }
         | Object::Remove { device }
         | Object::Freeze { device }
         | Object::Tag { device, .. }

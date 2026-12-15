@@ -237,16 +237,24 @@ fn taken_names() -> Vec<String> {
 /// [`key_member_labels`] over the name its link gives ([`name_by_link`]),
 /// all at once, so two of them saying one name are both labelled.
 pub(crate) fn member_labels_here(warm: Option<&Value>) -> std::collections::HashMap<DeviceKey, String> {
-    let mut devices = crate::device_names::enrolled_members_here();
+    let enrolled = crate::device_names::enrolled_members_here();
+    let mut devices = enrolled.clone();
     for m in crate::device_names::key_members_here() {
         if !devices.contains(&m.device) {
             devices.push(m.device);
         }
     }
-    // The name this device gave it, else the name its live link says.
-    let given = crate::device_names::petnames_here();
-    let said: Vec<(DeviceKey, Option<String>)> =
-        devices.iter().map(|d| (*d, given.get(d).cloned().or_else(|| name_by_link(warm, d)))).collect();
+    // The name the owner signed for it. Only a member through a join key, which
+    // no owner object names, goes by the name its live link says; an enrolled
+    // device never does.
+    let given = crate::device_names::given_names_here();
+    let said: Vec<(DeviceKey, Option<String>)> = devices
+        .iter()
+        .map(|d| {
+            let name = given.get(d).cloned().or_else(|| if enrolled.contains(d) { None } else { name_by_link(warm, d) });
+            (*d, name)
+        })
+        .collect();
     devices.into_iter().zip(key_member_labels(&said, &taken_names())).collect()
 }
 

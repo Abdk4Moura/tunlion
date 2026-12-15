@@ -311,7 +311,7 @@ pub(crate) fn build_batch_plan(
 /// description, cleaned. Pure but for the local time zone.
 pub(crate) fn touch_reason(obj: &Object) -> String {
     let name = match obj {
-        Object::Enrol { device, until: None } => crate::access_target::petname_of(device),
+        Object::Enrol { device, until: None, name } => name.clone().or_else(|| crate::access_target::petname_of(device)),
         _ => None,
     };
     touch_reason_named(obj, name.as_deref())
@@ -325,7 +325,7 @@ fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
         }
         // A join ask's approval: the prompt names the device in words, as
         // the card did (one title for every surface).
-        Object::Enrol { device, until: None } => crate::join_mine_cmd::title_from(device, name),
+        Object::Enrol { device, until: None, .. } => crate::join_mine_cmd::title_from(device, name),
         other => describe_object(other),
     }
 }
@@ -397,7 +397,11 @@ fn describe_object_raw(obj: &Object) -> String {
         ),
         // The full key: the person confirming compares it with the joining
         // device's own screen.
-        Object::Enrol { device, until } => format!("enrol {} ({})", device_id(device), fmt_until(*until)),
+        Object::Enrol { device, until, name } => match name {
+            Some(n) => format!("enrol {} as {n} ({})", device_id(device), fmt_until(*until)),
+            None => format!("enrol {} ({})", device_id(device), fmt_until(*until)),
+        },
+        Object::Rename { device, name, .. } => format!("rename {} to {name}", device_id(device)),
         Object::Remove { device } => format!("remove device {} (permanent)", device_id(device)),
         Object::Freeze { device } => format!("freeze {} (its sessions close everywhere)", device_id(device)),
         Object::Unfreeze { freeze } => format!("unfreeze {}", short_hash(freeze)),
@@ -2590,9 +2594,11 @@ fn queue_enrol_entries(
     let mut sorted: Vec<&([u8; 32], String)> = devices.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut added = Vec::new();
+    let mut taken: std::collections::BTreeMap<[u8; 32], String> =
+        crate::device_names::given_names_here().into_iter().collect();
     for (dev, name) in sorted {
         let mut entry = build_pending_entry(
-            &Object::Enrol { device: *dev, until: None },
+            &crate::device_names::enrol_named_among(&mut taken, *dev, None, name),
             queued_by,
             queued_by_name.clone(),
         )?;
@@ -2650,7 +2656,7 @@ pub(crate) fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
     }
     crate::device_names::key_named(
         &crate::device_names::known_devices(),
-        &crate::device_names::petnames_here(),
+        &crate::device_names::given_names_here(),
         trimmed,
     )
 }
@@ -3121,7 +3127,7 @@ pub(crate) async fn setup_cmd(
         &mut ps,
         &genesis_pk,
         sign_phrase_fn,
-        Object::Enrol { device: self_dev, until: None },
+        crate::device_names::enrol_named_among(&mut Default::default(), self_dev, None, &crate::display_name()),
         &mut inserted_count,
     )?;
 
@@ -4370,23 +4376,19 @@ pub(crate) async fn owner_cmd(
                     bail!("enrolment cancelled");
                 }
 
-                let sign_obj = if to_sign.len() == 1 {
-                    Object::Enrol {
-                        device: to_sign[0].device_pub,
-                        until: None,
-                    }
+                // The name the owner confirmed on this screen goes into the signed
+                // Enrol: every device then shows the device by it.
+                let mut taken: std::collections::BTreeMap<[u8; 32], String> =
+                    crate::device_names::given_names_here().into_iter().collect();
+                let mut enrols: Vec<Object> = to_sign
+                    .iter()
+                    .map(|j| crate::device_names::enrol_named_among(&mut taken, j.device_pub, None, &j.name))
+                    .collect();
+                let sign_obj = if enrols.len() == 1 {
+                    enrols.remove(0)
                 } else {
                     Object::Batch {
-                        items: to_sign
-                            .iter()
-                            .map(|j| BatchItem {
-                                queued_by: self_dev,
-                                object: Object::Enrol {
-                                    device: j.device_pub,
-                                    until: None,
-                                },
-                            })
-                            .collect(),
+                        items: enrols.into_iter().map(|object| BatchItem { queued_by: self_dev, object }).collect(),
                     }
                 };
 
@@ -4522,20 +4524,6 @@ pub(crate) async fn owner_cmd(
                     }
                     last_send = Instant::now();
                 }
-            }
-            // The name the owner confirmed for each device they enrolled is theirs
-            // to keep: stored with this device's own state, so it resolves for
-            // every verb and survives the device being offline.
-            let confirmed: Vec<([u8; 32], String)> = to_deliver
-                .iter()
-                .filter_map(|j| Some((j.device_pub, crate::device_names::user_label(&j.name)?)))
-                .collect();
-            if !confirmed.is_empty() {
-                ps.update_local_settings(|local| {
-                    for (device, name) in &confirmed {
-                        local.name_device(device, name);
-                    }
-                })?;
             }
             let delivered: Vec<&VerifiedJoiner> = to_deliver
                 .iter()
@@ -5072,7 +5060,7 @@ pub(crate) fn enrol_covered(queued: Option<u64>, in_store: &[Option<u64>], enrol
 pub(crate) fn enrol_limits(store: &Store, dev: &DeviceKey) -> Vec<Option<u64>> {
     fn walk(o: &Object, dev: &DeviceKey, out: &mut Vec<Option<u64>>) {
         match o {
-            Object::Enrol { device, until } if device == dev => out.push(*until),
+            Object::Enrol { device, until, .. } if device == dev => out.push(*until),
             Object::Batch { items } => items.iter().for_each(|i| walk(&i.object, dev, out)),
             _ => {}
         }
@@ -5098,7 +5086,7 @@ fn prune_applied_enrols(config_dir: &Path) -> Result<Vec<DeviceKey>> {
     let kept: Vec<PendingEntry> = entries
         .iter()
         .filter(|e| match decode_pending_entry(e).map(|i| i.object) {
-            Ok(Object::Enrol { device, until }) => {
+            Ok(Object::Enrol { device, until, .. }) => {
                 let enrolled = is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), &device, now);
                 let applied = enrol_covered(until, &enrol_limits(ps.store(), &device), enrolled);
                 if applied {
@@ -5545,7 +5533,7 @@ mod tests {
         let dir = TempDir::new("phone-vet-revoke");
         let (mut ps, phrase, dev) = phrase_store(&dir);
         let (_pk, phone) = gen_ed();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: phone, until: None })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: phone, until: None, name: None })).unwrap();
         let (kp, comp) = gen_p256();
         let key = PublicKey { alg: Alg::P256, key: comp.to_vec() };
         let p256_sign = |obj: &Object, flags: u8, count: u32| {
@@ -5582,7 +5570,7 @@ mod tests {
     #[test]
     fn a_pending_item_has_a_sentence_without_the_whole_key() {
         let dev: DeviceKey = [3; 32];
-        let obj = Object::Enrol { device: dev, until: None };
+        let obj = Object::Enrol { device: dev, until: None, name: None };
         let e = build_pending_entry(&obj, [7; 32], Some("dovm".into())).unwrap();
         let item = decode_pending_entry(&e).unwrap();
         let names = crate::pending_view::Names::for_objects([&obj], |_| Some("pixel".to_string()));
@@ -5603,7 +5591,7 @@ mod tests {
         let key = Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec!["ci".into()], uses: None, expires: 1_800_000_000, ephemeral: false };
         let r = touch_reason(&key);
         assert!(r.starts_with("make a join key for ci: any number of devices, until "), "{r}");
-        let enrol = Object::Enrol { device: [3; 32], until: None };
+        let enrol = Object::Enrol { device: [3; 32], until: None, name: None };
         // An enrolment's prompt names the device in words, never key digits.
         assert_eq!(touch_reason_named(&enrol, None), "Make the new device one of your devices");
         assert_eq!(touch_reason_named(&enrol, Some("jane-laptop")), "Make \"jane-laptop\" one of your devices");
@@ -5644,7 +5632,7 @@ mod tests {
             },
         ))
         .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None, name: None }))
             .unwrap();
         ps.insert_signed(&sign_phrase(
             &phrase,
@@ -5875,7 +5863,7 @@ mod tests {
 
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None, name: None }))
             .unwrap();
         ps.mark_setup_complete_and_activate(&dev_key).unwrap();
         assert!(PersistentAccessStore::exists(&dir.0));
@@ -5907,9 +5895,9 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None, name: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: peer_ok, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: peer_ok, until: None, name: None }))
             .unwrap();
 
         let bindings = vec![
@@ -5976,7 +5964,7 @@ mod tests {
         );
         let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, 100);
         let (_other_kp, other_dev) = gen_ed();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None, name: None }))
             .unwrap();
         let bridged2 = bridge_store(
             ps.store(),
@@ -6013,7 +6001,7 @@ mod tests {
         ps.insert_signed(&sign_phrase(&phrase, genesis)).unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
         for d in [self_dev, alice, bob] {
-            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
         }
         ps.record_heard(100).unwrap();
         ps.mark_setup_complete_and_activate(&self_dev).unwrap();
@@ -6074,7 +6062,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
             .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None }))
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None, name: None }))
             .unwrap();
         ps.mark_setup_complete_and_activate(&dev_key).unwrap();
         drop(ps);
@@ -6437,7 +6425,7 @@ mod tests {
             (build, Some(now + 29 * 86_400), now - 3 * 3600),
             (pixel, Some(now + 30 * 86_400), now - 2 * 3600),
         ] {
-            let mut e = build_pending_entry(&Object::Enrol { device: dev, until }, dovm, Some("dovm".into())).unwrap();
+            let mut e = build_pending_entry(&Object::Enrol { device: dev, until, name: None }, dovm, Some("dovm".into())).unwrap();
             e.queued_at = Some(at);
             entries.push(e);
         }
@@ -6486,7 +6474,7 @@ mod tests {
 
     #[test]
     fn the_no_key_line_shows_only_when_a_key_is_elsewhere() {
-        let enrol = Object::Enrol { device: [1; 32], until: None };
+        let enrol = Object::Enrol { device: [1; 32], until: None, name: None };
         let mac = vec!["macs-macbook-pro".to_string()];
         assert!(no_key_line_shown(&enrol, true, false, &mac));
         assert!(!no_key_line_shown(&enrol, true, false, &[]), "phrase only: the prompt keeps its clean first row");
@@ -6550,10 +6538,10 @@ mod tests {
         let dir = TempDir::new("enrol-limits");
         let (mut ps, phrase, me) = phrase_store(&dir);
         let dev = [0x44; 32];
-        let one = sign_phrase(&phrase, Object::Enrol { device: dev, until: Some(9_999_999_999) });
+        let one = sign_phrase(&phrase, Object::Enrol { device: dev, until: Some(9_999_999_999), name: None });
         ps.insert_signed(&one).unwrap();
         let batch = batch::batch(&[
-            BatchItem { queued_by: me, object: Object::Enrol { device: dev, until: None } },
+            BatchItem { queued_by: me, object: Object::Enrol { device: dev, until: None, name: None } },
             BatchItem { queued_by: me, object: Object::Freeze { device: [0x55; 32] } },
         ])
         .unwrap();
@@ -6567,8 +6555,8 @@ mod tests {
     #[test]
     fn pending_review_shows_full_enrol_keys_and_entry_age() {
         let dev = [0x5a; 32];
-        assert!(describe_object(&Object::Enrol { device: dev, until: None }).contains(&device_id(&dev)));
-        let mut e = build_pending_entry(&Object::Enrol { device: dev, until: None }, dev, None).unwrap();
+        assert!(describe_object(&Object::Enrol { device: dev, until: None, name: None }).contains(&device_id(&dev)));
+        let mut e = build_pending_entry(&Object::Enrol { device: dev, until: None, name: None }, dev, None).unwrap();
         e.note = Some("join code; the device calls itself ci".into());
         e.queued_at = Some(1_000);
         assert_eq!(
@@ -6682,7 +6670,7 @@ mod tests {
             },
         ))
         .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None, name: None })).unwrap();
         (ps, phrase, dev_key)
     }
 
@@ -7215,7 +7203,7 @@ mod tests {
         let dir = TempDir::new("adddev-flag");
         let (mut ps, phrase, dev) = phrase_store(&dir);
         let auth = OwnerAuthArgs { owner_device: true, ..OwnerAuthArgs::default() };
-        let obj = || Object::Enrol { device: [9; 32], until: None };
+        let obj = || Object::Enrol { device: [9; 32], until: None, name: None };
         let sign = |ps: &PersistentAccessStore, self_dev: Option<&DeviceKey>| {
             sign_with_owner_auth_for(&dir.0, ps, self_dev, obj(), &auth, true, true, &OwnerVerifier::tunlion(), false)
         };
@@ -7273,7 +7261,7 @@ mod tests {
     fn a_touchid_assertion_verifies_like_a_passkey_and_never_on_trust() {
         use tunlion_objects::Verifier as _;
         let (kp, public) = gen_p256();
-        let obj = Object::Enrol { device: [7u8; 32], until: None };
+        let obj = Object::Enrol { device: [7u8; 32], until: None, name: None };
         let verifier = OwnerVerifier::tunlion();
         let mut sign = touchid_signer(&kp);
         let signed = crate::touchid::signed_object_with(&public, obj.clone(), &verifier, &mut sign).unwrap();
@@ -7363,7 +7351,7 @@ mod tests {
             &dir.0,
             &ps,
             Some(&dev),
-            Object::Enrol { device: [8u8; 32], until: None },
+            Object::Enrol { device: [8u8; 32], until: None, name: None },
             &OwnerAuthArgs::default(),
             true,
             true,
@@ -7415,7 +7403,7 @@ mod tests {
         let dir = TempDir::new("touchid-arm");
         let (kp, public) = gen_p256();
         let verifier = OwnerVerifier::tunlion();
-        let obj = Object::Enrol { device: [9u8; 32], until: None };
+        let obj = Object::Enrol { device: [9u8; 32], until: None, name: None };
 
         let mut asked = false;
         let mut sign = touchid_signer(&kp);
@@ -7524,7 +7512,7 @@ mod tests {
         assert!(!objects_allow_touchid(&[unfreeze]));
         assert!(objects_allow_touchid(&[Object::Freeze { device: [2u8; 32] }]));
         // No person at the prompt, or --yes: nothing is offered either.
-        let other = BatchItem { queued_by, object: Object::Enrol { device: [8u8; 32], until: None } };
+        let other = BatchItem { queued_by, object: Object::Enrol { device: [8u8; 32], until: None, name: None } };
         assert!(!pending_confirm_allows_touchid(&[other.clone()], &creds, false, false));
         assert!(!pending_confirm_allows_touchid(&[other], &creds, true, true));
     }
@@ -7636,7 +7624,7 @@ mod tests {
         let declaration = crate::touchid::signed_object_with(&public, cred, &OwnerVerifier::tunlion(), &mut sign).unwrap();
         ps.insert_signed(&declaration).unwrap();
         let batch = Object::Batch {
-            items: vec![BatchItem { queued_by: dev, object: Object::Enrol { device: [11u8; 32], until: None } }],
+            items: vec![BatchItem { queued_by: dev, object: Object::Enrol { device: [11u8; 32], until: None, name: None } }],
         };
         let batch_signed = crate::touchid::signed_object_with(&public, batch.clone(), &OwnerVerifier::tunlion(), &mut sign).unwrap();
         ps.insert_signed(&batch_signed).unwrap();

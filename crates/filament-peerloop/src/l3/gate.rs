@@ -496,7 +496,7 @@ mod tests {
             };
             m.owner(OObject::Genesis { cred });
             m.owner(OObject::Mesh { window: 3600, until: None });
-            m.owner(OObject::Enrol { device: me, until: None });
+            m.owner(OObject::Enrol { device: me, until: None, name: None });
             m
         }
         fn owner(&mut self, obj: OObject) {
@@ -570,7 +570,7 @@ mod tests {
     fn an_enrolled_device_reaches_listeners_unless_this_device_is_explicit_only() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         assert!(m.gate(Some(false), mem).inbound("pid1", &syn(22)));
         assert!(!m.gate(Some(true), mem).inbound("pid1", &syn(22)), "explicit-only takes the LAN rule away");
         let (_, stranger) = gen_kp();
@@ -584,7 +584,7 @@ mod tests {
     fn lockdown_refuses_the_overlay_at_the_next_packet() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         m.route("10.0.0.0", 8);
         let g = m.gate(Some(false), mem);
         let routed = build::tcp(a(PEER4), 40000, a("10.1.2.3"), 443);
@@ -604,7 +604,7 @@ mod tests {
     fn lockdown_ends_an_established_inbound_flow_but_not_ours() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         let g = m.gate(Some(false), mem);
         // The peer connects to our port 22, and we answer: established.
         assert!(g.inbound("pid1", &syn(22)));
@@ -677,7 +677,7 @@ mod tests {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
         let (_, out) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
         m.route("10.66.0.0", 24);
         let to = |d: &str| build::tcp(a(PEER4), 40000, a(d), 80);
@@ -697,7 +697,7 @@ mod tests {
     fn spoofed_sources_drop_and_our_own_flows_return() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
-        m.owner(OObject::Enrol { device: mem, until: None });
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
         let g = m.gate(Some(true), mem);
         assert!(!g.inbound("pid1", &build::tcp(a("8.8.8.8"), 443, a(ME4), 50000)));
         g.outbound("pid1", &build::tcp(a(ME4), 50000, a("8.8.8.8"), 443));
@@ -780,8 +780,8 @@ mod tests {
             )
             .unwrap();
         store.insert(&sign_p(&phrase, Object::Mesh { window: 3600, until: None }), &v).unwrap();
-        store.insert(&sign_p(&phrase, Object::Enrol { device: me_dev, until: None }), &v).unwrap();
-        store.insert(&sign_p(&phrase, Object::Enrol { device: mem_dev, until: None }), &v).unwrap();
+        store.insert(&sign_p(&phrase, Object::Enrol { device: me_dev, until: None, name: None }), &v).unwrap();
+        store.insert(&sign_p(&phrase, Object::Enrol { device: mem_dev, until: None, name: None }), &v).unwrap();
 
         // Publish 8096 and grant connect to ci group and outsider.
         store

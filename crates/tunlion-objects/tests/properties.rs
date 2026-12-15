@@ -81,8 +81,8 @@ fn signers_by_kind() {
     let (mut st, phrase, okmac) = owner_store();
     let (stranger, device) = (Key::new(20), Key::new(11));
     // owner proof needs a held credential
-    assert_eq!(st.insert(&stranger.raw(Object::Enrol { device: [5; 32], until: None }), &Ed25519), Err(Refusal::UnknownSigner));
-    assert!(st.insert(&okmac.raw(Object::Enrol { device: [5; 32], until: None }), &Ed25519).is_ok());
+    assert_eq!(st.insert(&stranger.raw(Object::Enrol { device: [5; 32], until: None, name: None }), &Ed25519), Err(Refusal::UnknownSigner));
+    assert!(st.insert(&okmac.raw(Object::Enrol { device: [5; 32], until: None, name: None }), &Ed25519).is_ok());
     // a rank-1 key adds rank 1, never rank 2, and removes nothing
     let r1 = Object::CredAdd { cred: cred(CredKind::Device, Key::new(4).pk(), Some([6; 32])) };
     assert!(st.insert(&okmac.raw(r1), &Ed25519).is_ok());

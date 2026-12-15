@@ -883,8 +883,9 @@ fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
         for o in [
             Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None } },
             Object::Mesh { window: 86_400, until: None },
-            Object::Enrol { device: me, until: None },
-            Object::Enrol { device: sibling, until: None },
+            Object::Enrol { device: me, until: None, name: None },
+            // The owner named it when approving it: the name is in the signed Enrol.
+            Object::Enrol { device: sibling, until: None, name: Some("dovm".into()) },
         ] {
             ps.insert_signed(&sign(o)).unwrap();
         }
@@ -894,15 +895,9 @@ fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
     let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&sibling, None).key_name;
     let by_key = require_known_device(&key_name);
     assert!(by_key.is_ok(), "an enrolled device by its key name: {by_key:?}");
-    // The name the owner confirmed when enrolling it resolves with no link at
-    // all (the device is offline), for a verb and for a signing command.
-    {
-        let mut ps = PersistentAccessStore::open(&dir).unwrap();
-        ps.update_local_settings(|l| {
-            l.name_device(&sibling, "dovm");
-        })
-        .unwrap();
-    }
+    // The name in the owner's signed Enrol resolves with no link at all (the
+    // device is offline, and this device is not the owner's signing device),
+    // for a verb and for a signing command.
     use crate::cli_def::Cmd;
     let exec = |peer: &str| Cmd::Exec { peer: Some(peer.into()), shell: false, tty: false, cwd: None, env: vec![], request: false, for_: None, argv: vec!["true".into()] };
     match crate::device_names::canonicalize_cmd(exec("dovm")).unwrap() {
@@ -920,6 +915,19 @@ fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
         assert_eq!(got.as_deref().ok(), Some(&[tunlion_objects::Grantee::Device(sibling)][..]), "expose --peer {name}: {got:?}");
     }
     assert!(crate::owner_proof::expose_grantees(Some(&["zzz-not-a-device".to_string()]), &[]).is_err());
+    // A rename is a new owner-signed object: the new name holds everywhere, the
+    // old one is gone, and it still needs no link.
+    {
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.insert_signed(&sign(Object::Rename { device: sibling, name: "server".into(), at: 100 })).unwrap();
+    }
+    assert_eq!(crate::access_target::label(&sibling), "server");
+    assert_eq!(
+        crate::owner_proof::expose_grantees(Some(&["server".to_string()]), &[]).ok().as_deref(),
+        Some(&[tunlion_objects::Grantee::Device(sibling)][..]),
+        "--peer takes the renamed name"
+    );
+    assert!(crate::owner_proof::expose_grantees(Some(&["dovm".to_string()]), &[]).is_err(), "the old name no longer names a device");
     let unknown = require_known_device("zzz-not-a-device").unwrap_err().to_string();
     assert!(!unknown.contains("not paired any devices yet"), "an enrolled device is a device: {unknown}");
     assert!(unknown.contains(&key_name), "the known list names the enrolled device: {unknown}");

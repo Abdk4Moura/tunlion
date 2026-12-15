@@ -690,7 +690,7 @@ mod tests {
             }))
             .unwrap();
             ps.insert_signed(&sign(Object::Mesh { window: 86_400, until: None })).unwrap();
-            ps.insert_signed(&sign(Object::Enrol { device: me, until: None })).unwrap();
+            ps.insert_signed(&sign(Object::Enrol { device: me, until: None, name: None })).unwrap();
             ps.insert_signed(&sign(Object::AuthKey {
                 key_id: token.key_id,
                 public: token.public_key().unwrap(),

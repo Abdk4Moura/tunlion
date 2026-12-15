@@ -108,12 +108,12 @@ fn build_dovm_fixture(
         |m| phrase_signer.sign(m).to_vec(),
     );
     let enrol_dovm = Signed::sign(
-        Object::Enrol { device: dovm_dev, until: None },
+        Object::Enrol { device: dovm_dev, until: None, name: None },
         phrase_pk.clone(),
         |m| phrase_signer.sign(m).to_vec(),
     );
     let enrol_mac = Signed::sign(
-        Object::Enrol { device: mac_dev, until: None },
+        Object::Enrol { device: mac_dev, until: None, name: None },
         phrase_pk.clone(),
         |m| phrase_signer.sign(m).to_vec(),
     );

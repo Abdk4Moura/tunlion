@@ -1323,9 +1323,9 @@ pub(crate) mod test_store {
             };
             m.owner(Object::Genesis { cred });
             m.owner(Object::Mesh { window: 24 * 3600, until: None });
-            m.owner(Object::Enrol { device: me, until: None });
+            m.owner(Object::Enrol { device: me, until: None, name: None });
             for d in members {
-                m.owner(Object::Enrol { device: *d, until: None });
+                m.owner(Object::Enrol { device: *d, until: None, name: None });
             }
             PersistentAccessStore::open(&m.dir)
                 .unwrap()
@@ -1452,8 +1452,8 @@ mod tests {
             };
             m.owner(Object::Genesis { cred });
             m.owner(Object::Mesh { window: 24 * 3600, until: None });
-            m.owner(Object::Enrol { device: m.me, until: None });
-            m.owner(Object::Enrol { device: m.peer, until: None });
+            m.owner(Object::Enrol { device: m.me, until: None, name: None });
+            m.owner(Object::Enrol { device: m.peer, until: None, name: None });
             m
         }
         fn owner(&mut self, o: Object) {

@@ -5,7 +5,7 @@
 //! person at the joining device chooses "one of my devices", the device joins
 //! as a temporary member first, as always, then signs one
 //! [`Object::OwnerAsk`] with its own device key carrying exactly
-//! `Enrol { device: itself, until: None }`. That is the whole request: no
+//! `Enrol { device: itself, until: None, name: None }`. That is the whole request: no
 //! display text, no new object kind. The owner answers on one of their own
 //! devices with the usual owner proof (Touch ID, the phone's chip key, the
 //! recovery phrase): the approval IS the owner-signed `Enrol`, published like
@@ -50,7 +50,7 @@ pub const SKEW: u64 = tunlion_access::requests::SKEW as u64;
 /// None }` and whose signer is that device's own key.
 pub fn subject(s: &Signed) -> Option<DeviceKey> {
     let Object::OwnerAsk { ask: AskPayload::Object(o), .. } = &s.object else { return None };
-    let Object::Enrol { device, until: None } = o.as_ref() else { return None };
+    let Object::Enrol { device, until: None, .. } = o.as_ref() else { return None };
     (s.signer.device_key().as_ref() == Some(device)).then_some(*device)
 }
 
@@ -224,7 +224,7 @@ pub fn approval(store: &Store, engine: &Engine, ask: &Hash, now: u64) -> Result<
     if made_at(s) > now.saturating_add(SKEW) {
         bail!("that request is dated ahead of this device's clock; nothing was signed");
     }
-    Ok((dev, Object::Enrol { device: dev, until: None }))
+    Ok((dev, Object::Enrol { device: dev, until: None, name: None }))
 }
 
 /// Whether `picked` is the number the joining device shows for `ask`: the
@@ -258,7 +258,7 @@ pub fn sign_ask(me: DeviceKey, now: u64, sign: &dyn Fn(&[u8]) -> Vec<u8>) -> Res
     let mut nonce = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
         .map_err(|_| anyhow!("no randomness for the request"))?;
-    let ask = AskPayload::Object(Box::new(Object::Enrol { device: me, until: None }));
+    let ask = AskPayload::Object(Box::new(Object::Enrol { device: me, until: None, name: None }));
     let signed = Signed::sign(Object::OwnerAsk { at: now, nonce, ask }, PublicKey::ed25519(me), sign);
     if signed.sig.is_empty() {
         bail!("this device's key did not sign");

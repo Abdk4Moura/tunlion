@@ -2359,7 +2359,7 @@ process.stdout.write('ok\n');
             },
         })).unwrap();
         ps.insert_signed(&by_phrase(tunlion_objects::Object::Mesh { window: 3600, until: None })).unwrap();
-        ps.insert_signed(&by_phrase(tunlion_objects::Object::Enrol { device: mac_pub, until: None })).unwrap();
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::Enrol { device: mac_pub, until: None, name: None })).unwrap();
         ps.insert_signed(&by_phrase(tunlion_objects::Object::CredAdd {
             cred: tunlion_objects::Credential {
                 kind: tunlion_objects::CredKind::Device,
@@ -2467,7 +2467,7 @@ process.stdout.write('ok\n');
             },
         })).unwrap();
         ps.insert_signed(&by_phrase(tunlion_objects::Object::Mesh { window: 3600, until: None })).unwrap();
-        ps.insert_signed(&by_phrase(tunlion_objects::Object::Enrol { device: mac_pub, until: None })).unwrap();
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::Enrol { device: mac_pub, until: None, name: None })).unwrap();
         ps.insert_signed(&by_phrase(tunlion_objects::Object::CredAdd {
             cred: tunlion_objects::Credential {
                 kind: tunlion_objects::CredKind::Device,

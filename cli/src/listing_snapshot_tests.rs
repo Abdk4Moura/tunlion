@@ -29,7 +29,7 @@ fn fixture(dir: &std::path::Path) {
     for o in [
         Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: ppk.clone(), label: "p".into(), held_on: None } },
         Object::Mesh { window: 86_400, until: None },
-        Object::Enrol { device: me, until: None },
+        Object::Enrol { device: me, until: None, name: None },
     ] {
         ps.insert_signed(&by_phrase(o)).unwrap();
     }

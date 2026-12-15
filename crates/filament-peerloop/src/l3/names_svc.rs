@@ -1162,7 +1162,7 @@ mod tests {
         .unwrap();
         ps.insert_signed(&sign(Object::Mesh { window: 86_400, until: None })).unwrap();
         for d in [me, mem, gone] {
-            ps.insert_signed(&sign(Object::Enrol { device: d, until: None })).unwrap();
+            ps.insert_signed(&sign(Object::Enrol { device: d, until: None, name: None })).unwrap();
         }
         ps.insert_signed(&sign(Object::Remove { device: gone })).unwrap();
         ps.record_heard(now).unwrap();

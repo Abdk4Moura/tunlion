@@ -2952,7 +2952,7 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
     wider.push((g.hash(), g));
     assert!(join_objects_ok(&wider, &wider, local, peer, &["files"]).is_err(), "a grant beyond the allowed verbs");
     let mut foreign = ok.clone();
-    let e = sign(Object::Enrol { device: peer, until: Some(10) }, local);
+    let e = sign(Object::Enrol { device: peer, until: Some(10), name: None }, local);
     foreign.push((e.hash(), e));
     assert!(join_objects_ok(&foreign, &foreign, local, peer, &["files"]).is_err(), "an enrol");
     // A revoke is only of this device's own earlier grant to the other side.

@@ -99,7 +99,7 @@ fn status_and_id_against_mac_dovm_and_fresh_pixel_fixtures() {
         |m| phrase_signer.sign(m).as_ref().to_vec(),
     );
     let enrol_dovm = Signed::sign(
-        Object::Enrol { device: dovm_dev, until: None },
+        Object::Enrol { device: dovm_dev, until: None, name: None },
         phrase_pk.clone(),
         |m| phrase_signer.sign(m).as_ref().to_vec(),
     );

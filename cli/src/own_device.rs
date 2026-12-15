@@ -100,7 +100,7 @@ pub(crate) fn backfill_runs(json: bool, yes: bool, interactive: bool) -> bool {
 
 /// The Enrol for `c`: until its access ends, or with no end. Pure.
 pub(crate) fn enrol_for(c: &Candidate) -> Object {
-    Object::Enrol { device: c.key, until: c.access_end }
+    crate::device_names::enrol_named_among(&mut Default::default(), c.key, c.access_end, &c.name)
 }
 
 /// Whether `c` is the owner's own device, as far as the offer may trust:
@@ -488,8 +488,8 @@ mod tests {
         let cands = vec![Candidate { access_end: Some(500), ..cand(1) }, Candidate { access_end: Some(50), ..cand(2) }, cand(3)];
         let got = to_offer(&cands, &me, &BTreeSet::new(), 100);
         assert_eq!(names(got.clone()), ["d1", "d3"], "the device whose access ended at 50 is not offered");
-        assert_eq!(enrol_for(got[0]), Object::Enrol { device: [1; 32], until: Some(500) });
-        assert_eq!(enrol_for(got[1]), Object::Enrol { device: [3; 32], until: None });
+        assert_eq!(enrol_for(got[0]), Object::Enrol { device: [1; 32], until: Some(500), name: Some("d1".into()) });
+        assert_eq!(enrol_for(got[1]), Object::Enrol { device: [3; 32], until: None, name: Some("d3".into()) });
     }
 
     #[test]
