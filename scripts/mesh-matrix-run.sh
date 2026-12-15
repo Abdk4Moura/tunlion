@@ -6,7 +6,7 @@ set -uo pipefail
 mode="$1"; service="$2"; shard="${3:-1}"
 mkdir -p mesh-out
 args=(--mesh netns --service "$service" --tunlion "$PWD/bin/tunlion" --backend-py "$MESH_PY" --backend-dir "$PWD/backend")
-run() { sudo -E env "PATH=$PATH" RULEBOOK_UID="$(id -u)" python3 -m "$@"; }
+run() { sudo env "PATH=$PATH" RULEBOOK_UID="$(id -u)" RULEBOOK_DIAG="$PWD/mesh-out/diag" python3 -m "$@"; }
 case "$mode" in
   journeys) run proofs.rulebook.run --journey all "${args[@]}" --out "mesh-out/journeys-$service.json"; rc=$? ;;
   fuzz) run proofs.rulebook.fuzz "${args[@]}" --seqs "${SEQS_PER_SHARD:-20}" --len "${RULEBOOK_LEN:-8}" \

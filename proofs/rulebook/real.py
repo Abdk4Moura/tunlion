@@ -44,6 +44,10 @@ class Dev:
         self.key = None
         self.current_name = label
         self.phrase = None
+        self.addr = None
+
+    def addr_known(self):
+        return bool(self.addr)
 
 
 class LocalMesh:

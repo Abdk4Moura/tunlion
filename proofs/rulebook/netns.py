@@ -64,7 +64,34 @@ class NetnsMesh(LocalMesh):
             self.stop()
             raise
 
+    def diagnose(self):
+        """What each device sees, written under $RULEBOOK_DIAG (a CI artifact)."""
+        out = os.environ.get("RULEBOOK_DIAG")
+        if not out or not self.root:
+            return
+        import time
+        base = os.path.join(out, f"{self.service}-{int(time.time())}-{os.getpid()}")
+        os.makedirs(base, exist_ok=True)
+        for l, d in self.devs.items():
+            cmds = [["ip", "-6", "addr"], ["ip", "-6", "route"], ["ip", "-4", "route"], ["ss", "-ltnp"]]
+            with open(os.path.join(base, l + ".txt"), "w") as f:
+                for c in cmds:
+                    f.write("$ " + " ".join(c) + "\n" + subprocess.run(["ip", "netns", "exec", self.ns[l], *c], capture_output=True, text=True).stdout + "\n")
+                for a in (["status", "--json"], ["devices"], ["addr", "--json"]):
+                    rc, o = self.run(d, a, timeout=30)
+                    f.write("$ tunlion " + " ".join(a) + f" (rc {rc})\n{o}\n")
+                for peer in self.devs.values():
+                    if peer is d or not peer.addr_known():
+                        continue
+                    r = subprocess.run(self.prefix(d) + ["curl", "-sv", "-g", "-m", "5", f"http://[{peer.addr}]:{peer.port}/"], capture_output=True, text=True)
+                    f.write(f"$ curl {peer.label} (rc {r.returncode})\n{r.stdout}{r.stderr}\n")
+                for root, _, files in os.walk(d.dir):
+                    for n in files:
+                        if n.endswith(".log"):
+                            f.write(f"--- {n}\n" + open(os.path.join(root, n), errors="replace").read()[-6000:] + "\n")
+
     def stop(self):
+        self.diagnose()
         super().stop()
         for ns in self.ns.values():
             sh("ip", "netns", "del", ns, check=False)
