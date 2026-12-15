@@ -45,6 +45,7 @@ class Dev:
         self.current_name = label
         self.phrase = None
         self.addr = None
+        self.notes = []     # what the commands that start the device said
 
     def addr_known(self):
         return bool(self.addr)

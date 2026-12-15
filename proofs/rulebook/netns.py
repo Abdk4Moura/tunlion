@@ -75,6 +75,7 @@ class NetnsMesh(LocalMesh):
         for l, d in self.devs.items():
             cmds = [["ip", "-6", "addr"], ["ip", "-6", "route"], ["ip", "-4", "route"], ["ss", "-ltnp"]]
             with open(os.path.join(base, l + ".txt"), "w") as f:
+                f.write("notes:\n" + "\n".join(d.notes) + "\n\n")
                 for c in cmds:
                     f.write("$ " + " ".join(c) + "\n" + subprocess.run(["ip", "netns", "exec", self.ns[l], *c], capture_output=True, text=True).stdout + "\n")
                 for a in (["status", "--json"], ["devices"], ["addr", "--json"]):
@@ -110,7 +111,8 @@ class NetnsMesh(LocalMesh):
 
     def up_flags(self, d):
         # Kernel L3 is the config, not a flag; (re)asserted because `reset` empties the dir.
-        self.run(d, ["set", "l3-mode", "kernel"], timeout=30)
+        rc, out = self.run(d, ["set", "l3-mode", "kernel"], timeout=30)
+        d.notes.append(f"set l3-mode kernel rc={rc}: {out.strip()[-300:]}")
         return []
 
     def web_bind(self, d):
