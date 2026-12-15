@@ -434,7 +434,7 @@ mod reset_tests {
         write_all(&dir, &[
             "access/access.lock", "access/active", "access/join-codes.json", "access/local.json",
             "access/local.json.bak", "access/objects.log", "access/owner-device.pkcs8",
-            "identity/device-cert.json", "identity.ed25519", "overlay.ed25519", "config", "config.lock",
+            "identity/device-cert.json", "overlay.ed25519", "config", "config.lock",
             "devices.json", "devices.json.lock", "caps.json", "armed.json", "fleet.rv", "ssh/known_hosts",
             "lan.key", "l3-state.json", "up.pid", "provisional_peer-x.json",
             "a-file-no-writer-has-been-written-for-yet", "nested/deeper/still",
