@@ -803,11 +803,10 @@ impl Core {
         &self.dir
     }
 
-    /// Mint a phrase. Writes nothing. Fails if an identity or registry is already there.
+    /// Mint a phrase. Writes nothing. Fails if an owner identity is already there.
     pub fn begin_identity(&self) -> Result<UncommittedIdentity, CoreError> {
-        let store = DeviceStore::open(&self.dir);
-        if filament_peerloop::access_store::PersistentAccessStore::has_files(&self.dir)
-            || store.local_device_cert_path().exists()
+        if filament_peerloop::owner_authority::owner_authority(&self.dir)
+            == filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice
         {
             return Err(CoreError::AlreadyExists);
         }
@@ -3721,20 +3720,23 @@ mod tests {
         let (_parts, lease) = joiner.prepare_send().unwrap();
         drop(lease);
         assert_eq!(joiner.fingerprint().unwrap(), None, "a send minted no owner key");
-        // Without a mesh, the engine still bootstraps one (unchanged).
+        // Without a mesh, the engine never silently bootstraps an owner registry.
         let other = core();
         let (_parts, _lease) = other.prepare_engine(other.dir.join("inbox")).unwrap();
-        assert!(other.fingerprint().unwrap().is_some());
+        assert_eq!(other.fingerprint().unwrap(), None, "prepare_engine never mints an owner registry");
     }
 
     #[test]
     fn engine_preparation_bootstraps_identity_without_dispatch_or_replacement() {
         let core = core();
+        let pending = core.begin_identity().unwrap();
+        let words = pending.phrase();
+        let fingerprint = core.commit_identity(pending, &words).unwrap();
         let (_parts, lease) = core.prepare_engine(core.dir.join("inbox")).unwrap();
-        let fingerprint = core.fingerprint().unwrap().unwrap();
+        assert_eq!(core.fingerprint().unwrap().as_deref(), Some(fingerprint.as_str()));
         drop(lease);
         let (_parts, _lease) = core.prepare_send().unwrap();
-        assert_eq!(core.fingerprint().unwrap().as_deref(),Some(fingerprint.as_str()));
+        assert_eq!(core.fingerprint().unwrap().as_deref(), Some(fingerprint.as_str()));
         assert_eq!(core.status().unwrap().engine, EngineState::NotLinked);
     }
 
