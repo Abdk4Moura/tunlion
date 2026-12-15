@@ -52,6 +52,7 @@ def sh(*cmd, check=True):
 
 class NetnsMesh(LocalMesh):
     mode = "kernel"
+    partitioned = None
 
     def __init__(self, tunlion, backend_python=None, backend_dir=None, port=None, service="root"):
         super().__init__(tunlion, backend_python, backend_dir, port)
@@ -98,7 +99,7 @@ class NetnsMesh(LocalMesh):
                 f.write("notes:\n" + "\n".join(d.notes) + "\n\n")
                 for c in cmds:
                     f.write("$ " + " ".join(c) + "\n" + subprocess.run(["ip", "netns", "exec", self.ns[l], *c], capture_output=True, text=True).stdout + "\n")
-                for a in (["status", "--json"], ["devices"], ["addr", "--json"]):
+                for a in (["status", "--json"], ["devices", "--json"], ["addr", "--json"]):
                     rc, o = self.run(d, a, timeout=30)
                     f.write("$ tunlion " + " ".join(a) + f" (rc {rc})\n{o}\n")
                 for peer in self.devs.values():
@@ -106,6 +107,13 @@ class NetnsMesh(LocalMesh):
                         continue
                     r = subprocess.run(self.prefix(d) + ["curl", "-sv", "-g", "-m", "5", f"http://[{peer.addr}]:{peer.port}/"], capture_output=True, text=True)
                     f.write(f"$ curl {peer.label} (rc {r.returncode})\n{r.stdout}{r.stderr}\n")
+                for peer in self.devs.values():
+                    if peer is d or not peer.addr_known():
+                        continue
+                    label = (self.j(d, ["status"]).get("names") or {}).get("label")
+                    for n in (peer.label, f"{peer.label}.{label}"):
+                        r = subprocess.run(self.prefix(d) + ["python3", "-c", ASK, n, RESPONDER], capture_output=True, text=True)
+                        f.write(f"$ ask responder for {n} (want {peer.addr}) rc {r.returncode}: {r.stdout.strip()} {r.stderr.strip()[-200:]}\n")
                 for root, _, files in os.walk(d.dir):
                     for n in files:
                         if n.endswith(".log"):
@@ -139,18 +147,19 @@ class NetnsMesh(LocalMesh):
     def _ns_sh(self, label, *cmd, check=True):
         return sh("ip", "netns", "exec", self.ns[label], *cmd, check=check)
 
+    def _cut(self, d, op):
+        """Insert (-I) or delete (-D) the rules that cut `d` off from the other
+        devices; the signaling server (the host address) stays reachable."""
+        for chain, flag in (("OUTPUT", "-d"), ("INPUT", "-s")):
+            self._ns_sh(d, "iptables", op, chain, flag, "10.88.0.0/24", "-j", "DROP")
+            self._ns_sh(d, "iptables", op, chain, flag, HOST, "-j", "ACCEPT")
+
     def do_partition(self, st, d):
-        """Cut `d` off from every other device; the signaling server stays reachable."""
-        for rule in ("OUTPUT", "INPUT"):
-            flag = "-d" if rule == "OUTPUT" else "-s"
-            self._ns_sh(d, "iptables", "-I", rule, flag, "10.88.0.0/24", "!", flag, HOST, "-j", "DROP")
+        self._cut(d, "-I")
         self.partitioned = d
 
     def do_heal(self, st):
-        d = self.partitioned
-        for rule in ("OUTPUT", "INPUT"):
-            flag = "-d" if rule == "OUTPUT" else "-s"
-            self._ns_sh(d, "iptables", "-D", rule, flag, "10.88.0.0/24", "!", flag, HOST, "-j", "DROP")
+        self._cut(self.partitioned, "-D")
         self.partitioned = None
 
     # ----------------------------------------------------------------- observe
