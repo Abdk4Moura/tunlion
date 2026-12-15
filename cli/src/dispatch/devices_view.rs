@@ -396,7 +396,6 @@ fn key_member_rows(
     warm: Option<&Value>,
     labels: &std::collections::HashMap<DeviceKey, String>,
 ) -> Vec<Value> {
-    let here = crate::warm_device_names(warm);
     let members: Vec<_> = crate::device_names::key_members_here()
         .into_iter()
         .filter(|m| {
@@ -408,7 +407,7 @@ fn key_member_rows(
         .iter()
         .map(|m| {
             let device = DeviceRef::resolve(&m.device, labels);
-            let online = crate::device_view::presence(warm.map(|_| &here), &device.key_name);
+            let online = crate::device_view::presence(warm, &device.key_name, Some(device.key));
             let mut row = key_member_row(
                 m,
                 &device.key_name,
@@ -630,12 +629,12 @@ mod split_by_ping_tests {
         assert_eq!(r["membership"]["groups"], json!(["ci"]));
         assert_eq!(r["caps"], json!([]));
         assert_eq!(r["status"], json!("online"));
-        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<_>>();
         // One online rule for every row (`device_view::presence`).
-        let (up, none) = (set(&["k"]), set(&[]));
-        assert_eq!(crate::device_view::presence(Some(&up), "k"), Some(true));
-        assert_eq!(crate::device_view::presence(Some(&none), "k"), Some(false));
-        assert_eq!(crate::device_view::presence(None, "k"), None);
+        let up = json!({"links": [{"name": "k", "key": "", "warm": true}]});
+        let none = json!({"links": []});
+        assert_eq!(crate::device_view::presence(Some(&up), "k", None), Some(true));
+        assert_eq!(crate::device_view::presence(Some(&none), "k", None), Some(false));
+        assert_eq!(crate::device_view::presence(None, "k", None), None);
     }
 
     /// Temporary key members are counted per group, not listed one by one:
@@ -707,8 +706,7 @@ mod split_by_ping_tests {
     fn daemon_link_present_ping_failed_fresh_stamp_is_offline() {
         let now = 1_800_000_000;
         let v = split_by_ping(warm(&["mac"]), &[("mac".into(), Err("warm link did not answer".into()))]);
-        let here = crate::warm_device_names(Some(&v));
-        assert_eq!(crate::device_view::presence(Some(&here), "mac"), Some(false));
+        assert_eq!(crate::device_view::presence(Some(&v), "mac", None), Some(false));
     }
 
     #[test]
