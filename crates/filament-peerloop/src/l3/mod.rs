@@ -487,14 +487,14 @@ impl L3 {
     /// kernel TUN and silently falls back to the userspace netstack if it can't be
     /// created (no cap, no /dev/net/tun, container without `ip`, locked netns).
     /// `TUNLION_L3_USERSPACE=1` forces Userspace regardless of `mode`.
-    pub fn start(cidr: &str, mtu: u32, identity: Option<Identity>, mode: L3Mode) -> Result<Arc<L3>> {
-        Self::start_with(cidr, mtu, identity, mode, L3Options::default())
+    pub async fn start(cidr: &str, mtu: u32, identity: Option<Identity>, mode: L3Mode) -> Result<Arc<L3>> {
+        Self::start_with(cidr, mtu, identity, mode, L3Options::default()).await
     }
 
     /// [`start`](L3::start) with the host's prefixes, signaling carve-outs,
     /// terminal sink and PERSISTED announce sequence. The CLI daemon uses this;
     /// an embedder that has none of those can call `start` directly.
-    pub fn start_with(
+    pub async fn start_with(
         cidr: &str,
         mtu: u32,
         identity: Option<Identity>,
@@ -529,8 +529,8 @@ impl L3 {
         };
         let (tun, netstack): (Arc<dyn TunDevice>, Option<Arc<NetstackTun>>) = match mode {
             L3Mode::Userspace => open_netstack()?,
-            L3Mode::Kernel => (open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref())?, None),
-            L3Mode::Auto => match open_kernel(cidr, mtu, crypto, my_v4, false, log.as_ref()) {
+            L3Mode::Kernel => (open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await?, None),
+            L3Mode::Auto => match open_kernel(cidr, mtu, crypto, my_v4, false, log.as_ref()).await {
                 Ok(t) => (t, None),
                 Err(e) => {
                     log.say(&format!(
@@ -1428,7 +1428,7 @@ fn native_v4_outcome(required: bool, problem: Option<String>) -> Result<Option<S
 /// no `ip`, locked netns); doing them together lets `L3Mode::Auto` catch ANY failure
 /// and fall back to the userspace netstack instead of dropping off the overlay.
 /// `v4_required` (explicit kernel mode) makes a missing native IPv4 fatal too.
-fn open_kernel(
+async fn open_kernel(
     cidr: &str,
     mtu: u32,
     crypto: bool,
@@ -1436,13 +1436,13 @@ fn open_kernel(
     v4_required: bool,
     log: &dyn LogSink,
 ) -> Result<Arc<dyn TunDevice>> {
-    let tun: Arc<dyn TunDevice> = Arc::new(KernelTun::open(IFNAME, cidr, mtu)?);
+    let tun: Arc<dyn TunDevice> = Arc::new(tun::open_kernel_tun_async(IFNAME, cidr, mtu).await?);
     // Route by the device's ACTUAL name: Linux honors `tunlion0`, but macOS assigns
     // `utunN` (utun devices can't be renamed). Crypto mode scatters /128s across the
     // shared ULA prefix, so route the whole prefix to the TUN (userspace demuxes).
     if crypto {
         let name = tun.name().to_string();
-        tun::add_route(&filament_overlay::prefix_cidr(), &name)?;
+        tun::add_route_async(&filament_overlay::prefix_cidr(), &name).await?;
         // Dual-stack v4 is ADDITIVE and BEST-EFFORT. The v6 ULA is the load-bearing,
         // self-certifying stack; a v4 quirk on any platform must never knock a working
         // overlay off the kernel path (that would force a needless userspace fallback).
@@ -1453,10 +1453,10 @@ fn open_kernel(
             // is exactly what made native IPv4 traffic fail while `addr --v4`
             // still printed the derived address (incident: a Windows device). Say it at a
             // level a person sees, with the captured cause.
-            let problem = if let Err(e) = tun::add_addr(&format!("{v4}/32"), &name) {
+            let problem = if let Err(e) = tun::add_addr_async(&format!("{v4}/32"), &name).await {
                 log.critical(&format!("  ! native IPv4 {v4} was NOT installed on {name}: {e:#}. IPv6 overlay unaffected; IPv4 overlay traffic will not use this adapter."));
                 Some(format!("IPv4 {v4} not installed on {name}: {e:#}"))
-            } else if let Err(e) = tun::add_route(&filament_overlay::prefix_v4_cidr(), &name) {
+            } else if let Err(e) = tun::add_route_async(&filament_overlay::prefix_v4_cidr(), &name).await {
                 log.critical(&format!("  ! native IPv4 route {} was NOT installed on {name}: {e:#}. IPv6 overlay unaffected.", filament_overlay::prefix_v4_cidr()));
                 Some(format!("IPv4 route {} not installed on {name}: {e:#}", filament_overlay::prefix_v4_cidr()))
             } else {
@@ -1484,7 +1484,7 @@ pub async fn run_point_to_point(
     tun_addr: &str,
     mtu: u32,
 ) -> Result<()> {
-    let tun: Arc<dyn TunDevice> = Arc::new(KernelTun::open(dev, tun_addr, mtu)?);
+    let tun: Arc<dyn TunDevice> = Arc::new(tun::open_kernel_tun_async(dev, tun_addr, mtu).await?);
     // datagram -> TUN (background)
     let c = conn.clone();
     let t = tun.clone();
@@ -2458,6 +2458,30 @@ mod tests {
         assert!(started.load(Ordering::Acquire), "fake helper add_route never ran");
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn helper_open_inside_tokio_runtime_does_not_panic_and_returns() {
+        let helper = super::tun::utun_helper::HelperClient::spawn_with(|op| {
+            if let super::tun::utun_helper::HelperOp::Open { reply, .. } = op {
+                let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+                let _ = reply.send(Ok((sock.into(), "utun99".to_string())));
+            }
+        });
+        let (_fd, name) = helper
+            .open("fd00::1/128", 1280)
+            .await
+            .expect("helper open inside tokio runtime");
+        assert_eq!(name, "utun99");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    #[should_panic(expected = "HelperClient::open_blocking must not be called from a Tokio runtime")]
+    async fn helper_blocking_panics_inside_tokio_runtime() {
+        let helper = super::tun::utun_helper::HelperClient::spawn_with(|_| {});
+        let _ = helper.open_blocking("fd00::1/128", 1280);
+    }
+
     #[test]
     fn magicdns_same_name_different_peers_publishes_neither() {
         use super::Transport;
@@ -2518,7 +2542,7 @@ mod tests {
         let identity = Identity::from_pkcs8(doc.as_ref()).unwrap();
         let expected_v4 = identity.addr_v4();
         let cidr = format!("{}/128", identity.addr());
-        let l3 = L3::start(&cidr, 1280, Some(identity), L3Mode::Userspace).unwrap();
+        let l3 = L3::start(&cidr, 1280, Some(identity), L3Mode::Userspace).await.unwrap();
         assert!(l3.is_userspace(), "should be userspace mode");
         assert_eq!(l3.my_addr_v4(), Some(expected_v4), "v4 address from identity");
         let ns = l3.netstack.as_ref().unwrap();
@@ -2656,6 +2680,7 @@ mod peerlink_tests {
             Some(a_id),
             L3Mode::Userspace,
         )
+        .await
         .expect("A userspace L3 starts with no TUN");
         // B shares 19110 with A in its access store; 19111 is bound but not shared.
         let b = L3::start_with(
@@ -2673,6 +2698,7 @@ mod peerlink_tests {
                 ..L3Options::default()
             },
         )
+        .await
         .expect("B userspace L3 starts with no TUN");
         assert!(a.is_userspace() && b.is_userspace());
 
@@ -2748,7 +2774,9 @@ mod peerlink_tests {
             1280,
             Some(id),
             L3Mode::Kernel,
-        ) {
+        )
+        .await
+        {
             Ok(l3) => assert!(!l3.is_userspace(), "Kernel mode must not report userspace"),
             Err(e) => {
                 let msg = e.to_string();
@@ -2764,7 +2792,7 @@ mod peerlink_tests {
     async fn the_bind_set_is_both_overlay_addresses_and_nothing_else() {
         let id = identity();
         let (v6, v4) = (id.addr(), id.addr_v4());
-        let l3 = L3::start(&format!("{v6}/128"), 1280, Some(id), L3Mode::Userspace).expect("userspace L3");
+        let l3 = L3::start(&format!("{v6}/128"), 1280, Some(id), L3Mode::Userspace).await.expect("userspace L3");
         assert_eq!(l3.listen_addrs(), vec![IpAddr::V6(v6), IpAddr::V4(v4)]);
         let tunnel: Arc<dyn MeshTunnel> = l3.clone();
         assert_eq!(tunnel.listen_addrs(), l3.listen_addrs(), "the trait reads the same set");
@@ -2789,7 +2817,7 @@ mod peerlink_tests {
         }
         let id = identity();
         let (v6, v4) = (id.addr(), id.addr_v4());
-        let l3 = L3::start(&format!("{v6}/128"), 1280, Some(id), L3Mode::Kernel).expect("kernel L3 starts");
+        let l3 = L3::start(&format!("{v6}/128"), 1280, Some(id), L3Mode::Kernel).await.expect("kernel L3 starts");
         assert!(!l3.is_userspace());
         assert_eq!(native_v4_problem(), None, "the v4 overlay address is installed");
         let addrs = l3.listen_addrs();
