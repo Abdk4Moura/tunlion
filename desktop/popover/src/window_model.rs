@@ -39,13 +39,9 @@ pub struct Device {
     pub route: Option<String>,
     /// FLEET, MESH, NEEDS REVIEW, PAIRED, EXTERNAL, EPHEMERAL.
     pub tier: String,
-    /// What it may do on this device now (the gate's effective set).
-    pub caps: Vec<String>,
-    pub last_seen: Option<u64>,
-    /// A capability that ends on its own, and when.
-    pub cap_ends: Vec<(String, u64)>,
-    /// When all its access here ends.
-    pub access_until: Option<u64>,
+    /// What the core says of the row (`view` in `devices --json`): the
+    /// words and the place, rendered as given.
+    pub view: View,
     /// active, expired, revoked...
     pub state: String,
     pub address: String,
@@ -57,6 +53,78 @@ pub struct Device {
     /// What this own device last said of its lockdown (#1089): Some(true)
     /// when it is locked down. Information only.
     pub lockdown: Option<bool>,
+}
+
+/// The core's `view` of one device row: its section, its words and whether
+/// it is one of the owner's. Nothing here is derived by the client.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct View {
+    pub mine: bool,
+    /// own, own_offline, temporary, people, paired, review or key.
+    pub section: String,
+    pub status_line: String,
+    pub short_status: String,
+    pub caps_line: String,
+    /// How it came to be listed: "Your device", "Connected with a code".
+    pub joined: String,
+    /// The accent chip beside a row: its end, when that is within a day.
+    pub end_chip: String,
+    /// What this device may do here now, by verb (`transfer`, `mount`,
+    /// `shell`, `connect`).
+    pub may: Vec<(String, bool)>,
+    /// It holds anything here.
+    pub holds: bool,
+    /// When each thing it holds here ends (Unix seconds).
+    pub ends: Vec<(String, u64)>,
+    /// "files, folders" / "nothing", what is not said of an end, and its chip.
+    pub plain_caps: String,
+    pub plain_extra: String,
+    pub plain_chip: String,
+    /// Whether and how it can be reached, in one sentence.
+    pub reach: String,
+    /// The join-key group it is listed in (key members only).
+    pub group: String,
+    /// The at-a-glance facts (Route, or Last seen).
+    pub glance: Vec<(String, String)>,
+}
+
+impl View {
+    /// Whether the core says this device may use `verb` here.
+    pub fn may(&self, verb: &str) -> bool {
+        self.may.iter().any(|(v, b)| v == verb && *b)
+    }
+
+    /// When its `cap` ends here, as the core says.
+    pub fn end_of(&self, cap: &str) -> Option<u64> {
+        self.ends.iter().find(|(c, _)| c == cap).map(|(_, t)| *t)
+    }
+
+    fn from_json(v: &Value) -> View {
+        let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        View {
+            mine: v["mine"].as_bool() == Some(true),
+            section: text("section"),
+            status_line: text("statusLine"),
+            short_status: text("shortStatus"),
+            caps_line: text("capsLine"),
+            joined: text("joined"),
+            end_chip: text("endChip"),
+            may: v["may"].as_object().into_iter().flatten().map(|(k, b)| (k.clone(), b.as_bool() == Some(true))).collect(),
+            holds: v["holds"].as_bool() == Some(true),
+            ends: v["ends"].as_object().into_iter().flatten().filter_map(|(k, t)| Some((k.clone(), t.as_u64()?))).collect(),
+            plain_caps: v["plain"]["caps"].as_str().unwrap_or_default().to_string(),
+            plain_extra: v["plain"]["extra"].as_str().unwrap_or_default().to_string(),
+            plain_chip: v["plain"]["chip"].as_str().unwrap_or_default().to_string(),
+            reach: text("reach"),
+            group: v["group"]["key"].as_str().unwrap_or_default().to_string(),
+            glance: v["glance"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string())))
+                .collect(),
+        }
+    }
 }
 
 /// Text another device chose (its name, its mesh name, its groups), made
@@ -109,12 +177,9 @@ pub fn devices(v: &Value) -> Vec<Device> {
             // A join-key member is shown by the name it says it has and
             // addressed by its key name: commands use `keyName`.
             let name = d["keyName"].as_str().filter(|k| !k.is_empty()).unwrap_or(&shown).to_string();
-            let label = tunlion_desktop_common::plain_keys(&safe_text(&shown));
+            let label = safe_text(&shown);
             let removed = hidden_chars(&shown);
             let label = if label.is_empty() { "(unnamed)".to_string() } else { label };
-            let mut cap_ends: Vec<(String, u64)> =
-                d["capEnds"].as_object().into_iter().flatten().filter_map(|(k, t)| Some((k.clone(), t.as_u64()?))).collect();
-            cap_ends.sort();
             Some(Device {
                 name,
                 label,
@@ -122,10 +187,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 online: d["online"].as_bool(),
                 route: d["route"].as_str().map(str::to_string),
                 tier: d["tier"].as_str().unwrap_or_default().to_string(),
-                caps: d["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect(),
-                last_seen: d["lastSeen"].as_u64(),
-                cap_ends,
-                access_until: d["accessUntil"].as_u64(),
+                view: View::from_json(&d["view"]),
                 state: d["state"].as_str().unwrap_or("active").to_string(),
                 address: d["address"].as_str().unwrap_or_default().to_string(),
                 mesh: safe_text(d["mesh"].as_str().unwrap_or_default()),
@@ -142,89 +204,29 @@ pub fn devices(v: &Value) -> Vec<Device> {
             out[i].mark = Some("Another device shows the same name.".to_string());
         }
     }
-    // Alphabetical and stable: rows never reorder on a poll, so the row
-    // under the pointer and the focus never move (design section 4).
-    out.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()).then(a.name.cmp(&b.name)));
+    // The core's order, alphabetical and stable: rows never reorder on a
+    // poll, so the row under the pointer and the focus never move.
     out
 }
 
-/// One of your own devices (enrolled in your fleet, on its roster, for a
-/// while, or through a join key), rather than a person: people are listed
-/// apart, with a person mark.
-pub fn is_mine(d: &Device) -> bool {
-    matches!(d.tier.as_str(), "FLEET" | "MESH" | "EPHEMERAL" | "KEY")
+/// What `devices --json` lists: the devices, and the join-key groups, as
+/// the core orders them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct List {
+    pub devices: Vec<Device>,
+    pub groups: Vec<KeyGroup>,
+}
+
+pub fn list(v: &Value) -> List {
+    let devices = devices(v);
+    let groups = key_groups(v, &devices);
+    List { devices, groups }
 }
 
 /// A device that joined through a join key and has no record here: known
 /// by its key name only (P6), so it is listed in its group, not by name.
 pub fn is_key_member(d: &Device) -> bool {
-    d.tier == "KEY"
-}
-
-/// How long ago, in words (W7; the devices view's `ago_words`).
-pub fn ago(secs: u64) -> String {
-    match secs {
-        0..=59 => "just now".into(),
-        60..=119 => "1 minute ago".into(),
-        120..=3599 => format!("{} minutes ago", secs / 60),
-        3600..=7199 => "1 hour ago".into(),
-        7200..=86_399 => format!("{} hours ago", secs / 3600),
-        86_400..=172_799 => "1 day ago".into(),
-        _ => format!("{} days ago", secs / 86_400),
-    }
-}
-
-/// A length in words, rounded up (the devices view's `span_words`).
-pub fn span_words(secs: u64) -> String {
-    let n = |count: u64, one: &str| if count == 1 { format!("1 {one}") } else { format!("{count} {one}s") };
-    match secs {
-        0..=60 => "1 minute".into(),
-        61..=3599 => n(secs.div_ceil(60), "minute"),
-        3600..=86_399 => n(secs.div_ceil(3600), "hour"),
-        _ => n(secs.div_ceil(86_400), "day"),
-    }
-}
-
-/// The route as people read it: "local network", "direct", "relayed"
-/// (the devices view's words). "LAN" means nothing to a guest.
-pub fn route_word(r: &str) -> &str {
-    match r {
-        "lan" => "local network",
-        "relay" => "relayed",
-        other => other,
-    }
-}
-
-/// The status in words, always beside the dot: "online · direct", "online
-/// · relayed", "offline · last seen 3 hours ago", "not reached from here
-/// yet".
-pub fn status_line(d: &Device, now: u64) -> String {
-    let lock = if d.lockdown == Some(true) { " · locked down" } else { "" };
-    let s = match d.online {
-        Some(true) => match d.route.as_deref() {
-            Some(r) => format!("online · {}", route_word(r)),
-            None => "online".into(),
-        },
-        Some(false) => match d.last_seen {
-            Some(t) => format!("offline · last seen {}", ago(now.saturating_sub(t))),
-            None => "offline".into(),
-        },
-        None => "not reached from here yet".into(),
-    };
-    format!("{s}{lock}")
-}
-
-/// The sidebar row's one quiet word on the right: "locked down" first,
-/// then the route, or when it was last seen.
-pub fn short_status(d: &Device, now: u64) -> String {
-    if d.lockdown == Some(true) {
-        return "locked down".into();
-    }
-    match d.online {
-        Some(true) => d.route.as_deref().map(route_word).unwrap_or("online").to_string(),
-        Some(false) => d.last_seen.map(|t| ago(now.saturating_sub(t))).unwrap_or_else(|| "offline".into()),
-        None => "not reached yet".into(),
-    }
+    d.view.section == "key"
 }
 
 /// One row of the sidebar: a device, or a group of join-key members.
@@ -275,76 +277,31 @@ impl Sidebar {
     }
 }
 
-/// A group of join-key members (3.5): temporary or lasting, and its groups.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A group of join-key members (3.5), as the core lists it: its label, its
+/// state word and the section it sits in.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KeyGroup {
     pub key: String,
     pub temporary: bool,
     pub groups: Vec<String>,
+    pub label: String,
+    pub detail: String,
+    /// 1 online, 0 offline, -1 not known here.
+    pub online: i32,
+    pub right: String,
+    pub section: String,
     pub members: Vec<Device>,
 }
 
 impl KeyGroup {
-    /// "8 runners", "1 device".
-    pub fn label(&self) -> String {
-        let n = self.members.len();
-        let one = if self.temporary { "runner" } else { "device" };
-        if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
-    }
-
-    pub fn online_count(&self) -> usize {
-        self.members.iter().filter(|m| m.online == Some(true)).count()
-    }
-
-    /// "group ci", "groups ci, lab", "" for none.
-    pub fn groups_words(&self) -> String {
-        match self.groups.len() {
-            0 => String::new(),
-            1 => format!("group {}", self.groups[0]),
-            _ => format!("groups {}", self.groups.join(", ")),
-        }
-    }
-
-    /// "7 of 8 online · group ci · through a join key".
-    pub fn detail(&self) -> String {
-        let (k, n) = (self.online_count(), self.members.len());
-        let mut parts = vec![];
-        if k > 0 && k < n {
-            parts.push(format!("{k} of {n} online"));
-        }
-        let g = self.groups_words();
-        if !g.is_empty() {
-            parts.push(g);
-        }
-        parts.push("through a join key".into());
-        parts.join(" · ")
-    }
-
     fn row(&self) -> SideRow {
-        let (k, n) = (self.online_count(), self.members.len());
-        let online = if k > 0 {
-            1
-        } else if self.members.iter().any(|m| m.online == Some(false)) {
-            0
-        } else {
-            -1
-        };
-        let right = if k > 0 && k < n {
-            format!("{k} of {n} online")
-        } else {
-            match online {
-                1 => "online".into(),
-                0 => "offline".into(),
-                _ => "not reached yet".into(),
-            }
-        };
         SideRow {
             key: self.key.clone(),
-            name: self.label(),
-            online,
+            name: self.label.clone(),
+            online: self.online,
             kind: 2,
-            spoken: format!("{}, {}", self.label(), self.detail()),
-            right,
+            spoken: format!("{}, {}", self.label, self.detail),
+            right: self.right.clone(),
             line: String::new(),
             warn: false,
             chip: String::new(),
@@ -352,26 +309,31 @@ impl KeyGroup {
     }
 }
 
-/// The join-key members grouped by (temporary, sorted groups), sorted by
-/// their group words.
-pub fn key_groups(devs: &[Device]) -> Vec<KeyGroup> {
-    let mut out: Vec<KeyGroup> = vec![];
-    for d in devs.iter().filter(|d| is_key_member(d)) {
-        let mut groups = d.groups.clone();
-        groups.sort();
-        let key = format!("group:{}:{}", if d.ephemeral { "t" } else { "l" }, groups.join(","));
-        match out.iter_mut().find(|g| g.key == key) {
-            Some(g) => g.members.push(d.clone()),
-            None => out.push(KeyGroup { key, temporary: d.ephemeral, groups, members: vec![d.clone()] }),
-        }
-    }
-    out.sort_by(|a, b| a.groups_words().cmp(&b.groups_words()).then(a.temporary.cmp(&b.temporary)));
-    out
+/// `devices --json`'s `data.groups`: the join-key members, one entry per
+/// group, in the core's order. `devs` supplies each member's row.
+pub fn key_groups(v: &Value, devs: &[Device]) -> Vec<KeyGroup> {
+    let text = |g: &Value, k: &str| g[k].as_str().unwrap_or_default().to_string();
+    v.pointer("/data/groups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|g| KeyGroup {
+            key: text(g, "key"),
+            temporary: g["temporary"].as_bool() == Some(true),
+            groups: g["groups"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(safe_text)).collect(),
+            label: text(g, "label"),
+            detail: text(g, "detail"),
+            online: g["online"].as_i64().unwrap_or(-1) as i32,
+            right: text(g, "right"),
+            section: text(g, "section"),
+            members: g["members"].as_array().into_iter().flatten().filter_map(|m| devs.iter().find(|d| Some(d.name.as_str()) == m.as_str()).cloned()).collect(),
+        })
+        .collect()
 }
 
-fn side_row(d: &Device, now: u64) -> SideRow {
-    let status = status_line(d, now);
-    let line = row_line(d);
+fn side_row(d: &Device) -> SideRow {
+    let status = d.view.status_line.clone();
+    let line = d.view.caps_line.clone();
     SideRow {
         key: d.name.clone(),
         name: d.shown(),
@@ -380,41 +342,41 @@ fn side_row(d: &Device, now: u64) -> SideRow {
             Some(false) => 0,
             None => -1,
         },
-        kind: if is_mine(d) { 0 } else { 1 },
+        kind: if d.view.mine { 0 } else { 1 },
         spoken: format!("{}, {status}, {line}", d.shown()),
         line: d.mark.clone().unwrap_or(line),
-        right: short_status(d, now),
+        right: d.view.short_status.clone(),
         warn: d.lockdown == Some(true),
-        chip: end_chip(d, now),
+        chip: end_chip(d),
     }
 }
 
 /// The sidebar from `devices --json`, with `filter` applied to names (and
 /// a group's label and group names). Pure.
-pub fn sidebar(devs: &[Device], filter: &str, now: u64) -> Sidebar {
+pub fn sidebar(devs: &[Device], groups: &[KeyGroup], filter: &str) -> Sidebar {
     let f = filter.to_lowercase();
     let hit = |n: &str| f.is_empty() || n.to_lowercase().contains(&f);
     let mut sb = Sidebar::default();
     for d in devs.iter().filter(|d| !is_key_member(d) && hit(&d.shown())) {
-        let r = side_row(d, now);
-        match d.tier.as_str() {
-            "FLEET" | "MESH" if d.online == Some(false) => sb.own_off.push(r),
-            "FLEET" | "MESH" => sb.own.push(r),
-            "EPHEMERAL" => sb.temp.push(r),
-            "EXTERNAL" => sb.people.push(r),
-            "NEEDS REVIEW" => sb.review.push(r),
+        let r = side_row(d);
+        match d.view.section.as_str() {
+            "own_offline" => sb.own_off.push(r),
+            "own" => sb.own.push(r),
+            "temporary" => sb.temp.push(r),
+            "people" => sb.people.push(r),
+            "review" => sb.review.push(r),
             _ => sb.paired.push(r),
         }
     }
-    for g in key_groups(devs) {
-        if !(hit(&g.label()) || g.groups.iter().any(|x| hit(x)) || g.members.iter().any(|m| hit(&m.shown()))) {
+    for g in groups {
+        if !(hit(&g.label) || g.groups.iter().any(|x| hit(x)) || g.members.iter().any(|m| hit(&m.shown()))) {
             continue;
         }
         let r = g.row();
-        match (g.temporary, r.online) {
-            (true, _) => sb.temp.push(r),
-            (false, 0) => sb.own_off.push(r),
-            (false, _) => sb.own.push(r),
+        match g.section.as_str() {
+            "temporary" => sb.temp.push(r),
+            "own_offline" => sb.own_off.push(r),
+            _ => sb.own.push(r),
         }
     }
     sb
@@ -422,23 +384,12 @@ pub fn sidebar(devs: &[Device], filter: &str, now: u64) -> Sidebar {
 
 /// A device page's "at a glance" facts: Route, Latency (from the last
 /// Check connection), Last seen (offline only). Pure.
-pub fn glance(d: &Device, rtt_ms: Option<u64>, now: u64) -> Vec<(String, String)> {
-    let mut f = vec![];
-    match d.online {
-        Some(true) => {
-            if let Some(r) = d.route.as_deref() {
-                f.push(("Route".into(), crate::upper_first(route_word(r))));
-            }
-            if let Some(ms) = rtt_ms {
-                f.push(("Latency".into(), format!("{ms} ms")));
-            }
-        }
-        Some(false) => {
-            if let Some(t) = d.last_seen {
-                f.push(("Last seen".into(), format!("{} ({})", when_words(t, now), ago(now.saturating_sub(t)))));
-            }
-        }
-        None => f.push(("Route".into(), "Not reached from here yet".into())),
+pub fn glance(d: &Device, rtt_ms: Option<u64>) -> Vec<(String, String)> {
+    let mut f = d.view.glance.clone();
+    if d.online == Some(true)
+        && let Some(ms) = rtt_ms
+    {
+        f.push(("Latency".into(), format!("{ms} ms")));
     }
     f
 }
@@ -472,40 +423,6 @@ pub fn when_words(at: u64, now: u64) -> String {
     }
 }
 
-/// A device's caps in words: "files, folders", or "nothing".
-pub fn caps_words(caps: &[String]) -> String {
-    if caps.is_empty() {
-        return "nothing".into();
-    }
-    sorted_caps(caps).iter().map(|c| cap_word(c)).collect::<Vec<_>>().join(", ")
-}
-
-/// The sidebar row's line: what it can do here ("files, folders here"),
-/// or "nothing here".
-pub fn row_line(d: &Device) -> String {
-    if d.caps.is_empty() { "nothing here".into() } else { format!("{} here", caps_words(&d.caps)) }
-}
-
-/// The order verbs are listed in.
-const VERBS: [&str; 4] = ["transfer", "mount", "shell", "connect"];
-
-fn sorted_caps(caps: &[String]) -> Vec<String> {
-    let mut c = caps.to_vec();
-    c.sort_by_key(|c| VERBS.iter().position(|v| v == c).unwrap_or(VERBS.len()));
-    c
-}
-
-/// When a capability of `d` ends: its own end, else the end of all its
-/// access here.
-pub fn cap_end(d: &Device, cap: &str) -> Option<u64> {
-    d.cap_ends.iter().find(|(c, _)| c == cap).map(|(_, t)| *t).or(d.access_until)
-}
-
-/// The earliest end of anything `d` holds here.
-pub fn first_end(d: &Device) -> Option<u64> {
-    d.caps.iter().filter_map(|c| cap_end(d, c)).min()
-}
-
 /// A time as the window shows it: "15:30" today, "tomorrow 14:35", "11 Dec"
 /// later, in local time. Tabular figures do the rest.
 pub fn when_word(t: u64, now: u64) -> String {
@@ -527,11 +444,8 @@ pub fn until_word(t: u64, now: u64) -> String {
 }
 
 /// The accent chip beside a row: its end, when that is under 24 h away.
-pub fn end_chip(d: &Device, now: u64) -> String {
-    match first_end(d) {
-        Some(t) if t > now && t - now < 86_400 => when_word(t, now),
-        _ => String::new(),
-    }
+pub fn end_chip(d: &Device) -> String {
+    d.view.end_chip.clone()
 }
 
 /// Ends within the hour: "ending soon", and listed under Requests.
@@ -555,19 +469,14 @@ pub struct Plain {
 /// "studio can use this Mac for: files, folders" and "This Mac can use
 /// studio for: ...". The second needs the device's own view (`devices NAME
 /// --json`, #964); without it the line is left out, never guessed.
-pub fn plain_lines(d: &Device, here: &str, theirs: Option<&[String]>, now: u64) -> Vec<Plain> {
-    let mut out = vec![];
-    let ends: Vec<u64> = d.caps.iter().filter_map(|c| cap_end(d, c)).collect();
-    let (extra, chip) = match ends.iter().min() {
-        _ if d.caps.is_empty() => (String::new(), String::new()),
-        None => ("no end set".to_string(), String::new()),
-        Some(&t) => (String::new(), format!("{}{}", until_word(t, now), if ending_soon(t, now) { " · ending soon" } else { "" })),
-    };
-    out.push(Plain { subj: d.shown(), obj: here.to_lowercase_first(), caps: caps_words(&d.caps), extra, chip });
-    if let Some(t) = theirs {
-        out.push(Plain { subj: here.to_string(), obj: d.shown(), caps: caps_words(t), extra: String::new(), chip: String::new() });
-    }
-    out
+pub fn plain_lines(d: &Device, here: &str) -> Vec<Plain> {
+    vec![Plain {
+        subj: d.shown(),
+        obj: here.to_lowercase_first(),
+        caps: d.view.plain_caps.clone(),
+        extra: d.view.plain_extra.clone(),
+        chip: d.view.plain_chip.clone(),
+    }]
 }
 
 trait LowerFirst {
@@ -579,64 +488,6 @@ impl LowerFirst for str {
     fn to_lowercase_first(&self) -> String {
         let mut c = self.chars();
         c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
-    }
-}
-
-/// What this device can use on `name`, from that device's own view
-/// (`devices NAME --json`, #964): the verbs whose line is on and names this
-/// device, your devices, or everyone. None when the CLI has no such view.
-pub fn their_caps(view: &Value, me: &str) -> Option<Vec<String>> {
-    let lines = view["lines"].as_array()?;
-    let mut out = vec![];
-    for l in lines {
-        if l["state"].as_str() == Some("off") {
-            continue;
-        }
-        let names_me = l["who"].as_array().into_iter().flatten().any(|w| {
-            let g = w["grantee"].as_str().unwrap_or_default();
-            g == me || g == "your devices" || g == "everyone"
-        });
-        if names_me && let Some(s) = l["subject"].as_str() {
-            out.push(match s {
-                "files" => "transfer".to_string(),
-                "folders" => "mount".to_string(),
-                other => other.to_string(),
-            });
-        }
-    }
-    Some(out)
-}
-
-/// The groups in a device's own view (#964), "servers, home".
-pub fn view_groups(view: &Value) -> String {
-    view["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).map(safe_text).filter(|g| !g.is_empty()).collect::<Vec<_>>().join(", ")
-}
-
-/// The reachability sentence: the first check that fails, in order
-/// (design section 1, journey 4). `running` is false when tunlion does not
-/// run here; `paused` when the device pauses outsiders (#964's view).
-pub fn reach_sentence(d: &Device, here: &str, running: bool, paused: bool, now: u64) -> String {
-    if !running {
-        return format!("tunlion isn't running on {}.", here.to_lowercase_first());
-    }
-    match d.online {
-        Some(false) | None => {
-            return match d.last_seen {
-                Some(t) => format!("{} has been offline since {}.", d.shown(), local(t, "%-d %b %H:%M")),
-                None => format!("{} hasn't been seen from {}.", d.shown(), here.to_lowercase_first()),
-            };
-        }
-        Some(true) => {}
-    }
-    if paused {
-        return format!("{} is pausing outsiders: it hasn't heard from your devices lately.", d.shown());
-    }
-    let _ = now;
-    match d.route.as_deref() {
-        Some("relay") => format!("{} is online through the relay: it works, but slower.", d.shown()),
-        Some("lan") => "Reachable on your local network.".into(),
-        Some(_) => "Reachable directly.".into(),
-        None => format!("{} is online. No link is held right now.", d.shown()),
     }
 }
 
@@ -691,13 +542,7 @@ pub fn reach_rtt(v: Option<&Value>) -> Option<u64> {
 /// address, its version. No raw keys (design section 2).
 pub fn facts(d: &Device, groups: &str, now: u64) -> Vec<(String, String)> {
     let mut f = vec![];
-    let joined = match d.tier.as_str() {
-        "FLEET" | "MESH" => "Your device",
-        "EPHEMERAL" => "Your device, for a while (ends when it leaves)",
-        "KEY" => "Your device, through a join key",
-        "NEEDS REVIEW" => "Paired, not yet one of your devices",
-        _ => "Connected with a code",
-    };
+    let joined = d.view.joined.as_str();
     f.push(("Joined".into(), joined.into()));
     if !groups.is_empty() {
         f.push(("Groups".into(), groups.into()));
@@ -753,10 +598,8 @@ pub fn version(status: &Value) -> String {
     status.pointer("/daemon/version").and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// "Who can do what here": one line per verb, who may (from `devices
-/// --json`), and the end when one holder has one. The "Allowed here"
-/// switch is a never on this device (#964, step 4); `live` is false until
-/// the CLI can set it.
+/// "Who can do what here": one line per verb, as the core lists it
+/// (`devices --json`'s `data.here`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Here {
     pub cap: String,
@@ -766,49 +609,18 @@ pub struct Here {
     pub nobody: String,
 }
 
-pub fn here_lines(devs: &[Device], here: &str, own_view: Option<&Value>, now: u64) -> Vec<Here> {
-    let label = |c: &str| match c {
-        "transfer" => "Send files",
-        "mount" => "Open folders",
-        "shell" => "Open a shell",
-        _ => "Connect to a service",
-    };
-    VERBS
-        .iter()
-        .map(|c| {
-            let holders: Vec<&Device> = devs.iter().filter(|d| d.caps.iter().any(|x| x == c)).collect();
-            // Your devices are named as a group when every one of them holds it.
-            let mine: Vec<&Device> = devs.iter().filter(|d| is_mine(d)).collect();
-            let all_mine = !mine.is_empty() && mine.iter().all(|d| d.caps.iter().any(|x| x == c));
-            let mut names: Vec<String> = vec![];
-            let mut chips = vec![];
-            if all_mine {
-                names.push("your devices".into());
-            }
-            for d in holders.iter().filter(|d| !(all_mine && is_mine(d))) {
-                names.push(d.shown());
-                if let Some(t) = cap_end(d, c).filter(|t| *t > now && *t - now < 86_400) {
-                    chips.push((d.shown(), when_word(t, now)));
-                }
-            }
-            // The reason shell is closed comes from this device's own view
-            // (#964's `lines[].state`), never assumed.
-            let subject = match *c {
-                "transfer" => "files",
-                "mount" => "folders",
-                other => other,
-            };
-            let closed = own_view
-                .and_then(|v| v["lines"].as_array())
-                .into_iter()
-                .flatten()
-                .any(|l| l["subject"].as_str() == Some(subject) && l["state"].as_str() == Some("owner-closed"));
-            let nobody = if closed {
-                format!("Nobody: {} is your primary device, so {} stays closed unless you open it here.", here.to_lowercase_first(), cap_word(c))
-            } else {
-                "Nobody.".to_string()
-            };
-            Here { cap: c.to_string(), label: label(c).into(), who: names.join(", "), chips, nobody }
+pub fn here_lines(v: &Value) -> Vec<Here> {
+    let text = |g: &Value, k: &str| g[k].as_str().unwrap_or_default().to_string();
+    v.pointer("/data/here")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|h| Here {
+            cap: text(h, "cap"),
+            label: text(h, "label"),
+            who: safe_text(h["who"].as_str().unwrap_or_default()),
+            chips: h["chips"].as_array().into_iter().flatten().filter_map(|c| Some((safe_text(c[0].as_str()?), c[1].as_str()?.to_string()))).collect(),
+            nobody: text(h, "nobody"),
         })
         .collect()
 }
@@ -1092,11 +904,11 @@ impl Fleet {
 /// join); the rules ("Who can do what") arrive with #964, and until then
 /// that line is left out.
 /// A pending change in words: the CLI's `sentence` (names, no whole key),
-/// or, from an older tunlion, its `summary` with any whole key made short.
+/// and never the machine `summary`, which carries whole keys.
 fn change_words(item: &Value) -> String {
     match item["sentence"].as_str().filter(|s| !s.is_empty()) {
         Some(s) => safe_text(s),
-        None => tunlion_desktop_common::plain_keys(item["summary"].as_str().unwrap_or("a change")),
+        None => "a change".to_string(),
     }
 }
 
@@ -1700,7 +1512,6 @@ mod tests {
         assert_eq!(marks_only.shown(), "(unnamed)");
         assert_eq!(lap.mesh, "dvps.lion");
         assert_eq!(lap.groups, ["ci"]);
-        assert_eq!(view_groups(&serde_json::json!({"groups": ["a\u{202a}b", "\u{1b}"]})), "ab");
         assert_eq!(safe_text(&"x".repeat(100)).len(), 64);
     }
 
@@ -1720,7 +1531,7 @@ mod tests {
         let fake = d.iter().find(|x| x.name == "studio\u{200b}").unwrap();
         assert_eq!(real.mark.as_deref(), Some("Another device shows the same name."));
         assert_eq!(fake.mark.as_deref(), Some("Its name has hidden characters (U+200B)."));
-        let (r, f) = (side_row(real, 0), side_row(fake, 0));
+        let (r, f) = (side_row(real), side_row(fake));
         assert_eq!(r.key, "studio", "the real row acts on the real studio");
         assert_eq!(f.key, "studio\u{200b}", "the look-alike row acts on itself");
         assert_ne!(r.line, f.line, "the rows read differently");
@@ -1729,15 +1540,27 @@ mod tests {
     }
     use serde_json::json;
 
+    /// A row as the core publishes it: with its `view`. The words here are
+    /// what the core would say; the window renders them and says no others.
+    fn viewed(mut row: serde_json::Value, section: &str, status: &str, short: &str, caps_line: &str) -> serde_json::Value {
+        let mine = matches!(section, "own" | "own_offline" | "temporary" | "key");
+        row["view"] = json!({"active": true, "mine": mine, "section": section, "statusLine": status, "shortStatus": short, "capsLine": caps_line, "glance": []});
+        row
+    }
+
     fn devs() -> Vec<Device> {
-        devices(&json!({"data": {"devices": [
-            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "caps": ["shell", "transfer"], "state": "active", "lastSeen": 9990, "capEnds": {}, "accessUntil": null, "address": "fd00::1", "mesh": "studio.lion", "ephemeral": false},
-            {"name": "nas", "tier": "FLEET", "online": true, "route": "lan", "caps": ["transfer", "mount"], "state": "active", "capEnds": {"mount": 5000}},
-            {"name": "jane", "tier": "PAIRED", "online": false, "route": null, "caps": ["transfer"], "state": "active", "lastSeen": 2800},
-            {"name": "ci-1", "tier": "EPHEMERAL", "online": false, "caps": [], "state": "expired", "ephemeral": true},
-            {"name": "dvps", "tier": "FLEET", "online": true, "route": "relay", "caps": [], "state": "active"},
-            {"tier": "FLEET"}
-        ]}}))
+        let rows = [
+            (json!({"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "caps": ["shell", "transfer"], "state": "active", "lastSeen": 9990, "capEnds": {}, "accessUntil": null, "address": "fd00::1", "mesh": "studio.lion", "ephemeral": false}), "own", "online · direct", "direct", "files, shell here"),
+            (json!({"name": "nas", "tier": "FLEET", "online": true, "route": "lan", "caps": ["transfer", "mount"], "state": "active", "capEnds": {"mount": 5000}}), "own", "online · local network", "local network", "files, folders here"),
+            (json!({"name": "jane", "tier": "PAIRED", "online": false, "route": null, "caps": ["transfer"], "state": "active", "lastSeen": 2800}), "paired", "offline · last seen 2 hours ago", "2 hours ago", "files here"),
+            (json!({"name": "ci-1", "tier": "EPHEMERAL", "online": false, "caps": [], "state": "expired", "ephemeral": true}), "temporary", "offline", "offline", "nothing here"),
+            (json!({"name": "dvps", "tier": "FLEET", "online": true, "route": "relay", "caps": [], "state": "active"}), "own", "online · relayed", "relayed", "nothing here"),
+        ];
+        let mut all: Vec<serde_json::Value> = rows.into_iter().map(|(r, sec, st, sh, c)| viewed(r, sec, st, sh, c)).collect();
+        // The core lists rows by name.
+        all.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        all.push(json!({"tier": "FLEET"}));
+        devices(&json!({"data": {"devices": all}}))
     }
 
     /// A join-key member is shown by the name it says it has and addressed
@@ -1753,57 +1576,40 @@ mod tests {
         assert_eq!((d[1].name.as_str(), d[1].shown()), ("studio", "studio".to_string()));
     }
 
+    /// The window draws the words and the place the core gave each row:
+    /// it derives none of them from `online`, `route`, `lastSeen` or `tier`.
     #[test]
-    fn status_is_words_local_and_via_relay_never_lan() {
+    fn a_row_is_drawn_as_the_core_said_it() {
         let d = devs();
         assert_eq!(d.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["ci-1", "dvps", "jane", "nas", "studio"], "alphabetical, a row without a name skipped");
         let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
-        assert_eq!(status_line(&by("studio"), 10_000), "online · direct");
-        assert_eq!(status_line(&by("nas"), 10_000), "online · local network");
-        assert_eq!(status_line(&by("dvps"), 10_000), "online · relayed");
-        assert_eq!(status_line(&by("jane"), 10_000), "offline · last seen 2 hours ago");
-        assert_eq!(short_status(&by("jane"), 10_000), "2 hours ago");
-        assert_eq!(short_status(&by("dvps"), 10_000), "relayed");
-        assert!(is_mine(&by("studio")) && is_mine(&by("ci-1")) && !is_mine(&by("jane")));
-        assert_eq!(row_line(&by("studio")), "files, shell here");
-        assert_eq!(row_line(&by("dvps")), "nothing here");
+        let row = side_row(&by("jane"));
+        assert_eq!((row.right.as_str(), row.kind), ("2 hours ago", 1));
+        assert!(row.spoken.contains("offline · last seen 2 hours ago"), "{}", row.spoken);
+        let own = side_row(&by("studio"));
+        assert_eq!((own.right.as_str(), own.kind, own.line.as_str()), ("direct", 0, "files, shell here"));
+        // A row with no `view` says nothing of its own.
+        let bare = devices(&json!({"data": {"devices": [{"name": "x", "tier": "FLEET", "online": true, "route": "lan"}]}}));
+        assert_eq!((bare[0].view.status_line.as_str(), bare[0].view.mine), ("", false));
         assert_eq!(devices(&json!({"devices": [{"name": "x"}]})), vec![], "the envelope (`data.devices`) only");
     }
 
     #[test]
-    fn plain_lines_read_both_ways_and_leave_out_what_is_unknown() {
-        let d = devs();
-        let pop = d.iter().find(|x| x.name == "studio").unwrap();
-        let l = plain_lines(pop, "This Mac", None, 10_000);
-        assert_eq!(l.len(), 1, "no view of studio: the other line is left out, never guessed");
+    fn plain_lines_read_the_cores_words() {
+        let mut d = devs();
+        let pop = d.iter_mut().find(|x| x.name == "studio").unwrap();
+        pop.view.plain_caps = "files, shell".into();
+        pop.view.plain_extra = "no end set".into();
+        let l = plain_lines(pop, "This Mac");
         assert_eq!((l[0].subj.as_str(), l[0].obj.as_str(), l[0].caps.as_str(), l[0].extra.as_str()), ("studio", "this Mac", "files, shell", "no end set"));
-        let theirs = vec!["transfer".to_string(), "mount".to_string()];
-        let l = plain_lines(pop, "This Mac", Some(&theirs), 10_000);
-        assert_eq!((l[1].subj.as_str(), l[1].obj.as_str(), l[1].caps.as_str()), ("This Mac", "studio", "files, folders"));
-        let nas = d.iter().find(|x| x.name == "nas").unwrap();
-        let l = plain_lines(nas, "This Mac", None, 2000);
-        assert!(l[0].chip.starts_with("until ") && l[0].chip.ends_with("ending soon"), "{:?}", l[0]);
-        // #964's view: the lines that name this device or your devices.
-        let view = json!({"lines": [
-            {"subject": "files", "state": "on", "who": [{"grantee": "your devices", "until": null}]},
-            {"subject": "shell", "state": "off", "who": [{"grantee": "your devices", "until": null}]},
-            {"subject": "folders", "state": "on", "who": [{"grantee": "jane", "until": null}]}
-        ], "groups": ["home", "servers"]});
-        assert_eq!(their_caps(&view, "macbook"), Some(vec!["transfer".to_string()]), "an off line, or one for someone else, is not ours");
-        assert_eq!(their_caps(&json!({"ok": false}), "m"), None);
-        assert_eq!(view_groups(&view), "home, servers");
     }
 
     #[test]
-    fn the_reachability_sentence_is_the_first_check_that_fails() {
-        let d = devs();
-        let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
-        assert_eq!(reach_sentence(&by("studio"), "This Mac", false, false, 0), "tunlion isn't running on this Mac.");
-        assert!(reach_sentence(&by("jane"), "This Mac", true, false, 0).starts_with("jane has been offline since "));
-        assert_eq!(reach_sentence(&by("dvps"), "This Mac", true, false, 0), "dvps is online through the relay: it works, but slower.");
-        assert!(reach_sentence(&by("dvps"), "This Mac", true, true, 0).starts_with("dvps is pausing outsiders"));
-        assert_eq!(reach_sentence(&by("nas"), "This Mac", true, false, 0), "Reachable on your local network.");
-        assert_eq!(reach_sentence(&by("studio"), "This Mac", true, false, 0), "Reachable directly.");
+    fn the_reachability_sentence_is_the_cores() {
+        let v = View::from_json(&json!({"reach": "Reachable directly.", "may": {"shell": true, "mount": false}, "holds": true, "ends": {"shell": 7}}));
+        assert_eq!(v.reach, "Reachable directly.");
+        assert!(v.may("shell") && !v.may("mount") && !v.may("transfer"));
+        assert_eq!(v.end_of("shell"), Some(7));
         // Check now, from reach --json.
         let warm = json!({"ok": true, "verb": "reach", "data": {"route": "direct-quic", "direct": true, "rtt_ms": 42, "addr": "x"}});
         assert_eq!(reach_result("nas", Some(&warm), 10), (2, "Reached nas directly in 42 ms.".to_string()));
@@ -1816,7 +1622,8 @@ mod tests {
 
     #[test]
     fn facts_carry_no_raw_keys_and_say_how_it_joined() {
-        let d = devs();
+        let mut d = devs();
+        d.iter_mut().find(|x| x.name == "studio").unwrap().view.joined = "Your device".into();
         let f = facts(d.iter().find(|x| x.name == "studio").unwrap(), "home", 10_000);
         assert_eq!(f[0], ("Joined".to_string(), "Your device".to_string()));
         assert!(f.iter().all(|(l, _)| l != "Address"), "addresses are on the page, copyable");
@@ -1824,43 +1631,34 @@ mod tests {
         assert!(f.iter().all(|(l, _)| l != "Kind" && l != "Route"), "no tier words, no route (the status says it)");
     }
 
-    #[test]
-    fn words_follow_the_devices_view() {
-        assert_eq!(ago(59), "just now");
-        assert_eq!(ago(60), "1 minute ago");
-        assert_eq!(ago(3599), "59 minutes ago");
-        assert_eq!(ago(3600), "1 hour ago");
-        assert_eq!(ago(7200), "2 hours ago");
-        assert_eq!(ago(86_400), "1 day ago");
-        assert_eq!(ago(10 * 86_400), "10 days ago");
-        assert_eq!(span_words(60), "1 minute");
-        assert_eq!(span_words(61), "2 minutes");
-        assert_eq!(span_words(3600), "1 hour");
-        assert_eq!(span_words(3601), "2 hours");
-        assert_eq!(span_words(86_400), "1 day");
-        assert_eq!(span_words(86_401), "2 days");
-        assert_eq!(route_word("lan"), "local network");
-        assert_eq!(route_word("relay"), "relayed");
-    }
-
-    fn fleet_json() -> Vec<Device> {
-        devices(&json!({"data": {"devices": [
-            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "lockdown": true},
-            {"name": "laptop", "tier": "FLEET", "online": false, "lastSeen": 1000},
-            {"name": "mini", "tier": "MESH", "online": null},
-            {"name": "guest-box", "tier": "EPHEMERAL", "online": true, "ephemeral": true},
-            {"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "route": "relay"},
-            {"name": "phone", "tier": "PAIRED", "online": false},
-            {"name": "devbox", "tier": "NEEDS REVIEW", "online": false},
-            {"name": "0c4f1a9e2b7d8a3c5e61", "tier": "KEY", "online": true, "ephemeral": true, "membership": {"groups": ["ci"]}},
-            {"name": "3b9e07d1c4a2f65e8d10", "tier": "KEY", "online": false, "ephemeral": true, "membership": {"groups": ["ci"]}},
-            {"name": "5f21a8c09e3d7b4a6c12", "tier": "KEY", "online": true, "ephemeral": false, "membership": {"groups": ["servers"]}}
-        ]}}))
-    }
+    fn fleet_json() -> List {
+        let rows = [
+            (json!({"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "lockdown": true}), "own", "online · direct · locked down", "locked down"),
+            (json!({"name": "laptop", "tier": "FLEET", "online": false, "lastSeen": 1000}), "own_offline", "offline · last seen 1 hour ago", "1 hour ago"),
+            (json!({"name": "mini", "tier": "MESH", "online": null}), "own", "not reached from here yet", "not reached yet"),
+            (json!({"name": "guest-box", "tier": "EPHEMERAL", "online": true, "ephemeral": true}), "temporary", "online", "online"),
+            (json!({"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "route": "relay"}), "people", "online · relayed", "relayed"),
+            (json!({"name": "phone", "tier": "PAIRED", "online": false}), "paired", "offline", "offline"),
+            (json!({"name": "devbox", "tier": "NEEDS REVIEW", "online": false}), "review", "offline", "offline"),
+            (json!({"name": "0c4f1a9e2b7d8a3c5e61", "tier": "KEY", "online": true, "ephemeral": true, "membership": {"groups": ["ci"]}}), "key", "online", "online"),
+            (json!({"name": "3b9e07d1c4a2f65e8d10", "tier": "KEY", "online": false, "ephemeral": true, "membership": {"groups": ["ci"]}}), "key", "offline", "offline"),
+            (json!({"name": "5f21a8c09e3d7b4a6c12", "tier": "KEY", "online": true, "ephemeral": false, "membership": {"groups": ["servers"]}}), "key", "online", "online"),
+        ];
+        let mut all: Vec<serde_json::Value> = rows.into_iter().map(|(r, sec, st, sh)| viewed(r, sec, st, sh, "nothing here")).collect();
+        // The core lists rows by name; the key members appear in their groups.
+        all.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        let groups = json!([
+            {"key": "group:t:ci", "temporary": true, "groups": ["ci"], "label": "2 runners", "detail": "1 of 2 online · group ci · through a join key",
+             "online": 1, "right": "1 of 2 online", "section": "temporary", "members": ["0c4f1a9e2b7d8a3c5e61", "3b9e07d1c4a2f65e8d10"]},
+            {"key": "group:l:servers", "temporary": false, "groups": ["servers"], "label": "1 device", "detail": "group servers · through a join key",
+             "online": 1, "right": "online", "section": "own", "members": ["5f21a8c09e3d7b4a6c12"]}
+        ]);
+        list(&json!({"data": {"devices": all, "groups": groups}}))    }
 
     #[test]
     fn the_sidebar_is_the_devices_view() {
-        let sb = sidebar(&fleet_json(), "", 4600);
+        let l = fleet_json();
+        let sb = sidebar(&l.devices, &l.groups, "");
         let names = |r: &[SideRow]| r.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&sb.own), ["mini", "studio", "1 device"]);
         assert_eq!(names(&sb.own_off), ["laptop"]);
@@ -1881,17 +1679,19 @@ mod tests {
         assert_eq!(sb.order(false, false), ["mini", "studio", "group:l:servers", "jane-laptop", "phone", "devbox"]);
         assert_eq!(sb.order(true, true).len(), 9);
         // The filter reaches a group by its group name.
-        assert_eq!(names(&sidebar(&fleet_json(), "ci", 4600).temp), ["2 runners"]);
+        assert_eq!(names(&sidebar(&l.devices, &l.groups, "ci").temp), ["2 runners"]);
     }
 
     #[test]
     fn a_device_page_glances_and_copies() {
-        let d = fleet_json();
+        let d = fleet_json().devices;
         let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
-        assert_eq!(glance(&by("studio"), Some(14), 0), [("Route".to_string(), "Direct".to_string()), ("Latency".to_string(), "14 ms".to_string())]);
-        assert_eq!(glance(&by("mini"), None, 0), [("Route".to_string(), "Not reached from here yet".to_string())]);
-        assert!(glance(&by("laptop"), None, 4600)[0].1.ends_with("(1 hour ago)"));
-        assert_eq!(status_line(&by("studio"), 0), "online · direct · locked down");
+        // The core's facts, and the measured latency beside them while online.
+        let mut studio = by("studio");
+        studio.view.glance = vec![("Route".into(), "Direct".into())];
+        assert_eq!(glance(&studio, Some(14)), [("Route".to_string(), "Direct".to_string()), ("Latency".to_string(), "14 ms".to_string())]);
+        assert_eq!(glance(&by("mini"), Some(14)), vec![], "no latency for a device not known online");
+        assert_eq!(by("studio").view.status_line, "online · direct · locked down");
         let ok = json!({"ok": true, "data": {"rtt_ms": 42}});
         assert_eq!(reach_rtt(Some(&ok)), Some(42));
         assert_eq!(reach_rtt(Some(&json!({"ok": false}))), None);
@@ -1924,23 +1724,19 @@ mod tests {
     }
 
     #[test]
-    fn who_can_do_what_here_names_your_devices_as_one() {
-        let d = devs();
-        let owner_closed = json!({"lines": [{"subject": "shell", "state": "owner-closed", "who": []}]});
-        let h = here_lines(&d, "This Mac", Some(&owner_closed), 2000);
-        assert_eq!(h.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["Send files", "Open folders", "Open a shell", "Connect to a service"], "no ask-to-send before send-as-request");
-        assert_eq!(h[0].who, "jane, nas, studio", "not every one of yours holds files (dvps does not)");
-        assert_eq!(h[1].who, "nas");
-        assert_eq!(h[1].chips, [("nas".to_string(), when_word(5000, 2000))], "an end under 24 h is a chip");
-        assert_eq!(h[3].who, "");
-        assert!(h[2].nobody.contains("is your primary device"), "the view says owner-closed");
-        assert_eq!(here_lines(&d, "This Mac", None, 0)[2].nobody, "Nobody.", "no view: no reason is invented");
-        assert_eq!(here_lines(&d, "This Mac", None, 0)[3].nobody, "Nobody.");
-        let mut all = d.clone();
-        for x in all.iter_mut().filter(|x| is_mine(x)) {
-            x.caps = vec!["transfer".into()];
-        }
-        assert_eq!(here_lines(&all, "This Mac", None, 0)[0].who, "your devices, jane");
+    fn who_can_do_what_here_is_the_cores_list() {
+        let v = json!({"data": {"here": [
+            {"cap": "transfer", "label": "Send files", "who": "your devices, jane", "chips": [], "nobody": "Nobody."},
+            {"cap": "mount", "label": "Open folders", "who": "nas", "chips": [["nas", "13:20"]], "nobody": "Nobody."},
+            {"cap": "shell", "label": "Open a shell", "who": "", "chips": [], "nobody": "Nobody."},
+            {"cap": "connect", "label": "Connect to a service", "who": "", "chips": [], "nobody": "Nobody."}
+        ]}});
+        let h = here_lines(&v);
+        assert_eq!(h.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["Send files", "Open folders", "Open a shell", "Connect to a service"]);
+        assert_eq!((h[0].who.as_str(), h[1].who.as_str(), h[3].who.as_str()), ("your devices, jane", "nas", ""));
+        assert_eq!(h[1].chips, [("nas".to_string(), "13:20".to_string())]);
+        assert_eq!(h[2].nobody, "Nobody.");
+        assert!(here_lines(&json!({})).is_empty(), "the envelope's `data.here` only");
     }
 
     /// The contract's shape (docs/requests-contract.md section 4): the spec's
@@ -2083,21 +1879,22 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p}: {e}"))).unwrap()
         };
         let now = 1_796_965_000;
-        let devs = devices(&get("devices"));
+        let list = list(&get("devices"));
+        let devs = list.devices;
         assert_eq!(devs.len(), 2, "both key members read");
         assert!(devs.iter().all(is_key_member), "a key member is not listed as one of your devices");
-        let sb = sidebar(&devs, "", now);
+        let sb = sidebar(&devs, &list.groups, "");
         for r in sb.own.iter().chain(&sb.own_off).chain(&sb.temp) {
             plain_of("a sidebar row", &format!("{} | {} | {} | {}", r.name, r.right, r.spoken, r.line));
         }
-        for g in key_groups(&devs) {
-            plain_of("a key group", &format!("{} | {}", g.label(), g.detail()));
+        for g in &list.groups {
+            plain_of("a key group", &format!("{} | {}", g.label, g.detail));
         }
         for d in &devs {
             plain_of("a device name", &d.shown());
-            plain_of("a status line", &status_line(d, now));
-            plain_of("a short status", &short_status(d, now));
-            for (k, v) in facts(d, "ci", now).iter().chain(&glance(d, None, now)).chain(&addresses(d)) {
+            plain_of("a status line", &d.view.status_line);
+            plain_of("a short status", &d.view.short_status);
+            for (k, v) in facts(d, "ci", now).iter().chain(&glance(d, None)).chain(&addresses(d)) {
                 if !["Address", "Mesh", "Name on your mesh"].contains(&k.as_str()) {
                     plain_of(&format!("the fact {k}"), v);
                 }
@@ -2162,7 +1959,9 @@ mod tests {
         let key = "81eb37bf".repeat(8);
         let pending = json!({"ok": true, "count": 1, "items": [{"summary": format!("enrol {key} (until revoked)"), "queued_by_name": "studio"}]});
         let f = fleet(Some(&owner), Some(&pending), None, "This Mac");
-        assert_eq!(f.lines[1].2, "enrol key 81eb 37bf (until revoked) · from studio");
+        // The machine summary carries the key; the window draws only the
+        // core's sentence, and says "a change" where the core gave none.
+        assert_eq!(f.lines[1].2, "a change · from studio");
         assert!(!f.lines[1].2.contains(&key));
     }
 
@@ -2174,7 +1973,7 @@ mod tests {
             {"kind": "passkey", "label": "YubiKey", "here": false, "live": true},
             {"kind": "passkey", "label": "old", "here": false, "live": false}
         ]});
-        let pending = json!({"ok": true, "count": 1, "items": [{"summary": "Freeze old-laptop", "queued_by_name": "studio"}]});
+        let pending = json!({"ok": true, "count": 1, "items": [{"summary": "Freeze old-laptop", "sentence": "Freeze old-laptop", "queued_by_name": "studio"}]});
         let keys = json!({"keys": [{"name": "home-servers", "used": 3}, {"key_id": "3f9c", "uses": 1, "used": 0}]});
         let f = fleet(Some(&owner), Some(&pending), Some(&keys), "This Mac");
         assert!(f.here);

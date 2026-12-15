@@ -38,6 +38,13 @@ fn main() {
         println!("tunlion-tray {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    // `--print-menu`: read tunlion once and print the menu the tray would
+    // draw, as JSON lines (the one-interface proof; it takes no lock and
+    // shows nothing).
+    if args.iter().any(|a| a == "--print-menu") {
+        app::print_menu();
+        return;
+    }
     // One tray per user. After an update, the old tray is still exiting when
     // the new one starts, so the new one waits for the lock.
     let tries = if args.iter().any(|a| a == "--restarted") { 40 } else { 1 };

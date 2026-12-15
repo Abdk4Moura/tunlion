@@ -170,7 +170,9 @@ export component Button inherits Rectangle {
     property <bool> primary: kind == ButtonKind.primary;
     property <bool> quiet: kind == ButtonKind.quiet;
     height: Control.height;
-    min-width: label.preferred-width + (icon != "" ? 14px + Space.s4 + 2px : 0px) + (quiet ? 0px : 2 * Space.s12);
+    // Never narrower than the control is tall: a quiet button has no padding,
+    // and one whose text cannot be measured (no font) would have no target.
+    min-width: max(label.preferred-width + (icon != "" ? 14px + Space.s4 + 2px : 0px) + (quiet ? 0px : 2 * Space.s12), Control.height);
     preferred-width: self.min-width;
     horizontal-stretch: 0;
     border-radius: Radius.control;

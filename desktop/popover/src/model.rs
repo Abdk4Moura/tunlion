@@ -207,7 +207,7 @@ mod tests {
     }
 
     fn report(asks: Vec<Ask>) -> RequestsReport {
-        let mut v = serde_json::json!({"api_version": 1, "asks": [], "devices": {"online": 1, "total": 2}, "ending_soon": [], "ok": true, "verb": "requests"});
+        let mut v = serde_json::json!({"api_version": 1, "asks": [], "devices": {"line": "1 of 2 online", "online": 1, "total": 2}, "ending_soon": [], "ok": true, "verb": "requests"});
         v["asks"] = serde_json::to_value(asks).unwrap();
         serde_json::from_value(v).unwrap()
     }

@@ -238,8 +238,21 @@ pub struct AccessRequest {
 /// is null when no daemon answered, so nobody can say: never a guessed zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCounts {
+    /// The count in words: "2 of 3 online", or "3 devices" when nobody can say.
+    pub line: String,
     pub online: Option<u32>,
     pub total: u32,
+}
+
+impl DeviceCounts {
+    /// The counts and their words, said once. Pure.
+    pub fn new(online: Option<u32>, total: u32) -> DeviceCounts {
+        let line = match online {
+            Some(on) => format!("{on} of {total} online"),
+            None => format!("{total} devices"),
+        };
+        DeviceCounts { line, online, total }
+    }
 }
 
 /// A device whose access here ends within the next 7 days: the EARLIEST end
@@ -255,12 +268,25 @@ pub struct EndingSoon {
     pub caps: Vec<String>,
     /// When its access (or `cap`) here ends, in Unix seconds.
     pub ends: u64,
+    /// The capabilities extending this row extends: `cap` when it has one,
+    /// else everything the device may use here.
+    pub covers: Vec<String>,
+    /// The window an Extend asks for, one hour past this end: "70m".
+    pub extend: String,
+    /// The row in words: "dana · ends in 2d", "dvps · shell ends in 3h".
+    pub line: String,
     pub name: String,
 }
 
 /// How long before an end the owner gets a heads-up (the tray's "ends in 10
 /// min · Extend"), and the requester a warning when it uses the capability.
 pub const HEADS_UP_SECS: u64 = 15 * 60;
+
+/// "ends in 3h", "ends in 2d": how far off an end is, said once. Pure.
+pub fn ends_words(now: u64, ends: u64) -> String {
+    let d = ends.saturating_sub(now);
+    if d < 86_400 { format!("ends in {}h", (d / 3600).max(1)) } else { format!("ends in {}d", d / 86_400) }
+}
 
 impl EndingSoon {
     /// Does this end warrant a heads-up at `now`? Pure.

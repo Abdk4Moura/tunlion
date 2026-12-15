@@ -13,17 +13,17 @@ use tunlion_desktop_common as common;
 /// last seen, mesh name, address, lockdown and join-key groups.
 pub mod devices {
     use super::*;
-    pub use crate::window_model::Device;
+    pub use crate::window_model::{Device, List};
 
     pub const ARGV: [&str; 2] = ["devices", "--json"];
 
     /// The typed list from `devices --json`. Pure.
-    pub fn parse(v: &Value) -> Vec<Device> {
-        crate::window_model::devices(v)
+    pub fn parse(v: &Value) -> List {
+        crate::window_model::list(v)
     }
 
     /// Read them now (None: tunlion did not answer in `limit`).
-    pub fn read(limit: Duration) -> Option<Vec<Device>> {
+    pub fn read(limit: Duration) -> Option<List> {
         common::run_json(&ARGV, limit).map(|v| parse(&v))
     }
 }
@@ -478,7 +478,7 @@ mod tests {
         assert_eq!(lockdown::off_outcome(None), lockdown::Off::Unknown);
         let r = reach::parse(&json!({"ok": true, "data": {"direct": true, "rtt_ms": 14}}));
         assert_eq!(r, reach::Reach { ok: true, direct: true, rtt_ms: Some(14) });
-        assert_eq!(devices::parse(&json!({"data": {"devices": [{"name": "a", "tier": "FLEET", "lockdown": true}]}}))[0].lockdown, Some(true));
+        assert_eq!(devices::parse(&json!({"data": {"devices": [{"name": "a", "tier": "FLEET", "lockdown": true}]}})).devices[0].lockdown, Some(true));
     }
 
     /// The join key never shows in a Debug line (logs, panics), and a

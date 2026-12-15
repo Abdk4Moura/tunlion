@@ -65,9 +65,12 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dev {
     pub name: String,
-    pub online: bool,
-    pub route: Option<String>,
-    pub last_seen: Option<u64>,
+    /// The core's `online`: None when it cannot say (never "offline").
+    pub online: Option<bool>,
+    /// The core's `view.rank`: its place in a short list.
+    pub rank: u64,
+    /// The core's `view.statusLine`, as given.
+    pub status_line: String,
 }
 
 /// How `tunlion` is reachable on the command line.
@@ -118,36 +121,6 @@ pub struct Ctx<'a> {
 pub const NOTIFICATIONS_OFF: &str = "Notifications are off for tunlion";
 pub const NOTIFICATIONS_TURN_ON: &str = "Turn them on in System Settings…";
 
-fn seen(now: u64, t: Option<u64>) -> String {
-    // 0 is "never seen" (an older `devices --json` wrote 0), not 1970.
-    let Some(t) = t.filter(|t| *t > 0) else { return "offline".into() };
-    // The devices view's words (W7): "last seen 3 hours ago".
-    let d = now.saturating_sub(t);
-    let ago = match d {
-        0..=59 => "just now".to_string(),
-        60..=119 => "1 minute ago".into(),
-        120..=3599 => format!("{} minutes ago", d / 60),
-        3600..=7199 => "1 hour ago".into(),
-        7200..=86_399 => format!("{} hours ago", d / 3600),
-        86_400..=172_799 => "1 day ago".into(),
-        _ => format!("{} days ago", d / 86_400),
-    };
-    format!("last seen {ago}")
-}
-
-fn route_word(r: &Option<String>) -> &'static str {
-    match r.as_deref() {
-        Some("lan") | Some("local") => "local network",
-        Some("relay") => "online, relayed",
-        _ => "online",
-    }
-}
-
-fn ends_word(now: u64, ends: u64) -> String {
-    let d = ends.saturating_sub(now);
-    if d < 86400 { format!("ends in {}h", (d / 3600).max(1)) } else { format!("ends in {}d", d / 86400) }
-}
-
 pub fn build(c: &Ctx) -> Vec<Item> {
     let mut m = Vec::new();
     let up = c.snap.status.as_ref().is_some_and(|s| s.up());
@@ -167,10 +140,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     let status = c.snap.status.as_ref().unwrap();
     let who = c.snap.me.clone().unwrap_or_else(|| "this device".into());
     let line = match c.snap.requests.as_ref().map(|r| &r.devices) {
-        Some(d) => match d.online {
-            Some(on) => format!("tunlion on {who} · {on} of {} online", d.total),
-            None => format!("tunlion on {who} · {} devices", d.total),
-        },
+        Some(d) => format!("tunlion on {who} · {}", d.line),
         None => format!("tunlion on {who}"),
     };
     m.push(Item::Label(line));
@@ -257,7 +227,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         .devices
         .iter()
         .map(|d| Item::Action {
-            label: format!("{} · {}", d.name, if d.online { route_word(&d.route).to_string() } else { seen(c.snap.now, d.last_seen) }),
+            label: format!("{} · {}", d.name, d.status_line),
             cmd: Cmd::Open(View::Window(format!("device={}", d.name))),
         })
         .collect();
@@ -272,10 +242,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
                     .ending_soon
                     .iter()
                     .map(|e| Item::Action {
-                        label: match &e.cap {
-                            Some(cap) => format!("{} · {cap} {}", e.name, ends_word(c.snap.now, e.ends)),
-                            None => format!("{} · {}", e.name, ends_word(c.snap.now, e.ends)),
-                        },
+                        label: e.line.clone(),
                         cmd: Cmd::Open(View::Window(format!("device={}", e.name))),
                     })
                     .collect(),
@@ -376,14 +343,14 @@ mod tests {
                     Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None },
                     Ask { accept: None, ago: "2m ago".into(), capability: "mount".into(), id: 4, peer: "web".into(), wants: Some("never".into()) },
                 ],
-                devices: DeviceCounts { online: Some(1), total: 2 },
-                ending_soon: vec![EndingSoon { cap: None, caps: vec![], ends: 100 + 2 * 86400, name: "dana".into() }],
+                devices: DeviceCounts { line: "1 of 2 online".into(), online: Some(1), total: 2 },
+                ending_soon: vec![EndingSoon { cap: None, caps: vec![], ends: 100 + 2 * 86400, covers: vec![], extend: String::new(), line: "dana · ends in 2d".into(), name: "dana".into() }],
                 ok: true,
                 owner_asks: vec![],
                 phone_available: false,
                 verb: "requests".into(),
             }),
-            devices: vec![Dev { name: "phone".into(), online: true, route: Some("lan".into()), last_seen: None }],
+            devices: vec![Dev { name: "phone".into(), online: Some(true), rank: 0, status_line: "online · local network".into() }],
             me: Some("laptop".into()),
             now: 100,
             ..Default::default()
@@ -426,7 +393,7 @@ mod tests {
             access_requests: vec![q.clone()],
             api_version: 1,
             asks: vec![],
-            devices: DeviceCounts { online: Some(1), total: 1 },
+            devices: DeviceCounts { line: "1 of 1 online".into(), online: Some(1), total: 1 },
             ending_soon: vec![],
             ok: true,
             owner_asks: vec![],
@@ -532,15 +499,15 @@ mod tests {
     #[test]
     fn an_end_in_ten_minutes_gets_a_heads_up_with_extend() {
         let now = 1_800_000_000;
-        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dvps".into() };
-        let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, name: "studio".into() };
+        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, covers: vec!["shell".into()], extend: "11m".into(), line: "dvps · shell ends in 1h".into(), name: "dvps".into() };
+        let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, covers: vec!["mount".into()], extend: "240m".into(), line: "studio · mount ends in 3h".into(), name: "studio".into() };
         let snap = Snapshot {
             status: Some(up()),
             requests: Some(RequestsReport {
                 access_requests: vec![],
                 api_version: 1,
                 asks: vec![],
-                devices: DeviceCounts { online: Some(1), total: 2 },
+                devices: DeviceCounts { line: "1 of 2 online".into(), online: Some(1), total: 2 },
                 ending_soon: vec![soon.clone(), later],
                 ok: true,
                 owner_asks: vec![],
@@ -571,13 +538,22 @@ mod tests {
         assert!(matches!(heads_up_item(now, &all), Item::Action { cmd: Cmd::Open(_), .. }));
     }
 
-    /// A device never seen has lastSeen null (or 0 from an older CLI): it
-    /// reads "offline", never "seen 20423d ago".
+    /// The tray draws the core's words for a device and never makes its own:
+    /// a device the core cannot say is online is never drawn as offline.
     #[test]
-    fn never_seen_is_offline_not_1970() {
-        assert_eq!(seen(1_800_000_000, Some(0)), "offline");
-        assert_eq!(seen(1_800_000_000, None), "offline");
-        assert_eq!(seen(1_800_000_000, Some(1_800_000_000 - 120)), "last seen 2 minutes ago");
+    fn a_device_row_is_the_cores_status_line() {
+        let snap = Snapshot {
+            status: Some(up()),
+            devices: vec![
+                Dev { name: "phone".into(), online: Some(true), rank: 0, status_line: "online · local network".into() },
+                Dev { name: "nas".into(), online: None, rank: 0, status_line: "not reached from here yet".into() },
+            ],
+            ..Default::default()
+        };
+        let m = build(&Ctx { snap: &snap, mode: "app", autostart: None, path: &PathState::Ours, starting: false, updates: false, notifications_off: false });
+        let devs = m.iter().find_map(|i| match i { Item::Sub { label, items } if label == "Devices" => Some(items), _ => None }).unwrap();
+        let l: Vec<String> = devs.iter().filter_map(|i| match i { Item::Action { label, .. } => Some(label.clone()), _ => None }).collect();
+        assert_eq!(l, ["phone · online · local network", "nas · not reached from here yet"]);
     }
 
     #[test]
@@ -598,7 +574,7 @@ mod tests {
                 access_requests: vec![],
                 api_version: 1,
                 asks: vec![Ask { accept: None, ago: "now".into(), capability: "shell".into(), id: 5, peer: "jane".into(), wants: Some("31535999s".into()) }],
-                devices: DeviceCounts { online: Some(1), total: 1 },
+                devices: DeviceCounts { line: "1 of 1 online".into(), online: Some(1), total: 1 },
                 ending_soon: vec![],
                 ok: true,
                 owner_asks: vec![],

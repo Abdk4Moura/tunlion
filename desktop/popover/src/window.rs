@@ -81,7 +81,9 @@ pub struct State {
     sel: String,
     filter: String,
     /// `devices NAME --json` (#964) for the device shown, when the CLI has it.
-    view: Option<(String, Value)>,
+    /// `devices --json`'s join-key groups and who-may-do-what lines, as the core lists them.
+    groups: Vec<wm::KeyGroup>,
+    here_rows: Vec<wm::Here>,
     check: HashMap<String, (i32, String)>,
     /// The round trip the last Check connection measured, by device.
     rtt: HashMap<String, u64>,
@@ -235,7 +237,8 @@ impl State {
             fleet: wm::Fleet::default(),
             sel: "this".into(),
             filter: String::new(),
-            view: None,
+            groups: vec![],
+            here_rows: vec![],
             check: HashMap::new(),
             rtt: HashMap::new(),
             off_open: false,
@@ -301,7 +304,7 @@ impl State {
     /// elsewhere): go to this device's page, not a blank one.
     fn leave_gone_page(&mut self) {
         let gone = if self.is_group() {
-            !wm::key_groups(&self.devices).iter().any(|g| g.key == self.sel)
+            !self.groups.iter().any(|g| g.key == self.sel)
         } else {
             self.is_device() && !self.devices.iter().any(|d| d.name == self.sel)
         };
@@ -318,7 +321,7 @@ impl State {
 
     /// The sidebar, as the devices view orders it.
     fn sidebar(&self) -> wm::Sidebar {
-        wm::sidebar(&self.devices, &self.filter, self.now)
+        wm::sidebar(&self.devices, &self.groups, &self.filter)
     }
 
     /// The sidebar's order, for Up and Down: what is shown, folds included
@@ -336,7 +339,7 @@ impl State {
 
     /// Is the asker one of your devices or a person (None: not known here).
     fn person(&self, peer: &str) -> Option<bool> {
-        self.device(peer).map(|d| !wm::is_mine(d))
+        self.device(peer).map(|d| !d.view.mine)
     }
 
     fn preview_str(&self, path: &str) -> Option<String> {
@@ -378,9 +381,9 @@ fn fact((label, value): &(String, String)) -> Fact {
     Fact { label: label.clone().into(), value: value.clone().into() }
 }
 
-fn device_item(d: &wm::Device, now: u64) -> DeviceItem {
-    let status = wm::status_line(d, now);
-    let line = wm::row_line(d);
+fn device_item(d: &wm::Device) -> DeviceItem {
+    let status = d.view.status_line.clone();
+    let line = d.view.caps_line.clone();
     DeviceItem {
         // The key addresses the device by its whole name; the drawn name is
         // cleaned, and a marked row says why it may look like another.
@@ -391,13 +394,13 @@ fn device_item(d: &wm::Device, now: u64) -> DeviceItem {
             Some(false) => 0,
             None => -1,
         },
-        person: !wm::is_mine(d),
-        kind: if wm::is_mine(d) { 0 } else { 1 },
+        person: !d.view.mine,
+        kind: if d.view.mine { 0 } else { 1 },
         warn: d.lockdown == Some(true),
         spoken: format!("{}, {status}, {line}", d.shown()).into(),
         line: d.mark.clone().unwrap_or(line).into(),
-        right: wm::short_status(d, now).into(),
-        chip: wm::end_chip(d, now).into(),
+        right: d.view.short_status.clone().into(),
+        chip: wm::end_chip(d).into(),
     }
 }
 
@@ -635,7 +638,7 @@ fn render_sidebar(ui: &AppWindow, s: &State) {
         Some(_) => 0,
         None => -1,
     });
-    let mine_all: Vec<&wm::Device> = s.devices.iter().filter(|d| wm::is_mine(d)).collect();
+    let mine_all: Vec<&wm::Device> = s.devices.iter().filter(|d| d.view.mine).collect();
     let online = mine_all.iter().filter(|d| d.online == Some(true)).count();
     let mut sub = vec![os_word().to_string()];
     if s.fleet.here {
@@ -664,10 +667,8 @@ fn render_sidebar(ui: &AppWindow, s: &State) {
 }
 
 fn render_this(ui: &AppWindow, s: &State) {
-    let own = s.view.as_ref().filter(|(n, _)| *n == s.me).map(|(_, v)| v);
-    let lines = wm::here_lines(&s.devices, &s.here, own, s.now);
     ui.set_here_lines(list(
-        lines
+        s.here_rows
             .iter()
             .map(|l| {
                 let names: Vec<&str> = if l.who.is_empty() { vec![] } else { l.who.split(", ").collect() };
@@ -695,20 +696,18 @@ fn render_this(ui: &AppWindow, s: &State) {
 
 fn render_device(ui: &AppWindow, s: &State) {
     let Some(d) = s.device(&s.sel).cloned() else { return };
-    let person = !wm::is_mine(&d);
+    let person = !d.view.mine;
     let off = d.online != Some(true);
-    let view = s.view.as_ref().filter(|(n, _)| *n == d.name).map(|(_, v)| v);
-    let theirs = view.and_then(|v| wm::their_caps(v, &s.me));
-    // Its groups: its own view (#964) where there is one, else what the join
-    // key it used says (`devices --json` membership, `join-keys --json`).
-    let groups = view.map(wm::view_groups).filter(|g| !g.is_empty()).unwrap_or_else(|| {
+    // Its groups: what the join key it used says (`devices --json`
+    // membership, `join-keys --json`).
+    let groups = {
         let g = if d.groups.is_empty() { s.fleet.groups_of(&d.name) } else { d.groups.clone() };
         g.join(", ")
-    });
-    ui.set_device(device_item(&d, s.now));
-    ui.set_device_status(wm::status_line(&d, s.now).into());
+    };
+    ui.set_device(device_item(&d));
+    ui.set_device_status(d.view.status_line.clone().into());
     let rtt = s.rtt.get(&d.name).copied();
-    sync(ui.get_device_glance(), wm::glance(&d, rtt, s.now).iter().map(fact).collect(), |m| ui.set_device_glance(m));
+    sync(ui.get_device_glance(), wm::glance(&d, rtt).iter().map(fact).collect(), |m| ui.set_device_glance(m));
     sync(ui.get_device_addrs(), wm::addresses(&d).iter().map(fact).collect(), |m| ui.set_device_addrs(m));
     ui.set_device_lock(d.lockdown == Some(true));
     ui.set_lock_busy(s.lock_busy.as_ref().is_some_and(|x| x.as_deref() == Some(d.name.as_str())));
@@ -721,9 +720,8 @@ fn render_device(ui: &AppWindow, s: &State) {
         }
         .into(),
     );
-    // A verb runs now when the device is online and, where its own view is
-    // known, it lets this device do it. Unknown: the CLI says when it runs.
-    let can = |c: &str| !off && theirs.as_ref().is_none_or(|t| t.iter().any(|x| x == c));
+    // A verb runs now when the device is online and the core says it may.
+    let can = |c: &str| !off && d.view.may(c);
     ui.set_can_shell(can("shell"));
     ui.set_can_files(can("transfer"));
     ui.set_can_folders(can("mount"));
@@ -798,12 +796,12 @@ fn render_device(ui: &AppWindow, s: &State) {
         lines.push(PlainRow { subj: s.here.clone().into(), obj: their_device.unwrap_or(d.shown()).into(), caps: "files".into(), extra: "".into(), chip: "".into() });
         ui.set_grant_remote(true);
     } else {
-        let p = wm::plain_lines(&d, &s.here, theirs.as_deref(), s.now);
-        if person && !d.caps.is_empty() && wm::first_end(&d).is_some() {
+        let p = wm::plain_lines(&d, &s.here);
+        if person && d.view.holds && !d.view.ends.is_empty() {
             grant_line = 0;
         }
         lines.extend(p.iter().map(plain_row));
-        if d.caps.is_empty()
+        if !d.view.holds
             && let Some(t) = s.ended.get(&d.name)
             && let Some(l) = lines.first_mut()
         {
@@ -821,18 +819,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_grant_line(grant_line);
     ui.set_grants_live(s.grants.is_some());
     ui.set_grant_busy(s.grant_busy);
-    let paused = view.is_some_and(|v| v["outsiders_paused"].as_bool() == Some(true));
-    ui.set_reach(
-        if person && !off {
-            match d.route.as_deref() {
-                Some("relay") => format!("{} is online through the relay: it works, but slower.", d.shown()),
-                _ => format!("{} is reachable directly.", d.shown()),
-            }
-        } else {
-            wm::reach_sentence(&d, &s.here, s.running, paused, s.now)
-        }
-        .into(),
-    );
+    ui.set_reach(d.view.reach.clone().into());
     let (ck, text) = s.check.get(&d.name).cloned().unwrap_or((0, String::new()));
     ui.set_check(ck);
     ui.set_check_text(text.into());
@@ -853,12 +840,12 @@ fn render_device(ui: &AppWindow, s: &State) {
 /// A group of join-key members: its label, what it is, and each member by
 /// its key name (the only name it has; folded, as `devices -v` lists them).
 fn render_group(ui: &AppWindow, s: &State) {
-    let g = wm::key_groups(&s.devices).into_iter().find(|g| g.key == s.sel);
-    ui.set_group_title(g.as_ref().map(wm::KeyGroup::label).unwrap_or_else(|| "No devices".into()).into());
+    let g = s.groups.iter().find(|g| g.key == s.sel).cloned();
+    ui.set_group_title(g.as_ref().map(|g| g.label.clone()).unwrap_or_else(|| "No devices".into()).into());
     ui.set_group_sub(
         match &g {
-            Some(g) if g.temporary => format!("{}. Temporary: each one is removed when it ends.", crate::upper_first(&g.detail())),
-            Some(g) => format!("{}.", crate::upper_first(&g.detail())),
+            Some(g) if g.temporary => format!("{}. Temporary: each one is removed when it ends.", crate::upper_first(&g.detail)),
+            Some(g) => format!("{}.", crate::upper_first(&g.detail)),
             None => "These devices are no longer listed here.".into(),
         }
         .into(),
@@ -866,7 +853,7 @@ fn render_group(ui: &AppWindow, s: &State) {
     let members: Vec<Fact> = g
         .iter()
         .flat_map(|g| g.members.iter())
-        .map(|m| Fact { label: m.shown().into(), value: wm::status_line(m, s.now).into() })
+        .map(|m| Fact { label: m.shown().into(), value: m.view.status_line.clone().into() })
         .collect();
     sync(ui.get_group_members(), members, |m| ui.set_group_members(m));
 }
@@ -982,7 +969,6 @@ struct Read {
     /// `grants --json` (#1002), when asked: Some(None) where the CLI has no
     /// such command.
     grants: Option<Option<Value>>,
-    view: Option<(String, Option<Value>)>,
 }
 
 struct Want {
@@ -990,7 +976,6 @@ struct Want {
     settings: bool,
     fleet: bool,
     grants: bool,
-    view: Option<String>,
 }
 
 fn read(w: Want) -> Read {
@@ -1006,11 +991,6 @@ fn read(w: Want) -> Read {
         pending: if fleet { common::run_json(&["pending", "list", "--json"], READ) } else { None },
         keys: if fleet { common::run_json(&["join-keys", "--json"], READ) } else { None },
         grants: w.grants.then(|| common::run_json(&["grants", "--json"], READ).filter(|v| v["ok"] == true)),
-        // #964's view of one device; where the CLI has none, nothing.
-        view: w.view.map(|n| {
-            let v = common::run_json(&["devices", &n, "--json"], READ).filter(|v| v.get("lines").is_some());
-            (n, v)
-        }),
     }
 }
 
@@ -1028,9 +1008,11 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     match r.devices {
         Some(v) => {
             s.devices = wm::devices(&v);
+            s.groups = wm::key_groups(&v, &s.devices);
+            s.here_rows = wm::here_lines(&v);
             // "ended HH:MM" lasts while the device holds nothing here: once
             // it holds something again, a later end is not that one.
-            let holding: Vec<String> = s.devices.iter().filter(|d| !d.caps.is_empty()).map(|d| d.name.clone()).collect();
+            let holding: Vec<String> = s.devices.iter().filter(|d| d.view.holds).map(|d| d.name.clone()).collect();
             s.ended.retain(|n, _| !holding.contains(n));
             s.read_failed = None;
             s.read_at = s.now;
@@ -1087,9 +1069,6 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
         s.fleet = wm::fleet(owner.as_ref(), r.pending.as_ref(), r.keys.as_ref(), &here);
         s.leave_fleet_page();
     }
-    if let Some((n, v)) = r.view {
-        s.view = v.map(|v| (n, v));
-    }
     if let Some(g) = r.grants {
         s.grants = g.as_ref().and_then(common::grants::parse);
     }
@@ -1111,26 +1090,18 @@ struct Ctx {
 impl Ctx {
     fn load(&self, me: bool, settings: bool, fleet: bool) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let (generation, view, grants) = {
+        let (generation, grants) = {
             let mut s = self.st.borrow_mut();
             s.loading = true;
-            // A device page reads that device's own view; This Mac its own.
-            let view = if s.is_device() {
-                Some(s.sel.clone())
-            } else if s.sel == "this" {
-                Some(s.me.clone())
-            } else {
-                None
-            };
             let grants = s.is_device() || s.sel == "requests";
-            (s.begin(), view, grants)
+            (s.begin(), grants)
         };
         // This Mac shows its own lockdown, from `set --json`.
         let settings = settings || ui.get_sel() == "settings" || ui.get_sel() == "this";
         let fleet = fleet || ui.get_sel() == "fleet";
         let c = self.clone();
         crate::off_thread(
-            move || read(Want { me, settings, fleet, grants, view }),
+            move || read(Want { me, settings, fleet, grants }),
             move |r| {
                 c.st.borrow_mut().loading = false;
                 let Some(ui) = c.ui.upgrade() else { return };
@@ -1149,13 +1120,13 @@ impl Ctx {
     fn say(&self, kind: i32, text: impl Into<String>) {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_status(kind);
-            ui.set_status_text(tunlion_desktop_common::plain_keys(&text.into()).into());
+            ui.set_status_text(text.into().into());
         }
     }
 
     fn toast(&self, text: impl Into<String>, action: &str, ok: bool) {
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_toast(tunlion_desktop_common::plain_keys(&text.into()).into());
+            ui.set_toast(text.into().into());
             ui.set_toast_action(action.into());
             ui.set_toast_ok(ok);
             ui.set_toast_count("".into());
@@ -1176,7 +1147,7 @@ impl Ctx {
             move || {
                 let a: Vec<&str> = argv.iter().map(String::as_str).collect();
                 let r = common::run_cli_said(&a, limit);
-                (r, read(Want { me: false, settings: true, fleet: false, grants: false, view: None }))
+                (r, read(Want { me: false, settings: true, fleet: false, grants: false }))
             },
             move |out| {
                 let Some(ui) = c.ui.upgrade() else { return };
@@ -1219,7 +1190,7 @@ impl Ctx {
                         break;
                     }
                 }
-                (last, read(Want { me: false, settings: false, fleet: false, grants: true, view: None }))
+                (last, read(Want { me: false, settings: false, fleet: false, grants: true }))
             },
             move |out| {
                 c.st.borrow_mut().grant_busy = false;
@@ -1591,7 +1562,7 @@ fn answer(c: &Ctx, key: i32, accept: bool) {
                 Err(r) => r,
             };
             let ok = matches!(r.outcome, Outcome::Applied | Outcome::Declined);
-            (ok, r.text, read(Want { me: false, settings: false, fleet: false, grants: true, view: None }))
+            (ok, r.text, read(Want { me: false, settings: false, fleet: false, grants: true }))
         },
         move |out| {
             let Some(ui) = c2.ui.upgrade() else { return };
@@ -2319,7 +2290,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             let s = c.st.borrow();
             let details = match s.device(&s.sel) {
                 Some(d) => serde_json::json!({
-                    "device": d.name, "online": d.online, "route": d.route, "lastSeen": d.last_seen, "caps": d.caps,
+                    "device": d.name, "online": d.online, "route": d.route, "status": d.view.status_line, "holds": d.view.holds,
                     "state": d.state, "mesh": d.mesh, "address": d.address, "reach": s.check.get(&d.name).map(|x| x.1.clone()),
                     "version": wm::version(&s.status), "os": os_word(),
                 })
@@ -2452,7 +2423,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 let s = c.st.borrow();
                 let Some(e) = s.report.as_ref().and_then(|r| r.ending_soon.get(k as usize)).cloned() else { return };
                 let Some(all) = s.grants.as_ref() else { return };
-                let caps: Vec<String> = e.cap.clone().map(|c| vec![c]).unwrap_or_else(|| e.caps.clone());
+                let caps: Vec<String> = e.covers.clone();
                 let new_end = e.ends.max(s.now) + 3600;
                 let mut steps = vec![];
                 for cap in &caps {
@@ -2690,12 +2661,24 @@ fn pick_folder(cmds: &[(String, Vec<String>)]) -> Option<String> {
 /// grant an hour later, then the old one revoked by name.
 fn extend_steps(all: &[common::grants::Grant], d: &wm::Device, me: &str, now: u64) -> Vec<Vec<String>> {
     let mut steps = vec![];
-    for cap in &d.caps {
-        let (Some(end), Some(old)) = (wm::cap_end(d, cap), common::grants::for_cap(all, &d.name, me, cap)) else { continue };
+    for (cap, end) in &d.view.ends {
+        let (end, Some(old)) = (*end, common::grants::for_cap(all, &d.name, me, cap)) else { continue };
         steps.push(common::grants::grant_args(&d.name, cap, Some(end.max(now) + 3600)));
         steps.push(common::grants::revoke_args(&old.name));
     }
     steps
+}
+
+/// The row as the core reports it once everything it held here has ended.
+fn nothing_here(row: &mut Value) {
+    row["caps"] = Value::Array(vec![]);
+    row["capEnds"] = serde_json::json!({});
+    row["view"]["capsLine"] = "nothing here".into();
+    row["view"]["endChip"] = "".into();
+    row["view"]["holds"] = false.into();
+    row["view"]["ends"] = serde_json::json!({});
+    row["view"]["plain"] = serde_json::json!({"caps": "nothing", "extra": "", "chip": ""});
+    row["view"]["may"] = serde_json::json!({"transfer": false, "mount": false, "shell": false, "connect": false});
 }
 
 /// The Undo countdown: one tick a second while it shows, then it goes.
@@ -2861,7 +2844,7 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
         let generation = st.borrow_mut().begin();
         let st2 = st.clone();
         crate::off_thread(
-            move || read(Want { me: me.is_none(), settings: true, fleet: true, grants: true, view: None }),
+            move || read(Want { me: me.is_none(), settings: true, fleet: true, grants: true }),
             move |r| {
                 let Some(ui) = c.ui.upgrade() else { return };
                 if let Some(r) = r {
@@ -3011,8 +2994,7 @@ pub fn live(ui: &AppWindow, route_to: &str, open: &str) -> Result<Rc<RefCell<Sta
         s.temp_open = open.contains("temp");
     }
     let generation = st.borrow_mut().begin();
-    let view = (!matches!(sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings") && !sel.starts_with("group:")).then(|| sel.clone());
-    let r = read(Want { me: true, settings: true, fleet: true, grants: true, view });
+    let r = read(Want { me: true, settings: true, fleet: true, grants: true });
     apply(ui, &st, generation, r);
     ui.set_addrs_open(open.contains("addrs"));
     ui.set_group_open(open.contains("group"));
@@ -3091,8 +3073,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "ended" => {
             if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut) {
                 let mut kim = pv["kim"].clone();
-                kim["caps"] = Value::Array(vec![]);
-                kim["capEnds"] = serde_json::json!({});
+                nothing_here(&mut kim);
                 d.push(kim);
             }
         }
@@ -3101,8 +3082,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut)
                 && let Some(sam) = d.iter_mut().find(|x| x["name"] == "sam")
             {
-                sam["caps"] = Value::Array(vec![]);
-                sam["capEnds"] = serde_json::json!({});
+                nothing_here(sam);
             }
             requests["ending_soon"] = Value::Array(vec![]);
         }
@@ -3123,15 +3103,15 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 st["lockdown"] = Value::Bool(key == "lock" || key == "lockwait" || (scr == "F" && !key.starts_with("key") && key != "thisask"));
             }
             let ago = |h: u64| serde_json::json!(now - h * 3600);
-            d.push(serde_json::json!({"name": "mini", "tier": "MESH", "online": null, "mesh": "mini.lion", "caps": []}));
-            d.push(serde_json::json!({"name": "pi", "tier": "FLEET", "online": false, "lastSeen": ago(30), "mesh": "pi.lion", "address": "fd7a:115c:a1e0::7", "caps": []}));
-            d.push(serde_json::json!({"name": "guest-box", "tier": "EPHEMERAL", "online": true, "route": "direct", "ephemeral": true, "caps": ["transfer"]}));
-            d.push(serde_json::json!({"name": "devbox", "tier": "NEEDS REVIEW", "online": false, "lastSeen": ago(290), "caps": []}));
+            d.push(serde_json::json!({"name": "mini", "tier": "MESH", "online": null, "mesh": "mini.lion", "caps": [], "view": {"active": true, "mine": true, "section": "own", "statusLine": "not reached from here yet", "shortStatus": "not reached yet", "capsLine": "nothing here", "joined": "Your device", "glance": []}}));
+            d.push(serde_json::json!({"name": "pi", "tier": "FLEET", "online": false, "lastSeen": ago(30), "mesh": "pi.lion", "address": "fd7a:115c:a1e0::7", "caps": [], "view": {"active": true, "mine": true, "section": "own_offline", "statusLine": "offline · last seen 1 day ago", "shortStatus": "1 day ago", "capsLine": "nothing here", "joined": "Your device", "glance": []}}));
+            d.push(serde_json::json!({"name": "guest-box", "tier": "EPHEMERAL", "online": true, "route": "direct", "ephemeral": true, "caps": ["transfer"], "view": {"active": true, "mine": true, "section": "temporary", "statusLine": "online · direct", "shortStatus": "direct", "capsLine": "files here", "joined": "Your device", "glance": []}}));
+            d.push(serde_json::json!({"name": "devbox", "tier": "NEEDS REVIEW", "online": false, "lastSeen": ago(290), "caps": [], "view": {"active": true, "mine": false, "section": "review", "statusLine": "offline · last seen 12 days ago", "shortStatus": "12 days ago", "capsLine": "nothing here", "joined": "Your device", "glance": []}}));
             for (i, on) in [true, true, true, true, true, true, true, false].iter().enumerate() {
-                d.push(serde_json::json!({"name": format!("{:020x}", 0x0c4f1a9e2b7d8a3c5e61u128 + i as u128 * 0x1111), "tier": "KEY", "online": on, "ephemeral": true, "membership": {"groups": ["ci"]}, "caps": []}));
+                d.push(serde_json::json!({"name": format!("{:020x}", 0x0c4f1a9e2b7d8a3c5e61u128 + i as u128 * 0x1111), "tier": "KEY", "online": on, "ephemeral": true, "membership": {"groups": ["ci"]}, "caps": [], "view": {"active": true, "mine": true, "section": "key", "statusLine": if *on { "online" } else { "offline" }, "shortStatus": if *on { "online" } else { "offline" }, "capsLine": "nothing here", "joined": "Your device", "glance": []}}));
             }
             for i in 0..2u128 {
-                d.push(serde_json::json!({"name": format!("{:020x}", 0x5f21a8c09e3d7b4a6c12u128 + i * 0x2222), "tier": "KEY", "online": true, "ephemeral": false, "membership": {"groups": ["servers"]}, "caps": []}));
+                d.push(serde_json::json!({"name": format!("{:020x}", 0x5f21a8c09e3d7b4a6c12u128 + i * 0x2222), "tier": "KEY", "online": true, "ephemeral": false, "membership": {"groups": ["servers"]}, "caps": [], "view": {"active": true, "mine": true, "section": "key", "statusLine": "online", "shortStatus": "online", "capsLine": "nothing here", "joined": "Your device", "glance": []}}));
             }
         }
         if let Some(rows) = settings.as_array_mut() {
@@ -3159,7 +3139,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             pending: Some(v["pending"].clone()),
             keys: Some(v["keys"].clone()),
             grants: Some(grants),
-            view: None,
         },
     );
     {
@@ -3170,21 +3149,19 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         if matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail") {
             s.devices = wm::devices(&devices);
+            s.groups = wm::key_groups(&devices, &s.devices);
+            s.here_rows = wm::here_lines(&devices);
             s.read_at = now - 33 * 60;
         }
     }
-    let sel = |c: &Ctx, n: &str, view: bool| {
+    let sel = |c: &Ctx, n: &str| {
         c.st.borrow_mut().sel = n.to_string();
-        // A device's own view is #964's: only a preview render has it.
-        if view && preview && let Some(vw) = v["views"].get(n) {
-            c.st.borrow_mut().view = Some((n.to_string(), vw.clone()));
-        }
     };
     // The screen's default selection, then the state's.
     match scr {
-        "B" => sel(&c, "requests", false),
-        "C" => sel(&c, "this", false),
-        _ => sel(&c, "studio", true),
+        "B" => sel(&c, "requests"),
+        "C" => sel(&c, "this"),
+        _ => sel(&c, "studio"),
     }
     // A signed request's key, by its id: the first is SIGNED_KEYS, in list
     // order.
@@ -3238,9 +3215,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         "menu" => ui.set_menu_open(true),
         "details" => ui.set_details_open(true),
-        "local" => sel(&c, "media-pc", true),
+        "local" => sel(&c, "media-pc"),
         "relay" | "checking" | "direct" | "still" => {
-            sel(&c, "nas", true);
+            sel(&c, "nas");
             let r = match key {
                 "checking" => Some((1, format!("Checking nas… up to {REACH_SECS} s"))),
                 "direct" => Some(wm::reach_result("nas", v.pointer("/reach/direct"), REACH_SECS)),
@@ -3251,19 +3228,19 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 c.st.borrow_mut().check.insert("nas".into(), r);
             }
         }
-        "offline" => sel(&c, "old-laptop", true),
-        "jane" | "janeend" => sel(&c, "jane", false),
-        "sam" | "samend" => sel(&c, "sam", false),
-        "this" | "join" => sel(&c, "this", false),
+        "offline" => sel(&c, "old-laptop"),
+        "jane" | "janeend" => sel(&c, "jane"),
+        "sam" | "samend" => sel(&c, "sam"),
+        "this" | "join" => sel(&c, "this"),
         "pinned" => {
-            sel(&c, "jane", false);
+            sel(&c, "jane");
             c.st.borrow_mut().pinned = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
             c.st.borrow_mut().focus = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
         }
-        "settings" | "adv" | "settingsfail" | "longvalue" => sel(&c, "settings", false),
-        "longnames" => sel(&c, "the-render-farm-machine-in-the-basement-rack-three.example.internal", false),
-        "fleet" | "fleetfail" => sel(&c, "fleet", false),
-        "activity" | "activityfail" => sel(&c, "activity", false),
+        "settings" | "adv" | "settingsfail" | "longvalue" => sel(&c, "settings"),
+        "longnames" => sel(&c, "the-render-farm-machine-in-the-basement-rack-three.example.internal"),
+        "fleet" | "fleetfail" => sel(&c, "fleet"),
+        "activity" | "activityfail" => sel(&c, "activity"),
         "notif" | "answered" => c.st.borrow_mut().focus = Some(key_of("7f3a9c1e04ab0000000000000000000000000000000000000000000000000000")),
         "person" | "choosing" => c.st.borrow_mut().focus = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901")),
         "override" => c.st.borrow_mut().focus = Some(key_of("e91c0f53a2b40000000000000000000000000000000000000000000000000000")),
@@ -3271,36 +3248,36 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "other" | "touch" | "cancelledproof" => c.st.borrow_mut().focus = Some(key_of("4c8d2e10f7a20000000000000000000000000000000000000000000000000000")),
         "unavailable" => c.st.borrow_mut().focus = Some(key_of("5d0e11c2aa770000000000000000000000000000000000000000000000000000")),
         // The asker's own requests, on the page of the device they are for.
-        "ask" => sel(&c, "media-pc", true),
-        "askwait" => sel(&c, "studio", true),
-        "askok" => sel(&c, "nas", true),
-        "askno" => sel(&c, "jane", false),
-        "joined" | "ended" => sel(&c, "kim", false),
-        "remote" | "rwait" | "rcode" => sel(&c, "dvps", true),
-        "rename" => sel(&c, "studio", true),
+        "ask" => sel(&c, "media-pc"),
+        "askwait" => sel(&c, "studio"),
+        "askok" => sel(&c, "nas"),
+        "askno" => sel(&c, "jane"),
+        "joined" | "ended" => sel(&c, "kim"),
+        "remote" | "rwait" | "rcode" => sel(&c, "dvps"),
+        "rename" => sel(&c, "studio"),
         "folds" => {
             c.st.borrow_mut().off_open = true;
             c.st.borrow_mut().temp_open = true;
-            sel(&c, "studio", true);
+            sel(&c, "studio");
         }
         "group" => {
             c.st.borrow_mut().temp_open = true;
-            sel(&c, "group:t:ci", false);
+            sel(&c, "group:t:ci");
             ui.set_group_open(true);
         }
         "glance" => {
-            sel(&c, "nas", true);
+            sel(&c, "nas");
             c.st.borrow_mut().rtt.insert("nas".into(), 98);
             c.st.borrow_mut().check.insert("nas".into(), wm::reach_result("nas", v.pointer("/reach/relay"), REACH_SECS));
             ui.set_addrs_open(true);
         }
-        "lock" => sel(&c, "studio", true),
+        "lock" => sel(&c, "studio"),
         "lockwait" => {
-            sel(&c, "studio", true);
+            sel(&c, "studio");
             c.st.borrow_mut().lock_busy = Some(Some("studio".into()));
         }
         "thislock" | "thisoff" | "thisconfirm" => {
-            sel(&c, "this", false);
+            sel(&c, "this");
             ui.set_lock_confirm(key == "thisconfirm");
         }
         _ => {}

@@ -42,16 +42,16 @@ fn requests_report() {
             access_requests: vec![],
             api_version: API_VERSION,
             asks: vec![Ask { accept: Some("1h".into()), ago: "2m ago".into(), capability: "shell".into(), id: 4, peer: "jane-phone".into(), wants: None }],
-            devices: DeviceCounts { online: Some(1), total: 3 },
-            ending_soon: vec![EndingSoon { cap: None, caps: vec!["transfer".into()], ends: 1792172800, name: "dana".into() }],
+            devices: DeviceCounts::new(Some(1), 3),
+            ending_soon: vec![EndingSoon { cap: None, caps: vec!["transfer".into()], ends: 1792172800, covers: vec!["transfer".into()], extend: "2881m".into(), line: "dana · ends in 2d".into(), name: "dana".into() }],
             ok: true,
             owner_asks: vec![],
             phone_available: false,
             verb: "requests".into(),
         },
-        r#"{"api_version":1,"asks":[{"accept":"1h","ago":"2m ago","capability":"shell","id":4,"peer":"jane-phone"}],"devices":{"online":1,"total":3},"ending_soon":[{"caps":["transfer"],"ends":1792172800,"name":"dana"}],"ok":true,"verb":"requests"}"#,
+        r#"{"api_version":1,"asks":[{"accept":"1h","ago":"2m ago","capability":"shell","id":4,"peer":"jane-phone"}],"devices":{"line":"1 of 3 online","online":1,"total":3},"ending_soon":[{"caps":["transfer"],"ends":1792172800,"covers":["transfer"],"extend":"2881m","line":"dana · ends in 2d","name":"dana"}],"ok":true,"verb":"requests"}"#,
     );
-    pin(&DeviceCounts { online: None, total: 0 }, r#"{"online":null,"total":0}"#);
+    pin(&DeviceCounts::new(None, 0), r#"{"line":"0 devices","online":null,"total":0}"#);
 }
 
 /// "Ask my phone" rows in `requests --json` (design spec 10.5, 10.9): the
@@ -82,7 +82,7 @@ fn owner_ask_rows() {
         access_requests: vec![],
         api_version: API_VERSION,
         asks: vec![],
-        devices: DeviceCounts { online: None, total: 0 },
+        devices: DeviceCounts::new(None, 0),
         ending_soon: vec![],
         ok: true,
         owner_asks: vec![row],
@@ -138,7 +138,7 @@ fn access_request() {
         access_requests: vec![r],
         api_version: API_VERSION,
         asks: vec![],
-        devices: DeviceCounts { online: None, total: 0 },
+        devices: DeviceCounts::new(None, 0),
         ending_soon: vec![],
         ok: true,
         owner_asks: vec![],
@@ -149,7 +149,7 @@ fn access_request() {
     assert!(line.starts_with(r#"{"access_requests":[{"accept":"1h","#), "{line}");
     assert_eq!(from_str::<RequestsReport>(&line).unwrap(), rep);
     // A line from an older CLI (fewer fields) still reads.
-    let old: RequestsReport = from_str(r#"{"access_requests":[{"id":"e91c0f53a2b4","asker":"dvps","verb":"open a shell","target":"studio","until":null,"note":null,"answer_here":false}],"api_version":1,"asks":[],"devices":{"online":null,"total":0},"ending_soon":[],"ok":true,"verb":"requests"}"#).unwrap();
+    let old: RequestsReport = from_str(r#"{"access_requests":[{"id":"e91c0f53a2b4","asker":"dvps","verb":"open a shell","target":"studio","until":null,"note":null,"answer_here":false}],"api_version":1,"asks":[],"devices":{"line":"0 devices","online":null,"total":0},"ending_soon":[],"ok":true,"verb":"requests"}"#).unwrap();
     assert_eq!(old.access_requests[0].target, "studio");
     assert_eq!(old.access_requests[0].status, "");
 }

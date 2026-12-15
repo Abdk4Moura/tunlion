@@ -96,6 +96,27 @@ impl Poller {
     }
 }
 
+/// The tray's menu for what tunlion says now, one JSON line per row. Nothing
+/// else runs: no lock, no icon, no daemon start.
+pub fn print_menu() {
+    let snap = Poller::new().poll();
+    let ctx = crate::model::Ctx { snap: &snap, mode: "cli", autostart: None, path: &crate::model::PathState::Ours, starting: false, updates: false, notifications_off: false };
+    fn walk(items: &[crate::model::Item], depth: usize) {
+        for i in items {
+            match i {
+                crate::model::Item::Label(l) => println!("{}", serde_json::json!({"depth": depth, "label": l})),
+                crate::model::Item::Action { label, .. } | crate::model::Item::Check { label, .. } => println!("{}", serde_json::json!({"depth": depth, "label": label})),
+                crate::model::Item::Sub { label, items } => {
+                    println!("{}", serde_json::json!({"depth": depth, "label": label, "sub": true}));
+                    walk(items, depth + 1);
+                }
+                crate::model::Item::Sep => {}
+            }
+        }
+    }
+    walk(&crate::model::build(&ctx), 0);
+}
+
 pub fn parse_devices(v: &serde_json::Value) -> Vec<Dev> {
     let d = v.get("data").unwrap_or(v);
     let mut out: Vec<Dev> = d
@@ -103,20 +124,20 @@ pub fn parse_devices(v: &serde_json::Value) -> Vec<Dev> {
         .and_then(|x| x.as_array())
         .map(|a| {
             a.iter()
-                .filter(|x| x.get("state").and_then(|s| s.as_str()).is_none_or(|s| s == "active"))
+                .filter(|x| x.pointer("/view/active").and_then(|a| a.as_bool()) == Some(true))
                 .filter_map(|x| {
                     Some(Dev {
                         name: x.get("name")?.as_str()?.to_string(),
-                        online: x.get("online").and_then(|o| o.as_bool()).unwrap_or(false),
-                        route: x.get("route").and_then(|r| r.as_str()).map(str::to_string),
-                        last_seen: x.get("lastSeen").and_then(|t| t.as_u64()),
+                        online: x.get("online").and_then(|o| o.as_bool()),
+                        rank: x.pointer("/view/rank").and_then(|r| r.as_u64()).unwrap_or(u64::MAX),
+                        status_line: x.pointer("/view/statusLine")?.as_str()?.to_string(),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
-    // Online first, then most recently seen.
-    out.sort_by(|a, b| b.online.cmp(&a.online).then(b.last_seen.cmp(&a.last_seen)));
+    // The core's order: online first, then most recently seen.
+    out.sort_by_key(|d| d.rank);
     out.truncate(12);
     out
 }

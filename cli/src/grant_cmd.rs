@@ -85,9 +85,15 @@ fn grant_verb_word(v: &GrantVerb) -> String {
     }
 }
 
+/// The name this device gave `d`, else its short labelled fingerprint
+/// (`key 81eb 37bf`): a sentence names a device, never a bare key.
+fn named(d: &DeviceKey) -> String {
+    crate::access_target::petname_of(d).unwrap_or_else(|| crate::pending_view::fingerprint(d))
+}
+
 fn grantee_text(g: &Grantee) -> String {
     match g {
-        Grantee::Device(d) => label(d),
+        Grantee::Device(d) => named(d),
         Grantee::Group(n) => format!("group {n}"),
         Grantee::All => "everyone".into(),
         Grantee::Mesh(m) => format!("mesh {}", &hash_id(m)[..12]),
@@ -96,10 +102,10 @@ fn grantee_text(g: &Grantee) -> String {
 
 fn target_text(t: &Target) -> String {
     match t {
-        Target::Device(d) => label(d),
+        Target::Device(d) => named(d),
         Target::All => "all devices".into(),
         Target::Group(n) => format!("group {n}"),
-        Target::Service(d, s) => format!("{}/{s}", label(d)),
+        Target::Service(d, s) => format!("{}/{s}", named(d)),
         Target::ServiceGroup(n) => format!("services in {n}"),
     }
 }
@@ -358,6 +364,8 @@ fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
     json!({
         "name": hash_id(&r.name),
         "summary": grant_text(&r.grant),
+        // The same sentence for a person: names, never a key.
+        "sentence": grant_text(&r.grant),
         // Its own end, Unix seconds; null when it has none (until revoked).
         // The app window's Undo re-grants exactly this end.
         "until": r.grant.until,
