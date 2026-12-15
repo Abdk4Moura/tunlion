@@ -1772,6 +1772,21 @@ pub(crate) async fn async_main() -> Result<()> {
                         let (entries, key_rows) = listing.run(|| {
                             (device_entries(warm.as_ref()), devices_view::key_member_rows_here(warm.as_ref()))
                         });
+                        // The owner's signed name is the name shown, even where a
+                        // pairing record still holds the name it paired under.
+                        let renamed = crate::device_names::given_over_record_names(
+                            &listing.run(crate::listing_snapshot::device_records),
+                            &crate::device_names::given_names_here(),
+                        );
+                        let entries: Vec<_> = entries
+                            .into_iter()
+                            .map(|mut e| {
+                                if let Some(g) = renamed.get(&e.name) {
+                                    e.name = g.clone();
+                                }
+                                e
+                            })
+                            .collect();
                         let w = fleet_ui::devices::name_width(
                             entries
                                 .iter()

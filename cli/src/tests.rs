@@ -930,7 +930,7 @@ fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
     assert!(crate::owner_proof::expose_grantees(Some(&["dovm".to_string()]), &[]).is_err(), "the old name no longer names a device");
     let unknown = require_known_device("zzz-not-a-device").unwrap_err().to_string();
     assert!(!unknown.contains("not paired any devices yet"), "an enrolled device is a device: {unknown}");
-    assert!(unknown.contains(&key_name), "the known list names the enrolled device: {unknown}");
+    assert!(unknown.contains("server"), "the known list names the enrolled device by its signed name: {unknown}");
     unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5884,9 +5884,9 @@ fn every_name_form_the_listing_prints_resolves_back() {
     use filament_peerloop::device_ref::{short_key, DeviceRef};
     let (ka, kb, kc) = ([0x3du8; 32], { let mut k = [0x3du8; 32]; k[2] = 0x00; k }, [0x77u8; 32]);
     let known = vec![
-        Known { name: "alpha".into(), key: Some(ka), addr: None },
-        Known { name: "beta".into(), key: Some(kb), addr: None },
-        Known { name: short_key(&kc), key: Some(kc), addr: Some(DeviceRef::for_key(&kc, None).key_name) },
+        Known { name: "alpha".into(), key: Some(ka), addr: None, is_self: false },
+        Known { name: "beta".into(), key: Some(kb), addr: None, is_self: false },
+        Known { name: short_key(&kc), key: Some(kc), addr: Some(DeviceRef::for_key(&kc, None).key_name), is_self: false },
     ];
     let addr = |k: &[u8; 32]| DeviceRef::for_key(k, None).key_name;
     // The label the listing prints for a device that has no given name.
@@ -5905,4 +5905,40 @@ fn every_name_form_the_listing_prints_resolves_back() {
     }
     assert_eq!(resolve_known("3d3d3d", &known), Resolution::Unique("alpha".into()));
     assert_eq!(resolve_known("3d3", &known), Resolution::NoMatch, "under four characters is not a key");
+}
+
+/// The owner device addresses itself like any other device: by name, key, key
+/// name, a key prefix or `self`, so `devices rename <its own key> <name>` signs
+/// a Rename for the machine it is on.
+#[test]
+fn this_device_is_in_the_one_resolver() {
+    use crate::device_names::{resolve_known, with_this_device, Known, Resolution};
+    let (me, other) = ([0x1b; 32], [0x44; 32]);
+    let known = with_this_device(vec![Known { name: "mac".into(), key: Some(other), addr: None, is_self: false }], me, "pop-os".into());
+    let me_hex = hex::encode(me);
+    for typed in ["pop-os".to_string(), me_hex.clone(), me_hex[..20].to_string(), "1b1b".into(), "key 1b1b 1b1b".into(), "self".into(), "this".into()] {
+        assert!(
+            matches!(resolve_known(&typed, &known), Resolution::Exact(n) | Resolution::Unique(n) if n == "pop-os"),
+            "{typed}: {:?}",
+            resolve_known(&typed, &known)
+        );
+    }
+    // Already listed under a name: marked, not duplicated.
+    let again = with_this_device(known.clone(), me, "x".into());
+    assert_eq!(again.len(), 2);
+    assert_eq!(resolve_known("mac", &again), Resolution::Exact("mac".into()));
+}
+
+/// The name the owner signed is the name every device shows and accepts, even
+/// where a pairing record still holds the name the device paired under.
+#[test]
+fn a_signed_name_wins_over_the_pairing_record_name() {
+    use crate::device_names::{given_over_record_names, resolve_known, with_given_names, Known, Resolution};
+    let key = [0x5a; 32];
+    let rec = serde_json::json!({"name": "mac", "deviceCert": {"devicePub": hex::encode(key)}});
+    let given: std::collections::HashMap<[u8; 32], String> = [(key, "pop-os".to_string())].into();
+    assert_eq!(given_over_record_names(&[rec], &given).get("mac").map(String::as_str), Some("pop-os"));
+    let known = with_given_names(vec![Known { name: "mac".into(), key: Some(key), addr: None, is_self: false }], &given);
+    // Typed by the signed name, requests go under the record's name.
+    assert_eq!(resolve_known("pop-os", &known), Resolution::Exact("mac".into()));
 }

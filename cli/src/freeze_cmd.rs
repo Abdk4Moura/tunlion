@@ -245,7 +245,8 @@ pub(crate) fn rename_object(
 pub(crate) fn names_an_enrolled_device(name: &str) -> bool {
     let given = crate::device_names::given_names_here();
     let key = crate::device_names::key_named(&crate::device_names::known_devices(), &given, name);
-    key.is_some_and(|k| given.contains_key(&k) || crate::device_names::enrolled_members_here().contains(&k))
+    let me = crate::overlay::overlay_pubkey_bytes().ok();
+    key.is_some_and(|k| given.contains_key(&k) || Some(k) == me || crate::device_names::enrolled_members_here().contains(&k))
 }
 
 /// Why this device cannot rename devices, or None when it is the owner's. Only

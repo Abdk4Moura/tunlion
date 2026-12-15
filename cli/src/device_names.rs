@@ -99,11 +99,13 @@ pub(crate) struct Known {
     /// `name`: the key name of a member through a join key that a local
     /// record names but no pairing proves (the daemon places it by its key).
     pub(crate) addr: Option<String>,
+    /// This device itself: addressable by its name, key, key name and `self`.
+    pub(crate) is_self: bool,
 }
 
 impl Known {
     pub(crate) fn named(name: &str) -> Known {
-        Known { name: name.to_string(), key: None, addr: None }
+        Known { name: name.to_string(), key: None, addr: None, is_self: false }
     }
 }
 
@@ -210,7 +212,7 @@ pub(crate) fn known_from(
                 .as_str()
                 .and_then(|h| hex::decode(h).ok())
                 .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
-            Some(Known { name, key, addr: None })
+            Some(Known { name, key, addr: None, is_self: false })
         })
         .collect();
     for n in paired.iter().chain(roster) {
@@ -224,7 +226,7 @@ pub(crate) fn known_from(
             // requests go by its key name.
             Some(k) if !paired.contains(&k.name) => k.addr = Some(filament_peerloop::device_ref::DeviceRef::for_key(key, None).key_name),
             Some(_) => {}
-            None => known.push(Known { name: filament_peerloop::device_ref::DeviceRef::for_key(key, None).key_name, key: Some(*key), addr: None }),
+            None => known.push(Known { name: filament_peerloop::device_ref::DeviceRef::for_key(key, None).key_name, key: Some(*key), addr: None, is_self: false }),
         }
     }
     known
@@ -304,7 +306,60 @@ pub(crate) fn key_named(
 pub(crate) fn known_devices() -> Vec<Known> {
     let records = crate::devices_store::store().devices_records();
     let paired: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
-    known_from(&records, &paired, &crate::roster::roster_device_names(), &member_keys_here())
+    let known = known_from(&records, &paired, &crate::roster::roster_device_names(), &member_keys_here());
+    let given = given_names_here();
+    let known = match crate::overlay::overlay_pubkey_bytes() {
+        Ok(me) => with_this_device(known, me, given.get(&me).cloned().unwrap_or_else(crate::display_name)),
+        Err(_) => known,
+    };
+    with_given_names(known, &given)
+}
+
+/// A device the owner named goes by that name everywhere, even where a pairing
+/// record still holds the name it had when it paired: the signed name is the
+/// name, and requests still go under the record's name (`addr`). Pure.
+pub(crate) fn with_given_names(mut known: Vec<Known>, given: &std::collections::HashMap<[u8; 32], String>) -> Vec<Known> {
+    for k in &mut known {
+        let Some(g) = k.key.and_then(|key| given.get(&key)) else { continue };
+        if *g != k.name {
+            k.addr.get_or_insert_with(|| k.name.clone());
+            k.name = g.clone();
+        }
+    }
+    known
+}
+
+/// The pairing record names a listing row would show where the owner has signed
+/// a different name for the same device: record name to signed name. Pure.
+pub(crate) fn given_over_record_names(
+    records: &[serde_json::Value],
+    given: &std::collections::HashMap<[u8; 32], String>,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for r in records {
+        let Some(name) = r["name"].as_str() else { continue };
+        let key = r["deviceCert"]["devicePub"]
+            .as_str()
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+        if let Some(g) = key.and_then(|k| given.get(&k)) {
+            if g != name {
+                out.insert(name.to_string(), g.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The one device list includes THIS device, so every verb that takes a device
+/// (the owner naming the machine it is on included) can address it by its
+/// name, key, key name or `self`. Pure.
+pub(crate) fn with_this_device(mut known: Vec<Known>, me: [u8; 32], name: String) -> Vec<Known> {
+    match known.iter_mut().find(|k| k.key == Some(me)) {
+        Some(k) => k.is_self = true,
+        None => known.push(Known { name, key: Some(me), addr: None, is_self: true }),
+    }
+    known
 }
 
 /// A member known only by its key (no record) goes by the name its live link
@@ -382,6 +437,13 @@ fn known_labelled(warm: Option<&serde_json::Value>) -> Vec<Known> {
 /// ambiguous, never a guess. Pure.
 pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
     let names: Vec<String> = known.iter().map(|k| k.name.clone()).collect();
+    if matches!(input.trim().to_ascii_lowercase().as_str(), "self" | "this")
+        && !known.iter().any(|k| k.name.eq_ignore_ascii_case(input.trim()))
+    {
+        if let Some(me) = known.iter().find(|k| k.is_self) {
+            return Resolution::Unique(me.addr.clone().unwrap_or_else(|| me.name.clone()));
+        }
+    }
     let addr_of = |n: &str| known.iter().find(|k| k.name == n).and_then(|k| k.addr.clone()).unwrap_or_else(|| n.to_string());
     match resolve(input, &names) {
         Resolution::NoMatch => {}

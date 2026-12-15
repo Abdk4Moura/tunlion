@@ -216,6 +216,15 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
             row["lockdown"] = json!(crate::sibling_lockdown(warm, &device.key_name));
         }
     }
+    // The owner's signed name is the device's name, even where its pairing
+    // record still holds the name it paired under.
+    let renamed = crate::device_names::given_over_record_names(&records, &crate::device_names::given_names_here());
+    for row in arr.iter_mut() {
+        if let Some(g) = row["name"].as_str().and_then(|n| renamed.get(n)) {
+            row["recordName"] = row["name"].clone();
+            row["name"] = json!(g);
+        }
+    }
     arr.extend(key_member_rows(&records, warm, &labels));
     arr
 }
