@@ -401,7 +401,7 @@ class LocalMesh:
         with open(src, "wb") as f:
             f.write(os.urandom(4096))
         want = hashlib.sha256(open(src, "rb").read()).hexdigest()
-        rc, out = self.run(da, ["send", src, self._name_seen(da, b) or b], timeout=60)
+        rc, out = self.run(da, ["send", "--to", self._name_seen(da, b) or b, "--", src], timeout=60)
         if rc == 0:
             got = os.path.join(db.inbox, "probe.bin")
             if not (os.path.exists(got) and hashlib.sha256(open(got, "rb").read()).hexdigest() == want):
