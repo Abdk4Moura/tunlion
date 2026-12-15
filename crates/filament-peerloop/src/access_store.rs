@@ -7321,6 +7321,12 @@ mod tests {
         let member = |p: &DeviceKey| crate::access_gate::peer_is_member_in(ps.store(), ps.local_state(), &me, p, 100);
         assert!(member(&enrolled), "an enrolled device is a member");
         assert!(!member(&stranger), "a device the registry does not hold is not");
+        let _ = member;
+        // The owner removes THIS device: it has no members to route to, though
+        // it still holds links to devices that remain enrolled.
+        ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: me })).unwrap();
+        let member = |p: &DeviceKey| crate::access_gate::peer_is_member_in(ps.store(), ps.local_state(), &me, p, 100);
+        assert!(!member(&enrolled), "a removed device counts no one a member, so it holds no overlay routes");
     }
 
     /// The overlay route is decided by that one notion: the announce handler
