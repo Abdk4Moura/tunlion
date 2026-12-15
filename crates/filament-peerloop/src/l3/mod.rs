@@ -636,6 +636,8 @@ impl L3 {
                     // Recorded first, so the reply to it is recognised.
                     gate.outbound(&pid, &buf[..n]);
                     let _ = t.send_datagram(&buf[..n]);
+                } else {
+                    gate.unrouted();
                 }
             }
         });
@@ -915,8 +917,9 @@ impl L3 {
                 tokio::select! {
                     r = t_reader.recv_datagram() => match r {
                         Ok(pkt) => {
-                            if gate.inbound(&pump_pid, &pkt) {
-                                let _ = tun.send(&pkt).await;
+                            gate.received(&pump_pid);
+                            if gate.inbound(&pump_pid, &pkt) && tun.send(&pkt).await.is_ok() {
+                                gate.delivered(&pump_pid);
                             }
                         }
                         Err(_) => break, // link closed

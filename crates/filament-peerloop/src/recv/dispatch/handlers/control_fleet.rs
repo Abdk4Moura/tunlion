@@ -1035,8 +1035,10 @@ impl RecvLoop<'_> {
             fleet_pending.contains(&pid),
             fleet_verified.contains(&pid),
         ) {
-            log.debug(&format!(
-                "l3-announce from unverified fleet link {pid} ignored"
+            // Said, not debugged: a device whose announce is ignored gets no
+            // route and no reader for its datagrams, and nothing else shows it.
+            log.say_folded(&format!(
+                "  l3-announce from {pid} ignored: its fleet identity is not verified yet, so it has no overlay route"
             ));
             return Ok(Step::NextPass);
         }

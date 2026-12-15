@@ -33,10 +33,7 @@ impl ShellGate {
     pub fn refusal(&self) -> Refusal {
         if !self.verdict.allowed
             && self.stale_cert
-            && matches!(
-                self.verdict.reason,
-                Reason::NoChain | Reason::FailClosed | Reason::NoGrant
-            )
+            && matches!(self.verdict.reason, Reason::NoChain | Reason::FailClosed)
         {
             return Refusal::new(crate::refusal::Code::StaleCert, self.device.clone());
         }
@@ -471,5 +468,31 @@ mod tests {
         rig.mesh.owner(Object::Revoke { grant });
         assert!(scope.withdrawn(host.as_ref()), "the revoked grant ends the terminal");
         assert!(scope.withdrawn_reason(host.as_ref()).contains("not granted"));
+    }
+}
+
+#[cfg(test)]
+mod missing_grant_tests {
+    use super::*;
+    use crate::refusal::Code;
+
+    fn gate(reason: Reason, stale_cert: bool) -> ShellGate {
+        ShellGate {
+            device: Some("build-2".into()),
+            device_pub: Some([1; 32]),
+            verdict: Verdict { allowed: false, reason, until: None, ended: None },
+            stale_cert,
+        }
+    }
+
+    /// A device the engine knows but that holds no shell grant is refused for
+    /// the missing grant, whatever certificate its link presented: the engine
+    /// found the device, so the certificate is not why. The stale-certificate
+    /// text is for a device the engine cannot place at all.
+    #[test]
+    fn a_missing_grant_says_a_missing_grant_even_when_the_certificate_is_from_another_authority() {
+        assert_eq!(gate(Reason::NoGrant, true).refusal().code, Code::NotGranted);
+        assert_eq!(gate(Reason::NoGrant, false).refusal().code, Code::NotGranted);
+        assert_eq!(gate(Reason::NoChain, true).refusal().code, Code::StaleCert, "no chain at all: the certificate is the question");
     }
 }

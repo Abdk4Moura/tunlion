@@ -602,11 +602,6 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
         )?;
         if !json_output {
             ui::say("  already a member of this key's mesh; the join key is not needed");
-            // A temporary member with no open ask may still ask, once more,
-            // to be one of the owner's devices (after an expiry or a decline).
-            if still_temporary_unasked(&config_dir) && ask_mine()? {
-                file_mine(&config_dir);
-            }
         }
         return Ok(());
     }
@@ -647,63 +642,19 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
                 outcome.groups.join(", "),
                 if outcome.ephemeral { "; ephemeral: ends on `tunlion down`" } else { "" },
             ));
-            // The join-time choice, only for a group member and only with a
-            // person at the prompt: one of my devices, or temporary.
-            if ask_mine()? {
-                file_mine(&config_dir);
-            }
+            // A group key makes a temporary member and nothing else: the one
+            // way to an own device is an owned key or `owner add`.
+            ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, group_join_next_step())));
         }
     }
     Ok(())
 }
 
-/// The join-time choice, only with a person at the prompt: one of my devices
-/// or temporary. Enter picks Temporary, as a key join always was; Esc too.
-fn ask_mine() -> Result<bool> {
-    if !crate::policy::interactive_allowed() {
-        return Ok(false);
-    }
-    let items = mine_choices();
-    let picked = crate::codeentry::pick_opts(MINE_HEADER, &items, crate::codeentry::PickOpts { initial: 1, ..Default::default() })
-        .context("the join-time choice")?;
-    match picked {
-        crate::codeentry::Picked::Item(i) => Ok(i == 0),
-        crate::codeentry::Picked::Interrupted => crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED),
-        _ => Ok(false),
-    }
-}
-
-/// The join-time choice's heading.
-const MINE_HEADER: &str = "THIS DEVICE IS";
-
-/// The join-time choice's two answers, in this order: one of my devices,
-/// then Temporary (the default). Pure.
-fn mine_choices() -> Vec<String> {
-    vec![
-        "One of my devices \u{b7} once the owner approves it, asked on their phone first".to_string(),
-        "Temporary \u{b7} a member of the key's groups only".to_string(),
-    ]
-}
-
-/// Whether this device is a temporary member with no join ask waiting.
-fn still_temporary_unasked(config_dir: &std::path::Path) -> bool {
-    use filament_peerloop::join_mine::{mine, AskState};
-    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return false };
-    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return false };
-    let now = now_utc_secs();
-    let temporary = !filament_peerloop::access_store::is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), &me, now)
-        && !filament_peerloop::authkey_access::is_self_ephemeral_key_joined(ps.store(), &me, ps.local_state(), now);
-    temporary && !matches!(mine(config_dir, now), Some((_, AskState::Waiting | AskState::Approved)))
-}
-
-/// File the ask to be one of the owner's devices and say what happens next.
-/// The join itself already succeeded, so a refusal here is said, not an
-/// error: the device stays temporary.
-fn file_mine(config_dir: &std::path::Path) {
-    match filament_peerloop::join_mine::file(config_dir, now_utc_secs()) {
-        Ok(filed) => ui::say(&format!("  {}", filament_peerloop::join_mine::words::waiting(&filed))),
-        Err(e) => ui::say(&format!("  {e:#}. This device stays temporary.")),
-    }
+/// What a device that joined with a group key is told about becoming one of
+/// the owner's own devices: there is no ask to file; the owner makes an owned
+/// key for it or adds it. Pure.
+fn group_join_next_step() -> &'static str {
+    "to make this one of your own devices, the owner runs `tunlion join-key create --own-devices --name NAME` or `tunlion owner add`"
 }
 
 #[cfg(test)]
@@ -747,17 +698,21 @@ mod owned_key_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A group key joins a temporary member and files nothing: the one
+    /// next step names two commands the real parser accepts, and the join
+    /// path holds no picker and no ask filing.
     #[test]
-    fn the_join_time_choice_offers_mine_then_temporary_and_enter_is_temporary() {
-        let items = super::mine_choices();
-        assert_eq!(items.len(), 2);
-        assert!(items[0].starts_with("One of my devices"), "{items:?}");
-        assert!(items[0].contains("owner approves"), "{items:?}");
-        assert!(items[1].starts_with("Temporary"), "{items:?}");
-        // `ask_mine` opens the picker on row 1: Enter alone keeps a key join
-        // temporary, as it always was.
+    fn a_group_key_join_files_no_ask_and_names_the_commands_that_make_an_own_device() {
+        let said = group_join_next_step();
+        assert!(said.contains("--own-devices") && said.contains("owner add"), "{said}");
         let src = include_str!("auth_keys.rs").replace("\r\n", "\n");
-        assert!(src.contains(concat!("PickOpts { initial", ": 1,")), "Enter must pick Temporary");
+        let join = &src[src.find("pub(crate) async fn up_join").unwrap()..src.find("fn group_join_next_step").unwrap()];
+        for gone in ["ask_mine", "file_mine", "join_mine", "pick_opts"] {
+            assert!(!join.contains(gone), "the join path still reaches {gone}");
+        }
+        use clap::Parser;
+        assert!(crate::Cli::try_parse_from(["tunlion", "join-key", "create", "--own-devices", "--name", "n"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["tunlion", "owner", "add"]).is_ok());
     }
 
     use super::*;

@@ -75,6 +75,11 @@ struct State {
     cache: HashMap<(String, Key), bool>,
     ct: Conntrack<String>,
     drops: HashMap<String, [u64; Drop::ALL.len()]>,
+    /// Per link: datagrams that arrived, and how many were written to the TUN.
+    /// What arrived and was not written is in `drops`; nothing is silent.
+    rx: HashMap<String, (u64, u64)>,
+    /// Packets read from the TUN that no route carries.
+    no_route: u64,
     /// The `access_gate::relayed_generation` that `own.relayed` was read at.
     relayed_gen: Option<u64>,
     /// The `access_gate::lockdown_generation` the view was built at.
@@ -223,6 +228,8 @@ impl Gate {
                 cache: HashMap::new(),
                 ct: Conntrack::default(),
                 drops: HashMap::new(),
+                rx: HashMap::new(),
+                no_route: 0,
                 relayed_gen: None,
                 lockdown_gen: None,
                 admitted: HashMap::new(),
@@ -290,6 +297,21 @@ impl Gate {
         let Ok(p) = packet::parse(pkt) else { return };
         let now = self.secs();
         self.lock().ct.outbound(&pid.to_string(), &p, now);
+    }
+
+    /// A datagram arrived on `pid`'s link.
+    pub fn received(&self, pid: &str) {
+        self.lock().rx.entry(pid.to_string()).or_default().0 += 1;
+    }
+
+    /// A datagram from `pid` was written to the TUN.
+    pub fn delivered(&self, pid: &str) {
+        self.lock().rx.entry(pid.to_string()).or_default().1 += 1;
+    }
+
+    /// A packet read from the TUN had no route.
+    pub fn unrouted(&self) {
+        self.lock().no_route += 1;
     }
 
     /// May this packet from `pid` be written to the TUN?
@@ -392,7 +414,12 @@ impl Gate {
             }
             drops.insert(name, m.into());
         }
-        serde_json::json!({ "drops": drops, "flows": st.ct.len() })
+        let mut rx = serde_json::Map::new();
+        for (pid, (got, wrote)) in &st.rx {
+            let name = st.peers.get(pid).map(|p| p.name.clone()).unwrap_or_else(|| pid.clone());
+            rx.insert(name, serde_json::json!({ "received": got, "delivered": wrote }));
+        }
+        serde_json::json!({ "drops": drops, "flows": st.ct.len(), "rx": rx, "no_route": st.no_route })
     }
 }
 
@@ -714,6 +741,32 @@ mod tests {
     /// No access store: the overlay builds no rules of its own. A peer that
     /// proved a key (a fleet member under the old rules) is dropped on 22,
     /// on a route, and anywhere else that needs a decision.
+    /// A datagram that reaches the daemon is counted when it arrives and again
+    /// when it is written to the TUN, and one that is not written is a drop
+    /// with a reason: what a device received and never delivered is visible in
+    /// `status --json`, never silent.
+    #[test]
+    fn what_arrives_is_counted_and_what_is_not_written_has_a_reason() {
+        let (_, mem) = gen_kp();
+        let (_, me) = gen_kp();
+        let g = Gate::new(vec![a(ME4)]);
+        let host = HostAccess { self_key: Some(me), store: None, local: LocalState::default(), now_utc: 2500 };
+        g.refresh(host, (vec![a(ME4)], vec![]), &[a(ME4)]);
+        g.peer_up("mem", "member", vec![a(PEER4)], Some(mem));
+        let ping = build::echo(a(PEER4), a(ME4), 7, true);
+        g.received("mem");
+        assert!(g.inbound("mem", &ping));
+        g.delivered("mem");
+        g.received("mem");
+        assert!(!g.inbound("mem", &syn(22)));
+        g.unrouted();
+        let r = g.report();
+        assert_eq!(r["rx"]["member"]["received"], 2);
+        assert_eq!(r["rx"]["member"]["delivered"], 1);
+        assert_eq!(r["drops"]["member"]["port"], 1, "the one not delivered says why");
+        assert_eq!(r["no_route"], 1);
+    }
+
     #[test]
     fn no_store_drops_every_peer_even_a_proven_member() {
         let (_, mem) = gen_kp();
