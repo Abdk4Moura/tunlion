@@ -489,62 +489,114 @@ pub fn bootstrap_registry(dir: &Path) -> Result<RecoveryPhrase, CoreError> {
     Ok(phrase)
 }
 
+fn bootstrap_registry_locked(dir: &Path, words: &str) -> Result<[u8; 32], CoreError> {
+    use ring::signature::KeyPair as _;
+    let store = filament_peerloop::recv::store::DeviceStore::open(dir);
+    if !is_proven_absent(&store.local_device_cert_path()) {
+        return Err(CoreError::Refused(
+            "this device already holds a joined certificate".into(),
+        ));
+    }
+    if PersistentAccessStore::has_files(dir) || !is_proven_absent(&dir.join("access")) {
+        return Err(CoreError::AlreadyExists);
+    }
+    let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(dir);
+    let me = overlay
+        .public_key_bytes()
+        .map_err(|e| CoreError::Identity(format!("{e:#}")))?;
+    let res = (|| -> Result<[u8; 32], CoreError> {
+        let mut ps = bootstrap_rooted_store(dir, &me, words)?;
+        let phrase = RecoveryPhrase::parse(words).map_err(|_| CoreError::PhraseMismatch)?;
+        let phrase_signer = phrase.signing_key();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|_| CoreError::Identity("generate owner-device key".into()))?;
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+            .map_err(|_| CoreError::Identity("parse owner-device key".into()))?;
+        let dev_pub: [u8; 32] = kp
+            .public_key()
+            .as_ref()
+            .try_into()
+            .map_err(|_| CoreError::Identity("bad owner-device public key".into()))?;
+        let key_path = dir.join("access").join("owner-device.pkcs8");
+        crate::SecretFile::write(&key_path, pkcs8.as_ref())
+            .map_err(|e| CoreError::Io(format!("write owner-device.pkcs8: {e}")))?;
+        let cred = Credential {
+            kind: CredKind::Device,
+            key: PublicKey::ed25519(dev_pub),
+            label: "owner-device".into(),
+            held_on: Some(me),
+        };
+        let signed = Signed::sign(
+            Object::CredAdd { cred },
+            phrase_signer.public_key(),
+            |m| phrase_signer.sign(m).to_vec(),
+        );
+        ps.insert_signed(&signed)
+            .map_err(|e| CoreError::Io(format!("record owner-device credential: {e}")))?;
+        Ok(*ps.store().root())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_dir_all(dir.join("access"));
+    }
+    res
+}
+
+/// Atomically load the owner-device signer, or bootstrap a brand-new registry
+/// under `identity.lock` when `allow_bootstrap` is true and the config dir is
+/// blank. Returns `(signer, created_now)`.
+pub fn ensure_owner_device_signer(
+    dir: &Path,
+    allow_bootstrap: bool,
+) -> Result<(ring::signature::Ed25519KeyPair, bool), CoreError> {
+    let store = filament_peerloop::recv::store::DeviceStore::open(dir);
+    let outcome = store.with_identity_lock(|_| {
+        match owner_authority(dir) {
+            OwnerAuthority::OwnerDevice => Ok(false),
+            OwnerAuthority::Bootstrap if allow_bootstrap => {
+                let phrase = RecoveryPhrase::generate()
+                    .map_err(|e| anyhow::anyhow!("generate recovery phrase: {e}"))?;
+                let joined = phrase.words().join(" ");
+                bootstrap_registry_locked(dir, &joined)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(true)
+            }
+            OwnerAuthority::Bootstrap => Err(anyhow::anyhow!("no identity. Run `tunlion init` first")),
+            OwnerAuthority::PasskeyHere => Err(anyhow::anyhow!(
+                "this device only holds a Touch ID / passkey owner key; \
+                 minting an invitation file requires an owner-device key \
+                 (use `tunlion add --for device --via code` or add an owner-device key via `tunlion owner`)"
+            )),
+            other => Err(anyhow::anyhow!("AUTHORITY:{other:?}")),
+        }
+    });
+    match outcome {
+        Ok(created) => {
+            let kp = load_owner_device_signer(dir)?;
+            Ok((kp, created))
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.starts_with("AUTHORITY:") {
+                Err(CoreError::Refused(msg))
+            } else {
+                Err(CoreError::Identity(msg))
+            }
+        }
+    }
+}
+
 /// Bootstrap a brand-new mesh directly in the owner-key registry using `words`,
 /// under `identity.lock`, creating `Genesis`, `Mesh`, `Enrol`, and `owner-device.pkcs8`
 /// held here. Cleans up any partial `access/` directory created on failure.
 pub fn bootstrap_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32], CoreError> {
-    use ring::signature::KeyPair as _;
     let store = filament_peerloop::recv::store::DeviceStore::open(dir);
     store
         .with_identity_lock(|_| {
-            if !is_proven_absent(&store.local_device_cert_path()) {
-                return Err(anyhow::anyhow!(
-                    "this device already holds a joined certificate"
-                ));
-            }
-            if PersistentAccessStore::has_files(dir) || !is_proven_absent(&dir.join("access")) {
-                return Err(anyhow::anyhow!("an owner-key registry already exists"));
-            }
-            let overlay =
-                filament_peerloop::recv::store::OverlayKey::in_dir(dir);
-            let me = overlay.public_key_bytes()?;
-            let res = (|| -> Result<[u8; 32], CoreError> {
-                let mut ps = bootstrap_rooted_store(dir, &me, words)?;
-                let phrase =
-                    RecoveryPhrase::parse(words).map_err(|_| CoreError::PhraseMismatch)?;
-                let phrase_signer = phrase.signing_key();
-                let rng = ring::rand::SystemRandom::new();
-                let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
-                    .map_err(|_| CoreError::Identity("generate owner-device key".into()))?;
-                let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-                    .map_err(|_| CoreError::Identity("parse owner-device key".into()))?;
-                let dev_pub: [u8; 32] = kp
-                    .public_key()
-                    .as_ref()
-                    .try_into()
-                    .map_err(|_| CoreError::Identity("bad owner-device public key".into()))?;
-                let key_path = dir.join("access").join("owner-device.pkcs8");
-                crate::SecretFile::write(&key_path, pkcs8.as_ref())
-                    .map_err(|e| CoreError::Io(format!("write owner-device.pkcs8: {e}")))?;
-                let cred = Credential {
-                    kind: CredKind::Device,
-                    key: PublicKey::ed25519(dev_pub),
-                    label: "owner-device".into(),
-                    held_on: Some(me),
-                };
-                let signed = Signed::sign(
-                    Object::CredAdd { cred },
-                    phrase_signer.public_key(),
-                    |m| phrase_signer.sign(m).to_vec(),
-                );
-                ps.insert_signed(&signed)
-                    .map_err(|e| CoreError::Io(format!("record owner-device credential: {e}")))?;
-                Ok(*ps.store().root())
-            })();
-            if res.is_err() {
-                let _ = std::fs::remove_dir_all(dir.join("access"));
-            }
-            res.map_err(|e| anyhow::anyhow!("{e}"))
+            bootstrap_registry_locked(dir, words).map_err(|e| match e {
+                CoreError::AlreadyExists => anyhow::anyhow!("an owner-key registry already exists"),
+                other => anyhow::anyhow!("{other}"),
+            })
         })
         .map_err(|e| {
             let msg = format!("{e:#}");

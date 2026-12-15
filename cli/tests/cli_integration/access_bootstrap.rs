@@ -32,7 +32,7 @@ fn add_bootstraps_once_without_init_or_name_wizard() {
     let first = store.0.join("first.invite");
     let result = store.run(&["add", "--for", "device", "--out", first.to_str().unwrap(), "--json"]);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    let identity = store.0.join("access");
+    let identity = store.0.join("access").join("owner-device.pkcs8");
     let original = std::fs::read(&identity).unwrap();
     assert!(first.is_file());
     let second = store.0.join("second.invite");

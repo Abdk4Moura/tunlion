@@ -220,29 +220,27 @@ pub(crate) fn no_identity(json: bool) -> anyhow::Error {
 /// a stored device cert, install the service, or touch anything outside the
 /// config dir. `local_device_cert()` mints the self-cert on demand, so an
 /// implicit identity pairs the same as an `init`ed one.
-pub(crate) fn ensure_owner_device_signer(_json: bool) -> Result<ring::signature::Ed25519KeyPair> {
+pub(crate) fn ensure_owner_device_signer(json: bool) -> Result<ring::signature::Ed25519KeyPair> {
     let dir = settings::config_dir();
-    match tunlion_core::owner_key::owner_authority(&dir) {
-        tunlion_core::OwnerAuthority::OwnerDevice => {
-            tunlion_core::owner_key::load_owner_device_signer(&dir).map_err(|e| anyhow::anyhow!("{e}"))
+    match tunlion_core::owner_key::ensure_owner_device_signer(&dir, !implicit_init_disabled()) {
+        Ok((kp, created)) => {
+            if created && !json {
+                ui::say(&format!(
+                    "  {} created a new identity for this device",
+                    ui::paint(ui::Tone::Ok, ui::glyph_ok())
+                ));
+            }
+            Ok(kp)
         }
-        tunlion_core::OwnerAuthority::PasskeyHere => {
-            bail!(
-                "this device only holds a Touch ID / passkey owner key; \
-                 minting an invitation file requires an owner-device key \
-                 (use `tunlion add --for device --via code` or add an owner-device key via `tunlion owner`)"
-            );
-        }
-        tunlion_core::OwnerAuthority::Bootstrap => {
-            bail!("no identity. Run `tunlion init` first");
-        }
-        ref auth => {
-            let msg = match crate::dispatch::own_device_choice_for_authority(auth) {
+        Err(tunlion_core::CoreError::Refused(_)) => {
+            let auth = tunlion_core::owner_key::owner_authority(&dir);
+            let msg = match crate::dispatch::own_device_choice_for_authority(&auth) {
                 Err(msg) => msg,
                 Ok(()) => "this device holds no owner-device signing key".to_string(),
             };
             bail!("{msg}");
         }
+        Err(e) => Err(anyhow::anyhow!("{e}")),
     }
 }
 

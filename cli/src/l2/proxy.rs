@@ -185,10 +185,7 @@ pub async fn proxy_serve(
 ) -> Result<()> {
     let host_example = crate::l3::device_host("<device>", crate::l3::mesh_name().as_deref());
     let usage = proxy_usage_lines(bind, port);
-    #[cfg(unix)]
     let no_daemon = !crate::ctl::daemon_present().await;
-    #[cfg(not(unix))]
-    let no_daemon = false;
     crate::render::proxy_serve_banner(&host_example, &usage, no_daemon);
     // Per-peer self-healing cold links, started lazily on first use of a peer (only
     // when the warm daemon path misses), mirroring `forward`'s cold manager.
