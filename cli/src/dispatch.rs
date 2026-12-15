@@ -547,7 +547,7 @@ pub(crate) async fn async_main() -> Result<()> {
     // Bare `tunlion` (no subcommand): a short, state-aware tour of what you'd do
     // next, instead of clap's wall of subcommands. Power users still get --help.
     let Some(cmd) = cli.cmd else {
-        return tour_cmd();
+        return tour_cmd().await;
     };
     if cli.json && !json_supported(&cmd) {
         return Err(crate::exit_codes::err(

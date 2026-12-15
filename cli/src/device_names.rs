@@ -1004,30 +1004,6 @@ mod addr_tests {
     }
 }
 
-/// How many other devices this one knows: every device the one resolver
-/// lists (pairing records, owner Enrols, roster entries, join-key members),
-/// not only the pairing records. The one count `status` prints.
-pub(crate) fn known_device_count() -> usize {
-    count_others(&known_devices())
-}
-
-/// The devices of `known` other than this one. Pure.
-pub(crate) fn count_others(known: &[Known]) -> usize {
-    known.iter().filter(|k| !k.is_self).count()
-}
-
-#[cfg(test)]
-mod count_tests {
-    use super::*;
-
-    #[test]
-    fn the_count_includes_owner_enrolled_devices_and_not_this_one() {
-        let k = |n: &str, key: u8, me: bool| Known { name: n.into(), key: Some([key; 32]), addr: None, is_self: me };
-        assert_eq!(count_others(&[k("me", 1, true), k("dovm", 2, false), k("nas", 3, false)]), 2);
-        assert_eq!(count_others(&[k("me", 1, true)]), 0);
-    }
-}
-
 /// How a device is NAMED ON A SCREEN: its owner-signed name when `name` is the
 /// key name a verb was handed (name resolution turns `dovm` into the key name
 /// that addresses it), else `name` as given. Display only: what is sent or

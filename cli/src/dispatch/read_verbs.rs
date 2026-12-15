@@ -68,6 +68,16 @@ pub(crate) async fn answer(verb: &ReadVerb) -> Result<Value> {
     }
 }
 
+/// How many other devices this one knows: the rows `devices` lists, counted
+/// from the same builder. `status` says no number of its own. No identity or
+/// nothing to list is none.
+pub(crate) async fn device_count() -> usize {
+    match devices().await {
+        Ok(v) => v["data"]["devices"].as_array().map_or(0, Vec::len),
+        Err(_) => 0,
+    }
+}
+
 async fn devices() -> Result<Value> {
     let all = crate::devices_store::devices_load();
     // Every row below reads the device and access stores through this one
@@ -206,5 +216,18 @@ mod tests {
                 assert!(!body.contains(store), "{what}: reads a store itself ({store}) instead of asking the daemon");
             }
         }
+    }
+
+    /// `status` says no count of its own: the number of devices is the rows
+    /// `devices` lists, counted from the one builder. (Two answers to the
+    /// same question: "0 known devices" beside five listed.)
+    #[test]
+    fn status_counts_the_rows_devices_lists() {
+        let src = include_str!("../status_cmd.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap();
+        for second in ["known_device_count", "count_others", "known_devices("] {
+            assert!(!production.contains(second), "status counts devices itself ({second})");
+        }
+        assert!(production.matches("read_verbs::device_count()").count() >= 2);
     }
 }
