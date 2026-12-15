@@ -261,7 +261,7 @@ fn takes_device(cmd: &Cmd) -> bool {
         cmd,
         Cmd::Shell { .. } | Cmd::Exec { .. } | Cmd::Reach { .. } | Cmd::Forward { .. } | Cmd::Netcat { .. }
             | Cmd::Doctor { .. } | Cmd::Backup { .. } | Cmd::Sync { .. } | Cmd::Addr { .. } | Cmd::Expose { .. }
-            | Cmd::Devices { .. } | Cmd::Set { .. }
+            | Cmd::Devices { .. } | Cmd::Set { .. } | Cmd::Send { .. } | Cmd::Add { .. }
     )
 }
 
@@ -630,6 +630,18 @@ mod tests {
 
     /// A key-joined device is known by its key name, or by the petname of a
     /// record that carries its key; never twice, and never by a name it chose.
+    /// `send --to dovm` answered "no known device by that name" for a device
+    /// `devices` lists: the verb was left out of the set that resolves a typed
+    /// name against the link-labelled list.
+    #[test]
+    fn send_to_resolves_the_name_a_link_says() {
+        let send = Cmd::Send {
+            paths: vec![], code: false, word: None, remember: None, room: None,
+            to: Some("dovm".into()), name: None, timeout: None, auth_key: None,
+        };
+        assert!(takes_device(&send));
+    }
+
     #[test]
     fn an_enrolled_device_is_addressed_by_the_name_its_link_says() {
         use filament_peerloop::device_ref::{short_key, DeviceRef};

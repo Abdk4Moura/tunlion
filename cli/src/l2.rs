@@ -550,7 +550,7 @@ pub(crate) async fn bring_up_to_known(
 /// device's daemon holds with it, and there was none. Pure.
 pub(crate) fn key_member_unreachable(peer: &str) -> String {
     format!(
-        "'{peer}' joined this mesh with a join key: it is reached over the link this device's daemon holds with it, and the daemon holds none now. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
+        "'{peer}' is a member of this mesh without a pairing here (one of your devices, or a device that joined with a join key): it is reached over the link this device's daemon holds with it, and the daemon holds none now. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
     )
 }
 

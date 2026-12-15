@@ -279,23 +279,16 @@ pub(crate) async fn send_cmd(
         // lets the old unbrokered path be exercised deliberately; brokering does
         // not need it, because it does not have the reliability problem the flag
         // exists to warn about.
-        let known = devices_load()
-            .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case(target))
-            || (fleet_indexed_name(target)
-                && (ctl::daemon_present().await
-                    || std::env::var("TUNLION_FLEET_SEND").as_deref() == Ok("1")))
-            // A member through a join key: reached over the daemon's link.
-            || crate::device_names::is_key_member_only(target);
-        if !known {
-            if fleet_indexed_name(target) {
-                bail!(
-                    "send --to '{target}': that is a fleet device, reachable on the mesh but not yet a `send` target. \
-                     Use its overlay name ({target}) for now, or pair with it directly."
-                );
-            }
+        // One question, asked of the one resolver: is this a device we know.
+        // (This verb used to answer it with its own expression, which missed
+        // the owner's enrolled devices.)
+        crate::require_known_device(target)?;
+        if fleet_indexed_name(target)
+            && !(ctl::daemon_present().await || std::env::var("TUNLION_FLEET_SEND").as_deref() == Ok("1"))
+        {
             bail!(
-                "send --to '{target}': no known device by that name; run `tunlion devices` to see who you can reach"
+                "send --to '{target}': that is a fleet device, reachable on the mesh but not yet a `send` target. \
+                 Use its overlay name ({target}) for now, or pair with it directly."
             );
         }
     }
