@@ -334,14 +334,34 @@ pub(crate) fn member_labels_here(warm: Option<&Value>) -> std::collections::Hash
     // no owner object names, goes by the name its live link says; an enrolled
     // device never does.
     let given = crate::device_names::given_names_here();
+    let by_link: std::collections::HashMap<DeviceKey, Option<String>> = devices
+        .iter()
+        .filter(|d| !given.contains_key(*d) && !enrolled.contains(*d))
+        .map(|d| (*d, name_by_link(warm, d)))
+        .collect();
+    labels_for(&devices, &given, &by_link, &taken_names())
+}
+
+/// The label of each member: the owner's signed name outright (it is not a
+/// claim the device makes, and it is among `taken` by definition: it must not
+/// clash with itself), else what its link says, labelled with its key where
+/// that name is taken or shared ([`key_member_labels`]). Pure.
+pub(crate) fn labels_for(
+    devices: &[DeviceKey],
+    given: &std::collections::HashMap<DeviceKey, String>,
+    by_link: &std::collections::HashMap<DeviceKey, Option<String>>,
+    taken: &[String],
+) -> std::collections::HashMap<DeviceKey, String> {
+    let mut out: std::collections::HashMap<DeviceKey, String> =
+        devices.iter().filter_map(|d| given.get(d).map(|n| (*d, n.clone()))).collect();
     let said: Vec<(DeviceKey, Option<String>)> = devices
         .iter()
-        .map(|d| {
-            let name = given.get(d).cloned().or_else(|| if enrolled.contains(d) { None } else { name_by_link(warm, d) });
-            (*d, name)
-        })
+        .filter(|d| !given.contains_key(*d))
+        .map(|d| (*d, by_link.get(d).cloned().flatten()))
         .collect();
-    devices.into_iter().zip(key_member_labels(&said, &taken_names())).collect()
+    let labels = key_member_labels(&said, taken);
+    out.extend(said.into_iter().map(|(d, _)| d).zip(labels));
+    out
 }
 
 /// The rows for devices that are members of this mesh through a join key and
@@ -708,6 +728,19 @@ mod key_member_label_tests {
         let mut k = [0x11; 32];
         k[..4].copy_from_slice(&first);
         k
+    }
+
+    /// A device the owner named is shown by that name, whatever the owner's own
+    /// names hold (they hold it): "b", never "b (key 2180 c722)". Only a name a
+    /// device claims for itself can clash.
+    #[test]
+    fn an_owner_given_name_never_clashes_with_itself() {
+        let (b, c) = (key([0x21, 0x80, 0xc7, 0x22]), key([0x0c, 0x4f, 0x1a, 0x9e]));
+        let given: std::collections::HashMap<DeviceKey, String> = [(b, "b".to_string())].into();
+        let by_link: std::collections::HashMap<DeviceKey, Option<String>> = [(c, Some("b".to_string()))].into();
+        let got = labels_for(&[b, c], &given, &by_link, &["b".to_string()]);
+        assert_eq!(got[&b], "b");
+        assert_eq!(got[&c], "b (key 0c4f 1a9e)", "a claimed name that the owner's device holds is labelled");
     }
 
     /// A key member is shown by the name it says it has; where that name is
