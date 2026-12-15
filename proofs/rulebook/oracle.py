@@ -6,7 +6,17 @@ sequence that still diverges (delta debugging by chunk removal), replayable in
 any consumer because it is just a list of (name, args)."""
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from . import model as m
+
+_OBSERVES = json.loads(Path(__file__).with_name("MAPPING.json").read_text())["observations"]
+
+
+def decision_of(what: str) -> str:
+    """The decision (MAPPING.json) a divergence about `what` belongs to."""
+    return _OBSERVES.get(what.split(" ")[0], "rules")
 
 
 def compare(state: m.State, observed: dict) -> list:
@@ -27,6 +37,8 @@ def compare(state: m.State, observed: dict) -> list:
         for k, real in (observed.get(key) or {}).items():
             if real not in m.OUTCOMES:
                 bad.append({"what": f"{key} {k} unnamed outcome", "model": list(m.OUTCOMES), "real": real})
+    for b in bad:
+        b.setdefault("decision", decision_of(b["what"]))
     return bad
 
 
@@ -46,7 +58,8 @@ def run_sequence(backend, labels, actions):
                 backend.apply(name, args, s)
             except Exception as e:  # a command the model says must work did not
                 return {"step": i, "action": (name, args), "divergences": [
-                    {"what": f"{name} {args} failed", "model": "ok", "real": f"{type(e).__name__}: {str(e)[:300]}"}]}
+                    {"what": f"{name} {args} failed", "decision": "rules", "model": "ok",
+                     "real": f"{type(e).__name__}: {str(e)[:300]}"}]}
             s = t
             bad = compare(s, backend.observe(s))
             if bad:

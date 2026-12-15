@@ -47,3 +47,17 @@ Anything else is itself a divergence: no refusal is unnamed.
 Edge = (state-key, action name); state-key = sorted (history, online) pairs,
 partition bit, any-grant bit. `enumerate_graph(n)` is M. Reports read
 "N of M edges", and the ordered history path of each device.
+
+## MAPPING and DISCOVERY
+
+`MAPPING.json` is the ONE file that says, for each decision, which model
+function mirrors it, which one code function makes it, and which test fails when
+it is made twice (the six older guard files are in it too). The oracle stamps
+each divergence with its decision (`observations`).
+
+    python3 -m proofs.rulebook mapping     # the file agrees with the tree (exit 1 if not)
+    python3 -m proofs.rulebook discover    # rewrites DISCOVERY.md
+
+`DISCOVERY.md` counts, in every language the repo has (Rust, Kotlin, JavaScript,
+Python), where a decision is made a second time, and lists the OPEN violations
+per surface owner. A decision with no code yet says PLANNED (`owner_ceremony`).
