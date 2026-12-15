@@ -22,6 +22,7 @@ def main():
     p.add_argument("--port", type=int, default=18590)
     p.add_argument("--mesh", choices=["local", "netns"], default="local")
     p.add_argument("--service", choices=["root", "user"], default="root")
+    p.add_argument("--lane", help="the name this run's results are reported under (default: the service)")
     p.add_argument("--out", help="write the results as JSON")
     a = p.parse_args()
     names = list(journeys.JOURNEYS) if a.journey == "all" else [a.journey]
@@ -35,7 +36,7 @@ def main():
         rc |= r is not None
     if a.out:
         with open(a.out, "w") as f:
-            json.dump({"mesh": a.mesh, "service": a.service, "journeys": results}, f, default=str)
+            json.dump({"mesh": a.mesh, "service": a.service, "lane": a.lane or a.service, "journeys": results}, f, default=str)
     sys.exit(rc)
 
 

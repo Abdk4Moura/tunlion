@@ -51,6 +51,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--mesh", choices=["local", "netns"], default="netns")
     p.add_argument("--service", choices=["root", "user"], default="root")
+    p.add_argument("--lane", help="the name this run's results are reported under (default: the service)")
     p.add_argument("--tunlion", required=True)
     p.add_argument("--backend-py", required=True)
     p.add_argument("--backend-dir", required=True)
@@ -76,7 +77,7 @@ def main():
             failures.append({"seq": i, "failure": r, "sequence": seq, "minimal": minimal})
             print(json.dumps({"failure": r, "minimal": minimal}, default=str), flush=True)
     rep = cov.report()
-    report = {"mesh": a.mesh, "service": a.service, "seed": a.seed, "devices": labels, "sequences": a.seqs,
+    report = {"mesh": a.mesh, "service": a.service, "lane": a.lane or a.service, "seed": a.seed, "devices": labels, "sequences": a.seqs,
               "steps": steps, "failed": len(failures), "seconds": round(time.time() - t0),
               "covered": rep["covered"], "total": rep["total"], "edges": rep["edges"], "histories": rep["histories"],
               "failures": failures}

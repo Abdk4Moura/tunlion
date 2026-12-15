@@ -43,8 +43,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SHARDS: ${{ inputs.shards || '1' }}
-  SEQS_PER_SHARD: ${{ inputs.seqs_per_shard || '3' }}
+  SHARDS: ${{ inputs.shards || '5' }}
+  SEQS_PER_SHARD: ${{ inputs.seqs_per_shard || '20' }}
   SIM_SEQS: ${{ inputs.sim_seqs || '10000' }}
 
 jobs:
@@ -75,22 +75,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: {name: tunlion-bin, path: target/fuzz/tunlion, retention-days: 3}
 
-  # TEMPORARY: where do the failures come from, kernel L3 or the driver?
-  journeys-userspace:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      RULEBOOK_L3: userspace
-    steps:
-      - uses: actions/checkout@v4
-        with: {ref: "${{ github.sha }}", persist-credentials: false}
-      - uses: ./.github/actions/mesh-env
-      - run: scripts/mesh-matrix-run.sh journeys root
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: {name: journeys-userspace, path: mesh-out}
-
+  # Three lanes: the two ways the product runs a kernel TUN (root; an unprivileged
+  # user holding an ambient CAP_NET_ADMIN, as the system unit gives it), and the
+  # zero-privilege userspace overlay.
   journeys:
     needs: build
     runs-on: ubuntu-latest
@@ -98,16 +85,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [root, user]
+        include:
+          - {lane: root, service: root, l3: kernel}
+          - {lane: user, service: user, l3: kernel}
+          - {lane: userspace, service: root, l3: userspace}
+    env:
+      RULEBOOK_L3: ${{ matrix.l3 }}
     steps:
       - uses: actions/checkout@v4
         with: {ref: "${{ github.sha }}", persist-credentials: false}
       - uses: ./.github/actions/mesh-env
-      - name: Journeys on a real mesh (${{ matrix.service }})
-        run: scripts/mesh-matrix-run.sh journeys ${{ matrix.service }}
+      - name: Journeys on a real mesh (${{ matrix.lane }})
+        run: scripts/mesh-matrix-run.sh journeys ${{ matrix.service }} 1 ${{ matrix.lane }}
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: "journeys-${{ matrix.service }}", path: mesh-out}
+        with: {name: "journeys-${{ matrix.lane }}", path: mesh-out}
 
   fuzz:
     needs: [build, plan]

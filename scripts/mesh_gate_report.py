@@ -4,11 +4,11 @@
   mesh_gate_report.py DIR [--min-real-seqs 200] [--min-sim-seqs 10000]
 
 DIR holds the artifacts of the mesh-matrix workflow:
-  journeys-<service>.json   proofs.rulebook.run --out
-  fuzz-<service>-<n>.json   proofs.rulebook.fuzz --out
+  journeys-<lane>.json      proofs.rulebook.run --lane --out
+  fuzz-<lane>-<n>.json      proofs.rulebook.fuzz --lane --out
   sim-fuzz.log              the dst_rulebook test's output
 Prints counts and "N of M transitions" per consumer; exits 1 if a journey or a
-sequence failed, a journey list or a service mode is missing, or a budget is not met.
+sequence failed, a lane has no results, or a budget is not met.
 """
 import argparse
 import glob
@@ -23,7 +23,8 @@ def main():
     p.add_argument("dir")
     p.add_argument("--min-real-seqs", type=int, default=200)
     p.add_argument("--min-sim-seqs", type=int, default=10000)
-    p.add_argument("--services", default="root,user")
+    p.add_argument("--journey-lanes", default="root,user,userspace")
+    p.add_argument("--fuzz-lanes", default="root,user")
     a = p.parse_args()
     bad = []
 
@@ -36,14 +37,14 @@ def main():
 
     print("== real mesh (network namespaces, kernel L3, real signaling server)")
     journeys = load("journeys-*.json")
-    for svc in a.services.split(","):
-        js = [j for r in journeys if r["service"] == svc for j in r["journeys"]]
+    for svc in a.journey_lanes.split(","):
+        js = [j for r in journeys if r["lane"] == svc for j in r["journeys"]]
         if not js:
-            bad.append(f"no journeys ran in service mode {svc}")
+            bad.append(f"no journeys ran in lane {svc}")
             continue
         ok = [j for j in js if j["pass"]]
-        print(f"  journeys, service={svc}: {len(ok)} of {len(js)} pass ({', '.join(j['journey'] for j in js)})")
-        bad += [f"journey {j['journey']} failed in service mode {svc}" for j in js if not j["pass"]]
+        print(f"  journeys, lane={svc}: {len(ok)} of {len(js)} pass ({', '.join(j['journey'] for j in js)})")
+        bad += [f"journey {j['journey']} failed in lane {svc}" for j in js if not j["pass"]]
     fuzz = load("fuzz-*.json")
     seqs = sum(r["sequences"] for r in fuzz)
     steps = sum(r["steps"] for r in fuzz)
@@ -51,16 +52,16 @@ def main():
     edges = {tuple(map(str, e)) for r in fuzz for e in r["edges"]}
     total = max([r["total"] for r in fuzz] or [0])
     paths = sorted({h for r in fuzz for h in r["histories"]})
-    for svc in a.services.split(","):
-        s = [r for r in fuzz if r["service"] == svc]
-        print(f"  random sequences, service={svc}: {sum(r['sequences'] for r in s)} sequences in {len(s)} shards (seeds {sorted(r['seed'] for r in s)}), {sum(r['steps'] for r in s)} steps, {sum(r['failed'] for r in s)} failed")
+    for svc in a.fuzz_lanes.split(","):
+        s = [r for r in fuzz if r["lane"] == svc]
+        print(f"  random sequences, lane={svc}: {sum(r['sequences'] for r in s)} sequences in {len(s)} shards (seeds {sorted(r['seed'] for r in s)}), {sum(r['steps'] for r in s)} steps, {sum(r['failed'] for r in s)} failed")
         if not s:
-            bad.append(f"no random sequences ran in service mode {svc}")
+            bad.append(f"no random sequences ran in lane {svc}")
     print(f"  total: {seqs} sequences, {steps} steps, {failed} failed; {len(edges)} of {total} transitions walked (union of shards)")
     print(f"  device history paths: {len(paths)}: " + "; ".join(paths))
     if seqs < a.min_real_seqs:
         bad.append(f"real mesh ran {seqs} sequences, the budget is {a.min_real_seqs}")
-    bad += [f"{r['service']} seed {r['seed']}: {f['minimal']} => {f['failure']}" for r in fuzz for f in r["failures"]]
+    bad += [f"{r['lane']} seed {r['seed']}: {f['minimal']} => {f['failure']}" for r in fuzz for f in r["failures"]]
 
     print("== simulator (deterministic, tests/dst_rulebook.rs)")
     logs = glob.glob(os.path.join(a.dir, "**", "sim-fuzz.log"), recursive=True)
