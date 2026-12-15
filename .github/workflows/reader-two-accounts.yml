@@ -1,0 +1,39 @@
+name: reader-two-accounts
+
+# The `reader` setting between real accounts (scripts/reader-two-accounts.sh):
+# the service account, a reader that may only read, and a third account that
+# reads nothing. Manual: it creates local users, so it runs only on a
+# disposable runner.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  accounts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: reader-two-accounts-${{ hashFiles('Cargo.lock') }}
+          restore-keys: reader-two-accounts-
+      - name: Build
+        run: cargo build --locked -p tunlion --bin tunlion
+      - name: Three accounts
+        run: scripts/reader-two-accounts.sh target/debug/tunlion reader-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reader-evidence
+          path: reader-evidence
