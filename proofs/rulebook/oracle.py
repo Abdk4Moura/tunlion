@@ -1,0 +1,80 @@
+"""The oracle: compare what a consumer observed with what the model predicts.
+
+`compare(state, observed)` returns the divergences; a key a consumer does not
+report is not compared. `shrink(run, actions)` finds the shortest action
+sequence that still diverges (delta debugging by chunk removal), replayable in
+any consumer because it is just a list of (name, args)."""
+from __future__ import annotations
+
+from . import model as m
+
+
+def compare(state: m.State, observed: dict) -> list:
+    want = m.expect(state)
+    bad = []
+    if "members" in observed and sorted(observed["members"]) != sorted(want["members"]):
+        bad.append({"what": "members", "model": want["members"], "real": observed["members"]})
+    for key in ("l3", "dns", "links", "exec", "send", "reset_empty"):
+        for k, real in (observed.get(key) or {}).items():
+            if k in want[key] and want[key][k] != real:
+                bad.append({"what": f"{key} {k}", "model": want[key][k], "real": real})
+    for viewer, row in (observed.get("names") or {}).items():
+        for dev, real in row.items():
+            model_name = want["names"].get(viewer, {}).get(dev)
+            if model_name is not None and model_name != real:
+                bad.append({"what": f"name {viewer} sees {dev}", "model": model_name, "real": real})
+    for key in ("exec", "send"):
+        for k, real in (observed.get(key) or {}).items():
+            if real not in m.OUTCOMES:
+                bad.append({"what": f"{key} {k} unnamed outcome", "model": list(m.OUTCOMES), "real": real})
+    return bad
+
+
+def run_sequence(backend, labels, actions):
+    """Drive `backend` (apply(name, args), observe()) through `actions`, checking
+    after every step. Returns None when it all agrees, else
+    {"step": i, "action": ..., "divergences": [...]}."""
+    s = m.initial(labels)
+    backend.start(labels)
+    try:
+        for i, (name, args) in enumerate(actions):
+            try:
+                s = m.apply(s, name, args)
+            except m.Refused as e:
+                return {"step": i, "action": (name, args), "refused": str(e)}
+            backend.apply(name, args)
+            bad = compare(s, backend.observe(s))
+            if bad:
+                return {"step": i, "action": (name, args), "divergences": bad}
+    finally:
+        backend.stop()
+    return None
+
+
+def shrink(make_backend, labels, actions):
+    """The minimal still-failing, still-valid subsequence (chunk removal)."""
+    def fails(seq):
+        r = run_sequence(make_backend(), labels, seq)
+        return bool(r and "divergences" in r)
+
+    def valid(seq):
+        s = m.initial(labels)
+        for name, args in seq:
+            try:
+                s = m.apply(s, name, args)
+            except m.Refused:
+                return False
+        return True
+
+    best = list(actions)
+    chunk = max(len(best) // 2, 1)
+    while chunk >= 1:
+        i = 0
+        while i < len(best):
+            cand = best[:i] + best[i + chunk:]
+            if cand and valid(cand) and fails(cand):
+                best = cand
+            else:
+                i += chunk
+        chunk //= 2
+    return best

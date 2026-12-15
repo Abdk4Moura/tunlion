@@ -1,0 +1,318 @@
+"""The rule book: the mesh as one state machine, the single source of truth.
+
+Three consumers run it: the exhaustive check (`enumerate_graph`), the
+simulator fuzzer (`serve`, JSON lines), and the real-mesh driver (`real.py`).
+The oracle (`oracle.py`) compares what a consumer observes with what the model
+predicts after every step.
+
+A device's HISTORY is how it got where it is:
+  fresh      no mesh yet
+  code       joined by a spoken code: one of the owner's devices, no owner key
+  group      joined with a group join key: a member, nothing more
+  ownedkey   joined with an owned join key: one of the owner's devices, under
+             the name the owner signed
+  primary    holds an owner key (the first device after setup, or any owned
+             device after `owner add`)
+  revoked    removed by the owner
+
+Membership is ONE notion: a device is a member iff its history is code, group,
+ownedkey or primary. Every purpose (L3 route, name, exec, send) asks it.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from itertools import product
+
+FRESH, CODE, GROUP, OWNEDKEY, PRIMARY, REVOKED = "fresh", "code", "group", "ownedkey", "primary", "revoked"
+MEMBER = {CODE, GROUP, OWNEDKEY, PRIMARY}
+OWNER_DEVICE = {CODE, OWNEDKEY, PRIMARY}
+
+
+@dataclass(frozen=True)
+class Dev:
+    hist: str = FRESH
+    name: str = ""
+    online: bool = True
+    mode: str = "userspace"          # userspace | kernel-user | kernel-system
+    version: str = "head"
+    renames: int = 0
+    reset_clean: bool = True         # config dir state after the last reset
+
+
+@dataclass(frozen=True)
+class State:
+    devs: tuple                      # ((label, Dev), ...) sorted by label
+    grants: frozenset = frozenset()  # (a, b): a may open a shell on b
+    partition: frozenset = frozenset()  # labels cut off from the rest
+    set_up: bool = False
+
+    def d(self, label) -> Dev:
+        return dict(self.devs)[label]
+
+    def with_dev(self, label, dev) -> "State":
+        return replace(self, devs=tuple((l, dev if l == label else x) for l, x in self.devs))
+
+    @property
+    def labels(self):
+        return [l for l, _ in self.devs]
+
+
+def initial(labels) -> State:
+    return State(devs=tuple((l, Dev()) for l in sorted(labels)))
+
+
+def is_member(s: State, l) -> bool:
+    return s.d(l).hist in MEMBER
+
+
+def online_member(s: State, l) -> bool:
+    return is_member(s, l) and s.d(l).online
+
+
+def primaries_online(s: State, but=None):
+    return [l for l in s.labels if s.d(l).hist == PRIMARY and s.d(l).online and l != but]
+
+
+def separated(s: State, a, b) -> bool:
+    return (a in s.partition) != (b in s.partition)
+
+
+# --------------------------------------------------------------------- rules
+# Each rule: name -> (who-args generator, precondition, effect, invariants it can break)
+
+class Refused(Exception):
+    pass
+
+
+def _need(cond, why):
+    if not cond:
+        raise Refused(why)
+
+
+def r_setup(s, d):
+    _need(not s.set_up, "a mesh already exists")
+    _need(s.d(d).hist == FRESH, f"{d} is not fresh")
+    return replace(s.with_dev(d, replace(s.d(d), hist=PRIMARY, name=d)), set_up=True)
+
+
+def _joinable(s, d, how):
+    _need(s.set_up, "no mesh yet")
+    _need(s.d(d).hist == FRESH, f"{d} is not fresh")
+    _need(s.d(d).online, f"{d} is offline")
+    p = [x for x in primaries_online(s) if not separated(s, x, d)]
+    _need(p, "no owner-key device is online and reachable to admit it")
+    return p
+
+
+def r_code_join(s, d):
+    _joinable(s, d, "code")
+    return s.with_dev(d, replace(s.d(d), hist=CODE, name=d))
+
+
+def r_group_join(s, d):
+    _joinable(s, d, "group")
+    return s.with_dev(d, replace(s.d(d), hist=GROUP, name=d))
+
+
+def r_owned_join(s, d):
+    _joinable(s, d, "ownedkey")
+    # The key's name is signed at creation; here it is the label.
+    return s.with_dev(d, replace(s.d(d), hist=OWNEDKEY, name=d))
+
+
+def r_owner_add(s, d):
+    _need(s.d(d).hist in (CODE, OWNEDKEY), f"{d} is not one of the owner's devices without an owner key")
+    _need(s.d(d).online, f"{d} is offline")
+    return s.with_dev(d, replace(s.d(d), hist=PRIMARY))
+
+
+def r_rename(s, d):
+    _need(is_member(s, d), f"{d} is not a member")
+    _need(primaries_online(s), "no owner-key device is online to sign it")
+    n = s.d(d).renames + 1
+    return s.with_dev(d, replace(s.d(d), name=f"{d}-r{n}", renames=n))
+
+
+def r_remove(s, d):
+    _need(is_member(s, d), f"{d} is not a member")
+    others = [x for x in s.labels if x != d and s.d(x).hist == PRIMARY and s.d(x).online]
+    _need(others, "removing needs another online owner-key device")
+    g = frozenset(x for x in s.grants if d not in x)
+    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED)), grants=g)
+
+
+def r_grant(s, a, b):
+    _need(a != b and is_member(s, a) and is_member(s, b), "both must be members")
+    _need(primaries_online(s), "no owner-key device is online to sign it")
+    _need((a, b) not in s.grants, "already granted")
+    return replace(s, grants=s.grants | {(a, b)})
+
+
+def r_revoke(s, a, b):
+    _need((a, b) in s.grants, "no such grant")
+    _need(primaries_online(s), "no owner-key device is online to sign it")
+    return replace(s, grants=s.grants - {(a, b)})
+
+
+def r_restart(s, d):
+    _need(s.d(d).online, f"{d} is offline")
+    return s
+
+
+def r_offline(s, d):
+    _need(s.d(d).online, f"{d} is already offline")
+    return s.with_dev(d, replace(s.d(d), online=False))
+
+
+def r_online(s, d):
+    _need(not s.d(d).online, f"{d} is already online")
+    return s.with_dev(d, replace(s.d(d), online=True))
+
+
+def r_partition(s, d):
+    _need(not s.partition, "already partitioned")
+    _need(len(s.labels) >= 2, "needs two devices")
+    return replace(s, partition=frozenset({d}))
+
+
+def r_heal(s):
+    _need(s.partition, "not partitioned")
+    return replace(s, partition=frozenset())
+
+
+def r_reset_device(s, d):
+    _need(s.d(d).hist != FRESH, f"{d} has nothing to reset")
+    sole = s.d(d).hist == PRIMARY and not [x for x in s.labels if x != d and s.d(x).hist == PRIMARY]
+    _need(not sole, "resetting the only owner-key device ends the mesh")
+    g = frozenset(x for x in s.grants if d not in x)
+    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0)), grants=g)
+
+
+def _probe(s, a, b):
+    _need(a != b, "a device does not probe itself")
+    return s
+
+
+RULES = {
+    "setup": (("d",), r_setup),
+    "code_join": (("d",), r_code_join),
+    "group_join": (("d",), r_group_join),
+    "owned_join": (("d",), r_owned_join),
+    "owner_add": (("d",), r_owner_add),
+    "rename": (("d",), r_rename),
+    "remove": (("d",), r_remove),
+    "grant": (("a", "b"), r_grant),
+    "revoke": (("a", "b"), r_revoke),
+    "restart": (("d",), r_restart),
+    "offline": (("d",), r_offline),
+    "online": (("d",), r_online),
+    "partition": (("d",), r_partition),
+    "heal": ((), r_heal),
+    "reset_device": (("d",), r_reset_device),
+    "exec": (("a", "b"), _probe),
+    "send": (("a", "b"), _probe),
+    "ping_ip": (("a", "b"), _probe),
+    "ping_name": (("a", "b"), _probe),
+}
+
+
+def apply(s: State, name: str, args: dict) -> State:
+    params, fn = RULES[name]
+    return fn(s, *[args[p] for p in params])
+
+
+def enabled(s: State):
+    """Every (name, args) whose precondition holds, in a stable order."""
+    out = []
+    for name, (params, fn) in RULES.items():
+        for combo in product(s.labels, repeat=len(params)):
+            try:
+                fn(s, *combo)
+            except Refused:
+                continue
+            out.append((name, dict(zip(params, combo))))
+    return out
+
+
+# Canonical outcome strings for `exec`, `send` and every probe. A consumer
+# maps its own refusal type onto exactly these (production `Refusal::Code`:
+# NotGranted -> "not-granted", Revoked/CertRevoked -> "revoked", an unknown or
+# non-member peer -> "not-member", no live link -> "offline"). "ok" is the only
+# success. A refusal is never silent: an outcome outside this set is a
+# divergence of its own.
+OUTCOMES = ("ok", "not-granted", "not-member", "offline", "revoked")
+LINK_VERDICTS = ("up", "suspect", "down", "none")
+
+# ------------------------------------------------------------- predictions
+def expect(s: State) -> dict:
+    """What every consumer must observe in state `s`. Each key is the
+    invariant it checks; a consumer omits keys it cannot observe."""
+    ls = s.labels
+    members = [l for l in ls if is_member(s, l)]
+    on = [l for l in members if s.d(l).online]
+    l3, dns, links, execs, sends = {}, {}, {}, {}, {}
+    for a in ls:
+        for b in ls:
+            if a == b:
+                continue
+            k = f"{a}>{b}"
+            reach = a in on and b in on and not separated(s, a, b)
+            l3[k] = reach
+            dns[k] = reach
+            links[k] = "up" if reach else "down"
+            execs[k] = _why(s, a, b, need_grant=True)
+            sends[k] = _why(s, a, b, need_grant=False)
+    names = {a: {b: s.d(b).name for b in members} for a in on}
+    return {
+        "members": members,
+        "l3": l3, "dns": dns, "links": links,
+        "names": names,
+        "exec": execs, "send": sends,
+        "reset_empty": {l: True for l in ls if s.d(l).hist == FRESH},
+    }
+
+
+def _why(s, a, b, need_grant):
+    """The outcome of an action from a to b, with the real reason."""
+    if s.d(a).hist == REVOKED or s.d(b).hist == REVOKED:
+        return "revoked"
+    if not is_member(s, a) or not is_member(s, b):
+        return "not-member"
+    if not s.d(a).online:
+        return "offline"
+    if not s.d(b).online or separated(s, a, b):
+        return "offline"
+    if need_grant and (a, b) not in s.grants:
+        return "not-granted"
+    return "ok"
+
+
+# ------------------------------------------------------------ the full graph
+def state_key(s: State):
+    return (tuple(sorted((d.hist, d.online) for _, d in s.devs)), bool(s.partition), bool(s.grants))
+
+
+def enumerate_graph(n: int, limit: int = 200000):
+    """All (state-key, action-name) edges reachable with n devices, by BFS
+    over concrete states deduplicated by `state_key` (devices are
+    interchangeable, so one representative per key). This is M in
+    "N of M transitions covered"."""
+    labels = [chr(ord("a") + i) for i in range(n)]
+    start = initial(labels)
+    seen = {state_key(start): start}
+    edges = set()
+    todo = [start]
+    while todo and len(seen) < limit:
+        s = todo.pop()
+        k = state_key(s)
+        for name, args in enabled(s):
+            edges.add((k, name))
+            try:
+                t = apply(s, name, args)
+            except Refused:
+                continue
+            tk = state_key(t)
+            if tk not in seen:
+                seen[tk] = t
+                todo.append(t)
+    return seen, edges
