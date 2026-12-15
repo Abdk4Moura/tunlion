@@ -39,7 +39,7 @@ trap fixture_cleanup EXIT
 start_backend
 
 mkdir -p "$DA"
-timeout -k 5 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" init --name owner-host --recovery-file "$DA/recovery.txt" --yes > "$WORK/init.log" 2>&1 \
+timeout -k 5 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name owner-host --phrase-out "$DA/recovery.txt" --yes > "$WORK/init.log" 2>&1 \
   || { echo "REFUSED: owner init failed"; cat "$WORK/init.log"; exit 2; }
 
 # Extract a code from `tunlion add --json` event stream.
@@ -136,7 +136,7 @@ fi
 say "C2: own + loadable -> different owner CLI"
 DX="$WORK/cli-other"
 mkdir -p "$DX"
-timeout -k 5 30 env TUNLION_CONFIG_DIR="$DX" "$BIN" init --name cli-other --recovery-file "$DX/recovery.txt" --yes > /dev/null 2>&1
+timeout -k 5 30 env TUNLION_CONFIG_DIR="$DX" "$BIN" setup --posture files --primary-device --name cli-other --phrase-out "$DX/recovery.txt" --yes > /dev/null 2>&1
 : > "$WORK/c2-add.log"
 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c2-add.log" 2>&1 &
 ADD_PID=$!
@@ -245,7 +245,7 @@ say "C6: owner-Mac-shaped fixture (registry only, identity/ has only device-cert
 DO="$WORK/owner-registry-only"
 DJ2="$WORK/cli-mesh-joiner"
 mkdir -p "$DO" "$DJ2"
-timeout -k 5 30 env TUNLION_CONFIG_DIR="$DO" "$BIN" init --name owner-mesh --recovery-file "$DO/recovery.txt" --yes > /dev/null 2>&1
+timeout -k 5 30 env TUNLION_CONFIG_DIR="$DO" "$BIN" setup --posture files --primary-device --name owner-mesh --phrase-out "$DO/recovery.txt" --yes > /dev/null 2>&1
 cp "$DJ/identity/device-cert.json" "$DO/identity/device-cert.json"
 timeout -k 5 15 env TUNLION_CONFIG_DIR="$DJ2" "$BIN" set name cli-mesh-joiner > /dev/null 2>&1 || true
 : > "$WORK/c6-add.log"
@@ -278,7 +278,7 @@ say "C7: dovm-shaped fixture (existing overlay.ed25519 + stale legacy cert, no r
 DOLD="$WORK/old-owner"
 DOVM="$WORK/dovm-stale"
 mkdir -p "$DOLD" "$DOVM"
-timeout -k 5 30 env TUNLION_CONFIG_DIR="$DOLD" "$BIN" init --name old-owner --recovery-file "$DOLD/recovery.txt" --yes > /dev/null 2>&1
+timeout -k 5 30 env TUNLION_CONFIG_DIR="$DOLD" "$BIN" setup --posture files --primary-device --name old-owner --phrase-out "$DOLD/recovery.txt" --yes > /dev/null 2>&1
 timeout -k 5 15 env TUNLION_CONFIG_DIR="$DOVM" "$BIN" set name dovm-stale > /dev/null 2>&1 || true
 : > "$WORK/c7-old-add.log"
 env TUNLION_CONFIG_DIR="$DOLD" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c7-old-add.log" 2>&1 &

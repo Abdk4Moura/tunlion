@@ -317,12 +317,12 @@ def main():
         "TUNLION_DESKTOP_NO_UPDATE_CHECK": "1",
     })
     # An identity, so the daemon can start.
-    init = subprocess.run([bins["tunlion"], "init", "--json", "--yes", "--name", "weight-" + SYS,
-                           "--recovery-file", os.path.join(work, "recovery.txt")],
+    init = subprocess.run([bins["tunlion"], "setup", "--json", "--yes", "--posture", "files", "--primary-device",
+                           "--name", "weight-" + SYS, "--phrase-out", os.path.join(work, "recovery.txt")],
                           env=env, capture_output=True, text=True, timeout=120)
     res["init_ok"] = init.returncode == 0
     if init.returncode != 0:
-        print("weight: tunlion init failed:", init.stdout[-400:], init.stderr[-400:], file=sys.stderr)
+        print("weight: tunlion setup failed:", init.stdout[-400:], init.stderr[-400:], file=sys.stderr)
 
     os.makedirs(env["TUNLION_DESKTOP_STATE"], exist_ok=True)
     # The first run (reported, not gated): the owner's Q6 opens the popover
@@ -461,7 +461,7 @@ def main():
         # Close releases everything: after the window closes, the tree is
         # back to the idle number.
         if not res.get("init_ok"):
-            fails.append("tunlion init failed, so nothing below measured a real app")
+            fails.append("tunlion setup failed, so nothing below measured a real app")
         for v in ("open_tray", "open_window", "open_send"):
             if not res[v]["ui_running"]:
                 fails.append(f"{v}: the window did not run")

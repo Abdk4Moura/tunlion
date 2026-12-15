@@ -59,8 +59,8 @@ fn owner(tag: &str) -> Owner {
     };
     let rec = dir.join("rec");
     let phrase_file = dir.join("phrase");
-    run(&["init", "--name", "pt-laptop", "--recovery-file", rec.to_str().unwrap(), "--yes", "--no-background"]);
-    run(&["setup", "--posture", "files", "--phrase-out", phrase_file.to_str().unwrap(), "--yes", "--json"]);
+    let _ = &rec;
+    run(&["setup", "--name", "pt-laptop", "--posture", "files", "--phrase-out", phrase_file.to_str().unwrap(), "--yes", "--json"]);
     let phrase = std::fs::read_to_string(&phrase_file).unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(phrase.split(' ').count(), 12);
     Owner { dir, phrase }

@@ -108,7 +108,7 @@ impl CoreSession {
 
     /// Add the chip key `public_key` (33-byte SEC1 compressed P-256) as this
     /// phone's owner key at chip rank, held on this phone, with the recovery
-    /// phrase approving the addition as `owner add-passkey` does. The words
+    /// phrase approving the addition as `owner add --passkey` does. The words
     /// are checked against this mesh before any prompt; then the chip signs
     /// its own declaration (one biometric) and both are recorded. Refused when
     /// another owner key is held here: one per device. The caller checks the

@@ -26,7 +26,7 @@ die() { log "FAIL: $*"; tail -60 "$EV/daemon.log" 2>/dev/null; exit 1; }
 
 T --version | tee -a "$EV/peer.log"
 if [ "$MODE" = start ]; then
-T init --name "$PEER_NAME" --recovery-file "$WORK/rec.txt" --yes >>"$EV/peer.log" 2>&1 || die "init"
+T setup --posture files --primary-device --name "$PEER_NAME" --phrase-out "$WORK/rec.txt" --yes >>"$EV/peer.log" 2>&1 || die "init"
 T set l3-mode kernel >>"$EV/peer.log" 2>&1 || die "set l3-mode kernel"
 
 nohup sudo env TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" up --dir "$WORK/drop" \

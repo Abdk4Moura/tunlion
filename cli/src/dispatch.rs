@@ -46,7 +46,6 @@ use crate::first_screen_actions;
 use crate::fleet_ui;
 use crate::format_approval_expiry;
 use crate::identity;
-use crate::init_experience;
 use crate::install_transport_hooks;
 use crate::interactive_requested;
 use crate::invite_path_for;
@@ -579,28 +578,6 @@ pub(crate) async fn async_main() -> Result<()> {
     let links = crate::device_names::links_for(&cmd).await;
     let cmd = crate::device_names::canonicalize_cmd_with(cmd, links)?;
     match cmd {
-        Cmd::Init {
-            name,
-            inbox,
-            recovery_file,
-            recovery_fd,
-            background,
-            no_background,
-        } => {
-            let out = init_experience(
-                &ui_caps,
-                &server,
-                relay,
-                name,
-                inbox,
-                recovery_file,
-                recovery_fd,
-                background,
-                no_background,
-            )
-            .await;
-            out
-        }
         Cmd::Setup {
             posture,
             name,
@@ -2266,9 +2243,6 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Freeze { device, auth } => {
             crate::freeze_cmd::freeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await
-        }
-        Cmd::Enrol { device, until, auth } => {
-            crate::freeze_cmd::enrol_cmd(device, until, auth, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Unfreeze { device, auth } => {
             crate::freeze_cmd::unfreeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await

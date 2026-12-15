@@ -48,7 +48,7 @@ fn up_over_a_running_daemon_exits_16_and_does_not_follow_its_log() {
     // without reaching anything.
     let server = "http://127.0.0.1:9";
     let rec = dir.join("rec.txt");
-    let (c, _, e) = run(&dir, &["init", "--name", "uptwice", "--recovery-file", rec.to_str().unwrap(), "--yes"], Duration::from_secs(60));
+    let (c, _, e) = run(&dir, &["setup", "--name", "uptwice", "--posture", "files", "--phrase-out", rec.to_str().unwrap(), "--yes"], Duration::from_secs(60));
     assert_eq!(c, Some(0), "init failed: {e}");
     let (c, _, e) = run(&dir, &["--server", server, "up", "--detach"], Duration::from_secs(60));
     assert_eq!(c, Some(0), "up --detach failed: {e}");

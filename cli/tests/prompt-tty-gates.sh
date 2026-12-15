@@ -48,7 +48,7 @@ ln -s "$BIN" "$WORK/bin/tunlion"
 # on the device, so join-key create asks "[Y/n]" first.
 store() { # store NAME [setup flags...]
   local d="$WORK/$1"
-  env HOME="$WORK/home" TUNLION_CONFIG_DIR="$d" "$BIN" init --name "pt-$1" --recovery-file "$WORK/$1.rec" --yes --no-background \
+  env HOME="$WORK/home" TUNLION_CONFIG_DIR="$d" "$BIN" setup --posture files --primary-device --name "pt-$1" --phrase-out "$WORK/$1.rec" --yes \
     >"$WORK/$1-init.log" 2>&1 || { echo "setup: init $1 failed"; cat "$WORK/$1-init.log"; exit 2; }
   env HOME="$WORK/home" TUNLION_CONFIG_DIR="$d" "$BIN" setup --posture files --phrase-out "$WORK/$1.phrase" --yes --json "${@:2}" \
     >"$WORK/$1-setup.log" 2>&1 || { echo "setup: owner setup $1 failed"; cat "$WORK/$1-setup.log"; exit 2; }

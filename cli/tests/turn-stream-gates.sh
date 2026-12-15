@@ -250,7 +250,7 @@ mkid() {
   local dir="$1" name="$2"
   mkdir -p "$dir"
   timeout -k 5 60 env HOME="$dir" TUNLION_CONFIG_DIR="$dir" "$BIN" --server "$SERVER" init --name "$name" \
-    --recovery-file "$dir/rec.txt" --yes >"$WORK/init-$name.log" 2>&1 \
+    --phrase-out "$dir/rec.txt" --yes >"$WORK/init-$name.log" 2>&1 \
     || { echo "REFUSED: init $name failed"; tail -20 "$WORK/init-$name.log"; exit 2; }
 }
 S="$WORK/home-sender"; R="$WORK/home-receiver"

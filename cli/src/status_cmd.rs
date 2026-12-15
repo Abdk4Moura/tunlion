@@ -70,7 +70,7 @@ pub(crate) fn tour_cmd() -> Result<()> {
             ui::paint_when(
                 color,
                 ui::Tone::Dim,
-                "none yet: tunlion init, or tunlion join <invitation>"
+                "none yet: tunlion setup, or tunlion join <invitation>"
             )
         )),
     }

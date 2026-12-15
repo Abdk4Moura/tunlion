@@ -376,7 +376,7 @@ pub(crate) fn available() -> bool {
     fido::available()
 }
 
-/// `owner add-passkey`, security key: create a discoverable credential on
+/// `owner add --passkey`, security key: create a discoverable credential on
 /// the key (its PIN required, credProtect 3 so the key refuses to sign
 /// without it), then the recovery phrase approves `CredAdd { held_on: None }`.
 pub(crate) async fn add_cmd(
@@ -389,7 +389,7 @@ pub(crate) async fn add_cmd(
 ) -> Result<()> {
     crate::owner_proof::foreign_add_needs_phrase(auth, "security key")?;
     if auth.phrase_file.is_none() && !crate::policy::interactive_allowed() {
-        crate::bail_usage!("adding a security key needs a person at a terminal: run it in a terminal (tunlion owner add-passkey)");
+        crate::bail_usage!("adding a security key needs a person at a terminal: run it in a terminal (tunlion owner add --passkey)");
     }
     if !available() {
         crate::bail_usage!("this device cannot reach a security key: the {} helper is not installed beside tunlion", fido::HELPER_NAME);

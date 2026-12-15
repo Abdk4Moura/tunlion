@@ -711,7 +711,7 @@ async fn bring_up_to_known_in_span(
             crate::exit_codes::err(
                 crate::exit_codes::ExitKind::NoIdentity,
                 format!(
-                    "refusing the fleet dial to '{peer_name}': this device's own key at {} could not be read ({e}). Check that file's permissions, or run `tunlion init` if this device has no identity. No command payload was sent.",
+                    "refusing the fleet dial to '{peer_name}': this device's own key at {} could not be read ({e}). Check that file's permissions, or run `tunlion setup` if this device has no identity. No command payload was sent.",
                     crate::overlay::key_path().display()
                 ),
             )

@@ -155,7 +155,7 @@ say "O: add enrolling a device with no owner records the certificate it issued, 
 # the certificate the owner ISSUED (userPub = the owner key), and with
 # --expires the delegated end. Read from devices.json, not from output.
 DO="$WORK/o-owner"; mkdir -p "$DO"
-env TUNLION_CONFIG_DIR="$DO" "$BIN" init --name owner --recovery-file "$WORK/o.rec" --yes --no-background >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DO" "$BIN" setup --posture files --primary-device --name owner --phrase-out "$WORK/o.rec" --yes >/dev/null 2>&1
 OPUB=$(env TUNLION_CONFIG_DIR="$DO" "$BIN" id --json 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("fingerprint",""))')
 enrol() { # NAME WORD [ADD ARGS...] -> prints the record's userPub, devicePub, principalExpires
   local name=$1 word=$2; shift 2

@@ -630,14 +630,6 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
             };
             Cmd::Set { key, value, peer, dry_run, reset, unset, hard, soft, device }
         }
-        Cmd::Init { name, inbox, recovery_file, recovery_fd, background, no_background } => Cmd::Init {
-            name: name.map(|n| normalize_new_name(&n)).transpose()?,
-            inbox,
-            recovery_file,
-            recovery_fd,
-            background,
-            no_background,
-        },
         Cmd::Setup {
             posture,
             name,

@@ -1197,9 +1197,9 @@ pub(crate) fn foreign_add_needs_phrase(auth: &OwnerAuthArgs, key_hex: &str) -> R
     Ok(())
 }
 
-/// `owner add-passkey` with no key on macOS creates the key here, so it can
+/// `owner add --passkey` with no key on macOS creates the key here, so it can
 /// declare itself; adding it is still a credential add, approved by the
-/// recovery phrase as every `owner add-passkey` is. Refuse the other ways of
+/// recovery phrase as every `owner add --passkey` is. Refuse the other ways of
 /// signing before the key is created, so a run that cannot finish leaves
 /// nothing behind. Pure.
 pub(crate) fn local_add_needs_phrase(auth: &OwnerAuthArgs) -> Result<()> {
@@ -1544,7 +1544,7 @@ pub(crate) fn no_owner_key_here_line(holders: &[String]) -> String {
         many => line.push_str(&format!(" Your owner keys are on {}.", and_list(many))),
     }
     line.push_str(
-        "\n  To confirm here without the phrase from now on, give this device an owner key once:  tunlion owner add-device",
+        "\n  To confirm here without the phrase from now on, give this device an owner key once:  tunlion owner add",
     );
     line
 }
@@ -1973,8 +1973,8 @@ pub(crate) fn print_or_json_challenge(
     extra_items: Option<&[(&BatchItem, Option<String>)]>,
     needs_review: Option<bool>,
 ) -> Result<()> {
-    let pub_bytes = if let Some(ref hex_str) = auth.passkey {
-        decode_p256_compressed_hex(hex_str, "--passkey")?
+    let pub_bytes = if let Some(ref hex_str) = auth.signing_passkey {
+        decode_p256_compressed_hex(hex_str, "--signing-passkey")?
     } else if let Some(store_ref) = ps {
         let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
         let now = now_utc_secs();
@@ -1990,12 +1990,12 @@ pub(crate) fn print_or_json_challenge(
             .ok_or_else(|| {
                 err(
                     ExitKind::Usage,
-                    "no live passkey in store; pass --passkey <66-hex-compressed-p256>",
+                    "no live passkey in store; pass --signing-passkey <66-hex-compressed-p256>",
                 )
             })?;
         first_passkey.key.key.try_into().expect("P256 compressed is 33 bytes")
     } else {
-        bail_usage!("--challenge requires --passkey <66-hex-compressed-p256> or an initialized store");
+        bail_usage!("--challenge requires --signing-passkey <66-hex-compressed-p256> or an initialized store");
     };
 
     let pk = PublicKey { alg: Alg::P256, key: pub_bytes.to_vec() };
@@ -2471,7 +2471,7 @@ pub(crate) async fn setup_cmd(
 
     if PersistentAccessStore::exists(&config_dir) {
         bail_usage!(
-            "access mesh is already set up here; run `tunlion owner status` or `tunlion reset` to start over"
+            "access mesh is already set up here; run `tunlion owner list` or `tunlion reset` to start over"
         );
     }
 
@@ -2790,14 +2790,14 @@ pub(crate) async fn setup_cmd(
     Ok(())
 }
 
-/// What a bare `owner add-passkey` adds.
+/// What a bare `owner add --passkey` adds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AddChoice {
     Chip,
     SecurityKey,
 }
 
-/// The picker's rows for a bare `owner add-passkey`: only what this device
+/// The picker's rows for a bare `owner add --passkey`: only what this device
 /// can add now, the device's own chip first. Pure.
 pub(crate) fn add_passkey_rows(chip: bool, security_key: bool) -> Vec<(AddChoice, &'static str)> {
     let mut rows = Vec::new();
@@ -2812,7 +2812,7 @@ pub(crate) fn add_passkey_rows(chip: bool, security_key: bool) -> Vec<(AddChoice
     rows
 }
 
-/// Choose what a bare `owner add-passkey` adds: the picker (the main menu's)
+/// Choose what a bare `owner add --passkey` adds: the picker (the main menu's)
 /// when there is a choice and a person at a terminal; the only choice
 /// without asking; without a terminal, the Mac's chip as before, or the
 /// security key, which needs a person at a terminal anyway.
@@ -2836,7 +2836,7 @@ fn add_passkey_choice(chip: bool, security_key: bool, interactive: bool) -> Resu
     }
 }
 
-/// `owner add-passkey` with no key on macOS: create this Mac's Touch ID key,
+/// `owner add --passkey` with no key on macOS: create this Mac's Touch ID key,
 /// add it as a rank-2 passkey held on this device (the recovery phrase approves
 /// the addition, as for any passkey), then record the key's own declaration
 /// with one Touch ID touch so it counts without the phrase from then on. The
@@ -2952,88 +2952,6 @@ pub(crate) async fn owner_cmd(
 ) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     match action.unwrap_or(OwnerAction::List) {
-        OwnerAction::Status => {
-            if !PersistentAccessStore::exists(&config_dir) {
-                let has_files = PersistentAccessStore::has_files(&config_dir);
-                if json_output {
-                    ui::json_out(&json!({
-                        "ok": true,
-                        "active": false,
-                        "has_files": has_files,
-                    }));
-                } else if has_files {
-                    ui::say(
-                        "Access store: inactive (partial files present; run `tunlion owner repair` or `tunlion setup`)",
-                    );
-                } else {
-                    ui::say("Access store: inactive (run `tunlion setup` to initialize)");
-                }
-                return Ok(());
-            }
-            let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-            let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
-            let now = now_utc_secs();
-            let creds = collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now);
-            let live_creds = creds.iter().filter(|c| c.live).count();
-            let own_history_count = self_dev
-                .as_ref()
-                .map(|d| ps.store().history(d).len())
-                .unwrap_or(0);
-            let ls = ps.local_state();
-            if json_output {
-                ui::json_out(&json!({
-                    "ok": true,
-                    "active": true,
-                    "mesh_id": ls.root,
-                    "object_count": ps.store().len(),
-                    "credential_count": creds.len(),
-                    "live_credential_count": live_creds,
-                    "needs_own_declaration_count": creds.iter().filter(|c| c.state == STATE_NEEDS_OWN).count(),
-                    "own_history_count": own_history_count,
-                    "own_history_cap": MAX_OWN_HISTORY_ENTRIES,
-                    "denied_history_cap": HISTORY_DENIED_CAP,
-                    "history_full": ls.history_full,
-                    "last_heard": ls.last_heard,
-                    "tamper_alerts": ls.tamper_alerts.len(),
-                }));
-            } else {
-                let mesh_short = ls
-                    .root
-                    .as_deref()
-                    .map(|r| &r[..12.min(r.len())])
-                    .unwrap_or("-");
-                ui::say(&format!("Access store: active (mesh {mesh_short})"));
-                ui::say(&format!("  objects:      {}", ps.store().len()));
-                let unanchored = creds.iter().filter(|c| c.state == STATE_NEEDS_OWN).count();
-                ui::say(&format!(
-                    "  credentials:  {}/{} live{}",
-                    live_creds,
-                    creds.len(),
-                    if unanchored > 0 {
-                        format!(" ({unanchored} need their own declaration: run `tunlion up` on the device holding each)")
-                    } else {
-                        String::new()
-                    }
-                ));
-                ui::say(&format!(
-                    "  own history:  {own_history_count}/{MAX_OWN_HISTORY_ENTRIES} (denied cap {HISTORY_DENIED_CAP})"
-                ));
-                ui::say(&format!(
-                    "  last heard:   {}",
-                    format_last_heard_ago(ls.last_heard, now)
-                ));
-                if ls.history_full {
-                    ui::say("  warning:      own history capacity reached");
-                }
-                if !ls.tamper_alerts.is_empty() {
-                    ui::say(&format!(
-                        "  warning:      {} peer history alert(s) recorded",
-                        ls.tamper_alerts.len()
-                    ));
-                }
-            }
-            Ok(())
-        }
         OwnerAction::Repair => {
             if !yes {
                 if !interactive_allowed() {
@@ -3097,14 +3015,45 @@ pub(crate) async fn owner_cmd(
             Ok(())
         }
         OwnerAction::List => {
+            if !PersistentAccessStore::exists(&config_dir) {
+                let has_files = PersistentAccessStore::has_files(&config_dir);
+                if json_output {
+                    ui::json_out(&json!({
+                        "ok": true,
+                        "active": false,
+                        "has_files": has_files,
+                    }));
+                } else if has_files {
+                    ui::say(
+                        "Access store: inactive (partial files present; run `tunlion owner repair` or `tunlion setup`)",
+                    );
+                } else {
+                    ui::say("Access store: inactive (run `tunlion setup` to initialize)");
+                }
+                return Ok(());
+            }
             let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
             let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
             let now = now_utc_secs();
             let creds = collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now);
+            let live_creds = creds.iter().filter(|c| c.live).count();
+            let own_history_count = self_dev.as_ref().map(|d| ps.store().history(d).len()).unwrap_or(0);
+            let ls = ps.local_state();
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
+                    "active": true,
                     "mesh_id": ps.local_state().root,
+                    "object_count": ps.store().len(),
+                    "credential_count": creds.len(),
+                    "live_credential_count": live_creds,
+                    "needs_own_declaration_count": creds.iter().filter(|c| c.state == STATE_NEEDS_OWN).count(),
+                    "own_history_count": own_history_count,
+                    "own_history_cap": MAX_OWN_HISTORY_ENTRIES,
+                    "denied_history_cap": HISTORY_DENIED_CAP,
+                    "history_full": ls.history_full,
+                    "last_heard": ls.last_heard,
+                    "tamper_alerts": ls.tamper_alerts.len(),
                     "credentials": creds.iter().map(|c| json!({
                         "kind": cred_kind_name(c.kind),
                         "rank": c.rank,
@@ -3145,10 +3094,31 @@ pub(crate) async fn owner_cmd(
                         held
                     ));
                 }
+                let unanchored = creds.iter().filter(|c| c.state == STATE_NEEDS_OWN).count();
+                ui::say(&format!("  objects:      {}", ps.store().len()));
+                ui::say(&format!(
+                    "  credentials:  {}/{} live{}",
+                    live_creds,
+                    creds.len(),
+                    if unanchored > 0 {
+                        format!(" ({unanchored} need their own declaration: run `tunlion up` on the device holding each)")
+                    } else {
+                        String::new()
+                    }
+                ));
+                ui::say(&format!("  own history:  {own_history_count}/{MAX_OWN_HISTORY_ENTRIES} (denied cap {HISTORY_DENIED_CAP})"));
+                ui::say(&format!("  last heard:   {}", format_last_heard_ago(ls.last_heard, now)));
+                if ls.history_full {
+                    ui::say("  warning:      own history capacity reached");
+                }
+                if !ls.tamper_alerts.is_empty() {
+                    ui::say(&format!("  warning:      {} peer history alert(s) recorded", ls.tamper_alerts.len()));
+                }
             }
             Ok(())
         }
-        OwnerAction::AddPasskey { public_key, label, auth } => {
+        OwnerAction::Add { passkey: Some(passkey_hex), label, auth, .. } => {
+            let public_key = (!passkey_hex.is_empty()).then_some(passkey_hex);
             let verifier = verifier_from_args(&auth)?;
             let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
             let Some(key_hex) = public_key else {
@@ -3200,7 +3170,8 @@ pub(crate) async fn owner_cmd(
             }
             Ok(())
         }
-        OwnerAction::AddDevice { label, device_key, public_key, auth } => {
+        OwnerAction::Add { passkey: None, label, device_key, public_key, auth } => {
+            let label = label.unwrap_or_else(|| "primary-device".to_string());
             let verifier = verifier_from_args(&auth)?;
             let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
             let target_dev = match device_key {
@@ -3213,7 +3184,7 @@ pub(crate) async fn owner_cmd(
             // Another device's key: refused below unless the phrase signs
             // (a passkey challenge would be signed by something else).
             if auth.challenge && public_key.is_none() {
-                bail_usage!("add-device on this device signs with owner proof here; it prints no passkey challenge");
+                bail_usage!("owner add on this device signs with owner proof here; it prints no passkey challenge");
             }
 
             let ((signed, counter_upd), pub_bytes, key_file) = match public_key {
@@ -4485,7 +4456,7 @@ mod tests {
     fn golden_no_owner_key_here_says_why_and_how_to_stop_it() {
         assert_eq!(
             no_owner_key_here_line(&["macs-macbook-pro".into()]),
-            "  This device holds no owner key, so confirming here takes your recovery phrase. Your owner keys are on macs-macbook-pro.\n  To confirm here without the phrase from now on, give this device an owner key once:  tunlion owner add-device"
+            "  This device holds no owner key, so confirming here takes your recovery phrase. Your owner keys are on macs-macbook-pro.\n  To confirm here without the phrase from now on, give this device an owner key once:  tunlion owner add"
         );
         assert!(no_owner_key_here_line(&[]).starts_with("  This device holds no owner key, so confirming here takes your recovery phrase.\n"));
     }

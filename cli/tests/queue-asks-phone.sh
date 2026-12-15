@@ -76,7 +76,7 @@ out=$(fs_bounded 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add -
 out=$(fs_bounded 45 as_node phone join --invite-file "$WORK/phone-inv.txt" --name phone --no-interactive)
 [ "$(fs_state)" = ok ] || fixture_die "setup: phone join: $out"
 for n in dev1 dev2; do
-  as_node "$n" init --name "$n" --recovery-file "$WORK/$n/rec.txt" --yes >/dev/null 2>&1 || fixture_die "setup: init $n"
+  as_node "$n" setup --posture files --primary-device --name "$n" --phrase-out "$WORK/$n/rec.txt" --yes >/dev/null 2>&1 || fixture_die "setup: init $n"
 done
 harness seed TL_ASKER_DIR="$DA" TL_PHONE_DIR="$WORK/phone" >"$WORK/seed.log" \
   || fixture_die "setup: seeding the owner store failed: $(tail -5 "$WORK/seed.log" | tr '\n' ' ')"

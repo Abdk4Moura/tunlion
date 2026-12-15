@@ -207,7 +207,7 @@ mod tests {
             rp_id: None,
             origin: None,
             challenge: false,
-            passkey: None,
+            signing_passkey: None,
         }
     }
 

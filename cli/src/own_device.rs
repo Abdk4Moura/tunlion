@@ -27,11 +27,10 @@ use tunlion_objects::{AskPayload, DeviceKey, Object};
 use tunlion_owner_proof::OwnerVerifier;
 
 use crate::cli_def::OwnerAuthArgs;
-use crate::freeze_cmd::{enrol_screen, EnrolFrom};
+use crate::freeze_cmd::enrol_screen;
 use crate::owner_proof::{confirm_yes_no, offered_owner_device_key, offered_touchid_key, open_initialized_store};
 use filament_peerloop::own_enrol::Inviter;
 use crate::owner_sign;
-use crate::ui;
 
 const OFFERED_FILE: &str = "own-enrol-offered.json";
 
@@ -277,7 +276,7 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     let phone = crate::phone_ask::phone_can_receive(&config_dir)
         && crate::phone_ask::core(&config_dir).offered(&AskPayload::Object(Box::new(object.clone())));
     let signed = if proof_at_hand(touchid, owner_key, phone) {
-        enrol_screen(name, &dev, EnrolFrom::Invited);
+        enrol_screen(name, &dev);
         let auth = OwnerAuthArgs::default();
         owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await
     } else {
@@ -328,7 +327,7 @@ pub(crate) fn joined_without_key_lines(name: &str, holders: &[String]) -> Vec<St
         [] => vec![format!("  {}", queued_line(&name, "no owner key is at hand on this device"))],
         hs => vec![
             format!(
-                "  {name} joined. Making it one of your devices needs your owner key, which is on {}: run this there:  tunlion enrol {name}",
+                "  {name} joined. Making it one of your devices needs your owner key, which is on {}: run this there:  tunlion add --for device, then `tunlion join <code>` on {name}",
                 crate::owner_proof::and_list(hs)
             ),
             "  It also waits here for  tunlion pending confirm, which on this device takes your recovery phrase.".to_string(),
@@ -390,7 +389,7 @@ pub(crate) fn nothing_queued_lines(unenrolled: &[String], key: &filament_peerloo
         }
         _ => format!("  To enrol {them}, run on a device that holds your owner key:"),
     });
-    out.extend(names.iter().map(|n| format!("    tunlion enrol {n}")));
+    out.extend(names.iter().map(|n| format!("    tunlion add --for device, then `tunlion join <code>` on {n}")));
     out
 }
 
@@ -434,7 +433,7 @@ fn why_not_signed(e: &anyhow::Error) -> String {
 
 /// The line after a phone declined an own device's enrolment. Pure.
 pub(crate) fn declined_line(name: &str) -> String {
-    format!("{name} joined, but it is not enrolled in your mesh, and nothing was queued. To enrol it later:  tunlion enrol {name}")
+    format!("{name} joined, but it is not enrolled in your mesh, and nothing was queued. To bring it in later:  tunlion add --for device, then `tunlion join <code>` on {name}")
 }
 
 /// The line after an add whose `Enrol` waits in the pending queue. Pure.
@@ -550,7 +549,7 @@ mod tests {
         assert_eq!(
             joined_without_key_lines("pixel", &["macs-macbook-pro".into()]),
             [
-                "  pixel joined. Making it one of your devices needs your owner key, which is on macs-macbook-pro: run this there:  tunlion enrol pixel",
+                "  pixel joined. Making it one of your devices needs your owner key, which is on macs-macbook-pro: run this there:  tunlion add --for device, then `tunlion join <code>` on pixel",
                 "  It also waits here for  tunlion pending confirm, which on this device takes your recovery phrase.",
             ]
         );
@@ -565,8 +564,8 @@ mod tests {
             [
                 "Nothing is queued on this device. pixel and build-1 are your devices but not in your mesh yet; a change queued where they were added waits on that device.",
                 "  To enrol them here with your owner key:",
-                "    tunlion enrol pixel",
-                "    tunlion enrol build-1",
+                "    tunlion add --for device, then `tunlion join <code>` on pixel",
+                "    tunlion add --for device, then `tunlion join <code>` on build-1",
             ]
         );
         assert_eq!(
@@ -574,7 +573,7 @@ mod tests {
             [
                 "Nothing is queued on this device. pixel is your device but not in your mesh yet; a change queued where it was added waits on that device.",
                 "  Your owner key is on macs-macbook-pro; to enrol it, run there:",
-                "    tunlion enrol pixel",
+                "    tunlion add --for device, then `tunlion join <code>` on pixel",
             ]
         );
         assert!(nothing_queued_lines(&[], &filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice).is_empty());
@@ -636,7 +635,7 @@ mod tests {
         assert_eq!(after_no_proof(&anyhow::anyhow!("no owner key is at hand on this device")), AfterNoProof::Queue);
         assert_eq!(
             declined_line("pixel"),
-            "pixel joined, but it is not enrolled in your mesh, and nothing was queued. To enrol it later:  tunlion enrol pixel"
+            "pixel joined, but it is not enrolled in your mesh, and nothing was queued. To bring it in later:  tunlion add --for device, then `tunlion join <code>` on pixel"
         );
     }
 

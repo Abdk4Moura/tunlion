@@ -74,7 +74,7 @@ daemon_pid() { for _ in $(seq 1 40); do [ -s "$D/up.pid" ] && { head -1 "$D/up.p
 
 start_backend
 mkdir -p "$D"
-env TUNLION_CONFIG_DIR="$D" "$BIN" init --name stopper --recovery-file "$WORK/rec.txt" --yes >/dev/null 2>&1 \
+env TUNLION_CONFIG_DIR="$D" "$BIN" setup --posture files --primary-device --name stopper --phrase-out "$WORK/rec.txt" --yes >/dev/null 2>&1 \
   || { echo "init failed"; exit 2; }
 
 # ===================================================================== GATE A ==

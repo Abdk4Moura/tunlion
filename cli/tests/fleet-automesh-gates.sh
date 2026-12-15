@@ -277,7 +277,7 @@ else bad "gateU5c: erin->bravo after the pairing's end rc=$rc (paired rc $paired
 # so a sibling it meets there refuses it and drops the link (a paired link
 # from another owner is left alone instead: direct-flap and lan-discovery).
 mkdir -p "$WORK/mallory" "$WORK/home-mallory" "$WORK/mallory-drop"
-as_node mallory init --name mallory --recovery-file "$WORK/mallory.rec" --yes --no-background >"$WORK/mallory-init.log" 2>&1
+as_node mallory setup --posture files --primary-device --name mallory --phrase-out "$WORK/mallory.rec" --yes >"$WORK/mallory-init.log" 2>&1
 cp "$WORK/bravo/fleet.rv" "$WORK/mallory/fleet.rv" 2>/dev/null
 up_node mallory
 if wait_log "$WORK/up-bravo.log" "fleet-hello from .* rejected: device cert chains to a different user key" 40 \

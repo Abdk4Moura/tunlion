@@ -65,7 +65,7 @@ curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat
 
 # The default config, with a running daemon.
 mkdir -p "$HOMEA"
-dflt "$BIN" init --name alpha --recovery-file "$WORK/alpha-rec.txt" --yes >"$WORK/alpha-init.log" 2>&1 \
+dflt "$BIN" setup --posture files --primary-device --name alpha --phrase-out "$WORK/alpha-rec.txt" --yes >"$WORK/alpha-init.log" 2>&1 \
   || { echo "setup: default init failed"; cat "$WORK/alpha-init.log"; exit 2; }
 dflt timeout 30 "$BIN" --server "$SERVER" up --detach --dir "$WORK/alpha-drop" >"$WORK/alpha-up.log" 2>&1
 DPID=""
@@ -98,7 +98,7 @@ for f in $(cd "$DEFCFG" && find . -type f | sed 's|^\./||'); do
 done
 others=$(find "$XDG" -type f ! -name permissions-migration 2>/dev/null | sed "s|$XDG/||" | tr '\n' ' ')
 [ -n "$others" ] && leaked="$leaked [unexpected: $others]"
-xdgc "$BIN" init --name bravo --recovery-file "$WORK/bravo-rec.txt" --yes >"$WORK/xdg-init.log" 2>&1; rcI=$?
+xdgc "$BIN" setup --posture files --primary-device --name bravo --phrase-out "$WORK/bravo-rec.txt" --yes >"$WORK/xdg-init.log" 2>&1; rcI=$?
 NEWCFG="$XDG/tunlion"
 same_key=no
 cmp -s "$DEFCFG/access/owner-device.pkcs8" "$NEWCFG/access/owner-device.pkcs8" 2>/dev/null && same_key=yes
@@ -149,7 +149,7 @@ say "P: a closed pipe keeps a nonzero answer: status with no daemon"
 # PIPESTATUS 0 where plain `status` exits 11, so a script lost the answer. The
 # command decides its exit code before printing and a closed pipe exits with it.
 DP="$WORK/cfg-pipe"
-env TUNLION_CONFIG_DIR="$DP" "$BIN" init --name piper --recovery-file "$WORK/piper-rec.txt" --yes >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DP" "$BIN" setup --posture files --primary-device --name piper --phrase-out "$WORK/piper-rec.txt" --yes >/dev/null 2>&1
 env TUNLION_CONFIG_DIR="$DP" timeout 20 "$BIN" status >/dev/null 2>&1; rcPU=$?
 env TUNLION_CONFIG_DIR="$DP" timeout 20 "$BIN" status --json >/dev/null 2>&1; rcPUJ=$?
 { sleep 0.5; env TUNLION_CONFIG_DIR="$DP" timeout 20 "$BIN" status 2>&1; echo $? >"$WORK/pipe-p.rc"; } | true
@@ -171,11 +171,11 @@ DH="$WORK/cfg-nohome"
 # inbox defaults under it (never a relative ./Tunlion). The password database
 # is NOT consulted here; automation chose the config dir deliberately.
 ( cd "$WORK" && env -u HOME TUNLION_CONFIG_DIR="$DH" "$BIN" init --yes --name charlie \
-    --recovery-file "$WORK/charlie-rec.txt" >"$WORK/nohome-init.log" 2>&1 ); rcH=$?
+    --phrase-out "$WORK/charlie-rec.txt" >"$WORK/nohome-init.log" 2>&1 ); rcH=$?
 DIRH=$(grep '^dir ' "$DH/config" 2>/dev/null | cut -d' ' -f2-)
 DR="$WORK/cfg-relinbox"
 ( cd "$WORK" && env TUNLION_CONFIG_DIR="$DR" "$BIN" init --yes --name delta --inbox rel-inbox \
-    --recovery-file "$WORK/delta-rec.txt" >"$WORK/relinbox-init.log" 2>&1 ); rcR=$?
+    --phrase-out "$WORK/delta-rec.txt" >"$WORK/relinbox-init.log" 2>&1 ); rcR=$?
 DIRR=$(grep '^dir ' "$DR/config" 2>/dev/null | cut -d' ' -f2-)
 echo "## env -u HOME init rc=$rcH, dir=[$DIRH] (expected $DH/inbox)"
 echo "## --inbox rel-inbox init rc=$rcR, dir=[$DIRR]"

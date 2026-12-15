@@ -1363,7 +1363,7 @@ device's local settings or switches.
   passkeys rank 2 (a primary-device key is a passkey held in one device's
   secure hardware, unlocked by Touch ID or the OS password; "primary" is a
   word for people, not a rule), owner keys rank 1. On macOS the CLI
-  creates that key with `owner add-passkey` (no key argument) in the Secure
+  creates that key with `owner add --passkey` (no key argument) in the Secure
   Enclave behind Touch ID, and the assertion it produces verifies like any
   passkey's: the hosted origin and the presence flags are a convention the CLI
   writes, not an attestation (docs/design-access.md section 4). A key held on a

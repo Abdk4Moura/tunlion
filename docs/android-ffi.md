@@ -396,7 +396,7 @@ owner key per device) or `NotCounting` (removed, or this phone was cut off).
 `owner_key_enrol(public_key, recovery_words) -> OwnerKeyReceipt`
 
 Records `CredAdd { kind: Passkey, label: "Phone security chip", held_on: this
-phone }` (rank 2), signed by the recovery phrase as `tunlion owner add-passkey`
+phone }` (rank 2), signed by the recovery phrase as `tunlion owner add --passkey`
 requires for a key held elsewhere, then the key's own declaration, signed by
 the chip through the signer (the one biometric). The words are checked against
 the mesh's genesis before any prompt (`PhraseMismatch`). The app checks the

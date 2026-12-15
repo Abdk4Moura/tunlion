@@ -88,7 +88,7 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
     if wiped.is_empty() {
         ui::say("  nothing to wipe / no local tunlion state found");
     } else {
-        ui::say("  this machine is now a clean slate (`tunlion init` to start over)");
+        ui::say("  this machine is now a clean slate (`tunlion setup` to start over)");
     }
     Ok(())
 }

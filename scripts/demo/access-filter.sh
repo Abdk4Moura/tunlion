@@ -51,7 +51,7 @@ for h in "$A" "$B"; do
 done
 
 bold "1. A: a new identity, kernel L3, two listeners (8766 private, 8767 shared)"
-on "$A" "$(T init --yes --name demo-a --recovery-file $W/rec.txt) | tail -1; $(T set l3-mode kernel) | tail -1"
+on "$A" "$(T setup --posture files --primary-device --yes --name demo-a --phrase-out $W/rec.txt) | tail -1; $(T set l3-mode kernel) | tail -1"
 on "$A" "cd $W && (setsid nohup python3 -m http.server 8766 --bind :: >$W/private.log 2>&1 </dev/null &) ; mkdir -p $W/shared && cd $W/shared && echo shared-ok >index.html && (setsid nohup python3 -m http.server 8768 --bind 127.0.0.1 >$W/shared.log 2>&1 </dev/null &); echo listeners up"
 on "$A" "$(T expose 8767 --to 127.0.0.1:8768 --peer all) | tail -1"
 on "$A" "setsid nohup $(T up --dir $W/drop) >$W/up.log 2>&1 </dev/null & echo daemon started"

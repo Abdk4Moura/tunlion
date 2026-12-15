@@ -25,7 +25,7 @@ trap 'teardown "$HA" fwd-a; teardown "$HB" fwd-b' EXIT
 d=/tmp/tl-demo/fwd-a
 TA="env HOME=$d/home TUNLION_CONFIG_DIR=$d/cfg $BIN"
 on "$HA" "set -e; mkdir -p $d/home $d/cfg $d/www
-  $TA init --yes --name fwd-a --recovery-file $d/recovery.txt >/dev/null
+  $TA setup --posture files --primary-device --yes --name fwd-a --phrase-out $d/recovery.txt >/dev/null
   $TA up --detach >/dev/null
   cd $d/www && echo 'hello from fwd-a' >index.html && head -c 200M /dev/urandom >big.bin
   setsid nohup python3 -m http.server $PORT --bind 127.0.0.1 >$d/http.log 2>&1 </dev/null & echo \$! >$d/http.pid

@@ -12,7 +12,7 @@
 //!
 //! It is recorded as `CredAdd { kind: Passkey, held_on: Some(this device) }`
 //! (rank 2, the chip rank), one owner key per device. Adding it needs the same
-//! approval `tunlion owner add-passkey` needs for a key held elsewhere: the
+//! approval `tunlion owner add --passkey` needs for a key held elsewhere: the
 //! recovery phrase signs the addition (KEYDECL: the phrase's declaration
 //! decides). The key also signs its own declaration, the first use of the
 //! key: one biometric that proves the hardware signs what every verifier
@@ -586,7 +586,7 @@ pub(crate) fn ready_key(dir: &Path) -> Result<[u8; 33], CoreError> {
 }
 
 /// Add the chip key `public` (SEC1 compressed) as this phone's owner key, with
-/// the recovery phrase approving the addition as `owner add-passkey` does.
+/// the recovery phrase approving the addition as `owner add --passkey` does.
 ///
 /// Order: the phrase is checked against this mesh's genesis first (a typo
 /// costs no touch); then the chip signs its own declaration through `signer`

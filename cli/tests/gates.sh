@@ -1382,7 +1382,7 @@ N20A=$(grep -c "created your identity" "$WORK/g20-1.err"); N20B=$(grep -c "creat
 M20K=$(stat -c %a "$D20/access/owner-device.pkcs8" 2>/dev/null); M20D=$(stat -c %a "$D20" 2>/dev/null)
 TUNLION_CONFIG_DIR="$D20" "$BIN" id >"$WORK/g20-id1.out" 2>&1; R20A=$?
 TUNLION_CONFIG_DIR="$D20" "$BIN" id >"$WORK/g20-id2.out" 2>&1; R20B=$?
-TUNLION_CONFIG_DIR="$D20" "$BIN" init --yes --name g20 --recovery-file "$WORK/g20-rec" >"$WORK/g20-init.log" 2>&1; R20I=$?
+TUNLION_CONFIG_DIR="$D20" "$BIN" setup --posture files --primary-device --yes --name g20 --phrase-out "$WORK/g20-rec" >"$WORK/g20-init.log" 2>&1; R20I=$?
 D20T="$WORK/g20-tour"; rm -rf "$D20T"
 TUNLION_CONFIG_DIR="$D20T" "$BIN" >"$WORK/g20-t.log" 2>&1; R20T=$?
 D20N="$WORK/g20-noimplicit"; rm -rf "$D20N"
@@ -1417,7 +1417,7 @@ say "21: up waits for the network instead of exiting; up --detach reports a dead
 # Each config dir gets an identity first: `up` with no identity AND nothing
 # paired now refuses with exit 9 (it would serve no one), which is not what
 # this gate measures. A device that has either still runs `up`.
-g21_init() { TUNLION_CONFIG_DIR="$1" "$BIN" init --name "$2" --recovery-file "$1/rec.txt" --no-background --yes >/dev/null 2>&1; }
+g21_init() { TUNLION_CONFIG_DIR="$1" "$BIN" setup --posture files --primary-device --name "$2" --phrase-out "$1/rec.txt" --yes >/dev/null 2>&1; }
 D21="$WORK/g21-cfg"; rm -rf "$D21"; mkdir -p "$D21"; g21_init "$D21" g21a
 TUNLION_CONFIG_DIR="$D21" "$BIN" --server http://127.0.0.1:9 up --dir "$WORK/g21-drop" >"$WORK/g21-up.log" 2>&1 &
 P21=$!; pids+=($P21)

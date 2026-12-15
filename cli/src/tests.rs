@@ -1012,12 +1012,12 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
         }
         _ => unreachable!(),
     }
-    // This device's own name takes the rule too (`init --name`, `set name`).
-    match canonicalize_cmd(Cmd::Init {
-        name: Some("Box B".into()), inbox: None, recovery_file: None, recovery_fd: None,
-        background: false, no_background: false,
+    // This device's own name takes the rule too (`setup --name`).
+    match canonicalize_cmd(Cmd::Setup {
+        posture: None, name: Some("Box B".into()), owner_device: false, window_secs: 86_400, phrase_out: None,
+        phrase_file: None, add_passkey: None, passkey_label: "passkey".into(),
     }).unwrap() {
-        Cmd::Init { name, .. } => assert_eq!(name.as_deref(), Some("box-b")),
+        Cmd::Setup { name, .. } => assert_eq!(name.as_deref(), Some("box-b")),
         _ => unreachable!(),
     }
     unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
@@ -1644,7 +1644,7 @@ fn join_yes_asks_nothing_and_other_yes_still_only_confirms() {
     assert!(opted_out(&["tunlion", "join", "comic-otter-1950", "-y"]));
     assert!(opted_out(&["tunlion", "--yes", "join", "brave-otter-1234"]));
     assert!(!opted_out(&["tunlion", "join", "--invite-file", "inv.key"]), "no --yes: the join may ask");
-    for argv in [&["tunlion", "down", "--yes"][..], &["tunlion", "reset", "-y"], &["tunlion", "init", "--yes"]] {
+    for argv in [&["tunlion", "down", "--yes"][..], &["tunlion", "reset", "-y"], &["tunlion", "setup", "--yes"]] {
         assert!(!opted_out(argv), "{argv:?}: --yes confirms, it does not close the terminal");
     }
     assert!(opted_out(&["tunlion", "join", "--invite-file", "inv.key", "--json"]));
@@ -5712,7 +5712,7 @@ fn ml_kem_calls_are_the_portable_instantiation() {
     assert!(portable >= 4, "the check found the portable calls it pins ({portable})");
 }
 
-/// `tunlion init` certifies the device key this device already holds: it never
+/// `tunlion setup` certifies the device key this device already holds: it never
 /// replaces `overlay.ed25519`, so every Pair and grant naming that key holds.
 #[test]
 fn init_keeps_the_device_key_its_pairings_name() {
@@ -5748,9 +5748,6 @@ fn a_departed_device_is_refused_in_up_cmd_before_anything_starts() {
     assert!(check < first_work, "the departure is checked before anything else in up_cmd");
     let dispatch = cut(include_str!("dispatch.rs"));
     assert!(!dispatch.contains(concat!("departed_", "refusal(")), "one check, in up_cmd");
-    // The first-run offer reaches serving through up_cmd.
-    let flow = cut(include_str!("identity_flow.rs"));
-    assert!(flow.contains("up_cmd("), "the offer serves through up_cmd");
 }
 
 /// Owner rule: a hint is prose, never a copy-paste command. The two key-file
@@ -5941,4 +5938,59 @@ fn a_signed_name_wins_over_the_pairing_record_name() {
     let known = with_given_names(vec![Known { name: "mac".into(), key: Some(key), addr: None, is_self: false }], &given);
     // Typed by the signed name, requests go under the record's name.
     assert_eq!(resolve_known("pop-os", &known), Resolution::Exact("mac".into()));
+}
+
+/// One verb per job. These verbs were folded into another and must not parse.
+#[test]
+fn every_deleted_verb_is_a_usage_error() {
+    use clap::Parser;
+    for argv in [
+        vec!["tunlion", "init"],
+        vec!["tunlion", "init", "--yes"],
+        vec!["tunlion", "enrol", "dovm"],
+        vec!["tunlion", "owner", "status"],
+        vec!["tunlion", "owner", "add-device"],
+        vec!["tunlion", "owner", "add-device", "--label", "x"],
+        vec!["tunlion", "owner", "add-passkey"],
+        vec!["tunlion", "owner", "add-passkey", "ab"],
+    ] {
+        assert!(crate::Cli::try_parse_from(argv.iter().copied()).is_err(), "{argv:?} must not parse: its job has one other verb");
+    }
+}
+
+/// The kept verbs, each job on exactly one path: the owner's subcommands are
+/// exactly these, `add` is the one way to bring a device in, `pending` the one
+/// signature queue, `devices rename` the one rename.
+#[test]
+fn each_job_has_exactly_one_verb() {
+    use clap::{CommandFactory, Parser};
+    let cmd = crate::Cli::command();
+    let names = |c: &clap::Command| {
+        let mut v: Vec<String> = c.get_subcommands().map(|s| s.get_name().to_string()).collect();
+        v.sort();
+        v
+    };
+    let owner = cmd.find_subcommand("owner").unwrap();
+    assert_eq!(names(owner), ["add", "list", "remove", "repair"], "owner has one path per job");
+    let top = names(&cmd);
+    for gone in ["init", "enrol", "rename"] {
+        assert!(!top.contains(&gone.to_string()), "{gone} is not a top-level verb");
+    }
+    for keep in ["setup", "add", "join", "pending", "remove", "devices"] {
+        assert!(top.contains(&keep.to_string()), "{keep} stays");
+    }
+    assert_eq!(names(cmd.find_subcommand("pending").unwrap()), ["clear", "confirm", "list"]);
+    assert!(names(cmd.find_subcommand("devices").unwrap()).iter().filter(|n| n.contains("rename")).count() == 1);
+    for argv in [
+        vec!["tunlion", "owner", "add"],
+        vec!["tunlion", "owner", "add", "--label", "laptop"],
+        vec!["tunlion", "owner", "add", "--device-key", &"ab".repeat(32)],
+        vec!["tunlion", "owner", "add", "--passkey"],
+        vec!["tunlion", "owner", "add", "--passkey", &"02".repeat(33)],
+        vec!["tunlion", "owner", "list"],
+    ] {
+        assert!(crate::Cli::try_parse_from(argv.iter().copied()).is_ok(), "{argv:?} must parse");
+    }
+    // A key kind is chosen once: a passkey and a device key are different jobs.
+    assert!(crate::Cli::try_parse_from(["tunlion", "owner", "add", "--passkey", "--device-key", &"ab".repeat(32)]).is_err());
 }

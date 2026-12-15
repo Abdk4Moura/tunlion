@@ -18,7 +18,6 @@ use filament_peerloop::access_store::{
 };
 use filament_peerloop::authkey_access::{AuthKeySummary, list_auth_keys, parse_key_id};
 use serde_json::json;
-use tunlion_access::Engine;
 use tunlion_objects::{DeviceKey, Kind, Object, Store};
 use tunlion_owner_proof::OwnerVerifier;
 
@@ -150,81 +149,13 @@ fn revoke_note(keys: &[String]) -> String {
     if keys.is_empty() { String::new() } else { format!(", join keys revoked: {}", keys.join(", ")) }
 }
 
-/// How the device on the enrol screen came to be named.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EnrolFrom {
-    /// Named at `tunlion enrol`: its key is compared with the one it shows.
-    Named,
-    /// It joined just now as the owner's own device (`add --for device`, by
-    /// code or invitation), which already proved its key.
-    Invited,
-}
-
-/// The enrol screen: what owner proof signs, by name and a fingerprint long
-/// enough to compare with the one `tunlion join` shows. One screen for
-/// `enrol` and for adding your own device, so both read the same.
-pub(crate) fn enrol_screen(name: &str, dev: &DeviceKey, from: EnrolFrom) {
+/// The enrol screen for a device that joined just now as the owner's own
+/// (`add --for device`, by code or invitation), which already proved its key:
+/// what owner proof signs, by name and a fingerprint long enough to compare
+/// with the one `tunlion join` shows.
+pub(crate) fn enrol_screen(name: &str, dev: &DeviceKey) {
     ui::say(&format!("Enrol this device into your mesh?\n  {name}  ({})", crate::pending_view::fingerprint_long(dev)));
-    ui::say(match from {
-        EnrolFrom::Named => "  Compare the key with the one `tunlion join` shows on it. It becomes one of your devices.",
-        EnrolFrom::Invited => "  It joined just now. Your owner proof makes it a member of your mesh.",
-    });
-}
-
-/// `tunlion enrol <device> [--until <when>]`: enrol a device into the mesh
-/// with owner proof. The device is named the way `grant` and `freeze` name
-/// one: a name this device gave it, its full key (as `tunlion join` prints it
-/// there), or, with a person at the prompt, a unique key prefix; an ambiguous
-/// prefix is refused with the candidates listed by name. The screen shows the
-/// full key next to the name, so what is signed is compared exactly.
-pub(crate) async fn enrol_cmd(device: String, until: Option<String>, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
-    let config_dir = crate::settings::config_dir();
-    let me = crate::overlay::overlay_pubkey_bytes()?;
-    let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
-    let dev = crate::access_target::resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
-    let until = crate::grant_cmd::grant_until(until.as_deref(), now_utc_secs())?;
-    let object = Object::Enrol { device: dev, until, name: None };
-    let id = device_id(&dev);
-    let name = crate::access_target::label(&dev);
-    match mode {
-        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
-        Mode::Queue => {
-            let (added, count, review) = owner_sign::queue(&[object], me)?;
-            if json_out {
-                ui::json_out(&json!({
-                    "ok": false, "error": owner_sign::queued_error(), "action": "enrol", "device": id, "queued": true,
-                    "added": added, "pending": count, "needs_review": review,
-                }));
-            } else {
-                ui::say(&format!("{} enrol {name} ({})", ui::paint(ui::Tone::Ok, "ok"), crate::pending_view::fingerprint(&dev)));
-                if added == 0 {
-                    ui::say(&format!(
-                        "  {name} was already queued for enrolment; one entry is kept, with the shorter time limit."
-                    ));
-                }
-                ui::say(&format!("  {}", owner_sign::queued_text(added, count)));
-            }
-            Err(owner_sign::queued_exit())
-        }
-        Mode::Sign => {
-            enrol_screen(&name, &dev, EnrolFrom::Named);
-            ui::say(&format!(
-                "  It stays one of your devices {}.",
-                crate::pending_view::until_words(until, now_utc_secs(), &crate::pending_view::local_tz())
-            ));
-            if !confirm_yes_no("  Enrol it? [y/N]: ", false)? {
-                return Err(err(ExitKind::Usage, "cancelled"));
-            }
-            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
-            if json_out {
-                ui::json_out(&json!({ "ok": true, "action": "enrol", "device": id, "hash": hash_id(&signed.hash()) }));
-            } else {
-                ui::say(&format!("{} {name} is enrolled", ui::paint(ui::Tone::Ok, "ok")));
-            }
-            Ok(())
-        }
-    }
+    ui::say("  It joined just now. Your owner proof makes it a member of your mesh.");
 }
 
 /// The `Rename` the owner signs: `want` cleaned to a label, made distinct from

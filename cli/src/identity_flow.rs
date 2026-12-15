@@ -8,14 +8,11 @@
 //! Six scattered blocks. One member is definition-gated, `offer_l3_grant`, and its
 //! only caller is the `#[cfg(l3)]` statement inside init_experience, which travels
 //! with the body; and
-//! dispatch.rs imports init_experience unconditionally. The only gate is on the `l3`
+//! The only gate is on the `l3`
 //! module import, because anyhow::{ Result, bail };
 use crate::UiCapability;
 use crate::capability_list_summary;
-use crate::certify_local_device;
-use crate::config_set;
 use crate::conn::Conn;
-use crate::default_drop_dir;
 use crate::display_name;
 use crate::enrollment::enroll_cmd;
 use crate::fmt_short_duration;
@@ -31,10 +28,7 @@ use crate::read_owner_only_fd;
 use crate::read_owner_only_file;
 use crate::settings;
 use crate::ui;
-use crate::up_logs::up_cmd;
-use crate::write_owner_only_fd;
-use crate::write_owner_only_file;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -91,7 +85,7 @@ pub(crate) fn local_device_cert() -> Option<identity::DeviceCert> {
 
 /// Restores the pre-U1 precondition for scripts that want to fail fast: with
 /// this set (any value but empty or `0`), a verb that needs an identity bails
-/// with the old "run `tunlion init` first" instead of minting one.
+/// with the old "run `tunlion setup` first" instead of minting one.
 pub(crate) const NO_IMPLICIT_INIT_ENV: &str = "TUNLION_NO_IMPLICIT_INIT";
 
 /// Whether the opt-out above is set (any value except empty and `0`).
@@ -107,10 +101,10 @@ pub(crate) fn implicit_init_disabled() -> bool {
 }
 
 /// What every read-only command says on a device with no identity. The two
-/// commands named are the only two ways to get one deliberately; `init` makes
+/// commands named are the only two ways to get one deliberately; `setup` makes
 /// this device the owner, `join` makes it a member of someone else's mesh.
 pub(crate) const NO_IDENTITY_MSG: &str =
-    "no identity yet; run `tunlion init` or `tunlion join <invitation>`";
+    "no identity yet; run `tunlion setup` or `tunlion join <invitation>`";
 
 /// `devices` on a device that paired by code and has no identity of its own.
 /// The way to make it one of someone's devices runs from THEIR owner device.
@@ -128,7 +122,7 @@ pub(crate) fn paired_only_hint(me: &str) -> String {
 /// gate that pairs by secret), so that one still runs.
 pub(crate) const UP_NEEDS_IDENTITY_MSG: &str =
     "no identity yet, and no paired devices: a daemon here would serve no one. \
-     Run `tunlion init` (makes this your first device) or `tunlion join <code-or-invitation>` first, then `tunlion up`";
+     Run `tunlion setup` (makes this your first device) or `tunlion join <code-or-invitation>` first, then `tunlion up`";
 
 /// Pure: may `up` start? `devices_json` is the device store's text, if any.
 pub(crate) fn up_refused_for_identity(has_identity: bool, devices_json: Option<&str>) -> bool {
@@ -197,7 +191,7 @@ pub(crate) fn no_identity(json: bool) -> anyhow::Error {
 }
 
 /// The identity, minted on first use (U1). A keypair is not a ceremony: the
-/// bails that read "no identity. Run `tunlion init` first" route through here
+/// bails that read "no identity. Run `tunlion setup` first" route through here
 /// and proceed instead. Prints one past-tense line the ONE time the key is
 /// created, to stderr via `ui::say`, and nothing under `--json` (the envelope
 /// that could carry it as a data field is audit ticket 1; until then a prose
@@ -216,10 +210,10 @@ pub(crate) fn no_identity(json: bool) -> anyhow::Error {
 /// two devices that cannot mint (a joined one, and one with the opt-out set).
 ///
 /// What it deliberately does NOT do, because those ARE ceremonies and
-/// `tunlion init` still owns them: name the device, choose the inbox, write
+/// `tunlion setup` still owns them: name the device, choose the inbox, write
 /// a stored device cert, install the service, or touch anything outside the
 /// config dir. `local_device_cert()` mints the self-cert on demand, so an
-/// implicit identity pairs the same as an `init`ed one.
+/// implicit identity pairs the same as an `setup`ed one.
 pub(crate) fn ensure_owner_device_signer(_json: bool) -> Result<ring::signature::Ed25519KeyPair> {
     let dir = settings::config_dir();
     match filament_peerloop::owner_authority::owner_authority(&dir) {
@@ -234,7 +228,7 @@ pub(crate) fn ensure_owner_device_signer(_json: bool) -> Result<ring::signature:
             );
         }
         filament_peerloop::owner_authority::OwnerAuthority::Bootstrap => {
-            bail!("no identity. Run `tunlion init` first");
+            bail!("no identity. Run `tunlion setup` first");
         }
         ref auth => {
             let msg = match crate::dispatch::own_device_choice_for_authority(auth) {
@@ -244,143 +238,6 @@ pub(crate) fn ensure_owner_device_signer(_json: bool) -> Result<ring::signature:
             bail!("{msg}");
         }
     }
-}
-
-fn confirm_recovery_phrase(words: &[&str], phrase: &str) -> Result<()> {
-    use crossterm::{execute, terminal};
-    let mut err = std::io::stderr();
-    crate::codeentry::enter_alt_screen()?;
-    let result = (|| -> Result<()> {
-        eprintln!(
-            "{}",
-            ui::paint(ui::Tone::Brand, "  TUNLION / YOUR WAY BACK")
-        );
-        eprintln!();
-        eprintln!("  Anyone with these words can become you.");
-        eprintln!("  Write them somewhere offline. Tunlion cannot reset them.");
-        eprintln!();
-        for (row, chunk) in words.chunks(4).enumerate() {
-            let cells = chunk
-                .iter()
-                .enumerate()
-                .map(|(column, word)| format!("{:>2}  {:<10}", row * 4 + column + 1, word))
-                .collect::<Vec<_>>()
-                .join("   ");
-            eprintln!("     {cells}");
-        }
-        eprintln!();
-        let qr = prompt_line("  Enter to check your copy, or type QR for a scannable export: ")?;
-        if qr.eq_ignore_ascii_case("qr") {
-            eprintln!();
-            eprintln!("  Anyone who captures this QR can become you.");
-            eprintln!(
-                "{}",
-                ui::qr_or_text(&format!("{RECOVERY_QR_PREFIX}{phrase}"), 2)
-            );
-            let _ = prompt_line("  Press Enter after saving it somewhere you control: ")?;
-        }
-        // The quiz checks the copy the person WROTE DOWN. With all twelve
-        // words still on screen it checked whether they could read, and a
-        // first-time-user test answered it by reading. Wipe the screen (the
-        // alternate screen, so the scrollback never held the words) first.
-        execute!(
-            err,
-            terminal::Clear(terminal::ClearType::All),
-            crossterm::cursor::MoveTo(0, 0)
-        )?;
-        ui::critical(&ui::paint(ui::Tone::Brand, "  TUNLION / CHECK YOUR COPY"));
-        ui::critical("");
-        ui::critical("  The words are off the screen. Answer from what you wrote down.");
-        ui::critical("");
-        let fourth = prompt_line("  Word 4:  ")?;
-        if fourth != words[3] {
-            bail!("word 4 did not match; identity was not created");
-        }
-        let eleventh = prompt_line("  Word 11: ")?;
-        if eleventh != words[10] {
-            bail!("word 11 did not match; identity was not created");
-        }
-        Ok(())
-    })();
-    crate::codeentry::leave_alt_screen();
-    result
-}
-
-/// The inbox `init` writes to the config: always an absolute path. A relative
-/// one names a different directory from every working directory the daemon is
-/// started in. `env -u HOME tunlion init` printed "inbox: ./Tunlion" and wrote
-/// `dir ./Tunlion`. A relative `--inbox` is made absolute against the current
-/// directory, which is what the person typing it meant. With no `--inbox` and
-/// no home directory anywhere (HOME unset and none in the password database)
-/// there is no right default, so init refuses, before any key is written, and
-/// says how to choose one. `home_known` is `Paths::home_dir_known().is_some()`.
-pub(crate) fn resolve_init_inbox(
-    flag: Option<PathBuf>,
-    home_known: bool,
-    config_fallback: Option<PathBuf>,
-) -> Result<PathBuf> {
-    let absolute = |p: PathBuf| -> Result<PathBuf> {
-        if p.is_absolute() {
-            Ok(p)
-        } else {
-            Ok(std::env::current_dir()
-                .context("cannot resolve the relative --inbox: the current directory is unreadable")?
-                .join(p))
-        }
-    };
-    match flag {
-        Some(p) => absolute(p),
-        None if home_known && config_fallback.is_none() => Ok(default_drop_dir()),
-        // No HOME: an explicit TUNLION_CONFIG_DIR is a complete, absolute
-        // location already owned by this invocation, so the inbox belongs
-        // under it. This is what makes `TUNLION_CONFIG_DIR=... env -u HOME
-        // tunlion init --name ...` work non-interactively.
-        None => match config_fallback {
-            Some(dir) => Ok(absolute(dir)?.join("inbox")),
-            None => Err(anyhow::anyhow!(
-                "cannot choose an inbox: HOME is not set and the password database has no home directory for this user. Set HOME, set TUNLION_CONFIG_DIR, or pass an absolute path with --inbox <dir>",
-            )),
-        },
-    }
-}
-
-/// Why `init` must not run here, or None when it may.
-///
-/// Init MINTS an identity. It used to look only for the owner key
-/// registry (`access/`), and a JOINED device has none: it holds a device
-/// certificate (`identity/device-cert.json`) signed by someone else's key. So a
-/// scripted `init --name x --recovery-file f -y` on a joined device, daemon
-/// running, printed "identity created ... Setup complete", made the device an
-/// owner of a new identity and filed its real owner under "other people". It
-/// was never a path-resolution split: both files resolve through the same
-/// `Paths::config_path`. The check looked at half of what "an identity" is.
-///
-/// Replacing an identity is a separate, explicit, destructive act (`reset`),
-/// and `-y` is not consent to it: it only answers init's own prompts. A
-/// running daemon is refused too, the way `reset` refuses one, because it holds
-/// the keys init would write. Pure, so every arm is tested.
-pub(crate) fn init_refusal(
-    daemon_pid: Option<u32>,
-    owner_fp: Option<String>,
-    joined_owner_fp: Option<String>,
-) -> Option<String> {
-    let start_over = "To start over on this device: `tunlion down`, then `tunlion reset` (it wipes this device's identity and pairings), then `tunlion init`";
-    if let Some(fp) = owner_fp {
-        return Some(format!(
-            "this device already has identity {fp}, and init never replaces one; see `tunlion id`. {start_over}"
-        ));
-    }
-    if let Some(fp) = joined_owner_fp {
-        return Some(format!(
-            "this device already joined identity {fp} (it holds a device certificate from that owner), and init never replaces an identity; see `tunlion id`. {start_over}"
-        ));
-    }
-    if let Some(pid) = daemon_pid {
-        return Some(format!(
-            "the tunlion daemon is running (pid {pid}); run `tunlion down` first, then `tunlion init`"
-        ));
-    }
-    None
 }
 
 /// `devices` on a device with no identity and nothing stored answers like `id`
@@ -412,302 +269,6 @@ fn joined_owner_fingerprint() -> Option<String> {
 /// The 8-hex fingerprint of an owner public key, as `id` renders it. Pure.
 pub(crate) fn owner_fingerprint_of(user_pub: &[u8; 32]) -> String {
     hex::encode(user_pub).chars().take(8).collect()
-}
-
-pub(crate) async fn init_experience(
-    caps: &UiCapability,
-    server: &str,
-    relay: bool,
-    name: Option<String>,
-    inbox: Option<PathBuf>,
-    recovery_file: Option<PathBuf>,
-    recovery_fd: Option<i32>,
-    background: bool,
-    no_background: bool,
-) -> Result<()> {
-    let cfg = settings::config_dir();
-    // Refusals first, before any flag check: init never replaces an identity.
-    if let Some(why) = init_refusal(
-        crate::daemon_alive(),
-        filament_peerloop::owner_authority::owner_pub(&cfg).map(|p| hex::encode(&p[..4])),
-        joined_owner_fingerprint(),
-    ) {
-        bail!("{why}");
-    }
-    if caps.json && background {
-        bail!(
-            "init --json cannot install a service without mixing service output; run `tunlion up --install` separately"
-        );
-    }
-    // Non-interactive init names EVERYTHING it needs in one message, so a
-    // script learns the full contract in one round trip instead of two
-    // (--recovery-file, then --yes, then --name).
-    if !caps.interactive {
-        let mut missing: Vec<&str> = Vec::new();
-        if recovery_file.is_none() && recovery_fd.is_none() {
-            missing.push("--recovery-file <path> (or --recovery-fd <fd>)");
-        }
-        if !caps.yes {
-            missing.push("--yes");
-        }
-        if name.is_none() {
-            missing.push("--name <device>");
-        }
-        if !missing.is_empty() {
-            // A usage error (exit 2): the command line is incomplete.
-            return Err(crate::exit_codes::err(
-                crate::exit_codes::ExitKind::Usage,
-                format!("non-interactive init needs: {}", missing.join(", ")),
-            ));
-        }
-    }
-
-    let device_name = match name {
-        Some(name) => name,
-        None if caps.interactive => {
-            let suggested = l3::hostname();
-            let entered = prompt_line(&format!("  Name this device [{suggested}]: "))?;
-            if entered.is_empty() {
-                suggested
-            } else {
-                entered
-            }
-        }
-        None => bail!("non-interactive init requires --name <device>"),
-    };
-    // An explicit config dir is the fallback ONLY when HOME is unset. A user
-    // who has HOME but chooses a custom config dir keeps ~/Tunlion.
-    let config_fallback = if std::env::var_os("HOME").is_none() {
-        std::env::var_os("TUNLION_CONFIG_DIR").map(PathBuf::from)
-    } else {
-        None
-    };
-    let inbox = resolve_init_inbox(
-        inbox,
-        crate::platform::Paths::home_dir_known().is_some(),
-        config_fallback,
-    )?;
-    let gen_phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate()?;
-    let words: Vec<&str> = gen_phrase.words().to_vec();
-    let phrase = Zeroizing::new(words.join(" "));
-
-    let interactive_phrase = recovery_file.is_none() && recovery_fd.is_none();
-    if interactive_phrase {
-        confirm_recovery_phrase(&words, phrase.as_str())?;
-    }
-    if !interactive_phrase {
-        let exported = match (recovery_file.as_deref(), recovery_fd) {
-            (Some(path), _) => write_owner_only_file(path, phrase.as_str()),
-            (None, Some(fd)) => write_owner_only_fd(fd, phrase.as_str()),
-            (None, None) => Ok(()),
-        };
-        exported.context("could not export the recovery phrase, so the identity was NOT created")?;
-    }
-    tunlion_core::owner_key::bootstrap_registry_with_phrase(&cfg, phrase.as_str())
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let signer = filament_peerloop::owner_authority::load_owner_device_signer(&cfg)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    config_set("name", &device_name)?;
-    config_set("dir", &inbox.display().to_string())?;
-    crate::platform::create_inbox_dir(&inbox)?;
-    certify_local_device(&signer, &device_name)?;
-    // The identity is saved: say so now, and say it is DONE. Everything after
-    // this line is optional, and a first-time user dropped into a password
-    // prompt with no word that setup had finished could not tell which part of
-    // init had failed. Nothing below can undo what is printed here.
-    if !caps.json {
-        ui::say(&format!(
-            "  {} identity created",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok())
-        ));
-        ui::say(&format!(
-            "  {} this device: {}",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-            ui::paint(ui::Tone::Bold, &device_name)
-        ));
-        ui::say(&format!(
-            "  {} inbox: {}",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-            inbox.display()
-        ));
-        ui::say("");
-        ui::say("  Least privilege by default");
-        ui::say("  + paired devices may send into this inbox");
-        ui::say("  - remote shell is off");
-        ui::say("  - remote writing is off");
-        ui::say("  - local ports are private");
-        ui::say("");
-        // critical, not say: the one line `-q` must not swallow.
-        ui::critical(&format!(
-            "  {} Setup complete.",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok())
-        ));
-        ui::say("");
-    }
-    // Do not offer what this machine cannot do. Asking "stay available in the
-    // background?" and then answering yes with "--install is not supported on
-    // this platform" is the contradiction a first-time user hit on a box with
-    // no service manager. Detect first; where nothing can start tunlion at boot,
-    // point at the thing that does work instead.
-    let host_can_install = crate::platform::ServiceHost::detect().supports_install();
-    let start_background = if no_background {
-        false
-    } else if background && !host_can_install {
-        ui::say(&format!(
-            "  {} {}",
-            ui::paint(ui::Tone::Warn, "!"),
-            background_hint(false)
-        ));
-        false
-    } else if background {
-        true
-    } else if caps.interactive && host_can_install {
-        // `-y` means "answer this prompt with its default", and the default is Y.
-        // Without it `tunlion init --yes` BLOCKED on a real terminal: the
-        // identity was written, then it sat on "Stay available in the
-        // background? [Y/n]:" forever, because this arm never consulted
-        // `caps.yes`. Every other confirmation goes through
-        // `UiCapability::confirm`, which starts `if self.yes { return Ok(()); }`.
-        // This one called `prompt_line` directly and so escaped that contract.
-        //
-        // Invisible to every non-TTY check: piped, redirected and scripted runs
-        // all take the `else` branch and exit 0, so a build, a pipe and CI all
-        // said the first-run command was fine while it hung in a terminal.
-        //
-        // The check belongs INSIDE the interactive arm, not ahead of it. A
-        // non-TTY never saw this prompt, so there is no default for `-y` to
-        // supply and its answer must stay no. Hoisting it out flipped
-        // `init --yes` from a pipe to "install a service", which is how the
-        // capability harness (two piped `init --yes` at setup) started hanging
-        // on macOS and Windows.
-        // Esc declines: it never installs a service.
-        caps.yes
-            || prompt_line("  Stay available in the background? [Y/n]: ")
-                .map(|answer| !answer.eq_ignore_ascii_case("n"))
-                .unwrap_or(false)
-    } else {
-        false
-    };
-    if start_background {
-        // No daemon flags are forwarded: the inbox was just written to the
-        // config (`dir` above), which the service reads on every start, so a
-        // later `tunlion set drop-dir` still applies to it.
-        up_cmd(
-            server,
-            crate::up_logs::UpMode {
-                install: true,
-                ..Default::default()
-            },
-            &crate::up_logs::DaemonOpts::default(),
-            Some(inbox.clone()),
-            caps,
-            None,
-            relay,
-            None,
-            None,
-            false,
-        )
-        .await
-        .context("install always-on receive service")?;
-    }
-
-    if caps.json {
-        crate::outln!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": true,
-                "verb": "init",
-                "identity": filament_peerloop::owner_authority::owner_pub(&cfg).map(|p| hex::encode(&p[..4])).unwrap_or_default(),
-                "role": "owner",
-                "device": device_name,
-                "inbox": inbox,
-                "recoveryExported": true,
-                "background": start_background,
-            }))?
-        );
-        return Ok(());
-    }
-    if start_background {
-        ui::say(&format!(
-            "  {} available in the background",
-            ui::paint(ui::Tone::Ok, ui::glyph_ok())
-        ));
-    } else {
-        ui::say(&ui::paint(
-            ui::Tone::Dim,
-            &format!("  {}", background_hint(host_can_install)),
-        ));
-    }
-    // L3 is default-on (`tun-addr` defaults to "auto"), and a non-root daemon
-    // needs a one-time privilege grant to open the tunnel device. This used to
-    // run `sudo setcap` right here, unprompted, so the first thing a new user
-    // met after creating an identity was a password prompt they had not asked
-    // for. It is optional (the overlay falls back to the userspace netstack,
-    // which needs no privilege), so it is now a question, default No, asked
-    // only at a terminal, and a No prints the one command to run later.
-    #[cfg(l3)]
-    offer_l3_grant(caps);
-    Ok(())
-}
-
-/// How to keep receiving after this command exits. `--install` only where a
-/// service manager exists to honour it; elsewhere `up --detach`, which works on
-/// every platform but does not survive a reboot.
-pub(crate) fn background_hint(can_install: bool) -> String {
-    if can_install {
-        "Stay available: tunlion up --install".to_string()
-    } else {
-        "No service manager here, so nothing restarts the receiver at boot. To keep receiving in the background: tunlion up --detach".to_string()
-    }
-}
-
-/// The optional kernel-overlay grant, asked for rather than taken. See the call
-/// site in `init_experience` for why.
-#[cfg(l3)]
-fn offer_l3_grant(caps: &UiCapability) {
-    let l3_on = !settings::get_str("tun-addr", None)
-        .unwrap_or_default()
-        .is_empty();
-    let userspace = settings::get_str("l3-mode", None).as_deref() == Some("userspace")
-        || std::env::var("TUNLION_L3_USERSPACE").as_deref() == Ok("1");
-    if !l3_on || userspace {
-        return;
-    }
-    // Something no grant can fix comes first: in a container without
-    // /dev/net/tun, `init` advised `sudo setcap ...`, which cannot help there.
-    if let Some(why) = crate::tun::l3_blocker() {
-        ui::say(&ui::paint(
-            ui::Tone::Dim,
-            &format!("  Virtual network interface: not available here: {why}."),
-        ));
-        return;
-    }
-    // None: nothing is missing (already granted, or a platform where no
-    // one-time grant applies), so there is nothing to ask.
-    let Some(later) = crate::tun::l3_grant_pending() else {
-        return;
-    };
-    let accepted = caps.interactive
-        && !caps.yes
-        && prompt_line(L3_GRANT_QUESTION)
-            .map(|a| l3_grant_answer_is_yes(&a))
-            .unwrap_or(false);
-    if accepted {
-        crate::tun::ensure_net_admin_for_l3();
-    } else {
-        ui::say(&ui::paint(
-            ui::Tone::Dim,
-            &format!("  Virtual network interface: off for now. To turn it on later, run:  {later}"),
-        ));
-    }
-}
-
-/// The optional-grant question. Plain words: what it gives, what it costs.
-pub(crate) const L3_GRANT_QUESTION: &str = "  Optional: let tunlion create a virtual network interface so native tools reach devices by name (ssh laptop). Needs your password once. [y/N]: ";
-
-/// Default No: only an explicit yes grants anything.
-pub(crate) fn l3_grant_answer_is_yes(answer: &str) -> bool {
-    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// What `tunlion reset` destroys, in the words the join refusals use. Kept
@@ -1123,49 +684,7 @@ mod first_run_tests {
     }
 
     #[test]
-    fn the_kernel_overlay_grant_is_a_question_whose_default_is_no() {
-        assert!(L3_GRANT_QUESTION.contains("[y/N]"), "default No, visibly");
-        assert!(L3_GRANT_QUESTION.contains("Optional"));
-        assert!(L3_GRANT_QUESTION.contains("password once"));
-        for yes in ["y", "Y", "yes", " YES "] {
-            assert!(l3_grant_answer_is_yes(yes), "{yes:?}");
-        }
-        for no in ["", "n", "no", "N", "sure", "yeah"] {
-            assert!(!l3_grant_answer_is_yes(no), "{no:?} must not grant");
-        }
-    }
-
-    /// The question replaced an unprompted `sudo setcap`. Guard the shape at
-    /// the source: init's body asks before it calls the granting function,
-    /// and the granting call sits behind the answer, never on its own.
-    #[test]
-    fn init_never_runs_the_grant_without_asking() {
-        let src = include_str!("identity_flow.rs");
-        let body = src
-            .split_once("fn offer_l3_grant")
-            .expect("offer_l3_grant must exist")
-            .1;
-        let body = body.split("\n}").next().unwrap_or(body);
-        let ask = body.find("prompt_line(L3_GRANT_QUESTION)").expect("it asks");
-        let grant = body.find("ensure_net_admin_for_l3").expect("it can grant");
-        assert!(ask < grant, "the grant must come after the question");
-        assert!(body.contains("!caps.yes"), "--yes takes the default, which is No");
-        assert!(body.contains("caps.interactive"), "never asked without a terminal");
-        let init = src.split_once("pub(crate) async fn init_experience").unwrap().1;
-        let init = init.split("\n}").next().unwrap();
-        assert!(!init.contains("ensure_net_admin_for_l3"), "init itself must not grant");
-        assert!(init.contains("Setup complete"), "init always says it is done");
-    }
-
-    #[test]
-    fn background_hints_offer_only_what_works_and_parse() {
-        let yes = background_hint(true);
-        let no = background_hint(false);
-        assert!(yes.contains("tunlion up --install"));
-        assert!(no.contains("tunlion up --detach"), "{no}");
-        assert!(!no.contains("--install"), "never offer --install where it cannot work: {no}");
-        assert_eq!(assert_commands_parse(&yes), 1);
-        assert_eq!(assert_commands_parse(&no), 1);
+    fn the_receiver_notes_offer_only_what_works_and_parse() {
         let note = crate::add_for::receiver_not_running_note(false);
         assert!(note.contains("tunlion up --detach") && !note.contains("--install"), "{note}");
         let note = crate::add_for::receiver_not_running_note(true);
@@ -1176,28 +695,11 @@ mod first_run_tests {
     #[test]
     fn the_no_identity_answer_names_two_commands_that_parse() {
         assert!(NO_IDENTITY_MSG.starts_with("no identity yet"));
-        // The paired-only hint never sends a paired device to `init`.
+        // The paired-only hint never sends a paired device to `setup`.
         let hint = paired_only_hint("studio");
         assert!(!hint.contains("init"), "{hint}");
         assert!(hint.contains("tunlion add studio") && hint.contains("tunlion join <code>"), "{hint}");
         assert_eq!(assert_commands_parse(NO_IDENTITY_MSG), 2);
-    }
-
-    /// The recovery quiz must not be answerable by reading the screen.
-    #[test]
-    fn the_recovery_quiz_clears_the_words_first() {
-        let src = include_str!("identity_flow.rs");
-        let body = src
-            .split_once("fn confirm_recovery_phrase")
-            .expect("confirm_recovery_phrase must exist")
-            .1;
-        let words_shown = body.find("for (row, chunk) in words.chunks(4)").expect("words are shown");
-        let cleared = body[words_shown..]
-            .find("terminal::Clear(terminal::ClearType::All)")
-            .map(|i| i + words_shown)
-            .expect("the screen is cleared after the words are shown");
-        let quiz = body.find("prompt_line(\"  Word 4:").expect("the quiz asks for word 4");
-        assert!(words_shown < cleared && cleared < quiz, "clear between showing and asking");
     }
 
     /// `id` only looks. It used to mint, and `join` then refused the machine.
@@ -1215,68 +717,6 @@ mod first_run_tests {
 }
 
 #[cfg(test)]
-mod inbox_tests {
-    use super::resolve_init_inbox;
-    use std::path::PathBuf;
-
-    /// `env -u HOME tunlion init` wrote `dir ./Tunlion`. Whatever init
-    /// persists is absolute, and with no home anywhere it refuses instead.
-    #[test]
-    fn init_never_persists_a_relative_inbox() {
-        let abs = std::env::temp_dir().join("inbox-abs");
-        assert_eq!(resolve_init_inbox(Some(abs.clone()), false, None).unwrap(), abs);
-        let rel = resolve_init_inbox(Some(PathBuf::from("Tunlion")), false, None).unwrap();
-        assert!(rel.is_absolute(), "{rel:?}");
-        assert_eq!(rel, std::env::current_dir().unwrap().join("Tunlion"));
-        let err = resolve_init_inbox(None, false, None).unwrap_err().to_string();
-        assert!(err.contains("HOME is not set") && err.contains("--inbox"), "{err}");
-        let cfg = std::env::temp_dir().join("cfg-fallback");
-        assert_eq!(
-            resolve_init_inbox(None, false, Some(cfg.clone())).unwrap(),
-            cfg.join("inbox"),
-            "an explicit config dir is the no-HOME default"
-        );
-        let _guard = crate::tests::lock_test_config();
-        if crate::platform::Paths::home_dir_known().is_some() {
-            assert!(resolve_init_inbox(None, true, None).unwrap().is_absolute());
-        }
-    }
-}
-
-#[cfg(test)]
-mod init_refusal_tests {
-    use super::init_refusal;
-
-    #[test]
-    fn init_never_replaces_an_owner_or_a_joined_identity() {
-        let owner = init_refusal(None, Some("6a8879a3".into()), None).expect("owner refused");
-        assert!(owner.contains("6a8879a3") && owner.contains("tunlion reset"), "{owner}");
-        // The finding: a JOINED device has no owner key, only a certificate.
-        let joined = init_refusal(None, None, Some("ecf89133".into())).expect("joined refused");
-        assert!(joined.contains("ecf89133") && joined.contains("joined"), "{joined}");
-        assert!(joined.contains("tunlion down") && joined.contains("tunlion reset"), "{joined}");
-        // An identity outranks the daemon in the message: it is the reason.
-        let both = init_refusal(Some(42), None, Some("ecf89133".into())).unwrap();
-        assert!(both.contains("ecf89133"), "{both}");
-    }
-
-    #[test]
-    fn init_refuses_while_a_daemon_runs_like_reset() {
-        let r = init_refusal(Some(2830), None, None).expect("daemon refused");
-        assert!(r.contains("2830") && r.contains("tunlion down"), "{r}");
-        assert_eq!(init_refusal(None, None, None), None, "a fresh device may init");
-    }
-
-    #[test]
-    fn devices_with_no_identity_and_nothing_stored_is_no_identity() {
-        use super::devices_has_nothing_to_list as nothing;
-        assert!(nothing(false, 0), "keyless and empty answers like `id` (exit 9)");
-        assert!(!nothing(false, 2), "a keyless device that paired by code lists them");
-        assert!(!nothing(true, 0), "an identity with no devices is an empty list, exit 0");
-    }
-}
-
-#[cfg(test)]
 mod rc_identity_gate_tests {
     use super::{up_refused_for_identity, UP_NEEDS_IDENTITY_MSG};
 
@@ -1289,7 +729,7 @@ mod rc_identity_gate_tests {
         assert!(!up_refused_for_identity(false, Some(r#"[{"name":"boxA","secret":"ab"}]"#)));
         assert!(!up_refused_for_identity(true, None));
         assert!(!up_refused_for_identity(false, Some("not json")), "a corrupt store is reported elsewhere");
-        assert!(UP_NEEDS_IDENTITY_MSG.contains("tunlion init"));
+        assert!(UP_NEEDS_IDENTITY_MSG.contains("tunlion setup"));
     }
 
 }

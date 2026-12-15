@@ -101,7 +101,7 @@ fill_up() { dd if=/dev/zero of="$1/.fill" bs=4k >/dev/null 2>&1; dd if=/dev/zero
 # ===================================================================== GATE R ==
 say "R: five concurrent up --detach"
 DR="$WORK/cfg-race"; mkdir -p "$DR"
-env TUNLION_CONFIG_DIR="$DR" "$BIN" init --name racer --recovery-file "$DR/rec.txt" --yes >/dev/null 2>&1 \
+env TUNLION_CONFIG_DIR="$DR" "$BIN" setup --posture files --primary-device --name racer --phrase-out "$DR/rec.txt" --yes >/dev/null 2>&1 \
   || { echo "init failed"; exit 2; }
 for i in 1 2 3 4 5; do
   ( env TUNLION_CONFIG_DIR="$DR" timeout 60 "$BIN" --server "$SERVER" up --detach --dir "$WORK/race-drop" \
@@ -134,7 +134,7 @@ say "U: umask 0000 never leaves state open to others"
 DU="$WORK/cfg-umask/nested/tunlion"
 (
   umask 0000
-  env TUNLION_CONFIG_DIR="$DU" "$BIN" init --name opener --recovery-file "$WORK/umask-rec.txt" --yes >/dev/null 2>&1
+  env TUNLION_CONFIG_DIR="$DU" "$BIN" setup --posture files --primary-device --name opener --phrase-out "$WORK/umask-rec.txt" --yes >/dev/null 2>&1
   env TUNLION_CONFIG_DIR="$DU" "$BIN" set auto-extract on >/dev/null 2>&1
   env TUNLION_CONFIG_DIR="$DU" timeout 30 "$BIN" --server "$SERVER" up --detach --dir "$WORK/umask-drop" >/dev/null 2>&1
   sleep 3
@@ -156,7 +156,7 @@ say "S: a config dir too deep for a socket path still gets a control socket"
 DS="$WORK/cfg-deep/$(printf 'd%.0s' $(seq 1 60))/$(printf 'e%.0s' $(seq 1 40))/tunlion"
 mkdir -p "$DS"
 echo "## config dir is ${#DS} bytes; $DS/control.sock would be $(( ${#DS} + 13 ))"
-env TUNLION_CONFIG_DIR="$DS" "$BIN" init --name deep --recovery-file "$WORK/deep-rec.txt" --yes >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DS" "$BIN" setup --posture files --primary-device --name deep --phrase-out "$WORK/deep-rec.txt" --yes >/dev/null 2>&1
 env TUNLION_CONFIG_DIR="$DS" timeout 30 "$BIN" --server "$SERVER" up --detach --dir "$WORK/deep-drop" >"$WORK/deep-up.log" 2>&1
 sleep 3
 STJ=$(env TUNLION_CONFIG_DIR="$DS" timeout 20 "$BIN" status --json 2>/dev/null)
@@ -295,7 +295,7 @@ time.sleep(120)
 pids+=($!)
 sleep 1
 DX="$WORK/cfg-socks"; mkdir -p "$DX"
-env TUNLION_CONFIG_DIR="$DX" "$BIN" init --name socksy --recovery-file "$WORK/socks-rec.txt" --yes >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DX" "$BIN" setup --posture files --primary-device --name socksy --phrase-out "$WORK/socks-rec.txt" --yes >/dev/null 2>&1
 env TUNLION_CONFIG_DIR="$DX" "$BIN" set l3-mode userspace >/dev/null 2>&1
 env TUNLION_CONFIG_DIR="$DX" "$BIN" set auto-proxy on >/dev/null 2>&1
 env TUNLION_CONFIG_DIR="$DX" timeout 30 "$BIN" --server "$SERVER" up --detach --dir "$WORK/socks-drop" >/dev/null 2>&1
@@ -313,7 +313,7 @@ TUNLION_CONFIG_DIR="$DX" timeout 15 "$BIN" down -y >/dev/null 2>&1
 # ============================================= transfer fixture (D, W, N) ======
 # Owner A runs a daemon; B joins A's fleet and receives into a tiny disk.
 DA="$WORK/cfg-A"; DB="$WORK/cfg-B"; mkdir -p "$DA" "$DB"
-env TUNLION_CONFIG_DIR="$DA" "$BIN" init --name boxa --recovery-file "$DA/rec.txt" --yes >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA/rec.txt" --yes >/dev/null 2>&1
 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" up --dir "$WORK/A-drop" >"$WORK/A-up.log" 2>&1 &
 ADAEMON=$!; pids+=($ADAEMON)
 sleep 3
@@ -406,7 +406,7 @@ fi
 # ===================================================================== GATE I ==
 say "I: init under a read-only parent leaves no orphan recovery file"
 RO="$WORK/rohome"; mkdir -p "$RO"; chmod 555 "$RO"
-outI=$(env TUNLION_CONFIG_DIR="$RO/tunlion" "$BIN" init --name ro --recovery-file "$WORK/ro-rec.txt" --yes 2>&1); rcI=$?
+outI=$(env TUNLION_CONFIG_DIR="$RO/tunlion" "$BIN" setup --posture files --primary-device --name ro --phrase-out "$WORK/ro-rec.txt" --yes 2>&1); rcI=$?
 chmod 755 "$RO"
 echo "## init rc=$rcI"; echo "$outI" | tail -3 | sed 's/^/    /'
 if [ "$rcI" != "0" ] && [ ! -e "$WORK/ro-rec.txt" ] && [ ! -e "$RO/tunlion/access/owner-device.pkcs8" ]; then

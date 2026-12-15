@@ -45,12 +45,13 @@ fn supervised_up_without_ready_pipe_reaches_serving() {
         .env("HOME", &home)
         .env("TUNLION_NONINTERACTIVE", "1")
         .args([
-            "init",
+            "setup",
             "--name",
             "sup-test",
-            "--recovery-file",
+            "--posture",
+            "files",
+            "--phrase-out",
             dir.join("recovery.txt").to_str().unwrap(),
-            "--no-background",
             "--yes",
         ])
         .output()

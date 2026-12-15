@@ -77,8 +77,8 @@ SERVER=http://203.0.113.1:9
 DA="$WORK/A"; DB="$WORK/B"
 init_pair() {
   rm -rf "$DA" "$DB"; mkdir -p "$DA" "$DB" "$WORK/hA" "$WORK/hB"
-  asA "$BIN" init --name boxa --recovery-file "$DA/rec.txt" --yes >/dev/null 2>&1 || { bad "init A"; return 1; }
-  asB "$BIN" init --name boxb --recovery-file "$DB/rec.txt" --yes >/dev/null 2>&1 || { bad "init B"; return 1; }
+  asA "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA/rec.txt" --yes >/dev/null 2>&1 || { bad "init A"; return 1; }
+  asB "$BIN" setup --posture files --primary-device --name boxb --phrase-out "$DB/rec.txt" --yes >/dev/null 2>&1 || { bad "init B"; return 1; }
 }
 code_of() { grep -aoE '[A-Za-z]+(-[A-Za-z]+)+-[0-9]{4,5}' "$1" | head -1 | tr 'A-Z' 'a-z'; }
 

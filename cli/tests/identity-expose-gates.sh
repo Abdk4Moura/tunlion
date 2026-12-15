@@ -39,7 +39,7 @@ start_backend
 # $1 dir, $2 name, $3 binary
 mkid() {
   mkdir -p "$1"
-  env TUNLION_CONFIG_DIR="$1" "$3" init --name "$2" --recovery-file "$1/rec.txt" --yes >/dev/null 2>&1 \
+  env TUNLION_CONFIG_DIR="$1" "$3" setup --posture files --primary-device --name "$2" --phrase-out "$1/rec.txt" --yes >/dev/null 2>&1 \
     || { echo "init $2 failed"; exit 2; }
 }
 

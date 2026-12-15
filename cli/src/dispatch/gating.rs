@@ -9,8 +9,7 @@ use super::*;
 pub(crate) fn json_supported(cmd: &Cmd) -> bool {
     matches!(
         cmd,
-        Cmd::Init { .. }
-            | Cmd::Add { .. }
+        Cmd::Add { .. }
             | Cmd::Join { .. }
             | Cmd::Id { .. }
             | Cmd::Status { .. }
@@ -36,7 +35,6 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Revoke { .. }
             | Cmd::Never { .. }
             | Cmd::Freeze { .. }
-            | Cmd::Enrol { .. }
             | Cmd::Unfreeze { .. }
             | Cmd::Remove { .. }
             | Cmd::History { .. }

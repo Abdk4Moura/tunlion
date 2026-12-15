@@ -101,7 +101,7 @@ curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat
 # daemon of its own (that is also J2's "local daemon down").
 DA="$WORK/cfg-A"; DB="$WORK/cfg-B"; mkdir -p "$DA" "$DB"
 A() { env TUNLION_CONFIG_DIR="$DA" "$@"; }
-env TUNLION_CONFIG_DIR="$DA" "$BIN" init --name boxa --recovery-file "$DA/rec.txt" --yes >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA/rec.txt" --yes >/dev/null 2>&1
 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" up --dir "$WORK/A-drop" >"$WORK/A-up.log" 2>&1 &
 ADAEMON=$!; pids+=($ADAEMON)
 sleep 3
@@ -529,7 +529,7 @@ fi
 
 say "K6c: add --for device --via code --json joined by a device with its own identity: external, never member"
 DK6C="$WORK/cfg-K6c"; mkdir -p "$DK6C"
-env TUNLION_CONFIG_DIR="$DK6C" "$BIN" init --name boxc --recovery-file "$DK6C/rec.txt" --yes >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DK6C" "$BIN" setup --posture files --primary-device --name boxc --phrase-out "$DK6C/rec.txt" --yes >/dev/null 2>&1
 k_add laptop6c device "$WORK/k6c.json"
 [ -n "$KCODE" ] && env TUNLION_CONFIG_DIR="$DK6C" timeout 60 "$BIN" --server "$SERVER" join "$KCODE" -y >"$WORK/k6c-join.log" 2>&1
 jrc=$?

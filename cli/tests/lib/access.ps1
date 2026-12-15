@@ -24,7 +24,7 @@ function Access-Run([string]$dir, [string[]]$a, [string]$stdinFile = $null) {
 function Access-Init([string]$dir, [string]$name) {
     if (Test-Path -LiteralPath (Join-Path $dir 'overlay.ed25519')) { return }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    Access-Run $dir @('init', '--name', $name, '--recovery-file', (Join-Path $dir 'rec.txt'), '--yes') | Out-Null
+    Access-Run $dir @('setup', '--posture', 'files', '--primary-device', '--name', $name, '--phrase-out', (Join-Path $dir 'rec.txt'), '--yes') | Out-Null
 }
 
 function Access-Pair([string]$da, [string]$an, [string]$db, [string]$bn) {

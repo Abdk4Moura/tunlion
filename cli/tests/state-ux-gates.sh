@@ -119,7 +119,7 @@ else bad "K runner claim verb (rc=$K1)"; grep -n "runner\|ephemeral" "$WORK/k2.l
 
 # --------------------------------------------------------------------- F1 --
 say "F1: a forgotten device added again is re-admitted, and told so"
-t "$OWN" init --name own --recovery-file "$OWN/rec.txt" --no-background --yes >"$WORK/init-own.log" 2>&1
+t "$OWN" setup --posture files --primary-device --name own --phrase-out "$OWN/rec.txt" --yes >"$WORK/init-own.log" 2>&1
 if pair "$OWN" "$DEV" f1a own d1; then
   t "$OWN" devices forget d1 -y >"$WORK/f1-forget.log" 2>&1
   BEFORE=$(revoked_named "$OWN" d1)
@@ -168,7 +168,7 @@ access_pending_arm "F2: restore of a forgotten device lifted its block and named
 
 # ---------------------------------------------------------------------- X --
 say "X: a person pairing between two identities warns neither side"
-t "$PER" init --name per --recovery-file "$PER/rec.txt" --no-background --yes >"$WORK/init-per.log" 2>&1
+t "$PER" setup --posture files --primary-device --name per --phrase-out "$PER/rec.txt" --yes >"$WORK/init-per.log" 2>&1
 if pair "$OWN" "$PER" x own --for person --name per; then
   if ! grep -q "filed as EXTERNAL" "$WORK/x-add.log" "$WORK/x-join.log"; then
     ok "X: --for person pairing prints no EXTERNAL warning on either side"

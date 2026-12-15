@@ -21,8 +21,6 @@ mod devices_status_tests;
 mod home_env_guard;
 #[path = "cli_integration/id_json_tests.rs"]
 mod id_json_tests;
-#[path = "cli_integration/init_inbox_cli.rs"]
-mod init_inbox_cli;
 #[path = "cli_integration/l3_state_cli.rs"]
 mod l3_state_cli;
 #[path = "cli_integration/man_install_tests.rs"]

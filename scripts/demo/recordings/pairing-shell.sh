@@ -28,7 +28,7 @@ trap 'teardown "$HA" demo-a; teardown "$HB" demo-b' EXIT
 rig_start "A: $HA" "B: $HB"
 enter_lease 0 "$HA" demo-a
 enter_lease 1 "$HB" demo-b
-quiet_wait 0 "tunlion init --yes --name demo-a --recovery-file /tmp/tl-demo/demo-a/recovery.txt >/dev/null 2>&1; tunlion up --detach >/dev/null"
+quiet_wait 0 "tunlion setup --posture files --primary-device --yes --name demo-a --phrase-out /tmp/tl-demo/demo-a/recovery.txt >/dev/null 2>&1; tunlion up --detach >/dev/null"
 sleep 3
 clear_all
 

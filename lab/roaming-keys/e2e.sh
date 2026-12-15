@@ -63,7 +63,7 @@ sleep 1
 start_key
 
 stage e1-no-pin
-run "tunlion owner add-passkey"
+run "tunlion owner add --passkey"
 # A key without a PIN is refused before any touch (credProtect 3 needs one).
 waitfor "Nothing was added" 30; sleep 0.5; cap e1-result
 
@@ -72,7 +72,7 @@ echo 123456 | timeout 30 $PINTOOL > $out/pin-tool-run.log 2>&1 & pinpid=$!
 wait $pinpid
 
 stage e2-enrol
-run "tunlion owner add-passkey"
+run "tunlion owner add --passkey"
 waitfor "PIN for your security key" 30 && { cap e2-pin; $T send-keys -t rk "123456" Enter; }
 waitfor "Touch your security key" 30 && { cap e2-touch; touch_key; }
 waitfor "Enter 12-word recovery phrase" 30 && { cap e2-phrase; sleep 0.5; $T send-keys -t rk "$PHRASE" Enter; }
@@ -82,7 +82,7 @@ stage e3-list
 run "tunlion owner list"; sleep 3; cap e3-list
 
 stage e4-sign-no-local-key
-run "tunlion owner add-device --label laptop"
+run "tunlion owner add --label laptop"
 waitfor "PIN for your security key" 30 && { cap e4-pin; $T send-keys -t rk "123456" Enter; }
 waitfor "Touch your security key to approve" 30 && { cap e4-touch; touch_key; }
 sleep 6; cap e4-result
@@ -107,7 +107,7 @@ waitfor "not touched in time" 90; sleep 1; cap e6-timeout
 $T send-keys -t rk C-c; sleep 1
 
 stage e7-piped
-$J/bin/tunlion owner add-passkey < /dev/null > $out/e7-piped.txt 2>&1; echo "exit $?" >> $out/e7-piped.txt
+$J/bin/tunlion owner add --passkey < /dev/null > $out/e7-piped.txt 2>&1; echo "exit $?" >> $out/e7-piped.txt
 
 stage cleanup
 $T kill-server 2>/dev/null; sudo -n pkill -f target-vk/release/virt-key; sleep 1

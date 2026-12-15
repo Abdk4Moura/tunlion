@@ -205,7 +205,7 @@ mod invite_burn;
 pub(crate) use fleet_support::{apply_reconfigure, fleet_identity_pending, fleet_indexed_name, fleet_route_ok, fleet_shaped_link, fleet_share_root, sweep_completed_streams, sweep_lapsed};
 /// Identity creation, joining and the state behind them.
 mod identity_flow;
-pub(crate) use identity_flow::{init_experience, join_cmd, local_device_cert, open_enrollment};
+pub(crate) use identity_flow::{join_cmd, local_device_cert, open_enrollment};
 #[cfg(test)]
 pub(crate) use identity_flow::principal_from_records;
 /// The inspect commands and their state helpers.

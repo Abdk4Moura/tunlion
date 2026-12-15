@@ -67,14 +67,12 @@ pub(crate) fn never_off_elsewhere(label: &str, dev: &DeviceKey, verb: &str) -> S
     )
 }
 
-/// How a refusal names the `enrol` for a device: by the name this device
-/// gave it, which `enrol` resolves as typed; with no name, in words, pointing
-/// at the full key the refusal shows first (a key fragment would not resolve
-/// without a person at the prompt). Pure.
+/// How a refusal says to bring a device into the mesh: the one way in, which
+/// is the same for every device (`add --for device` there, `join` on it). Pure.
 pub(crate) fn enrol_hint(name: Option<&str>) -> String {
     match name {
-        Some(n) => format!("`tunlion enrol {}`", crate::refusal::word(n)),
-        None => "`tunlion enrol` with the full key above".to_string(),
+        Some(n) => format!("`tunlion add --for device`, then `tunlion join <code>` on {}", crate::refusal::word(n)),
+        None => "`tunlion add --for device`, then `tunlion join <code>` on the device with the full key above".to_string(),
     }
 }
 
@@ -831,24 +829,15 @@ mod tests {
             until: None,
         };
         let e = attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[], now).unwrap_err().to_string();
-        assert!(e.contains("`tunlion enrol` with the full key above"), "{e}");
+        assert!(e.contains("`tunlion add --for device`, then `tunlion join <code>` on the device with the full key above"), "{e}");
         let shown = &e[e.find('(').unwrap() + 1..e.find(')').unwrap()];
         assert_eq!(crate::access_target::resolve_device_as(shown, ps.store(), false).unwrap(), paired, "{e}");
         let named = enrol_hint(Some("old-laptop"));
-        assert_eq!(named, "`tunlion enrol old-laptop`");
-        let argv: Vec<&str> = named.trim_matches('`').split_whitespace().collect();
-        let Some(crate::Cmd::Enrol { device, .. }) =
-            <crate::Cli as clap::Parser>::try_parse_from(&argv).expect("the enrol parses").cmd
-        else {
-            panic!("not an enrol: {named}")
-        };
-        let pet = |n: &str| (n == "old-laptop").then_some(paired);
-        let known = crate::access_target::store_devices(ps.store());
-        assert_eq!(
-            crate::access_target::resolve_device_in(&device, &known, pet, crate::access_target::label, false).unwrap(),
-            paired,
-            "a name resolves as typed, with no prompt"
-        );
+        assert_eq!(named, "`tunlion add --for device`, then `tunlion join <code>` on old-laptop");
+        // The one way in parses as typed: the first command of the hint.
+        let first = named.split('`').nth(1).unwrap();
+        let argv: Vec<&str> = first.split_whitespace().collect();
+        assert!(<crate::Cli as clap::Parser>::try_parse_from(&argv).is_ok(), "{first}");
         assert!(text.contains("run here (it asks for owner proof)") && text.contains("every device in group ci"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }

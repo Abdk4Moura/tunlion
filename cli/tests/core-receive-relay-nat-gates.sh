@@ -212,7 +212,7 @@ mkdir -p "$S" "$R" "$INBOX"
 bounded_init() {
   local dir="$1" name="$2" rc
   timeout -k 5 30 env TUNLION_CONFIG_DIR="$dir" "$BIN" init --name "$name" \
-    --recovery-file "$dir/rec.txt" --yes >"$WORK/init-$name.log" 2>&1
+    --phrase-out "$dir/rec.txt" --yes >"$WORK/init-$name.log" 2>&1
   rc=$?
   if [ "$rc" -eq 124 ]; then
     echo "REFUSED: $name init WEDGED after 30s"; tail -20 "$WORK/init-$name.log"; exit 2
