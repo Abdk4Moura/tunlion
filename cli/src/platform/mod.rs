@@ -1130,13 +1130,23 @@ fn spawn_detached_inner(
     let (reader, _writer_keep) = if with_ready_pipe {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let mut fds = [0i32; 2];
-        // SAFETY: pipe2/pipe with two-element array.
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        // SAFETY: pipe with two-element array; macOS lacks pipe2, so set FD_CLOEXEC via fcntl.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        unsafe {
+            let r_flags = libc::fcntl(r.as_raw_fd(), libc::F_GETFD);
+            if r_flags >= 0 {
+                libc::fcntl(r.as_raw_fd(), libc::F_SETFD, r_flags | libc::FD_CLOEXEC);
+            }
+            let w_flags = libc::fcntl(w.as_raw_fd(), libc::F_GETFD);
+            if w_flags >= 0 {
+                libc::fcntl(w.as_raw_fd(), libc::F_SETFD, w_flags | libc::FD_CLOEXEC);
+            }
+        }
         let w_raw = w.as_raw_fd();
         cmd.env(READY_PIPE_ENV, w_raw.to_string());
         use std::os::unix::process::CommandExt;
