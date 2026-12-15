@@ -43,13 +43,13 @@ fn requests_report() {
             api_version: API_VERSION,
             asks: vec![Ask { accept: Some("1h".into()), ago: "2m ago".into(), capability: "shell".into(), id: 4, peer: "jane-phone".into(), wants: None }],
             devices: DeviceCounts::new(Some(1), 3),
-            ending_soon: vec![EndingSoon { cap: None, caps: vec!["transfer".into()], ends: 1792172800, line: "dana · ends in 2d".into(), name: "dana".into() }],
+            ending_soon: vec![EndingSoon { cap: None, caps: vec!["transfer".into()], ends: 1792172800, covers: vec!["transfer".into()], extend: "2881m".into(), line: "dana · ends in 2d".into(), name: "dana".into() }],
             ok: true,
             owner_asks: vec![],
             phone_available: false,
             verb: "requests".into(),
         },
-        r#"{"api_version":1,"asks":[{"accept":"1h","ago":"2m ago","capability":"shell","id":4,"peer":"jane-phone"}],"devices":{"line":"1 of 3 online","online":1,"total":3},"ending_soon":[{"caps":["transfer"],"ends":1792172800,"line":"dana · ends in 2d","name":"dana"}],"ok":true,"verb":"requests"}"#,
+        r#"{"api_version":1,"asks":[{"accept":"1h","ago":"2m ago","capability":"shell","id":4,"peer":"jane-phone"}],"devices":{"line":"1 of 3 online","online":1,"total":3},"ending_soon":[{"caps":["transfer"],"ends":1792172800,"covers":["transfer"],"extend":"2881m","line":"dana · ends in 2d","name":"dana"}],"ok":true,"verb":"requests"}"#,
     );
     pin(&DeviceCounts::new(None, 0), r#"{"line":"0 devices","online":null,"total":0}"#);
 }

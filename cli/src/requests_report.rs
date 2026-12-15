@@ -120,6 +120,11 @@ pub(crate) fn report(
             let caps = cap_ends(perms, name, now).into_iter().map(|(c, t)| (t, Some(c)));
             let (until, cap) = all.into_iter().chain(caps).min_by_key(|(t, _)| *t)?;
             (until - now < SOON_SECS).then(|| api::EndingSoon {
+                covers: match &cap {
+                    Some(c) => vec![c.clone()],
+                    None => d["caps"].as_array().map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+                },
+                extend: format!("{}m", (until - now).div_ceil(60) + 60),
                 line: match &cap {
                     Some(c) => format!("{name} · {c} {}", api::ends_words(now, until)),
                     None => format!("{name} · {}", api::ends_words(now, until)),
@@ -209,7 +214,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
             format!(
-                r#"{{"api_version":1,"asks":[{{"accept":"1h","ago":"2m ago","capability":"shell","id":1,"peer":"jane-phone"}}],"devices":{{"line":"1 of 4 online","online":1,"total":4}},"ending_soon":[{{"cap":"transfer","caps":["transfer"],"ends":{},"line":"dana · transfer ends in 1h","name":"dana"}},{{"caps":["transfer"],"ends":{},"line":"jane-phone · ends in 2d","name":"jane-phone"}}],"ok":true,"verb":"requests"}}"#,
+                r#"{{"api_version":1,"asks":[{{"accept":"1h","ago":"2m ago","capability":"shell","id":1,"peer":"jane-phone"}}],"devices":{{"line":"1 of 4 online","online":1,"total":4}},"ending_soon":[{{"cap":"transfer","caps":["transfer"],"ends":{},"covers":["transfer"],"extend":"120m","line":"dana · transfer ends in 1h","name":"dana"}},{{"caps":["transfer"],"ends":{},"covers":["transfer"],"extend":"2940m","line":"jane-phone · ends in 2d","name":"jane-phone"}}],"ok":true,"verb":"requests"}}"#,
                 NOW + 3600,
                 NOW + 2 * 86400
             )

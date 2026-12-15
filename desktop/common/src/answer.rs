@@ -188,9 +188,9 @@ pub fn extend_window(req: &ExtendRequest, fresh: Option<&RequestsReport>, now: u
     if now.saturating_sub(req.at) > MAX_AGE_SECS || req.at > now + MAX_AGE_SECS {
         return None;
     }
-    let e = fresh?.ending_soon.iter().find(|e| e.name == req.extend && (e.cap.as_deref() == Some(req.capability.as_str()) || (e.cap.is_none() && e.caps.contains(&req.capability))))?;
-    let mins = e.ends.checked_sub(now)?.div_ceil(60);
-    Some(format!("{}m", mins + 60))
+    // The row that ends soon, and the window the core says an hour past it.
+    let e = fresh?.ending_soon.iter().find(|e| e.name == req.extend && e.covers.contains(&req.capability))?;
+    Some(e.extend.clone())
 }
 
 /// What the CLI's reply means. `cli` is its exit code and what it printed
@@ -393,7 +393,7 @@ mod tests {
     fn extend_moves_only_an_end_still_coming_by_an_hour() {
         let fresh: RequestsReport = serde_json::from_value(serde_json::json!({
             "api_version": 1, "ok": true, "verb": "requests", "devices": {"line": "1 of 1 online", "online": 1, "total": 1}, "asks": [],
-            "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60, "line": "sam · transfer ends in 1h"}]
+            "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60, "covers": ["transfer"], "extend": "85m", "line": "sam · transfer ends in 1h"}]
         }))
         .unwrap();
         let r = ExtendRequest { at: 1000, extend: "sam".into(), capability: "transfer".into() };
@@ -405,7 +405,11 @@ mod tests {
         assert_eq!(extend_window(&ExtendRequest { extend: "jane".into(), ..r.clone() }, Some(&fresh), 1000), None);
         assert_eq!(extend_window(&r, Some(&fresh), 1000 + MAX_AGE_SECS + 1), None, "a stale press");
         assert_eq!(extend_window(&r, None, 1000), None, "no read, nothing run");
-        assert_eq!(extend_window(&ExtendRequest { at: 3000, ..r }, Some(&fresh), 3000), None, "already ended");
+        let gone: RequestsReport = serde_json::from_value(serde_json::json!({
+            "api_version": 1, "ok": true, "verb": "requests", "devices": {"line": "1 of 1 online", "online": 1, "total": 1}, "asks": [], "ending_soon": []
+        }))
+        .unwrap();
+        assert_eq!(extend_window(&r, Some(&gone), 3000), None, "the core no longer lists it as ending: already ended");
     }
 
     fn req(accept: bool, pick: &str) -> AnswerRequest {

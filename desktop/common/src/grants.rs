@@ -41,7 +41,7 @@ pub fn parse(v: &Value) -> Option<Vec<Grant>> {
             .filter_map(|g| {
                 Some(Grant {
                     name: g["name"].as_str()?.to_string(),
-                    summary: crate::plain_keys(g["summary"].as_str().unwrap_or_default()),
+                    summary: g["sentence"].as_str().unwrap_or_default().to_string(),
                     state: g["state"].as_str().unwrap_or_default().to_string(),
                     counts: g["counts"].as_bool().unwrap_or(false),
                     until: match g.get("until") {
@@ -160,11 +160,11 @@ mod tests {
 
     fn rows() -> Vec<Grant> {
         parse(&json!({"ok": true, "grants": [
-            {"name": "aa11", "summary": "from sam may send files on macbook until 4 Dec 15:30", "state": "counts", "counts": true},
-            {"name": "bb22", "summary": "from sam may open a shell on dvps until revoked", "state": "counts", "counts": true},
-            {"name": "cc33", "summary": "from group home may send files on macbook until revoked", "state": "counts", "counts": true},
-            {"name": "dd44", "summary": "from sam may open folders on macbook until revoked", "state": "revoked", "counts": false},
-            {"name": "ee55", "summary": "from samuel may send files on macbook until revoked", "state": "counts", "counts": true}
+            {"name": "aa11", "sentence": "from sam may send files on macbook until 4 Dec 15:30", "state": "counts", "counts": true},
+            {"name": "bb22", "sentence": "from sam may open a shell on dvps until revoked", "state": "counts", "counts": true},
+            {"name": "cc33", "sentence": "from group home may send files on macbook until revoked", "state": "counts", "counts": true},
+            {"name": "dd44", "sentence": "from sam may open folders on macbook until revoked", "state": "revoked", "counts": false},
+            {"name": "ee55", "sentence": "from samuel may send files on macbook until revoked", "state": "counts", "counts": true}
         ]}))
         .unwrap()
     }

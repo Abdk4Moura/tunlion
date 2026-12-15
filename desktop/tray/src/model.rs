@@ -344,7 +344,7 @@ mod tests {
                     Ask { accept: None, ago: "2m ago".into(), capability: "mount".into(), id: 4, peer: "web".into(), wants: Some("never".into()) },
                 ],
                 devices: DeviceCounts { line: "1 of 2 online".into(), online: Some(1), total: 2 },
-                ending_soon: vec![EndingSoon { cap: None, caps: vec![], ends: 100 + 2 * 86400, line: "dana · ends in 2d".into(), name: "dana".into() }],
+                ending_soon: vec![EndingSoon { cap: None, caps: vec![], ends: 100 + 2 * 86400, covers: vec![], extend: String::new(), line: "dana · ends in 2d".into(), name: "dana".into() }],
                 ok: true,
                 owner_asks: vec![],
                 phone_available: false,
@@ -499,8 +499,8 @@ mod tests {
     #[test]
     fn an_end_in_ten_minutes_gets_a_heads_up_with_extend() {
         let now = 1_800_000_000;
-        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, line: "dvps · shell ends in 1h".into(), name: "dvps".into() };
-        let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, line: "studio · mount ends in 3h".into(), name: "studio".into() };
+        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, covers: vec!["shell".into()], extend: "11m".into(), line: "dvps · shell ends in 1h".into(), name: "dvps".into() };
+        let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, covers: vec!["mount".into()], extend: "240m".into(), line: "studio · mount ends in 3h".into(), name: "studio".into() };
         let snap = Snapshot {
             status: Some(up()),
             requests: Some(RequestsReport {

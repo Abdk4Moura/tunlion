@@ -31,59 +31,6 @@ pub mod length;
 pub mod request_ux;
 pub mod which_cli;
 
-/// A CLI sentence made fit to draw: any run of 16 or more hex digits (a whole
-/// device key, as `pending --json` summaries carry them, or the 20-digit key
-/// name a key-joined device is listed under) becomes the short, labelled form
-/// people see elsewhere, "key 81eb 37bf". Pure.
-pub fn plain_keys(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i].is_ascii_hexdigit() {
-            let mut j = i;
-            while j < b.len() && b[j].is_ascii_hexdigit() {
-                j += 1;
-            }
-            if j - i >= 16 {
-                out.push_str(&format!("key {} {}", &s[i..i + 4], &s[i + 4..i + 8]));
-            } else {
-                out.push_str(&s[i..j]);
-            }
-            i = j;
-        } else {
-            let c = s[i..].chars().next().unwrap();
-            out.push(c);
-            i += c.len_utf8();
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod plain_keys_tests {
-    use super::plain_keys;
-
-    #[test]
-    fn a_whole_key_becomes_a_short_labelled_one() {
-        let k = "81eb37bf".repeat(8);
-        assert_eq!(plain_keys(&format!("enrol {k} (until revoked)")), "enrol key 81eb 37bf (until revoked)");
-        assert_eq!(plain_keys(&format!("freeze {k}, remove {k}")), "freeze key 81eb 37bf, remove key 81eb 37bf");
-    }
-
-    #[test]
-    fn a_key_name_of_twenty_digits_becomes_one_too() {
-        assert_eq!(plain_keys("a37209b71d07e82b0b83"), "key a372 09b7");
-    }
-
-    #[test]
-    fn ordinary_words_and_short_hex_stay() {
-        for s in ["Freeze old-laptop", "dead beef cafe", "from sam may open a shell on dvps until 4 Dec 15:30", "d\u{e9}j\u{e0} vu \u{2014} caf\u{e9}"] {
-            assert_eq!(plain_keys(s), s);
-        }
-    }
-}
-
 /// The binaries ship side by side in one directory, on every platform:
 /// - Windows: the install dir;
 /// - macOS: `tunlion.app/Contents/MacOS` (only the tray runs from its own

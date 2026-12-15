@@ -5,13 +5,16 @@ use super::*;
 
 /// `devices --json`: the rows in the shared `--json` envelope. Pure.
 pub(crate) fn devices_json_envelope(rows: Vec<Value>, l3: Value) -> Value {
+    let (now, tz) = (identity::now_secs(), crate::pending_view::local_tz());
+    let groups = crate::device_words::key_groups(&rows);
+    let here = crate::device_words::here_lines(&rows, now, &tz);
     // `data.l3` is the LOCAL endpoint's live state, shared by every row: a
     // stored overlay address does not become reachable because it is listed.
     json!({
         "ok": true,
         "verb": "devices",
         "schema": 2,
-        "data": { "devices": rows, "l3": l3 }
+        "data": { "devices": rows, "l3": l3, "groups": groups, "here": here }
     })
 }
 
@@ -240,8 +243,13 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
     // The words and the place of every row, said once here for every client.
     let tz = crate::pending_view::local_tz();
     for row in arr.iter_mut() {
-        row["view"] = crate::device_words::row_view(row, now, &tz);
+        row["view"] = crate::device_words::row_view(row, now, &tz, warm.is_some());
     }
+    // The list's order: by the name as drawn, so no client sorts.
+    arr.sort_by(|a, b| {
+        let key = |r: &Value| (r["name"].as_str().unwrap_or_default().to_lowercase(), r["name"].as_str().unwrap_or_default().to_string());
+        key(a).cmp(&key(b))
+    });
     let ranks = crate::device_words::ranks(&arr_snapshot(&arr));
     for (row, rank) in arr.iter_mut().zip(ranks) {
         row["view"]["rank"] = json!(rank);

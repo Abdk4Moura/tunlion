@@ -81,7 +81,11 @@ impl Fake {
                 d["capEnds"] = serde_json::json!({});
                 // The core's view of the same row after the revoke.
                 d["view"]["capsLine"] = serde_json::json!("nothing here");
-                d["view"]["endsSoon"] = serde_json::Value::Null;
+                d["view"]["endChip"] = serde_json::json!("");
+                d["view"]["holds"] = serde_json::json!(false);
+                d["view"]["plain"] = serde_json::json!({"caps": "nothing", "extra": "", "chip": ""});
+                d["view"]["may"] = serde_json::json!({"transfer": false, "mount": false, "shell": false, "connect": false});
+                d["view"]["ends"] = serde_json::json!({});
             }
         }
         std::fs::write(dir.join("devices-after-revoke.json"), after.to_string()).unwrap();
@@ -189,7 +193,7 @@ fn end_now_extend_and_undo_show_what_the_cli_did() {
     let mut g: serde_json::Value = serde_json::from_str(&fake.grants).unwrap();
     g["grants"].as_array_mut().unwrap().push(serde_json::json!({
         "name": "6b2f000000000000000000000000000000000000000000000000000000000000",
-        "summary": "from sam may use the route lab-net on work-macbook-pro until revoked",
+        "sentence": "from sam may use the route lab-net on work-macbook-pro until revoked",
         "until": null, "state": "counts", "counts": true, "signed_by_this_device": true, "signer": "device"
     }));
     std::fs::write(fake.dir.join("grants.json"), g.to_string()).unwrap();

@@ -467,7 +467,7 @@ fn extend_ending(ui: &Popover, st: &Rc<RefCell<State>>, k: usize) {
     let Some(e) = st.borrow().report.as_ref().and_then(|r| r.ending_soon.get(k)).cloned() else { return };
     // One capability's end, or (all its access ends together) every one,
     // as the window's Extend does.
-    let caps: Vec<String> = e.cap.clone().map(|c| vec![c]).unwrap_or_else(|| e.caps.clone());
+    let caps: Vec<String> = e.covers.clone();
     let at = common::now_secs();
     let sent = {
         use std::io::Write;
@@ -530,8 +530,8 @@ fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: Option<RequestsReport>, me:
 /// window_model::sidebar), your online devices and those not reached yet,
 /// then one fold line (key "") for the offline and temporary ones, and when
 /// `open` those rows after it. Pure.
-pub fn pop_devices(devs: &[window_model::Device], now: u64, open: bool) -> Vec<PopDevice> {
-    let sb = window_model::sidebar(devs, "", now);
+pub fn pop_devices(list: &window_model::List, now: u64, open: bool) -> Vec<PopDevice> {
+    let sb = window_model::sidebar(&list.devices, &list.groups, "");
     let row = |r: &window_model::SideRow| PopDevice {
         key: r.key.clone().into(),
         name: r.name.clone().into(),
@@ -559,11 +559,11 @@ pub fn pop_devices(devs: &[window_model::Device], now: u64, open: bool) -> Vec<P
 
 thread_local! {
     /// The last devices read, so a fold redraws without reading again.
-    static DEVICES: RefCell<(Vec<window_model::Device>, u64)> = const { RefCell::new((Vec::new(), 0)) };
+    static DEVICES: RefCell<(window_model::List, u64)> = RefCell::new((window_model::List { devices: Vec::new(), groups: Vec::new() }, 0));
 }
 
-fn set_devices(ui: &Popover, devs: &[window_model::Device], now: u64) {
-    DEVICES.with(|d| *d.borrow_mut() = (devs.to_vec(), now));
+fn set_devices(ui: &Popover, devs: &window_model::List, now: u64) {
+    DEVICES.with(|d| *d.borrow_mut() = (devs.clone(), now));
     show_devices(ui);
 }
 
@@ -1449,10 +1449,19 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
     let mut devs = window_model::devices(&v["devices"]);
     let now = v["now"].as_u64().unwrap_or(0);
     devs.retain(|d| d.view.mine);
-    devs.push(window_model::Device { name: "pi".into(), tier: "FLEET".into(), online: Some(false), last_seen: Some(now - 30 * 3600), view: window_model::View { mine: true, section: "own_offline".into(), status_line: "offline · last seen 1 day ago".into(), short_status: "1 day ago".into(), caps_line: "nothing here".into(), ..Default::default() }, ..Default::default() });
-    for i in 0..8 {
-        devs.push(window_model::Device { name: format!("{:020x}", 0x0c4f1a9e2b7d8a3c5e61u128 + i), tier: "KEY".into(), online: Some(i != 7), ephemeral: true, groups: vec!["ci".into()], view: window_model::View { mine: true, section: "key".into(), ..Default::default() }, ..Default::default() });
-    }
+    devs.push(window_model::Device { name: "pi".into(), tier: "FLEET".into(), online: Some(false), view: window_model::View { mine: true, section: "own_offline".into(), status_line: "offline · last seen 1 day ago".into(), short_status: "1 day ago".into(), caps_line: "nothing here".into(), ..Default::default() }, ..Default::default() });
+    // Eight runners through one join key: the one row the core lists.
+    let runners = window_model::KeyGroup {
+        key: "group:t:ci".into(),
+        temporary: true,
+        groups: vec!["ci".into()],
+        label: "8 runners".into(),
+        detail: "7 of 8 online · group ci · through a join key".into(),
+        online: 1,
+        right: "7 of 8 online".into(),
+        section: "temporary".into(),
+        members: vec![],
+    };
     if key == "devlock"
         && let Some(d) = devs.iter_mut().find(|d| d.name == "studio")
     {
@@ -1460,7 +1469,7 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
     }
     ui.set_more_open(key == "devices");
     if devices_state {
-        set_devices(ui, &devs, now);
+        set_devices(ui, &window_model::List { devices: devs, groups: vec![runners] }, now);
     }
     if key == "expect" {
         ui.set_receive(2);
@@ -1557,8 +1566,9 @@ mod tests {
             };
             window_model::Device { name: name.into(), tier: tier.into(), online, view: window_model::View { mine, section: section.into(), ..Default::default() }, ..Default::default() }
         };
-        let mut devs = vec![d("studio", "FLEET", Some(true)), d("pi", "FLEET", Some(false)), d("jane", "EXTERNAL", Some(true))];
-        devs.push(window_model::Device { ephemeral: true, groups: vec!["ci".into()], ..d("0c4f1a9e2b7d8a3c5e61", "KEY", Some(true)) });
+        let devs = vec![d("studio", "FLEET", Some(true)), d("pi", "FLEET", Some(false)), d("jane", "EXTERNAL", Some(true))];
+        let runner = window_model::KeyGroup { key: "group:t:ci".into(), temporary: true, label: "1 runner".into(), online: 1, right: "online".into(), section: "temporary".into(), ..Default::default() };
+        let devs = window_model::List { devices: devs, groups: vec![runner] };
         let closed = pop_devices(&devs, 0, false);
         let names: Vec<String> = closed.iter().map(|p| p.name.to_string()).collect();
         assert_eq!(names, ["studio", "1 offline · 1 temporary"], "people are not in the glance");

@@ -33,9 +33,67 @@
       "statusLine": "online · direct",
       "shortStatus": "direct",
       "capsLine": "nothing here",
-      "endsSoon": null,
       "glance": [],
-      "joined": "Your device"
+      "joined": "Your device",
+      "endChip": "",
+      "may": {
+       "transfer": false,
+       "mount": false,
+       "shell": false,
+       "connect": false
+      },
+      "holds": false,
+      "ends": {},
+      "plain": {
+       "caps": "nothing",
+       "extra": "",
+       "chip": ""
+      },
+      "reach": "Reachable directly."
+     }
+    },
+    {
+     "name": "jane",
+     "tier": "PAIRED",
+     "online": true,
+     "route": "direct",
+     "caps": [],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::21",
+     "mesh": "",
+     "lastSeen": 1796394880,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online",
+     "view": {
+      "active": true,
+      "mine": false,
+      "section": "paired",
+      "statusLine": "online · direct",
+      "shortStatus": "direct",
+      "capsLine": "nothing here",
+      "glance": [],
+      "joined": "Connected with a code",
+      "endChip": "",
+      "may": {
+       "transfer": false,
+       "mount": false,
+       "shell": false,
+       "connect": false
+      },
+      "holds": false,
+      "ends": {},
+      "plain": {
+       "caps": "nothing",
+       "extra": "",
+       "chip": ""
+      },
+      "reach": "Reachable directly."
      }
     },
     {
@@ -65,9 +123,23 @@
       "statusLine": "online · local network",
       "shortStatus": "local network",
       "capsLine": "files here",
-      "endsSoon": null,
       "glance": [],
-      "joined": "Your device"
+      "joined": "Your device",
+      "endChip": "",
+      "may": {
+       "transfer": true,
+       "mount": false,
+       "shell": false,
+       "connect": false
+      },
+      "holds": true,
+      "ends": {},
+      "plain": {
+       "caps": "files",
+       "extra": "no end set",
+       "chip": ""
+      },
+      "reach": "Reachable on your local network."
      }
     },
     {
@@ -97,9 +169,23 @@
       "statusLine": "online · relayed",
       "shortStatus": "relayed",
       "capsLine": "files here",
-      "endsSoon": null,
       "glance": [],
-      "joined": "Your device"
+      "joined": "Your device",
+      "endChip": "",
+      "may": {
+       "transfer": true,
+       "mount": false,
+       "shell": false,
+       "connect": false
+      },
+      "holds": true,
+      "ends": {},
+      "plain": {
+       "caps": "files",
+       "extra": "no end set",
+       "chip": ""
+      },
+      "reach": "nas is online through the relay: it works, but slower."
      }
     },
     {
@@ -127,72 +213,23 @@
       "statusLine": "offline · last seen 3 days ago",
       "shortStatus": "3 days ago",
       "capsLine": "nothing here",
-      "endsSoon": null,
       "glance": [],
-      "joined": "Your device"
-     }
-    },
-    {
-     "name": "studio",
-     "tier": "FLEET",
-     "online": true,
-     "route": "direct",
-     "caps": [
-      "transfer",
-      "mount"
-     ],
-     "capEnds": {},
-     "accessUntil": null,
-     "address": "fd7a:115c:a1e0::2",
-     "mesh": "studio.lion",
-     "lastSeen": 1796394880,
-     "state": "active",
-     "ephemeral": false,
-     "grantedCaps": [],
-     "certExpires": null,
-     "channel": null,
-     "invitationEnds": null,
-     "status": "online",
-     "view": {
-      "active": true,
-      "mine": true,
-      "section": "own",
-      "statusLine": "online · direct",
-      "shortStatus": "direct",
-      "capsLine": "files, folders here",
-      "endsSoon": null,
-      "glance": [],
-      "joined": "Your device"
-     }
-    },
-    {
-     "name": "jane",
-     "tier": "PAIRED",
-     "online": true,
-     "route": "direct",
-     "caps": [],
-     "capEnds": {},
-     "accessUntil": null,
-     "address": "fd7a:115c:a1e0::21",
-     "mesh": "",
-     "lastSeen": 1796394880,
-     "state": "active",
-     "ephemeral": false,
-     "grantedCaps": [],
-     "certExpires": null,
-     "channel": null,
-     "invitationEnds": null,
-     "status": "online",
-     "view": {
-      "active": true,
-      "mine": false,
-      "section": "paired",
-      "statusLine": "online · direct",
-      "shortStatus": "direct",
-      "capsLine": "nothing here",
-      "endsSoon": null,
-      "glance": [],
-      "joined": "Connected with a code"
+      "joined": "Your device",
+      "endChip": "",
+      "may": {
+       "transfer": false,
+       "mount": false,
+       "shell": false,
+       "connect": false
+      },
+      "holds": false,
+      "ends": {},
+      "plain": {
+       "caps": "nothing",
+       "extra": "",
+       "chip": ""
+      },
+      "reach": "old-laptop has been offline since Tue 1 Dec 10:14."
      }
     },
     {
@@ -224,10 +261,109 @@
       "statusLine": "online · relayed",
       "shortStatus": "relayed",
       "capsLine": "files here",
-      "endsSoon": 1796398200,
       "glance": [],
-      "joined": "Connected with a code"
+      "joined": "Connected with a code",
+      "endChip": "16:30",
+      "may": {
+       "transfer": true,
+       "mount": false,
+       "shell": false,
+       "connect": false
+      },
+      "holds": true,
+      "ends": {
+       "transfer": 1796398200
+      },
+      "plain": {
+       "caps": "files",
+       "extra": "",
+       "chip": "until 16:30 · ending soon"
+      },
+      "reach": "sam is online through the relay: it works, but slower."
      }
+    },
+    {
+     "name": "studio",
+     "tier": "FLEET",
+     "online": true,
+     "route": "direct",
+     "caps": [
+      "transfer",
+      "mount"
+     ],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::2",
+     "mesh": "studio.lion",
+     "lastSeen": 1796394880,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online",
+     "view": {
+      "active": true,
+      "mine": true,
+      "section": "own",
+      "statusLine": "online · direct",
+      "shortStatus": "direct",
+      "capsLine": "files, folders here",
+      "glance": [],
+      "joined": "Your device",
+      "endChip": "",
+      "may": {
+       "transfer": true,
+       "mount": true,
+       "shell": false,
+       "connect": false
+      },
+      "holds": true,
+      "ends": {},
+      "plain": {
+       "caps": "files, folders",
+       "extra": "no end set",
+       "chip": ""
+      },
+      "reach": "Reachable directly."
+     }
+    }
+   ],
+   "groups": [],
+   "here": [
+    {
+     "cap": "transfer",
+     "label": "Send files",
+     "who": "media-pc, nas, sam, studio",
+     "chips": [
+      [
+       "sam",
+       "16:30"
+      ]
+     ],
+     "nobody": "Nobody."
+    },
+    {
+     "cap": "mount",
+     "label": "Open folders",
+     "who": "studio",
+     "chips": [],
+     "nobody": "Nobody."
+    },
+    {
+     "cap": "shell",
+     "label": "Open a shell",
+     "who": "",
+     "chips": [],
+     "nobody": "Nobody."
+    },
+    {
+     "cap": "connect",
+     "label": "Connect to a service",
+     "who": "",
+     "chips": [],
+     "nobody": "Nobody."
     }
    ]
   }
@@ -490,7 +626,11 @@
      "transfer"
     ],
     "ends": 1796398200,
-    "line": "sam · transfer ends in 1h"
+    "line": "sam · transfer ends in 1h",
+    "covers": [
+     "transfer"
+    ],
+    "extend": "115m"
    }
   ]
  },
@@ -995,220 +1135,6 @@
    }
   }
  },
- "views": {
-  "dvps": {
-   "ok": true,
-   "device": "dvps",
-   "this_device": false,
-   "membership": "your device",
-   "owner_device": false,
-   "groups": [
-    "servers"
-   ],
-   "lines": [
-    {
-     "subject": "files",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      }
-     ],
-     "exceptions": []
-    },
-    {
-     "subject": "shell",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      },
-      {
-       "grantee": "jane",
-       "until": 1796407200
-      }
-     ],
-     "exceptions": []
-    },
-    {
-     "subject": "folders",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      }
-     ],
-     "exceptions": []
-    }
-   ],
-   "ports": "lan",
-   "outsiders_paused": false,
-   "recent": []
-  },
-  "media-pc": {
-   "ok": true,
-   "device": "media-pc",
-   "this_device": false,
-   "membership": "your device",
-   "owner_device": false,
-   "groups": [
-    "home"
-   ],
-   "lines": [
-    {
-     "subject": "files",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      }
-     ],
-     "exceptions": []
-    },
-    {
-     "subject": "folders",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      }
-     ],
-     "exceptions": []
-    }
-   ],
-   "ports": "lan",
-   "outsiders_paused": false,
-   "recent": []
-  },
-  "nas": {
-   "ok": true,
-   "device": "nas",
-   "this_device": false,
-   "membership": "your device",
-   "owner_device": false,
-   "groups": [
-    "home",
-    "servers"
-   ],
-   "lines": [
-    {
-     "subject": "files",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      }
-     ],
-     "exceptions": []
-    },
-    {
-     "subject": "folders",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      }
-     ],
-     "exceptions": []
-    }
-   ],
-   "ports": "lan",
-   "outsiders_paused": false,
-   "recent": []
-  },
-  "old-laptop": {
-   "ok": true,
-   "device": "old-laptop",
-   "this_device": false,
-   "membership": "your device",
-   "owner_device": false,
-   "groups": [
-    "home"
-   ],
-   "lines": [
-    {
-     "subject": "files",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      }
-     ],
-     "exceptions": []
-    },
-    {
-     "subject": "shell",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      }
-     ],
-     "exceptions": []
-    }
-   ],
-   "ports": "lan",
-   "outsiders_paused": false,
-   "recent": []
-  },
-  "studio": {
-   "ok": true,
-   "device": "studio",
-   "this_device": false,
-   "membership": "your device",
-   "owner_device": false,
-   "groups": [
-    "home"
-   ],
-   "lines": [
-    {
-     "subject": "files",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      }
-     ],
-     "exceptions": []
-    },
-    {
-     "subject": "shell",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      }
-     ],
-     "exceptions": []
-    },
-    {
-     "subject": "folders",
-     "state": "on",
-     "who": [
-      {
-       "grantee": "your devices",
-       "until": null
-      }
-     ],
-     "exceptions": []
-    }
-   ],
-   "ports": "lan",
-   "outsiders_paused": false,
-   "recent": []
-  }
- },
  "preview": {
   "_comment": "States the CLI cannot reach yet. Each names what it waits for: grants is #1002's `grants --json`; grants_elsewhere and views need #964.",
   "people": {
@@ -1270,7 +1196,7 @@
    "grants": [
     {
      "name": "5a1c000000000000000000000000000000000000000000000000000000000000",
-     "summary": "from sam may send files on work-macbook-pro until 4 Dec 15:30",
+     "sentence": "from sam may send files on work-macbook-pro until 4 Dec 15:30",
      "until": 1796398200,
      "state": "counts",
      "counts": true,
@@ -1279,7 +1205,7 @@
     },
     {
      "name": "7d2e000000000000000000000000000000000000000000000000000000000000",
-     "summary": "from your devices may send files on work-macbook-pro until revoked",
+     "sentence": "from your devices may send files on work-macbook-pro until revoked",
      "until": null,
      "state": "counts",
      "counts": true,

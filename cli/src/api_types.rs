@@ -268,6 +268,11 @@ pub struct EndingSoon {
     pub caps: Vec<String>,
     /// When its access (or `cap`) here ends, in Unix seconds.
     pub ends: u64,
+    /// The capabilities extending this row extends: `cap` when it has one,
+    /// else everything the device may use here.
+    pub covers: Vec<String>,
+    /// The window an Extend asks for, one hour past this end: "70m".
+    pub extend: String,
     /// The row in words: "dana · ends in 2d", "dvps · shell ends in 3h".
     pub line: String,
     pub name: String,
