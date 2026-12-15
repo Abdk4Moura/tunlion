@@ -950,10 +950,9 @@ impl RecvDaemon for CoreDaemon {
         ));
     }
     async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        // Only the peer that link proves may wake its probe (see the CLI's
-        // `reach_pong`): never a display or roster name.
-        let peer = conn.link_peer_name(pid);
-        self.liveness.answered(peer.as_deref(), pid, v);
+        // Only a link that reaches the probed peer, by the rule that placed the
+        // probe, may wake it (see the CLI's `reach_pong`).
+        self.liveness.answered(&|peer: &str| filament_peerloop::conn::link_reaches(conn, pid, peer), pid, v);
     }
     fn peer_present(
         &self,

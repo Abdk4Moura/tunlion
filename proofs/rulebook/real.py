@@ -164,7 +164,8 @@ class LocalMesh:
         d.proc = None
 
     def _up(self, d):
-        rc, out = self.run(d, ["up", "--detach", "--userspace", "--dir", d.inbox], timeout=60)
+        flags = os.environ.get("RULEBOOK_UP_FLAGS", "").split()
+        rc, out = self.run(d, [*flags, "up", "--detach", "--userspace", "--dir", d.inbox], timeout=60)
         if d.web_proc is None:
             import socket
             with socket.socket() as probe:
@@ -498,7 +499,7 @@ class LocalMesh:
             return False
         tok = open(tp).read().strip()
         try:
-            r = subprocess.run(["curl", "-s", "-m", "8", "-x", f"socks5h://tunlion:{tok}@{addr}",
+            r = subprocess.run(["curl", "-sS", "-m", "8", "-x", f"socks5h://tunlion:{tok}@{addr}",
                                 f"http://{target}:{db.port}/"], capture_output=True, text=True, timeout=15)
             return r.stdout.strip() == b
         except Exception:

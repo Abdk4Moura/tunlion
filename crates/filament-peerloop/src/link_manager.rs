@@ -209,7 +209,7 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
 /// Does this link reach `peer`: by the name it proved, by an exact
 /// authenticated LAN reservation, or by a key name of the key it
 /// authenticated? Routing only. Pure.
-fn reaches_peer(l: &LinkObs<'_>, peer: &str) -> bool {
+pub fn reaches_peer(l: &LinkObs<'_>, peer: &str) -> bool {
     (l.identity_known && l.verified_name.is_some_and(|n| n.eq_ignore_ascii_case(peer)))
         || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer))
         || l.device_key.is_some_and(|k| crate::device_ref::DeviceRef::matches_key(peer, &k))

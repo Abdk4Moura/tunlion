@@ -227,8 +227,30 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
             row["name"] = json!(g);
         }
     }
+    let known = crate::device_names::known_devices();
+    let given = crate::device_names::given_names_here();
+    for row in arr.iter_mut() {
+        if row["address"].as_str().is_some_and(str::is_empty) {
+            if let Some(a) = row["name"].as_str().and_then(|n| address_of_row(n, &known, &given)) {
+                row["address"] = json!(a);
+            }
+        }
+    }
     arr.extend(key_member_rows(&records, warm, &labels));
     arr
+}
+
+/// The overlay address a listed device has: derived from its device key by
+/// one rule, whoever lists it and however it came to be known (pair record,
+/// fleet sibling, owner roster, signed enrolment). A device the list can name
+/// has its key in the store, so the list never prints an address-less row for
+/// a member: the row says where the device is, as its own record would.
+pub(crate) fn address_of_row(
+    name: &str,
+    known: &[crate::device_names::Known],
+    given: &std::collections::HashMap<[u8; 32], String>,
+) -> Option<String> {
+    crate::device_names::key_named(known, given, name).map(|k| filament_overlay::addr_from_pubkey(&k).to_string())
 }
 
 /// The names this device's own non-key names take: every device it knows by
@@ -730,5 +752,22 @@ mod key_member_label_tests {
                 "{field} must never be a key name: {text}"
             );
         }
+    }
+
+    /// A member the owner enrolled and this device never paired with is listed
+    /// WITH its overlay address, the one every other row carries and every
+    /// consumer (reach by address, the oracle, the apps) reads: a roster-only
+    /// row printed `address ""` while the same device's L3 peer was live.
+    #[test]
+    fn a_listed_member_always_has_the_address_its_key_derives() {
+        use crate::device_names::Known;
+        let key = [7u8; 32];
+        let known = vec![Known { name: "b".into(), key: Some(key), addr: None, is_self: false }];
+        let given = std::collections::HashMap::new();
+        assert_eq!(
+            address_of_row("b", &known, &given),
+            Some(filament_overlay::addr_from_pubkey(&key).to_string())
+        );
+        assert_eq!(address_of_row("nobody", &known, &given), None);
     }
 }
