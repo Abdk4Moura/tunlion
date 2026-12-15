@@ -301,7 +301,6 @@ fn key_member_rows(
     labels: &std::collections::HashMap<DeviceKey, String>,
 ) -> Vec<Value> {
     let here = crate::warm_device_names(warm);
-    let silent = silent_names(warm);
     let members: Vec<_> = crate::device_names::key_members_here()
         .into_iter()
         .filter(|m| {
@@ -313,7 +312,7 @@ fn key_member_rows(
         .iter()
         .map(|m| {
             let device = DeviceRef::resolve(&m.device, labels);
-            let online = key_member_online(&device.key_name, warm.is_some(), &here, &silent);
+            let online = crate::device_view::presence(warm.map(|_| &here), &device.key_name);
             let mut row = key_member_row(
                 m,
                 &device.key_name,
@@ -446,23 +445,6 @@ pub(crate) fn key_members_text(rows: &[Value], w: usize) -> String {
     out.join("\n")
 }
 
-/// Online for a key member: its daemon link answered (true); the daemon
-/// answered and holds no answering link to it (false); no daemon (null). Pure.
-pub(crate) fn key_member_online(
-    name: &str,
-    daemon_answered: bool,
-    here: &std::collections::HashSet<String>,
-    silent: &std::collections::HashSet<String>,
-) -> Option<bool> {
-    if here.contains(name) {
-        Some(true)
-    } else if daemon_answered || silent.contains(name) {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 /// One `devices --json` row for a member through a join key. What it may do
 /// is the engine's call per request, so no caps are claimed here. Pure.
 pub(crate) fn key_member_row(
@@ -553,10 +535,11 @@ mod split_by_ping_tests {
         assert_eq!(r["caps"], json!([]));
         assert_eq!(r["status"], json!("online"));
         let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<_>>();
-        assert_eq!(key_member_online("k", true, &set(&["k"]), &set(&[])), Some(true));
-        assert_eq!(key_member_online("k", true, &set(&[]), &set(&[])), Some(false));
-        assert_eq!(key_member_online("k", true, &set(&[]), &set(&["k"])), Some(false));
-        assert_eq!(key_member_online("k", false, &set(&[]), &set(&[])), None);
+        // One online rule for every row (`device_view::presence`).
+        let (up, none) = (set(&["k"]), set(&[]));
+        assert_eq!(crate::device_view::presence(Some(&up), "k"), Some(true));
+        assert_eq!(crate::device_view::presence(Some(&none), "k"), Some(false));
+        assert_eq!(crate::device_view::presence(None, "k"), None);
     }
 
     /// Temporary key members are counted per group, not listed one by one:
@@ -629,8 +612,7 @@ mod split_by_ping_tests {
         let now = 1_800_000_000;
         let v = split_by_ping(warm(&["mac"]), &[("mac".into(), Err("warm link did not answer".into()))]);
         let here = crate::warm_device_names(Some(&v));
-        let silent = silent_names(Some(&v));
-        assert_eq!(crate::device_view::presence(Some(&here), &silent, "mac", now - 1, now), Some(false));
+        assert_eq!(crate::device_view::presence(Some(&here), "mac"), Some(false));
     }
 
     #[test]
