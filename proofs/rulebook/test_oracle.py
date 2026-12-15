@@ -13,9 +13,9 @@ class Settled(unittest.TestCase):
             s = m.apply(s, name, args)
         want = m.expect(s)
         l3 = dict(want["l3"])
-        stale = {"a": {"c": "c-r1"}, "b": {"c": "c"}}
+        stale = {"a": {"c": "dev-c-r1"}, "b": {"c": "dev-c"}}
         self.assertFalse(oracle.settled(want, l3, stale), "b still lists c by its old name")
-        fresh = {"a": {"c": "c-r1"}, "b": {"c": "c-r1"}}
+        fresh = {"a": {"c": "dev-c-r1"}, "b": {"c": "dev-c-r1"}}
         self.assertTrue(oracle.settled(want, l3, fresh))
 
 

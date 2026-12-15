@@ -23,7 +23,7 @@ DISCOVERY = Path(__file__).with_name("DISCOVERY.md")
 MODEL = Path(__file__).with_name("model.py")
 
 # Model functions that are plumbing, not decisions.
-PLUMBING = {"_need", "_joinable"}
+PLUMBING = {"_need", "_joinable", "host_name"}
 
 SURFACES = {
     "cli": ["cli/src"],
