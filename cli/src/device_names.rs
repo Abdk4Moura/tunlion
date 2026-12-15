@@ -483,7 +483,7 @@ pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
             return Resolution::Unique(me.addr.clone().unwrap_or_else(|| me.name.clone()));
         }
     }
-    let addr_of = |n: &str| known.iter().find(|k| k.name == n).and_then(|k| k.addr.clone()).unwrap_or_else(|| n.to_string());
+    let addr_of = |n: &str| known.iter().find(|k| k.name == n).map(|k| designator(k, known)).unwrap_or_else(|| n.to_string());
     match resolve(input, &names) {
         Resolution::NoMatch => {}
         Resolution::Exact(n) | Resolution::Unique(n) if names_two_keys(&n, known) => {
@@ -502,9 +502,21 @@ pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
     }
     match hits.len() {
         0 => Resolution::NoMatch,
-        1 => Resolution::Unique(hits[0].addr.clone().unwrap_or_else(|| hits[0].name.clone())),
+        1 => Resolution::Unique(designator(hits[0], known)),
         _ => Resolution::Ambiguous(hits.iter().map(|h| h.name.clone()).collect()),
     }
+}
+
+/// What a request names a device by: the name its pairing record holds, which
+/// is how requests are filed, unless another known device goes by that same
+/// word (a reset device and its replacement both paired as `b`): then the
+/// device's own name, so what is resolved is never a different device. Pure.
+fn designator(k: &Known, known: &[Known]) -> String {
+    let filed = k.addr.clone().unwrap_or_else(|| k.name.clone());
+    let shared = known
+        .iter()
+        .any(|o| o.key != k.key && (o.name == filed || o.addr.as_deref() == Some(filed.as_str())));
+    if shared { k.name.clone() } else { filed }
 }
 
 /// Do two known devices with different keys go by `name`? (Two key members

@@ -5940,6 +5940,29 @@ fn a_signed_name_wins_over_the_pairing_record_name() {
     assert_eq!(resolve_known("pop-os", &known), Resolution::Exact("mac".into()));
 }
 
+/// A reset device and its replacement both paired under the name `b`: the
+/// replacement's key, typed by anyone, resolves to the replacement, never to
+/// the old device that the owner's signed name `b` still belongs to.
+#[test]
+fn a_key_resolves_to_a_designator_that_names_that_device_only() {
+    use crate::device_names::{key_named, resolve_known, with_given_names, Known, Resolution};
+    let (old, new) = ([0x11; 32], [0x22; 32]);
+    let given: std::collections::HashMap<[u8; 32], String> =
+        [(old, "b".to_string()), (new, "b-2222".to_string())].into();
+    let known = with_given_names(
+        vec![
+            Known { name: "b".into(), key: Some(old), addr: None, is_self: false },
+            Known { name: "b".into(), key: Some(new), addr: None, is_self: false },
+        ],
+        &given,
+    );
+    let typed = hex::encode(new);
+    let (Resolution::Unique(d) | Resolution::Exact(d)) = resolve_known(&typed, &known) else { panic!("no unique answer") };
+    assert_eq!(key_named(&known, &given, &d), Some(new), "{d} must name the new device");
+    let (Resolution::Unique(d) | Resolution::Exact(d)) = resolve_known("b-2222", &known) else { panic!("no answer") };
+    assert_eq!(key_named(&known, &given, &d), Some(new), "{d} must name the new device");
+}
+
 /// One verb per job. These verbs were folded into another and must not parse.
 #[test]
 fn every_deleted_verb_is_a_usage_error() {
