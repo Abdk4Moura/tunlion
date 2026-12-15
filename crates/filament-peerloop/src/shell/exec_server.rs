@@ -937,22 +937,23 @@ pub async fn handle_exec_open(
                 host.delegated_access_for(p)
                     .is_some_and(|a| a.expired(filament_id::now_secs()))
             };
-            if park_on_deny(
-                &known,
-                &revoked,
-                &delegated,
-                host.gate_settle_ms(),
-                parked,
-                conn,
-                pid,
-                ParkKind::Exec,
-                &d.transport,
-                d.sid,
-                v,
-                &reason,
-                d.engine,
-            )
-            .await
+            if d.refusal.code != crate::refusal::Code::StaleCert
+                && park_on_deny(
+                    &known,
+                    &revoked,
+                    &delegated,
+                    host.gate_settle_ms(),
+                    parked,
+                    conn,
+                    pid,
+                    ParkKind::Exec,
+                    &d.transport,
+                    d.sid,
+                    v,
+                    &reason,
+                    d.engine,
+                )
+                .await
             {
                 return false;
             }
@@ -2393,7 +2394,7 @@ process.stdout.write('ok\n');
         let host: Arc<dyn crate::host::HostServices> = Arc::new(ExecTestHost { dir: dir.clone(), mac_pub });
         let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some(dev_pub), Some(dovm_pub));
         link.transport = Some(t.clone());
-        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host, link).await;
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host.clone(), link).await;
         let pid = crate::shell_gate::link_fixture::PID.to_string();
         let sid = crate::l2::L2_SID_BASE | 1;
         let open = json!({
@@ -2405,7 +2406,7 @@ process.stdout.write('ok\n');
         let mut muxes = HashMap::new();
         let mut parked = Vec::new();
         let proc_exec: Arc<dyn ExecProcess> = Arc::new(NoExec);
-        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, proc_exec).await;
+        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, proc_exec.clone()).await;
         assert!(!opened);
         assert!(parked.is_empty(), "proven peer must not park silently");
         let controls = t.controls();
@@ -2421,7 +2422,7 @@ process.stdout.write('ok\n');
         let t = Arc::new(TestTransport::new());
         let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some([0x11; 32]), Some([0x22; 32]));
         link.transport = Some(t.clone());
-        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host, link).await;
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host.clone(), link).await;
         let pid = crate::shell_gate::link_fixture::PID.to_string();
         let sid = crate::l2::L2_SID_BASE | 3;
         let bad_open = json!({ "type": "exec-open", "sid": sid });
@@ -2503,7 +2504,7 @@ process.stdout.write('ok\n');
         let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some(dev_pub), Some(dovm_pub));
         link.identity_user_pub = Some(old_owner_pub);
         link.transport = Some(t.clone());
-        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host, link).await;
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host.clone(), link).await;
         let pid = crate::shell_gate::link_fixture::PID.to_string();
         let sid = crate::l2::L2_SID_BASE;
         let open = json!({
@@ -2515,7 +2516,7 @@ process.stdout.write('ok\n');
         let mut muxes = HashMap::new();
         let mut parked = Vec::new();
         let proc_exec: Arc<dyn ExecProcess> = Arc::new(NoExec);
-        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, proc_exec).await;
+        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, proc_exec.clone()).await;
         assert!(!opened);
         assert!(parked.is_empty(), "legacy-cert peer must not park silently");
         let controls = t.controls();
@@ -2525,6 +2526,25 @@ process.stdout.write('ok\n');
         assert!(
             err.contains("certificate not signed by the current owner authority: re-enrol this device"),
             "expected legacy-cert re-enrol refusal, got {err:?}"
+        );
+        // Also verify unproven (`Inferred`) legacy-cert link bypasses `park_on_deny`
+        // and sends `l2-close` immediately without parking.
+        let t2 = Arc::new(TestTransport::new());
+        let mut link2 = crate::shell_gate::link_fixture::link(host.clone(), Some(dev_pub), Some(dovm_pub));
+        link2.identity_user_pub = Some(old_owner_pub);
+        link2.identity_binding = filament_cap::capability::BindingStrength::Inferred;
+        link2.transport = Some(t2.clone());
+        let (mut conn2, _far2) = crate::shell_gate::link_fixture::conn_with(host, link2).await;
+        let mut parked2 = Vec::new();
+        let opened2 = handle_exec_open(&mut conn2, &pid, &open, &None, &mut muxes, true, &mut parked2, proc_exec).await;
+        assert!(!opened2);
+        assert!(parked2.is_empty(), "unproven legacy-cert peer must bypass park_on_deny");
+        let controls2 = t2.controls();
+        let close2 = controls2.iter().find(|v| v["type"] == "l2-close" && v["sid"] == sid)
+            .unwrap_or_else(|| panic!("expected immediate l2-close refusal, got {controls2:?}"));
+        assert!(
+            close2["err"].as_str().unwrap_or("").contains("certificate not signed by the current owner authority: re-enrol this device"),
+            "expected legacy-cert re-enrol refusal, got {close2:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
