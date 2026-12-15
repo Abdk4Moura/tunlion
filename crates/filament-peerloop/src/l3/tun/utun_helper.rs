@@ -605,7 +605,24 @@ impl HelperClient {
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
     }
 
+    pub async fn open(&self, cidr: &str, mtu: u32) -> anyhow::Result<(std::os::fd::OwnedFd, String)> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(HelperOp::Open {
+                cidr: cidr.to_string(),
+                mtu,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("utun-helper-client worker exited"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
+    }
+
     pub fn request_blocking(&self, req: impl Into<String>) -> anyhow::Result<()> {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "HelperClient::request_blocking must not be called from a Tokio runtime; use request().await"
+        );
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(HelperOp::Request {
@@ -618,6 +635,10 @@ impl HelperClient {
     }
 
     pub fn open_blocking(&self, cidr: &str, mtu: u32) -> anyhow::Result<(std::os::fd::OwnedFd, String)> {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "HelperClient::open_blocking must not be called from a Tokio runtime; use open().await"
+        );
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(HelperOp::Open {
@@ -632,7 +653,7 @@ impl HelperClient {
 }
 
 #[cfg(target_os = "macos")]
-pub use shell::{apply_dns, client, client_open, client_request, serve};
+pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, serve};
 
 #[cfg(target_os = "macos")]
 mod shell {
@@ -929,7 +950,7 @@ mod shell {
     /// `UnixStream` session and serves all `open` / `addr` / `route` / `dns`
     /// requests sequentially, returning via `oneshot`.
     pub fn client() -> &'static super::HelperClient {
-        static CLIENT: OnceLock<super::HelperClient> = OnceLock::new();
+        static CLIENT: std::sync::OnceLock<super::HelperClient> = std::sync::OnceLock::new();
         CLIENT.get_or_init(|| {
             let mut session: Option<UnixStream> = None;
             super::HelperClient::spawn_with(move |op| match op {
@@ -984,9 +1005,19 @@ mod shell {
         client().open_blocking(cidr, mtu)
     }
 
+    /// Async counterpart of [`client_open`] for callers inside a Tokio runtime.
+    pub async fn client_open_async(cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+        client().open(cidr, mtu).await
+    }
+
     /// Send one `addr`/`route` request over the open session.
     pub fn client_request(req: &str) -> Result<()> {
         client().request_blocking(req)
+    }
+
+    /// Async counterpart of [`client_request`] for callers inside a Tokio runtime.
+    pub async fn client_request_async(req: &str) -> Result<()> {
+        client().request(req).await
     }
 
     /// Read the `open` reply: its line and, with `ok`, the descriptor.

@@ -123,6 +123,27 @@ impl KernelTun {
         } else {
             utun_helper::client_open(cidr, mtu)?
         };
+        Self::finish_open(owned, name)
+    }
+
+    /// Async counterpart of [`KernelTun::open`] for callers inside a Tokio runtime.
+    pub async fn open_async(_requested: &str, cidr: &str, mtu: u32) -> Result<KernelTun> {
+        let (owned, name) = if is_root() {
+            let cidr = cidr.to_string();
+            tokio::task::spawn_blocking(move || {
+                let (owned, name) = create_utun()?;
+                configure(&name, &cidr, mtu)?;
+                Ok::<_, anyhow::Error>((owned, name))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("utun open task failed: {e}"))??
+        } else {
+            utun_helper::client_open_async(cidr, mtu).await?
+        };
+        Self::finish_open(owned, name)
+    }
+
+    fn finish_open(owned: OwnedFd, name: String) -> Result<KernelTun> {
         // Non-blocking so AsyncFd drives readiness instead of blocking reads.
         unsafe {
             let flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL, 0);

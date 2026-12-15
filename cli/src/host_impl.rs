@@ -217,13 +217,19 @@ impl HostServices for CliHost {
             .map_err(|e| e.to_string())
     }
     #[cfg(l3)]
-    fn l3_start(
-        &self,
-        cidr: &str,
+    fn l3_start<'a>(
+        &'a self,
+        cidr: &'a str,
         mtu: u32,
         identity: Option<filament_overlay::Identity>,
         mode: filament_peerloop::mesh::L3Mode,
-    ) -> Result<std::sync::Arc<dyn MeshTunnel>, String> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<std::sync::Arc<dyn MeshTunnel>, String>>
+                + Send
+                + 'a,
+        >,
+    > {
         // Host facts travel in, rather than the library reading CLI settings:
         // the prefixes to advertise, the signaling addresses to carve out of an
         // exit route, the terminal sink, and the PERSISTED announce sequence.
@@ -238,9 +244,12 @@ impl HostServices for CliHost {
             access: Arc::new(crate::l3::access_inputs),
             names_cache: Some(crate::settings::config_dir().join("names-checked.json")),
         };
-        let mesh = filament_peerloop::l3::L3::start_with(cidr, mtu, identity, mode, opts)
-            .map_err(|e| e.to_string())?;
-        Ok(mesh)
+        Box::pin(async move {
+            filament_peerloop::l3::L3::start_with(cidr, mtu, identity, mode, opts)
+                .await
+                .map(|m| m as std::sync::Arc<dyn MeshTunnel>)
+                .map_err(|e| e.to_string())
+        })
     }
     #[cfg(l3)]
     fn l3_state_report(&self, status_json: &str) {
