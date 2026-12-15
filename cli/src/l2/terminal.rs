@@ -1072,7 +1072,9 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
     // link to `peer`, open the PTY over it - no signaling, no establishment, ~0.2s
     // instead of seconds. A miss / no daemon / no warm link falls through to the
     // cold resumable path below. Skipped under --relay (the user forced relay; a
-    // warm link may be direct) and for non-tty stdio (scripted). Resumability
+    // warm link may be direct) and for non-tty stdio (scripted), except for a device
+    // that has no pairing at all: it has no cold path, so the warm link is its only one.
+    // Resumability
     // lives on the cold path, where flaky peers (no warm link) need it anyway.
     // Loop state up front so the warm path can hand off INTO the resumable loop
     // instead of returning (the old behavior, which re-logged-in on a warm drop).
@@ -1105,7 +1107,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
     let mut received: u64 = 0;
 
     #[cfg(unix)]
-    if !relay && (interactive || !one_shot.is_empty()) {
+    if !relay && (interactive || !one_shot.is_empty() || crate::device_names::is_key_member_only(peer)) {
         match try_warm_pty(
             peer,
             &session_id,
@@ -1299,16 +1301,9 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                         return Err(crate::exit_codes::exit_with(1));
                     }
                     crate::ui::debug(&format!("tunlion shell: connect failed: {e:#}"));
-                    let connect_secs: u64 = std::env::var("TUNLION_CONNECT_SECS")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .filter(|n| *n > 0)
-                        .unwrap_or(45);
                     crate::ui::problem(
                         &format!("tunlion shell: can't reach '{peer}'"),
-                        &format!(
-                            "couldn't establish a link to '{peer}' in {connect_secs}s - it may be offline or unreachable from here."
-                        ),
+                        &connect_failure_reason(peer, &e),
                         &[
                             format!(
                                 "check it's reachable: {}",
@@ -1356,6 +1351,34 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
 /// lport+1 with a saturating increment so the suggestion is always a valid
 /// u16 (the helper is pure so the unit test below can pin the message shape
 /// without touching the network).
+
+/// Why a first cold connect failed, in the failure's own words. The shell used
+/// to say "couldn't establish a link in 45s" for EVERY failure, including one
+/// that failed at once because the device is known only by its key (so a person
+/// debugged a link that was healthy). An error that already classifies itself
+/// (an unknown device, an unreachable member) is its own sentence; any other is
+/// said with its real cause. Pure.
+fn connect_failure_reason(peer: &str, e: &anyhow::Error) -> String {
+    if let Some(c) = e.chain().find_map(|c| c.downcast_ref::<crate::exit_codes::Classified>()) {
+        return c.msg.clone();
+    }
+    format!("couldn't establish a link to '{peer}': {e:#}")
+}
+
+#[cfg(test)]
+mod connect_failure_tests {
+    use super::connect_failure_reason;
+
+    #[test]
+    fn a_failure_is_said_with_its_cause_not_an_invented_timeout() {
+        let instant = anyhow::anyhow!("no known device named 'x', run `tunlion add` first");
+        let said = connect_failure_reason("x", &instant);
+        assert!(said.contains("no known device named 'x'"), "{said}");
+        assert!(!said.contains("45s"), "an instant failure is not a 45 s timeout: {said}");
+        let classified = crate::exit_codes::err(crate::exit_codes::ExitKind::Unreachable, "'x' is reached over the daemon link, which is down");
+        assert_eq!(connect_failure_reason("x", &classified), "'x' is reached over the daemon link, which is down");
+    }
+}
 
 #[cfg(test)]
 mod reconnect_window_tests {

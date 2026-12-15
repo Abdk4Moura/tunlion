@@ -345,7 +345,7 @@ pub(crate) fn is_key_member_only(name: &str) -> bool {
     if crate::devices_load().iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
         return false;
     }
-    key_members_here().iter().any(|m| filament_peerloop::device_ref::DeviceRef::for_key(&m.device, None).key_name == name)
+    member_keys_here().iter().any(|k| filament_peerloop::device_ref::DeviceRef::for_key(k, None).key_name == name)
 }
 
 /// Normalize a name the person is GIVING a device. Says the final name when it
