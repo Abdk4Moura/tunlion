@@ -63,6 +63,21 @@ pub const GOSSIP_HASHES_TYPE: &str = "obj-gossip-hashes";
 pub const GOSSIP_WANT_TYPE: &str = "obj-gossip-want";
 pub const GOSSIP_OBJS_TYPE: &str = "obj-gossip-objs";
 
+/// One debug line for a gossip message sent (`dir` "send") or received
+/// ("recv") on link `pid`, with the wall-clock millisecond: what a slow
+/// propagation needs to explain itself (who said what to whom, and when).
+/// `None` for any other control message. Pure but for the clock.
+pub fn gossip_trace_line(dir: &str, pid: &str, v: &Value) -> Option<String> {
+    let kind = v["type"].as_str()?.strip_prefix("obj-gossip-")?;
+    let n = match kind {
+        "objs" => v["objects"].as_array().map(|a| a.len()).unwrap_or(0),
+        "want" | "hashes" => v["hashes"].as_array().map(|a| a.len()).unwrap_or(0),
+        _ => 0,
+    };
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    Some(format!("gossip trace {dir} {kind} n={n} link={pid} ms={ms}"))
+}
+
 pub const MAX_GOSSIP_OBJECTS_PER_MSG: usize = 64;
 pub const MAX_GOSSIP_HASHES_PER_MSG: usize = 256;
 pub const HISTORY_RETENTION_SECS: u64 = 90 * 24 * 3600;

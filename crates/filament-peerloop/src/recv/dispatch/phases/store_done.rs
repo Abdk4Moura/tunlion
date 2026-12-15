@@ -1406,6 +1406,9 @@ async fn send_authkey_reply(
 
 fn spawn_send_controls(conn: &Conn, messages: Vec<(String, Value)>) {
     for (pid, msg) in messages {
+        if let Some(line) = crate::access_store::gossip_trace_line("send", &pid, &msg) {
+            conn.log.debug(&line);
+        }
         if let Some(t) = conn.transport_of(&pid) {
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(5), t.send_control(&msg)).await;

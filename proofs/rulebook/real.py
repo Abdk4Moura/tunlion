@@ -24,6 +24,7 @@ import urllib.request
 from . import model as m
 from . import oracle
 
+SLOW_SETTLE = float(os.environ.get("RULEBOOK_SLOW_SETTLE", "2"))   # seconds after which a settle explains itself
 BOUND = int(os.environ.get("RULEBOOK_BOUND", "75"))   # seconds an observation may take to settle
 CMD_TIMEOUT = 60
 HUMAN_SECS = 3.0                                      # the time a person takes to read out and type a code
@@ -70,13 +71,19 @@ class LocalMesh:
         e.pop("TUNLION_REMOTE_SESSION", None)
         return e
 
+    def daemon_env(self, d):
+        """The daemon logs at debug, so a slow settle can explain itself."""
+        e = self.env(d)
+        e["TUNLION_LOG"] = "debug"
+        return e
+
     def prefix(self, d):
         return []
 
-    def run(self, d, args, stdin=None, timeout=CMD_TIMEOUT):
+    def run(self, d, args, stdin=None, timeout=CMD_TIMEOUT, daemon=False):
         try:
-            r = subprocess.run(self.prefix(d) + [self.bin, *args], env=self.env(d), input=stdin, text=True,
-                               capture_output=True, timeout=timeout)
+            r = subprocess.run(self.prefix(d) + [self.bin, *args], env=self.daemon_env(d) if daemon else self.env(d),
+                               input=stdin, text=True, capture_output=True, timeout=timeout)
             return r.returncode, r.stdout + r.stderr
         except subprocess.TimeoutExpired as e:
             return 124, (e.stdout or "") + (e.stderr or "") if isinstance(e.stdout, str) else "timeout"
@@ -166,7 +173,7 @@ class LocalMesh:
 
     def _up(self, d):
         flags = os.environ.get("RULEBOOK_UP_FLAGS", "").split()
-        rc, out = self.run(d, [*flags, "up", "--detach", "--userspace", "--dir", d.inbox], timeout=60)
+        rc, out = self.run(d, [*flags, "up", "--detach", "--userspace", "--dir", d.inbox], timeout=60, daemon=True)
         if d.web_proc is None:
             import socket
             with socket.socket() as probe:
@@ -192,7 +199,7 @@ class LocalMesh:
     def do_setup(self, st, d):
         d = self.devs[d]
         rc, out = self.run(d, ["setup", "--posture", "files", "--primary-device", "--name", m.host_name(d.label),
-                                "--phrase-out", self.root + f"/{d.label}-phrase.txt", "--yes"])
+                                "--phrase-out", self.root + f"/{d.label}-phrase.txt", "--yes"], daemon=True)
         assert rc == 0, out
         d.phrase = open(self.root + f"/{d.label}-phrase.txt").read()
         self._up(d)
@@ -283,7 +290,7 @@ class LocalMesh:
         owner, j = self.owner_of(st), self.devs[label]
         rc, out = self.run(owner, ["join-key", "create", *extra, "--phrase-file", "-", "--json"], stdin=self._phrase(st))
         tok = json.loads(out[out.index("{"):])["token"]
-        env = self.env(j)
+        env = self.daemon_env(j)
         env["TUNLION_JOIN_KEY"] = tok
         r = subprocess.run(self.prefix(j) + [self.bin, "up", "--detach", "--userspace", "--dir", j.inbox], env=env,
                            text=True, capture_output=True, timeout=120)
@@ -504,10 +511,27 @@ class LocalMesh:
             obs["settled_after"] = round(time.time() - (deadline - BOUND), 1)
             if time.time() > deadline or oracle.settled(want, l3, names):
                 break
+        if obs.get("settled_after", 0) > SLOW_SETTLE:
+            self._explain_slow(obs)
         if os.environ.get("RULEBOOK_TIMING"):
             import sys; print("settled_after", obs.get("settled_after"), file=sys.stderr, flush=True)
         obs.update({k: v for k, v in self.last.items()})
         return obs
+
+    def _explain_slow(self, obs):
+        """A settle slower than the push bound says why: every daemon's gossip
+        trace (who sent which message on which link, who received it, when),
+        in the journey's output."""
+        import sys
+        print(f"SLOW SETTLE {obs.get('settled_after')}s: gossip trace per daemon", file=sys.stderr)
+        for label, d in sorted(self.devs.items()):
+            try:
+                lines = [l.strip() for l in open(os.path.join(d.dir, "daemon.log")) if "gossip trace" in l]
+            except OSError:
+                continue
+            for l in lines[-40:]:
+                print(f"  {label}: {l}", file=sys.stderr)
+        sys.stderr.flush()
 
     def _expose_to_peers(self, up):
         """Each device offers its port to the devices it lists now (`--peer all`
