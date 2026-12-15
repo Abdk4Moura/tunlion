@@ -134,6 +134,12 @@ fn passwd_user_context(name: Option<&str>) -> Option<ExecUserContext> {
     })
 }
 
+/// The uid of a local account by name, or None when there is none.
+#[cfg(unix)]
+pub(crate) fn uid_of_account(name: &str) -> Option<u32> {
+    passwd_user_context(Some(name)).and_then(|c| c.uid)
+}
+
 /// The daemon's live login environment, used only to refine the passwd facts
 /// for the daemon's own account (a test or container may set HOME to a
 /// different absolute directory). Dropped accounts never consult this.

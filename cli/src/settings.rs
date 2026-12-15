@@ -256,6 +256,18 @@ pub fn registry() -> &'static [Setting] {
             help: "Drop the ssh/web-shell PTY to this non-root account (runuser)",
         },
         Setting {
+            key: "reader",
+            aliases: &[],
+            store: "reader",
+            kind: Kind::Str,
+            default: "",
+            scope: ScopeKind::GlobalOnly,
+            env: None,
+            // Read at every connection to the control socket: live.
+            daemon: false,
+            help: "A local account allowed to READ this device's state from the running service (devices, addr, status) and nothing else; it can change nothing. Empty = only the account that runs tunlion.",
+        },
+        Setting {
             key: "tun-addr",
             aliases: &["overlay"],
             store: "tun-addr",
@@ -956,6 +968,7 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
         require_peer_known(p)?;
     }
     let new = canonicalize(s, value)?;
+    reader_must_be_an_account(s.key, &new)?;
     if let Some(no) = lockdown_off_refusal(s.key, new == "off", in_remote_session()) {
         bail!("{no}");
     }
@@ -978,6 +991,7 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
         }
         None => global_put(s.store, &stored)?,
     }
+    reader_reaches_the_socket(s.key, !new.is_empty());
     Ok(Change { key: s.key, old, new, scope: scope_str, daemon: s.daemon })
 }
 
@@ -1008,7 +1022,34 @@ pub fn unset(key: &str, peer: Option<&str>) -> Result<Change> {
         }
     }
     let after = resolve(s, peer).0;
+    reader_reaches_the_socket(s.key, !after.is_empty());
     Ok(Change { key: s.key, old: before, new: after, scope: scope_str, daemon: s.daemon })
+}
+
+/// The `reader` names a local account, so the daemon can resolve it to a uid
+/// from the connection's credentials. A name no account has would grant
+/// nothing and look like it did.
+fn reader_must_be_an_account(key: &str, value: &str) -> Result<()> {
+    #[cfg(unix)]
+    if key == "reader" && !value.is_empty() && crate::platform::uid_of_account(value).is_none() {
+        bail!("no account named '{value}' on this machine; the reader is a local user name");
+    }
+    let _ = (key, value);
+    Ok(())
+}
+
+/// Setting or clearing the `reader` takes effect now: the socket's modes let
+/// the reader reach it (or stop it); who may do what is decided per
+/// connection from the kernel's credentials, so nothing restarts.
+fn reader_reaches_the_socket(key: &str, set: bool) {
+    #[cfg(unix)]
+    if key == "reader" {
+        let path = crate::ctl::control_sock_path();
+        if path.exists() {
+            crate::ctl::apply_socket_modes(&path, set);
+        }
+    }
+    let _ = (key, set);
 }
 
 fn lookup(key: &str) -> Result<&'static Setting> {
