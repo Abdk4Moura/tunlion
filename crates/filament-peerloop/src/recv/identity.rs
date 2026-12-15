@@ -808,6 +808,53 @@ pub fn proves_another_device(conn: &Conn, pid: &str, cert: &DeviceCert) -> Optio
     }
 }
 
+/// The links a device's new daemon incarnation replaces. A device runs one
+/// daemon, so when a daemon link proves device key `key` on sid `proven`, any
+/// other daemon link holding that key belongs to an earlier incarnation of it
+/// (a restart, a new signaling socket): it cannot carry bytes again, yet its
+/// transport reads as alive until its heartbeat times out, and the device
+/// shows as down for that long. A command process is not a daemon and is left
+/// alone. Pure over `(sid, device key, is daemon)`.
+pub fn superseded_daemon_links(
+    links: &[(String, Option<[u8; 32]>, bool)],
+    proven: &str,
+    key: &[u8; 32],
+) -> Vec<String> {
+    let proven_is_daemon = links.iter().any(|(sid, _, daemon)| sid == proven && *daemon);
+    if !proven_is_daemon {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = links
+        .iter()
+        .filter(|(sid, k, daemon)| sid != proven && *daemon && k.as_ref() == Some(key))
+        .map(|(sid, _, _)| sid.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+mod superseded_daemon_links_tests {
+    use super::superseded_daemon_links;
+
+    #[test]
+    fn a_daemon_proving_a_key_replaces_the_earlier_daemon_links_of_that_key_only() {
+        let k = [7u8; 32];
+        let other = [8u8; 32];
+        let links = vec![
+            ("new".to_string(), Some(k), true),
+            ("old-daemon".to_string(), Some(k), true),
+            ("old-command".to_string(), Some(k), false),
+            ("another-device".to_string(), Some(other), true),
+            ("unproven".to_string(), None, true),
+        ];
+        assert_eq!(superseded_daemon_links(&links, "new", &k), ["old-daemon"]);
+        // A command process proving the key replaces nothing.
+        let cmd = vec![("cmd".to_string(), Some(k), false), ("old".to_string(), Some(k), true)];
+        assert!(superseded_daemon_links(&cmd, "cmd", &k).is_empty());
+    }
+}
+
 /// Link `pid` was admitted as a sibling on a different device key than the
 /// one `cert` names: one link cannot be two devices.
 pub fn admitted_as_another_device(conn: &Conn, pid: &str, cert: &DeviceCert) -> bool {

@@ -350,6 +350,17 @@ impl RecvLoop<'_> {
                         if let Some(l) = conn.link_mut(&pid) {
                             l.identity_proven_fps = fps;
                         }
+                        let held: Vec<(String, Option<[u8; 32]>, bool)> = conn
+                            .links
+                            .iter()
+                            .map(|(sid, l)| (sid.clone(), l.identity_device_pub, l.peer_daemon))
+                            .collect();
+                        for old in crate::recv::identity::superseded_daemon_links(&held, &pid, &cert.device_pub) {
+                            log.debug(&format!(
+                                "  {pid} proved the device {old} was: retiring the earlier daemon link"
+                            ));
+                            conn.retire_link(&old, crate::conn::DropReason::ReplacementProven);
+                        }
                         identity_nonces.remove(&pid);
                         if access_cache.is_peer_cut(&cert.device_pub) {
                             // Nothing is released for a cut device's link, not
