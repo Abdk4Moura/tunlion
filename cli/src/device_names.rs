@@ -529,6 +529,30 @@ fn names_two_keys(name: &str, known: &[Known]) -> bool {
     }
 }
 
+/// An `expose --peer` value, resolved ONCE to the device key it names and
+/// carried as that key from here on: a grant is written for the key and never
+/// looks a name up again. Keywords (`mine`, `all`, `name:<kw>`) stay as they
+/// are; a value that names nothing is left for `expose` to refuse in its own
+/// words; an ambiguous one is refused here. Pure.
+pub(crate) fn peer_as_key(
+    input: &str,
+    known: &[Known],
+    given: &std::collections::HashMap<[u8; 32], String>,
+) -> Result<String> {
+    use crate::expose::{is_keyword, PEER_ALL, PEER_MINE};
+    let v = input.trim();
+    if is_keyword(v, PEER_ALL) || is_keyword(v, PEER_MINE) || v.starts_with(crate::expose::NAME_PREFIX) {
+        return Ok(input.to_string());
+    }
+    if filament_peerloop::access_store::parse_device_id(v).is_some() {
+        return Ok(v.to_string());
+    }
+    if let Resolution::Ambiguous(hits) = resolve_known(v, known) {
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::UnknownDevice, ambiguous_msg(v, &hits)));
+    }
+    Ok(key_named(known, given, v).map(hex::encode).unwrap_or_else(|| input.to_string()))
+}
+
 /// Resolve one device argument against `known`: the canonical name for an
 /// exact or unique match, the input unchanged when nothing matches (so each
 /// verb keeps its own unknown-device answer), and exit 3 when it is ambiguous.
@@ -650,7 +674,8 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
         }
         Cmd::Addr { device, v4 } => Cmd::Addr { device: opt(device, &mut known)?, v4 },
         Cmd::Expose { port, to, peer, list, off } => {
-            let peer = peer.into_iter().map(|p| resolve_arg_in(&p, &known())).collect::<Result<Vec<_>>>()?;
+            let (known, given) = (known(), given_names_here());
+            let peer = peer.into_iter().map(|p| peer_as_key(&p, &known, &given)).collect::<Result<Vec<_>>>()?;
             Cmd::Expose { port, to, peer, list, off }
         }
         Cmd::Devices { action, json } => {
