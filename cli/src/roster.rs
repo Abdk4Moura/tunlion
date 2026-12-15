@@ -63,3 +63,44 @@ pub fn roster_device_names() -> Vec<String> {
 pub fn roster_staleness(now: u64) -> RosterStaleness {
     filament_peerloop::recv::roster::roster_staleness(&store(), now)
 }
+
+/// The heading of the MESH section of `devices`. An owner device (one that
+/// holds an owner key) is the source of the roster, never a reader of it: it
+/// says "your other devices" and never tells itself to reconnect to the owner.
+/// A device that only reads the owner's roster shows its epoch and when it was
+/// received, never "current", and says so once it has expired. Pure.
+pub(crate) fn mesh_heading(owner_here: bool, staleness: RosterStaleness, now: u64) -> Option<String> {
+    let ago = |received_at: u64| {
+        let s = now.saturating_sub(received_at);
+        if s < 60 { "just now".to_string() } else if s < 3600 { format!("{}m ago", s / 60) } else { format!("{}h ago", s / 3600) }
+    };
+    match (owner_here, staleness) {
+        (_, RosterStaleness::None) => None,
+        (true, _) => Some("MESH  /  your other devices".to_string()),
+        (false, RosterStaleness::Fresh { epoch, received_at }) => {
+            Some(format!("MESH  /  your owner's other devices (epoch {epoch}, received {})", ago(received_at)))
+        }
+        (false, RosterStaleness::Expired) => {
+            Some("MESH  /  your owner's other devices (roster expired; reconnect to the owner to refresh)".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod mesh_heading_tests {
+    use super::*;
+
+    #[test]
+    fn an_owner_device_never_tells_itself_to_reconnect_to_the_owner() {
+        for s in [RosterStaleness::Expired, RosterStaleness::Fresh { epoch: 3, received_at: 10 }] {
+            let h = mesh_heading(true, s, 1000).unwrap();
+            assert!(!h.contains("reconnect") && !h.contains("expired") && !h.contains("owner's"), "{h}");
+        }
+        assert_eq!(mesh_heading(true, RosterStaleness::None, 1000), None);
+        // A device that only reads the roster still says so.
+        let h = mesh_heading(false, RosterStaleness::Expired, 1000).unwrap();
+        assert!(h.contains("reconnect to the owner"), "{h}");
+        let h = mesh_heading(false, RosterStaleness::Fresh { epoch: 3, received_at: 940 }, 1000).unwrap();
+        assert!(h.contains("epoch 3") && h.contains("1m ago"), "{h}");
+    }
+}

@@ -1733,17 +1733,11 @@ pub(crate) async fn async_main() -> Result<()> {
                         // Honest roster heading: show the epoch and when it was
                         // received, never "current"; and distinguish an expired
                         // roster (stale in both directions) from one never seen.
-                        let roster_heading = match crate::roster::roster_staleness(now) {
-                            crate::roster::RosterStaleness::Fresh { epoch, received_at } => {
-                                let ago = now.saturating_sub(received_at);
-                                let ago = if ago < 60 { "just now".to_string() } else if ago < 3600 { format!("{}m ago", ago / 60) } else { format!("{}h ago", ago / 3600) };
-                                Some(format!("MESH  /  your owner's other devices (epoch {epoch}, received {ago})"))
-                            }
-                            crate::roster::RosterStaleness::Expired => Some(
-                                "MESH  /  your owner's other devices (roster expired; reconnect to the owner to refresh)".to_string(),
-                            ),
-                            crate::roster::RosterStaleness::None => None,
-                        };
+                        let roster_heading = crate::roster::mesh_heading(
+                            filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_some(),
+                            crate::roster::roster_staleness(now),
+                            now,
+                        );
                         // One name column for the whole screen: the device
                         // list and the key-joined block line up.
                         let (entries, key_rows) = listing.run(|| {

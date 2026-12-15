@@ -604,6 +604,13 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         ui::paint(tone, word),
         ui::paint(Tone::Dim, &detail),
     ));
+    // Kernel or userspace overlay: userspace means no other app reaches a device.
+    if crate::daemon_alive().is_some() {
+        let l3 = crate::l3_state::current().await;
+        for note in crate::l3_state::native_notes(&l3) {
+            ui::say(&format!("  {:<13} {}  {}", "overlay", ui::paint(Tone::Warn, "USERSPACE"), ui::paint(Tone::Dim, &note)));
+        }
+    }
     // A daemon left running a binary that was replaced since it started.
     if let Some((info, sup)) = crate::daemon_version::current().filter(|(i, _)| i.stale_binary) {
         ui::say(&format!(
