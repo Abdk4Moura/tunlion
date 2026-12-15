@@ -72,6 +72,19 @@ class LocalMesh:
     def prefix(self, d):
         return []
 
+    def up_flags(self, d):
+        """The flags `up` takes for this device's service mode (and the place a
+        mode prepares the device's config before it starts)."""
+        return ["--userspace"]
+
+    def web_bind(self, d):
+        return "127.0.0.1"
+
+    def _serve_web(self, d):
+        """The probe's HTTP service, in the device's own network namespace."""
+        d.web_proc = subprocess.Popen(self.prefix(d) + ["python3", "-m", "http.server", str(d.port), "--bind", self.web_bind(d)],
+                                      cwd=d.web, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def run(self, d, args, stdin=None, timeout=CMD_TIMEOUT):
         try:
             r = subprocess.run(self.prefix(d) + [self.bin, *args], env=self.env(d), input=stdin, text=True,
@@ -204,7 +217,8 @@ class LocalMesh:
         if pid == 0:
             os.environ.update(self.env(d))
             os.environ.pop("TUNLION_NONINTERACTIVE", None)
-            os.execv(self.bin, [self.bin, *args])
+            argv = self.prefix(d) + [self.bin, *args]
+            os.execvp(argv[0], argv)
         return pid, fd
 
     @staticmethod
@@ -284,12 +298,11 @@ class LocalMesh:
         tok = json.loads(out[out.index("{"):])["token"]
         env = self.env(j)
         env["TUNLION_JOIN_KEY"] = tok
-        r = subprocess.run(self.prefix(j) + [self.bin, "up", "--detach", "--userspace", "--dir", j.inbox], env=env,
+        r = subprocess.run(self.prefix(j) + [self.bin, "up", "--detach", *self.up_flags(j), "--dir", j.inbox], env=env,
                            text=True, capture_output=True, timeout=120)
         assert r.returncode == 0, r.stdout + r.stderr
         self.run(j, ["expose", str(j.port), "--peer", "mine"], timeout=30)
-        j.web_proc = subprocess.Popen(["python3", "-m", "http.server", str(j.port), "--bind", "127.0.0.1"], cwd=j.web,
-                                      start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._serve_web(j)
 
     def _phrase(self, st):
         for l in st.labels:
@@ -463,13 +476,15 @@ class LocalMesh:
                     members.add(v) if st.d(v).hist in m.MEMBER else None
                 names[v] = seen
             obs["names"], obs["members"] = names, sorted(members)
-            l3 = {}
+            l3, dns = {}, {}
             for a in up:
                 for b in up:
                     if a != b:
                         l3[f"{a}>{b}"] = self._l3(a, b, names)
-            obs["l3"], obs["dns"] = l3, dict(l3)
-            if time.time() > deadline or all(l3[k] == want["l3"][k] for k in l3 if k in want["l3"]):
+                        dns[f"{a}>{b}"] = self._dns(a, b, names)
+            obs["l3"], obs["dns"] = l3, dns
+            if time.time() > deadline or (all(l3[k] == want["l3"][k] for k in l3 if k in want["l3"])
+                                          and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])):
                 break
         obs.update({k: v for k, v in self.last.items()})
         return obs
@@ -485,6 +500,12 @@ class LocalMesh:
                 self.run(d, ["expose", str(d.port), "--peer", ",".join(peers)], timeout=30)
 
     def _l3(self, a, b, names):
+        return self._by_name_over_proxy(a, b, names)
+
+    def _dns(self, a, b, names):
+        return self._by_name_over_proxy(a, b, names)
+
+    def _by_name_over_proxy(self, a, b, names):
         da, db = self.devs[a], self.devs[b]
         target = names.get(a, {}).get(b)
         if not target:

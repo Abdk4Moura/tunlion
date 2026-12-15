@@ -1,0 +1,124 @@
+"""The real mesh in network namespaces with kernel L3 (needs root).
+
+Each device is a daemon in its own namespace on one bridge; the signaling
+server runs on the bridge's host address. Two service modes, the two ways the
+product runs a kernel TUN:
+
+  root    the daemon runs as root
+  user    the daemon runs as an unprivileged user holding only CAP_NET_ADMIN as
+          an ambient capability: what the system unit's `User=` plus
+          `AmbientCapabilities=CAP_NET_ADMIN` gives it
+
+`l3` is observed over the kernel: an HTTP request from a's namespace to b's
+overlay address. `dns` is observed by name through the daemon's proxy (the
+namespaces have no systemd-resolved; the resolver registration is proved by
+the dns-resolver workflow).
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+
+from .real import LocalMesh
+
+BRIDGE = "tlbr"
+HOST = "10.88.0.1"
+USER_UID = int(os.environ.get("RULEBOOK_UID", "1000"))
+
+
+def sh(*cmd, check=True):
+    return subprocess.run(cmd, check=check, capture_output=True, text=True)
+
+
+class NetnsMesh(LocalMesh):
+    mode = "kernel"
+
+    def __init__(self, tunlion, backend_python=None, backend_dir=None, port=None, service="root"):
+        super().__init__(tunlion, backend_python, backend_dir, port)
+        assert service in ("root", "user"), service
+        self.service = service
+        self.server = f"http://{HOST}:{self.port}"
+        self.ns = {}
+
+    # ------------------------------------------------------------ namespaces
+    def start(self, labels):
+        sh("ip", "link", "add", BRIDGE, "type", "bridge")
+        sh("ip", "addr", "add", f"{HOST}/24", "dev", BRIDGE)
+        sh("ip", "link", "set", BRIDGE, "up")
+        try:
+            super().start(labels)
+            for i, l in enumerate(sorted(labels)):
+                ns = f"tlm{i}"
+                self.ns[l] = ns
+                sh("ip", "netns", "add", ns)
+                sh("ip", "link", "add", f"tlh{i}", "type", "veth", "peer", "name", f"tlg{i}")
+                sh("ip", "link", "set", f"tlg{i}", "netns", ns)
+                sh("ip", "link", "set", f"tlh{i}", "master", BRIDGE)
+                sh("ip", "link", "set", f"tlh{i}", "up")
+                sh("ip", "netns", "exec", ns, "ip", "addr", "add", f"10.88.0.{10 + i}/24", "dev", f"tlg{i}")
+                sh("ip", "netns", "exec", ns, "ip", "link", "set", f"tlg{i}", "up")
+                sh("ip", "netns", "exec", ns, "ip", "link", "set", "lo", "up")
+            if self.service == "user":
+                sh("chown", "-R", f"{USER_UID}:{USER_UID}", self.root)
+        except Exception:
+            self.stop()
+            raise
+
+    def stop(self):
+        super().stop()
+        for ns in self.ns.values():
+            sh("ip", "netns", "del", ns, check=False)
+        for i in range(len(self.ns)):
+            sh("ip", "link", "del", f"tlh{i}", check=False)
+        sh("ip", "link", "del", BRIDGE, check=False)
+        self.ns = {}
+
+    # -------------------------------------------------------------- the device
+    def prefix(self, d):
+        p = ["ip", "netns", "exec", self.ns[d.label]]
+        if self.service == "user":
+            p += ["setpriv", f"--reuid={USER_UID}", f"--regid={USER_UID}", "--clear-groups",
+                  "--inh-caps=+net_admin", "--ambient-caps=+net_admin"]
+        return p
+
+    def up_flags(self, d):
+        # Kernel L3 is the config, not a flag; (re)asserted because `reset` empties the dir.
+        self.run(d, ["set", "l3-mode", "kernel"], timeout=30)
+        return []
+
+    def web_bind(self, d):
+        return "::"
+
+    # --------------------------------------------------------------- the network
+    def _ns_sh(self, label, *cmd, check=True):
+        return sh("ip", "netns", "exec", self.ns[label], *cmd, check=check)
+
+    def do_partition(self, st, d):
+        """Cut `d` off from every other device; the signaling server stays reachable."""
+        for rule in ("OUTPUT", "INPUT"):
+            flag = "-d" if rule == "OUTPUT" else "-s"
+            self._ns_sh(d, "iptables", "-I", rule, flag, "10.88.0.0/24", "!", flag, HOST, "-j", "DROP")
+        self.partitioned = d
+
+    def do_heal(self, st):
+        d = self.partitioned
+        for rule in ("OUTPUT", "INPUT"):
+            flag = "-d" if rule == "OUTPUT" else "-s"
+            self._ns_sh(d, "iptables", "-D", rule, flag, "10.88.0.0/24", "!", flag, HOST, "-j", "DROP")
+        self.partitioned = None
+
+    # ----------------------------------------------------------------- observe
+    def _l3(self, a, b, names):
+        """a reaches b over the kernel: the probe's body from b's overlay address."""
+        addr = self._addr(b)
+        if not addr:
+            return False
+        r = subprocess.run(self.prefix(self.devs[a]) + ["curl", "-s", "-g", "-m", "8", f"http://[{addr}]:{self.devs[b].port}/"],
+                           capture_output=True, text=True)
+        return r.stdout.strip() == b
+
+
+def build(kind, tunlion, py, backend_dir, port, service="root"):
+    if kind == "netns":
+        return NetnsMesh(tunlion, py, backend_dir, port, service)
+    return LocalMesh(tunlion, py, backend_dir, port)
