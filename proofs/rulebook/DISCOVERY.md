@@ -26,7 +26,6 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | join_input | mapped | 0 | 1 | gap: OPEN (F33): the guard 'only one classifi | 1 |
 | cert_stored | mapped | 0 | 2 | yes | 0 |
 | key_input | mapped | 0 | 1 | yes | 0 |
-| control_access | mapped | 0 | 1 | yes | 0 |
 | read_path | mapped | 0 | 2 | yes | 0 |
 | row_fields | mapped | 0 | 1 | yes | 0 |
 | dns_register | mapped | 0 | 2 | yes | 0 |
@@ -63,4 +62,3 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 - exec_send_outcome / desktop: refusal wording made on the desktop: 0 sites
 - join_input / cli: a second copy in the CLI (F33): 0 sites
 - cert_stored / android: the app speaks the enrolment protocol itself: 0 sites
-- control_access / cli: a credential check made outside the one decision: 0 sites

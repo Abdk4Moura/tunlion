@@ -155,25 +155,6 @@
       "guard": "cli/src/keys.rs::no_prompt_reads_raw_keys_or_matches_enter_spellings_itself",
       "second_sources": []
     },
-    "control_access": {
-      "says": "Who may use the control socket and what each may do: from the peer's credentials, root and the service account everything, the reader exactly the read queries.",
-      "model": null,
-      "model_gap": "a local-process decision, not a mesh one",
-      "code": [
-        "cli/src/ctl.rs::control_access"
-      ],
-      "guard": "cli/src/ctl.rs::control_access_is_the_one_decision",
-      "second_sources": [
-        {
-          "surface": "cli",
-          "pattern": "peer_cred\\(",
-          "allow": [
-            "cli/src/ctl.rs"
-          ],
-          "why": "a credential check made outside the one decision"
-        }
-      ]
-    },
     "read_path": {
       "says": "devices, addr and status are answered by the running daemon for every caller, built offline only with no daemon: one builder.",
       "model": null,

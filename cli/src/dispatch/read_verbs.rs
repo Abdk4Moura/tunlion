@@ -1,8 +1,7 @@
 //! The read verbs (`devices --json`, `addr --json`, ...) answered by ONE path.
 //!
-//! When a daemon runs, every caller asks it over the control socket (the owner,
-//! the service account and a `reader` alike, each judged by `ctl::control_access`
-//! from the kernel's credentials); only when no daemon answers does the caller
+//! When a daemon runs, the caller asks it over the control socket (owner only,
+//! 0600 in a 0700 directory); only when no daemon answers does the caller
 //! build the answer itself. Both ends call the same [`build`], so the rows are
 //! identical by construction, and no read verb opens the stores while a daemon
 //! answers (the guard at the bottom).
