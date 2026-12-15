@@ -154,6 +154,10 @@ impl RecvLoop<'_> {
                             ));
                             continue;
                         }
+                        L3AnnounceOutcome::RefuseNotMember { message } => {
+                            log.say_folded(&format!("  {message}"));
+                            continue;
+                        }
                         L3AnnounceOutcome::RefuseTakeover { message } => {
                             log.say(&log.paint(
                                 Tone::Warn,

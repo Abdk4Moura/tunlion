@@ -180,6 +180,9 @@ pub(super) enum L3AnnounceOutcome {
     RefusePromote { who: String, message: String },
     /// The takeover guard refused the provisional promotion write.
     RefuseTakeover { message: String },
+    /// The access engine does not count the announcing device a member, and
+    /// the link has no pair secret of its own: presence buys no route.
+    RefuseNotMember { message: String },
 }
 
 /// One checked announce, carried from the handler to its completion.

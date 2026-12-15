@@ -1006,8 +1006,6 @@ impl RecvLoop<'_> {
             },
             fleet: FleetLinks {
                 ref mut bind_ours,
-                ref mut fleet_pending,
-                ref mut fleet_verified,
                 ..
             },
             mesh: MeshState {
@@ -1024,24 +1022,6 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
-        // A fleet link that has not proven its certificate gets NO
-        // overlay route, and its announce is not even cached for
-        // replay. Otherwise mere presence on the meeting point would
-        // buy an IP route, which is the one thing the design says
-        // presence must never buy.
-        if crate::recv::fleet::identity_pending(
-            &conn,
-            &pid,
-            fleet_pending.contains(&pid),
-            fleet_verified.contains(&pid),
-        ) {
-            // Said, not debugged: a device whose announce is ignored gets no
-            // route and no reader for its datagrams, and nothing else shows it.
-            log.say_folded(&format!(
-                "  l3-announce from {pid} ignored: its fleet identity is not verified yet, so it has no overlay route"
-            ));
-            return Ok(Step::NextPass);
-        }
         match Announce::from_json(&v) {
             Ok(ann) => {
                 l3_seen.insert(pid.clone(), ann.clone());
@@ -1147,6 +1127,7 @@ impl RecvLoop<'_> {
                                 let Some(link) = conn.link(&pid) else {
                                     return Ok(Step::NextPass);
                                 };
+                                let paired = link.expected_secret.is_some();
                                 let transport_id = link.transport_id;
                                 let store = ports.store.clone();
                                 let identity = ports.identity.clone();
@@ -1171,6 +1152,7 @@ impl RecvLoop<'_> {
                                         who: &who2,
                                         pubkey: &ann2.pubkey,
                                         idev,
+                                        paired,
                                         advertised: &advertised,
                                     });
                                     StoreDone::L3AnnounceChecked(L3AnnounceChecked {
@@ -1321,12 +1303,31 @@ pub(in crate::recv::dispatch) struct AnnounceCheck<'a> {
     pub(in crate::recv::dispatch) who: &'a str,
     pub(in crate::recv::dispatch) pubkey: &'a [u8; 32],
     pub(in crate::recv::dispatch) idev: Option<[u8; 32]>,
+    /// The link carries a pair secret of its own: it is authenticated by
+    /// that pairing, not by the access store.
+    pub(in crate::recv::dispatch) paired: bool,
     pub(in crate::recv::dispatch) advertised: &'a [String],
 }
 
 #[cfg(feature = "mesh")]
 pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) -> L3AnnounceOutcome {
-    let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, advertised } = check;
+    let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, paired, advertised } = check;
+    // ONE notion of "one of ours": a device the access engine counts a member
+    // (an owner's device, or a key member) may have an overlay route; a link
+    // that proves nothing else (no pair secret) and is no member buys none.
+    // The fleet certificate is not a second source: a device whose
+    // fleet-hello never verified is still a member if the registry says so.
+    if !paired {
+        match crate::access_gate::peer_is_member(host.as_ref(), access_cache, idev) {
+            Err(crate::access_gate::StoreBusy) => return L3AnnounceOutcome::Busy,
+            Ok(false) => {
+                return L3AnnounceOutcome::RefuseNotMember {
+                    message: format!("l3-announce from {who} ignored: this device is not a member of the mesh, so it has no overlay route"),
+                };
+            }
+            Ok(true) => {}
+        }
+    }
     // Pinned-certificate and provisional-identity steps exist only for a
     // link that proved a petname; an unproved link's announce key is
     // self-certifying and selects no record.

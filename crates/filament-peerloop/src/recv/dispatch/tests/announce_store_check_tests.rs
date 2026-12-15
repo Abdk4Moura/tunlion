@@ -325,6 +325,7 @@ async fn a_slow_store_check_never_holds_the_announce_caller() {
                 who: "boxa",
                 pubkey: &pubkey,
                 idev: None,
+                paired: true,
                 advertised: &[],
             },
         );

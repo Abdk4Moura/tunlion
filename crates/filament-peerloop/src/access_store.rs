@@ -7221,6 +7221,51 @@ mod tests {
         assert_eq!(names(&ps).get(&boxkey).map(String::as_str), Some("ci-box"));
     }
 
+    /// ONE notion of "one of ours": a device the engine counts (an owner's
+    /// device or a key member) is a member for the overlay as for a shell,
+    /// whatever its fleet certificate did; a stranger is not. The device here
+    /// joined by a code and became a primary later: its registry says who is
+    /// enrolled, and that alone decides.
+    #[test]
+    fn the_engine_alone_says_which_peers_are_members() {
+        let dir = TempDir::new("member-notion");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, me) = gen_ed25519();
+        let (_, enrolled) = gen_ed25519();
+        let (_, stranger) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: enrolled, until: None, name: Some("dovm".into()) }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let member = |p: &DeviceKey| crate::access_gate::peer_is_member_in(ps.store(), ps.local_state(), &me, p, 100);
+        assert!(member(&enrolled), "an enrolled device is a member");
+        assert!(!member(&stranger), "a device the registry does not hold is not");
+    }
+
+    /// The overlay route is decided by that one notion: the announce handler
+    /// does not wait on, or ask, the fleet certificate (`identity_pending`),
+    /// which is a second source that left a device whose hello never verified
+    /// with no route and no reader for any peer's datagrams.
+    #[test]
+    fn an_announce_is_not_gated_on_a_second_notion_of_verified() {
+        let src = include_str!("recv/dispatch/handlers/control_fleet.rs");
+        let start = src.find("pub(in crate::recv::dispatch) async fn on_l3_announce").unwrap();
+        let end = src[start..].find("/// `Some(\"depart\")`").unwrap();
+        let handler = &src[start..start + end];
+        assert!(!handler.contains("identity_pending"), "on_l3_announce gates on the fleet certificate");
+        assert!(!handler.contains("fleet_verified") && !handler.contains("fleet_pending"), "on_l3_announce reads fleet state");
+    }
+
     /// Grants and freezes confirmed in a batch (every `pending confirm`, and
     /// `freeze` with its key revocations) are named by their item names, so a
     /// revoke or an unfreeze can name them.

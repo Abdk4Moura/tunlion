@@ -793,6 +793,39 @@ pub fn route_via_in(
     engine.route_prefix_allowed(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
 }
 
+/// Does the engine count `peer` a member of this mesh: one of the owner's
+/// devices, or a member admitted by a join key? The one answer to "is this
+/// peer one of ours", for the overlay as for a shell or a file. Pure over a
+/// store snapshot.
+pub fn peer_is_member_in(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> bool {
+    !matches!(
+        access_store::classify_peer_scope(store, Some(self_key), local, peer, clock_now),
+        access_store::GossipPeerScope::Outsider(_)
+    )
+}
+
+/// [`peer_is_member_in`] against the store this device holds. No store, no
+/// device key or an unreadable store: not a member. `Err(StoreBusy)` when the
+/// store was not free: that is no answer.
+pub fn peer_is_member(host: &dyn HostServices, cache: &SharedAccessStore, peer: Option<DeviceKey>) -> std::result::Result<bool, StoreBusy> {
+    let (Some(peer), Some(self_key)) = (peer, host.device_pubkey_bytes()) else { return Ok(false) };
+    let dir = host.config_dir();
+    if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
+        return Ok(false);
+    }
+    let now = host.now_secs();
+    if let Some(snap) = cache.decision_snapshot(&dir) {
+        return Ok(peer_is_member_in(&snap.store, &snap.local, &self_key, &peer, now));
+    }
+    match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
+        Ok(peer_is_member_in(ps.store(), ps.local_state(), &self_key, &peer, now))
+    }) {
+        Ok(m) => Ok(m),
+        Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
+        Err(_) => Ok(false),
+    }
+}
+
 /// [`route_via_in`] against the store this device holds. No store or no
 /// authenticated key for `via`: not allowed.
 pub fn route_via(host: &dyn HostServices, cache: &SharedAccessStore, via: Option<DeviceKey>, cidr: &str) -> bool {
