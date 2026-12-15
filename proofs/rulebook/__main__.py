@@ -24,7 +24,8 @@ def serve(labels):
             s = m.initial(labels)
             out = {"ok": True, "state": snapshot(s)}
         elif op == "enabled":
-            out = {"actions": [{"name": n, "args": a} for n, a in m.enabled(s)]}
+            k = m.state_key(s)
+            out = {"actions": [{"name": n, "args": a, "covered": (k, n) in cov.edges} for n, a in m.enabled(s)]}
         elif op == "step":
             a = req["action"]
             try:

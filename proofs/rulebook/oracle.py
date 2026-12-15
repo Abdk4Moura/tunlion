@@ -39,10 +39,15 @@ def run_sequence(backend, labels, actions):
     try:
         for i, (name, args) in enumerate(actions):
             try:
-                s = m.apply(s, name, args)
+                t = m.apply(s, name, args)
             except m.Refused as e:
                 return {"step": i, "action": (name, args), "refused": str(e)}
-            backend.apply(name, args)
+            try:
+                backend.apply(name, args, s)
+            except Exception as e:  # a command the model says must work did not
+                return {"step": i, "action": (name, args), "divergences": [
+                    {"what": f"{name} {args} failed", "model": "ok", "real": f"{type(e).__name__}: {str(e)[:300]}"}]}
+            s = t
             bad = compare(s, backend.observe(s))
             if bad:
                 return {"step": i, "action": (name, args), "divergences": bad}

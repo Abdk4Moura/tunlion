@@ -1,0 +1,467 @@
+"""The real-mesh consumer: real daemons, the real signaling server, the real
+CLI. `LocalMesh` runs N devices on this host (userspace L3); `NetnsMesh`
+(mesh_netns.py, used by the mesh-matrix workflow) runs them in network
+namespaces with kernel L3. Both implement the Backend protocol the oracle
+drives:  start(labels), apply(name, args, before), observe(state), stop().
+
+Everything the CLI reads or does is a real command; nothing here talks to a
+daemon any other way. Waits are bounded polls with a stated bound (BOUND);
+an oracle may wait, a product fix may not.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+from . import model as m
+
+BOUND = int(os.environ.get("RULEBOOK_BOUND", "75"))   # seconds an observation may take to settle
+CMD_TIMEOUT = 60
+
+
+class Unsupported(Exception):
+    pass
+
+
+class Dev:
+    def __init__(self, label, root, idx):
+        self.label = label
+        self.dir = os.path.join(root, label)
+        self.inbox = os.path.join(root, label + "-inbox")
+        self.web = os.path.join(root, label + "-web")
+        self.port = 9000 + idx
+        self.proc = None
+        self.web_proc = None
+        self.key = None
+        self.current_name = label
+        self.phrase = None
+
+
+class LocalMesh:
+    mode = "userspace"
+
+    def __init__(self, tunlion, backend_python=None, backend_dir=None, port=None):
+        self.bin = tunlion
+        self.py = backend_python or os.environ.get("RULEBOOK_BACKEND_PY")
+        self.backend_dir = backend_dir or os.environ.get("RULEBOOK_BACKEND_DIR")
+        self.port = port or int(os.environ.get("RULEBOOK_PORT", "18590"))
+        self.server = f"http://127.0.0.1:{self.port}"
+        self.root = None
+        self.devs = {}
+        self.backend = None
+        self.last = {}          # probe results of the latest action
+        self.state = None
+
+    # ----------------------------------------------------------------- plumbing
+    def env(self, d):
+        e = dict(os.environ)
+        e.update(TUNLION_SERVER=self.server, TUNLION_CONFIG_DIR=d.dir, HOME=self.root + "/home",
+                 TUNLION_NONINTERACTIVE="1", NO_COLOR="1")
+        e.pop("TUNLION_REMOTE_SESSION", None)
+        return e
+
+    def prefix(self, d):
+        return []
+
+    def run(self, d, args, stdin=None, timeout=CMD_TIMEOUT):
+        try:
+            r = subprocess.run(self.prefix(d) + [self.bin, *args], env=self.env(d), input=stdin, text=True,
+                               capture_output=True, timeout=timeout)
+            return r.returncode, r.stdout + r.stderr
+        except subprocess.TimeoutExpired as e:
+            return 124, (e.stdout or "") + (e.stderr or "") if isinstance(e.stdout, str) else "timeout"
+
+    def popen(self, d, args):
+        return subprocess.Popen(self.prefix(d) + [self.bin, *args], env=self.env(d), text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+
+    def j(self, d, args):
+        rc, out = self.run(d, [*args, "--json"], timeout=30)
+        try:
+            return json.JSONDecoder().raw_decode(out[out.index("{"):])[0]
+        except ValueError:
+            return {}
+
+    # ---------------------------------------------------------------- lifecycle
+    def start(self, labels):
+        self.root = tempfile.mkdtemp(prefix="rulebook.")
+        os.makedirs(self.root + "/home")
+        for i, l in enumerate(sorted(labels)):
+            d = Dev(l, self.root, i)
+            for p in (d.dir, d.inbox, d.web):
+                os.makedirs(p)
+            with open(os.path.join(d.web, "index.html"), "w") as f:
+                f.write(l)
+            self.devs[l] = d
+        env = dict(os.environ, PORT=str(self.port), FIL_ASYNC_MODE="eventlet", FIL_SELF_MONKEYPATCH="1",
+                   FIL_CLAIM_LIMIT="1000000")
+        self.backend = subprocess.Popen([self.py, "app.py"], cwd=self.backend_dir, env=env, start_new_session=True,
+                                        stdout=open(self.root + "/backend.log", "w"), stderr=subprocess.STDOUT)
+        for _ in range(60):
+            try:
+                urllib.request.urlopen(self.server + "/health", timeout=1)
+                break
+            except Exception:
+                try:
+                    urllib.request.urlopen(self.server + "/", timeout=1)
+                    break
+                except Exception:
+                    time.sleep(0.5)
+
+    def stop(self):
+        for d in self.devs.values():
+            self._kill(d)
+            if d.web_proc:
+                self._killp(d.web_proc)
+        if self.backend:
+            self._killp(self.backend)
+        if self.root:
+            shutil.rmtree(self.root, ignore_errors=True)
+        self.devs, self.root, self.backend = {}, None, None
+
+    @staticmethod
+    def _killp(p):
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=10)
+        except Exception:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except Exception:
+                pass
+
+    def _kill(self, d):
+        """Stop the device's daemon: `down`, and by its pid when it did not go
+        (an oracle that leaks daemons starves the next run of ports)."""
+        pid = (self.j(d, ["status"]).get("daemon") or {}).get("pid")
+        self.run(d, ["down"], timeout=30)
+        if pid:
+            for _ in range(20):
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    break
+                time.sleep(0.5)
+            else:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        d.proc = None
+
+    def _up(self, d):
+        rc, out = self.run(d, ["up", "--detach", "--userspace", "--dir", d.inbox], timeout=60)
+        if d.web_proc is None:
+            d.web_proc = subprocess.Popen(["python3", "-m", "http.server", str(d.port), "--bind", "127.0.0.1"],
+                                          cwd=d.web, start_new_session=True, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL)
+        self.run(d, ["expose", str(d.port), "--peer", "mine"], timeout=30)
+        return rc
+
+    # --------------------------------------------------------------------- rules
+    def owner_of(self, state):
+        for l in state.labels:
+            if state.d(l).hist == m.PRIMARY and state.d(l).online:
+                return self.devs[l]
+        raise Unsupported("no online owner-key device")
+
+    def apply(self, name, args, before):
+        self.last = {}
+        getattr(self, "do_" + name)(before, **args)
+
+    def do_setup(self, st, d):
+        d = self.devs[d]
+        rc, out = self.run(d, ["setup", "--posture", "files", "--primary-device", "--name", d.label,
+                                "--phrase-out", self.root + f"/{d.label}-phrase.txt", "--yes"])
+        assert rc == 0, out
+        d.phrase = open(self.root + f"/{d.label}-phrase.txt").read()
+        self._up(d)
+
+    # A person at both ends is a terminal: the oracle is that person, on a
+    # pseudo-terminal, answering the prompts the product shows.
+    def _pty(self, d, args):
+        import pty
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ.update(self.env(d))
+            os.environ.pop("TUNLION_NONINTERACTIVE", None)
+            os.execv(self.bin, [self.bin, *args])
+        return pid, fd
+
+    @staticmethod
+    def _read_until(fd, pattern, bound):
+        import select
+        buf, end = "", time.time() + bound
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.3)
+            if r:
+                try:
+                    x = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not x:
+                    break
+                buf += x.decode("utf8", "replace")
+                m_ = re.search(pattern, buf)
+                if m_:
+                    return m_, buf
+        return None, buf
+
+    def _code_join(self, st, label):
+        """The spoken-code ceremony: the owner's `add --for device --via code`
+        and the joiner's `join CODE`, a person's Enter and `y` on the owner."""
+        owner, j = self.owner_of(st), self.devs[label]
+        self.run(j, ["set", "name", label])
+        pa, fa = self._pty(owner, ["add", "--for", "device", "--via", "code"])
+        got, buf = self._read_until(fa, r"press Enter for a generated pair", 20)
+        assert got, "add did not ask for words: " + buf[-300:]
+        os.write(fa, b"\r")
+        got, buf = self._read_until(fa, r"or open https://tunlion\.net/j#(\S+)", 20)
+        assert got, "add showed no code: " + buf[-300:]
+        code = got.group(1)
+        pj, fj = self._pty(j, ["join", code])
+        got, buf = self._read_until(fa, r"Add it\? \[y/N\]", 60)
+        assert got, "owner was not asked: " + buf[-300:]
+        os.write(fa, b"y\r")
+        for pid, fd in ((pj, fj), (pa, fa)):
+            self._read_until(fd, r"\Z\A", 60)          # to end of output (exit)
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+            os.close(fd)
+        self._up(j)
+
+    do_code_join = lambda self, st, d: self._code_join(st, d)
+
+    def _key_join(self, st, label, extra):
+        owner, j = self.owner_of(st), self.devs[label]
+        rc, out = self.run(owner, ["join-key", "create", *extra, "--phrase-file", "-", "--json"], stdin=self._phrase(st))
+        tok = json.loads(out[out.index("{"):])["token"]
+        env = self.env(j)
+        env["TUNLION_JOIN_KEY"] = tok
+        r = subprocess.run(self.prefix(j) + [self.bin, "up", "--detach", "--userspace", "--dir", j.inbox], env=env,
+                           text=True, capture_output=True, timeout=120)
+        assert r.returncode == 0, r.stdout + r.stderr
+        self.run(j, ["expose", str(j.port), "--peer", "mine"], timeout=30)
+        j.web_proc = subprocess.Popen(["python3", "-m", "http.server", str(j.port), "--bind", "127.0.0.1"], cwd=j.web,
+                                      start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _phrase(self, st):
+        for l in st.labels:
+            if self.devs[l].phrase:
+                return self.devs[l].phrase
+        raise Unsupported("no phrase")
+
+    def do_group_join(self, st, d):
+        self._key_join(st, d, ["--group", "ci"])
+
+    def do_owned_join(self, st, d):
+        self._key_join(st, d, ["--own-devices", "--name", d])
+
+    def do_owner_add(self, st, d):
+        dev = self.devs[d]
+        rc, out = self.run(dev, ["owner", "add", "--phrase-file", "-", "--yes"], stdin=self._phrase(st))
+        assert rc == 0, out
+        dev.phrase = self._phrase(st)
+
+    def do_rename(self, st, d):
+        owner = self.owner_of(st)
+        new = f"{d}-r{st.d(d).renames + 1}"
+        rc, out = self.run(owner, ["devices", "rename", self._name_seen(owner, d), new, "--phrase-file", "-"],
+                           stdin=self._phrase(st))
+        assert rc == 0, out
+
+    def do_remove(self, st, d):
+        owner = self.owner_of(st)
+        rc, out = self.run(owner, ["remove", self._name_seen(owner, d), "--phrase-file", "-", "--yes"],
+                           stdin=self._phrase(st))
+        assert rc == 0, out
+
+    def do_grant(self, st, a, b):
+        tgt = self.devs[b]
+        rc, out = self.run(tgt, ["grant", self._name_seen(tgt, a), "shell"])
+        assert rc == 0, out
+
+    def do_revoke(self, st, a, b):
+        tgt = self.devs[b]
+        g = self.j(tgt, ["grants"]).get("grants", [])
+        key = self._key(a)
+        for row in g:
+            if "open a shell" in row.get("summary", ""):
+                self.run(tgt, ["revoke", row["name"][:12]])
+                return
+        raise AssertionError("no shell grant to revoke")
+
+    def do_restart(self, st, d):
+        dev = self.devs[d]
+        self._kill(dev)
+        self._up(dev)
+
+    def do_offline(self, st, d):
+        self._kill(self.devs[d])
+
+    def do_online(self, st, d):
+        self._up(self.devs[d])
+
+    def do_partition(self, st, d):
+        raise Unsupported("partition needs namespaces (NetnsMesh)")
+
+    def do_heal(self, st):
+        raise Unsupported("partition needs namespaces (NetnsMesh)")
+
+    def do_reset_device(self, st, d):
+        dev = self.devs[d]
+        self._kill(dev)
+        rc, out = self.run(dev, ["reset", "--yes"])
+        left = [f for f in os.listdir(dev.dir)]
+        dev.phrase = None
+        self.last["reset_empty"] = {d: not left}
+        # A fresh device again: its leftovers are gone.
+
+    # probes
+    def do_exec(self, st, a, b):
+        self.last.setdefault("exec", {})[f"{a}>{b}"] = self._probe_exec(a, b)
+
+    def do_send(self, st, a, b):
+        self.last.setdefault("send", {})[f"{a}>{b}"] = self._probe_send(a, b)
+
+    def do_ping_ip(self, st, a, b):
+        pass   # `l3` is observed for every pair after every step
+
+    def do_ping_name(self, st, a, b):
+        pass   # `dns` likewise
+
+    def _classify(self, rc, out):
+        o = out.lower()
+        if rc == 0:
+            return "ok"
+        if "not granted" in o or "no shell access" in o or "capability not granted" in o:
+            return "not-granted"
+        if "revoked" in o:
+            return "revoked"
+        if "unknown device" in o or "no device named" in o or "not a member" in o or "holds no record" in o:
+            return "not-member"
+        if "cannot reach" in o or "could not establish" in o or "offline" in o or rc == 124:
+            return "offline"
+        return "unnamed: " + out.strip().splitlines()[-1][:80] if out.strip() else "unnamed: silent"
+
+    def _probe_exec(self, a, b):
+        da = self.devs[a]
+        rc, out = self.run(da, ["exec", self._name_seen(da, b) or b, "--", "hostname"], timeout=45)
+        return self._classify(rc, out)
+
+    def _probe_send(self, a, b):
+        da, db = self.devs[a], self.devs[b]
+        src = os.path.join(da.dir, "probe.bin")
+        with open(src, "wb") as f:
+            f.write(os.urandom(4096))
+        want = hashlib.sha256(open(src, "rb").read()).hexdigest()
+        rc, out = self.run(da, ["send", src, self._name_seen(da, b) or b], timeout=60)
+        if rc == 0:
+            got = os.path.join(db.inbox, "probe.bin")
+            if not (os.path.exists(got) and hashlib.sha256(open(got, "rb").read()).hexdigest() == want):
+                return "unnamed: hash mismatch"
+        return self._classify(rc, out)
+
+    # ------------------------------------------------------------------ observe
+    def _rows(self, d):
+        return self.j(d, ["devices"]).get("data", {}).get("devices", [])
+
+    def _key(self, label):
+        d = self.devs[label]
+        if d.key is None:
+            d.key = (self.j(d, ["status"]).get("device") or {}).get("key")
+        return d.key
+
+    def _addr(self, label):
+        """A device's overlay address, from itself: the one identity the owner's
+        list shows for every row (a fleet row carries no device key)."""
+        d = self.devs[label]
+        if getattr(d, "addr", None) is None:
+            d.addr = self.j(d, ["addr", "self"]).get("overlayV6")
+        return d.addr
+
+    def _name_seen(self, viewer, label):
+        a = self._addr(label)
+        for r in self._rows(viewer if not isinstance(viewer, str) else self.devs[viewer]):
+            if a and r.get("address") == a:
+                return r.get("name")
+        # a device known only from the owner's roster lists no address
+        for r in self._rows(viewer if not isinstance(viewer, str) else self.devs[viewer]):
+            if not r.get("address") and r.get("name") == self.devs[label].current_name:
+                return r.get("name")
+        return None
+
+    def observe(self, st):
+        obs = {"names": {}, "l3": {}, "dns": {}, "members": [], "exec": {}, "send": {}}
+        up = [l for l in st.labels if st.d(l).online and st.d(l).hist != m.FRESH]
+        key_label = {self._addr(l): l for l in up}
+        deadline = time.time() + BOUND
+        want = m.expect(st)
+        # Poll until the settled claims stop changing or the bound ends: an
+        # observation after the bound is what the invariant is about.
+        while True:
+            names, members = {}, set()
+            for v in up:
+                rows = self._rows(self.devs[v])
+                seen = {}
+                for r in rows:
+                    lab = key_label.get(r.get("address"))
+                    if lab and r.get("tier") in ("FLEET", "KEY"):
+                        seen[lab] = re.sub(r" \(key [0-9a-f ]+\)$", "", r.get("name", ""))
+                        members.add(lab)
+                if seen or st.d(v).hist in m.MEMBER:
+                    seen[v] = st.d(v).name if st.d(v).hist in m.MEMBER else seen.get(v)
+                    members.add(v) if st.d(v).hist in m.MEMBER else None
+                names[v] = seen
+            obs["names"], obs["members"] = names, sorted(members)
+            l3 = {}
+            for a in up:
+                for b in up:
+                    if a != b:
+                        l3[f"{a}>{b}"] = self._l3(a, b, names)
+            obs["l3"], obs["dns"] = l3, dict(l3)
+            if time.time() > deadline or all(l3[k] == want["l3"][k] for k in l3 if k in want["l3"]):
+                break
+        obs.update({k: v for k, v in self.last.items()})
+        return obs
+
+    def _expose_to_peers(self, up):
+        """Each device offers its port to the devices it lists now (`--peer all`
+        only covers those present when it ran). Idempotent."""
+        for l in up:
+            d = self.devs[l]
+            peers = [self._name_seen(d, o) for o in up if o != l]
+            peers = [p for p in peers if p]
+            if peers:
+                self.run(d, ["expose", str(d.port), "--peer", ",".join(peers)], timeout=30)
+
+    def _l3(self, a, b, names):
+        da, db = self.devs[a], self.devs[b]
+        target = names.get(a, {}).get(b)
+        if not target:
+            return False
+        st = self.j(da, ["status"])
+        label = (st.get("names") or {}).get("label")
+        if label and "." not in target:
+            target = f"{target}.{label}"    # qualified: the proxy takes it as a mesh device with no system resolver
+        px = (st.get("proxy") or {})
+        addr, tp = px.get("addr"), px.get("token_path")
+        if not addr or not tp or not os.path.exists(tp):
+            return False
+        tok = open(tp).read().strip()
+        try:
+            r = subprocess.run(["curl", "-s", "-m", "8", "-x", f"socks5h://tunlion:{tok}@{addr}",
+                                f"http://{target}:{db.port}/"], capture_output=True, text=True, timeout=15)
+            return r.stdout.strip() == b
+        except Exception:
+            return False
