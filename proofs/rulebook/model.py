@@ -93,7 +93,7 @@ def _need(cond, why):
 def r_setup(s, d):
     _need(not s.set_up, "a mesh already exists")
     _need(s.d(d).hist == FRESH, f"{d} is not fresh")
-    return replace(s.with_dev(d, replace(s.d(d), hist=PRIMARY, name=d)), set_up=True)
+    return replace(s.with_dev(d, replace(s.d(d), hist=PRIMARY, name=host_name(d))), set_up=True)
 
 
 def _joinable(s, d, how):
@@ -107,18 +107,18 @@ def _joinable(s, d, how):
 
 def r_code_join(s, d):
     _joinable(s, d, "code")
-    return s.with_dev(d, replace(s.d(d), hist=CODE, name=d))
+    return s.with_dev(d, replace(s.d(d), hist=CODE, name=host_name(d)))
 
 
 def r_group_join(s, d):
     _joinable(s, d, "group")
-    return s.with_dev(d, replace(s.d(d), hist=GROUP, name=d))
+    return s.with_dev(d, replace(s.d(d), hist=GROUP, name=host_name(d)))
 
 
 def r_owned_join(s, d):
     _joinable(s, d, "ownedkey")
     # The key's name is signed at creation; here it is the label.
-    return s.with_dev(d, replace(s.d(d), hist=OWNEDKEY, name=d))
+    return s.with_dev(d, replace(s.d(d), hist=OWNEDKEY, name=host_name(d)))
 
 
 def r_owner_add(s, d):
@@ -131,7 +131,7 @@ def r_rename(s, d):
     _need(is_member(s, d), f"{d} is not a member")
     _need(primaries_online(s), "no owner-key device is online to sign it")
     n = s.d(d).renames + 1
-    return s.with_dev(d, replace(s.d(d), name=f"{d}-r{n}", renames=n, ghost=False))
+    return s.with_dev(d, replace(s.d(d), name=f"{host_name(d)}-r{n}", renames=n, ghost=False))
 
 
 def r_remove(s, d):
@@ -245,6 +245,12 @@ OUTCOMES = ("ok", "not-granted", "not-member", "offline", "revoked")
 LINK_VERDICTS = ("up", "suspect", "down", "none")
 
 # ------------------------------------------------------------- predictions
+def host_name(label: str) -> str:
+    """What a device of this label is called: never the bare label, since `b`
+    is the mesh's own search label and a device named so is not served."""
+    return f"dev-{label}"
+
+
 NAME_SUFFIX = "-<key>"     # four hex digits of the device's key
 
 

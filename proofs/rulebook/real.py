@@ -43,7 +43,7 @@ class Dev:
         self.proc = None
         self.web_proc = None
         self.key = None
-        self.current_name = label
+        self.current_name = m.host_name(label)
         self.phrase = None
 
 
@@ -191,7 +191,7 @@ class LocalMesh:
 
     def do_setup(self, st, d):
         d = self.devs[d]
-        rc, out = self.run(d, ["setup", "--posture", "files", "--primary-device", "--name", d.label,
+        rc, out = self.run(d, ["setup", "--posture", "files", "--primary-device", "--name", m.host_name(d.label),
                                 "--phrase-out", self.root + f"/{d.label}-phrase.txt", "--yes"])
         assert rc == 0, out
         d.phrase = open(self.root + f"/{d.label}-phrase.txt").read()
@@ -236,7 +236,7 @@ class LocalMesh:
         """The spoken-code ceremony: the owner's `add --for device --via code`
         and the joiner's `join CODE`, a person's Enter and `y` on the owner."""
         owner, j = self.owner_of(st), self.devs[label]
-        self.run(j, ["set", "name", label])
+        self.run(j, ["set", "name", m.host_name(label)])
         pa, fa = self._pty(owner, ["add", "--for", "device", "--via", "code"])
         got, buf = self._read_until(fa, r"press Enter for a generated pair", 20)
         assert got, "add did not ask for words: " + buf[-300:]
@@ -302,7 +302,7 @@ class LocalMesh:
         self._key_join(st, d, ["--group", "ci"])
 
     def do_owned_join(self, st, d):
-        self._key_join(st, d, ["--own-devices", "--name", d])
+        self._key_join(st, d, ["--own-devices", "--name", m.host_name(d)])
 
     def do_owner_add(self, st, d):
         dev = self.devs[d]
@@ -343,7 +343,7 @@ class LocalMesh:
 
     def do_rename(self, st, d):
         owner = self.owner_of(st)
-        new = f"{d}-r{st.d(d).renames + 1}"
+        new = f"{m.host_name(d)}-r{st.d(d).renames + 1}"
         self._ceremony(owner, ["devices", "rename", self._name_of(owner, d), new], r"Rename it\? \[y/N\]", "rename")
         self.devs[d].current_name = new
 

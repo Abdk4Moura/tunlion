@@ -598,6 +598,11 @@ pub(crate) fn normalize_new_name(input: &str) -> Result<String> {
             "'{label}' is shaped like a device key name (20 to 64 hex characters), which always means the device holding that key; give it a name with other letters, e.g. home-box"
         );
     }
+    if !filament_peerloop::dns::servable(&label) {
+        crate::bail_usage!(
+            "'{label}' cannot be a device name: the mesh uses it itself (the search label `b`, a name every host file holds) or it is only digits, so no device could be reached by it. Choose another, e.g. home-box"
+        );
+    }
     if label != input {
         ui::say(&ui::paint(ui::Tone::Dim, &format!("  named {label}")));
     }
@@ -959,6 +964,18 @@ mod tests {
         assert_eq!(crate::exit_codes::classify(&err), crate::exit_codes::ExitKind::UnknownDevice);
         // The full key is unique.
         assert!(matches!(resolve_known(&hex::encode(b), &known), Resolution::Unique(_)));
+    }
+
+    /// A name the mesh cannot serve (the search label `b`, a host-file name,
+    /// all digits) is refused when it is chosen: a device so named would have
+    /// no DNS name anywhere, silently.
+    #[test]
+    fn a_name_the_mesh_cannot_serve_is_refused_when_chosen() {
+        for bad in ["b", "B", "localhost", "12345"] {
+            let err = normalize_new_name(bad).unwrap_err();
+            assert_eq!(crate::exit_codes::classify(&err), crate::exit_codes::ExitKind::Usage, "{bad}");
+        }
+        assert_eq!(normalize_new_name("bee").unwrap(), "bee");
     }
 
     #[test]
