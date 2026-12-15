@@ -208,7 +208,28 @@ pub(crate) fn lockdown_problem_line(problem: &str) -> String {
 /// What status and the window say while lockdown is on (owner wording).
 pub(crate) const LOCKDOWN_LINE: &str = "Locked down: no remote access to this device";
 
-pub(crate) async fn status_cmd(json: bool) -> Result<()> {
+/// Everything `status` says in any rendering, gathered ONCE: the text, the
+/// JSON (served to every caller by the daemon, `read_verbs`) and the exit code
+/// are renderings of this one answer.
+pub(crate) struct Gathered {
+    pub h: crate::daemon_health::DaemonHealth,
+    pub pid_alive: Option<u32>,
+    pub responding: Option<bool>,
+    pub suspended: bool,
+    pub starting: Option<u32>,
+    pub signaling: Option<Value>,
+    pub read_lane: Option<Value>,
+    pub degraded: Option<String>,
+    pub linked: Option<Vec<String>>,
+    pub refused: Option<Vec<(String, String, u64)>>,
+    pub off_server: bool,
+    pub membership: Option<(filament_peerloop::authkey_access::SelfMembership, String)>,
+    pub code: i32,
+    pub proxy: Option<crate::proxy_state::ProxyInfo>,
+    pub daemon_version: Option<(crate::api_types::DaemonInfo, crate::update_cmd::Supervisor)>,
+}
+
+pub(crate) async fn gather() -> Gathered {
     let h = crate::daemon_health::check().await;
     let pid_alive = h.pid;
     let responding = h.responding;
@@ -229,15 +250,18 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     // JSON and the exit code are three renderings of ONE answer.
     let membership = crate::auth_keys::self_membership();
     let code = h.exit_code(crate::identity_flow::has_identity() || membership.is_some());
-    // ...and a reader that closes the pipe early (`status | head -1`) must not
-    // turn that answer into 0: the closed-pipe exit is this code (ui.rs).
-    crate::ui::exit_code_on_closed_pipe(code);
     // The SOCKS proxy runs inside the daemon, so it serves only while the
     // daemon answers: a frozen daemon's proxy record still names a live pid
     // and was reported `"proxy": {"running": true}`.
     let proxy = proxy_if_serving(responding, crate::proxy_state::current());
     let daemon_version = crate::daemon_version::current();
-    if json {
+    Gathered { h, pid_alive, responding, suspended, starting, signaling, read_lane, degraded, linked, refused, off_server, membership, code, proxy, daemon_version }
+}
+
+/// The JSON `status --json` prints, with the exit code it carries. Built here,
+/// in whichever process answers (`read_verbs`).
+pub(crate) async fn status_json() -> (Value, i32) {
+    let Gathered { h, pid_alive, responding, suspended, starting, signaling, read_lane, degraded, linked, refused, membership, code, proxy, daemon_version, .. } = gather().await;
         let pid = pid_alive;
         // `bound` is what the daemon actually serves, read from its own record
         // AND the live endpoint. The record alone is history: a matching PID
@@ -270,7 +294,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         let names_json = {
             crate::names_doctor::status_names_json(std::env::consts::OS, &crate::names_doctor::facts())
         };
-        ui::json_out(&json!({
+        let value = json!({
                 "verb": "status",
                 // `ok` is the exit code's answer: true only when a daemon
                 // serves this config dir and answers. `error` names why not.
@@ -353,12 +377,25 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 "partials": crate::recv_files::partials_json(
                     &crate::recv_files::inbox_to_check(pid.is_some()),
                 ),
-            }));
+            });
+    (value, code)
+}
+
+pub(crate) async fn status_cmd(json: bool) -> Result<()> {
+    if json {
+        // The one read path: the running daemon answers every caller.
+        let (value, code) = crate::dispatch::read_verbs::answer_status().await?;
+        // A reader that closes the pipe early (`status | head -1`) must not
+        // turn the answer into 0: the closed-pipe exit is this code (ui.rs).
+        crate::ui::exit_code_on_closed_pipe(code);
+        ui::json_out(&value);
         return match code {
             0 => Ok(()),
             code => Err(crate::exit_codes::exit_with(code)),
         };
     }
+    let Gathered { h, pid_alive, responding, suspended, starting, signaling: _, read_lane: _, degraded, linked, refused, off_server, membership, code, proxy, daemon_version } = gather().await;
+    crate::ui::exit_code_on_closed_pipe(code);
     if !crate::identity_flow::has_identity() && membership.is_none() {
         let why = if crate::auth_keys::departed_at().is_some() {
             crate::auth_keys::KEY_DEVICE_LEFT

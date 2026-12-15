@@ -16,6 +16,8 @@ pub(crate) enum ReadVerb {
     Devices,
     /// This device's own address, or the named device's.
     Addr(Option<String>),
+    /// The health document; its exit code travels with it.
+    Status,
 }
 
 impl ReadVerb {
@@ -23,6 +25,7 @@ impl ReadVerb {
         match self {
             ReadVerb::Devices => json!({ "op": "read", "verb": "devices" }),
             ReadVerb::Addr(d) => json!({ "op": "read", "verb": "addr", "device": d }),
+            ReadVerb::Status => json!({ "op": "read", "verb": "status" }),
         }
     }
 
@@ -32,6 +35,7 @@ impl ReadVerb {
         match v["verb"].as_str()? {
             "devices" => Some(ReadVerb::Devices),
             "addr" => Some(ReadVerb::Addr(v["device"].as_str().map(str::to_string))),
+            "status" => Some(ReadVerb::Status),
             _ => None,
         }
     }
@@ -43,7 +47,17 @@ pub(crate) async fn build(verb: &ReadVerb) -> Result<Value> {
     match verb {
         ReadVerb::Devices => devices().await,
         ReadVerb::Addr(device) => addr(device.as_deref()).await,
+        ReadVerb::Status => {
+            let (value, code) = crate::status_cmd::status_json().await;
+            Ok(json!({ "document": value, "code": code }))
+        }
     }
+}
+
+/// `status --json`'s document and the exit code it carries, from the one path.
+pub(crate) async fn answer_status() -> Result<(Value, i32)> {
+    let v = answer(&ReadVerb::Status).await?;
+    Ok((v["document"].clone(), v["code"].as_i64().unwrap_or(1) as i32))
 }
 
 /// The answer to `verb`: from the running daemon when one answers (every
@@ -160,12 +174,12 @@ mod tests {
     /// client cannot ask the daemon to build anything else.
     #[test]
     fn the_wire_names_exactly_the_read_verbs() {
-        for v in [ReadVerb::Devices, ReadVerb::Addr(None), ReadVerb::Addr(Some("mac".into()))] {
+        for v in [ReadVerb::Devices, ReadVerb::Status, ReadVerb::Addr(None), ReadVerb::Addr(Some("mac".into()))] {
             assert_eq!(ReadVerb::from_wire(&v.wire()), Some(v));
         }
         assert_eq!(ReadVerb::from_wire(&json!({ "op": "read", "verb": "remove" })), None);
         assert_eq!(ReadVerb::from_wire(&json!({ "op": "read" })), None);
-        assert_eq!(ReadVerb::from_wire(&json!({ "op": "read", "verb": "status" })), None, "status is not served yet");
+        assert_eq!(ReadVerb::from_wire(&json!({ "op": "read", "verb": "status" })), Some(ReadVerb::Status));
     }
 
     /// A read verb asks the running daemon FIRST, before it opens any store:
@@ -184,9 +198,11 @@ mod tests {
         let arms = [
             ("devices --json", arm(src, "None if json || ui_caps.json =>", "                None => {")),
             ("addr", arm(src, "Cmd::Addr { device, v4 } =>", "Cmd::Id { action } =>")),
+            ("status --json", arm(include_str!("../status_cmd.rs"), "pub(crate) async fn status_cmd(json: bool)", "let Gathered {")),
         ];
         for (what, body) in arms {
-            assert!(body.contains("read_verbs::answer("), "{what}: does not use the one read path");
+            assert!(body.contains("read_verbs::answer"), "{what}: does not use the one read path");
+            assert!(!body.contains("gather()"), "{what}: gathers the facts itself");
             for store in ["devices_load(", "known_devices(", "given_names_here(", "PersistentAccessStore", "listing_snapshot", "config_get(", "load_identity("] {
                 assert!(!body.contains(store), "{what}: reads a store itself ({store}) instead of asking the daemon");
             }
