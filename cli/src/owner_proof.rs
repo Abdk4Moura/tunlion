@@ -2930,7 +2930,7 @@ async fn add_touchid_key_cmd(
     // touch, made before the phrase is asked for so a refused prompt records
     // nothing. Its adder names this device and the same rank, so it counts.
     let declaration = sign_object_named(config_dir, obj.clone(), verifier)?;
-    let (signed, counter_upd) = sign_with_owner_auth(config_dir, ps, obj, auth, false, false, verifier)?;
+    let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(config_dir, ps, obj, auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, verifier)?;
     require_phrase_signed(ps.store(), &signed)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     ps.insert_signed(&declaration).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
@@ -3165,7 +3165,7 @@ pub(crate) async fn owner_cmd(
                 },
             };
             foreign_add_needs_phrase(&auth, &key_hex)?;
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, false, &verifier)?;
+            let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, &verifier)?;
             require_phrase_signed(ps.store(), &signed)?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
@@ -3209,7 +3209,7 @@ pub(crate) async fn owner_cmd(
                 Some(ref pk_hex) => {
                     let (signed, pub_bytes) =
                         add_remote_owner_device_key(&mut ps, &label, target_dev, pk_hex, &auth, |ps, obj| {
-                            sign_with_owner_auth(&config_dir, ps, obj, &auth, false, false, &verifier)
+                            crate::owner_ceremony::sign_blocking(&config_dir, ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, &verifier)
                         })?;
                     (signed, pub_bytes, Ok(()))
                 }
@@ -3218,7 +3218,7 @@ pub(crate) async fn owner_cmd(
                         bail_usage!("--public-key <64-hex> is required when adding another device's owner key");
                     }
                     let added = add_local_owner_device_key(&config_dir, &mut ps, &label, target_dev, |ps, obj| {
-                        sign_with_owner_auth(&config_dir, ps, obj, &auth, true, true, &verifier)
+                        crate::owner_ceremony::sign_blocking(&config_dir, ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: true, touchid: true }, &verifier)
                     })?;
                     (added.signed, added.public, added.key_file)
                 }
@@ -3327,7 +3327,7 @@ pub(crate) async fn owner_cmd(
                 }
             }
 
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, false, &verifier)?;
+            let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, &verifier)?;
             let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
             let now = now_utc_secs();
             check_cred_removal_allowed(
