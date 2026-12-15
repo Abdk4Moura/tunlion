@@ -17,7 +17,10 @@ the dns-resolver workflow).
 from __future__ import annotations
 
 import os
+import shutil
+import socket
 import subprocess
+import threading
 
 from .real import LocalMesh
 
@@ -46,6 +49,26 @@ for _ in range(struct.unpack('>H', r[6:8])[0]):
 RESPONDER = "fdf1:1af7:c30d::53"
 
 
+def nxdomain_upstream(stop):
+    """The host's upstream DNS as the daemons' namespaces see it: every name is
+    absent (NXDOMAIN). Without an upstream that answers, the daemon's check
+    'does this name resolve elsewhere' never settles and no name is served."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((HOST, 53))
+    s.settimeout(0.5)
+    while not stop.is_set():
+        try:
+            q, peer = s.recvfrom(1500)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        if len(q) >= 12:
+            s.sendto(q[:2] + b"\x81\x83" + q[4:6] + b"\0\0\0\0\0\0" + q[12:], peer)
+    s.close()
+
+
 def sh(*cmd, check=True):
     return subprocess.run(cmd, check=check, capture_output=True, text=True)
 
@@ -66,12 +89,17 @@ class NetnsMesh(LocalMesh):
         sh("ip", "link", "add", BRIDGE, "type", "bridge")
         sh("ip", "addr", "add", f"{HOST}/24", "dev", BRIDGE)
         sh("ip", "link", "set", BRIDGE, "up")
+        self.stop_dns = threading.Event()
+        threading.Thread(target=nxdomain_upstream, args=(self.stop_dns,), daemon=True).start()
         try:
             super().start(labels)
             for i, l in enumerate(sorted(labels)):
                 ns = f"tlm{i}"
                 self.ns[l] = ns
                 sh("ip", "netns", "add", ns)
+                os.makedirs(f"/etc/netns/{ns}", exist_ok=True)
+                with open(f"/etc/netns/{ns}/resolv.conf", "w") as f:
+                    f.write(f"nameserver {HOST}\n")
                 sh("ip", "link", "add", f"tlh{i}", "type", "veth", "peer", "name", f"tlg{i}")
                 sh("ip", "link", "set", f"tlg{i}", "netns", ns)
                 sh("ip", "link", "set", f"tlh{i}", "master", BRIDGE)
@@ -122,8 +150,11 @@ class NetnsMesh(LocalMesh):
     def stop(self):
         self.diagnose()
         super().stop()
+        if getattr(self, "stop_dns", None):
+            self.stop_dns.set()
         for ns in self.ns.values():
             sh("ip", "netns", "del", ns, check=False)
+            shutil.rmtree(f"/etc/netns/{ns}", ignore_errors=True)
         for i in range(len(self.ns)):
             sh("ip", "link", "del", f"tlh{i}", check=False)
         sh("ip", "link", "del", BRIDGE, check=False)
@@ -131,7 +162,11 @@ class NetnsMesh(LocalMesh):
 
     # -------------------------------------------------------------- the device
     def prefix(self, d):
-        p = ["ip", "netns", "exec", self.ns[d.label]]
+        # The namespace shares /run with the host: hide the host's system bus, or
+        # a daemon here would reach the host's systemd-resolved (whose link
+        # numbers are the host's) and change the host's links.
+        p = ["ip", "netns", "exec", self.ns[d.label], "unshare", "--mount", "sh", "-c",
+             'mount -t tmpfs tmpfs /run/dbus && exec "$@"', "sh"]
         if self.service == "user":
             p += ["setpriv", f"--reuid={USER_UID}", f"--regid={USER_UID}", "--clear-groups",
                   "--inh-caps=+net_admin", "--ambient-caps=+net_admin"]

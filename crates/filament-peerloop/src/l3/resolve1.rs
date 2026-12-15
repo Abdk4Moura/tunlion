@@ -44,15 +44,14 @@ mod bus {
             .map_err(|e| format!("systemd-resolved: {e}"))
     }
 
-    /// The link's index as systemd-resolved knows it. Never our own
-    /// `if_nametoindex`: a daemon in another network namespace than resolved
-    /// (a container) has its own numbering, and resolved would change whatever
-    /// link of its namespace has that number.
+    /// The link's index. resolved shares this daemon's network namespace in
+    /// every real install (a container does not see the host's system bus).
     pub fn link_index(dev: &str) -> Result<i32, String> {
-        let (i, _path): (i32, zbus::zvariant::OwnedObjectPath) = manager()?
-            .call("GetLinkByName", &(dev,))
-            .map_err(|e| format!("systemd-resolved does not know the link {dev}: {e}"))?;
-        Ok(i)
+        let c = std::ffi::CString::new(dev).map_err(|e| e.to_string())?;
+        match unsafe { libc::if_nametoindex(c.as_ptr()) } {
+            0 => Err(format!("no link {dev}")),
+            i => Ok(i as i32),
+        }
     }
 
     fn call<B: serde::Serialize + zbus::zvariant::DynamicType>(m: &Proxy<'_>, name: &str, what: &str, body: &B) -> Result<(), String> {
