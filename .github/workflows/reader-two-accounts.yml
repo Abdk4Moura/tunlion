@@ -7,6 +7,13 @@ name: reader-two-accounts
 
 on:
   workflow_dispatch:
+  # A new workflow cannot be dispatched from a branch, so a change to the
+  # script or this file on the working branch runs it.
+  push:
+    branches: [work/fresh-mesh]
+    paths:
+      - scripts/reader-two-accounts.sh
+      - .github/workflows/reader-two-accounts.yml
 
 permissions:
   contents: read
