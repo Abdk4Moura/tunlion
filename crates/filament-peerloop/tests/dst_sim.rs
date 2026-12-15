@@ -1069,3 +1069,38 @@ fn test_lan_peer_restart_link_down_exec_reconnects() {
         out.exec_results[2]
     );
 }
+
+/// A member goes silent (a partition drops every packet, nothing closes): every
+/// viewer reads its link as not Up within the bound and never reads Up again
+/// without an answer. Up must mean the peer answered on this link recently.
+#[test]
+fn test_silent_partition_of_a_member_reads_not_up_within_the_bound() {
+    let cut = 8_000;
+    let mut cfg = fleet_config(11, vec![]);
+    cfg.duration_ms = 40_000;
+    cfg.schedule = vec![ScheduledFault {
+        at_ms: cut,
+        fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
+    }];
+    // Just before the cut (Up, so the test is not vacuous), then every second
+    // from the Suspect bound (6 s) plus one beat (2 s) onward.
+    let mut at = vec![cut - 1_000];
+    at.extend((8..=30).map(|s| cut + s * 1_000));
+    cfg.list_warm_queries = at.iter().map(|t| ("alpha".to_string(), *t)).collect();
+    let out = SimWorld::run(cfg);
+    let up = |i: usize| -> bool {
+        out.list_warm_results[i].response["links"]
+            .as_array()
+            .map(|ls| ls.iter().any(|l| l["name"] == "bravo" && l["state"] == "up"))
+            .unwrap_or(false)
+    };
+    assert!(up(0), "bravo must be Up before the partition: {:?}", out.list_warm_results[0]);
+    for (i, t) in at.iter().enumerate().skip(1) {
+        assert!(
+            !up(i),
+            "alpha still reads bravo Up {} ms after the partition (bound: 6 s Suspect + one beat): {:?}",
+            t - cut,
+            out.list_warm_results[i]
+        );
+    }
+}
