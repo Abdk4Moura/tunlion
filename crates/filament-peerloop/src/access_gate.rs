@@ -798,6 +798,14 @@ pub fn route_via_in(
 /// peer one of ours", for the overlay as for a shell or a file. Pure over a
 /// store snapshot.
 pub fn peer_is_member_in(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> bool {
+    // A device the owner removed or froze is itself outside the mesh: it has
+    // no members to route to, whoever it still holds a link to.
+    if matches!(
+        access_store::standing_of(store, Some(self_key), local, self_key, clock_now),
+        access_store::Standing::Removed | access_store::Standing::Frozen
+    ) {
+        return false;
+    }
     !matches!(
         access_store::classify_peer_scope(store, Some(self_key), local, peer, clock_now),
         access_store::GossipPeerScope::Outsider(_)

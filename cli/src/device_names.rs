@@ -20,25 +20,7 @@ use crate::cli_def::{Cmd, DevicesAction};
 use crate::ui;
 use anyhow::Result;
 
-/// The label rule for a name a person typed. Same character rule as the
-/// hostname default (`short_host_label`), applied to the whole input: a typed
-/// name is not a hostname, so `home.box` means `home-box`, not the first DNS label
-/// `pop`. None when nothing usable is left (`"!!!"`), which the caller refuses
-/// rather than silently storing `device`. Pure.
-pub(crate) fn user_label(input: &str) -> Option<String> {
-    let mut label = String::new();
-    for c in input.trim().chars() {
-        let c = c.to_ascii_lowercase();
-        let c = if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' };
-        if c == '-' && (label.is_empty() || label.ends_with('-')) {
-            continue;
-        }
-        label.push(c);
-    }
-    let label: String = label.trim_end_matches('-').chars().take(63).collect();
-    let label = label.trim_end_matches('-').to_string();
-    (!label.is_empty()).then_some(label)
-}
+pub(crate) use filament_peerloop::owner_plan::user_label;
 
 /// The comparison key for the forgiving lookup: the label with its dashes
 /// dropped, so `home-box`, `homebox`, `HomeBox` and `home box` share one key. Pure.
@@ -1001,30 +983,6 @@ mod addr_tests {
         for asked in ["dovm", key_name.as_str()] {
             assert_eq!(key_named(&known, &given, asked), Some(key), "{asked}");
         }
-    }
-}
-
-/// How many other devices this one knows: every device the one resolver
-/// lists (pairing records, owner Enrols, roster entries, join-key members),
-/// not only the pairing records. The one count `status` prints.
-pub(crate) fn known_device_count() -> usize {
-    count_others(&known_devices())
-}
-
-/// The devices of `known` other than this one. Pure.
-pub(crate) fn count_others(known: &[Known]) -> usize {
-    known.iter().filter(|k| !k.is_self).count()
-}
-
-#[cfg(test)]
-mod count_tests {
-    use super::*;
-
-    #[test]
-    fn the_count_includes_owner_enrolled_devices_and_not_this_one() {
-        let k = |n: &str, key: u8, me: bool| Known { name: n.into(), key: Some([key; 32]), addr: None, is_self: me };
-        assert_eq!(count_others(&[k("me", 1, true), k("dovm", 2, false), k("nas", 3, false)]), 2);
-        assert_eq!(count_others(&[k("me", 1, true)]), 0);
     }
 }
 

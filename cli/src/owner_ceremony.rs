@@ -287,12 +287,14 @@ mod tests {
     }
 
     /// No command signs an owner object, queues one or prints its challenge
-    /// itself: the ceremony is the only caller of the signer and the queue.
+    /// itself, whichever key source it uses (an owner key, Touch ID, a
+    /// roaming key, the phrase): the ceremony is the only caller of the signer
+    /// and the queue. `owner_proof.rs` defines the signer and calls it nowhere.
     /// (Pure scan of the CLI's production sources.)
     #[test]
     fn no_command_signs_an_owner_object_outside_the_ceremony() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let allowed = ["owner_ceremony.rs", "owner_sign.rs", "owner_proof.rs"];
+        let allowed = ["owner_ceremony.rs", "owner_sign.rs"];
         let needles = [
             "owner_sign::sign_now(",
             "owner_sign::queue(",
@@ -316,7 +318,13 @@ mod tests {
                 let src = std::fs::read_to_string(&p).unwrap();
                 let src = src.split("#[cfg(test)]").next().unwrap_or("");
                 for n in needles {
-                    if src.contains(n) {
+                    // The signer's own definitions (and the docs naming them)
+                    // are not callers.
+                    let calls = src.lines().filter(|l| {
+                        let t = l.trim_start();
+                        l.contains(n) && !t.starts_with("//") && !t.contains("fn ")
+                    });
+                    if calls.count() > 0 {
                         offenders.push(format!("{name}: {n}"));
                     }
                 }
@@ -337,5 +345,18 @@ mod tests {
             assert!(!confirm.contains(n), "pending confirm must not call {n} itself");
         }
         assert!(confirm.contains("owner_ceremony::confirm_queue("));
+    }
+
+    /// What a removal offers and signs is the shared plan
+    /// (`filament_peerloop::owner_plan`): the terminal keeps no rule of its own,
+    /// so the app and the desktop render the same screen.
+    #[test]
+    fn the_removal_screen_is_the_shared_plan() {
+        let src = include_str!("freeze_cmd.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap();
+        for own in ["fn default_keep", "fn keepable", "fn plan_keep", "fn undone", "fn needs_rank2", "fn protected_devices"] {
+            assert!(!production.contains(own), "freeze_cmd defines {own} itself instead of owner_plan");
+        }
+        assert!(production.contains("removal_items(") && production.contains("removal_objects("));
     }
 }

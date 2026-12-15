@@ -242,9 +242,9 @@
       "second_sources": []
     },
     "link_verdict": {
-      "says": "Link consumers use the generation's verdict; only Up is live.",
+      "says": "Link consumers use the generation's verdict; only Up is live. Silent partition of a member: every viewer reads it not Up within 6 s + one beat (dst_sim, green on the real link code; the netns gate confirms).",
       "model": null,
-      "model_gap": "observed through link_online's `links` field",
+      "model_gap": "observed through link_online's `links` field; the transition 'silent partition -> not Up within the bound' is held by crates/filament-peerloop/tests/dst_sim.rs::test_silent_partition_of_a_member_reads_not_up_within_the_bound",
       "code": [
         "crates/filament-peerloop/src/link_manager/liveness.rs"
       ],

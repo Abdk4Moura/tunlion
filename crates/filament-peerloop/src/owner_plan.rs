@@ -1,0 +1,258 @@
+//! What an owner's removal offers and signs, decided once, for every client.
+//!
+//! The terminal's screen, the app's and the desktop's all render THIS plan:
+//! which items the removed device added with its owner keys, which of them can
+//! be kept (re-signed in the same confirmation), which are kept by default,
+//! and what the one confirmation signs. No client keeps a rule of its own.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use tunlion_objects::{DeviceKey, Kind, Object, Store};
+
+use crate::access_store::{
+    added_by_device, device_id, effective_now, hash_id, now_utc_secs, AddedItem, PersistentAccessStore,
+};
+
+/// Whether keeping an item is offered as the default: only a freeze or a
+/// removal (design section 4), and never one of the confirming device or of
+/// a device holding a live owner credential (that would redo a thief's spite
+/// freeze of your own devices). Pure.
+pub fn default_keep(o: &Object, protected: &BTreeSet<DeviceKey>) -> bool {
+    match o {
+        Object::Freeze { device } | Object::Remove { device } => !protected.contains(device),
+        _ => false,
+    }
+}
+
+/// Whether an item can be re-signed on the removal screen. Credentials are
+/// never batched (added again on their own), and a join key's secret was on
+/// the removed device, so it is made again rather than kept. Pure.
+pub fn keepable(o: &Object) -> bool {
+    tunlion_owner_proof::batch::batchable(o.kind()).is_ok() && !matches!(o.kind(), Kind::Batch | Kind::AuthKey | Kind::OwnedKey)
+}
+
+/// Whether an item was already undone, so removal never offers it: a freeze
+/// an unfreeze names, a grant a revoke names, or a revoke or an unfreeze
+/// whose object the store does not hold. Pure.
+pub fn undone(store: &Store, it: &AddedItem) -> bool {
+    let names_it = |want: Kind| {
+        store.iter().any(|(_, s)| {
+            let hit = |o: &Object| match (o, want) {
+                (Object::Unfreeze { freeze }, Kind::Unfreeze) => *freeze == it.name,
+                (Object::Revoke { grant }, Kind::Revoke) => *grant == it.name,
+                _ => false,
+            };
+            match &s.object {
+                Object::Batch { items } => items.iter().any(|i| hit(&i.object)),
+                o => hit(o),
+            }
+        })
+    };
+    match &it.object {
+        Object::Freeze { .. } => names_it(Kind::Unfreeze),
+        Object::Grant(_) => names_it(Kind::Revoke),
+        Object::Revoke { grant: h } | Object::Unfreeze { freeze: h } => store.named(h).is_none(),
+        _ => false,
+    }
+}
+
+/// The keep decision for each item. With a person at the prompt the default
+/// is [`default_keep`] (the person then answers for each item); without
+/// one, only what `keep` names is kept. `keep` names items by a prefix of
+/// their name. Pure.
+pub fn plan_keep(
+    items: &[AddedItem],
+    keep: &[String],
+    protected: &BTreeSet<DeviceKey>,
+    prompted: bool,
+) -> Vec<bool> {
+    let named = |list: &[String], it: &AddedItem| {
+        let n = hash_id(&it.name);
+        list.iter().any(|p| !p.trim().is_empty() && n.starts_with(&p.trim().to_ascii_lowercase()))
+    };
+    items
+        .iter()
+        .map(|it| {
+            keepable(&it.object) && (named(keep, it) || (prompted && default_keep(&it.object, protected)))
+        })
+        .collect()
+}
+
+/// Whether re-signing `objects` needs rank-2 owner proof: a kept freeze or
+/// removal is re-signed at rank 2 or more, so it does not lapse with a
+/// rank-1 key (design section 4). `objects[0]` is the removal itself. Pure.
+pub fn needs_rank2(objects: &[Object]) -> bool {
+    objects.iter().skip(1).any(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. }))
+}
+
+/// This device and every device holding a live owner credential.
+pub fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet<DeviceKey> {
+    let clock = now_utc_secs();
+    let now = effective_now(clock, ps.store(), Some(me), ps.local_state());
+    let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), clock);
+    let e = b.engine(now);
+    let mut out: BTreeSet<DeviceKey> = ps
+        .store()
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            // the holder its deciding declarations name, while it is live
+            Object::Genesis { cred } | Object::CredAdd { cred } => cred.held_on.filter(|d| {
+                let (live, declared) = e.credential(&crate::access_store::cred_id(&cred.key));
+                live && declared.and_then(|(_, h)| h) == Some(device_id(d))
+            }),
+            _ => None,
+        })
+        .collect();
+    out.insert(*me);
+    out
+}
+
+
+/// The label rule for a name a person typed. Same character rule as the
+/// hostname default (`short_host_label`), applied to the whole input: a typed
+/// name is not a hostname, so `home.box` means `home-box`, not the first DNS label
+/// `pop`. None when nothing usable is left (`"!!!"`), which the caller refuses
+/// rather than silently storing `device`. Pure.
+pub fn user_label(input: &str) -> Option<String> {
+    let mut label = String::new();
+    for c in input.trim().chars() {
+        let c = c.to_ascii_lowercase();
+        let c = if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' };
+        if c == '-' && (label.is_empty() || label.ends_with('-')) {
+            continue;
+        }
+        label.push(c);
+    }
+    let label: String = label.trim_end_matches('-').chars().take(63).collect();
+    let label = label.trim_end_matches('-').to_string();
+    (!label.is_empty()).then_some(label)
+}
+
+/// The `Rename` the owner signs: `want` cleaned to a label, made distinct from
+/// every other device's name. None when no usable name is left. Pure over `taken`.
+pub fn rename_object(
+    taken: &BTreeMap<[u8; 32], String>,
+    device: [u8; 32],
+    want: &str,
+    at: u64,
+) -> Option<Object> {
+    let name = crate::access_store::unique_device_name(taken, &device, &user_label(want)?);
+    Some(Object::Rename { device, name, at })
+}
+
+/// One item of a removal screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanItem {
+    pub item: AddedItem,
+    /// It can be re-signed with the removal ([`keepable`]); otherwise it is
+    /// removed with the device and `why_not` says what happens instead.
+    pub keepable: bool,
+    /// Whether the screen pre-ticks it.
+    pub keep: bool,
+    pub why_not: Option<String>,
+}
+
+/// The items `device` added that a removal still has to decide, each with its
+/// default. `keep` names items by a hash prefix (a run with no person);
+/// `prompted` is a person at the prompt (the defaults then apply). Pure over
+/// the store.
+pub fn removal_items(
+    ps: &PersistentAccessStore,
+    me: &DeviceKey,
+    device: &DeviceKey,
+    keep: &[String],
+    prompted: bool,
+) -> Vec<PlanItem> {
+    let items: Vec<AddedItem> =
+        added_by_device(ps.store(), device).into_iter().filter(|it| !undone(ps.store(), it)).collect();
+    let protected = protected_devices(ps, me);
+    let keeps = plan_keep(&items, keep, &protected, prompted);
+    items
+        .into_iter()
+        .zip(keeps)
+        .map(|(item, keep)| {
+            let keepable = keepable(&item.object);
+            let why_not = (!keepable).then(|| match &item.object {
+                Object::CredAdd { cred } => {
+                    let resting = ps.store().iter().filter(|(_, x)| x.signer == cred.key).count();
+                    format!("a credential, added again on its own; {resting} object(s) signed with it stop counting")
+                }
+                Object::AuthKey { .. } | Object::OwnedKey { .. } => "a join key, made again rather than kept".to_string(),
+                _ => "cannot be re-signed here".to_string(),
+            });
+            PlanItem { item, keepable, keep, why_not }
+        })
+        .collect()
+}
+
+/// What the one confirmation signs: the removal, then each kept item once.
+/// Pure.
+pub fn removal_objects(device: DeviceKey, items: &[PlanItem], keeps: &[bool]) -> Vec<Object> {
+    let mut objects = vec![Object::Remove { device }];
+    for (it, k) in items.iter().zip(keeps) {
+        if *k && !objects.contains(&it.item.object) {
+            objects.push(it.item.object.clone());
+        }
+    }
+    objects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tunlion_objects::{Credential, CredKind, Grant, GrantVerb, Grantee, PublicKey, Target, Verb};
+
+    fn item(n: u8, object: Object) -> AddedItem {
+        AddedItem { name: [n; 32], object, signer: PublicKey::ed25519([9; 32]) }
+    }
+
+    #[test]
+    fn only_freezes_and_removals_of_other_devices_keep_by_default_and_only_with_a_person() {
+        let me = [7; 32];
+        let x1 = item(1, Object::Enrol { device: [1; 32], until: None, name: None });
+        let fr = item(2, Object::Freeze { device: [2; 32] });
+        let gr = item(3, Object::Grant(Grant {
+            intro: None,
+            from: Grantee::Group("laptops".into()),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Group("servers".into()),
+            until: None,
+        }));
+        let cred = item(4, Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519([4; 32]), label: "x".into(), held_on: None },
+        });
+        let spite = item(5, Object::Remove { device: me });
+        let kr = item(6, Object::KeyRevoke { key_id: [6; 8], at: 1 });
+        let ak = item(8, Object::AuthKey {
+            key_id: [8; 8], public: [8; 32], groups: vec!["ci".into()], uses: None, expires: 9, ephemeral: false,
+        });
+        let items = vec![x1, fr, gr, cred, spite, kr, ak];
+        let protected: BTreeSet<DeviceKey> = [me].into();
+        // a person at the prompt: only the freeze of another device is pre-ticked
+        assert_eq!(plan_keep(&items, &[], &protected, true), vec![false, true, false, false, false, false, false]);
+        // no person: nothing is kept unless named
+        assert_eq!(plan_keep(&items, &[], &protected, false), vec![false; 7]);
+        // named: the rule is kept; a credential or a join key never
+        let keep = vec![hex::encode([3u8; 4]), hex::encode([4u8; 4]), hex::encode([8u8; 4])];
+        assert_eq!(plan_keep(&items, &keep, &protected, false), vec![false, false, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn a_kept_freeze_or_removal_needs_rank2() {
+        let rm = Object::Remove { device: [1; 32] };
+        assert!(!needs_rank2(std::slice::from_ref(&rm)));
+        assert!(!needs_rank2(&[rm.clone(), Object::Enrol { device: [2; 32], until: None, name: None }]));
+        assert!(needs_rank2(&[rm.clone(), Object::Freeze { device: [2; 32] }]));
+        assert!(needs_rank2(&[rm, Object::Remove { device: [3; 32] }]));
+    }
+
+
+    #[test]
+    fn what_the_confirmation_signs_is_the_removal_then_each_kept_item_once() {
+        let it = |n: u8, o: Object| PlanItem { item: AddedItem { name: [n; 32], object: o, signer: PublicKey::ed25519([9; 32]) }, keepable: true, keep: false, why_not: None };
+        let fr = Object::Freeze { device: [2; 32] };
+        let items = vec![it(1, fr.clone()), it(2, fr.clone()), it(3, Object::Remove { device: [3; 32] })];
+        let got = removal_objects([1; 32], &items, &[true, true, false]);
+        assert_eq!(got, vec![Object::Remove { device: [1; 32] }, fr]);
+    }
+}

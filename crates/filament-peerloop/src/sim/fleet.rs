@@ -205,7 +205,7 @@ impl SimFleet {
 
     /// Sign a roster with the owner key.
     pub fn sign_roster(&self, roster: &filament_id::MeshRoster) -> Result<[u8; 64]> {
-        roster.sign(self.owner.keypair())
+        roster.sign(&self.owner)
     }
 
     /// The owner's roster lists this device key.

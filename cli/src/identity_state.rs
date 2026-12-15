@@ -59,7 +59,13 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
     // name or the name its requests go under.
     let devices = crate::device_names::known_devices();
     if devices.iter().any(|k| k.name == name || k.addr.as_deref() == Some(name)) {
-        return Ok(());
+        // A device the owner removed or froze is known, and refused in the
+        // owner's words before anything is dialled, for every verb that
+        // asks here.
+        return match crate::device_names::named_standing_refusal(name) {
+            Some(why) => Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, format!("'{name}' refused: {why}"))),
+            None => Ok(()),
+        };
     }
     let known: Vec<String> = devices.into_iter().map(|k| k.name).collect();
     // Classified, not left to the text: an unknown device is exit 3 for every
@@ -684,5 +690,19 @@ mod forgotten_admission_tests {
             None => unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") },
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod standing_in_the_resolver_tests {
+    /// The one target resolver says a removed or frozen device's standing
+    /// itself, so no verb that takes a device (send, shell, mount, forward,
+    /// expose, sync) dials it and reports "not granted".
+    #[test]
+    fn the_target_resolver_refuses_a_device_out_of_the_mesh() {
+        let src = include_str!("identity_state.rs");
+        let body = &src[src.find("pub(crate) fn require_known_device").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("named_standing_refusal("), "require_known_device must ask the one membership answer");
     }
 }

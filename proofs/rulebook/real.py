@@ -329,37 +329,46 @@ class LocalMesh:
         assert rc == 0, out
         dev.phrase = self._phrase(st)
 
-    def do_rename(self, st, d):
-        owner = self.owner_of(st)
-        new = f"{d}-r{st.d(d).renames + 1}"
-        rc, out = self.run(owner, ["devices", "rename", self._name_seen(owner, d), new, "--phrase-file", "-"],
-                           stdin=self._phrase(st))
-        assert rc == 0, out
+    def _name_of(self, viewer, d):
+        """How `viewer` names device `d` on the command line: the name its
+        devices list shows, or, for the viewer itself (never in its own list),
+        the name it answers as."""
+        if self.devs[d] is (self.devs[viewer] if isinstance(viewer, str) else viewer):
+            return self.devs[d].current_name
+        return self._name_seen(viewer, d)
 
-    def do_remove(self, st, d):
-        """Owner remove as a person does it on a primary: at a terminal, the
-        screen, `y`, and the owner key signs (no phrase). Without a terminal the
-        command only queues for `pending confirm` (F35), so the oracle drives
-        the terminal ceremony the product has."""
-        owner = self.owner_of(st)
-        pid, fd = self._pty(owner, ["remove", self._name_seen(owner, d)])
-        got, buf = self._read_until(fd, r"now\? \[y/N\]", 60)
-        assert got, "remove never asked: " + buf[-300:]
+    def _ceremony(self, owner, argv, question, what):
+        """An owner action as a person does it on a primary: at a terminal,
+        the screen, `y` to the ONE question, and the owner key signs (no
+        phrase). Without a terminal the command only queues for `pending
+        confirm` (F35), so the oracle drives the terminal ceremony the product
+        has, and asserts it asks nothing else."""
+        pid, fd = self._pty(owner, argv)
+        got, buf = self._read_until(fd, question, 60)
+        assert got, f"{what} never asked: " + buf[-300:]
         self._answer(fd, "y")
-        # One consent per ceremony: after the owner said yes nothing else
-        # is asked (no second "sign with this key?").
         got, buf = self._read_until(fd, r"Sign with", 6)
-        assert not got, "remove asked again after the owner's yes: " + buf[-300:]
+        assert not got, f"{what} asked again after the owner's yes: " + buf[-300:]
         self._read_until(fd, r"\Z\A", 20)
         try:
             done, status = os.waitpid(pid, os.WNOHANG)
             if not done:
                 os.kill(pid, signal.SIGTERM)
                 os.waitpid(pid, 0)
-                raise AssertionError("remove did not finish: " + buf[-300:])
+                raise AssertionError(f"{what} did not finish: " + buf[-300:])
         except ChildProcessError:
             pass
         os.close(fd)
+
+    def do_rename(self, st, d):
+        owner = self.owner_of(st)
+        new = f"{d}-r{st.d(d).renames + 1}"
+        self._ceremony(owner, ["devices", "rename", self._name_of(owner, d), new], r"Rename it\? \[y/N\]", "rename")
+        self.devs[d].current_name = new
+
+    def do_remove(self, st, d):
+        owner = self.owner_of(st)
+        self._ceremony(owner, ["remove", self._name_seen(owner, d)], r"now\? \[y/N\]", "remove")
 
     def do_grant(self, st, a, b):
         tgt = self.devs[b]

@@ -36,6 +36,7 @@ use tunlion_owner_proof::webauthn::{self, Assertion, RelyingParty, UserCheck};
 use tunlion_owner_proof::{OwnerVerifier, batch, challenge};
 use zeroize::Zeroizing;
 
+pub(crate) use filament_peerloop::owner_words::{cred_kind_name, describe_object};
 use crate::cli_def::{OwnerAction, OwnerAuthArgs, PendingAction};
 use crate::exit_codes::{ExitKind, err};
 use crate::platform::SecretFile;
@@ -342,137 +343,6 @@ fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
 pub(crate) fn sign_object_named(config_dir: &Path, object: Object, verifier: &OwnerVerifier) -> Result<Signed> {
     let reason = touch_reason(&object);
     crate::touchid::sign_object_for(config_dir, object, verifier, &reason)
-}
-
-pub(crate) fn describe_object(obj: &Object) -> String {
-    crate::access_target::shown(&describe_object_raw(obj))
-}
-
-fn describe_object_raw(obj: &Object) -> String {
-    let short_dev = |dk: &DeviceKey| -> String {
-        let h = device_id(dk);
-        h[..8].to_string()
-    };
-    let short_hash = |h: &Hash| -> String {
-        let s = hash_id(h);
-        s[..10].to_string()
-    };
-    let fmt_grantee = |g: &Grantee| -> String {
-        match g {
-            Grantee::Device(d) => short_dev(d),
-            Grantee::Group(name) => format!("group:{name}"),
-            Grantee::All => "everyone".to_string(),
-            Grantee::Mesh(m) => format!("mesh:{}", short_hash(m)),
-        }
-    };
-    let fmt_target = |t: &Target| -> String {
-        match t {
-            Target::Device(d) => short_dev(d),
-            Target::All => "all-devices".to_string(),
-            Target::Group(name) => format!("group:{name}"),
-            Target::Service(d, svc) => format!("{}/{svc}", short_dev(d)),
-            Target::ServiceGroup(name) => format!("svcgroup:{name}"),
-        }
-    };
-    let fmt_verb = |v: &GrantVerb| -> String {
-        match v {
-            GrantVerb::Use(Verb::Files) => "files".to_string(),
-            GrantVerb::Use(Verb::Folders) => "folders".to_string(),
-            GrantVerb::Use(Verb::Shell) => "shell".to_string(),
-            GrantVerb::Connect => "connect".to_string(),
-            GrantVerb::Route(p) => format!("route:{}/{}", p.addr(), p.len()),
-        }
-    };
-    let fmt_until = |u: Option<u64>| -> String {
-        match u {
-            Some(ts) => format!("until {ts}"),
-            None => "until revoked".to_string(),
-        }
-    };
-    match obj {
-        Object::Genesis { cred } => format!("genesis {} ({})", cred.label, cred_kind_name(cred.kind)),
-        Object::Mesh { window, until } => {
-            format!("mesh window {window}s ({})", fmt_until(*until))
-        }
-        Object::MeshName { name, .. } => format!("name this mesh '{name}' (devices answer as <device>.{name})"),
-        Object::CredAdd { cred } => format!("add credential {} ({})", cred.label, cred_kind_name(cred.kind)),
-        Object::CredRm { key, keep } if keep.is_empty() => format!("remove credential {}", cred_id(key)),
-        Object::CredRm { key, keep } => format!(
-            "remove credential {}, keeping {}",
-            cred_id(key),
-            keep.iter().map(cred_id).collect::<Vec<_>>().join(", ")
-        ),
-        // The full key: the person confirming compares it with the joining
-        // device's own screen.
-        Object::Enrol { device, until, name } => match name {
-            Some(n) => format!("enrol {} as {n} ({})", device_id(device), fmt_until(*until)),
-            None => format!("enrol {} ({})", device_id(device), fmt_until(*until)),
-        },
-        Object::Rename { device, name, .. } => format!("rename {} to {name}", device_id(device)),
-        Object::Remove { device } => format!("remove device {} (permanent)", device_id(device)),
-        Object::Freeze { device } => format!("freeze {} (its sessions close everywhere)", device_id(device)),
-        Object::Unfreeze { freeze } => format!("unfreeze {}", short_hash(freeze)),
-        Object::Tag { device, group } => format!("tag {} in {group}", short_dev(device)),
-        Object::SvcTag { device, service, group } => {
-            format!("tag service {}/{service} in {group}", short_dev(device))
-        }
-        Object::Link { mesh, petname, until } => {
-            format!("link mesh {petname} ({}, {})", short_hash(mesh), fmt_until(*until))
-        }
-        Object::Grant(g) => format!(
-            "allow {} -> {} on {} ({})",
-            fmt_grantee(&g.from),
-            fmt_verb(&g.verb),
-            fmt_target(&g.target),
-            fmt_until(g.until)
-        ),
-        // A revoke names a grant or an allowance by hash; the object alone
-        // does not say which.
-        Object::Revoke { grant } => format!("revoke grant or allowance {}", short_hash(grant)),
-        Object::Never { device, verb } => {
-            let v = match verb {
-                Verb::Files => "files",
-                Verb::Folders => "folders",
-                Verb::Shell => "shell",
-            };
-            format!("never {v} on {}", device_id(device))
-        }
-        Object::Exception { device, subject, verb, until } => {
-            let v = match verb {
-                Verb::Files => "files",
-                Verb::Folders => "folders",
-                Verb::Shell => "shell",
-            };
-            let end = until.map_or_else(|| "until revoked".to_string(), |t| format!("until {t}"));
-            format!("allow {v} on {} for {} {end}", short_dev(device), short_dev(subject))
-        }
-        Object::AuthKey { key_id, groups, uses, expires, ephemeral, .. } => format!(
-            "create join key {} (groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
-            hex::encode(key_id),
-            groups.join(","),
-            uses
-        ),
-        Object::OwnedKey { key_id, name, expires, .. } => format!(
-            "create join key {} for one of your own devices named {name} (1 use, expires {expires})",
-            hex::encode(key_id)
-        ),
-        Object::KeyRevoke { key_id, at } => {
-            format!("revoke join key {} at {at}", hex::encode(key_id))
-        }
-        Object::Answer { request, scope } => match scope {
-            Some(g) => format!("approve request {} ({})", short_hash(request), fmt_verb(&g.verb)),
-            None => format!("decline request {}", short_hash(request)),
-        },
-        other => format!("{}", other.kind().name()),
-    }
-}
-
-fn cred_kind_name(k: CredKind) -> &'static str {
-    match k {
-        CredKind::Passkey => "passkey",
-        CredKind::Phrase => "phrase",
-        CredKind::Device => "device",
-    }
 }
 
 pub(crate) fn verifier_from_args(auth: &OwnerAuthArgs) -> Result<OwnerVerifier> {
@@ -2930,7 +2800,7 @@ async fn add_touchid_key_cmd(
     // touch, made before the phrase is asked for so a refused prompt records
     // nothing. Its adder names this device and the same rank, so it counts.
     let declaration = sign_object_named(config_dir, obj.clone(), verifier)?;
-    let (signed, counter_upd) = sign_with_owner_auth(config_dir, ps, obj, auth, false, false, verifier)?;
+    let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(config_dir, ps, obj, auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, verifier)?;
     require_phrase_signed(ps.store(), &signed)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     ps.insert_signed(&declaration).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
@@ -3165,7 +3035,7 @@ pub(crate) async fn owner_cmd(
                 },
             };
             foreign_add_needs_phrase(&auth, &key_hex)?;
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, false, &verifier)?;
+            let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, &verifier)?;
             require_phrase_signed(ps.store(), &signed)?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
@@ -3209,7 +3079,7 @@ pub(crate) async fn owner_cmd(
                 Some(ref pk_hex) => {
                     let (signed, pub_bytes) =
                         add_remote_owner_device_key(&mut ps, &label, target_dev, pk_hex, &auth, |ps, obj| {
-                            sign_with_owner_auth(&config_dir, ps, obj, &auth, false, false, &verifier)
+                            crate::owner_ceremony::sign_blocking(&config_dir, ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, &verifier)
                         })?;
                     (signed, pub_bytes, Ok(()))
                 }
@@ -3218,7 +3088,7 @@ pub(crate) async fn owner_cmd(
                         bail_usage!("--public-key <64-hex> is required when adding another device's owner key");
                     }
                     let added = add_local_owner_device_key(&config_dir, &mut ps, &label, target_dev, |ps, obj| {
-                        sign_with_owner_auth(&config_dir, ps, obj, &auth, true, true, &verifier)
+                        crate::owner_ceremony::sign_blocking(&config_dir, ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: true, touchid: true }, &verifier)
                     })?;
                     (added.signed, added.public, added.key_file)
                 }
@@ -3327,7 +3197,7 @@ pub(crate) async fn owner_cmd(
                 }
             }
 
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, false, &verifier)?;
+            let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, &verifier)?;
             let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
             let now = now_utc_secs();
             check_cred_removal_allowed(

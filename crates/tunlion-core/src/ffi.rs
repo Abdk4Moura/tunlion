@@ -123,6 +123,32 @@ impl CoreSession {
         crate::owner_key::enrol(self.inner.config_dir(), &public_key, &words, signer.as_ref())
     }
 
+    /// The screen for an owner action started on this phone (remove, rename,
+    /// unfreeze): its title, lines, items with their defaults and the one
+    /// question, every sentence built by the core. Signs nothing.
+    pub fn owner_action_begin(
+        &self,
+        request: crate::OwnerActionRequest,
+        utc_offset_minutes: i32,
+    ) -> Result<crate::OwnerActionScreen, CoreError> {
+        crate::owner_action::begin(self.inner.config_dir(), utc_offset_minutes, &request)
+    }
+
+    /// The person's answer to that screen: `keep` names the items kept, and
+    /// `consent` is the one yes. The chip key signs once behind the system
+    /// biometric prompt and the result is recorded. The request is made again
+    /// from the store: a screen that went stale is refused, not re-signed.
+    pub fn owner_action_answer(
+        &self,
+        request: crate::OwnerActionRequest,
+        keep: Vec<String>,
+        consent: bool,
+        utc_offset_minutes: i32,
+    ) -> Result<crate::OwnerActionDone, CoreError> {
+        let signer = self.signer()?;
+        crate::owner_action::answer(self.inner.config_dir(), utc_offset_minutes, &request, &keep, consent, signer.as_ref())
+    }
+
     /// "Ask my phone": every ask on this phone now (its cards, flood rows and
     /// notifications), with every sentence built by the core. Cheap; the
     /// service refetches it when `owner_ask_generation` moves.

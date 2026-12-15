@@ -146,6 +146,14 @@ fn stored_public_key(dir: &Path) -> Option<[u8; 33]> {
     Some(bytes)
 }
 
+pub(crate) fn self_device_key(dir: &Path) -> Option<DeviceKey> {
+    self_device(dir)
+}
+
+pub(crate) fn open_rooted_store(dir: &Path) -> Result<Option<PersistentAccessStore>, CoreError> {
+    open_rooted(dir)
+}
+
 fn self_device(dir: &Path) -> Option<DeviceKey> {
     crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path())
         .and_then(|k| k.public_key_bytes().ok())
@@ -666,6 +674,28 @@ pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<S
             detail: String::new(),
             subtitle: String::new(),
         }),
+        Object::Remove { device } => Some(OwnerPrompt {
+            title: format!("Remove {} from your mesh for good", label(device)?),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
+        Object::Rename { device, name, .. } => Some(OwnerPrompt {
+            title: format!("Rename {} to {name}", label(device)?),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
+        Object::Unfreeze { .. } => Some(OwnerPrompt {
+            title: "Unfreeze a device".into(),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
+        Object::Batch { items } => {
+            let first = items.first().and_then(|i| prompt_for(&i.object, label))?;
+            Some(OwnerPrompt {
+                detail: format!("and {} more change{} you confirmed", items.len() - 1, if items.len() == 2 { "" } else { "s" }),
+                ..first
+            })
+        }
         _ => None,
     }
 }
@@ -701,8 +731,13 @@ fn short(key: &DeviceKey) -> String {
 /// How the prompt names `key`: this phone's record name for it, cleaned, and
 /// its short key; "a device" when no record names it. From the core's own
 /// records, never from the caller.
-fn device_label(dir: &Path, key: &DeviceKey) -> String {
-    let named = filament_peerloop::recv::store::DeviceStore::open(dir)
+pub(crate) fn device_label(dir: &Path, key: &DeviceKey) -> String {
+    format!("{} ({})", record_name(dir, key).unwrap_or_else(|| "a device".into()), short(key))
+}
+
+/// The name this phone's pairing record gives `key`, cleaned.
+pub(crate) fn record_name(dir: &Path, key: &DeviceKey) -> Option<String> {
+    filament_peerloop::recv::store::DeviceStore::open(dir)
         .devices_snapshot()
         .ok()
         .and_then(|records| {
@@ -710,8 +745,7 @@ fn device_label(dir: &Path, key: &DeviceKey) -> String {
                 let cert = filament_id::DeviceCert::from_json(&r["deviceCert"])?;
                 (cert.device_pub == *key).then(|| r["name"].as_str().map(filament_peerloop::own_enrol::claimed_name))?
             })
-        });
-    format!("{} ({})", named.unwrap_or_else(|| "a device".into()), short(key))
+        })
 }
 
 /// The signing engine for "add this device as one of your devices": the chip
@@ -1390,6 +1424,67 @@ mod tests {
         assert!(sign_owner_action(dir.path(), Object::Enrol { device: [9; 32], until: None, name: None }, &chip, &|_| Some("x".into()))
             .is_err());
         assert!(chip.prompts.lock().unwrap().is_empty());
+    }
+
+    /// Rename through the same two calls: the chip signs a `Rename` with the
+    /// core's sentence, and the owner-given name is the one `owner_given_names` reads.
+    #[test]
+    fn a_rename_is_a_screen_then_one_answer() {
+        use crate::owner_action::{answer, begin, OwnerActionKind, OwnerActionRequest};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let laptop: DeviceKey = [2; 32];
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let req = OwnerActionRequest { kind: OwnerActionKind::Rename, device_key: hex::encode(laptop), new_name: Some("Work Laptop".into()) };
+        let screen = begin(dir.path(), 0, &req).unwrap();
+        assert!(screen.title.ends_with("to work-laptop"), "{}", screen.title);
+        answer(dir.path(), 0, &req, &[], true, &chip).unwrap();
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        let names: std::collections::HashMap<_, _> =
+            filament_peerloop::access_store::owner_given_names(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs())
+                .into_iter()
+                .collect();
+        assert_eq!(names.get(&laptop).map(String::as_str), Some("work-laptop"));
+        let bad = OwnerActionRequest { new_name: Some("!!!".into()), ..req };
+        assert!(begin(dir.path(), 0, &bad).is_err(), "no usable name is refused before any screen");
+    }
+
+    /// A client with no terminal runs the owner's remove in two calls: the
+    /// screen, then the answer. One touch signs it; a "no" signs nothing; the
+    /// device ends Removed.
+    #[test]
+    fn a_remove_is_a_screen_then_one_answer_and_one_touch() {
+        use crate::owner_action::{answer, begin, OwnerActionKind, OwnerActionRequest};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let laptop: DeviceKey = [2; 32];
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let req = OwnerActionRequest { kind: OwnerActionKind::Remove, device_key: hex::encode(laptop), new_name: None };
+
+        let screen = begin(dir.path(), 0, &req).unwrap();
+        assert!(screen.title.starts_with("Remove a device") || screen.title.starts_with("Remove "), "{}", screen.title);
+        assert_eq!(screen.default_yes, false);
+        assert!(screen.question.ends_with("now?"));
+
+        let touches = chip.prompts.lock().unwrap().len();
+        assert!(answer(dir.path(), 0, &req, &[], false, &chip).is_err(), "a no signs nothing");
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches, "no prompt for a no");
+        assert!(answer(dir.path(), 0, &req, &["00".repeat(32)], true, &chip).is_err(), "an item the screen never named");
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches);
+
+        let done = answer(dir.path(), 0, &req, &[], true, &chip).unwrap();
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches + 1, "one touch");
+        assert!(chip.prompts.lock().unwrap().last().unwrap().title.contains("from your mesh for good"));
+        assert!(!done.object_hash.is_empty());
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert_eq!(
+            filament_peerloop::access_store::standing_of(ps.store(), Some(&me), ps.local_state(), &laptop, filament_id::now_secs()),
+            filament_peerloop::access_store::Standing::Removed
+        );
     }
 
     #[test]
