@@ -15,9 +15,6 @@ name: mesh-matrix
 # Another workflow can require it with `uses: ./.github/workflows/mesh-matrix.yml`.
 
 on:
-  # TEMPORARY: iterate on the runner before this file is on the default branch.
-  push:
-    branches: [work/gate]
   workflow_dispatch:
     inputs:
       shards:

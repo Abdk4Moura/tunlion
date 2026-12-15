@@ -61,3 +61,31 @@ each divergence with its decision (`observations`).
 `DISCOVERY.md` counts, in every language the repo has (Rust, Kotlin, JavaScript,
 Python), where a decision is made a second time, and lists the OPEN violations
 per surface owner. A decision with no code yet says PLANNED (`owner_ceremony`).
+
+## The deploy gate (`.github/workflows/mesh-matrix.yml`)
+
+Nothing deploys until, on the exact commit, the workflow's `gate` job is green:
+
+- **Real mesh** (`netns.py`): 3 daemons, each in its own network namespace on a
+  bridge, one runner with root, the real signaling server. `l3` is observed over
+  the kernel (an HTTP request to the peer's overlay address), `dns` by asking the
+  daemon's name responder from inside the namespace. The namespaces get an upstream
+  that answers NXDOMAIN (the daemon's "does this name resolve elsewhere" check
+  needs one) and no host system bus (so a daemon here never touches the host's
+  systemd-resolved).
+  - Journeys (`run.py`), three lanes: kernel root, kernel user (an unprivileged
+    user holding an ambient CAP_NET_ADMIN, as the system unit gives it) and the
+    userspace overlay.
+  - Random sequences (`fuzz.py`): seeded walks over `model.enabled`, steered to
+    edges not yet walked; 5 shards x 20 sequences x 2 kernel lanes = 200. The
+    first two failures of a shard are shrunk (each step starts a mesh).
+- **Simulator**: `tests/dst_rulebook.rs` at `RULEBOOK_SEQS=10000`.
+- `scripts/mesh_gate_report.py` prints what ran: journeys per lane, sequences,
+  steps, "N of M transitions walked" (union of shards) and the simulator's own
+  line, failures by decision, the ten shortest failing sequences. Red if any
+  journey or sequence failed or a budget is not met.
+
+Run it: `gh workflow run mesh-matrix.yml` (inputs: shards, seqs_per_shard,
+sim_seqs), or from another workflow with `uses: ./.github/workflows/mesh-matrix.yml`.
+Every device writes its state (status, devices, addresses, routes, the responder's
+answers, daemon logs) under `mesh-out/diag` of each job's artifact.
