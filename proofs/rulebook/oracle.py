@@ -27,6 +27,21 @@ def _same_name(model_name: str, real: str) -> bool:
     return model_name == real
 
 
+def names_settled(want: dict, names: dict) -> bool:
+    """Every name a viewer lists is the name the model says, signed names
+    included: part of what an observation must wait for within the bound."""
+    return all(
+        _same_name(want["names"].get(v, {}).get(dev), real)
+        for v, row in names.items() for dev, real in row.items()
+        if want["names"].get(v, {}).get(dev) is not None
+    )
+
+
+def settled(want: dict, l3: dict, names: dict) -> bool:
+    """An observation is settled when links AND names agree with the model."""
+    return names_settled(want, names) and all(l3[k] == want["l3"][k] for k in l3 if k in want["l3"])
+
+
 def compare(state: m.State, observed: dict) -> list:
     want = m.expect(state)
     bad = []

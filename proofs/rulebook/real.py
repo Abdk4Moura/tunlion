@@ -22,6 +22,7 @@ import time
 import urllib.request
 
 from . import model as m
+from . import oracle
 
 BOUND = int(os.environ.get("RULEBOOK_BOUND", "75"))   # seconds an observation may take to settle
 CMD_TIMEOUT = 60
@@ -42,7 +43,7 @@ class Dev:
         self.proc = None
         self.web_proc = None
         self.key = None
-        self.current_name = label
+        self.current_name = m.host_name(label)
         self.phrase = None
         self.addr = None
         self.notes = []     # what the commands that start the device said
@@ -209,7 +210,7 @@ class LocalMesh:
     def do_setup(self, st, d):
         online = st.d(d).online
         d = self.devs[d]
-        rc, out = self.run(d, ["setup", "--posture", "files", "--primary-device", "--name", d.label,
+        rc, out = self.run(d, ["setup", "--posture", "files", "--primary-device", "--name", m.host_name(d.label),
                                 "--phrase-out", self.root + f"/{d.label}-phrase.txt", "--yes"])
         assert rc == 0, out
         d.phrase = open(self.root + f"/{d.label}-phrase.txt").read()
@@ -256,7 +257,7 @@ class LocalMesh:
         """The spoken-code ceremony: the owner's `add --for device --via code`
         and the joiner's `join CODE`, a person's Enter and `y` on the owner."""
         owner, j = self.owner_of(st), self.devs[label]
-        self.run(j, ["set", "name", label])
+        self.run(j, ["set", "name", m.host_name(label)])
         pa, fa = self._pty(owner, ["add", "--for", "device", "--via", "code"])
         got, buf = self._read_until(fa, r"press Enter for a generated pair", 20)
         assert got, "add did not ask for words: " + buf[-300:]
@@ -321,7 +322,7 @@ class LocalMesh:
         self._key_join(st, d, ["--group", "ci"])
 
     def do_owned_join(self, st, d):
-        self._key_join(st, d, ["--own-devices", "--name", d])
+        self._key_join(st, d, ["--own-devices", "--name", m.host_name(d)])
 
     def do_owner_add(self, st, d):
         dev = self.devs[d]
@@ -362,7 +363,7 @@ class LocalMesh:
 
     def do_rename(self, st, d):
         owner = self.owner_of(st)
-        new = f"{d}-r{st.d(d).renames + 1}"
+        new = f"{m.host_name(d)}-r{st.d(d).renames + 1}"
         self._ceremony(owner, ["devices", "rename", self._name_of(owner, d), new], r"Rename it\? \[y/N\]", "rename")
         self.devs[d].current_name = new
 
@@ -519,11 +520,21 @@ class LocalMesh:
                 for b in up:
                     if a != b:
                         l3[f"{a}>{b}"] = self._l3(a, b, names)
+<<<<<<< HEAD
                         dns[f"{a}>{b}"] = self._dns(a, b, names)
             obs["l3"], obs["dns"] = l3, dns
             if time.time() > deadline or (all(l3[k] == want["l3"][k] for k in l3 if k in want["l3"])
                                           and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])):
+=======
+            obs["l3"], obs["dns"] = l3, dict(l3)
+            # Settled means every claim agrees, names included: a signed name
+            # reaching a device is part of what the bound is about.
+            obs["settled_after"] = round(time.time() - (deadline - BOUND), 1)
+            if time.time() > deadline or oracle.settled(want, l3, names):
+>>>>>>> origin/work/fresh-mesh
                 break
+        if os.environ.get("RULEBOOK_TIMING"):
+            import sys; print("settled_after", obs.get("settled_after"), file=sys.stderr, flush=True)
         obs.update({k: v for k, v in self.last.items()})
         return obs
 
