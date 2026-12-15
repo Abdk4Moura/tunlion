@@ -9,6 +9,10 @@ const NEEDLES: &[&str] = &[
     "apply_dns(",
     "PersistentAccessStore::open(",
     "DeviceStore::open(",
+    "blocking_recv(",
+    "open_blocking(",
+    "request_blocking(",
+    "std::sync::mpsc",
 ];
 
 const LOOP_DIRS: &[&str] = &[
