@@ -173,6 +173,8 @@ class NetnsMesh(LocalMesh):
         return p
 
     def up_flags(self, d):
+        if os.environ.get("RULEBOOK_L3") == "userspace":
+            return ["--userspace"]
         # Kernel L3 is the config, not a flag; (re)asserted because `reset` empties the dir.
         rc, out = self.run(d, ["set", "l3-mode", "kernel"], timeout=30)
         d.notes.append(f"set l3-mode kernel rc={rc}: {out.strip()[-300:]}")
@@ -199,6 +201,8 @@ class NetnsMesh(LocalMesh):
 
     # ----------------------------------------------------------------- observe
     def _l3(self, a, b, names):
+        if os.environ.get("RULEBOOK_L3") == "userspace":
+            return self._by_name_over_proxy(a, b, names)
         """a reaches b over the kernel: the probe's body from b's overlay address."""
         addr = self._addr(b)
         if not addr:
@@ -210,6 +214,8 @@ class NetnsMesh(LocalMesh):
 
     def _dns(self, a, b, names):
         """a resolves b's signed name through the daemon's responder."""
+        if os.environ.get("RULEBOOK_L3") == "userspace":
+            return self._by_name_over_proxy(a, b, names)
         target = names.get(a, {}).get(b)
         st = self.j(self.devs[a], ["status"])
         label = (st.get("names") or {}).get("label")

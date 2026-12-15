@@ -75,6 +75,22 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: {name: tunlion-bin, path: target/fuzz/tunlion, retention-days: 3}
 
+  # TEMPORARY: where do the failures come from, kernel L3 or the driver?
+  journeys-userspace:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RULEBOOK_L3: userspace
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ github.sha }}", persist-credentials: false}
+      - uses: ./.github/actions/mesh-env
+      - run: scripts/mesh-matrix-run.sh journeys root
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: journeys-userspace, path: mesh-out}
+
   journeys:
     needs: build
     runs-on: ubuntu-latest
