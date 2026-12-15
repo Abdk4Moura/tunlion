@@ -334,6 +334,7 @@ impl RecvLoop<'_> {
                 ));
             }
         }
+        let retired_any = !intents.is_empty();
         for intent in intents {
             // Pending-switch pids are owned by the prober tick's finish
             // step later this pass (rollback to the held relay or release
@@ -343,6 +344,19 @@ impl RecvLoop<'_> {
                 continue;
             }
             self.conn.act_on_redial(&intent).await;
+        }
+        // A member with no pairing has no binding to redial on, so the redial
+        // above leaves its return to presence. Dial the ones that now hold no
+        // link here, through the one function the registry and warm tick use.
+        if retired_any {
+            super::dial_unlinked_members(
+                &mut self.conn,
+                &self.reads.authkey_channels,
+                &self.reads.mesh_root_channel,
+                &self.reads.mesh_backoff,
+                self.log.as_ref(),
+            )
+            .await?;
         }
         let ev = match woke {
             Woke::Ctl(req) => {

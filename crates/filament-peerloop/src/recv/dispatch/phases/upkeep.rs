@@ -774,6 +774,7 @@ impl RecvLoop<'_> {
     /// Warm links held to known peers (budget phase `warm-hold`).
     pub(in crate::recv::dispatch) async fn warm_hold(&mut self) {
         let RecvLoop {
+            ref log,
             ref host,
             ref mut conn,
             ref mut loop_budget,
@@ -786,6 +787,9 @@ impl RecvLoop<'_> {
                 ..
             },
             reads: StoreReads {
+                ref authkey_channels,
+                ref mesh_root_channel,
+                ref mesh_backoff,
                 ref read_lane,
                 ref mut warm_in_flight,
                 ref mut warm_ready,
@@ -819,6 +823,17 @@ impl RecvLoop<'_> {
             let auto_warm = l3.is_some() || settings.auto_warm;
             let warm_scope = conn.scope_store_view(Some(Arc::new(view)));
             let _ = conn.warm_hold_tick_with(&settings, auto_warm).await;
+            // Members the registry vouches for have no pairing record, so the
+            // tick above cannot see them: it asks the same function the registry
+            // does when it learns members.
+            let _ = crate::recv::dispatch::dial_unlinked_members(
+                conn,
+                authkey_channels,
+                mesh_root_channel,
+                mesh_backoff,
+                log.as_ref(),
+            )
+            .await;
             drop(warm_scope);
         }
         if last_warm_hold_tick.elapsed() >= Duration::from_secs(10)

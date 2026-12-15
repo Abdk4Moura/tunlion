@@ -1028,17 +1028,14 @@ impl RecvLoop<'_> {
                     // not know it as a member: dial it now instead of when signaling
                     // next re-announces it.
                     if inserted > 0 {
-                        let waiting = crate::recv::dispatch::unlinked_member_presences(
-                            conn.roster.values(),
-                            |pid| conn.links.contains_key(pid),
-                            |ch| authkey_channels.contains(ch) || mesh_root_channel.as_deref() == Some(ch),
-                            |uid| crate::recv::dispatch::mesh_backoff_active(mesh_backoff, Some(uid), Instant::now()),
-                        );
-                        for p in waiting {
-                            let pid = p["id"].as_str().unwrap_or_default().to_string();
-                            let r = conn.maybe_adopt(&p, true).await;
-                            peer_step(true, &pid, "member adoption after registry growth", r, log.as_ref())?;
-                        }
+                        crate::recv::dispatch::dial_unlinked_members(
+                            conn,
+                            authkey_channels,
+                            mesh_root_channel,
+                            mesh_backoff,
+                            log.as_ref(),
+                        )
+                        .await?;
                     }
                     #[cfg(feature = "mesh")]
                     if inserted > 0 {

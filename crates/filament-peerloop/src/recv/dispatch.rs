@@ -2197,6 +2197,31 @@ pub(in crate::recv::dispatch) fn unlinked_member_presences<'a>(
     out
 }
 
+/// Dial every member presence that holds no link (see
+/// [`unlinked_member_presences`]). The one way a device that the registry
+/// vouches for, and that has no pairing record, is linked to: warm-hold's
+/// periodic tick and a registry that just learned members both call it.
+pub(in crate::recv::dispatch) async fn dial_unlinked_members(
+    conn: &mut crate::conn::Conn,
+    authkey_channels: &std::collections::BTreeSet<String>,
+    mesh_root_channel: &Option<String>,
+    mesh_backoff: &HashMap<String, (Instant, u32)>,
+    log: &dyn LogSink,
+) -> Result<()> {
+    let waiting = unlinked_member_presences(
+        conn.roster.values(),
+        |pid| conn.links.contains_key(pid),
+        |ch| authkey_channels.contains(ch) || mesh_root_channel.as_deref() == Some(ch),
+        |uid| mesh_backoff_active(mesh_backoff, Some(uid), Instant::now()),
+    );
+    for p in waiting {
+        let pid = p["id"].as_str().unwrap_or_default().to_string();
+        let r = conn.maybe_adopt(&p, true).await;
+        peer_step(true, &pid, "member adoption", r, log)?;
+    }
+    Ok(())
+}
+
 /// Whether adopting the presence `uid` from an access channel waits for now.
 pub(in crate::recv::dispatch) fn mesh_backoff_active(
     map: &HashMap<String, (Instant, u32)>,
@@ -2211,6 +2236,21 @@ pub(in crate::recv::dispatch) fn mesh_backoff_active(
 mod member_presence_tests {
     use super::unlinked_member_presences;
     use serde_json::json;
+
+    /// One way to link a member the registry vouches for: the warm tick and a
+    /// registry that learned members both call `dial_unlinked_members`, and
+    /// neither adopts access-channel presences by its own loop.
+    #[test]
+    fn the_warm_tick_and_registry_growth_dial_members_through_one_function() {
+        for (name, src) in [
+            ("phases/upkeep.rs", include_str!("dispatch/phases/upkeep.rs")),
+            ("phases/store_done.rs", include_str!("dispatch/phases/store_done.rs")),
+            ("recv_loop.rs", include_str!("dispatch/recv_loop.rs")),
+        ] {
+            assert!(src.contains("dial_unlinked_members("), "{name} must dial members through the one function");
+            assert!(!src.contains("unlinked_member_presences("), "{name} must not select members itself");
+        }
+    }
 
     #[test]
     fn only_unlinked_access_channel_presences_not_backing_off_are_dialled_when_membership_grows() {
