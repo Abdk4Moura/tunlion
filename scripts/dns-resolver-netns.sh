@@ -18,7 +18,7 @@ log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$EV/run.log"; }
 dump() {
   { echo "--- journal"; sudo journalctl -u tunlion --no-pager -n 120
     echo "--- resolvectl"; resolvectl status tunlion0
-    echo "--- polkit"; ls -l /etc/polkit-1/rules.d/; cat /etc/polkit-1/rules.d/50-tunlion-resolved.rules
+    echo "--- polkit"; sudo ls -l /etc/polkit-1/rules.d/; sudo cat /etc/polkit-1/rules.d/50-tunlion-resolved.rules
     echo "--- backend"; tail -30 "$WORK/backend.log"
     echo "--- peer daemon"; tail -60 "$EV/peer-daemon.log"; } >"$EV/failure.txt" 2>&1
   tail -80 "$EV/failure.txt"
@@ -53,7 +53,7 @@ O set l3-mode kernel >>"$EV/run.log" 2>&1 || die "set l3-mode"
 O up --install --system >>"$EV/run.log" 2>&1 || die "first install"
 pid1=$(systemctl show -p MainPID --value tunlion)
 [ "$pid1" != 0 ] || die "the unit is not running after install"
-test -f /etc/polkit-1/rules.d/50-tunlion-resolved.rules || die "install did not write the polkit rule"
+sudo test -f /etc/polkit-1/rules.d/50-tunlion-resolved.rules || die "install did not write the polkit rule"
 O up --install --system >>"$EV/run.log" 2>&1 || die "second install"
 pid2=$(systemctl show -p MainPID --value tunlion)
 [ "$pid2" != 0 ] && [ "$pid2" != "$pid1" ] || die "a running unit was not restarted by install ($pid1 -> $pid2)"
