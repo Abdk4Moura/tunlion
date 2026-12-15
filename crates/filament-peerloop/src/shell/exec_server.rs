@@ -937,22 +937,23 @@ pub async fn handle_exec_open(
                 host.delegated_access_for(p)
                     .is_some_and(|a| a.expired(filament_id::now_secs()))
             };
-            if park_on_deny(
-                &known,
-                &revoked,
-                &delegated,
-                host.gate_settle_ms(),
-                parked,
-                conn,
-                pid,
-                ParkKind::Exec,
-                &d.transport,
-                d.sid,
-                v,
-                &reason,
-                d.engine,
-            )
-            .await
+            if d.refusal.code != crate::refusal::Code::StaleCert
+                && park_on_deny(
+                    &known,
+                    &revoked,
+                    &delegated,
+                    host.gate_settle_ms(),
+                    parked,
+                    conn,
+                    pid,
+                    ParkKind::Exec,
+                    &d.transport,
+                    d.sid,
+                    v,
+                    &reason,
+                    d.engine,
+                )
+                .await
             {
                 return false;
             }
@@ -2393,7 +2394,7 @@ process.stdout.write('ok\n');
         let host: Arc<dyn crate::host::HostServices> = Arc::new(ExecTestHost { dir: dir.clone(), mac_pub });
         let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some(dev_pub), Some(dovm_pub));
         link.transport = Some(t.clone());
-        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host, link).await;
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host.clone(), link).await;
         let pid = crate::shell_gate::link_fixture::PID.to_string();
         let sid = crate::l2::L2_SID_BASE | 1;
         let open = json!({
@@ -2405,7 +2406,7 @@ process.stdout.write('ok\n');
         let mut muxes = HashMap::new();
         let mut parked = Vec::new();
         let proc_exec: Arc<dyn ExecProcess> = Arc::new(NoExec);
-        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, proc_exec).await;
+        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, proc_exec.clone()).await;
         assert!(!opened);
         assert!(parked.is_empty(), "proven peer must not park silently");
         let controls = t.controls();
@@ -2421,7 +2422,7 @@ process.stdout.write('ok\n');
         let t = Arc::new(TestTransport::new());
         let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some([0x11; 32]), Some([0x22; 32]));
         link.transport = Some(t.clone());
-        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host, link).await;
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host.clone(), link).await;
         let pid = crate::shell_gate::link_fixture::PID.to_string();
         let sid = crate::l2::L2_SID_BASE | 3;
         let bad_open = json!({ "type": "exec-open", "sid": sid });
@@ -2435,5 +2436,116 @@ process.stdout.write('ok\n');
             controls.iter().any(|v| v["type"] == "l2-close" && v["sid"] == sid && !v["err"].as_str().unwrap_or("").is_empty()),
             "malformed exec-open with valid sid must send explicit l2-close, got {controls:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_signed_cert_refuses_exec_with_re_enrol_reason() {
+        use ring::signature::KeyPair as _;
+        let dir = std::env::temp_dir().join(format!("fil-exec-legacy-cert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mac_overlay = crate::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
+        let mac_pub = mac_overlay.public_key_bytes().unwrap();
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let phrase_sk = phrase.signing_key();
+        let phrase_pk = phrase_sk.public_key();
+        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let dev_kp = ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+        let dev_pub: [u8; 32] = dev_kp.public_key().as_ref().try_into().unwrap();
+        let mut ps = crate::access_store::PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&phrase_pk)).unwrap();
+        let by_phrase = |o: tunlion_objects::Object| {
+            tunlion_objects::Signed::sign(o, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())
+        };
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::Genesis {
+            cred: tunlion_objects::Credential {
+                kind: tunlion_objects::CredKind::Phrase,
+                key: phrase_pk.clone(),
+                label: "recovery-phrase".into(),
+                held_on: None,
+            },
+        })).unwrap();
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::Mesh { window: 3600, until: None })).unwrap();
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::Enrol { device: mac_pub, until: None })).unwrap();
+        ps.insert_signed(&by_phrase(tunlion_objects::Object::CredAdd {
+            cred: tunlion_objects::Credential {
+                kind: tunlion_objects::CredKind::Device,
+                key: tunlion_objects::PublicKey::ed25519(dev_pub),
+                label: "owner-device".into(),
+                held_on: Some(mac_pub),
+            },
+        })).unwrap();
+        ps.mark_setup_complete_and_activate(&mac_pub).unwrap();
+        std::fs::write(dir.join("access").join("owner-device.pkcs8"), doc.as_ref()).unwrap();
+
+        let dovm_pub = [0x44u8; 32];
+        let old_owner_pub = [0x99u8; 32];
+        let t = Arc::new(TestTransport::new());
+        struct LegacyCertHost {
+            dir: PathBuf,
+            mac_pub: [u8; 32],
+        }
+        impl crate::host::HostServices for LegacyCertHost {
+            fn config_dir(&self) -> PathBuf { self.dir.clone() }
+            fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.mac_pub) }
+            fn now_secs(&self) -> u64 { filament_id::now_secs() }
+            fn settings_get_str(&self, k: &str) -> Option<String> { crate::host::NoHost.settings_get_str(k) }
+            fn devices_load(&self) -> Vec<(String, String)> { crate::host::NoHost.devices_load() }
+            fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
+            fn rejoin_unwarned(&self) -> std::time::Duration { crate::host::NoHost.rejoin_unwarned() }
+            fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
+            fn relay_forbidden(&self) -> bool { false }
+            fn channel_of(&self, s: &str) -> String { crate::host::NoHost.channel_of(s) }
+            fn roster_snapshot_json(&self) -> Option<String> { None }
+            fn fleet_rv_present(&self) -> bool { false }
+        }
+        let host: Arc<dyn crate::host::HostServices> = Arc::new(LegacyCertHost { dir: dir.clone(), mac_pub });
+        let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some(dev_pub), Some(dovm_pub));
+        link.identity_user_pub = Some(old_owner_pub);
+        link.transport = Some(t.clone());
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host.clone(), link).await;
+        let pid = crate::shell_gate::link_fixture::PID.to_string();
+        let sid = crate::l2::L2_SID_BASE;
+        let open = json!({
+            "type": "exec-open",
+            "sid": sid,
+            "err_sid": crate::l2::L2_SID_BASE | 1,
+            "argv": ["true"],
+        });
+        let mut muxes = HashMap::new();
+        let mut parked = Vec::new();
+        let proc_exec: Arc<dyn ExecProcess> = Arc::new(NoExec);
+        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, proc_exec.clone()).await;
+        assert!(!opened);
+        assert!(parked.is_empty(), "legacy-cert peer must not park silently");
+        let controls = t.controls();
+        let close = controls.iter().find(|v| v["type"] == "l2-close" && v["sid"] == sid)
+            .unwrap_or_else(|| panic!("expected explicit l2-close refusal, got {controls:?}"));
+        let err = close["err"].as_str().unwrap_or("");
+        assert!(
+            err.contains("certificate not signed by the current owner authority: re-enrol this device"),
+            "expected legacy-cert re-enrol refusal, got {err:?}"
+        );
+        // Also verify unproven (`Inferred`) legacy-cert link bypasses `park_on_deny`
+        // and sends `l2-close` immediately without parking.
+        let t2 = Arc::new(TestTransport::new());
+        let mut link2 = crate::shell_gate::link_fixture::link(host.clone(), Some(dev_pub), Some(dovm_pub));
+        link2.identity_user_pub = Some(old_owner_pub);
+        link2.identity_binding = filament_cap::capability::BindingStrength::Inferred;
+        link2.transport = Some(t2.clone());
+        let (mut conn2, _far2) = crate::shell_gate::link_fixture::conn_with(host, link2).await;
+        let mut parked2 = Vec::new();
+        let opened2 = handle_exec_open(&mut conn2, &pid, &open, &None, &mut muxes, true, &mut parked2, proc_exec).await;
+        assert!(!opened2);
+        assert!(parked2.is_empty(), "unproven legacy-cert peer must bypass park_on_deny");
+        let controls2 = t2.controls();
+        let close2 = controls2.iter().find(|v| v["type"] == "l2-close" && v["sid"] == sid)
+            .unwrap_or_else(|| panic!("expected immediate l2-close refusal, got {controls2:?}"));
+        assert!(
+            close2["err"].as_str().unwrap_or("").contains("certificate not signed by the current owner authority: re-enrol this device"),
+            "expected legacy-cert re-enrol refusal, got {close2:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
