@@ -19,6 +19,7 @@ pub(crate) struct Resolver {
 }
 
 /// The responder's address as the OS tools print it.
+#[cfg(target_os = "macos")]
 const RESPONDER: &str = "fdf1:1af7:c30d::53";
 
 /// Where Windows keeps local NRPT rules, one subkey per rule.
@@ -44,11 +45,7 @@ pub(crate) fn resolver() -> Resolver {
         let nss = std::fs::read_to_string("/etc/nsswitch.conf")
             .map(|t| t.lines().any(|l| l.trim_start().starts_with("hosts:") && l.split_whitespace().any(|w| w == "resolve")))
             .unwrap_or(false);
-        let registered = super::command("resolvectl")
-            .args(["dns", filament_peerloop::mesh::IFNAME])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains(RESPONDER))
-            .unwrap_or(false);
+        let registered = filament_peerloop::l3::resolve1::has_dns(filament_peerloop::mesh::IFNAME, filament_peerloop::dns::RESPONDER_V6);
         Resolver { resolved, in_path: stub || nss, registered }
     }
     #[cfg(windows)]

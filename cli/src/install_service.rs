@@ -17,6 +17,43 @@ use anyhow::Result;
 #[cfg(not(target_os = "linux"))]
 use anyhow::bail;
 
+/// Write `content` to `path` as root: piped to `tee` under sudo (or directly
+/// when already root), with no staging file another user could swap.
+#[cfg(target_os = "linux")]
+fn write_root_file(am_root: bool, path: &str, content: &str) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut cmd = if am_root {
+        crate::platform::command("tee")
+    } else {
+        let mut c = crate::platform::command("sudo");
+        c.arg("tee");
+        c
+    };
+    match cmd.arg(path).stdin(Stdio::piped()).stdout(Stdio::null()).spawn() {
+        Ok(mut child) => {
+            if let Some(mut si) = child.stdin.take() {
+                let _ = si.write_all(content.as_bytes());
+                // si drops here, closing stdin so tee finalizes the file.
+            }
+            child.wait().map(|s| s.success()).unwrap_or(false)
+        }
+        Err(_) => false,
+    }
+}
+
+/// The steps that put an installed unit into effect, in order. The last is a
+/// `restart`, not `enable --now`: `enable --now` leaves a unit that is already
+/// running on the config it started with, so an upgrade would keep the old
+/// unit and the old polkit state until the next reboot. Restart also starts a
+/// stopped unit.
+#[cfg(target_os = "linux")]
+pub(crate) const SYSTEM_ACTIVATE: [&[&str]; 3] = [
+    &["systemctl", "daemon-reload"],
+    &["systemctl", "enable", crate::platform::SYSTEMD_UNIT],
+    &["systemctl", "restart", crate::platform::SYSTEMD_UNIT],
+];
+
 /// Install a SYSTEM systemd unit that receives CAP_NET_ADMIN from systemd
 /// (`AmbientCapabilities`), so the overlay's kernel TUN needs NO file capability on
 /// the binary. That is what kills the recurring sudo: a file cap is lost when
@@ -67,32 +104,7 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     // attacker-controlled ROOT-owned systemd unit (root code execution). Piping to
     // `tee` has no intermediary to race; sudo still reads its password from the tty,
     // not our stdin, so the small unit content flows to tee uncontended.
-    let wrote = {
-        use std::io::Write;
-        use std::process::Stdio;
-        let mut cmd = if am_root {
-            crate::platform::command("tee")
-        } else {
-            let mut c = crate::platform::command("sudo");
-            c.arg("tee");
-            c
-        };
-        match cmd
-            .arg(unit_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-        {
-            Ok(mut child) => {
-                if let Some(mut si) = child.stdin.take() {
-                    let _ = si.write_all(unit.as_bytes());
-                    // si drops here, closing stdin so tee finalizes the file.
-                }
-                child.wait().map(|s| s.success()).unwrap_or(false)
-            }
-            Err(_) => false,
-        }
-    };
+    let wrote = write_root_file(am_root, unit_path, &unit);
     if wrote {
         // tee creates with the (root) umask; pin the mode explicitly.
         let _ = run_priv(&["chmod", "644", unit_path]);
@@ -107,8 +119,19 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     let _ = crate::platform::command("systemctl")
         .args(["--user", "disable", "--now", crate::platform::SYSTEMD_UNIT])
         .status();
-    let enabled = run_priv(&["systemctl", "daemon-reload"])
-        && run_priv(&["systemctl", "enable", "--now", crate::platform::SYSTEMD_UNIT]);
+    // systemd-resolved takes link DNS changes from a non-root caller only with
+    // polkit's say-so: the one rule that gives THIS user the four resolve1
+    // actions, so the unit that runs as the user can register device names.
+    // Written BEFORE the unit (re)starts, so the daemon's first registration
+    // already finds it.
+    let polkit_rule = crate::platform::polkit_resolved_rule(&user);
+    let wrote_polkit = write_root_file(am_root, crate::platform::POLKIT_RESOLVED_RULE_PATH, &polkit_rule);
+    if wrote_polkit {
+        let _ = run_priv(&["chmod", "644", crate::platform::POLKIT_RESOLVED_RULE_PATH]);
+    } else {
+        ui::say(&format!("  (could not write {}: device names will not resolve system-wide)", crate::platform::POLKIT_RESOLVED_RULE_PATH));
+    }
+    let enabled = SYSTEM_ACTIVATE.iter().all(|step| run_priv(step));
     if enabled {
         crate::render::service_enabled();
     } else {
@@ -137,58 +160,7 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
         "{user} ALL=(root) NOPASSWD: {systemctl} restart {unit}, {systemctl} daemon-reload\n",
         unit = crate::platform::SYSTEMD_UNIT,
     );
-    let wrote_sudoers = {
-        use std::io::Write;
-        use std::process::Stdio;
-        let mut cmd = if am_root {
-            crate::platform::command("tee")
-        } else {
-            let mut c = crate::platform::command("sudo");
-            c.arg("tee");
-            c
-        };
-        match cmd
-            .arg(sudoers_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-        {
-            Ok(mut ch) => {
-                if let Some(mut si) = ch.stdin.take() {
-                    let _ = si.write_all(sudoers.as_bytes());
-                }
-                ch.wait().map(|s| s.success()).unwrap_or(false)
-            }
-            Err(_) => false,
-        }
-    };
-    // systemd-resolved takes link DNS changes from a non-root caller only with
-    // polkit's say-so: the one rule that gives THIS user the four resolve1
-    // actions, so the unit that runs as the user can register device names.
-    let polkit_rule = crate::platform::polkit_resolved_rule(&user);
-    let wrote_polkit = {
-        use std::io::Write;
-        use std::process::Stdio;
-        let mut cmd = if am_root {
-            crate::platform::command("tee")
-        } else {
-            let mut c = crate::platform::command("sudo");
-            c.arg("tee");
-            c
-        };
-        match cmd.arg(crate::platform::POLKIT_RESOLVED_RULE_PATH).stdin(Stdio::piped()).stdout(Stdio::null()).spawn() {
-            Ok(mut ch) => {
-                if let Some(mut si) = ch.stdin.take() {
-                    let _ = si.write_all(polkit_rule.as_bytes());
-                }
-                ch.wait().map(|s| s.success()).unwrap_or(false)
-            }
-            Err(_) => false,
-        }
-    };
-    if wrote_polkit {
-        let _ = run_priv(&["chmod", "644", crate::platform::POLKIT_RESOLVED_RULE_PATH]);
-    }
+    let wrote_sudoers = write_root_file(am_root, sudoers_path, &sudoers);
     if wrote_sudoers {
         let _ = run_priv(&["chmod", "0440", sudoers_path]);
         if run_priv(&["visudo", "-cf", sudoers_path]) {
@@ -215,4 +187,17 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     host.install_system(&exe, argv)?;
     crate::render::service_macos_ok();
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_ends_in_a_restart_so_a_running_unit_takes_the_new_config() {
+        let last = SYSTEM_ACTIVATE.last().unwrap();
+        assert_eq!(last[1], "restart");
+        assert!(SYSTEM_ACTIVATE.iter().all(|s| !s.contains(&"--now")), "enable --now leaves a running unit on the old config");
+        assert_eq!(SYSTEM_ACTIVATE[0][1], "daemon-reload");
+    }
 }

@@ -648,10 +648,9 @@ fn host_search_domains() -> Vec<String> {
 /// Elsewhere: the resolv.conf search list.
 fn host_domains(dev: &str, search: &[String]) -> Vec<String> {
     #[cfg(target_os = "linux")]
-    if let Ok(o) = super::command("resolvectl").arg("domain").output() {
-        if o.status.success() {
-            return dns::resolvectl_domains(&String::from_utf8_lossy(&o.stdout), dev);
-        }
+    if let Ok(rows) = super::resolve1::domains() {
+        // No such link yet: it holds no domains, so nothing to skip.
+        return dns::resolved_domains(&rows, super::resolve1::ifindex(dev).unwrap_or(0));
     }
     let _ = dev;
     search.to_vec()
@@ -835,38 +834,8 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
     // a failure part way reverts the link. Without resolved nothing is
     // registered: rewriting resolv.conf would fight its owner (NetworkManager,
     // dhclient) and put every lookup through this responder.
-    let plan: Vec<Vec<String>> = match domains.first() {
-        Some(first) => {
-            let mut domain = vec!["domain".to_string(), dev.to_string()];
-            domain.extend(domains.iter().map(|d| format!("~{d}")));
-            domain.push(dns::bare_domain(first));
-            vec![
-                vec!["default-route".into(), dev.into(), "false".into()],
-                vec!["dns".into(), dev.into(), dns::RESPONDER_V6.to_string()],
-                domain,
-            ]
-        }
-        None => vec![vec!["revert".into(), dev.into()]],
-    };
-    for args in &plan {
-        super::tun::raise_net_admin_ambient();
-        let out = super::command("resolvectl")
-            .arg("--no-ask-password")
-            .args(args)
-            .output()
-            .map_err(|e| format!("systemd-resolved is required (resolvectl: {e}); names work through `tunlion shell` and the proxy, and `tunlion doctor` says how to get them system-wide"));
-        let failed = match out {
-            Ok(o) if o.status.success() => None,
-            Ok(o) => Some(format!("resolvectl {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())),
-            Err(e) => Some(e),
-        };
-        if let Some(e) = failed {
-            if !domains.is_empty() {
-                let _ = super::command("resolvectl").args(["revert", dev]).output();
-            }
-            return Err(e);
-        }
-    }
+    super::resolve1::apply(dev, super::resolve1::plan(dns::RESPONDER_V6, domains).as_ref())
+        .map_err(|e| format!("{e}; names work through `tunlion shell` and the proxy, and `tunlion doctor` says how to get them system-wide"))?;
     Ok(Applied::all(domains))
 }
 
