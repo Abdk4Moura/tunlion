@@ -239,6 +239,16 @@ pub fn inviter_of_join(invitation: &filament_cap::ephemeral::Invitation, ack: &V
     Some(Inviter { device: owner.device_pub, fleet_user: owner.user_pub })
 }
 
+/// The device that certified this one in a code pairing, as the inviter a
+/// consent may record: the grant's owner certificate, under the same fleet
+/// key as this device's new certificate, both verifying now. Pure.
+pub fn inviter_of_grant(grant: &Value, now: u64) -> Option<Inviter> {
+    let mine = filament_id::DeviceCert::from_json(&grant["device_cert"])?;
+    let owner = filament_id::DeviceCert::from_json(&grant["owner_cert"])?;
+    (owner.user_pub == mine.user_pub && owner.verify(now).is_ok() && mine.verify(now).is_ok())
+        .then_some(Inviter { device: owner.device_pub, fleet_user: owner.user_pub })
+}
+
 fn read_inviter(path: &Path) -> Option<Inviter> {
     let raw = std::fs::read(path).ok()?;
     let v: Value = serde_json::from_slice(&raw).ok()?;

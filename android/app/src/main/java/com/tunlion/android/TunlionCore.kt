@@ -256,7 +256,7 @@ data class CoreSentFile(val name: String, val delivered: Boolean, val storedName
  * where the core named it. [Online.route] and [Online.latencyMs] are null
  * whenever the core snapshot did not report them.
  */
-sealed interface LinkState {
+sealed interface LinkState : java.io.Serializable {
     /** Reachable now. [route] is the core's route token, [latencyMs] its last round trip. */
     data class Online(val route: String?, val latencyMs: Long?) : LinkState
     /** A first link is being established. */

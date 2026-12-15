@@ -1254,6 +1254,17 @@ async fn run_redeem(
                         .map(|b| hex::encode(b))
                         .unwrap_or_default();
                     let _ = sio.disconnect().await;
+                    // Certified as the owner's own device: typing the code was this
+                    // device's consent. Record whose devices it joined and say so in
+                    // one line, as the CLI does.
+                    let joining_line = joined_grant
+                        .as_ref()
+                        .filter(|_| joined_mesh)
+                        .and_then(|g| filament_peerloop::own_enrol::inviter_of_grant(g, filament_id::now_secs()))
+                        .and_then(|inv| {
+                            filament_peerloop::own_enrol::record_inviter(&dir, inv).ok()?;
+                            Some(filament_peerloop::own_enrol::joining_line(&owner_name, &inv.fleet_user))
+                        });
                     return Ok(crate::CoreJoinResult {
                         name: n,
                         owner_name,
@@ -1261,7 +1272,7 @@ async fn run_redeem(
                         ceiling: caps.clone(),
                         expires,
                         ephemeral: false,
-                        joining_line: None,
+                        joining_line,
                     });
                 }
             }
