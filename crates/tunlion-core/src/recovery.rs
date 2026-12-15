@@ -127,7 +127,14 @@ mod tests {
 
     const WORDS: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-    const OWNER: &str = "2562276a8902accb0bff0b4f09bc8014bf10639be6734fb4c2ceda9594964205";
+
+    fn expected_root_fp() -> String {
+        let pk = tunlion_owner_proof::phrase::RecoveryPhrase::parse(WORDS)
+            .unwrap()
+            .signing_key()
+            .public_key();
+        hex::encode(&tunlion_objects::owner_fingerprint(&pk)[..4])
+    }
 
     fn core() -> (tempfile::TempDir, Core) {
         let dir = tempfile::tempdir().unwrap();
@@ -141,16 +148,23 @@ mod tests {
         let typed = "Abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about ";
         assert_eq!(core.check_recovery_phrase(typed), RecoveryPhraseCheck { problem: None, message: None });
         let receipt = core.restore_identity(typed).unwrap();
-        assert_eq!(receipt.fingerprint, OWNER[..8]);
-        assert_eq!(core.fingerprint().unwrap().as_deref(), Some(&OWNER[..8]));
+        let expected_fp = expected_root_fp();
+        assert_eq!(receipt.fingerprint, expected_fp);
+        assert_eq!(core.fingerprint().unwrap().as_deref(), Some(expected_fp.as_str()));
         let store = DeviceStore::open(core.config_dir());
-        let owner = store.local_cert_owner().expect("this device is certified");
-        assert_eq!(hex::encode(owner), OWNER);
-        let me = OverlayKey::new(core.config_dir().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
-        let raw = std::fs::read_to_string(store.local_device_cert_path()).unwrap();
-        let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let cert = filament_id::DeviceCert::from_json(&record["cert"]).unwrap();
+        let overlay = OverlayKey::in_dir(core.config_dir());
+        let me = overlay.public_key_bytes().unwrap();
+        let owner_kp = filament_peerloop::owner_authority::load_owner_device_signer(core.config_dir())
+            .expect("owner device signer restored");
+        let owner_pub: [u8; 32] = ring::signature::KeyPair::public_key(&owner_kp)
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let cert = filament_peerloop::recv::identity::local_device_cert(&store, &overlay, "device")
+            .expect("this device is certified");
         assert_eq!(cert.device_pub, me);
+        assert_eq!(cert.user_pub, owner_pub);
+        assert!(!cert.is_self_cert());
         assert!(cert.verify(filament_id::now_secs()).is_ok());
     }
 
@@ -158,7 +172,7 @@ mod tests {
     fn the_sheet_qr_restores_the_same_owner() {
         for scanned in [WORDS.to_string(), format!("{}{WORDS}", filament_id::RECOVERY_QR_PREFIX)] {
             let (_dir, core) = core();
-            assert_eq!(core.restore_identity(&scanned).unwrap().fingerprint, OWNER[..8]);
+            assert_eq!(core.restore_identity(&scanned).unwrap().fingerprint, expected_root_fp());
         }
     }
 

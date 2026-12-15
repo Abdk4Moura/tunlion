@@ -542,7 +542,8 @@ impl Core {
     /// bounded); call it off the UI thread.
     pub fn make_join_code(&self, kind: JoinCodeKind, request: JoinCodeRequest) -> Result<JoinCode, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.dir)?;
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.dir)
+            .map_err(|_| CoreError::Identity(NO_OWNER.into()))?;
         let request = policy_request(kind, &request, self.owner_display_name())?;
         // Every refusal of the request comes before the receiver starts.
         policy::preview_request(&request, filament_id::now_secs()).map_err(usage)?;

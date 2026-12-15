@@ -258,12 +258,13 @@ pub fn bootstrap_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32
         .with_identity_lock(|_| {
             if !is_proven_absent(&store.local_device_cert_path()) {
                 return Err(anyhow::anyhow!(
-                    "this device already holds a joined certificate"
+                    "refused:this device already holds a joined certificate"
                 ));
             }
-            if PersistentAccessStore::has_files(dir) || !is_proven_absent(&dir.join("access")) {
-                return Err(anyhow::anyhow!("an owner-key registry already exists"));
+            if owner_authority(dir) == OwnerAuthority::OwnerDevice {
+                return Err(anyhow::anyhow!("already_exists:an owner-key registry already exists"));
             }
+            let had_access = PersistentAccessStore::has_files(dir) || !is_proven_absent(&dir.join("access"));
             let overlay =
                 filament_peerloop::recv::store::OverlayKey::in_dir(dir);
             let me = overlay.public_key_bytes()?;
@@ -300,17 +301,22 @@ pub fn bootstrap_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32
                     .map_err(|e| CoreError::Io(format!("record owner-device credential: {e}")))?;
                 Ok(*ps.store().root())
             })();
-            if res.is_err() {
+            if res.is_err() && !had_access {
                 let _ = std::fs::remove_dir_all(dir.join("access"));
             }
-            res.map_err(|e| anyhow::anyhow!("{e}"))
+            res.map_err(|e| match e {
+                CoreError::Refused(m) => anyhow::anyhow!("refused:{m}"),
+                CoreError::AlreadyExists => anyhow::anyhow!("already_exists:an owner-key registry already exists"),
+                other => anyhow::anyhow!("{other}"),
+            })
         })
         .map_err(|e| {
             let msg = format!("{e:#}");
-            if msg.contains("already exists") {
+            if let Some(m) = msg.strip_prefix("already_exists:") {
+                let _ = m;
                 CoreError::AlreadyExists
-            } else if msg.contains("joined certificate") {
-                CoreError::Refused(msg)
+            } else if let Some(m) = msg.strip_prefix("refused:") {
+                CoreError::Refused(m.to_string())
             } else {
                 CoreError::Identity(msg)
             }
@@ -329,11 +335,12 @@ pub fn recover_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32],
     let store = filament_peerloop::recv::store::DeviceStore::open(dir);
     if !PersistentAccessStore::has_files(dir) {
         if store.local_cert_owner().is_some() {
-            return Err(CoreError::Refused(
-                "this device holds another owner's certificate".into(),
-            ));
+            return Err(CoreError::Refused(crate::recovery::OTHER_OWNER.into()));
         }
         return bootstrap_registry_with_phrase(dir, words);
+    }
+    if owner_authority(dir) == OwnerAuthority::OwnerDevice {
+        return Err(CoreError::AlreadyExists);
     }
     let mut ps = PersistentAccessStore::open(dir).map_err(|e| {
         CoreError::Identity(format!("the access store could not be opened: {e:#}"))
@@ -345,9 +352,6 @@ pub fn recover_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32],
         return Err(CoreError::Refused(
             "this device belongs to a different mesh; recovery refused without changes".into(),
         ));
-    }
-    if owner_authority(dir) == OwnerAuthority::OwnerDevice {
-        return Err(CoreError::AlreadyExists);
     }
     let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(dir);
     let me = overlay
@@ -558,7 +562,7 @@ pub(crate) fn status(dir: &Path) -> Result<OwnerKeyStatus, CoreError> {
     let held = keys_held_on(ps.store(), &me, &ps);
     let state = match public {
         Some(p) if held.iter().any(|k| k.alg == Alg::P256 && k.key == p) => OwnerKeyState::Ready,
-        _ if !held.is_empty() => OwnerKeyState::OtherKeyHere,
+        _ if held.iter().any(|k| k.alg == Alg::P256) => OwnerKeyState::OtherKeyHere,
         Some(p) if declared_here(ps.store(), &p, &me) => OwnerKeyState::NotCounting,
         _ => OwnerKeyState::NotSetUp,
     };
@@ -609,7 +613,7 @@ pub(crate) fn enrol(
     if held.contains(&key) {
         return Err(CoreError::AlreadyExists);
     }
-    if !held.is_empty() {
+    if held.iter().any(|k| k.alg == Alg::P256) {
         return Err(CoreError::Refused("this phone already holds an owner key; one owner key per device".into()));
     }
 
@@ -1220,11 +1224,9 @@ mod tests {
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
         let owner = RecoveryPhrase::generate().unwrap();
         let owner_words = words(&owner);
-        let core = crate::Core::open(dir.path()).unwrap();
-        core.restore_identity(&owner_words).unwrap();
         {
             let ps = PersistentAccessStore::open(dir.path()).unwrap();
-            assert!(filament_peerloop::own_enrol::is_rootless(&ps), "restore wrote no root");
+            assert!(filament_peerloop::own_enrol::is_rootless(&ps), "fresh store starts rootless");
         }
         assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NoMesh, "honest pre-adoption state");
         let chip = SoftChip::new(7);
@@ -1256,8 +1258,14 @@ mod tests {
             "root": filament_peerloop::access_store::hash_id(&root),
             "objects": signed.iter().map(|s| base64::engine::general_purpose::STANDARD.encode(s.encode())).collect::<Vec<_>>(),
         });
-        let fleet_user: [u8; 32] = [0x55; 32];
+        use ring::signature::KeyPair as _;
+        let fleet_kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x55; 32]).unwrap();
+        let fleet_user: [u8; 32] = fleet_kp.public_key().as_ref().try_into().unwrap();
         let devices = filament_peerloop::recv::store::DeviceStore::open(dir.path());
+        let joined_cert = filament_id::DeviceCert::certify_with(&fleet_kp, me, filament_id::now_secs(), 3600).unwrap();
+        devices
+            .write_local_device_cert_record(&serde_json::json!({ "name": "phone", "cert": joined_cert.to_json() }))
+            .unwrap();
         let loaded_pub = filament_peerloop::owner_authority::owner_pub(devices.root());
         let adoption = filament_peerloop::own_enrol::Adoption {
             owner_here: loaded_pub.is_some_and(|p| p != fleet_user),
