@@ -6,6 +6,7 @@
 //! (a name the owner gave it), or this device's own name. A name another device
 //! announced for itself is never used. Every screen that signs shows the full key next to the name.
 
+pub(crate) use filament_peerloop::owner_words::{shown, MAX_SHOWN};
 use std::collections::BTreeSet;
 
 use anyhow::Result;
@@ -157,22 +158,6 @@ pub(crate) fn label(dk: &DeviceKey) -> String {
     petname_of(dk).unwrap_or_else(|| device_id(dk)[..12].to_string())
 }
 
-/// Longest text from an object or a record shown on a screen.
-const MAX_SHOWN: usize = 120;
-
-/// Text from a signed object or a record, made safe to print: control
-/// characters (C0, DEL, C1, so ESC and every CSI or OSC sequence) and
-/// bidirectional controls are dropped, and the length is capped. Every string
-/// an access screen prints from the store goes through this, because the
-/// device or key that signed it may be the one being frozen. Pure.
-pub(crate) fn shown(s: &str) -> String {
-    let bidi = |c: char| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    let mut out: String = s.chars().filter(|c| !c.is_control() && !bidi(*c)).take(MAX_SHOWN).collect();
-    if s.chars().filter(|c| !c.is_control() && !bidi(*c)).count() > MAX_SHOWN {
-        out.push_str("...");
-    }
-    out
-}
 
 /// Is `c` allowed in a name inside an approval prompt? An allowlist, not a
 /// denylist: letters and digits (any script), spaces, and a short list of

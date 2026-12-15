@@ -18,193 +18,11 @@ use chrono::{DateTime, Datelike, FixedOffset};
 use filament_peerloop::access_store::device_id;
 use tunlion_objects::{DeviceKey, GrantVerb, Grantee, Object, Target, Verb};
 
-use crate::owner_proof::{PendingEntry, decode_pending_entry, describe_object};
+pub(crate) use filament_peerloop::owner_words::{
+    ago_words, fingerprint, fingerprint_long, local_tz, moment_words, sentence, span_words, until_words, Names,
+};
 
-/// A short labelled fingerprint: `key 81eb 37bf`. Enough to tell two devices
-/// on one screen apart. Pure.
-pub(crate) fn fingerprint(dk: &DeviceKey) -> String {
-    let h = device_id(dk);
-    format!("key {} {}", &h[0..4], &h[4..8])
-}
-
-/// A longer fingerprint, for a screen where a person compares the key with
-/// another device's screen: `key 81eb 37bf 5045 2ec5`. Pure.
-pub(crate) fn fingerprint_long(dk: &DeviceKey) -> String {
-    let h = device_id(dk);
-    format!("key {} {} {} {}", &h[0..4], &h[4..8], &h[8..12], &h[12..16])
-}
-
-/// `3 minutes`, `5 hours`, `7 days`. Rounded to the nearest unit, at least 1. Pure.
-pub(crate) fn span_words(secs: u64) -> String {
-    let plural = |n: u64, unit: &str| if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") };
-    if secs < 2 * 3600 {
-        plural(secs.div_ceil(60).max(1), "minute")
-    } else if secs < 2 * 86_400 {
-        plural((secs + 1800) / 3600, "hour")
-    } else {
-        plural((secs + 43_200) / 86_400, "day")
-    }
-}
-
-/// `3 hours ago`, `2 days ago`. Pure.
-pub(crate) fn ago_words(at: u64, now: u64) -> String {
-    format!("{} ago", span_words(now.saturating_sub(at)))
-}
-
-/// A moment as a person reads it in `tz`: `Thu 17 Dec 18:00`, with the year
-/// only when it is not `now`'s year. Pure.
-pub(crate) fn moment_words(at: u64, now: u64, tz: &FixedOffset) -> String {
-    let Some(t) = DateTime::from_timestamp(at as i64, 0).map(|t| t.with_timezone(tz)) else {
-        return "a date out of range".to_string();
-    };
-    let this_year = DateTime::from_timestamp(now as i64, 0).map(|n| n.with_timezone(tz).year());
-    if this_year == Some(t.year()) {
-        t.format("%a %-d %b %H:%M").to_string()
-    } else {
-        t.format("%a %-d %b %Y %H:%M").to_string()
-    }
-}
-
-/// A time limit in words: `until you remove it`, `for 7 days, until Thu 17
-/// Dec 18:00`, or, once passed, `its time limit passed on Thu 17 Dec 18:00`. Pure.
-pub(crate) fn until_words(until: Option<u64>, now: u64, tz: &FixedOffset) -> String {
-    match until {
-        None => "until you remove it".to_string(),
-        Some(t) if t <= now => format!("its time limit passed on {}", moment_words(t, now, tz)),
-        Some(t) => format!("for {}, until {}", span_words(t - now), moment_words(t, now, tz)),
-    }
-}
-
-/// How the sentences name devices: the names this device gave them, and
-/// which of them need a fingerprint beside the name.
-pub(crate) struct Names {
-    names: BTreeMap<DeviceKey, String>,
-    shared: BTreeSet<String>,
-}
-
-impl Names {
-    /// Names for the devices in `objects`, looked up with `name_of`. A name
-    /// two different devices share is marked, so both get a fingerprint. Pure
-    /// apart from `name_of`.
-    pub(crate) fn for_objects<'a>(
-        objects: impl IntoIterator<Item = &'a Object>,
-        name_of: impl Fn(&DeviceKey) -> Option<String>,
-    ) -> Names {
-        let mut names = BTreeMap::new();
-        for o in objects {
-            for dk in devices_in(o) {
-                if let Some(n) = name_of(&dk) {
-                    names.insert(dk, n);
-                }
-            }
-        }
-        let mut seen = BTreeSet::new();
-        let mut shared = BTreeSet::new();
-        for n in names.values() {
-            if !seen.insert(n.clone()) {
-                shared.insert(n.clone());
-            }
-        }
-        Names { names, shared }
-    }
-
-    /// `pixel`, `pixel (key 81eb 37bf)` when another device here shares the
-    /// name, or `a device with no name here (key 81eb 37bf 5045 2ec5)`. Pure.
-    pub(crate) fn device(&self, dk: &DeviceKey) -> String {
-        match self.names.get(dk) {
-            Some(n) if self.shared.contains(n) => format!("{n} ({})", fingerprint(dk)),
-            Some(n) => n.clone(),
-            None => format!("a device with no name here ({})", fingerprint_long(dk)),
-        }
-    }
-}
-
-fn devices_in(o: &Object) -> Vec<DeviceKey> {
-    let mut out = Vec::new();
-    match o {
-        Object::Enrol { device, .. }
-        | Object::Remove { device }
-        | Object::Freeze { device }
-        | Object::Tag { device, .. }
-        | Object::SvcTag { device, .. }
-        | Object::Never { device, .. } => out.push(*device),
-        Object::Exception { device, subject, .. } => {
-            out.push(*device);
-            out.push(*subject);
-        }
-        Object::Grant(g) => {
-            if let Grantee::Device(d) = &g.from {
-                out.push(*d);
-            }
-            match &g.target {
-                Target::Device(d) | Target::Service(d, _) => out.push(*d),
-                _ => {}
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
-fn verb_words(v: &Verb) -> &'static str {
-    match v {
-        Verb::Files => "send files to",
-        Verb::Folders => "open folders on",
-        Verb::Shell => "open a shell on",
-    }
-}
-
-/// One pending change as a sentence. Kinds without a sentence of their own
-/// fall back to the short description, which holds no full key. Pure apart
-/// from `names`.
-pub(crate) fn sentence(o: &Object, names: &Names, now: u64, tz: &FixedOffset) -> String {
-    let d = |dk: &DeviceKey| names.device(dk);
-    let until = |u: Option<u64>| until_words(u, now, tz);
-    let grantee = |g: &Grantee| match g {
-        Grantee::Device(dk) => d(dk),
-        Grantee::Group(n) => format!("devices in group {n}"),
-        Grantee::All => "every device of yours".to_string(),
-        Grantee::Mesh(_) => "devices of a linked mesh".to_string(),
-    };
-    let target = |t: &Target| match t {
-        Target::Device(dk) => d(dk),
-        Target::All => "all your devices".to_string(),
-        Target::Group(n) => format!("devices in group {n}"),
-        Target::Service(dk, s) => format!("{s} on {}", d(dk)),
-        Target::ServiceGroup(n) => format!("services in group {n}"),
-    };
-    let text = match o {
-        Object::Enrol { device, until: u, .. } => format!("Make {} one of your devices, {}", d(device), until(*u)),
-        Object::Remove { device } => format!("Remove {} from your mesh for good", d(device)),
-        Object::Freeze { device } => format!("Freeze {}: its sessions close everywhere", d(device)),
-        Object::Tag { device, group } => format!("Put {} in group {group}", d(device)),
-        Object::SvcTag { device, service, group } => format!("Put {service} on {} in group {group}", d(device)),
-        Object::Never { device, verb } => {
-            format!("Never let anyone {} {}", verb_words(verb), d(device))
-        }
-        Object::Exception { device, subject, verb, until: u } => {
-            format!("Let {} {} {}, {}", d(subject), verb_words(verb), d(device), until(*u))
-        }
-        Object::Grant(g) => {
-            let what = match &g.verb {
-                GrantVerb::Use(v) => format!("{} {}", verb_words(v), target(&g.target)),
-                GrantVerb::Connect => format!("connect to {}", target(&g.target)),
-                GrantVerb::Route(p) => format!("route {}/{} through {}", p.addr(), p.len(), target(&g.target)),
-            };
-            format!("Let {} {what}, {}", grantee(&g.from), until(g.until))
-        }
-        Object::Link { petname, until: u, .. } => format!("Link the mesh {petname}, {}", until(*u)),
-        Object::Mesh { until: u, .. } => format!("Set up your mesh, {}", until(*u)),
-        Object::AuthKey { groups, expires, .. } => {
-            format!("Make a join key for groups {}, {}", groups.join(", "), until(Some(*expires)))
-        }
-        Object::OwnedKey { name, expires, .. } => {
-            format!("Make a join key for your own device {name}, {}", until(Some(*expires)))
-        }
-        other => describe_object(other),
-    };
-    crate::access_target::shown(&text)
-}
+use crate::owner_proof::{PendingEntry, decode_pending_entry};
 
 /// What [`coalesce`] did for one device: the duplicates it dropped, and the
 /// limit kept.
@@ -283,11 +101,6 @@ pub(crate) fn merged_line(m: &Merged, names: &Names, now: u64, tz: &FixedOffset)
     } else {
         format!("{who} was queued {times}; it is kept once.")
     }
-}
-
-/// This machine's time zone offset now, for the sentences.
-pub(crate) fn local_tz() -> FixedOffset {
-    *chrono::Local::now().offset()
 }
 
 /// The UTC offset, for tests and goldens.
@@ -389,7 +202,7 @@ mod tests {
         assert_eq!(kept.len(), 3);
         assert_eq!(kept.iter().map(|e| e.queued_at.unwrap()).collect::<Vec<_>>(), [2, 3, 4]);
         assert_eq!(merged, [Merged { device: pixel, dropped: 1, kept_until: Some(NOW + 30 * 86_400), limits_differed: true }]);
-        let names = Names { names: [(pixel, "pixel".to_string())].into_iter().collect(), shared: BTreeSet::new() };
+        let names = Names::given([(pixel, "pixel".to_string())]);
         assert_eq!(
             merged_line(&merged[0], &names, NOW, &utc()),
             "pixel was queued twice with different time limits; the shorter one is kept (for 30 days, until Sat 9 Jan 2027 18:00), and a longer one can be given later."
@@ -407,7 +220,7 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].queued_at, Some(2));
         assert!(!merged[0].limits_differed);
-        let names = Names { names: [(pixel, "pixel".to_string())].into_iter().collect(), shared: BTreeSet::new() };
+        let names = Names::given([(pixel, "pixel".to_string())]);
         assert_eq!(merged_line(&merged[0], &names, NOW, &utc()), "pixel was queued twice; it is kept once.");
     }
 
