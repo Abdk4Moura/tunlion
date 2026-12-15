@@ -530,6 +530,9 @@ pub(crate) fn explain_with(
     as_name: Option<&str>,
     reinvite: Option<&Reinvite>,
 ) -> String {
+    // Requests go by key; the sentence names the device.
+    let shown = crate::device_names::address_shown(peer);
+    let peer = shown.as_str();
     let Some(code) = code.or_else(|| code_from_reason(reason)) else {
         return format!("'{peer}' refused {verb}: {reason}");
     };

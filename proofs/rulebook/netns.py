@@ -163,11 +163,6 @@ class NetnsMesh(LocalMesh):
         self.ns = {}
 
     # -------------------------------------------------------------- the device
-    def env(self, d):
-        e = super().env(d)
-        e["TUNLION_LOG"] = "debug"      # the daemon says which names it does not serve, and why
-        return e
-
     def prefix(self, d):
         # The namespace shares /run with the host: hide the host's system bus, or
         # a daemon here would reach the host's systemd-resolved (whose link

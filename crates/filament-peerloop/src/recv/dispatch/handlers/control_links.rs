@@ -380,6 +380,9 @@ impl RecvLoop<'_> {
 
     /// Handle an incoming access-object anti-entropy gossip message off the loop.
     pub(in crate::recv::dispatch) fn on_object_gossip(&mut self, pid: String, v: Value) {
+        if let Some(line) = crate::access_store::gossip_trace_line("recv", &pid, &v) {
+            self.log.debug(&line);
+        }
         let Some(peer_key) = self.gossip_peer_key(&pid) else {
             return;
         };

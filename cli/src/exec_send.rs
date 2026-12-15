@@ -277,7 +277,7 @@ pub(crate) async fn exec_cmd(server: &str, peer: &str, relay: bool, opts: ExecOp
     // answer, before anything is dialled: the removed device would answer "not
     // granted" about a mesh it no longer belongs to.
     if let Some(why) = crate::device_names::named_standing_refusal(peer) {
-        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, format!("'{peer}' refused exec: {why}")));
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, format!("'{}' refused exec: {why}", crate::device_names::address_shown(peer))));
     }
     let started = std::time::Instant::now();
     let mut attempt = 0;

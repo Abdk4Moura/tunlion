@@ -63,6 +63,21 @@ pub const GOSSIP_HASHES_TYPE: &str = "obj-gossip-hashes";
 pub const GOSSIP_WANT_TYPE: &str = "obj-gossip-want";
 pub const GOSSIP_OBJS_TYPE: &str = "obj-gossip-objs";
 
+/// One debug line for a gossip message sent (`dir` "send") or received
+/// ("recv") on link `pid`, with the wall-clock millisecond: what a slow
+/// propagation needs to explain itself (who said what to whom, and when).
+/// `None` for any other control message. Pure but for the clock.
+pub fn gossip_trace_line(dir: &str, pid: &str, v: &Value) -> Option<String> {
+    let kind = v["type"].as_str()?.strip_prefix("obj-gossip-")?;
+    let n = match kind {
+        "objs" => v["objects"].as_array().map(|a| a.len()).unwrap_or(0),
+        "want" | "hashes" => v["hashes"].as_array().map(|a| a.len()).unwrap_or(0),
+        _ => 0,
+    };
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    Some(format!("gossip trace {dir} {kind} n={n} link={pid} ms={ms}"))
+}
+
 pub const MAX_GOSSIP_OBJECTS_PER_MSG: usize = 64;
 pub const MAX_GOSSIP_HASHES_PER_MSG: usize = 256;
 pub const HISTORY_RETENTION_SECS: u64 = 90 * 24 * 3600;
@@ -1094,7 +1109,19 @@ pub fn unique_device_name(taken: &BTreeMap<DeviceKey, String>, device: &DeviceKe
     if taken.iter().any(|(d, n)| d != device && n == want) {
         format!("{want}-{}", &device_id(device)[..4])
     } else {
+        servable_name(want, device)
+    }
+}
+
+/// `want` as a name the mesh can serve: itself, or with the first four hex
+/// digits of `device`'s key when the mesh cannot serve it (`localhost`, the
+/// search label `b`, digits only). The same suffix the clash rule adds, so
+/// no name is ever silently unserved. Pure.
+pub fn servable_name(want: &str, device: &DeviceKey) -> String {
+    if crate::dns::servable(want) {
         want.to_string()
+    } else {
+        format!("{want}-{}", &device_id(device)[..4])
     }
 }
 
@@ -5133,6 +5160,25 @@ mod given_name_tests {
         assert_eq!(unique_device_name(&taken, &a, "dovm"), "dovm");
         assert_eq!(unique_device_name(&taken, &b, "dovm"), "dovm-b2b2");
         assert_eq!(unique_device_name(&taken, &b, "build-1"), "build-1");
+    }
+}
+
+#[cfg(test)]
+mod servable_name_tests {
+    use super::*;
+
+    /// Every name the deriver or the clash rule produces is one the mesh serves.
+    #[test]
+    fn every_derived_name_is_servable() {
+        let key = [0x1a; 32];
+        for want in ["b", "B", "localhost", "ip6-loopback", "12345", "laptop", "home-box"] {
+            let n = servable_name(&want.to_ascii_lowercase(), &key);
+            assert!(crate::dns::servable(&n), "{want} -> {n}");
+            let u = unique_device_name(&BTreeMap::new(), &key, &want.to_ascii_lowercase());
+            assert!(crate::dns::servable(&u), "{want} -> {u}");
+        }
+        assert_eq!(servable_name("localhost", &key), "localhost-1a1a");
+        assert_eq!(servable_name("laptop", &key), "laptop");
     }
 }
 

@@ -1040,6 +1040,11 @@ async fn recv_run(
                                 let my_name = sanitize_host(
                                     &ports.env.config_name.clone().unwrap_or_else(|| host.hostname()),
                                 );
+                                // A name the mesh cannot serve takes the key suffix.
+                                let my_name = match host.device_pubkey_bytes() {
+                                    Some(k) => crate::access_store::servable_name(&my_name, &k),
+                                    None => my_name,
+                                };
                                 log.say(&format!(
                                     "    this machine answers as {my_name} (and {my_name}.<mesh name> once `tunlion set mesh-name` is set)"
                                 ));
@@ -1463,6 +1468,7 @@ async fn recv_run(
     let last_roster_push = Instant::now();
     let last_gossip = Instant::now();
     let gossip_cursor: usize = 0;
+    let hello_sent: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let access_cache = crate::access_store::SharedAccessStore::new();
     let _ = access_cache.refresh_cut_snapshot(
         &host.config_dir(),
@@ -1748,6 +1754,7 @@ async fn recv_run(
             last_roster_push,
             last_gossip,
             gossip_cursor,
+            hello_sent,
             settle_ticks,
         },
     };

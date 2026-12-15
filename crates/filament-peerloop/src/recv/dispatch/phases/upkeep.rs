@@ -440,6 +440,28 @@ impl RecvLoop<'_> {
         );
     }
 
+    /// The one place a link is told to sync: see [`links_due_hello`].
+    pub(in crate::recv::dispatch) fn link_sync(&mut self) {
+        let seen: Vec<LinkSeen> = self
+            .conn
+            .links
+            .iter()
+            .map(|(pid, l)| LinkSeen {
+                pid: pid.clone(),
+                transport_id: l.transport_id,
+                up: matches!(
+                    self.conn.link_liveness(pid),
+                    crate::link_manager::liveness::Liveness::Up { .. }
+                ),
+                peer_key: self.gossip_peer_key(pid),
+            })
+            .collect();
+        let due = links_due_hello(&seen, &mut self.ticks.hello_sent);
+        for (pid, dk) in due {
+            self.queue_gossip_hello(&pid, dk);
+        }
+    }
+
     /// Periodic anti-entropy object gossip with 1-2 live neighbours in rotation.
     pub(in crate::recv::dispatch) fn object_gossip(&mut self) {
         let RecvLoop {
@@ -1353,5 +1375,72 @@ impl RecvLoop<'_> {
                 }
             }
         }
+    }
+}
+
+/// What the loop knows of one link when it decides whether to sync it.
+pub(in crate::recv::dispatch) struct LinkSeen {
+    pub pid: String,
+    pub transport_id: u64,
+    pub up: bool,
+    pub peer_key: Option<[u8; 32]>,
+}
+
+/// THE decision that a link can sync: it is Up and its peer's device key is
+/// known (whichever of the two came last, so a key proven after the channel
+/// opened, or on a replacement link, loses nothing), and it has not been sent
+/// a hello on this transport. One fingerprint hello per link instance (pid and
+/// transport); `sent` is updated and forgets links that are gone. The periodic
+/// object gossip is only the backstop. Pure over its inputs.
+pub(in crate::recv::dispatch) fn links_due_hello(
+    links: &[LinkSeen],
+    sent: &mut std::collections::HashMap<String, u64>,
+) -> Vec<(String, [u8; 32])> {
+    sent.retain(|pid, _| links.iter().any(|l| &l.pid == pid));
+    let mut due = Vec::new();
+    for l in links {
+        let Some(key) = l.peer_key.filter(|_| l.up) else { continue };
+        if sent.get(&l.pid) == Some(&l.transport_id) {
+            continue;
+        }
+        sent.insert(l.pid.clone(), l.transport_id);
+        due.push((l.pid.clone(), key));
+    }
+    due
+}
+
+#[cfg(test)]
+mod link_sync_tests {
+    use super::*;
+
+    fn link(pid: &str, transport_id: u64, up: bool, key: Option<u8>) -> LinkSeen {
+        LinkSeen { pid: pid.into(), transport_id, up, peer_key: key.map(|k| [k; 32]) }
+    }
+
+    /// A link that opened before its peer's key was known syncs the moment the
+    /// key is known, with no second channel-ready needed; and only once.
+    #[test]
+    fn a_link_syncs_when_its_key_is_known_whichever_came_last_and_once() {
+        let mut sent = Default::default();
+        assert!(links_due_hello(&[link("p", 1, true, None)], &mut sent).is_empty(), "no key yet");
+        let due = links_due_hello(&[link("p", 1, true, Some(7))], &mut sent);
+        assert_eq!(due, vec![("p".to_string(), [7; 32])]);
+        assert!(links_due_hello(&[link("p", 1, true, Some(7))], &mut sent).is_empty(), "once per link instance");
+        // A link that is not Up yet waits for it.
+        let mut sent = Default::default();
+        assert!(links_due_hello(&[link("q", 1, false, Some(7))], &mut sent).is_empty());
+        assert_eq!(links_due_hello(&[link("q", 1, true, Some(7))], &mut sent).len(), 1);
+    }
+
+    /// A replacement transport on the same pid is a new link instance: it is
+    /// sent its own hello. A link that went away is forgotten.
+    #[test]
+    fn a_replacement_link_is_a_new_instance_and_a_gone_link_is_forgotten() {
+        let mut sent = Default::default();
+        assert_eq!(links_due_hello(&[link("p", 1, true, Some(7))], &mut sent).len(), 1);
+        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], &mut sent).len(), 1, "new transport");
+        assert!(links_due_hello(&[], &mut sent).is_empty());
+        assert!(sent.is_empty());
+        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], &mut sent).len(), 1, "back again");
     }
 }
