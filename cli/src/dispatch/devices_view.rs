@@ -84,9 +84,20 @@ pub(crate) async fn devices_json_rows_in(
 /// listing take seconds to minutes on a mesh with many devices.
 pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Value>) -> Vec<Value> {
     let entries = device_entries(warm);
+    // A row is about a KEY: two devices can go by one name (a reset device
+    // and its replacement), so liveness, the record and every fix-up below
+    // are read by key whenever the entry has one.
+    let online_by_key: std::collections::HashMap<[u8; 32], Option<bool>> =
+        entries.iter().filter_map(|e| e.key.map(|k| (k, e.online))).collect();
     let online: std::collections::HashMap<String, Option<bool>> =
-        entries.iter().map(|e| (e.name.clone(), e.online)).collect();
+        entries.iter().filter(|e| e.key.is_none()).map(|e| (e.name.clone(), e.online)).collect();
     let records: Vec<Value> = crate::listing_snapshot::device_records();
+    let record_keys: std::collections::HashSet<[u8; 32]> = records
+        .iter()
+        .filter_map(|r| r["deviceCert"]["devicePub"].as_str())
+        .filter_map(|h| hex::decode(h).ok())
+        .filter_map(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .collect();
     let now = identity::now_secs();
     let mesh_name = crate::l3::mesh_name();
     // The first pair secret and the first record under each name, as a
@@ -105,16 +116,22 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
     // secret: a fleet sibling is indexed without one, and one known only from
     // the owner's roster has no record here at all. Listing `all` alone made a
     // Mac with four sibling devices count "1 of 1" (`requests --json`).
-    let rows: Vec<(String, Option<String>, crate::fleet_ui::devices::DeviceTier)> = entries
+    let rows: Vec<(String, Option<String>, crate::fleet_ui::devices::DeviceTier, Option<[u8; 32]>)> = entries
         .iter()
         .map(|e| {
-            let secret = secrets.get(e.name.as_str()).map(|s| (*s).clone());
-            (e.name.clone(), secret, e.tier)
+            // Only a row about a stored record reads that record's secret.
+            let is_record = e.key.is_none_or(|k| record_keys.contains(&k));
+            let secret = is_record.then(|| secrets.get(e.name.as_str()).map(|s| (*s).clone())).flatten();
+            (e.name.clone(), secret, e.tier, e.key)
         })
         .collect();
+    let keys: Vec<Option<[u8; 32]>> = rows.iter().map(|r| r.3).collect();
     let arr: Vec<Value> = rows
         .iter()
-        .map(|(n, s, tier)| {
+        .map(|(n, s, tier, key)| {
+            // A row whose key no record holds (an owner's device known by its
+            // signed Enrol) is not the record that happens to share its name.
+            let is_record = key.is_none_or(|k| record_keys.contains(&k));
             if *tier == crate::fleet_ui::devices::DeviceTier::MeshRoster {
                 // Known by name and key from the owner's roster, never in
                 // contact here: nothing is granted here and liveness is
@@ -134,13 +151,12 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
                     "status": Value::Null,
                 });
             }
-            let (last_seen, v6, v4) =
-                devices_info(n).unwrap_or((0, None, None));
+            let (last_seen, v6, v4) = if is_record { devices_info(n).unwrap_or((0, None, None)) } else { (0, None, None) };
             let addr = v6.clone().or_else(|| v4.clone()).unwrap_or_default();
             let mesh = crate::l3::device_host(n, mesh_name.as_deref());
             // What the gate enforces now: state, effective
             // caps, cert expiry and the access deadline.
-            let record = by_name.get(n.as_str()).copied();
+            let record = if is_record { by_name.get(n.as_str()).copied() } else { None };
             let access = record
                 .map(|r| crate::device_access::device_access_json(r, now))
                 .unwrap_or_else(|| json!({ "state": "active", "effectiveCaps": effective_device_caps(n) }));
@@ -173,7 +189,7 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
                 // or a link from any process here saw it
                 // within PRESENCE_FRESH_SECS
                 // (device_view::presence).
-                "online": online.get(n).copied().flatten(),
+                "online": key.and_then(|k| online_by_key.get(&k).copied()).or_else(|| online.get(n).copied()).flatten(),
                 // The held link's route: `lan`, `direct` or `relay`
                 // (null with no held link).
                 "route": crate::warm_route_kind(warm, n),
@@ -182,7 +198,7 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
                 "lockdown": crate::sibling_lockdown(warm, n),
                 // The human row's word for the same
                 // value, not a second opinion.
-                "status": match online.get(n).copied().flatten() {
+                "status": match key.and_then(|k| online_by_key.get(&k).copied()).or_else(|| online.get(n).copied()).flatten() {
                     Some(true) => json!("online"),
                     Some(false) => json!("offline"),
                     None => Value::Null,
@@ -197,47 +213,54 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
     // read by name is read by its key name, the name that addresses it.
     let enrolled = crate::device_names::enrolled_members_here();
     let labels = member_labels_here(warm);
-    for row in arr.iter_mut() {
-        let Some(n) = row["name"].as_str().map(str::to_string) else { continue };
-        if by_name.contains_key(n.as_str()) {
+    for (row, key) in arr.iter_mut().zip(&keys) {
+        let (Some(k), Some(n)) = (key, row["name"].as_str().map(str::to_string)) else { continue };
+        // A row about a stored record is built from it; only a device known by
+        // its signed Enrol alone is filled here, by its KEY, never by a name
+        // another device may share.
+        if record_keys.contains(k) || !enrolled.contains(k) {
             continue;
         }
-        if let Some(d) = enrolled
-            .iter()
-            .find(|d| DeviceRef::resolve(d, &labels).label == n)
-        {
-            let device = DeviceRef::resolve(d, &labels);
-            row["key"] = json!(device.key_hex());
-            row["keyName"] = json!(device.key_name);
-            row["membership"] = json!({ "by": "owner" });
-            // The host is the row's own name (the owner-signed one), the label
-            // the zone serves; its key name is only the fallback label.
-            row["mesh"] = json!(crate::l3::device_host(&n, mesh_name.as_deref()));
-            row["address"] = json!(filament_overlay::addr_from_pubkey(&device.key).to_string());
-            row["route"] = json!(crate::warm_route_kind(warm, &device.key_name));
-            row["lockdown"] = json!(crate::sibling_lockdown(warm, &device.key_name));
-        }
+        let device = DeviceRef::resolve(k, &labels);
+        row["key"] = json!(device.key_hex());
+        row["keyName"] = json!(device.key_name);
+        row["membership"] = json!({ "by": "owner" });
+        // The host is the row's own name (the owner-signed one), the label
+        // the zone serves; its key name is only the fallback label.
+        row["mesh"] = json!(crate::l3::device_host(&n, mesh_name.as_deref()));
+        row["address"] = json!(filament_overlay::addr_from_pubkey(&device.key).to_string());
+        row["route"] = json!(crate::warm_route_kind(warm, &device.key_name));
+        row["lockdown"] = json!(crate::sibling_lockdown(warm, &device.key_name));
     }
     // The owner's signed name is the device's name, even where its pairing
-    // record still holds the name it paired under.
-    let renamed = crate::device_names::given_over_record_names(&records, &crate::device_names::given_names_here());
-    for row in arr.iter_mut() {
-        if let Some(g) = row["name"].as_str().and_then(|n| renamed.get(n)) {
-            row["recordName"] = row["name"].clone();
-            row["name"] = json!(g);
+    // record still holds the name it paired under: by the row's key.
+    let given = crate::device_names::given_names_here();
+    for (row, key) in arr.iter_mut().zip(&keys) {
+        let Some(k) = key else { continue };
+        if !record_keys.contains(k) {
+            continue;
+        }
+        if let Some(g) = given.get(k) {
+            if row["name"].as_str() != Some(g.as_str()) {
+                row["recordName"] = row["name"].clone();
+                row["name"] = json!(g);
+            }
         }
     }
     let known = crate::device_names::known_devices();
-    let given = crate::device_names::given_names_here();
-    for row in arr.iter_mut() {
+    for (row, key) in arr.iter_mut().zip(&keys) {
         if row["address"].as_str().is_some_and(str::is_empty) {
-            if let Some(a) = row["name"].as_str().and_then(|n| address_of_row(n, &known, &given)) {
+            let a = match key {
+                Some(k) => Some(filament_overlay::addr_from_pubkey(k).to_string()),
+                None => row["name"].as_str().and_then(|n| address_of_row(n, &known, &given)),
+            };
+            if let Some(a) = a {
                 row["address"] = json!(a);
             }
         }
     }
-    for row in arr.iter_mut() {
-        let key = row["name"].as_str().and_then(|n| crate::device_names::key_named(&known, &given, n));
+    for (row, key) in arr.iter_mut().zip(&keys) {
+        let key = key.or_else(|| row["name"].as_str().and_then(|n| crate::device_names::key_named(&known, &given, n)));
         complete_row(row, key);
     }
     arr.extend(key_member_rows(&records, warm, &labels));

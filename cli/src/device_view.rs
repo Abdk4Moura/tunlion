@@ -609,6 +609,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 .map(|(text, tone)| ui::paint(tone, &text))
                 .unwrap_or_default();
             fleet_ui::devices::DeviceEntry {
+                key: cert.as_ref().map(|c| c.device_pub),
                 name: name.clone(),
                 tier,
                 // #217: offline is said only when the warm-link reply is
@@ -657,6 +658,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                             let detail = roster_row_label(&name, &my_name).to_string();
                             Some(fleet_ui::devices::DeviceEntry {
                                 verdict: None,
+                                key: d["device_pub"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()),
                                 name,
                                 tier: fleet_ui::devices::DeviceTier::MeshRoster,
                                 online: None, // unknown liveness (#217), never idle/offline
@@ -702,6 +704,7 @@ fn enrolled_entries(
             let online = presence(warm.map(|_| warm_names), &device.key_name);
             fleet_ui::devices::DeviceEntry {
                 verdict: None,
+                key: Some(device.key),
                 name: device.label.clone(),
                 tier: fleet_ui::devices::DeviceTier::Fleet,
                 online,
