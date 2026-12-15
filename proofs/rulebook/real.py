@@ -87,6 +87,11 @@ class LocalMesh:
 
     def _serve_web(self, d):
         """The probe's HTTP service, in the device's own network namespace."""
+        if self.mode == "userspace":   # every device shares this host's ports
+            import socket
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", d.port)) == 0:
+                    raise RuntimeError(f"port {d.port} is already served: the probe would read another program")
         d.web_proc = subprocess.Popen(self.prefix(d) + ["python3", "-m", "http.server", str(d.port), "--bind", self.web_bind(d)],
                                       cwd=d.web, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -183,15 +188,10 @@ class LocalMesh:
 
     def _up(self, d):
         flags = os.environ.get("RULEBOOK_UP_FLAGS", "").split()
-        rc, out = self.run(d, [*flags, "up", "--detach", "--userspace", "--dir", d.inbox], timeout=60)
+        rc, out = self.run(d, [*flags, "up", "--detach", *self.up_flags(d), "--dir", d.inbox], timeout=60)
+        d.notes.append(f"up rc={rc}: {out.strip()[-600:]}")
         if d.web_proc is None:
-            import socket
-            with socket.socket() as probe:
-                if probe.connect_ex(("127.0.0.1", d.port)) == 0:
-                    raise RuntimeError(f"port {d.port} is already served: the probe would read another program")
-            d.web_proc = subprocess.Popen(["python3", "-m", "http.server", str(d.port), "--bind", "127.0.0.1"],
-                                          cwd=d.web, start_new_session=True, stdout=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL)
+            self._serve_web(d)
         self.run(d, ["expose", str(d.port), "--peer", "mine"], timeout=30)
         return rc
 
