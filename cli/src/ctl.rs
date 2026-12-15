@@ -73,7 +73,7 @@ use tunlion_client::parse_warm_pty_end;
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub use imp::{
-    try_read, apply_socket_modes, control_access, daemon_present, daemon_responds, forward_probe, serve_at, try_access_sync,
+    try_read, daemon_present, daemon_responds, forward_probe, serve_at, try_access_sync,
     try_approve_request, try_bootstrap, try_cap_status, try_deny_request, try_dial,
     try_dial_reason, try_fleet_rendezvous, try_l3_state, try_list_pending, try_list_warm,
     try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason, try_remote_lockdown,
@@ -299,78 +299,6 @@ mod imp {
     /// up" must not print it until this fires, or a sibling process races the
     /// bind.
     pub async fn serve_at(path: PathBuf, tx: mpsc::UnboundedSender<Req>, ready: Option<tokio::sync::oneshot::Sender<()>>) -> Result<()> {
-        serve_with(path, tx, ready, std::sync::Arc::new(callers_here)).await
-    }
-
-    /// The accounts the control socket answers, read at EVERY connection so a
-    /// change to the `reader` setting is live: the daemon's own account (and
-    /// root) and, when one is set, the read-only reader.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct Callers {
-        pub service_uid: u32,
-        pub reader_uid: Option<u32>,
-    }
-
-    pub fn callers_here() -> Callers {
-        Callers {
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            service_uid: unsafe { libc::geteuid() },
-            reader_uid: crate::settings::get_str("reader", None).and_then(|n| crate::platform::uid_of_account(&n)),
-        }
-    }
-
-    /// The queries a reader may make: they change nothing. Every other op
-    /// changes something (opens, runs, sends, mounts, approves, reconfigures).
-    pub const READ_OPS: &[&str] = &["exec-cap", "cap-status", "list-warm", "list-pending", "list-mounts", "l3-state", "read"];
-
-    /// THE decision on who may use the control socket, made from the peer's
-    /// credentials (SO_PEERCRED) and never from anything the client says. The
-    /// file modes only decide who can reach the socket; this decides what they
-    /// may do. Root and the daemon's own account may do everything; the
-    /// reader, exactly the read queries; anyone else nothing. The refusal
-    /// carries its reason. Pure.
-    pub fn control_access(peer_uid: Option<u32>, who: &Callers, op: &str) -> std::result::Result<(), String> {
-        let Some(uid) = peer_uid else {
-            return Err("not permitted: the caller's account could not be read".into());
-        };
-        if uid == 0 || uid == who.service_uid {
-            return Ok(());
-        }
-        if who.reader_uid == Some(uid) {
-            return if READ_OPS.contains(&op) {
-                Ok(())
-            } else {
-                Err(format!("reader access is read-only: '{op}' changes things, which only the account that runs the service is allowed to do"))
-            };
-        }
-        Err("not permitted: this control socket answers only the account that runs tunlion".into())
-    }
-
-    /// The same decision for connecting at all (no op yet): everyone
-    /// `control_access` can ever allow something to.
-    pub fn may_connect(peer_uid: Option<u32>, who: &Callers) -> bool {
-        control_access(peer_uid, who, READ_OPS[0]).is_ok()
-    }
-
-    /// The modes that let the reader reach the socket, and ONLY the reader's
-    /// decision above lets it do anything: a directory others may traverse and
-    /// a socket others may connect to while a reader is set; private (0700,
-    /// 0600) otherwise. Called at bind and whenever `reader` changes.
-    pub fn apply_socket_modes(path: &std::path::Path, reader_set: bool) {
-        use std::os::unix::fs::PermissionsExt;
-        let (dir_mode, sock_mode) = if reader_set { (0o711, 0o666) } else { (0o700, 0o600) };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode));
-        }
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(sock_mode));
-    }
-
-    pub async fn serve_with(
-        path: PathBuf,
-        tx: mpsc::UnboundedSender<Req>,
-        ready: Option<tokio::sync::oneshot::Sender<()>>,
-        callers: std::sync::Arc<dyn Fn() -> Callers + Send + Sync>,
-    ) -> Result<()> {
         // A private directory (0700, ours, not writable by anyone else) before
         // anything is bound in it: the short fallback lives under /tmp.
         crate::platform::prepare_socket_dir(&path)
@@ -378,7 +306,10 @@ mod imp {
         let _ = std::fs::remove_file(&path); // clear a stale leftover
         let listener = UnixListener::bind(&path)
             .map_err(|e| anyhow!("cannot bind the control socket {} ({} bytes): {e}", path.display(), path.as_os_str().len()))?;
-        apply_socket_modes(&path, callers().reader_uid.is_some());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         if let Some(ready) = ready {
             let _ = ready.send(());
         }
@@ -388,14 +319,6 @@ mod imp {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            // Who is on the other end, from the kernel (SO_PEERCRED).
-            let peer_uid = sock.peer_cred().ok().map(|c| c.uid());
-            let who = callers();
-            if !may_connect(peer_uid, &who) {
-                let why = control_access(peer_uid, &who, "").err().unwrap_or_default();
-                let _ = sock.write_all(format!("{}\n", serde_json::json!({ "ok": false, "error": why })).as_bytes()).await;
-                continue;
-            }
             let tx = tx.clone();
             // Read the request off the loop so a slow/garbage client cannot stall
             // the daemon; only a well-formed request reaches the event loop.
@@ -412,11 +335,6 @@ mod imp {
                     Ok(v) => v,
                     Err(_) => return,
                 };
-                if let Err(why) = control_access(peer_uid, &who, v["op"].as_str().unwrap_or("")) {
-                    let _ = sock.write_all(format!("{}\n", serde_json::json!({ "ok": false, "error": why })).as_bytes()).await;
-                    let _ = sock.flush().await;
-                    return;
-                }
                 let kind = match v["op"].as_str() {
                     // Capability probe for the warm `exec` op. Answered HERE,
                     // without touching the daemon loop, so a newer CLI can tell
@@ -613,118 +531,6 @@ mod imp {
     mod tests {
         use super::*;
 
-        /// The account running the test, as the service account, no reader:
-        /// the hermetic stand-in for `callers_here` (which reads the config).
-        fn as_me() -> std::sync::Arc<dyn Fn() -> Callers + Send + Sync> {
-            std::sync::Arc::new(|| Callers { service_uid: unsafe { libc::geteuid() }, reader_uid: None })
-        }
-
-        fn who(service: u32, reader: Option<u32>) -> Callers {
-            Callers { service_uid: service, reader_uid: reader }
-        }
-
-        /// The one decision: root and the service account do everything, the
-        /// reader exactly the read queries (a mutating op is refused WITH its
-        /// reason), anyone else nothing, and an unreadable credential is
-        /// refused.
-        #[test]
-        fn control_access_is_the_one_decision() {
-            let w = who(1000, Some(1001));
-            for op in ["exec", "reconfigure", "list-warm", "approve-request"] {
-                assert!(control_access(Some(0), &w, op).is_ok(), "root: {op}");
-                assert!(control_access(Some(1000), &w, op).is_ok(), "service: {op}");
-            }
-            for op in READ_OPS {
-                assert!(control_access(Some(1001), &w, op).is_ok(), "reader reads {op}");
-            }
-            for op in ["exec", "pty", "open", "reconfigure", "approve-request", "mount", "send-link", "depart", "bogus"] {
-                let why = control_access(Some(1001), &w, op).unwrap_err();
-                assert!(why.contains("read-only"), "reader {op}: {why}");
-            }
-            assert!(control_access(Some(1002), &w, "list-warm").is_err(), "a third account reads nothing");
-            assert!(!may_connect(Some(1002), &w));
-            assert!(may_connect(Some(1001), &w));
-            assert!(control_access(None, &w, "list-warm").is_err(), "no credential, no access");
-            // With no reader set, the reader's uid is just another account.
-            assert!(control_access(Some(1001), &who(1000, None), "list-warm").is_err());
-        }
-
-        /// No read op is a mutating one: a request that parses to something
-        /// other than a passive snapshot must never be listed as a read.
-        #[test]
-        fn every_read_op_is_a_snapshot_the_daemon_answers_without_changing_anything() {
-            for op in READ_OPS {
-                assert!(
-                    ["exec-cap", "cap-status", "list-warm", "list-pending", "list-mounts", "l3-state", "read"].contains(op),
-                    "{op} is not a known passive query"
-                );
-            }
-        }
-
-        /// Through the real socket, on the credentials the kernel gives: this
-        /// test process is the "reader" (the service account is another uid),
-        /// so a read query reaches the daemon loop, a mutating op is refused
-        /// with the reason, and once the reader is unset the connection
-        /// itself is refused: live, with no restart.
-        #[tokio::test]
-        async fn the_reader_reads_is_refused_what_changes_things_and_loses_access_live() {
-            let dir = format!("/tmp/filament-ctl-reader-{}", std::process::id());
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = PathBuf::from(&dir).join("control.sock");
-            let me = unsafe { libc::geteuid() };
-            let current = std::sync::Arc::new(std::sync::Mutex::new(who(me.wrapping_add(1), Some(me))));
-            let c = current.clone();
-            let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
-            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(serve_with(path.clone(), tx, Some(ready_tx), std::sync::Arc::new(move || *c.lock().unwrap())));
-            ready_rx.await.expect("ctl listener ready");
-
-            // A read reaches the daemon.
-            let p = path.clone();
-            let read = tokio::spawn(async move { try_list_warm_at(&p).await });
-            let req = rx.recv().await.expect("the reader's read reached the loop");
-            assert!(matches!(&req.kind, ReqKind::ListWarm));
-            req.reply(&json!({ "ok": true, "links": [] })).await;
-            assert!(read.await.unwrap().is_some());
-
-            // A change is refused with its reason and never reaches the loop.
-            let mut s = UnixStream::connect(&path).await.unwrap();
-            s.write_all(b"{\"op\":\"reconfigure\",\"key\":\"lockdown\",\"value\":\"on\"}\n").await.unwrap();
-            s.flush().await.unwrap();
-            let reply: Value = serde_json::from_str(&read_line(&mut s, 4096).await.unwrap()).unwrap();
-            assert_eq!(reply["ok"], false);
-            assert!(reply["error"].as_str().unwrap().contains("read-only"), "{reply}");
-            assert!(tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await.is_err());
-
-            // Unset: no reader, and the next connection is refused.
-            *current.lock().unwrap() = who(me.wrapping_add(1), None);
-            let mut s = UnixStream::connect(&path).await.unwrap();
-            let _ = s.write_all(b"{\"op\":\"list-warm\"}\n").await;
-            let reply: Value = serde_json::from_str(&read_line(&mut s, 4096).await.unwrap()).unwrap();
-            assert_eq!(reply["ok"], false);
-            assert!(reply["error"].as_str().unwrap().contains("not permitted"), "{reply}");
-            server.abort();
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        /// Modes only decide who can reach the socket: a reader set opens the
-        /// directory to traversal and the socket to connecting; unset closes
-        /// both.
-        #[test]
-        fn the_socket_modes_follow_the_reader_setting() {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = format!("/tmp/filament-ctl-modes-{}", std::process::id());
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = PathBuf::from(&dir).join("control.sock");
-            std::fs::write(&path, b"").unwrap();
-            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            apply_socket_modes(&path, true);
-            assert_eq!((mode(std::path::Path::new(&dir)), mode(&path)), (0o711, 0o666));
-            apply_socket_modes(&path, false);
-            assert_eq!((mode(std::path::Path::new(&dir)), mode(&path)), (0o700, 0o600));
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
         #[test]
         fn control_sock_path_ends_with_socket_name() {
             let _cfg = crate::tests::scratch_config_dir("control_sock_path_ends_with_socket_name");
@@ -765,7 +571,7 @@ mod imp {
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(serve_with(path.clone(), tx, Some(ready_tx), as_me()));
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
             ready_rx.await.expect("ctl listener ready");
             let p = path.clone();
             let client = tokio::spawn(async move { try_open_at(&p, "homebox", 22).await });
@@ -803,7 +609,7 @@ mod imp {
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(serve_with(path.clone(), tx, Some(ready_tx), as_me()));
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
             ready_rx.await.expect("ctl listener ready");
 
             let p = path.clone();
@@ -838,7 +644,7 @@ mod imp {
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(serve_with(path.clone(), tx, Some(ready_tx), as_me()));
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
             ready_rx.await.expect("ctl listener ready");
 
             let mut s = UnixStream::connect(&path).await.unwrap();
@@ -867,7 +673,7 @@ mod imp {
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(serve_with(path.clone(), tx, Some(ready_tx), as_me()));
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
             ready_rx.await.expect("ctl listener ready");
 
             let mut s = UnixStream::connect(&path).await.unwrap();
@@ -910,7 +716,7 @@ mod imp {
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(serve_with(path.clone(), tx, Some(ready_tx), as_me()));
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
             ready_rx.await.expect("ctl listener ready");
 
             let mut s = UnixStream::connect(&path).await.unwrap();
@@ -934,7 +740,7 @@ mod imp {
             let path = PathBuf::from(&dir).join("control.sock");
             let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(serve_with(path.clone(), tx, Some(ready_tx), as_me()));
+            let server = tokio::spawn(serve_at(path.clone(), tx, Some(ready_tx)));
             ready_rx.await.expect("ctl listener ready");
             let p = path.clone();
             let client = tokio::spawn(async move { try_open_at(&p, "nope", 22).await });
