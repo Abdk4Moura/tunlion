@@ -443,14 +443,16 @@ pub trait HostServices: Send + Sync + 'static {
     /// than pretending a route exists. Implementing this and
     /// [`hostname`](HostServices::hostname) is what turns the feature on.
     #[cfg(feature = "mesh")]
-    fn l3_start(
-        &self,
-        _cidr: &str,
+    fn l3_start<'a>(
+        &'a self,
+        _cidr: &'a str,
         _mtu: u32,
         _identity: Option<Identity>,
         _mode: L3Mode,
-    ) -> Result<Arc<dyn MeshTunnel>, String> {
-        Err("this host has no mesh overlay endpoint".to_string())
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Arc<dyn MeshTunnel>, String>> + Send + 'a>,
+    > {
+        Box::pin(async { Err("this host has no mesh overlay endpoint".to_string()) })
     }
     /// Publish the machine-readable L3 state (`state`/`mode`/`reason`) for
     /// sibling processes (`addr --json`, `devices --json`, `expose`).
@@ -952,8 +954,8 @@ mod tests {
     }
 
     #[cfg(feature = "mesh")]
-    #[test]
-    fn nohost_refuses_mesh_endpoints_and_overlay_keys() {
+    #[tokio::test]
+    async fn nohost_refuses_mesh_endpoints_and_overlay_keys() {
         let host = NoHost;
         assert_eq!(host.hostname(), "");
         assert!(host.overlay_identity().is_err());
@@ -961,6 +963,7 @@ mod tests {
         assert!(host.overlay_sign_possession(b"m").is_err());
         assert!(host
             .l3_start("fd00::1/128", 1280, None, L3Mode::Auto)
+            .await
             .is_err());
     }
 

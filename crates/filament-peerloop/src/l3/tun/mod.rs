@@ -199,6 +199,19 @@ pub mod utun_helper;
 #[cfg(target_os = "macos")]
 pub use macos::{add_addr, add_addr_async, add_route, add_route_async, del_route, del_route_async, ensure_net_admin_for_l3, l3_blocker, l3_grant_pending, set_mesh_dns, KernelTun};
 
+#[cfg(target_os = "macos")]
+pub async fn open_kernel_tun_async(requested: &str, cidr: &str, mtu: u32) -> anyhow::Result<KernelTun> {
+    KernelTun::open_async(requested, cidr, mtu).await
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn open_kernel_tun_async(requested: &str, cidr: &str, mtu: u32) -> anyhow::Result<KernelTun> {
+    let (requested, cidr) = (requested.to_string(), cidr.to_string());
+    tokio::task::spawn_blocking(move || KernelTun::open(&requested, &cidr, mtu))
+        .await
+        .map_err(|e| anyhow::anyhow!("tun open task failed: {e}"))?
+}
+
 #[cfg(not(target_os = "macos"))]
 pub async fn add_route_async(cidr: &str, dev: &str) -> anyhow::Result<()> {
     let (cidr, dev) = (cidr.to_string(), dev.to_string());

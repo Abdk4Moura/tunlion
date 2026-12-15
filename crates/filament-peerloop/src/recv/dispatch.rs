@@ -923,7 +923,7 @@ async fn recv_run(
                         let mut report = |text: &str| host.l3_state_report(text);
                         l3_start_begin(mode, &mut report)
                     };
-                    match host.l3_start(&cidr, 1280, identity, mode) {
+                    match host.l3_start(&cidr, 1280, identity, mode).await {
                         Ok(m) => {
                             l3_status = L3Status::ready(l3_mode_word(m.is_userspace()))
                                 .with_v4_problem(m.native_v4_problem());
