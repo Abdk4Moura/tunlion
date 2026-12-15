@@ -61,7 +61,20 @@ def main():
     print(f"  device history paths: {len(paths)}: " + "; ".join(paths))
     if seqs < a.min_real_seqs:
         bad.append(f"real mesh ran {seqs} sequences, the budget is {a.min_real_seqs}")
-    bad += [f"{r['lane']} seed {r['seed']}: {f['minimal']} => {f['failure']}" for r in fuzz for f in r["failures"]]
+    # Failures, by what diverged: which decision, and how many sequences hit it.
+    kinds, shortest = {}, []
+    for r in fuzz:
+        for f in r["failures"]:
+            ds = f["failure"].get("divergences") or [{"what": "refused", "decision": "?"}]
+            for k in {(d.get("decision", "?"), d["what"].split(" ")[0]) for d in ds}:
+                kinds[k] = kinds.get(k, 0) + 1
+            shortest.append((len(f["minimal"]), r["lane"], r["seed"], f["minimal"], ds))
+    if kinds:
+        print("  failing sequences by (decision, what): " + "; ".join(f"{d}/{w} x{n}" for (d, w), n in sorted(kinds.items(), key=lambda x: -x[1])))
+    for n, lane, seed, seq, ds in sorted(shortest, key=lambda x: x[0])[:10]:
+        bad.append(f"{lane} seed {seed}: {seq} => {[d['what'] + ' (model ' + str(d.get('model')) + ', real ' + str(d.get('real')) + ')' for d in ds][:4]}")
+    if len(shortest) > 10:
+        bad.append(f"... and {len(shortest) - 10} more failing sequences (the per-shard JSON in the artifacts has them all)")
 
     print("== simulator (deterministic, tests/dst_rulebook.rs)")
     logs = glob.glob(os.path.join(a.dir, "**", "sim-fuzz.log"), recursive=True)
