@@ -877,7 +877,7 @@ pub(crate) fn own_device_enrolled(name: &str) {
 }
 
 pub(crate) fn ping_header(peer: &str, suffix: Option<&str>) {
-    ui::say(&wording::ping_header(peer, suffix));
+    ui::say(&wording::ping_header(&crate::device_names::shown(peer), suffix));
 }
 
 pub(crate) fn ping_relay_warn() {

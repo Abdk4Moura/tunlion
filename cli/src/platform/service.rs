@@ -538,6 +538,30 @@ pub(crate) fn systemd_user_unit(exe: &Path, argv: &[String]) -> String {
 /// The machine-wide unit `up --install --system` writes
 /// (`/etc/systemd/system/tunlion.service`).
 #[allow(dead_code)] // Linux only
+/// Where the system service's polkit rule lives.
+pub(crate) const POLKIT_RESOLVED_RULE_PATH: &str = "/etc/polkit-1/rules.d/50-tunlion-resolved.rules";
+
+/// The polkit rule that lets the system service's user (not root, only
+/// CAP_NET_ADMIN) tell systemd-resolved about the overlay link's DNS: the four
+/// resolve1 actions `resolvectl` needs to point one link at the name responder,
+/// for that one user and nothing else. Without it resolved refuses a
+/// non-root caller and `ping dovm` cannot work. Pure.
+pub(crate) fn polkit_resolved_rule(user: &str) -> String {
+    let user: String = user.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).collect();
+    format!(
+        "// tunlion: lets the system unit ({user}) register device names with systemd-resolved.\n\
+         polkit.addRule(function(action, subject) {{\n\
+         \x20   if (subject.user == \"{user}\" &&\n\
+         \x20       [\"org.freedesktop.resolve1.set-dns-servers\",\n\
+         \x20        \"org.freedesktop.resolve1.set-domains\",\n\
+         \x20        \"org.freedesktop.resolve1.set-default-route\",\n\
+         \x20        \"org.freedesktop.resolve1.revert\"].indexOf(action.id) >= 0) {{\n\
+         \x20       return polkit.Result.YES;\n\
+         \x20   }}\n\
+         }});\n"
+    )
+}
+
 pub(crate) fn systemd_system_unit(user: &str, home: &str, exec_start: &str) -> String {
     format!(
         "[Unit]\n\
@@ -808,6 +832,30 @@ mod service_argv_encoding {
         );
         let unit = systemd_user_unit(Path::new("/usr/local/bin/tunlion"), &argv(&["up", "--userspace"]));
         assert!(unit.contains("\nExecStart=/usr/local/bin/tunlion up --userspace\n"), "{unit}");
+    }
+
+    /// The service's user may make exactly the resolve1 calls that point the
+    /// overlay link at the name responder, and the rule names that user only.
+    /// Without it systemd-resolved refuses the user-run daemon, so
+    /// `ping dovm` cannot work under `up --install --system`.
+    #[test]
+    fn the_polkit_rule_gives_the_service_user_only_the_four_resolve1_actions() {
+        let rule = polkit_resolved_rule("alice");
+        assert!(rule.contains("subject.user == \"alice\""), "{rule}");
+        let actions: Vec<&str> = rule.lines().flat_map(|l| l.split('"')).filter(|x| x.starts_with("org.freedesktop.")).collect();
+        assert_eq!(
+            actions,
+            [
+                "org.freedesktop.resolve1.set-dns-servers",
+                "org.freedesktop.resolve1.set-domains",
+                "org.freedesktop.resolve1.set-default-route",
+                "org.freedesktop.resolve1.revert"
+            ]
+        );
+        assert!(!rule.contains("action.id.indexOf(\"org.freedesktop.resolve1.\")"), "no wildcard over resolve1");
+        // A user name cannot break out of the string.
+        assert!(!polkit_resolved_rule("a\"b); evil(").contains("evil("), "{}", polkit_resolved_rule("a\"b); evil("));
+        assert!(POLKIT_RESOLVED_RULE_PATH.starts_with("/etc/polkit-1/rules.d/"));
     }
 
     /// A restart must not kill the shells tunlion opened, and one OOM-killed

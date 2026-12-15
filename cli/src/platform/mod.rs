@@ -48,7 +48,7 @@ pub use service::{ANDROID_NO_INSTALL, ServiceHost};
 #[cfg(target_os = "windows")]
 pub use service::add_firewall_rule;
 pub(crate) use service::{
-    SYSTEMD_UNIT, systemd_exec_start, systemd_system_unit, windows_command_line,
+    SYSTEMD_UNIT, systemd_exec_start, systemd_system_unit, polkit_resolved_rule, POLKIT_RESOLVED_RULE_PATH, windows_command_line,
 };
 #[cfg(target_os = "macos")]
 use self::service::LAUNCHD_LABEL;

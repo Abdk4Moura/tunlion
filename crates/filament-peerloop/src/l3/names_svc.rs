@@ -824,16 +824,10 @@ fn ask_upstream(name: &str, qtype: u16, servers: &[std::net::SocketAddr]) -> Opt
 /// `None` withdraws it.
 #[cfg(target_os = "linux")]
 fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
-    // systemd-resolved accepts link changes only from root (CAP_NET_ADMIN is
-    // not enough). A non-root daemon registers nothing: its names work
-    // through tunlion's own commands, and `status` says so.
-    let root = unsafe { libc::geteuid() } == 0;
-    if !root {
-        return match domains.is_empty() {
-            true => Ok(Applied::all(domains)),
-            false => Err("this daemon is not root, so the system resolver is not told; names work through `tunlion shell` and the proxy".into()),
-        };
-    }
+    // systemd-resolved takes link changes from root, or from a caller polkit
+    // allows: `tunlion up --install --system` installs the rule that lets the
+    // service's user make exactly these calls. Without it the call is refused
+    // and `status` says names work only through tunlion's own commands.
     //
     // systemd-resolved, per link: only queries under the mesh name (and bare
     // names, through the search domain) reach the responder. `default-route
@@ -857,6 +851,7 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
     for args in &plan {
         super::tun::raise_net_admin_ambient();
         let out = super::command("resolvectl")
+            .arg("--no-ask-password")
             .args(args)
             .output()
             .map_err(|e| format!("systemd-resolved is required (resolvectl: {e}); names work through `tunlion shell` and the proxy, and `tunlion doctor` says how to get them system-wide"));

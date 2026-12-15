@@ -52,7 +52,7 @@ pub(crate) fn tour_cmd() -> Result<()> {
             ui::paint_when(color, ui::Tone::Dim, "·")
         )),
     }
-    let n = devices_load().len();
+    let n = crate::device_names::known_device_count();
     let owner_fp = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
         .map(|p| hex::encode(&p[..4]));
     ui::say(&format!("  {n} device{}", if n == 1 { "" } else { "s" }));
@@ -310,7 +310,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // file it started from was replaced. Null when no daemon runs
                 // or its record does not name the live pid.
                 "daemon": daemon_version.as_ref().map(|(i, _)| i),
-                "devices": devices_load().len(),
+                "devices": crate::device_names::known_device_count(),
                 // This device's lockdown (`tunlion set lockdown`): true while
                 // it refuses every remote access but files.
                 "lockdown": crate::settings::lockdown_on(),
@@ -451,7 +451,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             crate::daemon_version::stale_advice(&info, sup)
         ));
     }
-    let n = devices_load().len();
+    let n = crate::device_names::known_device_count();
     ui::say(&format!(
         "  {} known device{}",
         n,

@@ -298,6 +298,16 @@ pub(crate) fn key_named(
                 .find(|k| same(&k.name) || k.addr.as_deref().is_some_and(|a| same(a)))
                 .and_then(|k| k.key)
         })
+        .or_else(|| {
+            // Every form the listing prints for a device resolves back to it:
+            // its key name, the spaced label, any hex prefix (one device only).
+            let mut hits = known
+                .iter()
+                .filter_map(|k| k.key)
+                .filter(|key| filament_peerloop::device_ref::DeviceRef::typed_matches_key(name, key));
+            let first = hits.next()?;
+            hits.all(|k| k == first).then_some(first)
+        })
 }
 
 /// Every device this machine knows: each stored record (with or without a
@@ -890,5 +900,107 @@ mod tests {
             assert!(is_add_kind(k), "{k}");
         }
         assert!(!is_add_kind("home-box"));
+    }
+}
+
+/// The overlay addresses and last-seen `addr` shows for a device: derived
+/// from its key when the resolver knows one (an address is the hash of the
+/// key, so no pairing record is needed), else the record's stored ones. Pure.
+pub(crate) fn addr_facts(
+    key: Option<[u8; 32]>,
+    record: Option<(u64, Option<String>, Option<String>)>,
+) -> (u64, Option<String>, Option<String>) {
+    let (seen, v6, v4) = record.unwrap_or((0, None, None));
+    match key {
+        Some(k) => (
+            seen,
+            Some(filament_overlay::addr_from_pubkey(&k).to_string()),
+            Some(filament_overlay::addr_v4_from_pubkey(&k).to_string()),
+        ),
+        None => (seen, v6, v4),
+    }
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::*;
+
+    /// `addr` for a device with an owner Enrol and no pairing record used to
+    /// say "no device named": the one resolver knows it by key.
+    #[test]
+    fn a_device_known_only_by_key_has_an_address() {
+        let key = [9u8; 32];
+        let (seen, v6, v4) = addr_facts(Some(key), None);
+        assert_eq!(seen, 0);
+        assert_eq!(v6.unwrap(), filament_overlay::addr_from_pubkey(&key).to_string());
+        assert!(v4.is_some());
+        // And the name it is asked by resolves to that key: its signed name,
+        // or the key name the listing prints.
+        let known = vec![Known { name: "dovm".into(), key: Some(key), addr: None, is_self: false }];
+        let given: std::collections::HashMap<[u8; 32], String> = [(key, "dovm".to_string())].into();
+        let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+        for asked in ["dovm", key_name.as_str()] {
+            assert_eq!(key_named(&known, &given, asked), Some(key), "{asked}");
+        }
+    }
+}
+
+/// How many other devices this one knows: every device the one resolver
+/// lists (pairing records, owner Enrols, roster entries, join-key members),
+/// not only the pairing records. The one count `status` prints.
+pub(crate) fn known_device_count() -> usize {
+    count_others(&known_devices())
+}
+
+/// The devices of `known` other than this one. Pure.
+pub(crate) fn count_others(known: &[Known]) -> usize {
+    known.iter().filter(|k| !k.is_self).count()
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[test]
+    fn the_count_includes_owner_enrolled_devices_and_not_this_one() {
+        let k = |n: &str, key: u8, me: bool| Known { name: n.into(), key: Some([key; 32]), addr: None, is_self: me };
+        assert_eq!(count_others(&[k("me", 1, true), k("dovm", 2, false), k("nas", 3, false)]), 2);
+        assert_eq!(count_others(&[k("me", 1, true)]), 0);
+    }
+}
+
+/// How a device is NAMED ON A SCREEN: its owner-signed name when `name` is the
+/// key name a verb was handed (name resolution turns `dovm` into the key name
+/// that addresses it), else `name` as given. Display only: what is sent or
+/// matched stays the key name.
+pub(crate) fn shown(name: &str) -> String {
+    shown_in(name, &given_names_here())
+}
+
+/// [`shown`] over the given names. Pure.
+pub(crate) fn shown_in(name: &str, given: &std::collections::HashMap<[u8; 32], String>) -> String {
+    if !filament_peerloop::device_ref::DeviceRef::is_key_name(name) {
+        return name.to_string();
+    }
+    let mut hits = given.iter().filter(|(k, _)| filament_peerloop::device_ref::DeviceRef::typed_matches_key(name, k));
+    match (hits.next(), hits.next()) {
+        (Some((_, n)), None) => n.clone(),
+        _ => name.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod shown_tests {
+    use super::*;
+
+    /// No screen prints a key name for a device that has a signed name.
+    #[test]
+    fn a_key_name_is_shown_as_the_signed_name() {
+        let key = [7u8; 32];
+        let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+        let given: std::collections::HashMap<[u8; 32], String> = [(key, "dovm".to_string())].into();
+        assert_eq!(shown_in(&key_name, &given), "dovm");
+        assert_eq!(shown_in("dovm", &given), "dovm", "a name is shown as it is");
+        assert_eq!(shown_in(&key_name, &Default::default()), key_name, "no signed name: the key name stays");
     }
 }

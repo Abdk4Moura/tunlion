@@ -162,6 +162,33 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
             Err(_) => false,
         }
     };
+    // systemd-resolved takes link DNS changes from a non-root caller only with
+    // polkit's say-so: the one rule that gives THIS user the four resolve1
+    // actions, so the unit that runs as the user can register device names.
+    let polkit_rule = crate::platform::polkit_resolved_rule(&user);
+    let wrote_polkit = {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut cmd = if am_root {
+            crate::platform::command("tee")
+        } else {
+            let mut c = crate::platform::command("sudo");
+            c.arg("tee");
+            c
+        };
+        match cmd.arg(crate::platform::POLKIT_RESOLVED_RULE_PATH).stdin(Stdio::piped()).stdout(Stdio::null()).spawn() {
+            Ok(mut ch) => {
+                if let Some(mut si) = ch.stdin.take() {
+                    let _ = si.write_all(polkit_rule.as_bytes());
+                }
+                ch.wait().map(|s| s.success()).unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    };
+    if wrote_polkit {
+        let _ = run_priv(&["chmod", "644", crate::platform::POLKIT_RESOLVED_RULE_PATH]);
+    }
     if wrote_sudoers {
         let _ = run_priv(&["chmod", "0440", sudoers_path]);
         if run_priv(&["visudo", "-cf", sudoers_path]) {

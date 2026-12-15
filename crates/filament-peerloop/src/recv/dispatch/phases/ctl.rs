@@ -439,11 +439,19 @@ impl RecvLoop<'_> {
                             Some(m) => {
                                 let m = m.clone();
                                 tokio::spawn(async move {
-                                    let Some(key) = target else {
+                                    // A key prefix resolves to its verified peer; any other
+                                    // name resolves as the OS and `addr` resolve it, through
+                                    // the served zone, whose labels are the owner-signed
+                                    // names (a device an owner enrolled has no pairing
+                                    // record to prove one).
+                                    let addr = match target {
+                                        Some(key) => Some(filament_overlay::addr_from_pubkey(&key)),
+                                        None => m.addr_of(&peer).await,
+                                    };
+                                    let Some(addr) = addr else {
                                         req.reject("unknown or ambiguous overlay peer").await;
                                         return;
                                     };
-                                    let addr = filament_overlay::addr_from_pubkey(&key);
                                     // BOUNDED. A port the peer did not expose can
                                     // black-hole the SYN, and an unbounded dial held
                                     // the proxy's client with no reply at all.

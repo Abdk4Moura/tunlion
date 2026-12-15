@@ -902,9 +902,17 @@ pub(crate) async fn async_main() -> Result<()> {
                 // Show a specific device's info.
                 let all = devices_load();
                 let entry = all.iter().find(|(n, _)| n == &name);
-                if entry.is_none() && !device_record_exists(&name) {
+                // A device is whatever the one resolver knows: a pairing record,
+                // an owner Enrol, a roster entry, a join-key member, this
+                // device. Its overlay address is derived from its key, so no
+                // record is needed to show it.
+                let known = crate::device_names::known_devices();
+                let given = crate::device_names::given_names_here();
+                let key = crate::device_names::key_named(&known, &given, &name);
+                if entry.is_none() && key.is_none() && !device_record_exists(&name) {
                     bail!("no device named '{name}', see `tunlion devices`");
                 }
+                let shown = key.and_then(|k| given.get(&k).cloned()).unwrap_or_else(|| name.clone());
                 // main's effective_device_caps (it folds in expiry and revocation
                 // rather than reading the raw list) with the fleet-safe channel:
                 // a fleet sibling has no pair secret and therefore no pair
@@ -916,8 +924,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     .map(|(_, secret)| channel_of(secret))
                     .unwrap_or_default();
                 // Load lastSeen and overlay addresses from the device store.
-                let (last_seen, stored_v6, stored_v4) =
-                    devices_info(&name).unwrap_or((0, None, None));
+                let (last_seen, stored_v6, stored_v4) = crate::device_names::addr_facts(key, devices_info(&name));
                 let last_seen_str = if last_seen == 0 {
                     "never".to_string()
                 } else {
@@ -943,19 +950,19 @@ pub(crate) async fn async_main() -> Result<()> {
                         serde_json::to_string_pretty(&json!({
                             "ok": true,
                             "verb": "addr",
-                            "name": name,
+                            "name": shown,
                             "channel": channel,
                             "caps": caps,
                             "lastSeen": last_seen,
                             "lastSeenLabel": last_seen_str,
                             "overlayV6": stored_v6,
                             "overlayV4": stored_v4,
-                            "host": crate::l3::device_host(&name, crate::l3::mesh_name().as_deref()),
+                            "host": crate::l3::device_host(&shown, crate::l3::mesh_name().as_deref()),
                             "l3": l3_status,
                         }))?
                     );
                 } else {
-                    crate::outln!("  {}", ui::paint(ui::Tone::Bold, &name));
+                    crate::outln!("  {}", ui::paint(ui::Tone::Bold, &shown));
                     crate::outln!("  channel:  {}", &channel[..12.min(channel.len())]);
                     // Show overlay addresses if we have them.
                     if let Some(v6) = &stored_v6 {
@@ -964,7 +971,7 @@ pub(crate) async fn async_main() -> Result<()> {
                             .map(|a| format!(" / {a}"))
                             .unwrap_or_default();
                         crate::outln!("  overlay:  {v6}{v4_str}");
-                        crate::outln!("  host:     {}", crate::l3::device_host(&name, crate::l3::mesh_name().as_deref()));
+                        crate::outln!("  host:     {}", crate::l3::device_host(&shown, crate::l3::mesh_name().as_deref()));
                         if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
                             ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
                         }

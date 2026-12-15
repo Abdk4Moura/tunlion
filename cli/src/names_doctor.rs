@@ -12,7 +12,7 @@ pub(crate) const BEFORE_SETUP: &str = "device names start after `tunlion setup` 
 /// What registers names with the system resolver on `os`. Pure.
 pub(crate) fn registers_how(os: &str) -> &'static str {
     match os {
-        "linux" => "a daemon running as root registers them",
+        "linux" => "the system service registers them (`tunlion up --install --system`)",
         "windows" => "the system service registers them (`tunlion up --install --system`, as administrator)",
         "macos" => "the network helper registers them (`tunlion up --install`)",
         _ => "this system has no registration yet",
@@ -157,7 +157,7 @@ mod tests {
         }
         // The sentence names what registers names on THIS system.
         let unregistered = |os| status_names_line(os, &with(|r| r.registered = false));
-        for (os, how, not) in [("linux", "running as root", "--install"), ("windows", "--install --system", "root"), ("macos", "network helper", "root")] {
+        for (os, how, not) in [("linux", "--install --system", "running as root"), ("windows", "--install --system", "root"), ("macos", "network helper", "root")] {
             let tools = unregistered(os);
             assert!(tools.contains(how) && !tools.contains(not), "{os}: {tools}");
         }
@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn system_wide_only_when_registered() {
         assert_eq!(row("linux", &with(|r| r.in_path = false)).unwrap().1, "PARTIAL");
-        for (os, how) in [("linux", "running as root"), ("windows", "--install --system"), ("macos", "network helper")] {
+        for (os, how) in [("linux", "--install --system"), ("windows", "--install --system"), ("macos", "network helper")] {
             let (_, word, detail, _) = row(os, &with(|r| r.registered = false)).unwrap();
             assert_eq!(word, "NOT REGISTERED", "{os}");
             assert!(detail.contains(how) && !detail.contains("polkit"), "{os}: {detail}");

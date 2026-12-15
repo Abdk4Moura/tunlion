@@ -2647,9 +2647,12 @@ pub async fn forward_cmd(
                     crate::ui::critical(&header);
                 }
             }
-            Ok(false) => bail!(
-                "tunlion: could not establish the link to {peer}; is it online? check with `tunlion reach {peer}` (or `tunlion devices`)"
-            ),
+            Ok(false) => {
+                let peer = crate::device_names::shown(&peer);
+                bail!(
+                    "tunlion: could not establish the link to {peer}; is it online? check with `tunlion reach {peer}` (or `tunlion devices`)"
+                )
+            }
             Err(_) => {
                 // Not reachable yet. Keep listening (it may come up), but close
                 // each connection at once until it does, and say so.
