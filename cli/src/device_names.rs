@@ -231,11 +231,7 @@ pub(crate) fn known_from(
         .iter()
         .filter_map(|r| {
             let name = r["name"].as_str()?.to_string();
-            let key = r["deviceCert"]["devicePub"]
-                .as_str()
-                .and_then(|h| hex::decode(h).ok())
-                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
-            Some(Known { name, key, addr: None, is_self: false })
+            Some(Known { name, key: record_key(r), addr: None, is_self: false })
         })
         .collect();
     for n in paired.iter().chain(roster) {
@@ -545,6 +541,16 @@ pub(crate) fn named_for_display(text: &str, known: &[Known]) -> String {
 /// [`address_shown_in`] over this device's own list.
 pub(crate) fn address_shown(address: &str) -> String {
     address_shown_in(address, &known_devices())
+}
+
+/// The device key a record holds in its certificate, if it has one. A record
+/// is a device's own: its key is read from it, never looked up by its name
+/// (two devices can go by one name). Pure.
+pub(crate) fn record_key(r: &serde_json::Value) -> Option<[u8; 32]> {
+    r["deviceCert"]["devicePub"]
+        .as_str()
+        .and_then(|h| hex::decode(h).ok())
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
 }
 
 /// Do two known devices with different keys go by `name`? (Two key members
@@ -1012,6 +1018,14 @@ mod tests {
         let kn = known[0].addr.clone().unwrap();
         assert_eq!(named_for_display(&format!("link to '{kn}' died during exec"), &known), "link to 'laptop' died during exec");
         assert_eq!(named_for_display("nothing to change", &known), "nothing to change");
+    }
+
+    #[test]
+    fn a_record_holds_its_own_key() {
+        let key = [0x33; 32];
+        let r = serde_json::json!({"name": "b", "deviceCert": {"devicePub": hex::encode(key)}});
+        assert_eq!(record_key(&r), Some(key));
+        assert_eq!(record_key(&serde_json::json!({"name": "b"})), None);
     }
 
     #[test]
