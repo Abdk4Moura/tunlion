@@ -60,6 +60,7 @@ sim = ["filament-signal/sim"]
 # static on its own.)
 
 [dependencies]
+secret-write = { path = "../secret-write", version = "0.1.4" }
 # Versions copied verbatim from cli/Cargo.toml, so behaviour is byte-identical.
 anyhow = "1.0.102"
 async-trait = "0.1.89"

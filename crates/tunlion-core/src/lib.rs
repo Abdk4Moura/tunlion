@@ -787,7 +787,7 @@ impl Core {
     /// Open `config_dir`, creating it if needed. Does not mint an identity.
     pub fn open(config_dir: impl AsRef<Path>) -> Result<Self, CoreError> {
         let dir = config_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir).map_err(io_err)?;
+        secret_write::create_private_dir_all(&dir).map_err(io_err)?;
         set_private_dir(&dir)?;
         Ok(Core {
             access_observer: Mutex::new(None),
@@ -1406,7 +1406,7 @@ impl Core {
             Arc::new(NoScreen),
             env,
         );
-        fs::create_dir_all(&engine_dir).map_err(io_err)?;
+        secret_write::create_private_dir_all(&engine_dir).map_err(io_err)?;
         let relay = settings.relay_only();
         let settings_for_peer = settings.clone();
         let settings_for_membership = settings.clone();

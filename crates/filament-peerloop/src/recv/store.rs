@@ -322,55 +322,7 @@ pub fn channel_of(secret: &str) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Create `dir` and every missing parent owner-only (0700 on unix), whatever
-/// the umask. The one function that creates a directory holding tunlion state
-/// (the config dir, `access/`, `identity/`): every creator goes through it.
-pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
-    if dir.as_os_str().is_empty() || dir.is_dir() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        // Walk up to the deepest existing ancestor, then create downwards, so
-        // each directory WE create is tightened and nothing pre-existing is.
-        // `create_dir_all` alone asks for 0777 and lets umask decide, which
-        // under `umask 0000` leaves the config dir and identity/ world-writable.
-        let mut missing = Vec::new();
-        let mut cur = Some(dir);
-        while let Some(p) = cur {
-            if p.as_os_str().is_empty() || p.exists() {
-                break;
-            }
-            missing.push(p.to_path_buf());
-            cur = p.parent();
-        }
-        for p in missing.iter().rev() {
-            match std::fs::DirBuilder::new().mode(0o700).create(p) {
-                Ok(()) => tighten_new_dir(p),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && p.is_dir() => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
-}
-
-fn tighten_new_dir(dir: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
-}
+pub use secret_write::create_private_dir_all;
 
 fn backup_path(path: &Path) -> PathBuf {
     let mut name = path

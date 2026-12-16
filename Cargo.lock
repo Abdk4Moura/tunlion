@@ -4654,6 +4654,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "secret-write",
  "serde_json",
  "sha2 0.11.0",
  "socket2 0.5.10",

@@ -41,6 +41,8 @@ mod status_json_tests;
 mod surface_output;
 #[path = "cli_integration/surface_platform.rs"]
 mod surface_platform;
+#[path = "cli_integration/surface_state_dirs.rs"]
+mod surface_state_dirs;
 #[path = "cli_integration/surface_spawn.rs"]
 mod surface_spawn;
 #[path = "cli_integration/timeout_tests.rs"]

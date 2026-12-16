@@ -53,7 +53,7 @@ fn mark_offered(config_dir: &Path, devs: &[DeviceKey]) -> Result<()> {
     let list: Vec<&String> = all.iter().collect();
     let path = offered_path(config_dir);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        secret_write::create_private_dir_all(dir)?;
     }
     std::fs::write(&path, serde_json::to_vec(&list)?)?;
     Ok(())

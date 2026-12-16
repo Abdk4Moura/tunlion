@@ -40,8 +40,7 @@ pub(crate) fn proxy_token() -> Result<String> {
     let token = hex::encode(buf);
     if let Some(dir) = path.parent() {
         if !dir.exists() {
-            std::fs::create_dir_all(dir)?;
-            crate::platform::tighten_new_dir(dir);
+            secret_write::create_private_dir_all(dir)?;
         }
     }
     crate::platform::SecretFile::write_str(&path, &token)?;

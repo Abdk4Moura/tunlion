@@ -103,7 +103,7 @@ impl Drop for DevicesFileLock {
 /// and `repair_sensitive_permissions` is the path that reports on legacy modes.
 /// Windows: the profile ACL is already owner-only, so a plain create is right.
 pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
-    filament_peerloop::recv::store::create_private_dir_all(dir)
+    secret_write::create_private_dir_all(dir)
 }
 
 // ------------------------------------------------------- instance lock holder --

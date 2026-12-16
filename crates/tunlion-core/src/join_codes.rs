@@ -967,7 +967,7 @@ fn redeem_persist_grant(
     if let Some(cert_val) = grant.get("device_cert").filter(|v| !v.is_null()) {
         if let Some(cert) = DeviceCert::from_json(cert_val) {
             if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = secret_write::create_private_dir_all(parent);
             }
             let owner_name = filament_peerloop::own_enrol::claimed_name(
                 grant["owner_name"].as_str().unwrap_or("owner"),
