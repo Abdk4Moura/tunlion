@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 #[allow(dead_code, unused_imports)]
 #[path = "../../../cli/src/api_types.rs"]
 pub mod api_types;
+#[path = "../../../cli/src/version_order.rs"]
+pub mod version_order;
 
 pub use api_types::API_VERSION;
 

@@ -22,6 +22,7 @@ mod doc_commands;
 mod codeentry;
 mod owner_ceremony;
 mod keys;
+mod version_order;
 mod armed;
 mod ask_window;
 mod access_ask;
