@@ -1150,24 +1150,6 @@ mod tests {
                 }
             }
         }
-        fn production_text(text: &str) -> &str {
-            // Cut at the LAST cfg(test) module: earlier ones may be submodule
-            // declarations with production code below them.
-            let mut cut = text.len();
-            let mut from = 0;
-            while let Some(rel) = text[from..].find("#[cfg(") {
-                let at = from + rel;
-                if let Some(end) = text[at..].find(")]") {
-                    let gate = &text[at..at + end];
-                    let rest = text[at + end + 2..].trim_start();
-                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
-                        cut = at;
-                    }
-                }
-                from = at + 1;
-            }
-            &text[..cut]
-        }
         let root = std::path::PathBuf::from("src");
         assert!(root.join("conn.rs").is_file(), "run from the crate directory (cargo test does)");
         let mut files = Vec::new();
@@ -1179,8 +1161,8 @@ mod tests {
             if base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(path) else { continue };
-            for raw in production_text(&text).lines() {
+            let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
+            for raw in tunlion_source_scan::production(&text).lines() {
                 let line = raw.trim();
                 if line.starts_with("//") || !(line.contains(".drop_link(") || line.contains(".retire_link(")) {
                     continue;
@@ -1245,22 +1227,6 @@ mod tests {
                 }
             }
         }
-        fn production_text(text: &str) -> &str {
-            let mut cut = text.len();
-            let mut from = 0;
-            while let Some(rel) = text[from..].find("#[cfg(") {
-                let at = from + rel;
-                if let Some(end) = text[at..].find(")]") {
-                    let gate = &text[at..at + end];
-                    let rest = text[at + end + 2..].trim_start();
-                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
-                        cut = at;
-                    }
-                }
-                from = at + 1;
-            }
-            &text[..cut]
-        }
         fn is_test_file(path: &std::path::Path) -> bool {
             let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests")
@@ -1287,8 +1253,8 @@ mod tests {
             if is_test_file(path) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(path) else { continue };
-            for raw in production_text(&text).lines() {
+            let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
+            for raw in tunlion_source_scan::production(&text).lines() {
                 let line = raw.trim();
                 if line.starts_with("//") {
                     continue;
@@ -1309,7 +1275,7 @@ mod tests {
             "drop_link called outside the link manager (use retire_link):\n{}",
             offenders.join("\n")
         );
-        let conn_text = std::fs::read_to_string("src/conn.rs").expect("conn.rs");
+        let conn_text = tunlion_source_scan::read("src/conn.rs");
         assert!(
             conn_text.contains("#[cfg(any(test, feature = \"test-hooks\"))]"),
             "TestRepro must be cfg(test/test-hooks) only, absent from release builds"

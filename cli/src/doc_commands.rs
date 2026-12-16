@@ -142,7 +142,7 @@ fn every_shown_command_is_accepted() {
     let now = 1_790_000_000;
     let (mut checked, mut failures, mut temporary) = (0, Vec::new(), Vec::new());
     for source in SOURCES {
-        let text = std::fs::read_to_string(root().join(source)).unwrap_or_else(|e| panic!("{source}: {e}"));
+        let text = tunlion_source_scan::read_to_string(root().join(source)).unwrap_or_else(|e| panic!("{source}: {e}"));
         for shown in candidates(&text, source.ends_with(".md")) {
             let Some(args) = argv(&shown) else { continue };
             // Prose that starts with the name ("tunlion works", "tunlion isn't")
@@ -172,7 +172,7 @@ fn every_shown_command_is_accepted() {
     }
     assert!(failures.is_empty(), "commands shown to users are refused:\n{}", failures.join("\n"));
     for source in SOURCES {
-        let text = std::fs::read_to_string(root().join(source)).unwrap();
+        let text = tunlion_source_scan::read_to_string(root().join(source)).unwrap();
         let marked = text.matches(NAMES_MD).count() + text.matches(NAMES_JSX).count();
         let listed = NAMES.iter().find(|(s, _)| s == source).map_or(0, |(_, n)| *n);
         assert_eq!(marked, listed, "{source}: mentions marked as naming a command changed; update NAMES");

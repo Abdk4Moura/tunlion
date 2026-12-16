@@ -65,6 +65,8 @@ struct LiveChild {
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     events: Arc<Mutex<Vec<CapturedChunk>>>,
+    /// Signalled whenever a pipe delivers bytes (waits on the stdout lock).
+    arrived: Arc<std::sync::Condvar>,
     readers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -73,6 +75,7 @@ fn drain_pipe<R: Read + Send + 'static>(
     buffer: Arc<Mutex<Vec<u8>>>,
     events: Arc<Mutex<Vec<CapturedChunk>>>,
     stream: ChildStream,
+    arrived: Arc<std::sync::Condvar>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut reader = pipe;
@@ -83,6 +86,7 @@ fn drain_pipe<R: Read + Send + 'static>(
                 Ok(n) => {
                     let bytes = chunk[..n].to_vec();
                     buffer.lock().unwrap().extend_from_slice(&bytes);
+                    arrived.notify_all();
                     events.lock().unwrap().push(CapturedChunk {
                         at: Instant::now(),
                         stream,
@@ -103,11 +107,12 @@ fn spawn_captured(mut command: Command) -> Result<LiveChild, String> {
     let stdout = Arc::new(Mutex::new(Vec::new()));
     let stderr = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
+    let arrived = Arc::new(std::sync::Condvar::new());
     let readers = vec![
-        drain_pipe(child.stdout.take().ok_or("child stdout was not piped")?, stdout.clone(), events.clone(), ChildStream::Stdout),
-        drain_pipe(child.stderr.take().ok_or("child stderr was not piped")?, stderr.clone(), events.clone(), ChildStream::Stderr),
+        drain_pipe(child.stdout.take().ok_or("child stdout was not piped")?, stdout.clone(), events.clone(), ChildStream::Stdout, arrived.clone()),
+        drain_pipe(child.stderr.take().ok_or("child stderr was not piped")?, stderr.clone(), events.clone(), ChildStream::Stderr, arrived.clone()),
     ];
-    Ok(LiveChild { child, stdout, stderr, events, readers })
+    Ok(LiveChild { child, stdout, stderr, events, arrived, readers })
 }
 
 fn run_captured(command: Command, deadline: Duration) -> CapturedChild {
@@ -151,6 +156,23 @@ impl LiveChild {
         let stdout = String::from_utf8_lossy(&self.stdout.lock().unwrap()).into_owned();
         let stderr = String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned();
         (stdout, stderr)
+    }
+
+    /// Block, woken by each chunk of stdout, until `find` returns a value on
+    /// the text so far, or `timeout` passes (then `None`).
+    fn wait_stdout<T>(&self, timeout: Duration, find: impl Fn(&str) -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.stdout.lock().unwrap();
+        loop {
+            if let Some(found) = find(&String::from_utf8_lossy(&guard)) {
+                return Some(found);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            guard = self.arrived.wait_timeout(guard, left).unwrap().0;
+        }
     }
 
     fn events(&self) -> Vec<CapturedChunk> {
@@ -870,20 +892,15 @@ fn code_ceremony(bin: &Path, server: &str, owner: &Path, subject: &Path, expect_
         offer.args(["--expect-key", k]);
     }
     let offer_proc = spawn_captured(offer).expect("offer spawn");
-    let started = Instant::now();
-    let code = loop {
-        let (stdout, _) = offer_proc.snapshot();
-        let found = stdout
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .find(|v| v["event"] == "code")
-            .and_then(|v| v["code"].as_str().map(str::to_string));
-        if let Some(c) = found {
-            break c;
-        }
-        assert!(started.elapsed() < Duration::from_secs(60), "the offer minted no code within 60s: {stdout}");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let code = offer_proc
+        .wait_stdout(Duration::from_secs(60), |stdout| {
+            stdout
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v["event"] == "code")
+                .and_then(|v| v["code"].as_str().map(str::to_string))
+        })
+        .unwrap_or_else(|| panic!("the offer minted no code within 60s: {}", offer_proc.snapshot().0));
     // The offer BLOCKS until the code is claimed: claim before waiting on it.
     let mut join = Command::new(bin);
     join.env("TUNLION_CONFIG_DIR", subject)
@@ -1129,7 +1146,6 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
     let (daemon_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
     h.daemon_a = Some(daemon_a);
     h.daemon_a_log = log_a;
-    std::thread::sleep(Duration::from_secs(6));
 
     // 2. B's DAEMON is the receiver: it is the only path that surfaces
     // xfer_deny_reason.

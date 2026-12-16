@@ -1629,7 +1629,7 @@ mod tests {
     /// The pairing-timeout hint names the verbs the two sides actually run.
     #[test]
     fn pairing_timeout_hint_names_add_and_join() {
-        let src = include_str!("pair_cmd.rs");
+        let src = tunlion_source_scan::source!("pair_cmd.rs");
         assert!(!src.contains("make sure both run `tunlion add`"));
         assert!(src.contains("while the other runs `tunlion join <code>`"));
     }

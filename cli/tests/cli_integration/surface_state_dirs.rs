@@ -59,11 +59,8 @@ fn bare_sites(root: &Path) -> Vec<(String, usize)> {
     let mut found = Vec::new();
     for f in files {
         let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        let text = tunlion_source_scan::production(&tunlion_source_scan::read_to_string(&f).unwrap_or_default());
         for (i, line) in text.lines().enumerate() {
-            if line.trim() == "#[cfg(test)]" {
-                break;
-            }
             let t = line.trim_start();
             if t.starts_with("//") || t.contains("fn create_private_dir_all") {
                 continue;

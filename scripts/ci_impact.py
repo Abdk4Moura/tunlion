@@ -67,10 +67,30 @@ OPEN_PATTERNS = [
 
 # (path relative to the repo, exact stripped line): why it cannot reach the repo.
 REVIEWED: dict[tuple[str, str], str] = {
+    ("crates/tunlion-source-scan/src/lib.rs",
+     'Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("crates/<name>").to_path_buf()'):
+        "the one place that locates the repository for source scans; callers name literal scopes, which are inputs",
+    ("crates/tunlion-source-scan/src/lib.rs", '$crate::lf(include_str!($path))'):
+        "source!(\"x.rs\") embeds a file named by a literal at the call site; a `../` literal is an input",
+    ("crates/tunlion-source-scan/src/lib.rs", 'TEXT.get_or_init(|| $crate::lf(include_str!($path))).as_str()'):
+        "source_static!(\"x.rs\"): as source!",
+    ("crates/tunlion-source-guards/tests/scan_extra_guard.rs", 'let src = tunlion_source_scan::workspace_read(f);'):
+        "f walks the literal path array a few lines above, which is an input",
+    ("crates/tunlion-source-guards/tests/link_verdict_guard.rs", 'let source = tunlion_source_scan::workspace_read(c.file);'):
+        "c.file is a path literal in the CONSUMERS table of the same file, which is an input",
     ("crates/filament-peerloop/src/mount/mod.rs",
      'let roots = [Path::new("/"), Path::new(".."), Path::new("escape")];'):
         "a list of share roots the mount admission must refuse; nothing is read through it",
 }
+
+# The one reviewed way a test reads source outside its crate: the helper crate
+# `tunlion-source-scan`. A call names its scopes as string literals; every
+# repository path literal in a file that calls it is an INPUT of the crate, and
+# the call is not an open construct. The helper's own few lines that locate the
+# repository are reviewed below.
+SCAN_CALL = re.compile(r"tunlion_source_scan::workspace_\w+\s*\(")
+SCAN_CALL_LITERAL = re.compile(r"tunlion_source_scan::(workspace_\w+\s*\(\s*&?\[?\s*\"|workspace_root\s*\(\s*\))")
+REPO_LITERAL = re.compile(r'"((?:cli|crates|desktop|pake|android|scripts|backend)(?:/[A-Za-z0-9_.\-]+)*/?)"')
 
 DOTDOT = re.compile(r"[A-Za-z0-9_.\-/]*\.\./[A-Za-z0-9_.\-/]*")
 TEXT_SUFFIXES = {".rs", ".toml", ".txt", ".json", ".md", ".py", ".sh", ".in", ".udl", ".proto"}
@@ -155,6 +175,9 @@ def crate_inputs(crate_dir: str) -> tuple[set[str], list[str]]:
         rel = _rel(p)
         text = p.read_text(encoding="utf-8", errors="replace")
         file_dir = PurePosixPath(rel).parent.as_posix()
+        if p.suffix == ".rs" and SCAN_CALL.search(text):
+            for m in REPO_LITERAL.finditer(text):
+                inputs.add(m.group(1).rstrip("/"))
         for m in DOTDOT.finditer(text):
             frag = m.group(0)
             for base in (file_dir, crate_dir):
@@ -168,7 +191,8 @@ def crate_inputs(crate_dir: str) -> tuple[set[str], list[str]]:
                 s = line.strip()
                 if s.startswith("//"):
                     continue
-                if any(pat.search(s) for pat in OPEN_PATTERNS) and (rel, s) not in REVIEWED:
+                bad_scan = SCAN_CALL.search(s) and not SCAN_CALL_LITERAL.search(s)
+                if (any(pat.search(s) for pat in OPEN_PATTERNS) or bad_scan) and (rel, s) not in REVIEWED:
                     open_reasons.append(f"{rel}: {s[:120]}")
     return inputs, open_reasons
 

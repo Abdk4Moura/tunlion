@@ -6,30 +6,6 @@
 //! string literals in production code are checked.
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
-use std::path::{Path, PathBuf};
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
-
 /// Collect string literals and identifiers from `tokens`, skipping doc comments.
 fn collect_all_tokens(tokens: TokenStream, lits: &mut Vec<String>, idents: &mut Vec<String>) {
     let mut iter = tokens.into_iter().peekable();
@@ -92,29 +68,13 @@ fn is_doc_attr(stream: TokenStream) -> bool {
 }
 
 fn scan_prod_files(mut check: impl FnMut(&str, &[String], &[String]) -> bool) -> Vec<String> {
-    let root = workspace_root();
-    let mut files = Vec::new();
-    collect_rs_files(&root.join("cli/src"), &mut files);
-    if let Ok(crates) = std::fs::read_dir(root.join("crates")) {
-        for entry in crates.flatten() {
-            let src = entry.path().join("src");
-            if src.is_dir() {
-                collect_rs_files(&src, &mut files);
-            }
-        }
-    }
-    files.sort();
-
     let mut violations = Vec::new();
-    for path in files {
-        let rel = path
-            .strip_prefix(&root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let Ok(src) = std::fs::read_to_string(&path) else {
+    for (rel, src) in tunlion_source_scan::workspace_sources(&["cli/src", "crates"]) {
+        // `cli/src` and every `crates/<name>/src`; not a crate's tests.
+        let in_src = rel.starts_with("cli/src/") || rel.split('/').nth(2) == Some("src");
+        if !in_src {
             continue;
-        };
+        }
         let Ok(stream) = src.parse::<TokenStream>() else {
             continue;
         };

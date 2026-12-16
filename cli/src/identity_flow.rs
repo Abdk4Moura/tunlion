@@ -699,7 +699,7 @@ mod first_run_tests {
     /// `id` only looks. It used to mint, and `join` then refused the machine.
     #[test]
     fn id_never_mints_an_identity() {
-        let src = include_str!("dispatch.rs");
+        let src = tunlion_source_scan::source!("dispatch.rs");
         let arm = src
             .split_once("Cmd::Id { action }")
             .expect("the id arm must exist")

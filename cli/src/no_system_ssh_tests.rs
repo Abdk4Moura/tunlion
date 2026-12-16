@@ -228,7 +228,7 @@ fn no_code_path_writes_the_system_ssh_setup() {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
         let text = if rel == format!("cli/src/{this}") { without_scanner(&text).to_string() } else { text };
         scanned += 1;
         if ALLOWED.iter().any(|(f, l)| *f == rel && text.lines().any(|x| x.trim() == *l)) {
@@ -305,8 +305,8 @@ fn the_scan_covers_every_rust_root() {
 
 #[test]
 fn the_scanner_cuts_itself_out() {
-    let text = std::fs::read_to_string(file!())
-        .or_else(|_| std::fs::read_to_string(repo_root().join(file!())))
+    let text = tunlion_source_scan::read_to_string(file!())
+        .or_else(|_| tunlion_source_scan::read_to_string(repo_root().join(file!())))
         .expect("read the scanner's own source");
     assert!(without_scanner(&text).trim().is_empty());
     assert!(!violations("cli/src/no_system_ssh_tests.rs", &text).is_empty(), "uncut, the scanner matches itself");

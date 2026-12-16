@@ -282,18 +282,9 @@ mod tests {
     /// the command line of the pgrep that ran it. A detector whose input
     /// contains the detector will report itself.
     fn production_source() -> String {
-        let src = include_str!("words.rs");
-        let start = src
-            .find("#[cfg(test)]")
-            .expect("test module marker moved; this guard would scan itself");
-        // The module ends at the next top-level closing brace. Everything AFTER
-        // it is production too: SpokenSas is DEFINED below this module, which is
-        // why an earlier version of this helper truncated at the marker and
-        // discarded the very type it guards.
-        let rel = src[start..]
-            .find("\n}\n")
-            .expect("test module has no top-level close; guard cannot delimit itself");
-        format!("{}{}", &src[..start], &src[start + rel + 3..])
+        // Without the test module: SpokenSas is DEFINED below it, so cutting at
+        // the module would discard the very type this guard checks.
+        tunlion_source_scan::production(&tunlion_source_scan::source!("words.rs"))
     }
 
     // ---- the no-constructor property, ASSERTED rather than merely intended ---

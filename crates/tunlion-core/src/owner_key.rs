@@ -1908,7 +1908,6 @@ mod tests {
 
     #[test]
     fn no_legacy_user_key_anywhere() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let needles = [
             concat!("U", "serKey"),
             concat!("user_k", "ey_path"),
@@ -1919,47 +1918,22 @@ mod tests {
             concat!("RootKey", "Store"),
             concat!("LegacyU", "serKey"),
         ];
-        // The source tree, walked on disk (the crate spawns no process, so
-        // no console window can flash on Windows). Build output and vendored
-        // trees are not source.
-        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
-            let Ok(rd) = std::fs::read_dir(dir) else { return };
-            for e in rd.flatten() {
-                let p = e.path();
-                let name = e.file_name().to_string_lossy().to_string();
-                if p.is_dir() {
-                    if !matches!(name.as_str(), "target" | "node_modules" | "build" | ".gradle" | ".git") {
-                        walk(&p, root, out);
-                    }
-                } else if let Ok(rel) = p.strip_prefix(root) {
-                    out.push(rel.to_string_lossy().replace('\\', "/"));
-                }
-            }
-        }
-        let mut files: Vec<String> = Vec::new();
-        for top in ["crates", "cli", "android", "scripts"] {
-            walk(&root.join(top), root, &mut files);
-        }
-        assert!(!files.is_empty(), "guard scanned zero files");
         let mut hits = Vec::new();
-        for rel in &files {
-            let p = root.join(rel);
-            let is_source = p.extension().is_some_and(|e| {
-                matches!(e.to_str(), Some("rs" | "kt" | "sh" | "py" | "toml" | "md"))
-            });
-            if !is_source {
-                continue;
-            }
-            let text = std::fs::read_to_string(&p)
-                .unwrap_or_else(|e| panic!("guard failed to read {}: {e}", p.display()));
-            for (idx, line) in text.lines().enumerate() {
-                for n in needles {
-                    if line.contains(n) {
-                        hits.push(format!("{}:{}: {}", rel, idx + 1, n));
+        let mut scanned = 0;
+        for ext in ["rs", "kt", "sh", "py", "toml", "md"] {
+            for (rel, path) in tunlion_source_scan::workspace_files_with(&["crates", "cli", "android", "scripts"], ext) {
+                let text = tunlion_source_scan::read(&path);
+                scanned += 1;
+                for (idx, line) in text.lines().enumerate() {
+                    for n in needles {
+                        if line.contains(n) {
+                            hits.push(format!("{}:{}: {}", rel, idx + 1, n));
+                        }
                     }
                 }
             }
         }
+        assert!(scanned > 0, "guard scanned zero files");
         assert!(hits.is_empty(), "legacy user-key references remain:\n{}", hits.join("\n"));
     }
 }

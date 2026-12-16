@@ -2185,8 +2185,8 @@ fn product_sources() -> Vec<(String, String)> {
                 continue;
             }
             let text =
-                std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
-            out.push((rel, blank_test_modules(&text)));
+                tunlion_source_scan::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
+            out.push((rel, tunlion_source_scan::production_keeping_lines(&text)));
         }
     }
     out.sort();
@@ -2197,51 +2197,6 @@ fn product_sources() -> Vec<(String, String)> {
         out.len()
     );
     out
-}
-
-/// Blank the lines of each `#[cfg(test)] mod name { ... }` block (rustfmt puts
-/// the closing brace at the `mod` line's indent), keeping the line count.
-fn blank_test_modules(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut keep = vec![true; lines.len()];
-    let mut i = 0;
-    while i < lines.len() {
-        if lines[i].trim() == "#[cfg(test)]" {
-            let mut j = i + 1;
-            while j < lines.len()
-                && (lines[j].trim().is_empty() || lines[j].trim_start().starts_with("#["))
-            {
-                j += 1;
-            }
-            if j < lines.len() {
-                let m = lines[j];
-                let t = m.trim_start();
-                let is_mod = t.starts_with("mod ")
-                    || t.starts_with("pub mod ")
-                    || t.starts_with("pub(crate) mod ");
-                if is_mod && m.trim_end().ends_with('{') {
-                    let close = format!("{}}}", &m[..m.len() - t.len()]);
-                    let mut k = j + 1;
-                    while k < lines.len() && lines[k].trim_end() != close {
-                        k += 1;
-                    }
-                    let end = (k + 1).min(lines.len());
-                    for flag in &mut keep[i..end] {
-                        *flag = false;
-                    }
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    lines
-        .iter()
-        .zip(keep)
-        .map(|(l, k)| if k { *l } else { "" })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Replace every `open ... close` span in `s` with `with`.
@@ -2699,7 +2654,7 @@ fn hooks_that_nothing_calls() {
     //
     // This is the sibling of `help_banner_names_commands_that_exist`: both
     // ask whether a thing that LOOKS wired actually is.
-    let src = std::fs::read_to_string(format!("{}/src/main.rs", env!("CARGO_MANIFEST_DIR")))
+    let src = tunlion_source_scan::read_to_string(format!("{}/src/main.rs", env!("CARGO_MANIFEST_DIR")))
         .expect("read main.rs");
 
     // The no-op module (cfg(not(feature = "test-hooks"))) mirrors the real
@@ -2749,7 +2704,7 @@ fn hooks_that_nothing_calls() {
             if path.is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|x| x == "rs") {
-                if let Ok(t) = std::fs::read_to_string(&path) {
+                if let Ok(t) = tunlion_source_scan::read_to_string(&path) {
                     all.push_str(&t);
                 }
             }
@@ -3217,7 +3172,7 @@ fn descriptions_of_a_verb_do_not_contradict_each_other() {
     // add a file here if the tour moves again. What this test asserts is unchanged.
     let sources: Vec<String> = ["src/main.rs", "src/status_cmd.rs"]
         .iter()
-        .filter_map(|rel| std::fs::read_to_string(format!("{manifest}/{rel}")).ok())
+        .filter_map(|rel| tunlion_source_scan::read_to_string(format!("{manifest}/{rel}")).ok())
         .collect();
     let tour = sources
         .iter()
@@ -3328,7 +3283,7 @@ fn internal_subcommand_invocations_name_real_verbs() {
     let mut sources = product_sources();
     for rel in ["daemon_ctl.rs", "l2/warm.rs", "mount/daemon.rs"] {
         let path = crate_src.join(rel);
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(text) = tunlion_source_scan::read_to_string(&path) {
             sources.push((format!("peerloop/{rel}"), text));
         }
     }
@@ -4356,7 +4311,7 @@ fn registry_identity_is_minted_once_and_never_on_joined_device() {
 fn tour_screen_never_mints_an_identity() {
     let manifest = env!("CARGO_MANIFEST_DIR");
     let src =
-        std::fs::read_to_string(format!("{manifest}/src/status_cmd.rs")).expect("status_cmd.rs");
+        tunlion_source_scan::read_to_string(format!("{manifest}/src/status_cmd.rs")).expect("status_cmd.rs");
     let after = src
         .split_once("fn tour_cmd")
         .expect("tour_cmd must exist for this test to mean anything")
@@ -4758,7 +4713,7 @@ fn a_detached_up_never_follows_its_own_log() {
     // the console being daemon.log or the detach marker, and a headless loser
     // exits instead of following the log it is writing into.
     // A Windows checkout has CRLF line endings; the shape below is about LF.
-    let src = include_str!("up_logs.rs").replace("\r\n", "\n");
+    let src = tunlion_source_scan::source!("up_logs.rs");
     let body = &src[src.find("pub(crate) async fn up_cmd").unwrap()..];
     let body = &body[..body.find("\n}\n").unwrap()];
     assert!(
@@ -4876,7 +4831,7 @@ fn a_relay_peer_that_went_silent_is_not_present() {
 /// over a live link.
 #[test]
 fn a_roster_announcement_does_not_refresh_last_seen() {
-    let src = include_str!("../../crates/filament-peerloop/src/recv/dispatch/handlers/signaling.rs");
+    let src = tunlion_source_scan::source!("../../crates/filament-peerloop/src/recv/dispatch/handlers/signaling.rs");
     let at = src
         .find("known device '{n}' appeared, connecting\"")
         .expect("the known-device announcement branch exists");
@@ -5359,7 +5314,7 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
                 }
                 stack.push(p);
             } else if p.extension().is_some_and(|e| e == "rs") {
-                let Ok(src) = std::fs::read_to_string(&p) else { continue };
+                let Ok(src) = tunlion_source_scan::read_to_string(&p) else { continue };
                 let rel = p
                     .strip_prefix(&root)
                     .unwrap_or(&p)
@@ -5380,7 +5335,7 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
     for (path, needle, n, guard) in listed {
         want.insert((path.to_string(), *needle), *n);
         if let Some(guard) = guard {
-            let src = std::fs::read_to_string(root.join(path)).expect("listed file readable");
+            let src = tunlion_source_scan::read_to_string(root.join(path)).expect("listed file readable");
             let at = src.find(needle).expect("listed site present");
             let window: String = src[at..].chars().take(4000).collect();
             assert!(
@@ -5482,7 +5437,7 @@ fn handshake_data_is_read_only_on_established_connections() {
                 continue;
             }
             if p.extension().is_some_and(|e| e == "rs") && !p.ends_with("cli/src/tests.rs") {
-                let text = std::fs::read_to_string(&p).unwrap();
+                let text = tunlion_source_scan::read_to_string(&p).unwrap();
                 for (i, line) in text.lines().enumerate() {
                     if line.contains(&needle) && !line.trim_start().starts_with("//") {
                         // `/` on every platform, so the list below matches on Windows.
@@ -5532,7 +5487,7 @@ fn ml_kem_calls_are_the_portable_instantiation() {
             if !entry_path.extension().is_some_and(|e| e == "rs") || entry_path.ends_with("cli/src/tests.rs") {
                 continue;
             }
-            let text = std::fs::read_to_string(&entry_path).unwrap();
+            let text = tunlion_source_scan::read_to_string(&entry_path).unwrap();
             for (i, line) in text.lines().enumerate() {
                 if line.trim_start().starts_with("//") {
                     continue;
@@ -5574,19 +5529,13 @@ fn init_keeps_the_device_key_its_pairings_name() {
 /// own arm holds no second copy.
 #[test]
 fn a_departed_device_is_refused_in_up_cmd_before_anything_starts() {
-    let cut = |s: &str| -> String {
-        let s = s.replace("\r\n", "\n");
-        match s.find("#[cfg(test)]\nmod") {
-            Some(i) => s[..i].to_string(),
-            None => s,
-        }
-    };
-    let up = cut(include_str!("up_logs.rs"));
+    let cut = |s: String| -> String { tunlion_source_scan::production(&s).to_string() };
+    let up = cut(tunlion_source_scan::source!("up_logs.rs"));
     let body = &up[up.find("pub(crate) async fn up_cmd").expect("up_cmd")..];
     let check = body.find(concat!("departed_", "refusal(")).expect("up_cmd checks the departure");
     let first_work = body.find("let UpMode {").expect("the body");
     assert!(check < first_work, "the departure is checked before anything else in up_cmd");
-    let dispatch = cut(include_str!("dispatch.rs"));
+    let dispatch = cut(tunlion_source_scan::source!("dispatch.rs"));
     assert!(!dispatch.contains(concat!("departed_", "refusal(")), "one check, in up_cmd");
 }
 
@@ -5598,7 +5547,7 @@ fn a_departed_device_is_refused_in_up_cmd_before_anything_starts() {
 /// command back into these two errors.
 #[test]
 fn key_file_errors_are_prose_not_copy_paste_commands() {
-    let src = include_str!("owner_proof.rs");
+    let src = tunlion_source_scan::source!("owner_proof.rs");
     let mut bad = Vec::new();
     for (n, line) in src.lines().enumerate() {
         let key_file_error = line.contains("holds the key of live owner credential")
@@ -5698,7 +5647,7 @@ fn there_is_one_code_issuing_path() {
                 }
                 stack.push(p);
             } else if p.extension().is_some_and(|x| x == "rs") && p.file_name() != Some(this.as_os_str()) {
-                if let Ok(text) = std::fs::read_to_string(&p) {
+                if let Ok(text) = tunlion_source_scan::read_to_string(&p) {
                     for n in needles {
                         if text.contains(n) {
                             hits.push(format!("{}: {n}", p.strip_prefix(root).unwrap().display()));
@@ -5825,7 +5774,7 @@ fn expose_peer_is_a_key_from_input_on() {
     assert_eq!(peer_as_key("mine", &known, &given).unwrap(), "mine");
     assert_eq!(peer_as_key("nobody", &known, &given).unwrap(), "nobody");
     // The dispatcher uses it, not the name-returning resolver.
-    let src = include_str!("device_names.rs");
+    let src = tunlion_source_scan::source!("device_names.rs");
     let arm = src.split("Cmd::Expose { port, to, peer, list, off } => {").nth(1).unwrap().split("Cmd::Devices").next().unwrap();
     assert!(arm.contains("peer_as_key") && !arm.contains("resolve_arg_in"), "expose --peer must resolve to a key once");
 }

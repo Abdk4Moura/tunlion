@@ -1411,7 +1411,7 @@ mod tests {
     /// provisional-identity steps only under a proved name.
     #[test]
     fn record_steps_on_the_announce_path_run_only_under_a_proved_name() {
-        let src = include_str!("control_fleet.rs").replace("\r\n", "\n");
+        let src = tunlion_source_scan::source!("control_fleet.rs");
         let src = &src[..src.find("#[cfg(all(test, feature = \"mesh\"))]\nmod tests").unwrap()];
         let helper = src.find("fn announce_store_check(").expect("the off-loop check");
         let gate = src[helper..].find("if let Some(who) = anchor {").expect("the gate") + helper;

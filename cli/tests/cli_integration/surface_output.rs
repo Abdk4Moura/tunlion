@@ -108,7 +108,7 @@ fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, usize>) {
             walk(&path, root, out);
         } else if path.extension().is_some_and(|e| e == "rs") {
             let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-            let src = std::fs::read_to_string(&path).unwrap_or_default();
+            let src = tunlion_source_scan::read_to_string(&path).unwrap_or_default();
             let n = count(&src);
             if n > 0 {
                 out.insert(rel, n);

@@ -478,13 +478,13 @@ mod tests {
     /// needs host keys this crate does not have) plus the setter.
     #[test]
     fn a_hello_carrying_our_own_key_is_refused_before_proved() {
-        const SRC: &str = include_str!("session.rs");
-        let guard = SRC
+        let src = tunlion_source_scan::source!("session.rs");
+        let guard = src
             .find(concat!("self.own_device == ", "Some(ok.device_pub)"))
             .expect("own-key arm present");
-        let proved = SRC.find(concat!("Outcome::", "Proved {")).expect("Proved arm present");
+        let proved = src.find(concat!("Outcome::", "Proved {")).expect("Proved arm present");
         assert!(guard < proved, "the own-key refusal must precede Proved");
-        assert!(SRC[guard..proved].contains(concat!("own-device", "-key")));
+        assert!(src[guard..proved].contains(concat!("own-device", "-key")));
         let s = FleetSession::new(Some([3u8; 32]));
         assert_eq!(s.own_device, Some([3u8; 32]));
         // Known limitation, explicit at the call site: None leaves it inert.

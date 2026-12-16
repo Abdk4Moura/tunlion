@@ -7996,7 +7996,7 @@ mod tests {
     /// with no route and no reader for any peer's datagrams.
     #[test]
     fn an_announce_is_not_gated_on_a_second_notion_of_verified() {
-        let src = include_str!("recv/dispatch/handlers/control_fleet.rs");
+        let src = tunlion_source_scan::source!("recv/dispatch/handlers/control_fleet.rs");
         let start = src.find("pub(in crate::recv::dispatch) async fn on_l3_announce").unwrap();
         let end = src[start..].find("/// `Some(\"depart\")`").unwrap();
         let handler = &src[start..start + end];

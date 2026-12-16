@@ -697,7 +697,7 @@ mod tests {
     fn a_group_key_join_files_no_ask_and_names_the_commands_that_make_an_own_device() {
         let said = group_join_next_step();
         assert!(said.contains("--own-devices") && said.contains("owner add"), "{said}");
-        let src = include_str!("auth_keys.rs").replace("\r\n", "\n");
+        let src = tunlion_source_scan::source!("auth_keys.rs");
         let join = &src[src.find("pub(crate) async fn up_join").unwrap()..src.find("fn group_join_next_step").unwrap()];
         for gone in ["ask_mine", "file_mine", "join_mine", "pick_opts"] {
             assert!(!join.contains(gone), "the join path still reaches {gone}");

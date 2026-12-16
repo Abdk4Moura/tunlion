@@ -1,0 +1,12 @@
+# Whole-tree source guards: tests that read other crates' Rust source. They live
+# in a crate nothing depends on, so a change to any crate runs this shard and the
+# crates the guards do not read keep their narrow shards. Test support only.
+[package]
+name = "tunlion-source-guards"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+tunlion-source-scan = { path = "../tunlion-source-scan" }
+proc-macro2 = { version = "1", features = ["span-locations"] }

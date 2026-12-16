@@ -72,8 +72,8 @@ mod read_paths_never_mint_tests {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut bad = Vec::new();
         for f in ["device_names.rs", "listing_snapshot.rs", "device_view.rs", "expose.rs", "access_target.rs"] {
-            let text = std::fs::read_to_string(src.join(f)).unwrap();
-            let body = text.split("#[cfg(test)]").next().unwrap();
+            let body = tunlion_source_scan::production(&tunlion_source_scan::read(src.join(f)));
+            let body = body.as_str();
             for (i, line) in body.lines().enumerate() {
                 if line.contains("overlay_pubkey_bytes(") && !line.trim_start().starts_with("//") {
                     bad.push(format!("{f}:{}", i + 1));

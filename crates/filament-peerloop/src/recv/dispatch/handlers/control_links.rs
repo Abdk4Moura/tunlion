@@ -1099,11 +1099,11 @@ mod tests {
     #[test]
     fn every_handler_cut_check_reads_the_wide_key_set() {
         let files = [
-            ("control.rs", include_str!("control.rs")),
-            ("channel_ready.rs", include_str!("channel_ready.rs")),
-            ("control_identity.rs", include_str!("control_identity.rs")),
-            ("control_shell.rs", include_str!("control_shell.rs")),
-            ("control_files.rs", include_str!("control_files.rs")),
+            ("control.rs", tunlion_source_scan::source!("control.rs")),
+            ("channel_ready.rs", tunlion_source_scan::source!("channel_ready.rs")),
+            ("control_identity.rs", tunlion_source_scan::source!("control_identity.rs")),
+            ("control_shell.rs", tunlion_source_scan::source!("control_shell.rs")),
+            ("control_files.rs", tunlion_source_scan::source!("control_files.rs")),
         ];
         let mut sites = 0;
         for (name, text) in files {

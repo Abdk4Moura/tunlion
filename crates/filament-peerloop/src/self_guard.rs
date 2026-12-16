@@ -126,9 +126,9 @@ mod tests {
             if name.contains("tests") || name.starts_with("sim/") || name == "self_guard.rs" {
                 continue;
             }
-            let text = std::fs::read_to_string(&f).unwrap();
-            // Production code only: the part before the file's test module.
-            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+            // Production code only: without the file's test modules.
+            let code = tunlion_source_scan::production(&tunlion_source_scan::read(&f));
+            let code = code.as_str();
             let signs_left = code.lines().any(|l| l.contains("Object::Left { device") && l.contains("at: now"));
             let lapses = code.lines().any(|l| l.contains(".mark_lapsed_now(") && !l.contains("fn mark_lapsed_now"));
             let bridges = code.contains("fn bridge_store(");

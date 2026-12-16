@@ -1007,19 +1007,23 @@ fn local_device_cert_path() -> PathBuf {
 /// device with owner proof and not cut, under the name the owner gave it, else
 /// its key name. The store says who is a member; no certificate does.
 fn enrolled_device_names() -> Vec<(String, [u8; 32])> {
-    let given = crate::device_names::given_names_here();
-    crate::device_names::enrolled_members_here()
-        .into_iter()
-        .map(|key| {
-            let name = given
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name);
-            (name, key)
+    use filament_peerloop::device_name::{display_names, Membership, NameFacts};
+    let mut given = crate::device_names::given_names_here();
+    let keys = crate::device_names::enrolled_members_here();
+    let facts: Vec<NameFacts> = keys
+        .iter()
+        .map(|key| NameFacts {
+            key: *key,
+            signed: given.remove(key),
+            record: None,
+            link_said: None,
+            membership: Membership::Owned,
+            removed: false,
         })
-        .collect()
+        .collect();
+    let mut names = display_names(&facts, &[]);
+    keys.into_iter().filter_map(|key| names.remove(&key).map(|name| (name, key))).collect()
 }
-
 
 /// Pure in-memory merge with takeover guard, scope-aware anchor, single source of truth.
 fn apply_peer_identity(arr: &mut Vec<Value>, name: &str, peer_cert: &identity::DeviceCert, scope: u8) -> Result<()> {

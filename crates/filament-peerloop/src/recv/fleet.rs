@@ -203,7 +203,7 @@ mod rejected_hello_tests {
             RejectedHello::Unadmit,
             "this owner's failing hello ends the paired link's fleet standing"
         );
-        let src = include_str!("dispatch/handlers/control_fleet.rs");
+        let src = tunlion_source_scan::source!("dispatch/handlers/control_fleet.rs");
         let start = src.find("== crate::recv::fleet::RejectedHello::Ignore =>").expect("the ignore arm");
         let arm = &src[start..];
         let end = arm.find("\n                    Err(e) if").expect("the unadmit arm follows");
@@ -283,7 +283,7 @@ mod standing_expiry_tests {
         let mut standing = crate::recv::fleet_bind::Standing::default();
         end_standing_on_adoption(&mut verified, &mut standing, "p");
         assert!(!verified.contains("p") && verified.contains("q"));
-        let src = include_str!("dispatch/handlers/links.rs");
+        let src = tunlion_source_scan::source!("dispatch/handlers/links.rs");
         let adopted = src.find("crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,").expect("the adoption");
         let after = &src[adopted..adopted + 600];
         assert!(

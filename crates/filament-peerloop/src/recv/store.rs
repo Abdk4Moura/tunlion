@@ -1813,9 +1813,9 @@ mod state_dir_creation_tests {
     /// are the ones that missed it.
     #[test]
     fn the_access_store_makes_its_directories_through_the_private_creator() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/access_store.rs");
-        let text = std::fs::read_to_string(src).unwrap();
-        let body = text.split("#[cfg(test)]").next().unwrap();
+        let text = tunlion_source_scan::workspace_read("crates/filament-peerloop/src/access_store.rs");
+        let body = tunlion_source_scan::production(&text);
+        let body = body.as_str();
         let bare: Vec<usize> = body
             .lines()
             .enumerate()

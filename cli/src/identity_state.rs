@@ -701,7 +701,7 @@ mod standing_in_the_resolver_tests {
     #[test]
     fn the_target_resolver_refuses_a_device_out_of_the_mesh() {
         // A Windows checkout has CRLF line endings; the shape below is about LF.
-        let src = include_str!("identity_state.rs").replace("\r\n", "\n");
+        let src = tunlion_source_scan::source!("identity_state.rs");
         let body = &src[src.find("pub(crate) fn require_known_device").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(body.contains("named_standing_refusal("), "require_known_device must ask the one membership answer");
