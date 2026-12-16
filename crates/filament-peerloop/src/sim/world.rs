@@ -163,6 +163,10 @@ pub struct SimConfig {
     /// With `fleet`: `(signer, victim, at_ms)`: the owner signs a removal of
     /// `victim` into `signer`'s access store and `signer`'s daemon is told.
     pub owner_removes: Vec<(String, String, u64)>,
+    /// With `fleet`: `(signer, device, at_ms)`: the owner signs an enrolment of
+    /// `device` into `signer`'s access store and `signer`'s daemon is told, so
+    /// a device that announced before its membership arrived is judged again.
+    pub owner_enrols: Vec<(String, String, u64)>,
     /// With `fleet`: `(node, at_ms)`: does `node`'s access store hold a
     /// removal naming `node`? Answered in `SimOutcome::removal_probe_results`.
     pub removal_probes: Vec<(String, u64)>,
@@ -416,13 +420,11 @@ struct SimIdentity {
 }
 
 impl SimIdentity {
-    /// As `DeviceStore::mesh_standing` is in production: the access store at
-    /// this node's directory says whether `key` is held as a member.
-    fn in_mesh(&self, key: &[u8; 32]) -> bool {
-        let (Some(dir), Some((_, me))) = (self.access_dir.as_ref(), self.fleet.as_ref()) else { return false };
-        let Ok(ps) = crate::access_store::PersistentAccessStore::open(dir) else { return false };
-        crate::access_store::standing_of(ps.store(), Some(&me.device_pub()), ps.local_state(), key, SIM_NOW)
-            == crate::access_store::Standing::InMesh
+    /// The SHIPPED `DeviceStore` over this node's real access store: every
+    /// membership answer (`mesh_standing`, `sibling_admissible`) is the one the
+    /// daemon gives, not a copy of it. `None` in a world with no fleet.
+    fn shipped_store(&self) -> Option<crate::recv::store::DeviceStore> {
+        self.access_dir.as_ref().map(crate::recv::store::DeviceStore::open)
     }
 
     /// The fleet member this node is, when it runs possession proofs.
@@ -460,7 +462,7 @@ impl SimIdentity {
         );
         // `DeviceStore::sibling_recognized`: a record, or the access store
         // holding the key as a member.
-        let recognized = recorded || self.in_mesh(&cert.device_pub);
+        let recognized = recorded || self.shipped_store().is_some_and(|s| s.sibling_admissible(&cert.device_pub, SIM_NOW));
         crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized }
     }
 }
@@ -728,11 +730,11 @@ impl RecvIdentity for SimIdentity {
         self.base.device_cert_revoked(device_pub)
     }
 
-    fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
+    fn sibling_admissible(&self, device_pub: &[u8; 32], now: u64) -> bool {
         // The access store enrols every member of the sim fleet.
         match &self.fleet {
-            Some(_) => self.in_mesh(device_pub),
-            None => self.base.sibling_admissible(device_pub),
+            Some(_) => self.shipped_store().is_some_and(|s| s.sibling_admissible(device_pub, now)),
+            None => self.base.sibling_admissible(device_pub, now),
         }
     }
 
@@ -1179,6 +1181,19 @@ impl NodeState {
         let sk = phrase.signing_key();
         let Ok(mut ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
         let o = tunlion_objects::Object::Remove { device: m.device_pub() };
+        ps.insert_signed(&tunlion_objects::Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec())).is_ok()
+    }
+
+    /// The owner signs the enrolment of `device` into `node`'s store, as a CLI
+    /// on that device would. False when the store cannot be written.
+    fn sign_owner_enrol(&self, node: &str, device: &str) -> bool {
+        let Some(fleet) = self.fleet.as_ref() else { return false };
+        let Some(dir) = self.access_dir(node) else { return false };
+        let Some(m) = fleet.member(device) else { return false };
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::from_entropy(&[7u8; 16]);
+        let sk = phrase.signing_key();
+        let Ok(mut ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
+        let o = tunlion_objects::Object::Enrol { device: m.device_pub(), until: None, name: None };
         ps.insert_signed(&tunlion_objects::Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec())).is_ok()
     }
 
@@ -1791,6 +1806,7 @@ impl SimWorld {
                 OwnerSigns(String),
                 StoreProbe(String),
                 OwnerRemoves(String, String),
+                OwnerEnrols(String, String),
                 RemovalProbe(String),
                 QueryL3(String),
                 InjectInlineStall(u64),
@@ -1826,6 +1842,9 @@ impl SimWorld {
             }
             for (signer, victim, at_ms) in &config.owner_removes {
                 timeline.push((*at_ms, Action::OwnerRemoves(signer.clone(), victim.clone())));
+            }
+            for (signer, device, at_ms) in &config.owner_enrols {
+                timeline.push((*at_ms, Action::OwnerEnrols(signer.clone(), device.clone())));
             }
             for (name, at_ms) in &config.removal_probes {
                 timeline.push((*at_ms, Action::RemovalProbe(name.clone())));
@@ -1921,6 +1940,18 @@ impl SimWorld {
                             r.iter().find(|n| n.spec.name == signer).map(|n| n.ctl_slot.clone())
                         };
                         if node_state.sign_owner_removal(&signer, &victim) {
+                            if let Some(slot) = slot {
+                                let _ = send_ctl_req(&signer, &slot, ReqKind::AccessSync).await;
+                            }
+                        }
+                        cursor_ms = clock::now_ms();
+                    }
+                    Action::OwnerEnrols(signer, device) => {
+                        let slot = {
+                            let r = running.lock().unwrap_or_else(|e| e.into_inner());
+                            r.iter().find(|n| n.spec.name == signer).map(|n| n.ctl_slot.clone())
+                        };
+                        if node_state.sign_owner_enrol(&signer, &device) {
                             if let Some(slot) = slot {
                                 let _ = send_ctl_req(&signer, &slot, ReqKind::AccessSync).await;
                             }

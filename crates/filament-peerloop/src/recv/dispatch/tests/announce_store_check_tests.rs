@@ -116,7 +116,7 @@ impl RecvIdentity for SlowIdentity {
     fn device_cert_revoked(&self, _: &[u8; 32]) -> bool {
         false
     }
-    fn sibling_admissible(&self, _: &[u8; 32]) -> bool {
+    fn sibling_admissible(&self, _: &[u8; 32], _now: u64) -> bool {
         false
     }
     fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {

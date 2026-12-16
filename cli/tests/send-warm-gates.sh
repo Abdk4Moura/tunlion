@@ -112,7 +112,8 @@ landed() {
   return 1
 }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
-WARM="riding the local daemon's link to '$BKEY'"
+# Sentences name a device by its given name (device_names::address_shown).
+WARM="riding the local daemon's warm link to 'boxb'"
 SERVER_LOOK="found '$BKEY' on the tunlion server"
 MEMBER_REASON="is a member of this mesh without a pairing here"
 
@@ -197,7 +198,7 @@ rc=$(cat "$WORK/s6.rc")
 echo "## rc=$rc"
 if [ "$rc" = 0 ] && landed s6.bin "$WORK/s6.bin" \
    && grep -q "warm link ended" "$WORK/s6.err" \
-   && grep -q "riding the local daemon's repaired link to '$BKEY'" "$WORK/s6.err"; then
+   && grep -q "riding the local daemon's repaired link to 'boxb'" "$WORK/s6.err"; then
   ok "S6: the receiver restarted mid-transfer; the send rode A's repaired link and the receiver verified the whole file"
 else
   echo "-- s6.err --"; grep -v "^\[STALL\]" "$WORK/s6.err" | tail -40

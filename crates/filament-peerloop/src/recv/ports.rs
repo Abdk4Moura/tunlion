@@ -216,7 +216,7 @@ pub trait RecvIdentity: Send + Sync {
     /// Fleet auto-mesh: may this same-owner sibling be admitted over the fleet
     /// channel? See `DeviceStore::sibling_admissible` (the owner's signed
     /// roster is the revocation channel on a joined device).
-    fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool;
+    fn sibling_admissible(&self, device_pub: &[u8; 32], now: u64) -> bool;
     fn device_cert_revoked_some(&self, device_pub: Option<&[u8; 32]>) -> bool {
         device_pub
             .map(|p| self.device_cert_revoked(p))
@@ -269,7 +269,7 @@ pub trait RecvStore: Send + Sync {
     }
     /// The siblings local discovery may dial (`DeviceStore::sibling_dial_names`).
     /// A store with no sibling records has none.
-    fn sibling_dial_names(&self) -> Vec<String> {
+    fn sibling_dial_names(&self, _now: u64) -> Vec<String> {
         Vec::new()
     }
     fn devices_touch(
@@ -660,7 +660,7 @@ pub mod test_support {
         fn device_cert_revoked(&self, _: &[u8; 32]) -> bool {
             false
         }
-        fn sibling_admissible(&self, _: &[u8; 32]) -> bool {
+        fn sibling_admissible(&self, _: &[u8; 32], _now: u64) -> bool {
             false
         }
         fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {

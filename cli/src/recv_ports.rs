@@ -353,8 +353,8 @@ impl RecvIdentity for CliRecv {
     fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
         self.identity().device_cert_revoked(device_pub)
     }
-    fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
-        self.identity.store().sibling_admissible(device_pub)
+    fn sibling_admissible(&self, device_pub: &[u8; 32], now: u64) -> bool {
+        self.identity.store().sibling_admissible(device_pub, now)
     }
     fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {
         self.identity().owner_pub_for_resources()
@@ -418,8 +418,8 @@ impl RecvStore for CliRecv {
     fn devices_overlay(&self, name: &str) -> (Option<String>, Option<String>) {
         crate::device_view::devices_info(name).map(|(_, v6, v4)| (v6, v4)).unwrap_or((None, None))
     }
-    fn sibling_dial_names(&self) -> Vec<String> {
-        crate::devices_store::store().sibling_dial_names()
+    fn sibling_dial_names(&self, now: u64) -> Vec<String> {
+        crate::devices_store::store().sibling_dial_names(now)
     }
     fn devices_touch(
         &self,

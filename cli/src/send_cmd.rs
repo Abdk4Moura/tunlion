@@ -1319,7 +1319,8 @@ pub(crate) async fn send_cmd(
                         if conn.adopt_warm_link(&w.pid, t.clone(), &n, sec.as_deref(), w.route.clone()) {
                             w.transport.start(w.pid.clone(), tx.clone());
                             ui::debug(&format!(
-                                "send: riding the local daemon's repaired link to '{n}' ({})",
+                                "send: riding the local daemon's repaired link to '{}' ({})",
+                                crate::device_names::address_shown(&n),
                                 w.route
                             ));
                             let _ = tx.send(Ev::sourced_channel_ready(w.pid.clone(), t));

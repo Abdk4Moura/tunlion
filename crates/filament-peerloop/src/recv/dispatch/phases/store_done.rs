@@ -172,10 +172,18 @@ impl RecvLoop<'_> {
                         }
                         outcome => {
                             let v4 = ann.addr_v4();
-                            if !crate::recv::fleet::route_ok(conn, &pid, ann.relay_datagrams) {
-                                log.debug(&format!(
-                                    "  L3 route for {who} withheld: relayed link and peer does not advertise relay datagrams"
-                                ));
+                            if let super::super::announce_gate::AnnounceVerdict::Refuse(why) =
+                                super::super::announce_gate::judge_announce(&super::super::announce_gate::AnnounceFacts {
+                                    seq: ann.seq,
+                                    own_device_key: false,
+                                    key_refused: false,
+                                    cut_in_store: false,
+                                    route_carries_datagrams: crate::recv::fleet::route_ok(conn, &pid, ann.relay_datagrams),
+                                    no_route_for_sender: false,
+                                    seq_fresh: true,
+                                })
+                            {
+                                log.debug(&why.withheld_text(&who));
                                 if let Some(l3) = l3.as_ref() {
                                     l3.set_peer_subnets(&pid, &transport, &[]).await;
                                 }
@@ -191,10 +199,7 @@ impl RecvLoop<'_> {
                                 // route, so a replay of a captured announce is no
                                 // address rollback (see `accept_seq`).
                                 if !l3.accept_seq(&ann.pubkey, ann.seq).await {
-                                    log.debug(&format!(
-                                        "  l3-announce from {pid} ignored: stale sequence {}",
-                                        ann.seq
-                                    ));
+                                    log.debug(&super::super::announce_gate::AnnounceRefusal::StaleSequence(ann.seq).log_text(&pid));
                                     continue;
                                 }
                                 l3.add_peer(

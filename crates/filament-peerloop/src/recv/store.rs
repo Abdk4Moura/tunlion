@@ -796,17 +796,25 @@ impl DeviceStore {
 
     /// The raw records, tolerating a missing or malformed store (the read-side
     /// contract every existing caller had).
+    /// Judged at the process's wall clock: the CLI's convenience over
+    /// [`Self::devices_records_at`], which takes the caller's clock.
     pub fn devices_records(&self) -> Vec<Value> {
+        self.devices_records_at(now_secs())
+    }
+
+    /// As [`Self::devices_records`], with the mesh standing that hides a
+    /// delisted sibling judged at `now`.
+    pub fn devices_records_at(&self, now: u64) -> Vec<Value> {
         use crate::access_store::PersistentAccessStore;
         let opened = PersistentAccessStore::has_files(&self.root)
             .then(|| PersistentAccessStore::open(&self.root).ok())
             .flatten();
-        self.devices_records_in(opened.as_ref())
+        self.devices_records_in(opened.as_ref(), now)
     }
 
     /// [`Self::devices_records`] over the access store the caller already
     /// opened (`None`: this device holds none that opens).
-    pub fn devices_records_in(&self, opened: Option<&crate::access_store::PersistentAccessStore>) -> Vec<Value> {
+    pub fn devices_records_in(&self, opened: Option<&crate::access_store::PersistentAccessStore>, now: u64) -> Vec<Value> {
         crate::test_hooks::trace_store_read("devices_records");
         let path = self.devices_path();
         let raw = match snapshot_read(&path) {
@@ -823,7 +831,7 @@ impl DeviceStore {
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
             .unwrap_or_default();
-        self.listed(records, opened)
+        self.listed(records, opened, now)
     }
 
     /// `(name, secret)` pairs for records that have a pair secret. A record
@@ -888,8 +896,8 @@ impl DeviceStore {
             .collect()
     }
 
-    pub fn device_record_revoked(&self, name: &str) -> bool {
-        self.devices_records()
+    pub fn device_record_revoked(&self, name: &str, now: u64) -> bool {
+        self.devices_records_at(now)
             .iter()
             .any(|d| d["name"].as_str() == Some(name) && record_is_revoked(d))
     }
@@ -899,9 +907,9 @@ impl DeviceStore {
     /// reading: an absent store means no records; an existing but unreadable or
     /// unparseable store is treated as revoked, never as "nothing". The
     /// separate key list is consulted first.
-    pub fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
+    pub fn device_cert_revoked(&self, device_pub: &[u8; 32], now: u64) -> bool {
         crate::test_hooks::trace_store_read("device_cert_revoked");
-        if RevocationStore::open(&self.root).device_key_revoked(device_pub, now_secs()) {
+        if RevocationStore::open(&self.root).device_key_revoked(device_pub, now) {
             return true;
         }
         let p = self.devices_path();
@@ -930,11 +938,11 @@ impl DeviceStore {
             // the owner cut (removed or frozen) stays refused after its record
             // is gone; a stranger is not "revoked", it was never admitted.
             None => matches!(
-                self.mesh_standing(device_pub),
+                self.mesh_standing(device_pub, now),
                 crate::access_store::Standing::Removed | crate::access_store::Standing::Frozen
             ),
             Some(d) => {
-                d["certRevoked"].as_bool().unwrap_or(false) || self.sibling_record_delisted(d)
+                d["certRevoked"].as_bool().unwrap_or(false) || self.sibling_record_delisted(d, now)
             }
         }
     }
@@ -953,9 +961,13 @@ impl DeviceStore {
     /// membership answer for a sibling: admission, recognition, the dial plan
     /// and the sweep all read it, by the key a hello proved. `Outside` when
     /// this device holds no access store (no opinion, so no admission).
-    pub fn mesh_standing(&self, key: &[u8; 32]) -> crate::access_store::Standing {
+    ///
+    /// `now` is the caller's clock (the host's: the daemon's wall clock, the
+    /// simulator's own), never read in here, so a replay judges every object's
+    /// window at the same instant.
+    pub fn mesh_standing(&self, key: &[u8; 32], now: u64) -> crate::access_store::Standing {
         crate::test_hooks::trace_store_read("mesh_standing");
-        match self.mesh_reader() {
+        match self.mesh_reader(now) {
             Some(read) => read(key),
             None => crate::access_store::Standing::Outside,
         }
@@ -963,7 +975,7 @@ impl DeviceStore {
 
     /// The access store opened once, as a function of a key: for the readers
     /// that ask about several devices. `None` when this device holds none.
-    fn mesh_reader(&self) -> Option<impl Fn(&[u8; 32]) -> crate::access_store::Standing> {
+    fn mesh_reader(&self, now: u64) -> Option<impl Fn(&[u8; 32]) -> crate::access_store::Standing> {
         use crate::access_store::PersistentAccessStore;
         if !PersistentAccessStore::exists(&self.root) {
             return None;
@@ -971,7 +983,7 @@ impl DeviceStore {
         let ps = PersistentAccessStore::open(&self.root).ok()?;
         let me = self.local_device_pub();
         Some(move |key: &[u8; 32]| {
-            crate::access_store::standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now_secs())
+            crate::access_store::standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now)
         })
     }
 
@@ -987,17 +999,18 @@ impl DeviceStore {
     fn standing_over<'a>(
         &self,
         ps: &'a crate::access_store::PersistentAccessStore,
+        now: u64,
     ) -> impl Fn(&[u8; 32]) -> crate::access_store::Standing + 'a {
         let me = self.local_device_pub();
         move |key: &[u8; 32]| {
-            crate::access_store::standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now_secs())
+            crate::access_store::standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now)
         }
     }
 
     /// The records a reader sees: a sibling's record is in the list only while
     /// the access store holds its key in the mesh, the moment the store says
     /// (no sweep). Without a store nothing is hidden: no opinion.
-    fn listed(&self, records: Vec<Value>, opened: Option<&crate::access_store::PersistentAccessStore>) -> Vec<Value> {
+    fn listed(&self, records: Vec<Value>, opened: Option<&crate::access_store::PersistentAccessStore>, now: u64) -> Vec<Value> {
         use crate::access_store::PersistentAccessStore;
         if crate::owner_authority::owner_pub_in(&self.root, opened).is_some() {
             return records;
@@ -1012,7 +1025,7 @@ impl DeviceStore {
             return records;
         }
         let Some(ps) = opened.filter(|_| PersistentAccessStore::exists(&self.root)) else { return records };
-        let standing = self.standing_over(ps);
+        let standing = self.standing_over(ps, now);
         records
             .into_iter()
             .filter(|r| {
@@ -1034,7 +1047,7 @@ impl DeviceStore {
     /// Not delisted, by construction: anything on the owner device (its own
     /// records are authoritative), a device we hold a pair secret for (our own
     /// pairwise decision), and a certificate from a different owner.
-    fn sibling_record_delisted(&self, record: &Value) -> bool {
+    fn sibling_record_delisted(&self, record: &Value, now: u64) -> bool {
         if record["secret"].as_str().is_some_and(|s| !s.is_empty()) {
             return false;
         }
@@ -1050,15 +1063,15 @@ impl DeviceStore {
         if cert.user_pub != owner {
             return false;
         }
-        self.mesh_standing(&cert.device_pub) != crate::access_store::Standing::InMesh
+        self.mesh_standing(&cert.device_pub, now) != crate::access_store::Standing::InMesh
     }
 
     /// May a same-owner sibling be admitted over the fleet channel at all? Only
     /// when the access store holds the key it proved in the mesh: enrolled with
     /// owner proof and not cut. A valid owner-signed certificate is not enough
     /// (a removed device still holds one); the store decides.
-    pub fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
-        self.mesh_standing(device_pub) == crate::access_store::Standing::InMesh
+    pub fn sibling_admissible(&self, device_pub: &[u8; 32], now: u64) -> bool {
+        self.mesh_standing(device_pub, now) == crate::access_store::Standing::InMesh
     }
 
     /// The siblings local discovery may dial (#932): a record that carries an
@@ -1068,7 +1081,7 @@ impl DeviceStore {
     /// The same predicate the fleet-hello admission applies, read from the
     /// same store, so the dial plan and the admission cannot disagree about
     /// who is a sibling.
-    pub fn sibling_dial_names(&self) -> Vec<String> {
+    pub fn sibling_dial_names(&self, now: u64) -> Vec<String> {
         self.devices_records()
             .iter()
             .filter(|d| d["secret"].as_str().is_none_or(str::is_empty) && !record_is_revoked(d))
@@ -1076,7 +1089,7 @@ impl DeviceStore {
                 let name = d["name"].as_str()?;
                 let pub_hex = d["deviceCert"]["devicePub"].as_str()?;
                 let device_pub: [u8; 32] = hex::decode(pub_hex).ok()?.try_into().ok()?;
-                (self.sibling_admissible(&device_pub) && !self.device_cert_revoked(&device_pub))
+                (self.sibling_admissible(&device_pub, now) && !self.device_cert_revoked(&device_pub, now))
                     .then(|| name.to_string())
             })
             .collect()
@@ -1085,8 +1098,8 @@ impl DeviceStore {
     /// Is `device_pub` a sibling this device recognizes for a possession proof:
     /// a device record carries it, or the access store has it in the mesh.
     /// Revocation is unaffected: a recognized but cut key is still refused.
-    pub fn sibling_recognized(&self, device_pub: &[u8; 32]) -> bool {
-        self.devices_find_by_device_pub(device_pub).is_some() || self.sibling_admissible(device_pub)
+    pub fn sibling_recognized(&self, device_pub: &[u8; 32], now: u64) -> bool {
+        self.devices_find_by_device_pub(device_pub).is_some() || self.sibling_admissible(device_pub, now)
     }
 
     /// Update the `lastSeen` timestamp and overlay addresses for a known device.
@@ -1166,7 +1179,7 @@ impl DeviceStore {
                 let Some(owner) = sibling_owner else { return true };
                 !sibling_record_ended(record, &owner, now, |device_pub| {
                     mesh_held
-                        && self.mesh_standing(device_pub) != crate::access_store::Standing::InMesh
+                        && self.mesh_standing(device_pub, now) != crate::access_store::Standing::InMesh
                 })
             });
             Ok(lapsed + (before - arr.len()))
@@ -1693,8 +1706,8 @@ mod port_impl {
         fn devices_overlay(&self, name: &str) -> (Option<String>, Option<String>) {
             self.devices_info(name).map(|(_, v6, v4)| (v6, v4)).unwrap_or((None, None))
         }
-        fn sibling_dial_names(&self) -> Vec<String> {
-            DeviceStore::sibling_dial_names(self)
+        fn sibling_dial_names(&self, now: u64) -> Vec<String> {
+            DeviceStore::sibling_dial_names(self, now)
         }
 
         fn devices_touch(

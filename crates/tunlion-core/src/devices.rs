@@ -456,7 +456,7 @@ fn project_with(
     let record_revoked = record_is_revoked(record);
     let key_blocked = key
         .as_ref()
-        .is_some_and(|key| store.device_cert_revoked(key));
+        .is_some_and(|key| store.device_cert_revoked(key, filament_peerloop::access_store::now_utc_secs()));
     let engine_cut = key.as_ref().is_some_and(|key| cut(key));
     let revoked = record_revoked || key_blocked || engine_cut;
     let revoked_source = if key_blocked || engine_cut { PolicySource::KeyBlock } else { PolicySource::Record };

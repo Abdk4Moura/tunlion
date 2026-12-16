@@ -109,13 +109,13 @@ pub(crate) fn record_is_revoked(record: &Value) -> bool {
 
 /// Is the stored record named `name` revoked? False when there is no record.
 pub(crate) fn device_record_revoked(name: &str) -> bool {
-    crate::devices_store::store().device_record_revoked(name)
+    crate::devices_store::store().device_record_revoked(name, filament_peerloop::access_store::now_utc_secs())
 }
 
 pub(crate) fn device_cert_revoked(device_pub: &[u8; 32]) -> bool {
     // The store checks the separate revoked-key list first, then the record,
     // and fails closed on damage. One implementation, in the library.
-    crate::devices_store::store().device_cert_revoked(device_pub)
+    crate::devices_store::store().device_cert_revoked(device_pub, filament_peerloop::access_store::now_utc_secs())
 }
 
 /// The full record for a device identified by its cert's device_pub, if any.

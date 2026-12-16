@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 /// so a scan over it cannot match its own needles, test names or messages.
 const PRODUCTION: &[(&str, &str)] = &[
     ("dispatch.rs", include_str!("../../dispatch.rs")),
+    ("dispatch/announce_gate.rs", include_str!("../announce_gate.rs")),
     ("dispatch/binding.rs", include_str!("../binding.rs")),
     ("dispatch/code_stream.rs", include_str!("../code_stream.rs")),
     ("dispatch/completion.rs", include_str!("../completion.rs")),
@@ -267,4 +268,18 @@ fn no_handler_touches_disk_outside_the_allowlist() {
         sites, allowed,
         "direct disk/store sites in dispatch handlers changed; new ones belong on the store lane"
     );
+}
+
+/// The access-sync and the periodic access tick judge the store at the host's
+/// clock (`HostServices::now_secs`): the daemon's is the wall clock, the
+/// simulator's its own, so a replay judges every object's window at the same
+/// instant. A read of the process clock in either is a replay that differs.
+#[test]
+fn the_access_sync_and_tick_read_the_hosts_clock_not_the_process_clock() {
+    for (path, text) in PRODUCTION {
+        if matches!(*path, "dispatch/phases/ctl.rs" | "dispatch/phases/upkeep.rs") {
+            let code = text.split("#[cfg(test)]").next().unwrap();
+            assert!(!code.contains(concat!("now_utc", "_secs(")), "{path} reads the process clock");
+        }
+    }
 }

@@ -355,7 +355,7 @@ impl RecvLoop<'_> {
                     Ok(ok)
                         if sibling_link
                             && !ports.identity.device_cert_revoked(&ok.device_pub)
-                            && !ports.identity.sibling_admissible(&ok.device_pub) =>
+                            && !ports.identity.sibling_admissible(&ok.device_pub, host.now_secs()) =>
                     {
                         // Certificate fine, the access store does not
                         // hold the key as a member yet: not admitted.
@@ -1037,44 +1037,6 @@ impl RecvLoop<'_> {
                     }) {
                         Some((t, cb)) => match ann.verify(&cb) {
                             Ok(ip) => {
-                                // Our own overlay key, from a peer: never
-                                // a route to install.
-                                if fleet_bind::is_own_device(
-                                    &ann.pubkey,
-                                    host.overlay_pubkey().ok(),
-                                ) {
-                                    log.debug(&format!(
-                                        "  l3-announce from {pid} ignored: {}",
-                                        fleet_bind::OWN_DEVICE_KEY
-                                    ));
-                                    fleet_step(
-                                        log.as_ref(),
-                                        daemon,
-                                        fleet_trace.as_deref(),
-                                        &conn,
-                                        &pid,
-                                        "ignored",
-                                        concat!("announce-", "own-device-key"),
-                                        "none",
-                                        "none",
-                                    );
-                                    return Ok(Step::NextPass);
-                                }
-                                // The overlay key IS the device key: a
-                                // revoked or forgotten device gets no route.
-                                if overlay_key_refused(
-                                    &ports,
-                                    host.as_ref(),
-                                    &ann.pubkey,
-                                ) || super::control_links::check_peer_cut(
-                                    access_cache,
-                                    &ann.pubkey,
-                                ) {
-                                    log.debug(&format!(
-                                        "  l3-announce from {pid} ignored: its key is revoked here"
-                                    ));
-                                    return Ok(Step::NextPass);
-                                }
                                 // Seq check AFTER verify, never before, so an
                                 // unauthenticated message cannot poison the
                                 // last-seen map. verify() proves address-is-key,
@@ -1085,11 +1047,27 @@ impl RecvLoop<'_> {
                                 // Looked at here, RECORDED when the route installs
                                 // (store_done): a check that is refused or
                                 // superseded must not spend the sequence.
-                                if !l3.seq_is_fresh(&ann.pubkey, ann.seq).await {
-                                    log.debug(&format!(
-                                        "  l3-announce from {pid} ignored: stale sequence {}",
-                                        ann.seq
-                                    ));
+                                // Our own overlay key, from a peer, and a key
+                                // revoked or cut here (the overlay key IS the
+                                // device key) get no route either. The relay
+                                // and admission checks are made where the route
+                                // installs (store_done) and on the store lane.
+                                let facts = super::super::announce_gate::AnnounceFacts {
+                                    seq: ann.seq,
+                                    own_device_key: fleet_bind::is_own_device(&ann.pubkey, host.overlay_pubkey().ok()),
+                                    key_refused: overlay_key_refused(&ports, host.as_ref(), &ann.pubkey),
+                                    cut_in_store: super::control_links::check_peer_cut(access_cache, &ann.pubkey),
+                                    route_carries_datagrams: true,
+                                    no_route_for_sender: false,
+                                    seq_fresh: l3.seq_is_fresh(&ann.pubkey, ann.seq).await,
+                                };
+                                if let super::super::announce_gate::AnnounceVerdict::Refuse(why) =
+                                    super::super::announce_gate::judge_announce(&facts)
+                                {
+                                    log.debug(&why.log_text(&pid));
+                                    if let Some(step) = why.fleet_step() {
+                                        fleet_step(log.as_ref(), daemon, fleet_trace.as_deref(), &conn, &pid, "ignored", step, "none", "none");
+                                    }
                                     return Ok(Step::NextPass);
                                 }
                                 // The name the link PROVED, if any. A presence

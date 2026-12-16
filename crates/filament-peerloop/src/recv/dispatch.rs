@@ -84,6 +84,7 @@ pub const PROVEN_CHALLENGE_DEADLINE: Duration = Duration::from_secs(3);
 // (`use super::*`). Everything that was public here is re-exported below at
 // the same path; what was private is `pub(super)`, the same reach as before
 // (this module and its submodules).
+mod announce_gate;
 mod binding;
 mod code_stream;
 mod completion;
@@ -2014,7 +2015,7 @@ fn lan_dial_plan(
                 .map(|(n, _)| n.clone())
                 .collect();
             let remembered: Vec<String> = lan_store.load().into_keys().collect();
-            let siblings = store.sibling_dial_names();
+            let siblings = store.sibling_dial_names(host.now_secs());
             let targets = crate::lan_glue::dial_targets(
                 &devices,
                 &remembered,
