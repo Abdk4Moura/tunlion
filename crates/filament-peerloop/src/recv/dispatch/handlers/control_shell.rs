@@ -302,7 +302,7 @@ impl RecvLoop<'_> {
         let hostkeys = host.ssh_host_pubkeys();
         // The account ssh logs in as is the one resolver's answer, the same
         // as for a shell or exec: refused with the lock named, never guessed.
-        let who = host.hostname();
+        let who = host.machine_label();
         let login = match crate::shell::admit::login_for(&host.daemon_account(), v["as"].as_str(), &gate, shell_user, &who) {
             Ok(l) => l.account,
             Err(refusal) => {

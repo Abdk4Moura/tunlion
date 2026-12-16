@@ -408,8 +408,15 @@ pub trait HostServices: Send + Sync + 'static {
     /// A host with no mesh endpoint may leave the empty default: the loop only
     /// asks once an overlay is up, and an empty label is a true "no name"
     /// rather than an invented one.
+    #[cfg(feature = "mesh")]
     fn hostname(&self) -> String {
         String::new()
+    }
+    /// The name this device goes by, for a refusal that speaks as the machine
+    /// ("build-1 lends only builder"). Not the mesh hostname: that one needs
+    /// the mesh feature, this one does not.
+    fn machine_label(&self) -> String {
+        "this device".to_string()
     }
     /// The account this daemon runs as and whether it is root (the only kind
     /// that can switch accounts). A host that cannot tell reports a plain,

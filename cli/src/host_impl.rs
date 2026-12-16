@@ -198,6 +198,9 @@ impl HostServices for CliHost {
     fn fleet_rv_present(&self) -> bool {
         crate::fleet::rv().is_some()
     }
+    fn machine_label(&self) -> String {
+        crate::display_name()
+    }
     #[cfg(l3)]
     fn hostname(&self) -> String {
         crate::l3::hostname()

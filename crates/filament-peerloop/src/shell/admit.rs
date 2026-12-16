@@ -258,7 +258,7 @@ fn resolve_login(
     gate: &crate::shell_gate::ShellGate,
     shell_user: &Option<String>,
 ) -> Result<Login, Refusal> {
-    let who = conn.host.hostname();
+    let who = conn.host.machine_label();
     let login = login_for(&conn.host.daemon_account(), v["as"].as_str(), gate, shell_user, &who)?;
     let key = gate.device_pub.map(hex::encode).unwrap_or_default();
     conn.log.say(&format!("login: {key} as {} on {who}", login.account));
