@@ -221,7 +221,7 @@ pub(crate) fn revoked_mid_session(peer: &str, v: &Value) -> String {
         .get("reason")
         .and_then(|r| r.as_str())
         .unwrap_or(crate::refusal::UNRECOGNIZED_REASON);
-    format!("'{peer}' refused to continue: {reason}")
+    crate::refusal::head(peer, "to continue", reason)
 }
 
 /// The shell exit code for a remote refusal that means "could not start the
@@ -277,7 +277,7 @@ pub(crate) async fn exec_cmd(server: &str, peer: &str, relay: bool, opts: ExecOp
     // answer, before anything is dialled: the removed device would answer "not
     // granted" about a mesh it no longer belongs to.
     if let Some(why) = crate::device_names::named_standing_refusal(peer) {
-        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, format!("'{}' refused exec: {why}", crate::device_names::address_shown(peer))));
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, crate::refusal::head(&crate::device_names::address_shown(peer), "exec", &why)));
     }
     let started = std::time::Instant::now();
     let mut attempt = 0;

@@ -1969,7 +1969,7 @@ async fn open_mount_stream(
     // silent.
     let caps_value = match outcome {
         OpenOutcome::Opened(v) => v.get("caps").cloned().unwrap_or(serde_json::Value::Null),
-        OpenOutcome::Refused(reason) => return Err(anyhow!("mount denied by {reason}")),
+        OpenOutcome::Refused(reason) => return Err(anyhow!(crate::refusal::bare("mount", &reason))),
         OpenOutcome::ClosedWithoutAck => {
             return Err(anyhow!("mount denied by connection closed by the peer"));
         }
@@ -2500,7 +2500,7 @@ async fn mount_member(peer: &str, root: &str) -> Result<crate::mount_proto::Moun
             let caps = crate::mount_proto::parse_mount_caps(s.ack.get("caps").cloned().unwrap_or(serde_json::Value::Null))?;
             Ok(crate::mount_proto::MountClient::from_mux_v2(s.t, s.sid, s.pipe, caps))
         }
-        Opened::Refused(reason) => Err(anyhow!("mount denied by {reason}")),
+        Opened::Refused(reason) => Err(anyhow!(crate::refusal::bare("mount", &reason))),
         Opened::NoPath(why) => Err(crate::exit_codes::err(
             crate::exit_codes::ExitKind::Unreachable,
             key_member_unreachable(peer, &[], &member_cause(&why)),

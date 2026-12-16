@@ -1191,7 +1191,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // Lockdown: the spec's two lines replace the wire's, no list
                 // of fixes (requests spec 2.6), exit 4.
                 if let Some([first, files]) = crate::refusal::lockdown_refusal(peer, &reason) {
-                    crate::ui::problem(&format!("shell refused by '{peer}'"), &format!("{first}\n  {files}"), &[]);
+                    crate::ui::problem(&crate::refusal::refused_by("shell", peer), &format!("{first}\n  {files}"), &[]);
                     return Err(crate::exit_codes::exit_with(4));
                 }
                 // "serving is off". `refusal` maps each to its one fix, naming
@@ -1218,7 +1218,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // says what to do, and the grant hint would send the user to fix
                 // a permission they have (#927).
                 let steps = if is_capacity_refusal(&reason) { Vec::new() } else { vec![hint] };
-                crate::ui::problem(&format!("shell refused by '{peer}'"), &reason, &steps);
+                crate::ui::problem(&crate::refusal::refused_by("shell", peer), &reason, &steps);
                 return Err(crate::exit_codes::exit_with(1));
             }
             Ok(PtyOutcome::Unconfirmed(reason)) => {
@@ -1279,7 +1279,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                         // answers an ask on the other side.
                         let facts = crate::refusal::peer_facts(peer);
                         crate::ui::problem(
-                            &format!("tunlion shell: '{peer}' refused the shell"),
+                            &format!("tunlion shell: {}", crate::refusal::refused_what(peer, "the shell")),
                             &reason,
                             &[
                                 format!(

@@ -61,3 +61,5 @@ mod one_ceiling_reader;
 mod one_lockdown_predicate;
 #[path = "cli_integration/one_session_end.rs"]
 mod one_session_end;
+#[path = "cli_integration/one_refusal_heads.rs"]
+mod one_refusal_heads;

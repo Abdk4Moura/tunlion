@@ -172,6 +172,34 @@ pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
     )
 }
 
+/// The refusal heads: the only place the words "refused" and "denied by" are
+/// put in front of a reason. `'peer' refused verb: why`, as printed when a
+/// peer said no; `verb refused by 'peer'`, the title of a problem block; and
+/// `verb refused: why`, for a path that has no peer name in hand.
+pub(crate) fn head(peer: &str, verb: &str, why: &str) -> String {
+    format!("'{peer}' refused {verb}: {why}")
+}
+
+/// `'peer' refused: why`, for a refusal before any verb was asked.
+pub(crate) fn refused_before_any_verb(peer: &str, why: &str) -> String {
+    format!("'{peer}' refused: {why}")
+}
+
+/// `'peer' refused what`: a sentence with its reason on the next line.
+pub(crate) fn refused_what(peer: &str, what: &str) -> String {
+    format!("'{peer}' refused {what}")
+}
+
+/// `verb refused by 'peer'`: the title over a refusal's remedy.
+pub(crate) fn refused_by(verb: &str, peer: &str) -> String {
+    format!("{verb} refused by '{peer}'")
+}
+
+/// `verb refused: why`, with no peer to name.
+pub(crate) fn bare(verb: &str, why: &str) -> String {
+    format!("{verb} refused: {why}")
+}
+
 /// The remedy for a refusal by `peer`: (what to do, the exact command, if any).
 /// The command is always one the CLI accepts (see the parse test below).
 /// `me` is the name `peer` knows this device by (the acceptor's `as`), else
@@ -499,7 +527,7 @@ pub(crate) fn reinvite_steps(peer: &str, me: &str, r: Option<&Reinvite>) -> Vec<
 /// again. Never the revoked-certificate text, which is for a revoke. Pure.
 pub(crate) fn ended_text(verb: &str, peer: &str, action: &str, at: u64, now: u64) -> String {
     let when = filament_peerloop::consent::clock_text(at, now);
-    let head = format!("'{peer}' refused {verb}: your {action} access on '{peer}' ended at {when}");
+    let head = head(peer, verb, &format!("your {action} access on '{peer}' ended at {when}"));
     let ask = if action == "shell" && verb == "exec" {
         format!("run the same exec again with --request after the device name, or:\n    {}", crate::access_ask::ask_cmd(peer))
     } else if action == "shell" {
@@ -536,7 +564,7 @@ pub(crate) fn explain_with(
     let shown = crate::device_names::address_shown(peer);
     let peer = shown.as_str();
     let Some(code) = code.or_else(|| code_from_reason(reason)) else {
-        return format!("'{peer}' refused {verb}: {reason}");
+        return head(peer, verb, &reason);
     };
     // Lockdown: the spec's sentence replaces the wire's "this device is in
     // lockdown" (here the target is, not this device), with no remedy list.
@@ -545,7 +573,7 @@ pub(crate) fn explain_with(
     }
     // One sentence: the lock that refused, from the acceptor's own words.
     if code == Code::Account {
-        return format!("'{peer}' refused {verb}: {reason}");
+        return head(peer, verb, &reason);
     }
     // An older peer's "serving is off" carried its own (wrong) command, which
     // would sit above the right one; say the cause in this build's words.
@@ -558,7 +586,7 @@ pub(crate) fn explain_with(
     if let Some((action, at)) = filament_peerloop::refusal::grant_ended_from_reason(&reason) {
         return ended_text(verb, peer, &action, at, crate::capability::now_secs());
     }
-    let head = format!("'{peer}' refused {verb}: {reason}");
+    let head = head(peer, verb, &reason);
     let fallback = crate::display_name();
     let me = as_name
         .map(str::to_string)

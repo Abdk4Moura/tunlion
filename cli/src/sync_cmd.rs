@@ -470,7 +470,7 @@ async fn sync_inner(
                         "denied",
                         match crate::refusal::lockdown_refusal(peer, &reason) {
                             Some([first, files]) => format!("{first}\n  {files}"),
-                            None => format!("'{peer}' refused sync: {reason}"),
+                            None => crate::refusal::head(peer, "sync", &reason),
                         },
                     ));
                 }
@@ -531,7 +531,7 @@ async fn sync_inner(
                     "denied",
                     match crate::refusal::lockdown_refusal(peer, &reason) {
                         Some([first, files]) => format!("{first}\n  {files}"),
-                        None => format!("'{peer}' refused sync: {reason}"),
+                        None => crate::refusal::head(peer, "sync", &reason),
                     },
                 ));
             }
