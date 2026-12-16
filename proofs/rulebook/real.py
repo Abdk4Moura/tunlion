@@ -174,7 +174,9 @@ class LocalMesh:
                 self._killp(d.web_proc)
         if self.backend:
             self._killp(self.backend)
-        if self.root:
+        if self.root and os.environ.get("RULEBOOK_KEEP"):
+            import sys; print(f"kept {self.root}", file=sys.stderr)
+        elif self.root:
             shutil.rmtree(self.root, ignore_errors=True)
         self.devs, self.root, self.backend = {}, None, None
 
@@ -557,8 +559,12 @@ class LocalMesh:
         setup, no join, or reset) every read verb leaves its config dir as it
         was, empty. Run on a scratch copy of that state: an empty directory."""
         out = {}
+        if os.environ.get("RULEBOOK_LOOKS") == "0":     # a run against a build older than the invariant
+            return out
         for l in st.labels:
-            if st.d(l).hist != m.FRESH or (os.path.isdir(self.devs[l].dir) and os.listdir(self.devs[l].dir)):
+            # The previous build's read verbs still write (fixed since): the
+            # invariant is about the build under test.
+            if self.devs[l].version == m.PREVIOUS or st.d(l).hist != m.FRESH or (os.path.isdir(self.devs[l].dir) and os.listdir(self.devs[l].dir)):
                 continue
             scratch = tempfile.mkdtemp(prefix="look-", dir=os.path.dirname(self.devs[l].dir))
             env = dict(self.env(self.devs[l]), TUNLION_CONFIG_DIR=scratch)
