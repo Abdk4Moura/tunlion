@@ -29,9 +29,9 @@ pub(in crate::recv::dispatch) struct AnnounceFacts {
     pub cut_in_store: bool,
     /// The link is direct, or the peer advertises relay datagrams (`route_ok`).
     pub route_carries_datagrams: bool,
-    /// The sender is no owner's device and the link carries no pair secret, so
-    /// the store gives it no overlay route (`overlay_admission_now`).
-    pub no_route_for_sender: bool,
+    /// What the store says the sender is to this mesh (`peer_overlay`,
+    /// `overlay_admission_now`); a link with a pair secret is `Route`.
+    pub admission: crate::access_gate::OverlayAdmission,
     /// The sequence is newer than the last one installed for the key.
     pub seq_fresh: bool,
 }
@@ -42,7 +42,8 @@ pub(in crate::recv::dispatch) enum AnnounceRefusal {
     KeyRevoked,
     CutInStore,
     RelayedWithoutDatagrams,
-    NoOverlayRoute,
+    NotMember,
+    MemberNoRoute,
     StaleSequence(u64),
 }
 
@@ -65,8 +66,10 @@ pub(in crate::recv::dispatch) fn judge_announce(f: &AnnounceFacts) -> AnnounceVe
         CutInStore
     } else if !f.route_carries_datagrams {
         RelayedWithoutDatagrams
-    } else if f.no_route_for_sender {
-        NoOverlayRoute
+    } else if f.admission == crate::access_gate::OverlayAdmission::NotMember {
+        NotMember
+    } else if f.admission == crate::access_gate::OverlayAdmission::MemberNoRoute {
+        MemberNoRoute
     } else if !f.seq_fresh {
         StaleSequence(f.seq)
     } else {
@@ -78,14 +81,23 @@ pub(in crate::recv::dispatch) fn judge_announce(f: &AnnounceFacts) -> AnnounceVe
 impl AnnounceRefusal {
     /// The debug line for a refused announce from `pid`.
     pub(in crate::recv::dispatch) fn log_text(&self, pid: &str) -> String {
+        format!("  {}", self.message(pid))
+    }
+
+    /// The refusal as one sentence, without the log indent (the store lane
+    /// hands it back to the loop, which indents it).
+    pub(in crate::recv::dispatch) fn message(&self, pid: &str) -> String {
         let why = match self {
             Self::OwnDeviceKey => crate::recv::fleet_bind::OWN_DEVICE_KEY.to_string(),
             Self::KeyRevoked | Self::CutInStore => "its key is revoked here".to_string(),
             Self::RelayedWithoutDatagrams => "relayed link and peer does not advertise relay datagrams".to_string(),
-            Self::NoOverlayRoute => "gets no overlay route: not one of the owner's devices".to_string(),
+            Self::NotMember => "this device is not a member of the mesh, so it has no overlay route".to_string(),
+            Self::MemberNoRoute => {
+                return format!("l3-announce from {pid}: a member that joined with a group key has no overlay route");
+            }
             Self::StaleSequence(seq) => format!("stale sequence {seq}"),
         };
-        format!("  l3-announce from {pid} ignored: {why}")
+        format!("l3-announce from {pid} ignored: {why}")
     }
 
     /// The line for a route withheld where it would install (`who` is the
@@ -116,7 +128,7 @@ mod tests {
             key_refused: false,
             cut_in_store: false,
             route_carries_datagrams: true,
-            no_route_for_sender: false,
+            admission: crate::access_gate::OverlayAdmission::Route,
             seq_fresh: true,
         }
     }
@@ -135,7 +147,8 @@ mod tests {
         assert_eq!(one(AnnounceFacts { key_refused: true, ..clean() }), r(KeyRevoked));
         assert_eq!(one(AnnounceFacts { cut_in_store: true, ..clean() }), r(CutInStore));
         assert_eq!(one(AnnounceFacts { route_carries_datagrams: false, ..clean() }), r(RelayedWithoutDatagrams));
-        assert_eq!(one(AnnounceFacts { no_route_for_sender: true, ..clean() }), r(NoOverlayRoute));
+        assert_eq!(one(AnnounceFacts { admission: crate::access_gate::OverlayAdmission::NotMember, ..clean() }), r(NotMember));
+        assert_eq!(one(AnnounceFacts { admission: crate::access_gate::OverlayAdmission::MemberNoRoute, ..clean() }), r(MemberNoRoute));
         assert_eq!(one(AnnounceFacts { seq_fresh: false, ..clean() }), r(StaleSequence(7)));
     }
 
@@ -151,7 +164,7 @@ mod tests {
             key_refused: true,
             cut_in_store: true,
             route_carries_datagrams: false,
-            no_route_for_sender: true,
+            admission: crate::access_gate::OverlayAdmission::NotMember,
             seq_fresh: false,
         };
         let mut said = Vec::new();
@@ -163,11 +176,11 @@ mod tests {
                 KeyRevoked => f.key_refused = false,
                 CutInStore => f.cut_in_store = false,
                 RelayedWithoutDatagrams => f.route_carries_datagrams = true,
-                NoOverlayRoute => f.no_route_for_sender = false,
+                NotMember | MemberNoRoute => f.admission = crate::access_gate::OverlayAdmission::Route,
                 StaleSequence(_) => f.seq_fresh = true,
             }
         }
-        assert_eq!(said, [OwnDeviceKey, KeyRevoked, CutInStore, RelayedWithoutDatagrams, NoOverlayRoute, StaleSequence(1)]);
+        assert_eq!(said, [OwnDeviceKey, KeyRevoked, CutInStore, RelayedWithoutDatagrams, NotMember, StaleSequence(1)]);
     }
 
     /// The words are fixed here: a cut key and a revoked one read the same, and
@@ -205,7 +218,8 @@ mod tests {
             concat!("its key is ", "revoked here"),
             concat!("does not advertise ", "relay datagrams"),
             concat!("refused: cut in ", "access store"),
-            concat!("gets no overlay route: not one of ", "the owner's devices"),
+            concat!("not a member of ", "the mesh, so it has no overlay route"),
+            concat!("joined with a group key has no ", "overlay route"),
         ];
         let mut found = Vec::new();
         for f in files {

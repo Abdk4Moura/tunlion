@@ -1058,7 +1058,7 @@ impl RecvLoop<'_> {
                                     key_refused: overlay_key_refused(&ports, host.as_ref(), &ann.pubkey),
                                     cut_in_store: super::control_links::check_peer_cut(access_cache, &ann.pubkey),
                                     route_carries_datagrams: true,
-                                    no_route_for_sender: false,
+                                    admission: crate::access_gate::OverlayAdmission::Route,
                                     seq_fresh: l3.seq_is_fresh(&ann.pubkey, ann.seq).await,
                                 };
                                 if let super::super::announce_gate::AnnounceVerdict::Refuse(why) =
@@ -1274,12 +1274,12 @@ pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) 
             Err(crate::access_gate::StoreBusy) => return L3AnnounceOutcome::Busy,
             Ok(OverlayAdmission::NotMember) => {
                 return L3AnnounceOutcome::RefuseNotMember {
-                    message: format!("l3-announce from {who} ignored: this device is not a member of the mesh, so it has no overlay route"),
+                    message: super::super::announce_gate::AnnounceRefusal::NotMember.message(who),
                 };
             }
             Ok(OverlayAdmission::MemberNoRoute) => {
                 return L3AnnounceOutcome::MemberNoRoute {
-                    message: format!("l3-announce from {who}: a member that joined with a group key has no overlay route"),
+                    message: super::super::announce_gate::AnnounceRefusal::MemberNoRoute.message(who),
                 };
             }
             Ok(OverlayAdmission::Route) => {}
