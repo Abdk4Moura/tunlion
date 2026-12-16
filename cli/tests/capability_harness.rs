@@ -1152,7 +1152,12 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
     let (daemon_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
     h.daemon_b = Some(daemon_b);
     h.daemon_b_log = log_b;
-    std::thread::sleep(Duration::from_secs(8));
+    // Ready when A holds the link to B (a log event), not after a fixed wait.
+    assert!(
+        wait_for_line(&h.daemon_a_log, "warm-hold: established connection to 'test-b'", Duration::from_secs(90))
+            || wait_for_line(&h.daemon_a_log, "warm-hold: skip 'test-b'", Duration::from_secs(0)),
+        "A's daemon held no link to 'test-b' within 90s"
+    );
 
     // 3. CONTROL: A sends to the remembered B (`--to test-b`); the daemon must
     // accept it. If it does not, the transport is wedged under these conditions
