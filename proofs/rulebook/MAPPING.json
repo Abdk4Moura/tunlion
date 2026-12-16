@@ -61,6 +61,18 @@
         },
         {
           "surface": "cli",
+          "pattern": "principalState\"\\]\\.as_str\\(\\)\\s*==\\s*Some\\((crate::)?PRINCIPAL_STATE_REVOKED",
+          "allow": [],
+          "why": "a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading)"
+        },
+        {
+          "surface": "crates",
+          "pattern": "principalState\"\\]\\.as_str\\(\\)\\s*==\\s*Some\\((crate::)?PRINCIPAL_STATE_REVOKED",
+          "allow": [],
+          "why": "a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading)"
+        },
+        {
+          "surface": "cli",
           "pattern": "fn request_bar_in\\b|fn device_access_json\\b",
           "allow": [],
           "why": "a verdict on a device (barred, revoked, active) with its own order of reasons beside standing_here"

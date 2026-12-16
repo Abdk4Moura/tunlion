@@ -19,7 +19,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 
 | decision | status | model | code | guard | second makers (OPEN) |
 |---|---|---|---|---|---|
-| membership | mapped | 1 | 2 | yes | 48 |
+| membership | mapped | 1 | 2 | yes | 58 |
 | link_online | mapped | 2 | 3 | yes | 0 |
 | dialable_peer | mapped | 1 | 3 | yes | 0 |
 | exec_send_outcome | mapped | 2 | 2 | yes | 0 |
@@ -44,7 +44,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | member_stream | mapped | 0 | 2 | yes | 0 |
 | owner_actions | mapped | 0 | 2 | yes | 0 |
 
-## OPEN violations: 86
+## OPEN violations: 96
 
 ### android (owner: claude-build-1-93b02bd8 (work/android-one-interface))
 
@@ -67,6 +67,11 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `cli/src/dispatch/devices_view.rs:448`
   - `cli/src/dispatch/devices_view.rs:457`
   - `cli/src/dispatch/devices_view.rs:500`
+- **membership**: a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading): 4 site(s)
+  - `cli/src/device_access.rs:29`
+  - `cli/src/main.rs:989`
+  - `cli/src/send_cmd/wording.rs:259`
+  - `cli/src/status_cmd.rs:955`
 - **membership**: a verdict on a device (barred, revoked, active) with its own order of reasons beside standing_here: 2 site(s)
   - `cli/src/device_access.rs:24`
   - `cli/src/main.rs:1322`
@@ -129,6 +134,13 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/removal.rs:223`
   - `crates/filament-peerloop/src/sim/world.rs:729`
   - ... and 2 more
+- **membership**: a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading): 6 site(s)
+  - `crates/filament-peerloop/src/recv/enrollment.rs:767`
+  - `crates/filament-peerloop/src/recv/identity.rs:433`
+  - `crates/filament-peerloop/src/recv/store/records.rs:173`
+  - `crates/filament-peerloop/src/recv/store/records.rs:250`
+  - `crates/filament-peerloop/src/removal.rs:538`
+  - `crates/tunlion-core/src/host.rs:140`
 - **owner_ceremony**: a record-based way to cut or forget a device beside the owner's signed remove/freeze: 4 site(s)
   - `crates/tunlion-core/src/ffi.rs:245`
   - `crates/tunlion-core/src/ffi.rs:251`
