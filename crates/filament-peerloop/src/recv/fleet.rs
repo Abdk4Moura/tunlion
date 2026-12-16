@@ -236,7 +236,7 @@ mod rejected_hello_tests {
         for blocking in ["with_store", "reload", "PersistentAccessStore", "flock", ".open("] {
             assert!(!decide.contains(blocking), "the vouching touches the store on the loop ({blocking})");
         }
-        assert!(arm.contains("log.say_folded(") && arm.contains("not as one of your devices"), "it says so: {arm}");
+        assert!(!arm.contains("say_folded(") && !arm.contains("another owner"), "a member is never met as a stranger: the arm says nothing: {arm}");
         let start = src.find("== crate::recv::fleet::RejectedHello::Unadmit =>").expect("the unadmit arm");
         let arm = &src[start..];
         let arm = &arm[..arm.find("\n                    Err(e) => {").expect("the drop arm follows")];
