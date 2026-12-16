@@ -458,6 +458,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 selectedDevice?.let { selected -> status.devices.firstOrNull { it.id == selected.id } }
                             }
                             var pendingRemoval by remember { mutableStateOf<CoreRemovalMode?>(null) }
+                            var ownerAction by remember { mutableStateOf<CoreOwnerActionRequest?>(null) }
+                            ownerAction?.let { request ->
+                                OwnerActionSheet(core, request, onFinished = {
+                                    ownerAction = null
+                                    scope.launch { status = core.refresh() }
+                                })
+                            }
                             removalOutcome?.let { notice ->
                                 RemovalOutcome(notice, busy,
                                     onRestore = { name -> performRemoval { core.restoreDevice(name) } },
@@ -472,6 +479,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             if (device == null) SecondaryText("This device is no longer in the current core snapshot. Return to Devices and refresh.")
                             else DeviceDetails(core, device, busy,
                                 onSend = { navigate(Screen.SEND) },
+                                ownerActions = if (ownerKey == CoreOwnerKeyState.READY) device.deviceKey else null,
+                                onOwnerAction = { kind -> device.deviceKey?.let { ownerAction = CoreOwnerActionRequest(kind, it) } },
                                 onRequestForget = { pendingRemoval = CoreRemovalMode.FORGET },
                                 onRequestCutOff = { pendingRemoval = CoreRemovalMode.CUT_OFF },
                                 onRevoke = { action ->
@@ -681,6 +690,8 @@ private fun DeviceDetails(
     device: CoreDevice,
     busy: Boolean,
     onSend: () -> Unit,
+    ownerActions: String?,
+    onOwnerAction: (CoreOwnerActionKind) -> Unit,
     onRequestForget: () -> Unit,
     onRequestCutOff: () -> Unit,
     onRevoke: (CoreActionKind) -> Unit,
@@ -785,6 +796,11 @@ private fun DeviceDetails(
     }
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    if (ownerActions != null) {
+        SecondaryButton("Remove from my mesh…", enabled = !busy, destructive = true, modifier = Modifier.testTag("owner-remove")) { onOwnerAction(CoreOwnerActionKind.REMOVE) }
+        SecondaryButton("Freeze…", enabled = !busy, destructive = true, modifier = Modifier.testTag("owner-freeze")) { onOwnerAction(CoreOwnerActionKind.FREEZE) }
+        SecondaryButton("Unfreeze…", enabled = !busy, modifier = Modifier.testTag("owner-unfreeze")) { onOwnerAction(CoreOwnerActionKind.UNFREEZE) }
+    }
     SecondaryButton("Cut this device off…", enabled = !busy, destructive = true) { onRequestCutOff() }
     SecondaryButton("Forget this device…", enabled = !busy, destructive = true) { onRequestForget() }
     }

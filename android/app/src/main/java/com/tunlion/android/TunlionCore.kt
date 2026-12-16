@@ -103,6 +103,12 @@ interface TunlionCore {
     suspend fun ownerAskHistory(utcOffsetMinutes: Int): List<CoreOwnerAskHistoryRow> = emptyList()
     /** The flood row's freeze, signed with this phone's owner key. Returns the core's result line. */
     suspend fun ownerFreezeDevice(deviceKey: String): String? = null
+    /** The core's screen for an owner action (remove, rename, freeze...). Signs nothing. */
+    suspend fun ownerActionBegin(request: CoreOwnerActionRequest): CoreOwnerActionResult<CoreOwnerActionScreen> =
+        CoreOwnerActionResult.Failed("this build can't do owner actions")
+    /** The one answer: consent and the kept items. The chip key signs once. Returns the core's result lines. */
+    suspend fun ownerActionAnswer(request: CoreOwnerActionRequest, keep: List<String>, consent: Boolean): CoreOwnerActionResult<List<String>> =
+        CoreOwnerActionResult.Failed("this build can't do owner actions")
     /** Requests waiting on this phone's owner key (spec 5.1). Empty until the requests engine is linked. */
     suspend fun ownerRequests(): List<CoreRequestCard> = emptyList()
     /** Answer one request card; the core signs with the chip key and shows [CoreRequestCard.sentence]. */
@@ -317,6 +323,8 @@ data class CoreDevice(
     val revoked: Boolean = false,
     val actions: List<CoreAction> = emptyList(),
     val link: LinkState = linkFromPresence(online, route, null),
+    /** The core's 64-hex device key; null when the core holds none. */
+    val deviceKey: String? = null,
 ) : java.io.Serializable {
 }
 
