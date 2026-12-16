@@ -2,6 +2,7 @@ pub mod assertions;
 pub mod corpus;
 pub mod fleet;
 pub mod fuzz;
+pub mod mesh;
 pub mod net;
 pub mod oneshot;
 pub mod semantic;
@@ -20,6 +21,6 @@ pub use semantic::{
     StateEdge, StateTransition,
 };
 pub use world::{
-    CapStatusResult, NodeSpec, OneShotDial, ScheduledFault, SimConfig, SimSend, SimMutant, SimOutcome, SimTraceEntry,
+    CapStatusResult, L3Routes, NodeSpec, OneShotDial, ScheduledFault, SimConfig, SimSend, SimMutant, SimOutcome, SimTraceEntry,
     SimWorld,
 };
