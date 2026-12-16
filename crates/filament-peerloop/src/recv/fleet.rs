@@ -142,7 +142,7 @@ mod admission_wiring_tests {
         let src = include_str!("dispatch/handlers/control_fleet.rs");
         assert!(src.contains("crate::recv::fleet::hello_store_owned("), "the handler asks the store");
         assert!(src.contains("crate::recv::fleet::check_hello("), "the verdict is the one function's");
-        assert!(!src.contains("fleet::verify_hello("), "a certificate issuer decides admission beside the store");
+        assert!(!src.contains(concat!("fleet::verify", "_hello(")), "a certificate issuer decides admission beside the store");
         assert!(!src.contains("store_member_hello("), "the handler builds its own store verdict");
     }
 }

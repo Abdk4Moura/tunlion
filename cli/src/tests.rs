@@ -5294,19 +5294,22 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
     let listed: &[(&str, &str, usize, Option<&str>)] = &[
         // Fleet dialer used by exec and l2.
         ("cli/src/l2.rs", hello, 1, Some("own_device")),
-        // Daemon fleet-hello arm (current, then retired candidates): the guard
-        // checks the overlay key and this device's own certificate key.
-        ("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs", hello, 2, Some(concat!("is_own", "_hello("))),
+        // The daemon's fleet-hello verdict, for the current binding and the
+        // retired candidates: one function (`check_hello`), asked by the
+        // handler, which refuses the own key after it (asserted below).
+        ("crates/filament-peerloop/src/recv/fleet.rs", hello, 1, None),
         // Daemon l3-announce arm (its ChannelReady replay verifies the same
         // parsed value; covered by the peerloop source-order test).
         ("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs", announce, 1, Some("is_own_device(")),
         // One-shot FleetSession hello verdict.
         ("crates/filament-fleet/src/session.rs", hello, 1, Some("own_device")),
-        // Inside verify_hello itself: the hello's own announce; and in
+        // Inside verify_hello itself: the hello's own announce; in
+        // proved_key, the possession proof a store-counted device is admitted by
+        // (the handler refuses the own key after it); and in
         // other_owner_hello, which admits nothing (it only names the key a hello
         // proved on its link, for the access-mesh vouching lookup, asked only
         // for another owner's hello, so never this device's own key).
-        ("crates/filament-fleet/src/lib.rs", announce, 2, None),
+        ("crates/filament-fleet/src/lib.rs", announce, 3, None),
         // Test-only occurrences.
         ("crates/filament-peerloop/src/recv/fleet_rv.rs", announce, 1, None),
         ("crates/filament-overlay/src/lib.rs", announce, 3, None),
@@ -5383,6 +5386,18 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
     assert_eq!(
         found, want,
         "fleet proof verification sites changed; list each new one here with its own-key refusal"
+    );
+    // The handler's verdict goes through `check_hello`, and the own key is
+    // refused right after it.
+    let handler = std::fs::read_to_string(
+        root.join("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs"),
+    )
+    .expect("handler readable");
+    let at = handler.find("check_hello(").expect("the handler asks check_hello");
+    let window: String = handler[at..].chars().take(4000).collect();
+    assert!(
+        window.contains(concat!("is_own", "_hello(")),
+        "the fleet-hello handler's verdict is not followed by the own-key refusal"
     );
 }
 
