@@ -94,6 +94,57 @@ pub struct OwnerActionDone {
     pub object_hash: String,
 }
 
+/// One grant this owner signed, as a list shows it: what `Revoke` is given
+/// (`id`), the sentence, who and what and which verb, its end, and whether it
+/// counts. The same rows `tunlion grants` lists (`owner_plan::grant_view`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OwnerGrant {
+    /// The grant's name (64 hex): pass it as `OwnerActionRequest::grant`.
+    pub id: String,
+    pub sentence: String,
+    pub grantee: String,
+    pub target: String,
+    /// `files`, `folders`, `shell`, `connect` or `route:<cidr>`.
+    pub verb: String,
+    /// Its own end in Unix seconds; none: until revoked.
+    pub until: Option<u64>,
+    /// `counts`, `revoked`, `ended`, `device cut` or `signer cut`.
+    pub state: String,
+    /// In force now; only these are worth offering a revoke for.
+    pub counts: bool,
+    pub signed_by_this_device: bool,
+}
+
+/// Every grant in the mesh, newest information first as the store orders them,
+/// each with the sentence the screens use. Reads only.
+pub(crate) fn grants(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<OwnerGrant>, CoreError> {
+    let me = owner_key::self_device_key(dir).ok_or_else(|| CoreError::Identity("this phone has no device key yet".into()))?;
+    let ps = owner_key::open_rooted_store(dir)?
+        .ok_or_else(|| CoreError::Refused("this phone is not one of your devices yet".into()))?;
+    let now = now_utc_secs();
+    let tz = offset_minutes(utc_offset_minutes);
+    let rows = filament_peerloop::access_store::grant_rows(ps.store(), Some(&me), ps.local_state(), now);
+    let objects: Vec<Object> = rows.iter().map(|r| Object::Grant(r.grant.clone())).collect();
+    let names = Names::for_objects(objects.iter(), |dk| owner_key::record_name(dir, dk));
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let v = filament_peerloop::owner_plan::grant_view(r, &me, &names, now, &tz);
+            OwnerGrant {
+                id: v.id,
+                sentence: v.sentence,
+                grantee: v.grantee,
+                target: v.target,
+                verb: v.verb,
+                until: v.until,
+                state: v.state.to_string(),
+                counts: v.counts,
+                signed_by_this_device: v.signed_by_this_device,
+            }
+        })
+        .collect())
+}
+
 struct Plan {
     me: DeviceKey,
     objects_for: Box<dyn Fn(&[bool]) -> Vec<Object>>,

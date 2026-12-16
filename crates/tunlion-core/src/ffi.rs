@@ -149,6 +149,13 @@ impl CoreSession {
         crate::owner_action::answer(self.inner.config_dir(), utc_offset_minutes, &request, &keep, consent, signer.as_ref())
     }
 
+    /// The grants in this owner's mesh, each with the sentence the screens use
+    /// and the `id` a Revoke takes: what a client lists to let a person pick
+    /// one, never asking them to type a name. Reads only.
+    pub fn owner_grants(&self, utc_offset_minutes: i32) -> Result<Vec<crate::OwnerGrant>, CoreError> {
+        crate::owner_action::grants(self.inner.config_dir(), utc_offset_minutes)
+    }
+
     /// "Ask my phone": every ask on this phone now (its cards, flood rows and
     /// notifications), with every sentence built by the core. Cheap; the
     /// service refetches it when `owner_ask_generation` moves.

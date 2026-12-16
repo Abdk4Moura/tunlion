@@ -262,6 +262,62 @@ pub fn freeze_objects(device: DeviceKey, keys: &[&AuthKeySummary], revoke: bool,
     (objects, revoked)
 }
 
+/// One grant as a list shows it, for every client: the id `revoke` takes, one
+/// sentence, who and what and which verb as separate words, its end, and
+/// whether it counts. Built by [`grant_view`] from the rows `grants` lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantView {
+    /// The grant's name (64 hex), what a revoke is given.
+    pub id: String,
+    pub sentence: String,
+    pub grantee: String,
+    pub target: String,
+    /// `files`, `folders`, `shell`, `connect` or `route:<cidr>`.
+    pub verb: String,
+    /// Its own end in Unix seconds; none: until revoked.
+    pub until: Option<u64>,
+    /// `counts`, `revoked`, `ended`, `device cut` or `signer cut`.
+    pub state: &'static str,
+    pub counts: bool,
+    pub signed_by_this_device: bool,
+}
+
+/// Why a grant row is or is not in force. Pure.
+pub fn grant_state(r: &GrantRow) -> &'static str {
+    if !r.signer_live {
+        "signer cut"
+    } else if r.subject_cut {
+        "device cut"
+    } else if r.revoked {
+        "revoked"
+    } else if r.ended {
+        "ended"
+    } else {
+        "counts"
+    }
+}
+
+/// The one builder of a grant list row. Pure apart from `names`.
+pub fn grant_view(
+    r: &GrantRow,
+    me: &DeviceKey,
+    names: &crate::owner_words::Names,
+    now: u64,
+    tz: &chrono::FixedOffset,
+) -> GrantView {
+    GrantView {
+        id: hash_id(&r.name),
+        sentence: crate::owner_words::sentence(&Object::Grant(r.grant.clone()), names, now, tz),
+        grantee: crate::owner_words::grantee_words(&r.grant.from, names),
+        target: crate::owner_words::target_words(&r.grant.target, names),
+        verb: crate::owner_words::grant_verb_name(&r.grant.verb),
+        until: r.grant.until,
+        state: grant_state(r),
+        counts: r.counts(),
+        signed_by_this_device: r.signer.device_key().as_ref() == Some(me),
+    }
+}
+
 /// The grant a person named by the start of its name (at least 6 hex
 /// characters, as `grants` lists it). Pure.
 pub fn find_grant<'a>(rows: &'a [GrantRow], input: &str) -> Result<&'a GrantRow, String> {

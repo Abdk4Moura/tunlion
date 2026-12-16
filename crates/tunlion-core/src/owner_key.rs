@@ -1576,7 +1576,14 @@ mod tests {
         ps.insert_signed(&Signed::sign(Object::Grant(grant), pk, |m| sk.sign(m).to_vec())).unwrap();
         let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs());
         let name = filament_peerloop::access_store::hash_id(&rows[0].name);
-        let revoke = ask(OwnerActionKind::Revoke, Some(name[..12].to_string()), None);
+        // The list a client offers a revoke from: the same grant, with its id.
+        let listed = crate::owner_action::grants(dir.path(), 0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, name, "the id a Revoke takes");
+        assert_eq!(listed[0].verb, "files");
+        assert!(listed[0].counts && listed[0].state == "counts" && listed[0].until.is_none());
+        assert!(listed[0].sentence.contains("Let ") && !listed[0].grantee.is_empty() && !listed[0].target.is_empty(), "{:?}", listed[0]);
+        let revoke = ask(OwnerActionKind::Revoke, Some(listed[0].id.clone()), None);
         assert!(begin(dir.path(), 0, &ask(OwnerActionKind::Revoke, Some("abc".into()), None)).is_err(), "too short a name");
         assert!(begin(dir.path(), 0, &ask(OwnerActionKind::Revoke, Some("ffffff".into()), None)).is_err(), "no such grant");
         let screen = begin(dir.path(), 0, &revoke).unwrap();
@@ -1587,6 +1594,8 @@ mod tests {
             matches!(begin(dir.path(), 0, &revoke), Err(CoreError::Refused(m)) if m.contains("already revoked")),
             "a second revoke is refused"
         );
+        let after = crate::owner_action::grants(dir.path(), 0).unwrap();
+        assert!(!after[0].counts && after[0].state == "revoked", "a revoked grant is listed as not counting: {:?}", after[0]);
 
         // freeze: the device ends Frozen, not Removed; one touch.
         let freeze = ask(OwnerActionKind::Freeze, None, None);

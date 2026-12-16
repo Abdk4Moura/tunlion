@@ -76,14 +76,7 @@ pub(crate) fn enrol_hint(name: Option<&str>) -> String {
     }
 }
 
-/// A grant's verb as `grant` takes it on the command line. Pure.
-fn grant_verb_word(v: &GrantVerb) -> String {
-    match v {
-        GrantVerb::Use(v) => verb_name(*v).to_string(),
-        GrantVerb::Connect => "connect".into(),
-        GrantVerb::Route(p) => format!("route:{}/{}", p.addr(), p.len()),
-    }
-}
+use filament_peerloop::owner_words::grant_verb_name as grant_verb_word;
 
 fn grantee_text(g: &Grantee) -> String {
     match g {
@@ -369,19 +362,7 @@ fn report_queued(action: &str, text: &str, added: usize, count: usize, review: b
     Err(owner_sign::queued_exit())
 }
 
-fn row_state(r: &GrantRow) -> &'static str {
-    if !r.signer_live {
-        "signer cut"
-    } else if r.subject_cut {
-        "device cut"
-    } else if r.revoked {
-        "revoked"
-    } else if r.ended {
-        "ended"
-    } else {
-        "counts"
-    }
-}
+use filament_peerloop::owner_plan::grant_state as row_state;
 
 fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
     json!({

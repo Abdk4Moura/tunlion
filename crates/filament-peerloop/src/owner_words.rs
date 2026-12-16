@@ -172,25 +172,48 @@ pub fn verb_words(v: &Verb) -> &'static str {
     }
 }
 
+/// Who a grant is from, in words. Pure apart from `names`.
+pub fn grantee_words(g: &Grantee, names: &Names) -> String {
+    match g {
+        Grantee::Device(dk) => names.device(dk),
+        Grantee::Group(n) => format!("devices in group {n}"),
+        Grantee::All => "every device of yours".to_string(),
+        Grantee::Mesh(_) => "devices of a linked mesh".to_string(),
+    }
+}
+
+/// What a grant is on, in words. Pure apart from `names`.
+pub fn target_words(t: &Target, names: &Names) -> String {
+    match t {
+        Target::Device(dk) => names.device(dk),
+        Target::All => "all your devices".to_string(),
+        Target::Group(n) => format!("devices in group {n}"),
+        Target::Service(dk, s) => format!("{s} on {}", names.device(dk)),
+        Target::ServiceGroup(n) => format!("services in group {n}"),
+    }
+}
+
+/// A grant's verb as `grant` takes it on the command line (`files`,
+/// `folders`, `shell`, `connect`, `route:<cidr>`). Pure.
+pub fn grant_verb_name(v: &tunlion_objects::GrantVerb) -> String {
+    use tunlion_objects::GrantVerb;
+    match v {
+        GrantVerb::Use(Verb::Files) => "files".into(),
+        GrantVerb::Use(Verb::Folders) => "folders".into(),
+        GrantVerb::Use(Verb::Shell) => "shell".into(),
+        GrantVerb::Connect => "connect".into(),
+        GrantVerb::Route(p) => format!("route:{}/{}", p.addr(), p.len()),
+    }
+}
+
 /// One pending change as a sentence. Kinds without a sentence of their own
 /// fall back to the short description, which holds no full key. Pure apart
 /// from `names`.
 pub fn sentence(o: &Object, names: &Names, now: u64, tz: &FixedOffset) -> String {
     let d = |dk: &DeviceKey| names.device(dk);
     let until = |u: Option<u64>| until_words(u, now, tz);
-    let grantee = |g: &Grantee| match g {
-        Grantee::Device(dk) => d(dk),
-        Grantee::Group(n) => format!("devices in group {n}"),
-        Grantee::All => "every device of yours".to_string(),
-        Grantee::Mesh(_) => "devices of a linked mesh".to_string(),
-    };
-    let target = |t: &Target| match t {
-        Target::Device(dk) => d(dk),
-        Target::All => "all your devices".to_string(),
-        Target::Group(n) => format!("devices in group {n}"),
-        Target::Service(dk, s) => format!("{s} on {}", d(dk)),
-        Target::ServiceGroup(n) => format!("services in group {n}"),
-    };
+    let grantee = |g: &Grantee| grantee_words(g, names);
+    let target = |t: &Target| target_words(t, names);
     let text = match o {
         Object::Enrol { device, until: u, .. } => format!("Make {} one of your devices, {}", d(device), until(*u)),
         Object::Remove { device } => format!("Remove {} from your mesh for good", d(device)),
