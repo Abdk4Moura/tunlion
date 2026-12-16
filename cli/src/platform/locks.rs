@@ -1,4 +1,4 @@
-use super::{owner_only_mode, tighten_new_dir};
+use super::owner_only_mode;
 use std::path::Path;
 
 // --------------------------------------------------------- DevicesFileLock --
@@ -103,36 +103,7 @@ impl Drop for DevicesFileLock {
 /// and `repair_sensitive_permissions` is the path that reports on legacy modes.
 /// Windows: the profile ACL is already owner-only, so a plain create is right.
 pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
-    if dir.is_dir() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        // Walk up to the deepest existing ancestor, then create downwards, so
-        // each directory WE create is tightened and nothing pre-existing is.
-        let mut missing = Vec::new();
-        let mut cur = Some(dir);
-        while let Some(p) = cur {
-            if p.as_os_str().is_empty() || p.exists() {
-                break;
-            }
-            missing.push(p.to_path_buf());
-            cur = p.parent();
-        }
-        for p in missing.iter().rev() {
-            match std::fs::DirBuilder::new().mode(0o700).create(p) {
-                Ok(()) => tighten_new_dir(p),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
+    filament_peerloop::recv::store::create_private_dir_all(dir)
 }
 
 // ------------------------------------------------------- instance lock holder --

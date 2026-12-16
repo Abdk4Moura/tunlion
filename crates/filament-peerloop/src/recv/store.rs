@@ -322,7 +322,10 @@ pub fn channel_of(secret: &str) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+/// Create `dir` and every missing parent owner-only (0700 on unix), whatever
+/// the umask. The one function that creates a directory holding tunlion state
+/// (the config dir, `access/`, `identity/`): every creator goes through it.
+pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() || dir.is_dir() {
         return Ok(());
     }
@@ -2040,3 +2043,25 @@ mod port_impl {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod state_dir_creation_tests {
+    /// The directories that hold state (config dir, `access/`) are made by
+    /// `create_private_dir_all`, never by a bare `create_dir_all`, which asks
+    /// for 0777 and lets the umask decide (775 under the common umask 002, and
+    /// the config dir holds the identity key). The access store's own creators
+    /// are the ones that missed it.
+    #[test]
+    fn the_access_store_makes_its_directories_through_the_private_creator() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/access_store.rs");
+        let text = std::fs::read_to_string(src).unwrap();
+        let body = text.split("#[cfg(test)]").next().unwrap();
+        let bare: Vec<usize> = body
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("fs::create_dir_all(") && !l.trim_start().starts_with("//"))
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert!(bare.is_empty(), "bare create_dir_all in access_store.rs at lines {bare:?}; use recv::store::create_private_dir_all");
+    }
+}

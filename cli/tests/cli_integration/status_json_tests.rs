@@ -62,11 +62,17 @@ fn supervised_up_without_ready_pipe_reaches_serving() {
         String::from_utf8_lossy(&init.stderr)
     );
 
-    // Supervised start (launchd / systemd style): no --detach, no TUNLION_READY_FD.
+    // Supervised start (launchd / systemd style): no --detach, no
+    // TUNLION_READY_FD. A supervisor learns of readiness from READY=1 on its
+    // NOTIFY_SOCKET; this test is that supervisor and blocks on that datagram.
+    let notify_path = dir.join("notify.sock");
+    let notify = std::os::unix::net::UnixDatagram::bind(&notify_path).expect("bind NOTIFY_SOCKET");
+    notify.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tunlion"))
         .env("TUNLION_CONFIG_DIR", &cfg)
         .env("HOME", &home)
         .env("TUNLION_NONINTERACTIVE", "1")
+        .env("NOTIFY_SOCKET", &notify_path)
         .env_remove("TUNLION_READY_FD")
         .args(["up", "--userspace", "--server", "http://127.0.0.1:1"])
         .stdin(std::process::Stdio::null())
@@ -75,31 +81,26 @@ fn supervised_up_without_ready_pipe_reaches_serving() {
         .spawn()
         .expect("spawn supervised up");
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut serving = false;
-    let mut last_stdout = String::new();
-    while std::time::Instant::now() < deadline {
-        if let Ok(Some(st)) = child.try_wait() {
-            panic!("supervised up exited early with {st}");
+    let mut ready = false;
+    let mut buf = [0u8; 256];
+    while let Ok(n) = notify.recv(&mut buf) {
+        if String::from_utf8_lossy(&buf[..n]).lines().any(|l| l == "READY=1") {
+            ready = true;
+            break;
         }
-        let out = Command::new(env!("CARGO_BIN_EXE_tunlion"))
-            .env("TUNLION_CONFIG_DIR", &cfg)
-            .env("HOME", &home)
-            .env("TUNLION_NONINTERACTIVE", "1")
-            .args(["status", "--json"])
-            .output()
-            .expect("run status --json");
-        last_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        if out.status.code() == Some(0) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(last_stdout.trim()) {
-                if v["health"] == "serving" && v["ok"] == true && v["responding"] == true {
-                    serving = true;
-                    break;
-                }
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
     }
+    let out = Command::new(env!("CARGO_BIN_EXE_tunlion"))
+        .env("TUNLION_CONFIG_DIR", &cfg)
+        .env("HOME", &home)
+        .env("TUNLION_NONINTERACTIVE", "1")
+        .args(["status", "--json"])
+        .output()
+        .expect("run status --json");
+    let last_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let serving = ready
+        && out.status.code() == Some(0)
+        && serde_json::from_str::<serde_json::Value>(last_stdout.trim())
+            .is_ok_and(|v| v["health"] == "serving" && v["ok"] == true && v["responding"] == true);
 
     let _ = Command::new(env!("CARGO_BIN_EXE_tunlion"))
         .env("TUNLION_CONFIG_DIR", &cfg)
@@ -111,7 +112,8 @@ fn supervised_up_without_ready_pipe_reaches_serving() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 
-    assert!(serving, "supervised up never reached health == serving: {last_stdout}");
+    assert!(ready, "supervised up never sent READY=1 on its NOTIFY_SOCKET");
+    assert!(serving, "READY=1 came but health was not serving: {last_stdout}");
 }
 
 /// A command that only looks makes nothing. On a directory with nothing in it

@@ -1370,6 +1370,11 @@ N20A=$(grep -c "no identity. Run .tunlion setup. first" "$WORK/g20-1.err"); N20B
 S20K=$([ -e "$D20/access/owner-device.pkcs8" ] && echo made || echo none)
 TUNLION_CONFIG_DIR="$D20" "$BIN" setup --posture files --primary-device --yes --name g20 --phrase-out "$WORK/g20-rec" >"$WORK/g20-set1.log" 2>&1; R20M=$?
 M20K=$(stat -c %a "$D20/access/owner-device.pkcs8" 2>/dev/null)
+# The config dir holds the identity key: setup makes it owner-only whatever the
+# umask (a directory the refused `add` above already made proves nothing).
+D20U="$WORK/g20-umask"; rm -rf "$D20U"
+( umask 002; TUNLION_CONFIG_DIR="$D20U" "$BIN" setup --posture files --primary-device --yes --name g20u --phrase-out "$WORK/g20u-rec" >/dev/null 2>&1 )
+M20D=$(stat -c %a "$D20U" 2>/dev/null); M20A=$(stat -c %a "$D20U/access" 2>/dev/null)
 TUNLION_CONFIG_DIR="$D20" "$BIN" id >"$WORK/g20-id1.out" 2>&1; R20A=$?
 TUNLION_CONFIG_DIR="$D20" "$BIN" id >"$WORK/g20-id2.out" 2>&1; R20B=$?
 TUNLION_CONFIG_DIR="$D20" "$BIN" setup --posture files --primary-device --yes --name g20 --phrase-out "$WORK/g20-rec2" >"$WORK/g20-init.log" 2>&1; R20I=$?
@@ -1381,16 +1386,16 @@ TUNLION_NO_IMPLICIT_INIT=1 TUNLION_CONFIG_DIR="$D20N" "$BIN" --server "$SERVER" 
 if [ $R20Z -eq 9 ] && grep -q "no identity yet" "$WORK/g20-0.err" && [ ! -e "$D20Z/access/owner-device.pkcs8" ] \
    && [ $R20J -eq 9 ] && [ "$J20" = ok ] && [ ! -e "$D20J/access/owner-device.pkcs8" ] \
    && [ $R20S1 -ne 0 ] && [ $R20S2 -ne 0 ] && [ "$N20A" = 1 ] && [ "$N20B" = 1 ] && [ "$S20K" = none ] \
-   && [ $R20M -eq 0 ] && [ "$M20K" = 600 ] \
+   && [ $R20M -eq 0 ] && [ "$M20K" = 600 ] && [ "$M20D" = 700 ] && [ "$M20A" = 700 ] \
    && [ $R20A -eq 0 ] && [ $R20B -eq 0 ] && cmp -s "$WORK/g20-id1.out" "$WORK/g20-id2.out" \
    && [ $R20I -ne 0 ] && grep -q "already set up here" "$WORK/g20-init.log" \
    && [ $R20T -eq 0 ] && grep -q "do this:" "$WORK/g20-t.log" && [ ! -e "$D20T/access/owner-device.pkcs8" ] \
    && [ $R20N -eq 9 ] && grep -q "no identity yet" "$WORK/g20-n.log" \
    && [ $R20G -ne 0 ] && grep -q "Run .tunlion setup. first" "$WORK/g20-g.log" && [ ! -e "$D20N/access/owner-device.pkcs8" ]; then
-  ok "U1: only setup makes the identity (key $M20K); a signing verb with none refuses and writes nothing, setup twice refuses; id and id --json mint nothing (exit 9), tour and opt-out mint nothing"
+  ok "U1: only setup makes the identity (key $M20K, dir $M20D, access $M20A); a signing verb with none refuses and writes nothing, setup twice refuses; id and id --json mint nothing (exit 9), tour and opt-out mint nothing"
 else
   bad "u1-implicit-init"
-  echo "  rc: id-fresh=$R20Z id-json=$R20J/$J20 sign=$R20S1/$R20S2 lines=$N20A/$N20B key=$M20K id=$R20A/$R20B init=$R20I tour=$R20T optout-id=$R20N optout-grant=$R20G"
+  echo "  rc: id-fresh=$R20Z id-json=$R20J/$J20 sign=$R20S1/$R20S2 lines=$N20A/$N20B key=$M20K dir=$M20D id=$R20A/$R20B init=$R20I tour=$R20T optout-id=$R20N optout-grant=$R20G"
   tail -n 3 "$WORK/g20-0.err" "$WORK/g20-j.out" "$WORK/g20-1.err" "$WORK/g20-2.err" "$WORK/g20-init.log" "$WORK/g20-t.log" "$WORK/g20-n.log" "$WORK/g20-g.log"
 fi
 fi  # want 20

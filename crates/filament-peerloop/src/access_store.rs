@@ -3123,7 +3123,7 @@ impl AccessLock {
     /// holder has it.
     fn acquire_mode(path: &Path, wait: bool) -> io::Result<Option<Self>> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            crate::recv::store::create_private_dir_all(parent)?;
         }
         #[allow(unused_mut)]
         let mut opts = OpenOptions::new();
@@ -5171,7 +5171,7 @@ fn append_object_log(path: &Path, frames: &[&[u8]]) -> Result<u64> {
         return Ok(0);
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        crate::recv::store::create_private_dir_all(parent)?;
     }
     let was_new = !path.exists();
     let total: usize = frames.iter().map(|r| 4 + r.len()).sum();
