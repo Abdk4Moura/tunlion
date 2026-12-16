@@ -53,17 +53,17 @@ pub(crate) async fn tour_cmd() -> Result<()> {
         )),
     }
     let n = crate::dispatch::read_verbs::device_count().await;
-    let owner_fp = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
-        .map(|p| hex::encode(&p[..4]));
+    let role = crate::identity_role::Role::current();
+    let owner_fp = role.is_owner().then(|| role.fingerprint()).flatten();
     ui::say(&format!("  {n} device{}", if n == 1 { "" } else { "s" }));
     match owner_fp {
         Some(fp) => ui::say(&format!(
             "  identity {}",
             ui::paint_when(color, ui::Tone::Bold, &fp)
         )),
-        None if local_device_cert().is_some() => ui::say(&format!(
+        None if role.is_joined() => ui::say(&format!(
             "  identity {}",
-            ui::paint_when(color, ui::Tone::Dim, "joined device (owner holds the key)")
+            ui::paint_when(color, ui::Tone::Dim, &format!("{} (owner holds the key)", crate::identity_role::Role::joined_name()))
         )),
         None => ui::say(&format!(
             "  identity {}",
@@ -104,17 +104,15 @@ pub(crate) async fn tour_cmd() -> Result<()> {
 /// key), "joined-device" (`id --json`'s spelling) or null. `identity` used to be
 /// a fingerprint on one device and the string "joined" on another.
 pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> (Value, Value) {
-    match filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()) {
-        Some(pub_bytes) => (json!(owner_fingerprint(&pub_bytes)), json!("owner")),
-        None => match local_device_cert() {
-            Some(cert) => (json!(owner_fingerprint(&cert.user_pub)), json!("joined-device")),
-            // Joined with a join key: no owner key, no certificate. The
-            // device belongs to a mesh, not to an owner fingerprint it holds.
-            None => match membership {
-                Some((SelfMembership::Key(_), _)) => (Value::Null, json!("key-joined")),
-                _ => (Value::Null, Value::Null),
-            },
-        },
+    let role = crate::identity_role::Role::current();
+    if let Some(word) = role.word() {
+        return (json!(role.fingerprint()), json!(word));
+    }
+    // Joined with a join key: no owner key, no certificate. The device belongs
+    // to a mesh, not to an owner fingerprint it holds.
+    match membership {
+        Some((SelfMembership::Key(_), _)) => (Value::Null, json!("key-joined")),
+        _ => (Value::Null, Value::Null),
     }
 }
 

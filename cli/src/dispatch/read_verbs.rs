@@ -240,4 +240,15 @@ mod tests {
         }
         assert!(production.matches("read_verbs::device_count()").count() >= 2);
     }
+
+    /// The first screen's header counts the same rows `devices` lists. It
+    /// counted `devices_load().len()` (the pairing list), which says "2
+    /// devices" where `devices` lists three and `status` says three.
+    #[test]
+    fn the_first_screen_counts_the_rows_devices_lists() {
+        let src = include_str!("../dispatch.rs");
+        let production = src;
+        assert!(!production.contains("devices_load().len()"), "the first screen counts the pairing list itself");
+        assert!(production.contains("read_verbs::device_count()"));
+    }
 }

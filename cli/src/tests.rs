@@ -4368,7 +4368,7 @@ fn tour_screen_never_mints_an_identity() {
         "tour_cmd calls the minting accessor; the first screen must only READ the identity"
     );
     assert!(
-        body.contains("owner_pub"),
+        body.contains("Role::current"),
         "tour_cmd no longer reads the identity at all, so this test has drifted from the source"
     );
 }

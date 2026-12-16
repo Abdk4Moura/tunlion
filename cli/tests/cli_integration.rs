@@ -31,6 +31,8 @@ mod man_tests;
 mod one_version_order;
 #[path = "cli_integration/one_restart_advice.rs"]
 mod one_restart_advice;
+#[path = "cli_integration/one_identity_role.rs"]
+mod one_identity_role;
 #[path = "cli_integration/proxy_http_pac_tests.rs"]
 mod proxy_http_pac_tests;
 #[path = "cli_integration/real_device_fixtures.rs"]

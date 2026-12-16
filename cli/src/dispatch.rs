@@ -375,7 +375,7 @@ pub(crate) async fn async_main() -> Result<()> {
         return Err(crate::exit_codes::exit_with(2));
     }
     if argv.len() == 1 && std::io::stdin().is_terminal() {
-        let device_count = devices_load().len();
+        let device_count = read_verbs::device_count().await;
         // Say the state in words. "PAUSED" on a fresh install read as an error
         // when it only meant "not running in the background", which is normal.
         let devices = match device_count {
@@ -388,8 +388,8 @@ pub(crate) async fn async_main() -> Result<()> {
         } else {
             format!("TUNLION  /  {devices}")
         };
-        let owner = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_some();
-        let joined = !owner && local_device_cert().is_some();
+        let role = crate::identity_role::Role::current();
+        let (owner, joined) = (role.is_owner(), role.is_joined());
         // Connect to signaling while the person reads the menu, so a pairing
         // code is ready the moment they ask for one (see preconnect.rs).
         crate::preconnect::start(crate::preconnect::default_server());
@@ -988,18 +988,17 @@ pub(crate) async fn async_main() -> Result<()> {
                     // refusing the machine for already having an identity.
                     // A keyless device gets the answer every read-only verb
                     // gives: no identity yet, exit 9 (exit_codes::NoIdentity).
-                    let owner_pub = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir());
+                    let role = crate::identity_role::Role::current();
+                    let owner_pub = match &role {
+                        crate::identity_role::Role::Owner(p) => Some(*p),
+                        _ => None,
+                    };
                     match owner_pub {
                         None => {
-                            if let Ok(raw) = std::fs::read_to_string(local_device_cert_path()) {
-                                if let Ok(record) = serde_json::from_str::<Value>(&raw) {
-                                    if let Some(cert) =
-                                        identity::DeviceCert::from_json(&record["cert"])
+                            if let crate::identity_role::Role::Joined { cert: Some(cert) } = &role {
+                                {
                                     {
-                                        let fingerprint = hex::encode(cert.user_pub)
-                                            .chars()
-                                            .take(8)
-                                            .collect::<String>();
+                                        let fingerprint = role.fingerprint().unwrap_or_default();
                                         if ui_caps.json {
                                             crate::outln!(
                                                 "{}",
@@ -1012,7 +1011,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                                     "configured": true,
                                                     "identity": fingerprint,
                                                     "fingerprint": fingerprint,
-                                                    "role": "joined-device",
+                                                    "role": role.word(),
                                                     "holdsOwnerSigningKey": false,
                                                     "certificateExpires": cert.expires,
                                                 }))?
@@ -1023,7 +1022,8 @@ pub(crate) async fn async_main() -> Result<()> {
                                                 ui::paint(ui::Tone::Bold, &fingerprint)
                                             );
                                             crate::outln!(
-                                                "  role:              joined device (no owner signing key)"
+                                                "  role:              {}",
+                                                crate::identity_role::Role::joined_line()
                                             );
                                             // #275: this printed the raw epoch, on the one
                                             // surface where a temporary guest's expiry is the
@@ -1044,7 +1044,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                     }
                                 }
                             }
-                            if local_device_cert_path().exists() {
+                            if role.is_joined() {
                                 if ui_caps.json {
                                     crate::outln!(
                                         "{}",
@@ -1056,7 +1056,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                             "name": crate::display_name(),
                                             "configured": false,
                                             "identity": Value::Null,
-                                            "role": "joined-device",
+                                            "role": role.word(),
                                         }))?
                                     );
                                 } else {
@@ -1102,7 +1102,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                         "identity": fp,
                                         "fingerprint": fp,
                                         "publicKey": pub_hex,
-                                        "role": "owner",
+                                        "role": role.word(),
                                         "holdsOwnerSigningKey": true,
                                         "devices": devices,
                                     }))?
@@ -1673,7 +1673,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         let rendered = fleet_ui::devices::render_devices_for(
                             &entries,
                             pending_request_count(pending.as_ref()),
-                            filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_some(),
+                            crate::identity_role::Role::current().is_owner(),
                             w,
                         );
                         // Outstanding invitations, beside the devices they may

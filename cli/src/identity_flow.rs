@@ -419,10 +419,11 @@ pub(crate) async fn join_cmd(
     // Invitation material already read (the guided accept prompt).
     material: Option<Zeroizing<String>>,
 ) -> Result<()> {
-    if let Some(pub_bytes) = filament_peerloop::owner_authority::owner_pub(&settings::config_dir()) {
-        bail!("{}", join_refusal_with_identity(&hex::encode(&pub_bytes[..4])));
+    let role = crate::identity_role::Role::current();
+    if let (true, Some(fp)) = (role.is_owner(), role.fingerprint()) {
+        bail!("{}", join_refusal_with_identity(&fp));
     }
-    if local_device_cert_path().exists() {
+    if role.is_joined() {
         bail!("{}", join_refusal_already_joined());
     }
     let invitation = if let Some(m) = material {
