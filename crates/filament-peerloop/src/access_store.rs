@@ -2290,6 +2290,11 @@ pub enum GossipMsg {
         fp: Hash,
         count: u64,
         history_head: Option<Head>,
+        /// The sender waits for the receiver's own fingerprint (a membership
+        /// change it is confirming): answered even when the two already
+        /// match, which anti-entropy otherwise leaves silent. Never answered
+        /// with the flag set, so it cannot ping-pong.
+        want_fp: bool,
     },
     Buckets {
         root: Hash,
@@ -2342,13 +2347,19 @@ impl GossipMsg {
             }
         };
         match self {
-            GossipMsg::Fingerprint { root, fp, count, history_head } => json!({
-                "type": GOSSIP_FP_TYPE,
-                "root": hash_id(root),
-                "fp": hash_id(fp),
-                "count": count,
-                "history_head": head_json(*history_head),
-            }),
+            GossipMsg::Fingerprint { root, fp, count, history_head, want_fp } => {
+                let mut v = json!({
+                    "type": GOSSIP_FP_TYPE,
+                    "root": hash_id(root),
+                    "fp": hash_id(fp),
+                    "count": count,
+                    "history_head": head_json(*history_head),
+                });
+                if *want_fp {
+                    v["want_fp"] = json!(true);
+                }
+                v
+            }
             GossipMsg::Buckets { root, buckets, history_head } => json!({
                 "type": GOSSIP_BUCKETS_TYPE,
                 "root": hash_id(root),
@@ -2402,7 +2413,8 @@ impl GossipMsg {
                 let fp = parse_hash_id(v.get("fp")?.as_str()?)?;
                 let count = v.get("count")?.as_u64()?;
                 let history_head = parse_head(v.get("history_head"))?;
-                Some(GossipMsg::Fingerprint { root, fp, count, history_head })
+                let want_fp = v.get("want_fp").and_then(Value::as_bool).unwrap_or(false);
+                Some(GossipMsg::Fingerprint { root, fp, count, history_head, want_fp })
             }
             GOSSIP_BUCKETS_TYPE => {
                 let arr = v.get("buckets")?.as_array()?;
@@ -2472,11 +2484,45 @@ pub fn make_fingerprint_msg(
         fp: gossip::fingerprint(&hashes),
         count: hashes.len() as u64,
         history_head: own_head_for_scope(store, self_key, scope),
+        want_fp: false,
+    }
+}
+
+/// The same fingerprint, asking the receiver for its own in return.
+pub fn make_fingerprint_asking_msg(
+    store: &Store,
+    self_key: Option<&DeviceKey>,
+    scope: GossipPeerScope,
+    now: u64,
+) -> GossipMsg {
+    match make_fingerprint_msg(store, self_key, scope, now) {
+        GossipMsg::Fingerprint { root, fp, count, history_head, .. } => {
+            GossipMsg::Fingerprint { root, fp, count, history_head, want_fp: true }
+        }
+        other => other,
+    }
+}
+
+/// What a peer's gossip message proves it HOLDS, read by whoever waits for a
+/// membership change to reach it (link_sync's confirmation): its fingerprint
+/// equals ours (it holds everything we do), or the hash list it sent for one
+/// bucket (which names what it holds there).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerCovers {
+    pub converged: bool,
+    pub bucket_hashes: Vec<Hash>,
+}
+
+impl PeerCovers {
+    /// Does the peer hold `hash`?
+    pub fn holds(&self, hash: &Hash) -> bool {
+        self.converged || self.bucket_hashes.contains(hash)
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GossipStep {
+    pub peer_covers: PeerCovers,
     pub outgoing: Vec<GossipMsg>,
     pub inserted: Vec<Hash>,
     pub refused: Vec<(usize, Refusal)>,
@@ -2519,12 +2565,16 @@ pub fn handle_gossip_msg(
     let mut step = GossipStep { exchange_valid: true, ..GossipStep::default() };
 
     match msg {
-        GossipMsg::Fingerprint { fp, history_head, .. } => {
+        GossipMsg::Fingerprint { fp, history_head, want_fp, .. } => {
             if scope == GossipPeerScope::OwnerEnrolled {
                 step.peer_reported_head = history_head;
             }
             let visible = visible_hashes_at(store, scope, now);
             let mine = gossip::fingerprint(&visible);
+            step.peer_covers.converged = mine == fp;
+            if want_fp {
+                step.outgoing.push(make_fingerprint_msg(store, self_key, scope, now));
+            }
             if mine != fp {
                 step.outgoing.push(GossipMsg::Buckets {
                     root,
@@ -2567,6 +2617,7 @@ pub fn handle_gossip_msg(
                 .collect();
             their_hashes.sort();
             their_hashes.dedup();
+            step.peer_covers.bucket_hashes = their_hashes.clone();
 
             let visible = visible_hashes_at(store, scope, now);
             let my_bucket = bucket_hashes(&visible, bucket as usize);
@@ -2617,10 +2668,17 @@ pub fn handle_gossip_msg(
                 .map(|(h, _)| *h)
                 .filter(|h| !before.contains(h))
                 .collect();
+            // A pushed membership object is answered with this store's
+            // fingerprint whether it was new here or already held (it came
+            // through another device first): the pusher reads "applied" from it.
+            let pushed_membership = objects
+                .iter()
+                .any(|raw| Signed::decode(raw).is_ok_and(|s| is_membership_object(&s.object)));
             let inserted_membership = !matches!(scope, GossipPeerScope::Outsider(_))
-                && inserted.iter().any(|h| {
-                    store.get(h).is_some_and(|s| is_membership_object(&s.object))
-                });
+                && (pushed_membership
+                    || inserted.iter().any(|h| {
+                        store.get(h).is_some_and(|s| is_membership_object(&s.object))
+                    }));
             step.inserted = inserted;
             step.refused = refused;
             if inserted_membership {
@@ -3217,6 +3275,27 @@ pub fn build_gossip_fingerprints(
     peers: &[(String, [u8; 32])],
     now: u64,
 ) -> Vec<(String, Value)> {
+    gossip_fingerprints(ps, self_key, peers, now, false)
+}
+
+/// [`build_gossip_fingerprints`] asking every peer for its fingerprint back:
+/// what a membership change being confirmed sends (see `PeerCovers`).
+pub fn build_gossip_fingerprints_asking(
+    ps: &PersistentAccessStore,
+    self_key: Option<[u8; 32]>,
+    peers: &[(String, [u8; 32])],
+    now: u64,
+) -> Vec<(String, Value)> {
+    gossip_fingerprints(ps, self_key, peers, now, true)
+}
+
+fn gossip_fingerprints(
+    ps: &PersistentAccessStore,
+    self_key: Option<[u8; 32]>,
+    peers: &[(String, [u8; 32])],
+    now: u64,
+    asking: bool,
+) -> Vec<(String, Value)> {
     peers
         .iter()
         .filter_map(|(pid, pk)| {
@@ -3224,7 +3303,11 @@ pub fn build_gossip_fingerprints(
             if matches!(scope, GossipPeerScope::Outsider(_)) {
                 return None;
             }
-            let msg = make_fingerprint_msg(ps.store(), self_key.as_ref(), scope, now);
+            let msg = if asking {
+                make_fingerprint_asking_msg(ps.store(), self_key.as_ref(), scope, now)
+            } else {
+                make_fingerprint_msg(ps.store(), self_key.as_ref(), scope, now)
+            };
             Some((pid.clone(), msg.to_json()))
         })
         .collect()
@@ -6171,6 +6254,99 @@ mod tests {
         (seen_msgs, last_audit)
     }
 
+    /// A membership change is CONFIRMED by what the member's own fingerprint
+    /// says: it hashes the applied store, and the member sends it after a
+    /// pushed membership object whether the object was new to it or already
+    /// held (it came through a third device first). The pusher reads the
+    /// answer with `PeerCovers`.
+    #[test]
+    fn a_member_confirms_a_pushed_membership_object_new_or_already_held() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let (_c_kp, c_dev) = gen_ed25519();
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        let enrol_a = sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None });
+        let enrol_b = sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None });
+        let enrol_c = sign_phrase(&phrase, Object::Enrol { device: c_dev, until: None, name: None });
+        let h_c = enrol_c.hash();
+        let open = |tag: &str, objs: &[&Signed]| {
+            let dir = TempDir::new(tag);
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in objs {
+                ps.insert_signed(o).unwrap();
+            }
+            (dir, ps)
+        };
+        let scope = GossipPeerScope::OwnerEnrolled;
+        // The owner holds the change (enrolling c); the member lacks it.
+        let (_da, mut owner) = open("confirm-owner", &[&genesis, &mesh, &enrol_a, &enrol_b, &enrol_c]);
+        let (_db, mut lacking) = open("confirm-lacking", &[&genesis, &mesh, &enrol_a, &enrol_b]);
+        let fp_of = |ps: &PersistentAccessStore, key: &DeviceKey| make_fingerprint_msg(ps.store(), Some(key), scope, 500);
+        let (step, _) = owner.apply_gossip(Some(&a_dev), Some(&b_dev), scope, fp_of(&lacking, &b_dev), 500).unwrap();
+        assert!(!step.peer_covers.holds(&h_c), "a member without the change does not cover it");
+        // The owner pushes the object; the member applies it and answers with its fingerprint.
+        let push = GossipMsg::Objects { root, objects: vec![enrol_c.encode()] };
+        let (applied, _) = lacking.apply_gossip(Some(&b_dev), Some(&a_dev), scope, push.clone(), 500).unwrap();
+        let answer = applied.outgoing.into_iter().find(|m| matches!(m, GossipMsg::Fingerprint { .. })).expect("an applied membership object is answered with the fingerprint");
+        let (step, _) = owner.apply_gossip(Some(&a_dev), Some(&b_dev), scope, answer, 500).unwrap();
+        assert!(step.peer_covers.holds(&h_c), "the answer after applying covers the change");
+
+        // A member that already held it (a third device told it first) is
+        // answered the same way: the pusher must not wait for a link death.
+        let (_dh, mut holder) = open("confirm-holder", &[&genesis, &mesh, &enrol_a, &enrol_b, &enrol_c]);
+        let (held, _) = holder.apply_gossip(Some(&b_dev), Some(&a_dev), scope, push, 500).unwrap();
+        assert!(held.inserted.is_empty(), "nothing was new to it");
+        let answer = held.outgoing.into_iter().find(|m| matches!(m, GossipMsg::Fingerprint { .. })).expect("an already-held membership object is answered with the fingerprint");
+        let (step, _) = owner.apply_gossip(Some(&a_dev), Some(&b_dev), scope, answer, 500).unwrap();
+        assert!(step.peer_covers.holds(&h_c));
+    }
+
+    /// A fingerprint that ASKS for the receiver's own is answered even when
+    /// the two already match (anti-entropy is otherwise silent then), and the
+    /// answer is not asking itself: no ping-pong.
+    #[test]
+    fn an_asking_fingerprint_is_answered_even_when_the_stores_match() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let enrol_a = sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None });
+        let enrol_b = sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None });
+        let make = |tag: &str| {
+            let dir = TempDir::new(tag);
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in [&genesis, &enrol_a, &enrol_b] {
+                ps.insert_signed(o).unwrap();
+            }
+            (dir, ps)
+        };
+        let scope = GossipPeerScope::OwnerEnrolled;
+        let (_da, owner) = make("asking-owner");
+        let (_db, mut member) = make("asking-member");
+        let plain = make_fingerprint_msg(owner.store(), Some(&a_dev), scope, 500);
+        let (quiet, _) = member.apply_gossip(Some(&b_dev), Some(&a_dev), scope, plain, 500).unwrap();
+        assert!(quiet.outgoing.is_empty(), "matching stores are silent without the ask");
+        let asking = make_fingerprint_asking_msg(owner.store(), Some(&a_dev), scope, 500);
+        let (answered, _) = member.apply_gossip(Some(&b_dev), Some(&a_dev), scope, asking, 500).unwrap();
+        let [GossipMsg::Fingerprint { want_fp: false, .. }] = answered.outgoing.as_slice() else {
+            panic!("one plain fingerprint expected: {:?}", answered.outgoing);
+        };
+    }
+
     #[test]
     fn gossip_converges_and_hides_history_from_non_members() {
         let dir_a = TempDir::new("gossip-a");
@@ -6262,6 +6438,7 @@ mod tests {
             fp: [0u8; 32],
             count: 0,
             history_head: None,
+            want_fp: false,
         };
         let (step, _) = b
             .apply_gossip(Some(&b_dev), Some(&a_dev), GossipPeerScope::OwnerEnrolled, wrong.clone(), 999)

@@ -1324,6 +1324,7 @@ async fn recv_run(
     // or "no grant", which named fixes that cannot apply.
     let unrecognized_pids: std::collections::HashSet<String> = Default::default();
     let revocation_waiters: Vec<Req> = Vec::new();
+    let access_sync_waiters: Vec<recv_loop::AccessSyncWaiter> = Vec::new();
     // The devices scan's reads run on the StoreLane (devices_scan.rs): the
     // handle they read through, and the scan in flight (its read number,
     // whether it was a forced sweep, and the revocation-sync waiters it will
@@ -1662,6 +1663,7 @@ async fn recv_run(
             forgotten_channels,
             unrecognized_pids,
             revocation_waiters,
+            access_sync_waiters,
             revocation_reads,
         },
         reads: StoreReads {

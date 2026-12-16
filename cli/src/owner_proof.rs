@@ -2591,7 +2591,7 @@ pub(crate) async fn setup_cmd(
 
     ps.record_heard(now)?;
     ps.mark_setup_complete_and_activate(&self_dev)?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
 
     let mesh_id = hash_id(&root);
     let dev_hex = device_id(&self_dev);
@@ -2787,7 +2787,7 @@ async fn add_touchid_key_cmd(
             ls.explicit_only = Some(true);
         }
     })?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     if json_output {
         ui::json_out(&json!({
             "ok": true,
@@ -2831,7 +2831,7 @@ pub(crate) async fn owner_cmd(
             }
             let self_dev = crate::overlay::overlay_pubkey_bytes()?;
             let report = repair_store(&config_dir, &self_dev, &OwnerVerifier::tunlion())?;
-            let _ = crate::ctl::try_access_sync().await;
+            crate::membership_confirm::after_change().await;
             let mesh_id = report.root.map(|r| hash_id(&r));
             let q_str = report
                 .quarantine_path
@@ -3014,7 +3014,7 @@ pub(crate) async fn owner_cmd(
             require_phrase_signed(ps.store(), &signed)?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
-            let _ = crate::ctl::try_access_sync().await;
+            crate::membership_confirm::after_change().await;
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
@@ -3076,7 +3076,7 @@ pub(crate) async fn owner_cmd(
                     }
                 })?;
             }
-            let _ = crate::ctl::try_access_sync().await;
+            crate::membership_confirm::after_change().await;
             // The credential is recorded and its bookkeeping done; now report a
             // key file that could not be written.
             key_file?;
@@ -3185,7 +3185,7 @@ pub(crate) async fn owner_cmd(
             )?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
-            let _ = crate::ctl::try_access_sync().await;
+            crate::membership_confirm::after_change().await;
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,

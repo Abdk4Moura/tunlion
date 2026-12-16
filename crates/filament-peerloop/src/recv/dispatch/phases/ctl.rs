@@ -230,8 +230,10 @@ impl RecvLoop<'_> {
                                 .filter(|(_, k)| !newly_cut_devices.contains(k))
                                 .cloned()
                                 .collect();
+                            // Asking each peer for its own fingerprint: the
+                            // reply to this request waits for them.
                             let gossip_messages =
-                                crate::access_store::build_gossip_fingerprints(
+                                crate::access_store::build_gossip_fingerprints_asking(
                                     ps,
                                     self_key,
                                     &live,

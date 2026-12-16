@@ -59,6 +59,7 @@ impl RecvLoop<'_> {
                 ref mut revoked_secrets,
                 ref mut forgotten_channels,
                 ref mut revocation_waiters,
+                ref mut access_sync_waiters,
                 ref revocation_reads,
                 ..
             },
@@ -1011,7 +1012,16 @@ impl RecvLoop<'_> {
                     newly_cut_devices,
                     tamper_alert,
                     propagate_to,
+                    covers,
                 } => {
+                    // A waiting `access-sync` hears its member's fingerprint:
+                    // equal to ours means the member holds the change.
+                    if covers.converged {
+                        for w in access_sync_waiters.iter_mut() {
+                            w.note_covered(&pid);
+                        }
+                        answer_finished_access_syncs(access_sync_waiters, conn);
+                    }
                     let mut sends: Vec<(String, Value)> =
                         outgoing.into_iter().map(|m| (pid.clone(), m)).collect();
                     sends.extend(propagate_to);
@@ -1185,8 +1195,19 @@ impl RecvLoop<'_> {
                     if let Some(m) = l3.as_ref() {
                         m.refresh_access().await;
                     }
+                    // The links told, by their device keys: the reply waits
+                    // for each of them to answer or to go.
+                    let told: std::collections::BTreeMap<String, [u8; 32]> = gossip_messages
+                        .iter()
+                        .filter_map(|(pid, _)| {
+                            let key = conn.links.get(pid).and_then(crate::access_gate::peer_device_key)?;
+                            Some((pid.clone(), key))
+                        })
+                        .collect();
                     spawn_send_controls(conn, gossip_messages);
-                    req.reply(&json!({ "ok": true, "closed": closed })).await;
+                    let waiter = AccessSyncWaiter { req, pending: told, confirmed: Vec::new(), lost: Vec::new(), closed };
+                    access_sync_waiters.push(waiter);
+                    answer_finished_access_syncs(access_sync_waiters, conn);
                 }
                 StoreDone::AuthKeyHandled {
                     pid,

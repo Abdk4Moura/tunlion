@@ -125,6 +125,48 @@ pub(super) struct FleetLinks {
 }
 
 /// Forgets and revokes: what the last sweep saw, who waits for the next,
+/// A membership change being CONFIRMED (CLI `access-sync`): the request is
+/// answered when every link the daemon told has sent back a fingerprint equal
+/// to its own (the member applied the change), or the link is gone. No timer:
+/// the two events are the only ways it ends.
+pub(super) struct AccessSyncWaiter {
+    pub(super) req: Req,
+    /// The links told and not yet heard from: pid -> the device's key.
+    pub(super) pending: std::collections::BTreeMap<String, [u8; 32]>,
+    pub(super) confirmed: Vec<[u8; 32]>,
+    pub(super) lost: Vec<[u8; 32]>,
+    /// Links the sync closed (members it cut).
+    pub(super) closed: usize,
+}
+
+impl AccessSyncWaiter {
+    /// `pid` sent a fingerprint that equals ours: its member holds the change.
+    pub(super) fn note_covered(&mut self, pid: &str) {
+        if let Some(key) = self.pending.remove(pid) {
+            self.confirmed.push(key);
+        }
+    }
+
+    /// Links that died before they answered count as not told.
+    pub(super) fn note_gone(&mut self, is_live: impl Fn(&str) -> bool) {
+        let gone: Vec<String> = self.pending.keys().filter(|p| !is_live(p)).cloned().collect();
+        for pid in gone {
+            if let Some(key) = self.pending.remove(&pid) {
+                self.lost.push(key);
+            }
+        }
+    }
+
+    pub(super) fn done(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(super) fn reply_json(&self) -> Value {
+        let hexes = |keys: &[[u8; 32]]| keys.iter().map(hex::encode).collect::<Vec<_>>();
+        json!({ "ok": true, "closed": self.closed, "confirmed": hexes(&self.confirmed), "lost": hexes(&self.lost) })
+    }
+}
+
 /// and the channels, secrets and peers it ended.
 pub(super) struct Revocation {
     pub(super) revocation_snap: Option<(String, String)>,
@@ -134,6 +176,7 @@ pub(super) struct Revocation {
     pub(super) forgotten_channels: HashSet<String>,
     pub(super) unrecognized_pids: HashSet<String>,
     pub(super) revocation_waiters: Vec<Req>,
+    pub(super) access_sync_waiters: Vec<AccessSyncWaiter>,
     pub(super) revocation_reads: Arc<dyn crate::recv::ports::RevocationReads>,
 }
 
@@ -412,5 +455,55 @@ impl RecvLoop<'_> {
         self.state_ping();
         self.owner_ask_push().await;
         Ok(())
+    }
+}
+
+/// Answer the `access-sync` requests that have nothing left to wait for: every
+/// link told has answered or is gone.
+pub(super) fn answer_finished_access_syncs(
+    waiters: &mut Vec<AccessSyncWaiter>,
+    conn: &crate::conn::Conn,
+) {
+    for w in waiters.iter_mut() {
+        w.note_gone(|pid| conn.links.contains_key(pid));
+    }
+    let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(waiters).into_iter().partition(AccessSyncWaiter::done);
+    *waiters = waiting;
+    for w in done {
+        let body = w.reply_json();
+        tokio::spawn(async move { w.req.reply(&body).await });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod access_sync_waiter_tests {
+    use super::*;
+
+    /// A membership change is confirmed by the members' answers or ended by
+    /// their links' death, nothing else: a link that dies before answering is
+    /// reported lost (not told), one that answered is confirmed, and the
+    /// request is not finished while a live link has not answered.
+    #[tokio::test]
+    async fn a_link_that_dies_before_it_answers_is_not_told() {
+        let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let pending = [("pa".to_string(), a), ("pb".to_string(), b), ("pc".to_string(), c)].into_iter().collect();
+        let mut w = AccessSyncWaiter {
+            req: Req { kind: crate::control::ReqKind::AccessSync, sock },
+            pending,
+            confirmed: Vec::new(),
+            lost: Vec::new(),
+            closed: 0,
+        };
+        w.note_covered("pa");
+        w.note_gone(|p| p != "pb"); // pb's link is gone; pc's is live and silent
+        assert!(!w.done(), "a live link that has not answered is still waited on");
+        assert_eq!(w.confirmed, vec![a]);
+        assert_eq!(w.lost, vec![b]);
+        w.note_covered("pc");
+        assert!(w.done());
+        let body = w.reply_json();
+        assert_eq!(body["confirmed"], serde_json::json!([hex::encode(a), hex::encode(c)]));
+        assert_eq!(body["lost"], serde_json::json!([hex::encode(b)]));
     }
 }

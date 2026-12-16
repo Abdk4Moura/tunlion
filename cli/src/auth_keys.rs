@@ -337,7 +337,7 @@ pub(crate) async fn key_create_cmd(
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
     // A running daemon starts listening for joiners of this key now.
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     let key_id = filament_peerloop::access_store::key_id_str(&token.key_id);
     let tlk = Zeroizing::new(token.encode());
     if json_output {
@@ -435,7 +435,7 @@ pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_out
     let (signed, counter) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: true, touchid: true }, &verifier)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     if json_output {
         ui::json_out(&json!({
             "ok": true,

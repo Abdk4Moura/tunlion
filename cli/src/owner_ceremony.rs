@@ -216,7 +216,7 @@ pub(crate) async fn confirm_queue(
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     op::persist_counter_update(config_dir, counter)?;
     op::save_pending_entries(config_dir, &[])?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     Ok(signed)
 }
 

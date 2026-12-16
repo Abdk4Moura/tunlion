@@ -366,6 +366,11 @@ pub(crate) fn union_member_keys(enrolled: &[[u8; 32]], key_members: &[[u8; 32]])
     all
 }
 
+/// Is `key` a device the owner made (an enrolled device or a join-key member)?
+pub(crate) fn is_mesh_member_key(key: &[u8; 32]) -> bool {
+    member_keys_here().contains(key)
+}
+
 fn member_keys_here() -> Vec<[u8; 32]> {
     let keys: Vec<[u8; 32]> = key_members_here().iter().map(|m| m.device).collect();
     union_member_keys(&enrolled_members_here(), &keys)

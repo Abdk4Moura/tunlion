@@ -172,13 +172,10 @@ JOINEDO=$(timeout 90 "$CORE_BIN" --config-dir "$DO" --key-file "$WORK/key10" --n
 PUB_O=$(JOINEDO="$JOINEDO" "$PYV" -c 'import json,os; print(json.loads(os.environ["JOINEDO"])["device_pub"])' 2>/dev/null)
 env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" up --dir "$WORK/Odrop" >"$WORK/upo.log" 2>&1 &
 FIX_PIDS+=($!)
-DEVS10=""; LIST10=""
-for _ in $(seq 1 90); do
-  DEVS10=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
-  LIST10=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)
-  own_row "$DEVS10" "$PUB_O" && named_row "$DEVS10" "$PUB_O" owned1 && break
-  sleep 1
-done
+# The link event: DA holds a direct link to the owned device, then reads once.
+env TUNLION_CONFIG_DIR="$DA" "$BIN" reach "$(printf '%s' "$PUB_O" | cut -c1-20)" --until-direct --timeout 60 >/dev/null 2>&1
+DEVS10=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
+LIST10=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)
 REQ10=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
 if [ -n "$PUB_O" ] && own_row "$DEVS10" "$PUB_O" && named_row "$DEVS10" "$PUB_O" owned1 \
    && grep -qE '^ +owned1 ' <<<"$LIST10" && no_key_rows "$LIST10" && ! grep -qiE 'wants to be one of|asking to be one of' <<<"$REQ10"; then

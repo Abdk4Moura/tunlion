@@ -299,10 +299,12 @@
       "second_sources": []
     },
     "link_sync": {
-      "says": "When may a link be told to sync (fingerprint hello)? When it is Up and its peer's device key is known, whichever came last, once per link instance (pid and transport); the periodic gossip is only the backstop.",
+      "says": "When may a link be told to sync (fingerprint hello)? When it is Up and its peer's device key is known, whichever came last, once per link instance (pid and transport); the periodic gossip is only the backstop. A membership change is CONFIRMED by the same exchange: the daemon sends its fingerprint asking for the member's own back (want_fp); the member's post-apply fingerprint equal to ours means it holds the change; a dead link counts as not told.",
       "model_gap": "The model has no per-link sync: an owner action reaches every member (names/membership settle within the bound). The sim test checks a restarted device gets an object within 6 s, not on the 10 s gossip tick.",
       "code": [
-        "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs::links_due_hello"
+        "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs::links_due_hello",
+        "crates/filament-peerloop/src/access_store.rs::make_fingerprint_asking_msg",
+        "crates/filament-peerloop/src/recv/dispatch/recv_loop.rs::answer_finished_access_syncs"
       ],
       "guard": "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs::a_replacement_link_is_a_new_instance_and_a_gone_link_is_forgotten",
       "second_sources": [
@@ -315,6 +317,11 @@
           ],
           "why": "a gossip hello is queued only by link_sync (the definition lives in control_links.rs)"
         }
+      ],
+      "guard_also": [
+        "crates/filament-peerloop/src/access_store.rs::a_member_confirms_a_pushed_membership_object_new_or_already_held",
+        "crates/filament-peerloop/src/access_store.rs::an_asking_fingerprint_is_answered_even_when_the_stores_match",
+        "crates/filament-peerloop/src/recv/dispatch/recv_loop.rs::a_link_that_dies_before_it_answers_is_not_told"
       ]
     },
     "cut_notice": {

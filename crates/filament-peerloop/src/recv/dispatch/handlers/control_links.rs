@@ -454,6 +454,7 @@ impl RecvLoop<'_> {
                     ));
                 }
                 let inserted = step.inserted.len();
+                let covers = step.peer_covers;
                 let outgoing = step.outgoing.into_iter().map(|m| m.to_json()).collect();
                 let newly_cut_devices = if inserted > 0 {
                     let cuts = crate::access_store::all_cut_devices(
@@ -513,6 +514,7 @@ impl RecvLoop<'_> {
                     newly_cut_devices,
                     tamper_alert,
                     propagate_to,
+                    covers,
                 })
             });
             match res {

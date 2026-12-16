@@ -975,6 +975,7 @@ impl RecvLoop<'_> {
                 ref mut revocation_sweep_now,
                 ref mut expired_unrouted,
                 ref mut revocation_waiters,
+                ref mut access_sync_waiters,
                 ref revocation_reads,
                 ..
             },
@@ -992,6 +993,8 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
+        // A link that went before it answered a waiting `access-sync` ends that wait.
+        answer_finished_access_syncs(access_sync_waiters, conn);
         // C12 live-pairing: pick up devices paired AFTER we started (a separate
         // `tunlion pair` writes them into the shared store atomically). Re-read
         // every ~2s, subscribe to any channel we don't already watch, and feed

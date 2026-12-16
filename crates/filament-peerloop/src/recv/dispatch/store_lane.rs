@@ -114,6 +114,8 @@ pub(super) enum StoreDone {
         newly_cut_devices: Vec<[u8; 32]>,
         tamper_alert: Option<(String, String, u64)>,
         propagate_to: Vec<(String, Value)>,
+        /// What the peer's message proved it holds (a waiting `access-sync`).
+        covers: crate::access_store::PeerCovers,
     },
     /// Outbound gossip fingerprint messages prepared off the loop.
     GossipOutbound {

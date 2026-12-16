@@ -938,13 +938,10 @@ env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" remove boxa --yes >"$WORK
 access_confirm "$DB" >>"$WORK/removeR.log" 2>&1
 rcRF=$?
 t0=$(date +%s)
-rcR=1; OUTR=""
-for _ in $(seq 1 20); do
-  OUTR=$(timeout 40 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_BIN" SHOULD-NOT-RUN 2>"$WORK/R.err" </dev/null)
-  rcR=$?
-  [ "$rcR" != "0" ] && break
-  sleep 1
-done
+# The removal has returned: every member boxb held a link to has confirmed it
+# (or is named 'not told yet'), so the very next exec is refused.
+OUTR=$(timeout 40 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_BIN" SHOULD-NOT-RUN 2>"$WORK/R.err" </dev/null)
+rcR=$?
 elR=$(( $(date +%s) - t0 ))
 echo "## (before remove) rc=$rcR0 out='$OUTR0'; (remove+confirm) rc=$rcRF; (after) rc=$rcR in ${elR}s out='$OUTR'"
 if [ "$rcR0" = "0" ] && [ "$OUTR0" = "BEFORE-REMOVE" ] && [ "$rcRF" = "0" ] \

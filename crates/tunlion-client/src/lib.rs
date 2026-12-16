@@ -656,10 +656,9 @@ mod imp {
             line.push(b'\n');
             s.write_all(&line).await.ok()?;
             s.flush().await.ok()?;
-            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), read_line(&mut s, 1024))
-                .await
-                .ok()?
-                .ok()?;
+            // The daemon answers when every link it told has confirmed or is
+            // gone (a membership change), so there is no number to wait for.
+            let reply = read_line(&mut s, 64 * 1024).await.ok()?;
             serde_json::from_str(&reply).ok()
         }
 
