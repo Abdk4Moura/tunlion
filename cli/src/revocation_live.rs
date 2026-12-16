@@ -260,7 +260,8 @@ pub(crate) fn forget_line(
 /// and nothing success-shaped was printed first.
 fn unconfirmed(verb: &str, name: &str) -> String {
     format!(
-        "{verb} {name}, but the running service didn't confirm \u{b7} restart it: tunlion down -y && tunlion up --detach"
+        "{verb} {name}, but the running service didn't confirm \u{b7} restart it: {}",
+        crate::update_cmd::restart_line(None)
     )
 }
 
@@ -371,6 +372,8 @@ mod tests {
     #[test]
     fn a_forget_line_keeps_only_facts_it_can_stand_behind() {
         use crate::fleet_support::ForgetVerdict;
+        // The unconfirmed line names the restart for the daemon running now.
+        let _cfg = crate::tests::scratch_config_dir("forget-line");
 
         let outcome = |verdict| ForgetOutcome { name: "beta".to_string(), verdict };
         let revoked = outcome(ForgetVerdict::RevokeThenRemove { days_left: 21 });
@@ -408,7 +411,7 @@ mod tests {
         let unconfirmed =
             forget_line(&revoked, &DaemonAnswer::Unconfirmed).unwrap_err();
         assert!(unconfirmed.starts_with("Forgot beta, but the running service didn't confirm"), "{unconfirmed}");
-        assert!(unconfirmed.contains("tunlion down -y && tunlion up --detach"), "{unconfirmed}");
+        assert!(unconfirmed.contains(&crate::update_cmd::restart_line(None)), "{unconfirmed}");
         assert_eq!(
             crate::exit_codes::classify(&unconfirmed_exit(unconfirmed)).code(),
             1,

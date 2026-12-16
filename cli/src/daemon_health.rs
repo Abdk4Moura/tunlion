@@ -61,7 +61,7 @@ pub(crate) async fn health() -> (Option<Value>, Option<Value>) {
 pub(crate) fn read_lane_reason(lane: &Value) -> Option<String> {
     match lane["state"].as_str()? {
         "stuck" => Some(format!(
-            "a {} store read has not come back for {}s, so {} held peer events, warm-link requests and device changes wait behind it; `tunlion down` then `tunlion up` restarts it",
+            "a {} store read has not come back for {}s, so {} held peer events, warm-link requests and device changes wait behind it; restart the daemon (`tunlion status` names how)",
             lane["job"].as_str().unwrap_or("daemon"),
             lane["for_secs"].as_u64().unwrap_or(0),
             lane["held"].as_u64().unwrap_or(0),
@@ -384,7 +384,7 @@ impl Daemon {
             Daemon::Suspended(p) => (
                 Tone::Err,
                 "SUSPENDED",
-                format!("pid {p} is stopped (SIGSTOP) and serves nothing; `tunlion down` then `tunlion up` restarts it"),
+                format!("pid {p} is stopped (SIGSTOP) and serves nothing; resume it with `kill -CONT {p}` or restart the daemon (`tunlion status` names how)"),
             ),
             Daemon::NotResponding(p) => (
                 Tone::Err,

@@ -792,28 +792,13 @@ pub(crate) fn already_up_verdict(launch: &LaunchAsk, running: Option<&serde_json
     }
 }
 
-/// `tunlion down --yes && tunlion up <flags>`, quoting any flag value that
-/// needs it. The `up` half is pinned by a parse test.
+/// The command that restarts the running daemon with `up_flags`: its
+/// supervisor's (`update_cmd::restart_line`, the one restart advice), or down
+/// then up with the flags, `--detach` being the restart's own. The `up` half
+/// is pinned by a parse test.
 pub(crate) fn restart_command(up_flags: &[String]) -> String {
-    let words: Vec<String> = up_flags
-        .iter()
-        .map(|f| {
-            if f.chars().any(|c| c.is_whitespace()) {
-                format!("'{f}'")
-            } else {
-                f.clone()
-            }
-        })
-        .collect();
-    // Built word by word rather than as `up {}`: the whole command is pinned
-    // by `the_restart_command_parses`, and a `{}` placeholder here reads to the
-    // printed-hint scanner as a positional `up` does not take.
-    let mut cmd = String::from("tunlion down --yes && tunlion up");
-    for w in &words {
-        cmd.push(' ');
-        cmd.push_str(w);
-    }
-    cmd
+    let flags: Vec<String> = up_flags.iter().filter(|f| f.as_str() != "--detach").cloned().collect();
+    crate::update_cmd::restart_line(Some(&flags))
 }
 
 #[cfg(test)]
@@ -935,6 +920,8 @@ mod already_up_tests {
     /// Both halves of the suggested restart are commands the CLI accepts.
     #[test]
     fn the_restart_command_parses() {
+        // The command names the restart for the daemon running now.
+        let _cfg = crate::tests::scratch_config_dir("restart-parses");
         use clap::Parser;
         let flags: Vec<String> = ["--detach", "--shell-program", "bash", "--no-relay"]
             .iter()

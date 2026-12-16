@@ -325,7 +325,7 @@ impl OldDaemon {
     }
 }
 
-fn supervisor_of(pid: u32) -> Supervisor {
+pub(crate) fn supervisor_of(pid: u32) -> Supervisor {
     match crate::service_manager_for_pid(pid) {
         Some(crate::ServiceManager::SystemdSystem) => return Supervisor::SystemdSystem,
         Some(crate::ServiceManager::SystemdUser) => return Supervisor::SystemdUser,
@@ -371,40 +371,74 @@ pub(crate) fn restart_advice(old: Option<&OldDaemon>, answered: bool, new_ver: &
     Some(out)
 }
 
+/// The command that restarts a daemon its supervisor owns, or None when no
+/// manager owns it (down, then up, is the restart).
+fn manager_command(supervisor: &Supervisor) -> Option<String> {
+    match supervisor {
+        Supervisor::SystemdSystem => Some("sudo systemctl restart tunlion".into()),
+        Supervisor::SystemdUser => Some("systemctl --user restart tunlion".into()),
+        Supervisor::Launchd(target) => {
+            let sudo = if target.starts_with("system/") { "sudo " } else { "" };
+            Some(format!("{sudo}launchctl kickstart -k {target}"))
+        }
+        Supervisor::None => None,
+    }
+}
+
+/// `tunlion up --detach` with the flags the daemon was started with, quoting a
+/// value that needs it. Built word by word: a `{}` after "up" reads to the
+/// printed-hint scanner as a positional `up` does not take.
+fn up_command(flags: Option<&[String]>) -> String {
+    let mut up = String::from("tunlion up --detach");
+    for f in flags.into_iter().flatten() {
+        up.push(' ');
+        if f.chars().any(char::is_whitespace) {
+            up.push_str(&format!("'{f}'"));
+        } else {
+            up.push_str(f);
+        }
+    }
+    up
+}
+
 /// The indented command lines that restart the daemon `old` describes (the
 /// shape [`restart_advice`] prints), each line starting with a newline.
 fn restart_commands(old: Option<&OldDaemon>) -> String {
-    let mut out = String::new();
     let supervisor = old.map(|d| d.supervisor.clone()).unwrap_or(Supervisor::None);
-    match supervisor {
-        Supervisor::SystemdSystem => out.push_str("\n    sudo systemctl restart tunlion"),
-        Supervisor::SystemdUser => out.push_str("\n    systemctl --user restart tunlion"),
-        Supervisor::Launchd(target) => {
-            let sudo = if target.starts_with("system/") { "sudo " } else { "" };
-            out.push_str(&format!("\n    {sudo}launchctl kickstart -k {target}"));
-        }
-        Supervisor::None => {
-            out.push_str("\n    tunlion down --yes");
-            // Built word by word: a `{}` after "up" reads to the printed-hint
-            // scanner as a positional `up` does not take.
-            let mut up = String::from("tunlion up --detach");
-            let flags = old.and_then(|d| d.up_flags.clone());
-            for f in flags.iter().flatten() {
-                up.push(' ');
-                if f.chars().any(char::is_whitespace) {
-                    up.push_str(&format!("'{f}'"));
-                } else {
-                    up.push_str(f);
-                }
-            }
-            out.push_str("\n    ");
-            out.push_str(&up);
-            if flags.is_none() {
-                out.push_str("\n  (add the `up` flags it was started with, such as --userspace)");
-            }
-        }
+    if let Some(cmd) = manager_command(&supervisor) {
+        return format!("\n    {cmd}");
+    }
+    let flags = old.and_then(|d| d.up_flags.as_deref());
+    let mut out = format!("\n    tunlion down --yes\n    {}", up_command(flags));
+    if flags.is_none() {
+        out.push_str("\n  (add the `up` flags it was started with, such as --userspace)");
     }
     out
+}
+
+/// How to restart the daemon, as one line a message can end with. THE
+/// restart advice: a supervised daemon gets its manager's command (down then up
+/// would start a second, unsupervised daemon beside the unit); any other gets
+/// down then up with `flags`, the flags the restarted daemon should run with
+/// (None keeps the ones it has: unknown here, so the advice says to add them).
+pub(crate) fn restart_line_for(supervisor: &Supervisor, flags: Option<&[String]>) -> String {
+    match manager_command(supervisor) {
+        Some(cmd) => match flags {
+            // The unit keeps the flags it was installed with.
+            Some(f) if !f.is_empty() => {
+                format!("{cmd} (the service keeps its own flags; to change them, install it again with them)")
+            }
+            _ => cmd,
+        },
+        None => format!("tunlion down --yes && {}", up_command(flags)),
+    }
+}
+
+/// [`restart_line_for`] for the daemon running now (none running: the plain
+/// down then up, which is then just up). `flags` as there.
+pub(crate) fn restart_line(flags: Option<&[String]>) -> String {
+    let supervisor = daemon_alive().map(supervisor_of).unwrap_or(Supervisor::None);
+    restart_line_for(&supervisor, flags)
 }
 
 /// One line on how this copy was installed: `installed by apt, channel
@@ -679,5 +713,20 @@ mod tests {
         let print = "gui/501/autumated.tunlion = {\n\tactive count = 1\n\tpath = /Users/me/Library/LaunchAgents/autumated.tunlion.plist\n\tstate = running\n\tpid = 812\n\tlast exit code = 0\n}\n";
         assert_eq!(platform::launchd_pid(print), Some(812));
         assert_eq!(platform::launchd_pid("gui/501/autumated.tunlion = {\n\tstate = waiting\n}\n"), None);
+    }
+
+    /// Under a supervisor, no restart message may tell the person to run
+    /// `down` then `up`: that starts a second daemon beside the unit.
+    #[test]
+    fn a_supervised_daemon_is_never_told_to_down_then_up() {
+        let flags = vec!["--shell".to_string()];
+        for sup in [Supervisor::SystemdSystem, Supervisor::SystemdUser, Supervisor::Launchd("gui/501/x".into())] {
+            for f in [None, Some(flags.as_slice())] {
+                let line = restart_line_for(&sup, f);
+                assert!(!line.contains("up --detach") && !line.contains("tunlion down"), "{sup:?}: {line}");
+            }
+        }
+        let plain = restart_line_for(&Supervisor::None, Some(&flags));
+        assert_eq!(plain, "tunlion down --yes && tunlion up --detach --shell");
     }
 }

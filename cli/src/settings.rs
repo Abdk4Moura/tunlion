@@ -1103,8 +1103,9 @@ async fn announce_to_daemon(key: &str, value: &str, color: bool) {
         None => (
             ui::Tone::Warn,
             format!(
-                "NOT applied: the running daemon did not answer on its control socket ({}); restart it to apply: tunlion down && tunlion up",
-                crate::ctl::control_sock_path().display()
+                "NOT applied: the running daemon did not answer on its control socket ({}); restart it to apply: {}",
+                crate::ctl::control_sock_path().display(),
+                crate::update_cmd::restart_line(None)
             ),
         ),
     };

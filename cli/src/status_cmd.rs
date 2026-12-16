@@ -453,8 +453,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 format!("its control socket ({}) does not exist", sock.display())
             };
             ui::say(&format!(
-                "  {} running but not responding (pid {pid}): {at}. It may be stopped (SIGSTOP) or wedged; `tunlion down` then `tunlion up` restarts it",
+                "  {} running but not responding (pid {pid}): {at}. It may be stopped (SIGSTOP) or wedged; restart it: {}",
                 ui::paint(ui::Tone::Err, ui::glyph_err()),
+                crate::update_cmd::restart_line(None),
             ))
         }
         Some(pid) if degraded.is_some() => {
