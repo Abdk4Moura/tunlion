@@ -158,9 +158,14 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
+        // The acceptor's refusal, whole: the client shows it, it is not a miss.
         let reply = json!({
             "ok": false,
+            "denied": true,
             "err": v["reason"].as_str().unwrap_or("shell bootstrap denied"),
+            "reason": v["reason"],
+            "code": v["code"],
+            "as": v["as"],
         });
         ports
             .daemon

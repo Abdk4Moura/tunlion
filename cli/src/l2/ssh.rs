@@ -153,41 +153,7 @@ async fn shell_bootstrap(
                         sshd,
                     });
                 }
-                Some("shell-bootstrap-deny") => {
-                    let why = v["reason"]
-                        .as_str()
-                        .unwrap_or("shell capability not granted");
-                    // A peer of this build says exactly why (`code`) and what it
-                    // calls us (`as`); one remedy per cause, never two.
-                    let (code, as_name) = crate::refusal::from_frame(&v, "reason");
-                    if code.is_some() {
-                        break Err(anyhow!(
-                            "{}",
-                            crate::refusal::explain("a shell", peer, why, code, as_name.as_deref())
-                        ));
-                    }
-                    // Same trap as the non-ssh path: a grant cannot widen an
-                    // enrolment ceiling, so do not prescribe one when the
-                    // ceiling is the reason.
-                    // One reason, one remedy. A reason that already carries its
-                    // own fix gets no second one bolted on.
-                    let fix = if why == crate::capability::CEILING_REASON {
-                        format!(
-                            " shell is outside this device's invitation ceiling, and a grant cannot widen one. {}",
-                            crate::identity_state::reenrol_steps(
-                                &crate::display_name(),
-                                &peer,
-                                "shell",
-                                &[]
-                            )
-                        )
-                    } else if why == crate::capability::SHELL_OFF_REASON {
-                        String::new()
-                    } else {
-                        format!(" For a shell on '{peer}': {}", crate::refusal::shell_remedy_command(peer))
-                    };
-                    break Err(anyhow!("shell refused by '{peer}': {why}.{fix}"));
-                }
+                Some("shell-bootstrap-deny") => break Err(bootstrap_denied(peer, &v)),
                 _ => continue,
             },
             Ok(Some(_)) => continue, // other events on this link, ignore
@@ -202,9 +168,65 @@ async fn shell_bootstrap(
     verdict
 }
 
+/// The error for an acceptor's `shell-bootstrap-deny` frame (`reason`, and on a
+/// peer of this build `code` and `as`): one sentence, one remedy. The cold
+/// path and the answer this device's daemon relays read the same.
+fn bootstrap_denied(peer: &str, v: &serde_json::Value) -> anyhow::Error {
+    let why = v["reason"]
+        .as_str()
+        .unwrap_or("shell capability not granted");
+    // A peer of this build says exactly why (`code`) and what it
+    // calls us (`as`); one remedy per cause, never two.
+    let (code, as_name) = crate::refusal::from_frame(v, "reason");
+    if code.is_some() {
+        return anyhow!(
+            "{}",
+            crate::refusal::explain("a shell", peer, why, code, as_name.as_deref())
+        );
+    }
+    // Same trap as the non-ssh path: a grant cannot widen an enrolment
+    // ceiling, so do not prescribe one when the ceiling is the reason. A
+    // reason that already carries its own fix gets no second one bolted on.
+    let fix = if why == crate::capability::CEILING_REASON {
+        format!(
+            " shell is outside this device's invitation ceiling, and a grant cannot widen one. {}",
+            crate::identity_state::reenrol_steps(&crate::display_name(), peer, "shell", &[])
+        )
+    } else if why == crate::capability::SHELL_OFF_REASON {
+        String::new()
+    } else {
+        format!(" For a shell on '{peer}': {}", crate::refusal::shell_remedy_command(peer))
+    };
+    anyhow!("shell refused by '{peer}': {why}.{fix}")
+}
+
+/// What this device's daemon answered to a relayed `shell-bootstrap`: the host
+/// keys (granted), the acceptor's refusal (an error to show, never a miss), or
+/// nothing (a miss: no warm link, no answer, an older peer).
+fn warm_bootstrap_answer(peer: &str, v: &serde_json::Value) -> Option<Result<BootstrapInfo>> {
+    if v["denied"].as_bool() == Some(true) {
+        return Some(Err(bootstrap_denied(peer, v)));
+    }
+    if v["ok"].as_bool() != Some(true) {
+        return None;
+    }
+    let hostkeys: Vec<String> = v["hostkeys"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if hostkeys.is_empty() {
+        return None;
+    }
+    Some(Ok(BootstrapInfo {
+        hostkeys,
+        user: v["user"].as_str().map(String::from),
+        sshd: v["sshd"].as_bool(),
+    }))
+}
+
 /// Bootstrap `peer`, WARM-first: ask the local `up` daemon to run the
 /// `shell-bootstrap` over its already-established link (instant, no cold
-/// establish), and fall back to a fresh `shell_bootstrap` on a miss/deny/timeout,
+/// establish), and fall back to a fresh `shell_bootstrap` on a miss/timeout (a refusal is the answer),
 /// under `--relay`, or off-unix. This is what closes the last gap that left
 /// `tunlion shell --ssh` slow while `pty` was already warm: the bootstrap was the only
 /// remaining cold establish in the ssh path.
@@ -216,25 +238,16 @@ async fn bootstrap_key(
 ) -> Result<BootstrapInfo> {
     #[cfg(unix)]
     if !relay {
-        if let Some(v) = crate::ctl::try_bootstrap(peer, ssh_port).await {
-            let hostkeys: Vec<String> = v["hostkeys"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|k| k.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !hostkeys.is_empty() {
+        if let Some(answer) = crate::ctl::try_bootstrap(peer, ssh_port)
+            .await
+            .and_then(|v| warm_bootstrap_answer(peer, &v))
+        {
+            if answer.is_ok() {
                 crate::ui::trace(&format!(
                     "tunlion: reusing warm link to '{peer}' for ssh bootstrap (no establish)"
                 ));
-                return Ok(BootstrapInfo {
-                    hostkeys,
-                    user: v["user"].as_str().map(String::from),
-                    sshd: v["sshd"].as_bool(),
-                });
             }
+            return answer;
         }
     }
     shell_bootstrap(server, peer, relay, ssh_port).await
@@ -870,3 +883,31 @@ mod ssh_host_alias_tests {
     }
 }
 
+#[cfg(test)]
+mod warm_bootstrap_answer_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The acceptor's refusal, relayed by this device's daemon, is the answer:
+    /// it reads exactly as it does on the cold path and never falls back to a
+    /// second attempt (a member has no cold dial, so the fallback only said
+    /// "the daemon holds no link" over the real reason).
+    #[test]
+    fn a_refusal_the_daemon_relays_is_the_error_not_a_miss() {
+        let _cfg = crate::tests::scratch_config_dir("warm-bootstrap-answer");
+        let frame = json!({
+            "reason": "shell not granted to 'abc' here",
+            "code": "no_grant",
+            "as": "boxc"
+        });
+        let relayed = json!({ "ok": false, "denied": true, "reason": frame["reason"], "code": frame["code"], "as": frame["as"] });
+        let got = warm_bootstrap_answer("boxb", &relayed).expect("a refusal is an answer");
+        let cold = bootstrap_denied("boxb", &frame);
+        assert_eq!(got.err().map(|e| e.to_string()), Some(cold.to_string()));
+        // A miss (no warm link) is still no answer.
+        assert!(warm_bootstrap_answer("boxb", &json!({ "ok": false, "err": "no warm link to that peer" })).is_none());
+        // A grant is the host keys.
+        let ack = json!({ "ok": true, "hostkeys": ["ssh-ed25519 AAAA"], "user": "u", "sshd": true });
+        assert!(warm_bootstrap_answer("boxb", &ack).is_some_and(|r| r.is_ok()));
+    }
+}

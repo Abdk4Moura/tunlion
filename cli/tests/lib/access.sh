@@ -24,7 +24,7 @@ access_key() {
 
 # $1 dir, $2 name. An identity, once.
 access_identity() {
-  [ -f "$1/overlay.ed25519" ] && [ -f "$1/identity/device-cert.json" ] && return 0
+  [ -f "$1/overlay.ed25519" ] && [ -d "$1/access" ] && return 0
   mkdir -p "$1"
   env TUNLION_CONFIG_DIR="$1" "$BIN" setup --posture files --primary-device --name "$2" --phrase-out "$(access_phrase "$1")" --yes >/dev/null 2>&1 \
     || { echo "access fixture: init $2 failed"; return 1; }
@@ -144,4 +144,19 @@ ACCESS_PENDING=0
 access_pending_arm() {
   echo "PENDING: $1 (waits on batch-item revoke: Revoke/Unfreeze naming a batch item hash)"
   ACCESS_PENDING=$((ACCESS_PENDING + 1))
+}
+
+# $1 dir, $2 peer dir. Wait until $1's daemon holds a live link to the device
+# at $2 (its `devices` row for that key says online), up to 45 s.
+access_link_up() {
+  local d=$1 peer=$2 key _
+  key=$(access_key "$peer")
+  for _ in $(seq 1 90); do
+    env TUNLION_CONFIG_DIR="$d" "$BIN" devices --json 2>/dev/null | python3 -c "
+import json,sys
+rows=json.load(sys.stdin).get('data',{}).get('devices',[])
+sys.exit(0 if any(r.get('key')==sys.argv[1] and r.get('online') for r in rows) else 1)" "$key" && return 0
+    sleep 0.5
+  done
+  return 1
 }

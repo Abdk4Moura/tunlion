@@ -397,7 +397,8 @@ mod imp {
                 .ok()?
                 .ok()?;
             let v: Value = serde_json::from_str(&reply).ok()?;
-            (v["ok"].as_bool() == Some(true)).then_some(v)
+            // A grant, or the acceptor's refusal relayed whole: both are answers.
+            (v["ok"].as_bool() == Some(true) || v["denied"].as_bool() == Some(true)).then_some(v)
         }
 
         /// Ask a local daemon what its warm link to `peer` looks like (for
