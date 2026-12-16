@@ -457,6 +457,27 @@ fn agreement_veto_inner(
     }
 }
 
+/// May this peer's next mount request run: the request-time form of a session
+/// recheck. The record half (revoked, expired, forgotten, lapsed) and the
+/// engine half (a freeze, this device's `never`, lockdown) compose through
+/// [`crate::liveness::session_end`], the same answer the serving loops take.
+/// A delegated principal never gets a folder.
+pub(crate) fn request_admission(
+    host: &dyn HostServices,
+    access: &crate::access_store::SharedAccessStore,
+    peer: &[u8; 32],
+    verb: Option<tunlion_access::Verb>,
+) -> Result<(), AccessError> {
+    if host.delegated_access_for(peer).is_some() {
+        return Err(AccessError::Unsupported);
+    }
+    let withdrawn = agreement_veto(host, access, peer, verb).map(|_| AccessError::Ended.to_string());
+    match crate::liveness::session_end(host, Some(peer), withdrawn) {
+        Some(_) => Err(AccessError::Ended),
+        None => Ok(()),
+    }
+}
+
 /// Resolves when [`agreement_veto`] refuses, re-asked on the host's revoke
 /// recheck cadence. Never resolves while the engine has nothing against it.
 async fn vetoed_later(
@@ -1040,15 +1061,14 @@ impl AgreementEngine {
             let (rx,generation)=mux.register_access_stream(sid).await.ok_or(AccessError::Capacity)?;
             let mut cleanup=StreamCleanup { mux:mux.clone(),sid,generation,armed:true };
             let weak=Arc::downgrade(&self.state); let agreement_id=id.to_string();
-            let gate_host=host.clone(); let gate_cancel=cancel.clone();
+            let gate_host=host.clone(); let gate_cancel=cancel.clone(); let gate_access=self.access.clone();
             let selected=ResourceAccess::Folder(folder.clone());
             let gate: crate::mount_proto::MountRequestAdmission=Arc::new(move || {
                 // Retain the root descriptor until the server itself exits,
                 // including when its owner's future is externally aborted.
                 let _pin=&root_pin;
                 let now=gate_host.now_secs();
-                if gate_host.delegated_access_for(&peer.0).is_some(){return Err(AccessError::Unsupported.to_string());}
-                if gate_host.live_session_cut(Some(&peer.0)).is_some(){return Err(AccessError::Ended.to_string());}
+                request_admission(gate_host.as_ref(),&gate_access,&peer.0,Some(tunlion_access::Verb::Folders)).map_err(|e|e.to_string())?;
                 if gate_cancel.is_cancelled() { return Err(AccessError::Ended.to_string()); }
                 let state=weak.upgrade().ok_or_else(||AccessError::Ended.to_string())?;
                 let mut state=state.lock().map_err(|_|AccessError::Poisoned.to_string())?;
@@ -1134,15 +1154,14 @@ impl AgreementEngine {
             let (rx,generation)=mux.register_access_stream(sid).await.ok_or(AccessError::Capacity)?;
             let mut cleanup=StreamCleanup { mux:mux.clone(),sid,generation,armed:true };
             let weak=Arc::downgrade(&self.state); let agreement_id=id.to_string();
-            let gate_host=host.clone(); let gate_cancel=cancel.clone();
+            let gate_host=host.clone(); let gate_cancel=cancel.clone(); let gate_access=self.access.clone();
             let selected=ResourceAccess::Folder(folder.clone());
             let gate: crate::mount_proto::MountRequestAdmission=Arc::new(move || {
                 // The retained root Arc keeps the pinned tree alive for the
                 // server's whole life; aborting this owner drops the task and
                 // with it the pin.
                 let now=gate_host.now_secs();
-                if gate_host.delegated_access_for(&peer.0).is_some(){return Err(AccessError::Unsupported.to_string());}
-                if gate_host.live_session_cut(Some(&peer.0)).is_some(){return Err(AccessError::Ended.to_string());}
+                request_admission(gate_host.as_ref(),&gate_access,&peer.0,Some(tunlion_access::Verb::Folders)).map_err(|e|e.to_string())?;
                 if gate_cancel.is_cancelled() { return Err(AccessError::Ended.to_string()); }
                 let state=weak.upgrade().ok_or_else(||AccessError::Ended.to_string())?;
                 let mut state=state.lock().map_err(|_|AccessError::Poisoned.to_string())?;
@@ -2336,6 +2355,24 @@ mod tests {
         assert_eq!(no_store, want, "no store");
         assert_eq!(with_store, want, "with a store");
         assert_eq!(agreement_veto(&host, &access, &them, Some(Verb::Shell)), None, "lockdown off");
+    }
+
+    /// A new mount request is refused by the engine half too: the record is
+    /// fine (no cut, no lapse) and the grant is withdrawn (this device's never,
+    /// a freeze), and the request is refused, not only a cut session.
+    #[test]
+    fn a_new_request_is_refused_when_the_record_is_fine_and_the_grant_is_withdrawn() {
+        use tunlion_access::Verb;
+        use tunlion_objects::{Object, Verb as ObjVerb};
+        let me = [1; 32];
+        let them = [2; 32];
+        let (mesh, host) = store_host(me, &[them]);
+        let access = crate::access_store::SharedAccessStore::new();
+        assert!(request_admission(&host, &access, &them, Some(Verb::Folders)).is_ok(), "both fine");
+        mesh.owner(Object::Never { device: me, verb: ObjVerb::Folders });
+        assert!(matches!(request_admission(&host, &access, &them, Some(Verb::Folders)), Err(AccessError::Ended)), "never folders");
+        mesh.owner(Object::Freeze { device: them });
+        assert!(matches!(request_admission(&host, &access, &them, Some(Verb::Folders)), Err(AccessError::Ended)), "frozen");
     }
 
     #[test]

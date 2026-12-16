@@ -3,8 +3,8 @@
 //! Each serving loop (exec, pty, the mux's streams, mount, sync) used to ask the
 //! host's record half (`live_session_cut`) and the engine's half separately,
 //! and ordered the reasons its own way. They take `session_end` now. Allowed:
-//! the host definitions, the composer itself, and the two admission gates in
-//! access.rs (they refuse a new request; they are not a session loop).
+//! the host definitions and the composer itself. A new mount request asks it too
+//! (`access::request_admission`).
 
 use std::path::Path;
 
@@ -28,7 +28,6 @@ fn serving_loops_ask_the_composed_session_end() {
     let allow = [
         "crates/filament-peerloop/src/liveness.rs",
         "crates/filament-peerloop/src/host.rs",
-        "crates/filament-peerloop/src/access.rs",
         "cli/src/host_impl.rs",
     ];
     let mut files = Vec::new();
