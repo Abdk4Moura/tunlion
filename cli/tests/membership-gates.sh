@@ -124,9 +124,7 @@ fi
 
 say "B2: once the freeze reaches charlie, it no longer lists the frozen device, and it is still refused"
 # The freeze command returned once every linked member (charlie) held the change
-# (access_freeze confirms it). The sibling's record of the device goes with the
-# daemon's next sweep, which says so in its log: wait for that event.
-wait_new_line "$WORK/upC.log" "lapsed or ended" 60 || true
+# (access_freeze confirms it), and the listing is a function of the store: no wait.
 fs_cli 45 env TUNLION_CONFIG_DIR="$DC" "$BIN" --server "$SERVER" devices 2>&1
 charlie_after=$(fs_out)
 # Assert on the FLEET section only, and require it to be there first: the

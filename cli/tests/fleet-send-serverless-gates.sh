@@ -71,7 +71,9 @@ as_node() {
 DPIDS=()
 start_sibling() { # $1 name, rest extra env
   local n="$1"; shift
-  as_node "$n" env TUNLION_LOG=debug "$@" "$BIN" --server "$SERVER" up --dir "$WORK/$n-drop" >>"$WORK/up-$n.log" 2>&1 &
+  # Not through `as_node` (a function): a background function is a subshell, so `$!`
+  # would be the subshell and a kill of it would leave the daemon running.
+  env HOME="$WORK/home-$n" TUNLION_CONFIG_DIR="$WORK/$n" TUNLION_LOG=debug "$@" "$BIN" --server "$SERVER" up --dir "$WORK/$n-drop" >>"$WORK/up-$n.log" 2>&1 &
   DPIDS+=($!); FIX_PIDS+=($!)
 }
 stop_siblings() {

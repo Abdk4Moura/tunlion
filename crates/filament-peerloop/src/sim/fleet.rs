@@ -91,7 +91,7 @@ impl SimFleetMember {
     #[cfg(feature = "fleet")]
     pub fn make_hello(&self, seq: u64, cb: &[u8], name: &str) -> Result<Value> {
         let announce = self.overlay.announce(seq, cb);
-        Ok(filament_fleet::build_hello(&announce, &self.cert(), name))
+        Ok(filament_fleet::build_hello(&announce, Some(&self.cert()), name))
     }
 
     #[cfg(not(feature = "fleet"))]

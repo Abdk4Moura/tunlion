@@ -88,14 +88,11 @@ pub struct ResilienceState {
     /// Sids that left signaling while a direct link to them was up
     /// (`Conn::note_sid_departed`): the link's end is not counted as a strike.
     pub departed: SimHashSet<String>,
-    /// uid -> petname, recorded only where the uid is BOUND to a proof: a
-    /// verified pair-proof, whose MAC covers the uid the prover announced
-    /// (`proof_for`). That binds the announced uid to a holder of the pair
-    /// secret; it does not prove the uid is that device's install id. Lets a
-    /// dial that carries only a uid (a fleet dial before fleet-hello) honour
-    /// the cooldown of the named device that bound it. A uid merely announced
-    /// in presence maps to nothing. Binding to a cert-verified identity is #900.
-    pub proven_uids: SimHashMap<String, String>,
+    /// The device key a signaling session's link proved, kept after the link
+    /// is gone: a re-dial of that session has no link to read it from. Only a
+    /// proven key is ever written (`note_direct_link_end`); the session id is
+    /// assigned by the server, not chosen by the peer.
+    pub sid_devices: SimHashMap<String, [u8; 32]>,
 }
 
 /// The flap memory's tunables: `FlapParams::DEFAULT`. A `--features
@@ -1740,26 +1737,22 @@ fn release_retiring(retiring: RetiringLink) {
 // ============================================================================
 impl Conn {
     /// The flap-memory key of the device behind `pid` (`link_manager::flap_keys`):
-    /// its petname (the link's proven or dialled one, else `name`), else the
-    /// peer's install uid (from its link, else its roster entry), never both.
-    /// A fleet link's placeholder name is never a petname.
+    /// the device key the link to `pid` resolved to; for a dial that has no
+    /// link yet, the key the record named `name` holds (its certificate's
+    /// device key). Never the name or the uid itself.
     pub(super) fn flap_keys_for(&self, pid: &str, name: Option<&str>) -> Vec<String> {
         let link = self.links.get(pid);
-        let uid = link
-            .and_then(|l| l.uid.clone())
-            .or_else(|| self.roster.get(pid).and_then(|v| v["uid"].as_str().map(String::from)));
-        let petname = link
-            .and_then(|l| {
-                l.verified_name
-                    .clone()
-                    .or_else(|| l.expected_secret.as_ref().map(|(n, _)| n.clone()))
-            })
-            .or_else(|| name.map(String::from))
-            .filter(|n| n != crate::limits::FLEET_LINK_NAME)
-            // A dial with no petname (a fleet dial) resolves the uid to the
-            // name a pair-proof bound it to, never to a name the uid claims.
-            .or_else(|| uid.as_ref().and_then(|u| self.resil.proven_uids.get(u).cloned()));
-        crate::link_manager::flap_keys(uid.as_deref(), petname.as_deref())
+        let device = link
+            .and_then(|l| l.identity_device_pub.or(l.announced_device_pub))
+            .or_else(|| self.resil.sid_devices.get(pid).copied())
+            .or_else(|| {
+            let record = name
+                .map(str::to_string)
+                .or_else(|| link.and_then(|l| l.verified_name.clone()))
+                .or_else(|| link.and_then(|l| l.expected_secret.as_ref().map(|(n, _)| n.clone())))?;
+            self.host.device_cert_for(&record).map(|c| c.device_pub)
+        });
+        crate::link_manager::flap_keys(device.as_ref())
     }
 
     /// If the device behind `pid` is cooling down after direct flaps (under
@@ -1774,21 +1767,6 @@ impl Conn {
             .filter_map(|st| st.cooled_until_ms)
             .max()?;
         Some(Instant::now() + Duration::from_millis(until.saturating_sub(now)))
-    }
-
-    /// A pair-proof just verified, over the uid the peer announced, that the
-    /// peer holds `name`'s pair secret (`proof_for` covers that uid). The uid
-    /// is bound to the proof, not proven to be the install id; a uid only
-    /// claimed in presence never gets here. Bounded: the map is cleared if it
-    /// ever grows past a few hundred devices.
-    pub fn note_proven_uid(&mut self, uid: &str, name: &str) {
-        if uid.is_empty() || name.is_empty() {
-            return;
-        }
-        if self.resil.proven_uids.len() >= 512 && !self.resil.proven_uids.contains_key(uid) {
-            self.resil.proven_uids.clear();
-        }
-        self.resil.proven_uids.insert(uid.to_string(), name.to_ascii_lowercase());
     }
 
     /// The sid `pid` left signaling (`known-peer-left` / `peer-left`) while
@@ -1830,6 +1808,12 @@ impl Conn {
             end = DirectEnd::Neutral;
         }
         let now = filament_transport::clock::now_ms();
+        if let Some(device) = l.identity_device_pub.or(l.announced_device_pub) {
+            if self.resil.sid_devices.len() >= 512 && !self.resil.sid_devices.contains_key(pid) {
+                self.resil.sid_devices.clear();
+            }
+            self.resil.sid_devices.insert(pid.to_string(), device);
+        }
         for key in self.flap_keys_for(pid, None) {
             let st = self.resil.direct_flap.get(&key).copied().unwrap_or_default();
             let (next, entered) = note_direct_end(st, end, now, &p);

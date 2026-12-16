@@ -1534,7 +1534,7 @@ impl Conn {
                 flap_params: stall::direct_flap_params(),
                 flap_committed: SimHashSet::default(),
                 departed: SimHashSet::default(),
-                proven_uids: SimHashMap::default(),
+                sid_devices: SimHashMap::default(),
             },
             direct_ok: direct_permitted(relay_only, direct_ok),
             local_port: None,

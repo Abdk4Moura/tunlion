@@ -8952,7 +8952,14 @@ impl Transport for FlapQuic {
     }
 }
 
-const MAC_KEY: &str = "name:mac";
+const MAC_DEVICE: [u8; 32] = [0x3a; 32];
+const OTHER_DEVICE: [u8; 32] = [0x3b; 32];
+fn key_of(device: [u8; 32]) -> String {
+    crate::link_manager::flap_keys(Some(&device)).remove(0)
+}
+fn mac_key() -> String {
+    key_of(MAC_DEVICE)
+}
 
 fn mac_entry(pid: &str) -> Value {
     json!({ "id": pid, "name": "user@mac", "uid": "uid-mac", "channel": "channel-of-s-mac" })
@@ -8964,6 +8971,7 @@ fn mac_direct(pid: &str, t: Arc<dyn Transport>) -> Link {
     l.uid = Some("uid-mac".into());
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
     l.peer_daemon = true;
+    l.identity_device_pub = Some(MAC_DEVICE);
     l
 }
 
@@ -8973,6 +8981,16 @@ async fn flap_conn() -> (Conn, tokio::net::TcpStream, mpsc::UnboundedReceiver<Ev
             ("mac".to_string(), "s-mac".to_string()),
             ("other".to_string(), "s-other".to_string()),
         ],
+        certs: vec![(
+            "mac".to_string(),
+            filament_id::DeviceCert::certify_with(
+                &ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap(),
+                MAC_DEVICE,
+                filament_id::now_secs(),
+                3600,
+            )
+            .unwrap(),
+        )],
         ..Default::default()
     });
     let (mut conn, far, rx) = test_conn_with_host(host).await;
@@ -9010,7 +9028,7 @@ async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
 
     conn.links.insert("sid-d2".into(), mac_direct("sid-d2", FlapQuic::lost_after(26_000)));
     conn.drop_link("sid-d2", DropReason::VerdictDown);
-    let st = conn.resil.direct_flap.get(MAC_KEY).copied().expect("no flap record");
+    let st = conn.resil.direct_flap.get(&mac_key()).copied().expect("no flap record");
     assert_eq!(st.level, 1, "the second early death did not start a cooldown");
 
     conn.roster.insert("sid-d3".into(), mac_entry("sid-d3"));
@@ -9058,7 +9076,7 @@ async fn command_links_and_chosen_closes_never_cool_a_device() {
         conn.links.insert(pid.clone(), mac_direct(&pid, FlapQuic::closed_after(4_000)));
         conn.drop_link(&pid, DropReason::VerdictDown);
     }
-    assert!(conn.resil.direct_flap.get(MAC_KEY).is_none(), "a neutral end left a record");
+    assert!(conn.resil.direct_flap.get(&mac_key()).is_none(), "a neutral end left a record");
     conn.roster.insert("sid-n".into(), mac_entry("sid-n"));
     conn.start_direct("sid-n", "mac", "s-mac").await;
     assert!(conn.direct_pending.contains_key("sid-n"));
@@ -9082,7 +9100,7 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
     l.peer_daemon = true;
     conn.links.insert(pid.into(), l);
-    let until = conn.direct_cooldown_for(pid, None).expect("the device is not cooling down");
+    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("the device is not cooling down");
     conn.commit_flap_cooldown(pid, until);
 
     // Inside the cooldown: a network-change re-probe does not dial direct.
@@ -9141,7 +9159,7 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     // The upgraded path dies 25 s in: one death on probation re-cools,
     // doubled.
     conn.drop_link(pid, DropReason::VerdictDown);
-    let st = conn.resil.direct_flap.get(MAC_KEY).copied().unwrap();
+    let st = conn.resil.direct_flap.get(&mac_key()).copied().unwrap();
     assert_eq!(st.level, 2, "probation did not re-cool on one early death");
     let now = filament_transport::clock::now_ms();
     let left = st.cooled_until_ms.unwrap().saturating_sub(now);
@@ -9170,12 +9188,12 @@ async fn upgrade_holds_relay_and_reoffer_until_direct_proves_up() {
     l.peer_daemon = true;
     // The relay link resolved this peer and proved it over the relay
     // transport; the adopt carry downgrades that proof to Inferred.
-    l.identity_device_pub = Some([9; 32]);
+    l.identity_device_pub = Some(MAC_DEVICE);
     l.identity_state = IdentityState::Resolved;
     l.identity_binding = BindingStrength::Proven;
     l.trusted = false;
     conn.links.insert(pid.into(), l);
-    let until = conn.direct_cooldown_for(pid, None).expect("the device is not cooling down");
+    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("the device is not cooling down");
     conn.commit_flap_cooldown(pid, until);
     for st in conn.resil.direct_flap.values_mut() {
         st.cooled_until_ms = Some(filament_transport::clock::now_ms());
@@ -9216,7 +9234,7 @@ async fn upgrade_holds_relay_and_reoffer_until_direct_proves_up() {
     );
     assert_eq!(
         conn.authenticated_device_key(pid),
-        Some([9; 32]),
+        Some(MAC_DEVICE),
         "carried identity not authenticated on the adopted link"
     );
     conn.observe_heartbeats();
@@ -9475,58 +9493,6 @@ async fn a_link_rebuilt_during_the_cooldown_gets_its_prober_back() {
     );
 }
 
-/// Review 3: a fleet dial honours the cooldown. Fleet links that die before
-/// fleet-hello (no petname yet) count under the peer's uid, and cool the
-/// next fleet dial to that uid; they never cool a dial by NAME (re-review 1:
-/// the uid is the peer's own claim, no authority over a named device).
-#[tokio::test]
-async fn fleet_dials_are_cooled_by_pre_hello_deaths_but_named_dials_are_not() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    for (pid, lived) in [("sid-f1", 23_000), ("sid-f2", 26_000)] {
-        let mut l = mac_direct(pid, FlapQuic::lost_after(lived));
-        l.verified_name = None;
-        l.expected_secret = None;
-        conn.links.insert(pid.into(), l);
-        conn.drop_link(pid, DropReason::VerdictDown);
-    }
-    assert!(conn.resil.direct_flap.contains_key("uid:uid-mac"));
-    assert!(!conn.resil.direct_flap.contains_key("name:mac"));
-    // A fleet dial (no petname, only the uid): cooled.
-    conn.roster.insert("sid-fl".into(), mac_entry("sid-fl"));
-    conn.start_direct_fleet("sid-fl", "fleet-rv").await;
-    assert!(!conn.direct_pending.contains_key("sid-fl"), "a fleet dial bypassed the cooldown");
-    assert!(conn.resil.relay_committed.contains("sid-fl"));
-    // A dial by name: the uid-keyed record is not consulted.
-    conn.roster.insert("sid-p".into(), mac_entry("sid-p"));
-    conn.start_direct("sid-p", "mac", "s-mac").await;
-    assert!(conn.direct_pending.contains_key("sid-p"), "a uid-keyed strike cooled a named dial");
-    assert!(!conn.resil.relay_committed.contains("sid-p"));
-}
-
-/// Re-review 1: a paired peer that announces ANOTHER device's uid cannot
-/// make its own early deaths cool dials to that device. Its ends are keyed
-/// by its own petname; the claimed uid is never a key while a name is known.
-#[tokio::test]
-async fn a_claimed_uid_never_cools_another_named_device() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    for (pid, lived) in [("sid-m1", 23_000), ("sid-m2", 26_000), ("sid-m3", 24_000)] {
-        // "mac" is proven by its pair secret but announces other's uid.
-        let mut l = mac_direct(pid, FlapQuic::lost_after(lived));
-        l.uid = Some("uid-other".into());
-        conn.links.insert(pid.into(), l);
-        conn.drop_link(pid, DropReason::VerdictDown);
-    }
-    assert!(conn.resil.direct_flap.contains_key("name:mac"), "the liar's own record");
-    assert!(!conn.resil.direct_flap.contains_key("uid:uid-other"), "the claimed uid became a key");
-    conn.roster.insert(
-        "sid-o".into(),
-        json!({ "id": "sid-o", "name": "user@other", "uid": "uid-other", "channel": "channel-of-s-other" }),
-    );
-    conn.start_direct("sid-o", "other", "s-other").await;
-    assert!(conn.direct_pending.contains_key("sid-o"), "another device was cooled by a claimed uid");
-    assert!(!conn.resil.relay_committed.contains("sid-o"));
-}
-
 /// Re-review 2: the peer re-dials first and we answer as the responder, so
 /// the WebRTC link installs before our own dial's relay branch runs. The
 /// link still gets its prober, held to the cooldown's end.
@@ -9554,7 +9520,7 @@ async fn a_responder_link_for_a_committed_pid_gets_its_prober() {
     // The responder link learns the device's name at pair-proof; until the
     // cooldown ends the prober still holds off, then it fires.
     conn.links.get_mut(pid).unwrap().verified_name = Some("mac".into());
-    let until = conn.direct_cooldown_for(pid, None).expect("still cooling");
+    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("still cooling");
     conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
     let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
@@ -9634,43 +9600,6 @@ async fn a_failed_joined_upgrade_uncommits() {
     conn.mark_probe_failed(pid);
     assert!(!conn.resil.relay_committed.contains(pid), "a failed join left us committed");
     assert!(!conn.resil.upgrade_probe.contains_key(pid));
-}
-
-/// #892, the Mac as a fleet sibling: an earlier pair-proof proved uid
-/// `uid-mac` is "mac" (its MAC covers the uid). Two early deaths are
-/// recorded under name:mac; a later fleet dial that carries only the uid
-/// honours that cooldown.
-#[tokio::test]
-async fn a_fleet_dial_to_a_proven_uid_honours_the_named_cooldown() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    conn.note_proven_uid("uid-mac", "Mac");
-    two_early_deaths(&mut conn);
-    assert!(conn.resil.direct_flap.contains_key("name:mac"));
-    assert!(!conn.resil.direct_flap.contains_key("uid:uid-mac"));
-    conn.roster.insert("sid-fl".into(), mac_entry("sid-fl"));
-    conn.start_direct_fleet("sid-fl", "fleet-rv").await;
-    assert!(!conn.direct_pending.contains_key("sid-fl"), "the fleet dial ignored the proven name's cooldown");
-    assert!(conn.resil.relay_committed.contains("sid-fl"));
-}
-
-/// The negative: a uid that was only ever CLAIMED (presence, a link that
-/// never ran pair-proof) maps to nothing. A fleet dial carrying it is not
-/// cooled by the named device's record, and a peer proven as one device
-/// that claims another's uid does not bind that uid to anything.
-#[tokio::test]
-async fn an_unproven_uid_claim_maps_to_no_device() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    two_early_deaths(&mut conn); // name:mac, links that claimed uid-mac
-    assert!(conn.resil.proven_uids.is_empty(), "a claimed uid was recorded as proven");
-    conn.roster.insert("sid-fl".into(), mac_entry("sid-fl"));
-    conn.start_direct_fleet("sid-fl", "fleet-rv").await;
-    assert!(conn.direct_pending.contains_key("sid-fl"), "an unproven uid claim cooled a fleet dial");
-    assert!(!conn.resil.relay_committed.contains("sid-fl"));
-    // A proof binds the uid THAT peer proved, only to the name it proved.
-    conn.note_proven_uid("uid-other", "other");
-    conn.roster.insert("sid-fl2".into(), mac_entry("sid-fl2"));
-    conn.start_direct_fleet("sid-fl2", "fleet-rv").await;
-    assert!(conn.direct_pending.contains_key("sid-fl2"), "another device's proof cooled this uid");
 }
 
 /// A live link whose far end is at `remote`.
