@@ -1490,19 +1490,6 @@ fn local_request(id: u64) -> Option<PendingRequest> {
     load_requests().into_iter().find(|request| request.id == id)
 }
 
-pub(crate) fn warm_device_names(value: Option<&Value>) -> HashSet<String> {
-    value
-        .and_then(|v| v.get("links"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|link| link["warm"].as_bool() == Some(true))
-        .filter_map(|link| link["name"].as_str().map(str::to_string))
-        .collect()
-}
-
-/// The route word a `devices` row shows beside "online": only `lan` (a link
-/// met by local discovery) is called out; direct and relay read as before.
 /// What the owner's own device `name` last said of its lockdown, from the
 /// daemon's `list-warm` reply: information only, never an access decision.
 pub(crate) fn sibling_lockdown(value: Option<&Value>, name: &str) -> Option<bool> {
@@ -1514,36 +1501,19 @@ pub(crate) fn sibling_lockdown(value: Option<&Value>, name: &str) -> Option<bool
         .and_then(|(_, v)| v.as_bool())
 }
 
-pub(crate) fn warm_device_route(value: Option<&Value>, name: &str) -> Option<String> {
-    value?
-        .get("links")?
-        .as_array()?
-        .iter()
-        .filter(|l| l["warm"].as_bool() == Some(true))
-        .filter(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
-        .find_map(|l| (l["route"].as_str() == Some("lan")).then(|| "lan".to_string()))
+/// The route word a `devices` row shows beside "online": only `lan` (a link
+/// met by local discovery) is called out; direct and relay read as before.
+/// The link is the device's by its key (`WarmView`), never by a name.
+pub(crate) fn warm_device_route(value: Option<&Value>, key: Option<[u8; 32]>) -> Option<String> {
+    (warm_route_kind(value, key)? == "lan").then(|| "lan".to_string())
 }
 
-/// The route of the held link to `name`, for `devices --json`, read only
-/// from the daemon's own `route` label: `lan` (met by local discovery),
-/// `relay`, or `direct` (`direct-quic`, `direct over <iface>`,
-/// `holepunched`). None with no held link, or a label this does not know:
-/// it says less rather than guess. The human row keeps
-/// [`warm_device_route`], which calls out only `lan`.
-pub(crate) fn warm_route_kind(value: Option<&Value>, name: &str) -> Option<&'static str> {
-    let link = value?
-        .get("links")?
-        .as_array()?
-        .iter()
-        .filter(|l| l["warm"].as_bool() == Some(true))
-        .find(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
-    match link["route"].as_str()? {
-        "lan" => Some("lan"),
-        "relay" => Some("relay"),
-        "holepunched" => Some("direct"),
-        r if r.starts_with("direct") => Some("direct"),
-        _ => None,
-    }
+/// The route of the held link to the device with `key`, for `devices --json`:
+/// `lan`, `relay` or `direct`, from the daemon's own `route` label. None with
+/// no held link, no key, or a label it does not know: it says less rather
+/// than guess.
+pub(crate) fn warm_route_kind(value: Option<&Value>, key: Option<[u8; 32]>) -> Option<&'static str> {
+    filament_peerloop::warm_view::WarmView::parse(value?).route_kind(&key?)
 }
 
 fn pending_request_count(value: Option<&Value>) -> usize {

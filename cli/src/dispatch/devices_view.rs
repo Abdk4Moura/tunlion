@@ -125,7 +125,7 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
                 "online": key.and_then(|k| online_by_key.get(&k).copied()).or_else(|| online.get(n).copied()).flatten(),
                 // The held link's route: `lan`, `direct` or `relay`
                 // (null with no held link).
-                "route": crate::warm_route_kind(warm, n),
+                "route": crate::warm_route_kind(warm, *key),
                 // What this own device last said of its lockdown (true,
                 // false, or null when it said nothing): information only.
                 "lockdown": crate::sibling_lockdown(warm, n),
@@ -162,7 +162,7 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
         // the zone serves; its key name is only the fallback label.
         row["mesh"] = json!(crate::l3::device_host(&n, mesh_name.as_deref()));
         row["address"] = json!(filament_overlay::addr_from_pubkey(&device.key).to_string());
-        row["route"] = json!(crate::warm_route_kind(warm, &device.key_name));
+        row["route"] = json!(crate::warm_route_kind(warm, Some(device.key)));
         row["lockdown"] = json!(crate::sibling_lockdown(warm, &device.key_name));
     }
     // The owner's signed name is the device's name, even where its pairing
@@ -340,12 +340,12 @@ fn key_member_rows(
         .iter()
         .map(|m| {
             let device = DeviceRef::resolve(&m.device, labels);
-            let online = crate::device_view::presence(warm, &device.key_name, Some(device.key));
+            let online = crate::device_view::presence(warm, Some(device.key));
             let mut row = key_member_row(
                 m,
                 &device.key_name,
                 online,
-                crate::warm_device_route(warm, &device.key_name),
+                crate::warm_device_route(warm, Some(device.key)),
             );
             row["name"] = json!(device.label);
             row
@@ -561,11 +561,12 @@ mod split_by_ping_tests {
         assert_eq!(r["caps"], json!([]));
         assert_eq!(r["status"], json!("online"));
         // One online rule for every row (`device_view::presence`).
-        let up = json!({"links": [{"name": "k", "key": "", "warm": true}]});
+        let k = [0xab; 32];
+        let up = json!({"links": [{"name": "k", "key": hex::encode(k), "warm": true}]});
         let none = json!({"links": []});
-        assert_eq!(crate::device_view::presence(Some(&up), "k", None), Some(true));
-        assert_eq!(crate::device_view::presence(Some(&none), "k", None), Some(false));
-        assert_eq!(crate::device_view::presence(None, "k", None), None);
+        assert_eq!(crate::device_view::presence(Some(&up), Some(k)), Some(true));
+        assert_eq!(crate::device_view::presence(Some(&none), Some(k)), Some(false));
+        assert_eq!(crate::device_view::presence(None, Some(k)), None);
     }
 
     /// Temporary key members are counted per group, not listed one by one:
@@ -592,18 +593,18 @@ mod split_by_ping_tests {
         assert_eq!(rows.iter().filter(|r| r["ephemeral"] == json!(true)).count(), 6);
     }
 
-    fn warm(names: &[&str]) -> Value {
-        json!({ "ok": true, "links": names.iter().map(|n| json!({ "name": n, "warm": true })).collect::<Vec<_>>() })
+    fn warm(keys: &[[u8; 32]]) -> Value {
+        json!({ "ok": true, "links": keys.iter().map(|k| json!({ "name": "x", "key": hex::encode(k), "warm": true })).collect::<Vec<_>>() })
     }
 
     /// One verdict per device: what list-warm lists (the registry's Up links)
     /// is what every row reads. No second probe of its own.
     #[test]
     fn a_listed_link_is_online_and_an_unlisted_one_is_not_with_no_second_probe() {
-        let w = warm(&["studio", "mac"]);
-        assert_eq!(crate::device_view::presence(Some(&w), "mac", None), Some(true));
-        assert_eq!(crate::device_view::presence(Some(&w), "frozen", None), Some(false));
-        assert_eq!(crate::device_view::presence(None, "mac", None), None);
+        let w = warm(&[[1; 32], [2; 32]]);
+        assert_eq!(crate::device_view::presence(Some(&w), Some([2; 32])), Some(true));
+        assert_eq!(crate::device_view::presence(Some(&w), Some([3; 32])), Some(false));
+        assert_eq!(crate::device_view::presence(None, Some([2; 32])), None);
     }
 
     /// One verdict for a link: the registry's (`conn.link_liveness`, fed by
