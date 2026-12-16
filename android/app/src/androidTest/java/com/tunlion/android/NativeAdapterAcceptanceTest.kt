@@ -64,8 +64,7 @@ class NativeAdapterAcceptanceTest {
             val facts = core.refresh().devices.single { it.name == "fixture-peer" }
             assertEquals(CoreRelationship.PAIRED, facts.relationship)
             assertNull("Presence is not inferred from a stored record", facts.online)
-            assertFalse(facts.canSendFiles)
-            assertTrue("Unknown remote send permission permits an explicit attempt only", facts.canAttemptSend)
+            assertTrue("The core offers a send while the remote's permission is unknown (its may_send)", facts.canSendFiles)
             assertEquals(CoreAccessState.UNKNOWN, facts.actions.single { it.kind == CoreActionKind.SEND }.state)
             assertEquals(CoreAccessState.BLOCKED, facts.actions.single { it.kind == CoreActionKind.RECEIVE_INBOX }.state)
             assertEquals(CoreAccessState.UNSUPPORTED, facts.actions.single { it.kind == CoreActionKind.TERMINAL }.state)
