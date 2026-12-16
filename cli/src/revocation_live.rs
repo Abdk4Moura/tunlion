@@ -26,6 +26,9 @@
 use std::collections::HashSet;
 
 use crate::fleet_support::ForgetOutcome;
+pub(crate) use filament_peerloop::recv::revocation::{
+    bind_brokered_link, brokered_dial_name, link_must_close, route_must_withdraw, BrokeredBy, LinkFacts, BROKERED_NO_RECORD,
+};
 use crate::ui;
 
 /// The store as raw text: devices.json and revoked-keys.json. The daemon keeps
@@ -86,92 +89,9 @@ impl filament_peerloop::recv::ports::RevocationReads for LiveRevocationReads {
     }
 }
 
-/// What the sweep needs to know about one link. Built from `conn::Link`.
-pub(crate) struct LinkFacts<'a> {
-    /// The secret this link was dialed or proved with (pair or brokered).
-    pub secret: Option<&'a str>,
-    /// The device key the link proved or resolved, if any.
-    pub device_pub: Option<[u8; 32]>,
-}
-
-/// Must this link close now? Pure.
-///
-/// Closes a link whose secret the store no longer holds (a forgotten paired or
-/// enrolled device, or a meeting place brokered by a now revoked sibling), and
-/// one whose proven key is on the key revocation list (a forgotten live
-/// certificate, which has no record left for any other check to find).
-///
-/// Deliberately NOT here: a device revoked IN PLACE (`demote --to cut`), whose record stays. Every open on its link meets the
-/// capability gate, which refuses it with the reason ("device revoked"), and
-/// that reason reaching the device is worth keeping. Its overlay route is
-/// withdrawn separately (`route_must_withdraw`).
-pub(crate) fn link_must_close(
-    f: &LinkFacts<'_>,
-    removed_secrets: &HashSet<String>,
-    key_listed: &dyn Fn(&[u8; 32]) -> bool,
-) -> bool {
-    if f.secret.is_some_and(|s| removed_secrets.contains(s)) {
-        return true;
-    }
-    f.device_pub.as_ref().is_some_and(|k| key_listed(k))
-}
-
-/// Must this link lose its overlay route? Any revocation of its key, in place
-/// or by forget. Pure.
-pub(crate) fn route_must_withdraw(
-    device_pub: Option<&[u8; 32]>,
-    revoked: &dyn Fn(&[u8; 32]) -> bool,
-) -> bool {
-    device_pub.is_some_and(|k| revoked(k))
-}
-
 /// Is this device key on the key revocation list now?
 pub(crate) fn key_listed(device_pub: &[u8; 32]) -> bool {
     crate::fleet_support::device_key_revoked(device_pub, crate::identity::now_secs())
-}
-
-/// Who brokered a meeting place: the PROVEN identity of the certificate
-/// verified fleet link the `fleet-rendezvous` arrived on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BrokeredBy {
-    pub device_pub: [u8; 32],
-    pub owner_pub: [u8; 32],
-    pub expires: u64,
-    /// The local petname for `device_pub`, if we hold a record for that key.
-    pub name: Option<String>,
-}
-
-/// The name a link on a brokered meeting place is dialed under, which every
-/// adoption path copies into `verified_name` (the capability-store key). Pure.
-///
-/// It comes from the BROKER's proven key, never from the name the arriving peer
-/// announces. The old code used the announced name, so a fleet sibling's
-/// one-shot calling itself after a device that holds grants was filed under
-/// that device: `verified_name` was the claimed name, `resolve_peer_identity`
-/// then resolved the CLAIMED device's certificate, and the link was born
-/// trusted as an owner device. With no record for the broker's key the link
-/// gets `BROKERED_NO_RECORD`, which no device record can be named (it holds a
-/// control character, which every stored name has stripped), so it keys no
-/// grant on any path that copies it.
-pub(crate) fn brokered_dial_name(broker: &BrokeredBy) -> String {
-    broker
-        .name
-        .clone()
-        .unwrap_or_else(|| BROKERED_NO_RECORD.to_string())
-}
-
-/// See `brokered_dial_name`. Not `FLEET_LINK_NAME`: that one is printable, so
-/// `devices rename x 'fleet: unverified'` could make it a record's name.
-pub(crate) const BROKERED_NO_RECORD: &str = "\u{7f}fleet: brokered, no record";
-
-/// Bind a link that arrived on a brokered meeting place to its broker: the
-/// same shape as a fleet-hello admission (proven key, fleet principal, not
-/// legacy-trusted), because the only thing the peer proved is possession of a
-/// one-time secret the broker handed over its own verified link.
-pub(crate) fn bind_brokered_link(link: &mut crate::conn::Link, broker: &BrokeredBy) {
-    link.trusted = false;
-    link.verified_name = broker.name.clone();
-    link.admit_fleet(broker.owner_pub, broker.device_pub, broker.expires);
 }
 
 /// What a running daemon said when asked to apply a revocation now.
