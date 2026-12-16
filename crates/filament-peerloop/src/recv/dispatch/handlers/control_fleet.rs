@@ -1075,20 +1075,10 @@ impl RecvLoop<'_> {
                                     ));
                                     return Ok(Step::NextPass);
                                 }
-                                // Seq check AFTER verify, never before, so an
-                                // unauthenticated message cannot poison the
-                                // last-seen map. verify() proves address-is-key,
-                                // channel binding and possession; none of those
-                                // stop a GENUINE announce captured on this
-                                // channel from being replayed onto it later,
-                                // which is an address rollback (see accept_seq).
-                                if !l3.accept_seq(&ann.pubkey, ann.seq).await {
-                                    log.debug(&format!(
-                                        "  l3-announce from {pid} ignored: stale sequence {}",
-                                        ann.seq
-                                    ));
-                                    return Ok(Step::NextPass);
-                                }
+                                // The sequence check is where the route is
+                                // installed (store_done.rs), after the
+                                // admission: a refused announce must not use up
+                                // the number its admitted copy arrives with.
                                 // The name the link PROVED, if any. A presence
                                 // name chose itself: it never selects a device
                                 // record, a pinned certificate or a provisional
@@ -1130,7 +1120,7 @@ impl RecvLoop<'_> {
                                 let Some(link) = conn.link(&pid) else {
                                     return Ok(Step::NextPass);
                                 };
-                                let paired = link.expected_secret.is_some();
+                                let paired = crate::recv::fleet::pair_link(&conn, &pid, ports.identity.fleet_rv().as_deref());
                                 let transport_id = link.transport_id;
                                 let store = ports.store.clone();
                                 let identity = ports.identity.clone();
@@ -1281,20 +1271,27 @@ pub(in crate::recv::dispatch) struct AnnounceCheck<'a> {
 #[cfg(feature = "mesh")]
 pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) -> L3AnnounceOutcome {
     let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, paired, advertised } = check;
-    // ONE notion of "one of ours": a device the access engine counts a member
-    // (an owner's device, or a key member) may have an overlay route; a link
-    // that proves nothing else (no pair secret) and is no member buys none.
-    // The fleet certificate is not a second source: a device whose
-    // fleet-hello never verified is still a member if the registry says so.
+    // ONE notion of "one of ours", of its kind: an owner's device may have an
+    // overlay route; a member that joined with a group key is a member (no
+    // refusal) and has none; a link that proves nothing else (no pair secret)
+    // and is no member buys none. The fleet certificate is not a second
+    // source: a device whose fleet-hello never verified is still a member if
+    // the registry says so.
     if !paired {
-        match crate::access_gate::peer_is_member(host.as_ref(), access_cache, idev) {
+        use crate::access_gate::OverlayAdmission;
+        match crate::access_gate::peer_overlay(host.as_ref(), access_cache, idev) {
             Err(crate::access_gate::StoreBusy) => return L3AnnounceOutcome::Busy,
-            Ok(false) => {
+            Ok(OverlayAdmission::NotMember) => {
                 return L3AnnounceOutcome::RefuseNotMember {
                     message: format!("l3-announce from {who} ignored: this device is not a member of the mesh, so it has no overlay route"),
                 };
             }
-            Ok(true) => {}
+            Ok(OverlayAdmission::MemberNoRoute) => {
+                return L3AnnounceOutcome::MemberNoRoute {
+                    message: format!("l3-announce from {who}: a member that joined with a group key has no overlay route"),
+                };
+            }
+            Ok(OverlayAdmission::Route) => {}
         }
     }
     // Pinned-certificate and provisional-identity steps exist only for a

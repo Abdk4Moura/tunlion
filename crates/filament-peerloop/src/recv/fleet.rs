@@ -11,6 +11,15 @@ pub fn route_ok(conn: &Conn, pid: &str, peer_relay_datagrams: bool) -> bool {
     conn.link(pid).map(|l| l.direct).unwrap_or(false) || peer_relay_datagrams
 }
 
+/// Does this link carry a pair secret of its own (a pairing held in the device
+/// store)? The fleet rendezvous secret is no pairing: a link bound to it is a
+/// fleet link, whose standing is the access store's.
+pub fn pair_link(conn: &Conn, pid: &str, rv: Option<&str>) -> bool {
+    conn.link(pid)
+        .and_then(|l| l.expected_secret.as_ref())
+        .is_some_and(|(_, secret)| rv != Some(secret.as_str()))
+}
+
 /// Is this link one that must prove itself with a `fleet-hello`?
 pub fn shaped_link(conn: &Conn, pid: &str, rv: Option<&str>) -> bool {
     conn.link(pid)

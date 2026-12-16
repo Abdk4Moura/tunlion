@@ -147,4 +147,6 @@ impl MeshTunnel for SimMesh {
     async fn is_verified_peer(&self, _addr: IpAddr) -> bool {
         false
     }
+    // The sim overlay has no data plane, so no verified peer: nothing to feed.
+    fn note_link_verdicts(&self, _up: Vec<String>) {}
 }

@@ -264,6 +264,10 @@ pub(super) struct MeshState {
     /// A new Up generation rebinds; cleanup for any other generation is inert.
     #[cfg(feature = "mesh")]
     pub(super) l3_bound: HashMap<String, u64>,
+    /// The announce sequence last judged again for a peer that was no member
+    /// when it announced (`l3_rejudge`).
+    #[cfg(feature = "mesh")]
+    pub(super) l3_rejudged: HashMap<String, u64>,
     #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
     pub(super) l3_status_json: Value,

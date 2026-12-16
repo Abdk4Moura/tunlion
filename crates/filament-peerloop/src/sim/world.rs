@@ -179,6 +179,9 @@ pub struct SimConfig {
     /// With `fleet`: the members every access store enrols (the engine's
     /// members). `None` enrols every fleet member.
     pub enrolled: Option<Vec<String>>,
+    /// With `fleet`: members that joined with a group join key, not enrolled
+    /// by the owner: every access store holds the key and their redemption.
+    pub key_joined: Vec<String>,
     /// With `fleet`: members the owner enrolled and then removed (the
     /// `Remove` object cuts the device everywhere).
     pub removed: Vec<String>,
@@ -1028,6 +1031,8 @@ struct NodeState {
     meshes: Option<crate::sim::mesh::SimMeshes>,
     /// `SimConfig::enrolled`.
     enrolled: Option<Vec<String>>,
+    /// `SimConfig::key_joined`.
+    key_joined: Vec<String>,
     /// `SimConfig::removed`.
     removed: Vec<String>,
 }
@@ -1085,6 +1090,48 @@ impl NodeState {
                     owner(Object::Remove { device: m.device_pub() })?;
                 }
             }
+            // Members that joined with a group join key: the owner's key
+            // object, and each device's redemption recorded by an enrolled
+            // device (a redemption counts while its recorder stays enrolled).
+            if !self.key_joined.is_empty() {
+                use ring::signature::KeyPair as _;
+                let ak = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).expect("sim auth key");
+                let key_id = [0x42u8; 8];
+                owner(Object::AuthKey {
+                    key_id,
+                    public: ak.public_key().as_ref().try_into().expect("32 bytes"),
+                    uses: None,
+                    expires: SIM_NOW + 24 * 3600,
+                    ephemeral: false,
+                    groups: Vec::new(),
+                })?;
+            }
+            drop(owner);
+            if let Some(recorder) = fleet
+                .member_names()
+                .filter(|n| self.enrolled.as_ref().map_or(true, |e| e.contains(n)))
+                .find_map(|n| fleet.member(n))
+            {
+                use ring::signature::KeyPair as _;
+                let ak = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).expect("sim auth key");
+                let key_id = [0x42u8; 8];
+                for (nonce, name) in self.key_joined.iter().enumerate() {
+                    let Some(m) = fleet.member(name) else { continue };
+                    let (nonce, at) = (nonce as u64 + 1, SIM_NOW);
+                    let proof: [u8; 64] = ak
+                        .sign(&tunlion_objects::redeem_bytes(&key_id, &m.device_pub(), nonce, at))
+                        .as_ref()
+                        .try_into()
+                        .expect("64 bytes");
+                    let pk = tunlion_objects::PublicKey::ed25519(recorder.device_pub());
+                    let redeem = Object::Redeem { key_id, device: m.device_pub(), nonce, at, proof };
+                    ps.insert_signed(&Signed::sign(redeem, pk, |b| recorder.sign(b).to_vec()))?;
+                }
+            }
+            let mut owner = |o: Object| -> anyhow::Result<()> {
+                ps.insert_signed(&Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec()))?;
+                Ok(())
+            };
             owner(Object::Grant(Grant { accounts: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(Verb::Files),
@@ -1571,6 +1618,7 @@ impl SimWorld {
                 access_dirs: Default::default(),
                 meshes: (config.fleet && config.l3).then(Default::default),
                 enrolled: config.enrolled.clone(),
+                key_joined: config.key_joined.clone(),
                 removed: config.removed.clone(),
                 fleet: if config.fleet {
                     let names: Vec<String> = config
