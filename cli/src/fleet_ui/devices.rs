@@ -138,17 +138,22 @@ pub fn render_devices_for(
     section(&mut lines, "FLEET", "your devices", tier(DeviceTier::Fleet).collect());
     // A device the owner enrolled without a name goes by its key name: say how
     // to name it (the one resolver reads the key name back).
-    let unnamed: Vec<String> = tier(DeviceTier::Fleet)
+    let unnamed: Vec<(String, String)> = tier(DeviceTier::Fleet)
         .filter(|d| d.name.starts_with("key "))
         .filter_map(|d| d.key.as_ref())
-        .map(|k| filament_peerloop::device_ref::DeviceRef::for_key(k, None).key_name)
+        .map(|k| {
+            (
+                filament_peerloop::device_ref::DeviceRef::for_key(k, None).key_name,
+                filament_peerloop::device_name::own_name(None, "", Some(k)),
+            )
+        })
         .collect();
     if !unnamed.is_empty() {
         let at = lines.len().saturating_sub(1);
-        for (i, kn) in unnamed.iter().enumerate() {
+        for (i, (kn, suggested)) in unnamed.iter().enumerate() {
             lines.insert(
                 at + i,
-                ui::paint(Tone::Dim, &format!("    unnamed, to name it: tunlion devices rename {kn} home-box")),
+                ui::paint(Tone::Dim, &format!("    unnamed, to name it: tunlion devices rename {kn} {suggested}  (or any name)")),
             );
         }
     }
@@ -367,7 +372,8 @@ mod tests {
             last_seen: None,
         };
         let s = render_devices(&[row("pixel", Some([2; 32])), row("key 1b1b 1b1b", Some(key))], 0);
-        assert!(s.contains(&format!("tunlion devices rename {key_name} ")), "{s}");
+        let suggested = filament_peerloop::device_name::own_name(None, "", Some(&key));
+        assert!(s.contains(&format!("tunlion devices rename {key_name} {suggested}")), "{s}");
         let named = render_devices(&[row("pixel", Some([2; 32]))], 0);
         assert!(!named.contains("rename"), "a named device needs no hint: {named}");
     }
