@@ -972,14 +972,25 @@ mod tests {
             Object::Enrol { device: me, until: None, name: Some("pixel".into()) },
             Object::Enrol { device: dovm, until: None, name: Some("dovm".into()) },
             Object::Enrol { device: build1, until: None, name: None },
+            Object::Rename { device: build1, name: "peer-one".into(), at: filament_peerloop::access_store::now_utc_secs() },
         ] {
             ps.insert_signed(&by_owner(o)).unwrap();
         }
         ps.record_heard(filament_peerloop::access_store::now_utc_secs()).unwrap();
         ps.mark_setup_complete_and_activate(&me).unwrap();
         drop(ps);
+        // This phone also holds a pairing record for build1 under the name it joined with.
+        let cert = DeviceCert { device_pub: build1, user_pub: [1; 32], expires: u64::MAX / 2, issued: 1, sig: [0; 64] };
+        std::fs::write(
+            dir.path().join(filament_peerloop::recv::store::DEVICES_FILE),
+            json!([{"name": "build-1", "deviceCert": cert.to_json()}]).to_string(),
+        )
+        .unwrap();
         let core = Core::open(dir.path()).unwrap();
         let list = core.devices().unwrap();
+        // The signed rename wins over the pairing record's name, and the device is one row.
+        assert!(list.iter().any(|d| d.name == "peer-one"), "{:?}", list.iter().map(|d| &d.name).collect::<Vec<_>>());
+        assert!(!list.iter().any(|d| d.name == "build-1"));
         let mut names: Vec<&str> = list.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         assert_eq!(list.len(), 2, "this device is not its own row: {names:?}");
