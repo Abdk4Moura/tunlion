@@ -72,6 +72,7 @@ use policy::*;
 use spool::*;
 use wording::*;
 pub(crate) use policy::{establish_window, offline_window};
+use filament_peerloop::send::ceremony::{pake_partner, PakePartner};
 pub(crate) use wording::{establish_timeout_hint, missing_input, no_peer_hint, refusal_text, unreachable_from_here_message};
 #[cfg(test)]
 pub(crate) use wording::offline_message;
