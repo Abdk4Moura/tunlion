@@ -484,8 +484,10 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             CoreOwnerActionKind.FREEZE -> uniffi.tunlion_core.OwnerActionKind.FREEZE
             CoreOwnerActionKind.REVOKE -> uniffi.tunlion_core.OwnerActionKind.REVOKE
             CoreOwnerActionKind.NEVER -> uniffi.tunlion_core.OwnerActionKind.NEVER
+            CoreOwnerActionKind.GRANT -> uniffi.tunlion_core.OwnerActionKind.GRANT
         },
-        deviceKey = r.deviceKey, newName = r.newName, grant = r.grant, verb = r.verb)
+        deviceKey = r.deviceKey, newName = r.newName, grant = r.grant, verb = r.verb,
+        granteeKey = r.granteeKey, until = r.until?.toULong())
 
     /** The phone's offset from UTC: a fact the core cannot read, used to word dates. */
     private fun utcOffsetMinutes(): Int = java.time.ZoneId.systemDefault().rules.getOffset(java.time.Instant.now()).totalSeconds / 60
