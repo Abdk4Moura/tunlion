@@ -424,9 +424,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
     let config_dir = crate::settings::config_dir();
-    let access_store = filament_peerloop::access_store::PersistentAccessStore::has_files(&config_dir)
-        .then(|| filament_peerloop::access_store::PersistentAccessStore::open(&config_dir).ok())
-        .flatten();
+    let access_store = crate::access_book::current();
     let self_dev = crate::overlay::existing_pubkey_bytes();
     let records: Vec<Value> = crate::listing_snapshot::device_records();
     // The first record under each name (what a by-name lookup finds), and
