@@ -757,14 +757,11 @@ fi
 # fallback (the daemon never accepted the exec), which completes rc=0
 # without ever testing daemon death mid-exec. Probe with a trivial command
 # until one truly rides warm before starting the timed command.
-w4_probe=0
-while [ $w4_probe -lt 60 ]; do
-  if timeout 10 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v exec boxb -- /bin/true >/dev/null 2>"$WORK/W4probe.err" \
-     && grep -q "riding the local daemon's warm link" "$WORK/W4probe.err"; then
-    break
-  fi
-  w4_probe=$((w4_probe + 1))
-done
+# The daemon redials the retired link; block on the event that it holds a
+# direct link again, then probe once that the exec rides it.
+access_link_up "$DA" "$DB" || echo "## the link to boxb is not back"
+timeout 10 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v exec boxb -- /bin/true >/dev/null 2>"$WORK/W4probe.err"
+grep -q "riding the local daemon's warm link" "$WORK/W4probe.err" || echo "## the probe did not ride warm"
 ( timeout 25 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- \
     /bin/sh -c 'echo START; sleep 8; echo DONE' >"$WORK/WK.out" 2>"$WORK/WK.err" </dev/null
   echo $? >"$WORK/WK.rc" ) &
