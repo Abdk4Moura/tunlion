@@ -327,8 +327,9 @@ pub(crate) fn addressed_by_key(mut known: Vec<Known>) -> Vec<Known> {
 
 /// The `Enrol` the owner signs for `device`: with the name the owner confirmed
 /// (`want`, cleaned to a label), made distinct from every name already given
-/// ([`filament_peerloop::access_store::unique_device_name`]). No usable name
-/// leaves it unnamed. Reads the names given so far itself.
+/// ([`filament_peerloop::access_store::unique_device_name`]). With no usable
+/// name it takes the one the device would give itself (`device-1bec`), never
+/// none. Reads the names given so far itself.
 pub(crate) fn enrol_named(device: [u8; 32], until: Option<u64>, want: &str) -> tunlion_objects::Object {
     let mut taken: std::collections::BTreeMap<[u8; 32], String> = given_names_here().into_iter().collect();
     enrol_named_among(&mut taken, device, until, want)
@@ -342,11 +343,13 @@ pub(crate) fn enrol_named_among(
     until: Option<u64>,
     want: &str,
 ) -> tunlion_objects::Object {
-    let name = filament_peerloop::device_name::label(want).map(|w| filament_peerloop::access_store::unique_device_name(taken, &device, &w));
-    if let Some(n) = &name {
-        taken.insert(device, n.clone());
-    }
-    tunlion_objects::Object::Enrol { device, until, name }
+    // An `Enrol` always carries a name: what was asked for, else the name the
+    // device would give itself with nothing else to go on (`device-1bec`).
+    let wanted = filament_peerloop::device_name::label(want)
+        .unwrap_or_else(|| filament_peerloop::device_name::own_name(None, "", Some(&device)));
+    let name = filament_peerloop::access_store::unique_device_name(taken, &device, &wanted);
+    taken.insert(device, name.clone());
+    tunlion_objects::Object::Enrol { device, until, name: Some(name) }
 }
 
 /// The keys of every device that is a member of this mesh without a pairing
@@ -1335,6 +1338,24 @@ mod shown_tests {
 
     /// No screen prints a key name for a device that has a signed name.
     #[test]
+fn an_enrol_always_carries_a_name() {
+    let mut taken = std::collections::BTreeMap::new();
+    for (dev, want) in [([0x1b; 32], ""), ([0x2c; 32], "!!!"), ([0x3d; 32], "home box")] {
+        let o = enrol_named_among(&mut taken, dev, None, want);
+        let tunlion_objects::Object::Enrol { name, .. } = o else { panic!("an Enrol") };
+        let name = name.unwrap_or_else(|| panic!("{want:?}: the Enrol carries no name"));
+        assert!(!name.is_empty());
+        if want == "home box" {
+            assert_eq!(name, "home-box");
+        } else {
+            assert!(name.starts_with("device-"), "{want:?}: {name}");
+        }
+    }
+    let names: std::collections::BTreeSet<_> = taken.values().collect();
+    assert_eq!(names.len(), 3, "each its own name: {taken:?}");
+}
+
+#[test]
     fn a_key_name_is_shown_as_the_signed_name() {
         let key = [7u8; 32];
         let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;

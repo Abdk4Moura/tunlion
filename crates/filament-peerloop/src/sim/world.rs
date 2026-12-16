@@ -1026,7 +1026,7 @@ impl NodeState {
             owner(Object::Mesh { window: 24 * 3600, until: None })?;
             for name in fleet.member_names() {
                 if let Some(m) = fleet.member(name) {
-                    owner(Object::Enrol { device: m.device_pub(), until: None, name: None })?;
+                    owner(Object::Enrol { device: m.device_pub(), until: None, name: Some(name.to_string()) })?;
                 }
             }
             owner(Object::Grant(Grant { accounts: None,

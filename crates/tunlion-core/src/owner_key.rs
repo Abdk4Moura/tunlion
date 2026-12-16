@@ -504,7 +504,7 @@ pub(crate) fn bootstrap_rooted_store(
             },
         }),
         by_phrase(Object::Mesh { window: BOOTSTRAP_MESH_WINDOW_SECS, until: None }),
-        by_phrase(Object::Enrol { device: *me, until: None, name: None }),
+        by_phrase(Object::Enrol { device: *me, until: None, name: Some(crate::Core::own_device_name(dir)) }),
     ];
     let frames: Vec<Vec<u8>> = objects.iter().map(|s| s.encode()).collect();
     ps.insert_many_raw(&frames)
@@ -548,7 +548,7 @@ pub(crate) fn complete_rooted_store(
         .iter()
         .any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == *me));
     if !enrolled {
-        missing.push(Object::Enrol { device: *me, until: None, name: None });
+        missing.push(Object::Enrol { device: *me, until: None, name: Some(crate::Core::own_device_name(dir)) });
     }
     if !missing.is_empty() {
         let frames: Vec<Vec<u8>> = missing.iter().cloned().map(by_phrase).map(|s| s.encode()).collect();
@@ -820,7 +820,14 @@ pub(crate) fn enrol_device_checked(
     }
     let shown = device_label(dir, key);
     let label = |d: &DeviceKey| (d == key).then(|| shown.clone());
-    let signed = sign_owner_action(dir, Object::Enrol { device: *key, until: None, name: None }, signer, &label)?;
+    // The name this phone shows for it, unless that is only the key's own name
+    // (an unnamed device): then the name it would give itself.
+    let name = if filament_peerloop::device_ref::DeviceRef::is_key_name(&shown) {
+        filament_peerloop::device_name::own_name(None, "", Some(key))
+    } else {
+        shown.clone()
+    };
+    let signed = sign_owner_action(dir, Object::Enrol { device: *key, until: None, name: Some(name) }, signer, &label)?;
     ps.reload_incremental().map_err(|e| CoreError::Engine(e.to_string()))?;
     still_valid(&ps)?;
     ps.insert_signed(&signed).map_err(|e| CoreError::Refused(format!("the addition was not recorded: {e}")))?;
