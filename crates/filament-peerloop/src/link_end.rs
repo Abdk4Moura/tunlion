@@ -37,26 +37,16 @@ mod tests {
     /// CLI's reader all go through this module.
     #[test]
     fn no_other_file_spells_the_link_ended_words() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut stray = Vec::new();
-        for dir in ["crates/filament-peerloop/src", "cli/src"] {
-            let mut stack = vec![root.join(dir)];
-            while let Some(d) = stack.pop() {
-                for e in std::fs::read_dir(&d).unwrap().flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.extension().is_some_and(|x| x == "rs")
-                        && !p.ends_with("link_end.rs")
-                        && !p.file_name().unwrap().to_string_lossy().contains("test")
-                    {
-                        let src = std::fs::read_to_string(&p).unwrap();
-                        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
-                        if prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains("warm link died")) {
-                            stray.push(p.strip_prefix(&root).unwrap().display().to_string());
-                        }
-                    }
-                }
+        for (rel, path) in tunlion_source_scan::workspace_files(&["crates/filament-peerloop/src", "cli/src"]) {
+            let name = rel.rsplit('/').next().unwrap_or("");
+            if name == "link_end.rs" || name.contains("test") {
+                continue;
+            }
+            let src = tunlion_source_scan::read(path);
+            let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+            if prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains("warm link died")) {
+                stray.push(rel);
             }
         }
         assert!(stray.is_empty(), "these spell the link-ended words themselves: {stray:?}");

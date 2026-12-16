@@ -829,7 +829,7 @@ fn launchctl_bootstrap(domain: &str, plist: &Path) -> Result<()> {
 fn daemon_log_for_service() -> Result<PathBuf> {
     let log = crate::platform::Paths::config_path("daemon.log");
     if let Some(dir) = log.parent() {
-        std::fs::create_dir_all(dir)?;
+        secret_write::create_private_dir_all(dir)?;
     }
     Ok(log)
 }

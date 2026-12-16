@@ -304,7 +304,7 @@
         "crates/filament-peerloop/src/l3/resolve1.rs::plan",
         "crates/filament-peerloop/src/l3/names_svc.rs::register"
       ],
-      "guard": "crates/filament-peerloop/src/l3/resolve1.rs::no_code_spawns_the_resolver_cli",
+      "guard": "crates/tunlion-source-guards/tests/scan_extra_guard.rs::no_code_spawns_the_resolver_cli",
       "second_sources": []
     },
     "rules": {
@@ -350,7 +350,7 @@
         "cli/src/owner_ceremony.rs::begin",
         "cli/src/owner_ceremony.rs::sign_blocking"
       ],
-      "guard": "crates/filament-peerloop/tests/owner_actions_guard.rs::the_terminal_signs_and_queues_through_the_ceremony",
+      "guard": "crates/tunlion-source-guards/tests/owner_actions_guard.rs::the_terminal_signs_and_queues_through_the_ceremony",
       "second_sources": [
         {
           "surface": "crates",
@@ -382,7 +382,7 @@
       "code": [
         "crates/filament-peerloop/src/owner_authority.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/owner_authority_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/owner_authority_guard.rs",
       "second_sources": [
         {
           "surface": "cli",
@@ -411,7 +411,7 @@
       "code": [
         "crates/filament-peerloop/src/link_manager/liveness.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/link_verdict_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/link_verdict_guard.rs",
       "second_sources": []
     },
     "device_ref": {
@@ -421,7 +421,7 @@
       "code": [
         "crates/filament-peerloop/src/device_ref.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/device_ref_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/device_ref_guard.rs",
       "second_sources": [
         {
           "surface": "crates",
@@ -488,7 +488,7 @@
       "code": [
         "crates/filament-peerloop/src/recv/store.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/state_store_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/state_store_guard.rs",
       "second_sources": [
         {
           "surface": "cli",
@@ -515,7 +515,7 @@
       "code": [
         "crates/filament-peerloop/src/access_store.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/access_decision_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/access_decision_guard.rs",
       "second_sources": []
     },
     "async_loop": {
@@ -525,7 +525,7 @@
       "code": [
         "crates/filament-peerloop/src/recv/dispatch/recv_loop.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/async_loop_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/async_loop_guard.rs",
       "second_sources": []
     },
     "link_sync": {
@@ -662,7 +662,7 @@
         "crates/filament-peerloop/src/owner_actions.rs::refusal",
         "crates/filament-peerloop/src/owner_actions.rs::applicable"
       ],
-      "guard": "crates/filament-peerloop/tests/owner_actions_guard.rs::the_owner_actions_rule_has_one_owner",
+      "guard": "crates/tunlion-source-guards/tests/owner_actions_guard.rs::the_owner_actions_rule_has_one_owner",
       "second_sources": []
     }
   },

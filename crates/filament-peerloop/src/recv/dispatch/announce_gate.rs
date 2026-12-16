@@ -203,16 +203,10 @@ mod tests {
     /// the other was the reason this file exists).
     #[test]
     fn the_refusal_texts_are_composed_in_one_file() {
-        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recv/dispatch");
-        let mut files = Vec::new();
-        for sub in ["handlers", "phases"] {
-            for e in std::fs::read_dir(here.join(sub)).unwrap() {
-                let p = e.unwrap().path();
-                if p.extension().is_some_and(|x| x == "rs") {
-                    files.push(p);
-                }
-            }
-        }
+        let files: Vec<_> = tunlion_source_scan::workspace_files(&["crates/filament-peerloop/src/recv/dispatch"])
+            .into_iter()
+            .filter(|(rel, _)| rel.contains("/handlers/") || rel.contains("/phases/"))
+            .collect();
         let banned = [
             concat!("ignored: stale ", "sequence"),
             concat!("its key is ", "revoked here"),
@@ -222,13 +216,13 @@ mod tests {
             concat!("joined with a group key has no ", "overlay route"),
         ];
         let mut found = Vec::new();
-        for f in files {
-            let src = std::fs::read_to_string(&f).unwrap();
+        for (rel, f) in files {
+            let src = tunlion_source_scan::read(&f);
             // Test modules may quote a text to assert it.
             let code = src.split("#[cfg(test)]").next().unwrap();
             for b in banned {
                 if code.contains(b) {
-                    found.push(format!("{}: `{b}`", f.file_name().unwrap().to_string_lossy()));
+                    found.push(format!("{rel}: `{b}`"));
                 }
             }
         }
