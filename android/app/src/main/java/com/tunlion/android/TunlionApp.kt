@@ -461,7 +461,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             var ownerAction by remember { mutableStateOf<CoreOwnerActionRequest?>(null) }
                             var asking by remember { mutableStateOf<CoreOwnerActionKind?>(null) }
                             if (device != null) asking?.let { kind ->
-                                OwnerActionAsk(kind, device, status.devices,
+                                OwnerActionAsk(core, kind, device, status.devices,
                                     onRequest = { asking = null; ownerAction = it }, onDismiss = { asking = null })
                             }
                             ownerAction?.let { request ->
@@ -488,7 +488,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 onOwnerAction = { kind ->
                                     device.deviceKey?.let {
                                         when (kind) {
-                                            CoreOwnerActionKind.RENAME, CoreOwnerActionKind.NEVER, CoreOwnerActionKind.GRANT -> asking = kind
+                                            CoreOwnerActionKind.RENAME, CoreOwnerActionKind.NEVER, CoreOwnerActionKind.GRANT, CoreOwnerActionKind.REVOKE -> asking = kind
                                             else -> ownerAction = CoreOwnerActionRequest(kind, it)
                                         }
                                     }
@@ -813,6 +813,7 @@ private fun DeviceDetails(
         SecondaryButton("Freeze…", enabled = !busy, destructive = true, modifier = Modifier.testTag("owner-freeze")) { onOwnerAction(CoreOwnerActionKind.FREEZE) }
         SecondaryButton("Unfreeze…", enabled = !busy, modifier = Modifier.testTag("owner-unfreeze")) { onOwnerAction(CoreOwnerActionKind.UNFREEZE) }
         SecondaryButton("Rename…", enabled = !busy, modifier = Modifier.testTag("owner-rename")) { onOwnerAction(CoreOwnerActionKind.RENAME) }
+        SecondaryButton("Revoke a grant…", enabled = !busy, modifier = Modifier.testTag("owner-revoke")) { onOwnerAction(CoreOwnerActionKind.REVOKE) }
         SecondaryButton("Never allow…", enabled = !busy, modifier = Modifier.testTag("owner-never")) { onOwnerAction(CoreOwnerActionKind.NEVER) }
         SecondaryButton("Let another device use this one…", enabled = !busy, modifier = Modifier.testTag("owner-grant")) { onOwnerAction(CoreOwnerActionKind.GRANT) }
     }
