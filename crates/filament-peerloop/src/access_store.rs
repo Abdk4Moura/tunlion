@@ -3535,7 +3535,7 @@ impl SharedAccessStore {
     }
 
     /// Publish [`mesh_members`]; computed where the cut snapshot is.
-    pub fn set_mesh_members(&self, members: Option<BTreeSet<DeviceKey>>) {
+    fn set_mesh_members(&self, members: Option<BTreeSet<DeviceKey>>) {
         *self.mesh_members.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = members;
     }
 
