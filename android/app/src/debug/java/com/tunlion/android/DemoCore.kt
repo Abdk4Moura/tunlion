@@ -14,7 +14,7 @@ class DemoCore : TunlionCore {
         demo("build-01", true, "direct", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
         demo("nas", true, "relayed", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE),
         demo("old-desktop", false, null, CoreRelationship.FLEET, send = CoreAccessState.UNKNOWN,
-            link = LinkState.Offline("3 days ago")),
+            link = LinkState.Offline("3 days ago"), frozen = true),
         demo("jane-laptop", true, "direct", CoreRelationship.PAIRED, send = CoreAccessState.PENDING),
         demo("ci-runner-7", null, null, CoreRelationship.TEMPORARY, send = CoreAccessState.BLOCKED, expiry = "ends today at 18:00"),
     )
@@ -79,15 +79,25 @@ class DemoCore : TunlionCore {
     }
 
     private fun demo(name: String, online: Boolean?, route: String?, rel: CoreRelationship,
-        send: CoreAccessState, expiry: String? = null, link: LinkState? = null) = CoreDevice(
+        send: CoreAccessState, expiry: String? = null, link: LinkState? = null, frozen: Boolean = false) = CoreDevice(
         id = "demo-$name", name = name, online = online, route = route,
         plainLine = "Sample device for the design demo.", canSendFiles = send == CoreAccessState.AVAILABLE,
-        canOpenShell = false, relationship = rel, expiry = expiry,
+        canOpenShell = false, relationship = rel, expiry = expiry, revoked = frozen,
+        deviceKey = name.toByteArray().joinToString("") { "%02x".format(it) }.padEnd(64, '0'),
         link = link ?: linkFromPresence(online, route, null),
         actions = listOf(CoreAction(CoreActionKind.SEND, send, "Sample state"),
             CoreAction(CoreActionKind.RECEIVE_INBOX, CoreAccessState.AVAILABLE, "Sample state")))
     // Settings > Owner keys: the chip key's first screen. Setting up makes a
     // real Keystore key and checks its attestation; the core adds nothing.
-    override suspend fun ownerKey(): CoreOwnerKeyState = CoreOwnerKeyState.NOT_SET_UP
+    // The demo phone is an owner phone, so the device page shows the owner's actions.
+    override suspend fun ownerKey(): CoreOwnerKeyState = CoreOwnerKeyState.READY
+    override suspend fun ownerGrants(): List<CoreOwnerGrant> = listOf(
+        CoreOwnerGrant("a1", "Let laptop open a shell on nas, until revoked", "nas", true),
+        CoreOwnerGrant("a2", "Let build-01 send files to nas, until Fri 15 Jan", "nas", true))
+    override suspend fun ownerActionBegin(request: CoreOwnerActionRequest): CoreOwnerActionResult<CoreOwnerActionScreen> =
+        CoreOwnerActionResult.Ok(CoreOwnerActionScreen("Demo: ${request.kind.name.lowercase()} a device", listOf("Nothing is changed in the demo."),
+            emptyList(), "Go on?", false))
+    override suspend fun ownerActionAnswer(request: CoreOwnerActionRequest, keep: List<String>, consent: Boolean): CoreOwnerActionResult<List<String>> =
+        CoreOwnerActionResult.Ok(listOf("Demo: done."))
     override suspend fun enrolOwnerKey(publicKey: ByteArray, words: String): CoreResult = no()
 }
