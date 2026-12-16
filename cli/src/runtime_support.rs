@@ -11,6 +11,7 @@
 //! exact condition. read_owner_only_file's attributes are statements inside it and
 //! travel with the body, and its dependency read_owner_only_fd is a cfg PAIR, so no
 //! import here needs a gate. Two spawns travel inside spawn_session_pumps.
+pub(crate) use filament_peerloop::recv::events::next_ev;
 use crate::conn::Conn;
 use crate::identity_state::certify_local_device;
 use crate::net::Ev;
@@ -310,56 +311,6 @@ pub(crate) fn stop_managed_service(pid: u32) -> bool {
         // Not a managed daemon (a detached foreground `up`, or no systemd):
         // the caller falls back to a plain kill.
         None => false,
-    }
-}
-
-/// Receive the next event; while a rejoin window is open, tick every second
-/// so the window can expire AND the countdown stays visible (C22, "45s"
-/// frozen on screen reads as broken).
-pub(crate) async fn next_ev(
-    rx: &mut mpsc::UnboundedReceiver<Ev>,
-    conn: &Conn,
-    suppress_countdown: bool,
-) -> Result<Option<Ev>> {
-    if let Some(since) = conn.rejoin.waiting_rejoin {
-        if since.elapsed() > conn.rejoin.rejoin_window {
-            ui::clear_sticky();
-            // "unreachable" is what the exit-code taxonomy classifies on (6):
-            // the peer is gone, which is not the same failure as a refusal or a
-            // network outage on this side, and a script must be able to tell.
-            bail!(
-                "peer unreachable: disconnected and did not come back within {}s (partial state kept for resume)",
-                conn.rejoin.rejoin_window.as_secs()
-            );
-        }
-        if !suppress_countdown {
-            let left = conn
-                .rejoin
-                .rejoin_window
-                .saturating_sub(since.elapsed())
-                .as_secs();
-            ui::sticky(&format!(
-                "  {} {}",
-                ui::pulse(),
-                ui::paint(
-                    ui::Tone::Dim,
-                    &format!("holding the line, {left}s for them to come back (Ctrl-C to stop)")
-                ),
-            ));
-        }
-        match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
-            Ok(Some(ev)) => Ok(Some(ev)),
-            Ok(None) => Err(anyhow!("signaling channel closed")),
-            Err(_) => Ok(None), // tick
-        }
-    } else {
-        // C30: never block indefinitely, a 2s tick lets the convergent
-        // session repair lost emits even when no events arrive.
-        match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
-            Ok(Some(ev)) => Ok(Some(ev)),
-            Ok(None) => Err(anyhow!("signaling channel closed")),
-            Err(_) => Ok(None), // tick
-        }
     }
 }
 
