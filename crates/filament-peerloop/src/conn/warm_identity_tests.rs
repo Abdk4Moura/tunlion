@@ -10785,3 +10785,30 @@ async fn lan_dedup_and_paths_require_verdict_up() {
         "Down LAN link must not block LAN discovery dedup"
     );
 }
+
+
+/// A temporary-access link has no device identity (nobody paired), but the
+/// code ceremony authenticated its session. The liveness registry judges it
+/// like every held link: after its first probe answer it is Up (never
+/// Proving for its whole life), and when its transport dies it is Down.
+#[tokio::test]
+async fn a_code_session_link_is_judged_up_then_down_like_any_held_link() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let t = FakeQuic::flowing();
+    let mut link = direct_link("sid-temp", "temp", "temp", t.clone());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    conn.links.insert("sid-temp".into(), link);
+    conn.bind_code_session("sid-temp", ("fp-a", "fp-b"), "ceremony");
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(conn.link_liveness("sid-temp"), crate::link_manager::liveness::Liveness::Up { .. }),
+        "a link the code ceremony authenticated stayed {:?} after its probe was answered",
+        conn.link_liveness("sid-temp")
+    );
+    t.alive.store(false, Ordering::Relaxed);
+    conn.observe_heartbeats();
+    assert_eq!(conn.link_liveness("sid-temp"), crate::link_manager::liveness::Liveness::Down, "a dead temporary link still reads as carrying");
+}

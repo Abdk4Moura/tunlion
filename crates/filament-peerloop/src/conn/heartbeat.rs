@@ -29,7 +29,7 @@ impl Conn {
                 pid,
                 link.transport_id,
                 t,
-                verified_identity(self, link, &lan_devices),
+                verified_identity(self, pid, link, &lan_devices),
                 now,
             ) {
                 suspect.push(intent);
@@ -119,11 +119,16 @@ impl Conn {
 
 fn verified_identity(
     conn: &Conn,
+    pid: &str,
     link: &Link,
     lan_devices: &[(String, String)],
 ) -> bool {
     (link.trusted && link.verified_name.is_some())
         || crate::access_gate::peer_device_key(link).is_some()
+        // A temporary-access link has no device identity: the code ceremony
+        // authenticated its session, which is the same standing for judging
+        // that it answers (never Proving for its whole life).
+        || conn.code_session.as_ref().is_some_and(|c| c.sid() == pid)
         || link
             .authenticated_device_name(
                 lan_devices,
