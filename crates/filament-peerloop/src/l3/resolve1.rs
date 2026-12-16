@@ -44,7 +44,9 @@ mod bus {
             .map_err(|e| format!("systemd-resolved: {e}"))
     }
 
-    pub fn ifindex(dev: &str) -> Result<i32, String> {
+    /// The link's index. resolved shares this daemon's network namespace in
+    /// every real install (a container does not see the host's system bus).
+    pub fn link_index(dev: &str) -> Result<i32, String> {
         let c = std::ffi::CString::new(dev).map_err(|e| e.to_string())?;
         match unsafe { libc::if_nametoindex(c.as_ptr()) } {
             0 => Err(format!("no link {dev}")),
@@ -59,7 +61,7 @@ mod bus {
     /// Apply (`Some`) or revert (`None`) one link.
     pub fn apply(dev: &str, plan: Option<&LinkPlan>) -> Result<(), String> {
         let m = manager()?;
-        let i = ifindex(dev)?;
+        let i = link_index(dev)?;
         let Some(p) = plan else { return call(&m, "RevertLink", "RevertLink", &(i,)) };
         let r = (|| {
             // Default route false FIRST, so the link is never a default DNS
@@ -81,14 +83,14 @@ mod bus {
 
     /// Does `dev` have `server` as a DNS server?
     pub fn has_dns(dev: &str, server: Ipv6Addr) -> bool {
-        let (Ok(m), Ok(i)) = (manager(), ifindex(dev)) else { return false };
+        let (Ok(m), Ok(i)) = (manager(), link_index(dev)) else { return false };
         let rows: Vec<(i32, i32, Vec<u8>)> = m.get_property("DNS").unwrap_or_default();
         rows.iter().any(|(l, f, a)| *l == i && *f == AF_INET6 && a[..] == server.octets()[..])
     }
 }
 
 #[cfg(all(target_os = "linux", feature = "l3"))]
-pub use bus::{apply, domains, has_dns, ifindex};
+pub use bus::{apply, domains, has_dns, link_index};
 
 #[cfg(test)]
 mod tests {

@@ -673,7 +673,7 @@ fn host_domains(dev: &str, search: &[String]) -> Vec<String> {
     #[cfg(target_os = "linux")]
     if let Ok(rows) = super::resolve1::domains() {
         // No such link yet: it holds no domains, so nothing to skip.
-        return dns::resolved_domains(&rows, super::resolve1::ifindex(dev).unwrap_or(0));
+        return dns::resolved_domains(&rows, super::resolve1::link_index(dev).unwrap_or(0));
     }
     let _ = dev;
     search.to_vec()

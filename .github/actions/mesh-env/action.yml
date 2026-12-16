@@ -1,0 +1,14 @@
+name: mesh-env
+description: "The real-mesh environment: the built binary, the backend Python dependencies, the tools the namespaces need."
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      with: {name: tunlion-bin, path: bin}
+    - shell: bash
+      run: |
+        chmod +x bin/tunlion
+        python3 -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/bin/pip" install -q -r backend/requirements.txt
+        sudo apt-get install -y -q iptables iproute2 >/dev/null
+        echo "MESH_PY=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
