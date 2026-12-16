@@ -941,6 +941,7 @@ impl RecvLoop<'_> {
                 // these is not one to accept a meeting place from.
                 let broker = conn.link(&pid).and_then(|l| {
                     Some(crate::recv::revocation::BrokeredBy {
+                        // claimed_key: a verified fleet hello admits the key with no possession proof recorded; the hello check, not the binding, is the proof here.
                         device_pub: l.claimed_key()?,
                         owner_pub: l.identity_user_pub?,
                         expires: l.identity_cert_expires?,

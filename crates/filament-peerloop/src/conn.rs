@@ -573,6 +573,20 @@ impl Link {
         self.identity_device_pub
     }
 
+    /// The key this link names for a TEARDOWN SWEEP (a cut, a revocation, a
+    /// lapsed access, a superseded link): any claim, proven or not, because a
+    /// link that names a revoked key must close whatever its proof state. A
+    /// decision never reads this (`access_gate::peer_device_key`).
+    pub fn swept_key(&self) -> Option<[u8; 32]> {
+        self.identity_device_pub
+    }
+
+    /// The key of a link a verified fleet hello admitted (no possession proof
+    /// is recorded for it: the hello's certificate check is the proof).
+    pub fn fleet_admitted_key(&self) -> Option<[u8; 32]> {
+        self.fleet_admitted().then_some(self.identity_device_pub).flatten()
+    }
+
     /// Was this link's identity proven by possession of the key on this link?
     /// The one place that compares the binding.
     pub fn is_proven(&self) -> bool {

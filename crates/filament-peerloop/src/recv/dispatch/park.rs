@@ -161,6 +161,7 @@ pub async fn park_on_deny(
     let (binding_proven, device_pub, generation) = match conn.link(pid) {
         Some(l) => (
             l.is_proven(),
+            // claimed_key: only an UNPROVEN, known identity parks; the hold is bound to the claim until it is proved.
             l.claimed_key(),
             l.generation,
         ),

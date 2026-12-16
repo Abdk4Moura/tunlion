@@ -396,8 +396,7 @@ pub fn lan_duplicates_for(conn: &Conn, our_pub: &[u8; 32], device_pub: &[u8; 32]
         .iter()
         .filter(|(pid, l)| {
             l.direct_route == lan::ROUTE_LAN
-                && l.fleet_admitted()
-                && l.claimed_key().as_ref() == Some(device_pub)
+                && l.fleet_admitted_key().as_ref() == Some(device_pub)
                 && matches!(
                     conn.link_liveness(pid),
                     crate::link_manager::liveness::Liveness::Up { .. }

@@ -51,6 +51,7 @@ pub fn shell_gate(conn: &Conn, pid: &str) -> ShellGate {
     let stale_cert = link
         .and_then(|l| {
             let peer_user = l.identity_user_pub?;
+            // claimed_key: the cert check compares the key the link CLAIMS with its user key (one key = the owner device); no decision rests on it.
             if l.claimed_key() == Some(peer_user) {
                 return None;
             }

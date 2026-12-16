@@ -76,3 +76,31 @@ fn no_file_outside_the_identity_machine_compares_the_link_binding() {
     }
     assert!(bad.is_empty(), "ask Link::is_proven / proved_key, not the binding:\n{}", bad.join("\n"));
 }
+
+/// A site that needs the key a link merely CLAIMS says why, on the line above
+/// (`// claimed_key: ...`). Decisions use peer_device_key, sweeps swept_key,
+/// proof-bound uses proved_key.
+#[test]
+fn every_use_of_a_claimed_key_says_why() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    let mut bad = Vec::new();
+    for f in files {
+        let rel = f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        if OWNERS.contains(&rel.as_str()) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&f).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if line.contains(".claimed_key()") && !line.trim_start().starts_with("//") {
+                let said = i > 0 && lines[i - 1].contains("claimed_key:");
+                if !said {
+                    bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "say why the claim is needed (// claimed_key: ...):\n{}", bad.join("\n"));
+}
