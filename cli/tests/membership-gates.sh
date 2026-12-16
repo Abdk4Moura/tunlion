@@ -24,7 +24,10 @@ DC="$WORK/charlie"
 source "$HERE/lib/fixture.sh"
 trap fixture_cleanup EXIT
 
-wait_log() { local i; for i in $(seq 1 $(( $3 * 2 ))); do grep -qE "$2" "$1" 2>/dev/null && return 0; sleep 0.5; done; return 1; }
+# Blocks until a line matching $2 is written to $1 AFTER this call (tail -F ends
+# on the line, or at the bound $3): an event, not a poll.
+watch_refusal() { local n; n=$(wc -l <"$WORK/up.log"); { grep -qE "frozen or removed in access store" < <(timeout 60 tail -n +$((n+1)) -F "$WORK/up.log" 2>/dev/null); } & WATCH=$!; }
+wait_new_line() { local n; n=$(wc -l <"$1"); grep -qE "$2" < <(timeout "$3" tail -n +$((n+1)) -F "$1" 2>/dev/null); }
 
 start_backend
 init_owner "$DA"
@@ -97,14 +100,15 @@ refusals() { grep -c "frozen or removed in access store" "$WORK/up.log" 2>/dev/n
 ref_before=$(refusals)
 # Immediately: the acceptor refuses bravo on the freeze in its access store,
 # though bravo still holds a valid owner-signed certificate: the store decides.
+watch_refusal
 fs_cli 60 env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- 'echo POST-OK' 2>&1
 post=$(fs_out)
+wait "$WATCH" 2>/dev/null
 # rc from the RECORDED code, not $?: $? here is the status of `fs_out`'s cat, which
 # always succeeds, so rc was constant 0 and this gate could not observe a refusal at all.
 rc=$(fs_rc)
 # The refusal is logged by the owner when the cut device's daemon next says hello:
 # wait for that event (a refusal that never comes is the failure below).
-for _ in $(seq 1 60); do [ "$(refusals)" -gt "$ref_before" ] && break; sleep 0.5; done
 ref_after=$(refusals)
 echo "## (shell after revoke) rc=$rc owner refusals: $ref_before -> $ref_after"
 # A nonzero exit alone is satisfied by ANY failure (a dead link, a timeout, a
@@ -122,7 +126,7 @@ say "B2: once the freeze reaches charlie, it no longer lists the frozen device, 
 # The freeze command returned once every linked member (charlie) held the change
 # (access_freeze confirms it). The sibling's record of the device goes with the
 # daemon's next sweep, which says so in its log: wait for that event.
-wait_log "$WORK/upC.log" "lapsed or ended" 60 || true
+wait_new_line "$WORK/upC.log" "lapsed or ended" 60 || true
 fs_cli 45 env TUNLION_CONFIG_DIR="$DC" "$BIN" --server "$SERVER" devices 2>&1
 charlie_after=$(fs_out)
 # Assert on the FLEET section only, and require it to be there first: the
@@ -136,11 +140,12 @@ else
   ok "gateB2: charlie no longer lists frozen bravo once the freeze reached it"
 fi
 # And the acceptor still refuses bravo if presented again (both halves).
+watch_refusal
 fs_cli 60 env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- 'echo AGAIN-OK' 2>&1
 again=$(fs_out)
+wait "$WATCH" 2>/dev/null
 # Same correction as gateB: $? would be the cat's status and the gate would be constant-false.
 rc2=$(fs_rc)
-for _ in $(seq 1 60); do [ "$(refusals)" -gt "$ref_after" ] && break; sleep 0.5; done
 ref_again=$(refusals)
 echo "## (shell after refresh) rc=$rc2 owner refusals: $ref_after -> $ref_again"
 if [ "$rc2" -eq 0 ] || echo "$again" | grep -q "AGAIN-OK"; then

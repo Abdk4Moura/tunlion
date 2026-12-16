@@ -179,6 +179,64 @@ pub(crate) fn devices_info(name: &str) -> Option<(u64, Option<String>, Option<St
 /// The tier no longer changes the sentence, because the tier does not change
 /// the fact. If renewal is ever built, this is where the distinction earns its
 /// way back, and not before.
+#[cfg(test)]
+mod presence_tests {
+    use super::presence;
+    use serde_json::{json, Value};
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn warm(links: &[(&str, Option<[u8; 32]>)]) -> Value {
+        json!({"links": links.iter().map(|(n, k)| json!({"name": n, "key": k.map(hex::encode).unwrap_or_default(), "warm": true})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn a_link_whose_peer_is_there_is_online_whatever_the_stamp() {
+        assert_eq!(presence(Some(&warm(&[("mac", Some([1; 32]))])), "mac", Some([1; 32])), Some(true));
+    }
+
+    /// Names match exactly, as stored: no case folding.
+    #[test]
+    fn names_match_exactly() {
+        assert_eq!(presence(Some(&warm(&[("Mac", None)])), "mac", None), Some(false));
+        assert_eq!(presence(Some(&warm(&[("mac", None)])), "Mac", None), Some(false));
+    }
+
+    /// A frozen peer's link failed its ping and is dropped from the replies.
+    #[test]
+    fn a_daemon_link_that_failed_its_ping_is_offline() {
+        assert_eq!(presence(Some(&warm(&[])), "mac", Some([1; 32])), Some(false));
+    }
+
+    /// "Online" is the link verdict and nothing else: a stamp, however fresh,
+    /// never makes a device online. A killed peer used to read online again
+    /// ~20 s after its kill because the daemon's own liveness stamp (written
+    /// while the verdict still read Up) was read back as "a process here saw
+    /// it now"; `lastSeen` is display history.
+    #[test]
+    fn a_fresh_stamp_never_makes_a_device_online() {
+        assert_eq!(presence(Some(&warm(&[])), "dvps", None), Some(false));
+        assert_eq!(presence(Some(&warm(&[("other", None)])), "mac", None), Some(false));
+    }
+
+    /// A device is its key: the link of a device that goes by the same name
+    /// does not make this one online.
+    #[test]
+    fn a_link_of_another_device_with_the_same_name_does_not_make_this_one_online() {
+        let (old, new) = ([1; 32], [2; 32]);
+        let w = warm(&[("b", Some(new))]);
+        assert_eq!(presence(Some(&w), "b", Some(new)), Some(true));
+        assert_eq!(presence(Some(&w), "b", Some(old)), Some(false));
+    }
+
+    /// #217: no daemon answer is unknown, never offline and never online.
+    #[test]
+    fn with_no_daemon_nothing_is_said() {
+        assert_eq!(presence(None, "mac", None), None);
+        assert_eq!(presence(None, "mac", Some([1; 32])), None);
+    }
+}
+
 /// THE device-expiry sentence, so one device never reads "cert expires in
 /// 90d" on one screen and "no expiry" on another. Pure.
 pub(crate) fn cert_expiry_text(cert_expires: Option<u64>, now: u64) -> String {
