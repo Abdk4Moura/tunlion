@@ -491,8 +491,31 @@ class LocalMesh:
                 return r.get("name")
         return None
 
+    LOOKS = [["status"], ["status", "--json"], ["devices"], ["devices", "--json"], ["id"], ["id", "--json"],
+             ["grants"], ["addr"], ["expose", "--list"], ["pending"], ["history"], ["set"], []]
+
+    def _looks_leave_empty(self, st):
+        """A command that only looks makes nothing: on a fresh device (no
+        setup, no join, or reset) every read verb leaves its config dir as it
+        was, empty. Run on a scratch copy of that state: an empty directory."""
+        out = {}
+        for l in st.labels:
+            if st.d(l).hist != m.FRESH or (os.path.isdir(self.devs[l].dir) and os.listdir(self.devs[l].dir)):
+                continue
+            scratch = tempfile.mkdtemp(prefix="look-", dir=os.path.dirname(self.devs[l].dir))
+            env = dict(self.env(self.devs[l]), TUNLION_CONFIG_DIR=scratch)
+            try:
+                for args in self.LOOKS:
+                    subprocess.run([self.bin, *args], env=env, text=True, capture_output=True,
+                                   stdin=subprocess.DEVNULL, timeout=30)
+                out[l] = not os.listdir(scratch)
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
+        return out
+
     def observe(self, st):
         obs = {"names": {}, "l3": {}, "dns": {}, "members": [], "exec": {}, "send": {}}
+        obs["looks_empty"] = self._looks_leave_empty(st)
         up = [l for l in st.labels if st.d(l).online and st.d(l).hist != m.FRESH]
         key_label = {self._addr(l): l for l in up}
         deadline = time.time() + BOUND

@@ -341,7 +341,7 @@ pub(crate) fn same_owner_key() -> Option<[u8; 32]> {
 /// This device's own certificate as stored, WITHOUT the expiry check: for
 /// saying "your access expired" truthfully, never for authorizing anything.
 pub(crate) fn own_cert_ignoring_expiry() -> Option<identity::DeviceCert> {
-    let overlay_pub = crate::overlay::overlay_pubkey_bytes().ok()?;
+    let overlay_pub = crate::overlay::existing_pubkey_bytes()?;
     crate::devices_store::store().own_cert_ignoring_expiry(&overlay_pub)
 }
 

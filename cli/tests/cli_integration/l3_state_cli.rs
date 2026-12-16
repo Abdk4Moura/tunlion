@@ -86,6 +86,15 @@ fn expose_without_peer_in_a_pipe_is_refused_with_a_working_command() {
 #[test]
 fn addr_json_reports_l3_down_and_identity_only() {
     let dir = temp_config("addr");
+    // A directory with no key has no address: a look says so (exit 9) and
+    // makes nothing.
+    let none = run(&dir, &["addr", "--json"]);
+    assert_eq!(none.status.code(), Some(9), "{none:?}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "a look made something");
+    let phrase = format!("{}.phrase.txt", dir.display());
+    let setup = run(&dir, &["setup", "--posture", "files", "--primary-device", "--name", "addr-test", "--phrase-out", &phrase, "--yes"]);
+    assert!(setup.status.success(), "{setup:?}");
+    let _ = std::fs::remove_file(&phrase);
     let out = run(&dir, &["addr", "--json"]);
     assert!(
         out.status.success(),

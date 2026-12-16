@@ -36,6 +36,7 @@ send, ping_ip, ping_name. Args are device labels: `d`, or `a` and `b`.
     names        {"a": {"b": "dovm"}}           viewer -> device -> name shown
     exec, send   {"a>b": "ok|not-granted|not-member|offline|revoked"}
     reset_empty  {"a": true}                    config dir empty after reset
+    looks_empty  {"a": true}                    every read verb on a fresh dir leaves it empty
 
 Canonical outcomes (`model.OUTCOMES`): `ok`, `not-granted` (production
 `Code::NotGranted`), `not-member` (a peer the engine does not count),

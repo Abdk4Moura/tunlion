@@ -177,6 +177,15 @@ pub struct OverlayKey {
     path: PathBuf,
 }
 
+/// Set once by a command that only looks: from then on this process makes no
+/// overlay key, so a look at a directory leaves it as found.
+static KEY_MINT_FORBIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Forbid making an overlay key in this process (a read-only command).
+pub fn forbid_key_mint() {
+    KEY_MINT_FORBIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The overlay key file name, relative to the config root.
 pub const OVERLAY_KEY_FILE: &str = "overlay.ed25519";
 
@@ -204,6 +213,9 @@ impl OverlayKey {
     pub fn load_pkcs8(&self) -> Result<Vec<u8>> {
         match std::fs::read(&self.path) {
             Ok(bytes) => Ok(bytes),
+            Err(_) if KEY_MINT_FORBIDDEN.load(std::sync::atomic::Ordering::Relaxed) => {
+                anyhow::bail!("this device has no key yet; `tunlion setup` or `tunlion join` makes it")
+            }
             Err(_) => {
                 let rng = ring::rand::SystemRandom::new();
                 let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)

@@ -117,7 +117,10 @@ async fn devices_listing() -> Option<Value> {
 async fn addr(device: Option<&str>) -> Result<Value> {
     let l3_status = crate::l3_state::current().await;
     let Some(name) = device else {
-        let id = crate::overlay::load_identity()?;
+        // A look makes no key: none yet is the answer `id` gives.
+        let Ok(id) = crate::overlay::load_identity() else {
+            return Err(crate::identity_flow::no_identity(crate::exit_codes::json_mode()));
+        };
         let my_name = crate::config_get("name").unwrap_or_else(crate::l3::hostname);
         let mesh_name = crate::l3::sanitize_host(&my_name);
         return Ok(json!({

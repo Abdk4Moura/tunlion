@@ -286,6 +286,8 @@ def expect(s: State) -> dict:
         "names": names,
         "exec": execs, "send": sends,
         "reset_empty": {l: True for l in ls if s.d(l).hist == FRESH},
+        # A look (status, devices, id, ...) makes nothing on a fresh device.
+        "looks_empty": {l: True for l in ls if s.d(l).hist == FRESH},
     }
 
 

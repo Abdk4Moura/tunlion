@@ -204,6 +204,11 @@ impl Paths {
             return Ok(0);
         }
         let repaired = repair_sensitive_permissions_in(&dir)?;
+        // A directory with nothing in it has nothing to repair and nothing to
+        // stamp: a read of a fresh directory leaves it empty.
+        if std::fs::read_dir(&dir).map_or(true, |mut d| d.next().is_none()) {
+            return Ok(repaired);
+        }
         // Best-effort stamp: a failure to write it just means the sweep runs
         // once more next time, which is acceptable for a migration.
         let _ = SecretFile::write_str(&stamp, &MIGRATION_VERSION.to_string());

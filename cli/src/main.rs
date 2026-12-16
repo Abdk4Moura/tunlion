@@ -805,24 +805,35 @@ fn config_set(key: &str, value: &str) -> Result<()> {
 }
 
 pub(crate) fn display_name() -> String {
+    display_name_of(crate::overlay::overlay_pubkey_bytes().ok().as_ref())
+}
+
+/// The name for the device whose key is `key` (none yet: no key is made to
+/// find out). A configured name, else the host's, with the key's suffix when
+/// the mesh could not serve the bare one.
+pub(crate) fn display_name_of(key: Option<&[u8; 32]>) -> String {
     if let Ok(n) = std::env::var("TUNLION_NAME") {
         return n;
     }
     if let Some(n) = config_get("name") {
         return n;
     }
-    default_display_name()
+    default_display_name_of(key)
 }
 
 /// The computed display name when nothing is configured: the short hostname
 /// (`laptop`, not `robin@laptop.home.lan`). Kept separate so the settings
 /// readout can show the true default.
 pub(crate) fn default_display_name() -> String {
+    default_display_name_of(crate::overlay::overlay_pubkey_bytes().ok().as_ref())
+}
+
+fn default_display_name_of(key: Option<&[u8; 32]>) -> String {
     let label = short_host_label(&crate::platform::os_hostname().unwrap_or_default());
     // A host name the mesh cannot serve (`localhost`, `b`) takes the key suffix.
-    match crate::overlay::overlay_pubkey_bytes() {
-        Ok(k) => filament_peerloop::access_store::servable_name(&label, &k),
-        Err(_) => label,
+    match key {
+        Some(k) => filament_peerloop::access_store::servable_name(&label, k),
+        None => label,
     }
 }
 

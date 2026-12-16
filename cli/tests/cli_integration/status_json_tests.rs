@@ -113,3 +113,39 @@ fn supervised_up_without_ready_pipe_reaches_serving() {
 
     assert!(serving, "supervised up never reached health == serving: {last_stdout}");
 }
+
+/// A command that only looks makes nothing. On a directory with nothing in it
+/// every read verb (human and `--json`) leaves it empty: no key, no
+/// certificate, no stamp. Only `setup`, `join` and the verbs that sign create
+/// identity. (`doctor` is not one of them: it probes the network and keeps a
+/// DNS cache.)
+#[test]
+fn a_look_leaves_a_fresh_directory_empty() {
+    let looks: &[&[&str]] = &[
+        &["status"], &["status", "--json"], &["devices"], &["devices", "--json"], &["id"], &["id", "--json"],
+        &["grants"], &["grants", "--json"], &["addr"], &["addr", "--json"], &["expose", "--list"],
+        &["pending"], &["pending", "--json"], &["owner"], &["history"], &["set"], &["set", "name"], &[],
+    ];
+    let mut wrote = Vec::new();
+    for (i, args) in looks.iter().enumerate() {
+        let dir = std::env::temp_dir().join(format!("tunlion-look-{}-{i}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cfg")).unwrap();
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let _ = Command::new(env!("CARGO_BIN_EXE_tunlion"))
+            .env("TUNLION_CONFIG_DIR", dir.join("cfg"))
+            .env("HOME", dir.join("home"))
+            .env("TUNLION_NONINTERACTIVE", "1")
+            .args(*args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run tunlion");
+        let left: Vec<String> =
+            std::fs::read_dir(dir.join("cfg")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        if !left.is_empty() {
+            wrote.push(format!("tunlion {}: left {left:?}", args.join(" ")));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(wrote.is_empty(), "a look wrote into a fresh directory:\n{}", wrote.join("\n"));
+}

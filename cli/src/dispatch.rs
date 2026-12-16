@@ -148,6 +148,20 @@ pub(crate) fn lockdown_off_actions(warm: Option<&serde_json::Value>) -> Vec<(Str
     out
 }
 
+/// The commands that only look at this device. They must leave a fresh
+/// directory empty (guard `a_look_leaves_a_fresh_directory_empty`).
+fn is_a_look(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Status { .. } | Cmd::Grants | Cmd::History { .. } | Cmd::Addr { .. } | Cmd::Id { action: None } => true,
+        Cmd::Devices { action, .. } => action.is_none(),
+        Cmd::Pending { action } => action.is_none(),
+        Cmd::Owner { action } => action.is_none(),
+        Cmd::Expose { list, port, off, .. } => *list || (port.is_none() && !*off),
+        Cmd::Set { value, .. } => value.is_none(),
+        _ => false,
+    }
+}
+
 pub(crate) async fn async_main() -> Result<()> {
     // Pick the provider explicitly before anything touches TLS: ring with the
     // hybrid X25519MLKEM768 group preferred, the same one tunlion's server
@@ -546,6 +560,11 @@ pub(crate) async fn async_main() -> Result<()> {
     let up_daemon = crate::up_logs::DaemonOpts::from_cli(&cli);
     // Bare `tunlion` (no subcommand): a short, state-aware tour of what you'd do
     // next, instead of clap's wall of subcommands. Power users still get --help.
+    // A command that only looks makes nothing: no key, no certificate, no
+    // file. Only `setup`, `join` and the verbs that sign create identity.
+    if cli.cmd.as_ref().is_none_or(is_a_look) {
+        filament_peerloop::recv::store::forbid_key_mint();
+    }
     let Some(cmd) = cli.cmd else {
         return tour_cmd().await;
     };

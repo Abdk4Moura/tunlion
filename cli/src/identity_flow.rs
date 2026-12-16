@@ -69,18 +69,12 @@ pub(crate) fn link_died_error(peer: &str, detail: &str) -> anyhow::Error {
     }
 }
 
+/// This device's stored certificate. A read: it never makes a key or a
+/// certificate (only `setup`, `join` and a pairing do), so `status`, `devices`
+/// and every other look leave a fresh directory empty.
 pub(crate) fn local_device_cert() -> Option<identity::DeviceCert> {
-    // One implementation: the library owns the stored-record lookup, the
-    // display-name fallback and the on-demand self-cert mint. Calling the free
-    // function (not constructing an IdentityService) keeps a receive loop's
-    // per-instance drop-once state intact for callers that only need the cert.
-    filament_peerloop::recv::identity::local_device_cert(
-        &crate::devices_store::store(),
-        &filament_peerloop::recv::store::OverlayKey::new(
-            crate::overlay::key_path(),
-        ),
-        &display_name(),
-    )
+    let key = crate::overlay::existing_pubkey_bytes()?;
+    crate::devices_store::store().local_device_cert(Some(&key), &crate::display_name_of(Some(&key)))
 }
 
 /// Restores the pre-U1 precondition for scripts that want to fail fast: with

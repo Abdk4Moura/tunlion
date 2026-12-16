@@ -346,6 +346,7 @@
     "exec": "exec_send_outcome",
     "send": "exec_send_outcome",
     "name": "device_ref",
-    "reset_empty": "rules"
+    "reset_empty": "rules",
+    "looks_empty": "rules"
   }
 }
