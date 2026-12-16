@@ -179,7 +179,7 @@ impl RecvLoop<'_> {
                                     key_refused: false,
                                     cut_in_store: false,
                                     route_carries_datagrams: crate::recv::fleet::route_ok(conn, &pid, ann.relay_datagrams),
-                                    no_route_for_sender: false,
+                                    admission: crate::access_gate::OverlayAdmission::Route,
                                     seq_fresh: true,
                                 })
                             {
