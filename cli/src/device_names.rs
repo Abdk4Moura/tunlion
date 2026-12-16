@@ -674,10 +674,32 @@ pub(crate) fn resolve_arg_in(input: &str, known: &[Known]) -> Result<String> {
 /// join key: no pair secret, no roster entry? Such a device is reached only
 /// over the link the daemon holds with it.
 pub(crate) fn is_key_member_only(name: &str) -> bool {
-    if crate::devices_load().iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+    let paired: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
+    member_only_in(&paired, &known_devices(), &given_names_here(), &member_keys_here(), name)
+}
+
+/// [`is_key_member_only`] over its facts: the paired names, the known devices
+/// and the owner's given names (the one resolver, [`key_named`]) and the
+/// member keys. A name the resolver turns into a member's key, with no pairing
+/// of that name. Pure.
+pub(crate) fn member_only_in(
+    paired: &[String],
+    known: &[Known],
+    given: &std::collections::HashMap<[u8; 32], String>,
+    members: &[[u8; 32]],
+    name: &str,
+) -> bool {
+    if paired.iter().any(|n| n.eq_ignore_ascii_case(name)) {
         return false;
     }
-    member_keys_here().iter().any(|k| filament_peerloop::device_ref::DeviceRef::for_key(k, None).key_name == name)
+    key_named(known, given, name).is_some_and(|k| members.contains(&k))
+}
+
+/// Does `name` reach a device here: a pairing of that name, or a member the
+/// owner made (reached over the daemon's link)? The one answer for every verb
+/// that checks its target before it dials. Pure over the stores.
+pub(crate) fn is_reachable_name(name: &str) -> bool {
+    crate::devices_load().iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) || is_key_member_only(name)
 }
 
 /// Normalize a name the person is GIVING a device. Says the final name when it
@@ -1153,6 +1175,32 @@ pub(crate) fn addr_facts(
             Some(filament_overlay::addr_v4_from_pubkey(&k).to_string()),
         ),
         None => (seen, v6, v4),
+    }
+}
+
+#[cfg(test)]
+mod member_only_tests {
+    use super::*;
+
+    /// A member the owner named `boxb` (no pairing here) is a member-only
+    /// device by the name the owner gave it, not only by its key name: every
+    /// verb asks the one resolver (`key_named`), so `mount boxb` and `sync boxb`
+    /// meet the same answer `exec boxb` does.
+    #[test]
+    fn a_member_is_known_by_the_name_the_owner_gave_it() {
+        let (member, other) = ([7u8; 32], [8u8; 32]);
+        let known = vec![
+            Known { name: "boxb".into(), key: Some(member), addr: None, is_self: false },
+            Known { name: "paired".into(), key: Some(other), addr: None, is_self: false },
+        ];
+        let given: std::collections::HashMap<[u8; 32], String> = [(member, "boxb".to_string())].into();
+        let members = vec![member, other];
+        let paired = vec!["paired".to_string()];
+        let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&member, None).key_name;
+        assert!(member_only_in(&paired, &known, &given, &members, "boxb"));
+        assert!(member_only_in(&paired, &known, &given, &members, &key_name));
+        assert!(!member_only_in(&paired, &known, &given, &members, "paired"), "a pairing is not member-only");
+        assert!(!member_only_in(&paired, &known, &given, &members, "nobody"));
     }
 }
 

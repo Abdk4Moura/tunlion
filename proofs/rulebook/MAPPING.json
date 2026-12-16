@@ -361,6 +361,32 @@
           "why": "a user drop built outside the one resolver's answer (review each site: is the account the resolver's?)"
         }
       ]
+    },
+    "target_name": {
+      "says": "Which device a name a verb was handed addresses: ONE resolver (device_names::key_named over known_devices and the owner's given names); a verb checks 'is it a pairing, or a member the owner made' through device_names::is_reachable_name / member_only_in, never by matching the name against the pairing list itself.",
+      "model": null,
+      "model_gap": "names are display in the model; the observable is `names` and the exec/send outcomes",
+      "code": [
+        "cli/src/device_names.rs::key_named",
+        "cli/src/device_names.rs::member_only_in"
+      ],
+      "guard": "cli/src/device_names.rs::a_member_is_known_by_the_name_the_owner_gave_it",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "devices_load\\(\\)[^;{]{0,120}eq_ignore_ascii_case",
+          "allow": [
+            "cli/src/device_names.rs"
+          ],
+          "why": "a verb matching the name it was handed against the pairing list itself (review each site: does a member the owner named reach it? ask device_names::is_reachable_name)"
+        },
+        {
+          "surface": "crates",
+          "pattern": "devices_load\\(\\)[^;{]{0,120}eq_ignore_ascii_case",
+          "allow": [],
+          "why": "the engine matching a name against the pairing list itself"
+        }
+      ]
     }
   },
   "observations": {

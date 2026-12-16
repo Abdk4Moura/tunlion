@@ -2487,12 +2487,7 @@ pub async fn forward_cmd(
     // Resolve the peer against the paired devices UP FRONT, so an unknown/typo'd
     // target fails immediately with a clear message instead of after a premature
     // "ready" (the warm path used to announce success before ever reaching the peer).
-    if !crate::devices_load()
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case(peer))
-        // A member through a join key: reached over the daemon's link.
-        && !crate::device_names::is_key_member_only(peer)
-    {
+    if !crate::device_names::is_reachable_name(peer) {
         bail!(
             "tunlion: no known device named '{peer}'. Add it first with `tunlion add`, \
              then `tunlion devices` shows who you can reach."
