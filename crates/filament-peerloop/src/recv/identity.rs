@@ -579,7 +579,7 @@ impl IdentityService {
     }
 
     pub fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
-        self.store.device_cert_revoked(device_pub)
+        self.store.device_cert_revoked(device_pub, now_secs())
     }
 
     pub fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {

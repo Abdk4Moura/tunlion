@@ -1295,7 +1295,7 @@ mod sibling_mesh_standing {
     #[test]
     fn no_membership_function_reads_a_clock() {
         let src = include_str!("../store.rs");
-        for name in ["mesh_standing", "mesh_reader", "sibling_admissible", "sibling_recognized", "sibling_dial_names"] {
+        for name in ["mesh_standing", "mesh_reader", "sibling_admissible", "sibling_recognized", "sibling_dial_names", "device_cert_revoked", "device_record_revoked", "devices_records_at", "listed", "sibling_record_delisted"] {
             let at = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name}"));
             let sig_end = src[at..].find('{').unwrap() + at;
             assert!(src[at..sig_end].contains("now: u64"), "{name} takes the caller's now");
@@ -1315,7 +1315,7 @@ mod sibling_mesh_standing {
         assert!(j.store.sibling_admissible(&j.sib, now_secs()));
         assert!(j.store.sibling_recognized(&j.sib, now_secs()));
         assert_eq!(j.store.sibling_dial_names(now_secs()), vec!["sib".to_string()]);
-        assert!(!j.store.device_cert_revoked(&j.sib));
+        assert!(!j.store.device_cert_revoked(&j.sib, now_secs()));
         let _ = std::fs::remove_dir_all(&j.root);
     }
 
@@ -1324,7 +1324,7 @@ mod sibling_mesh_standing {
         let j = joined("removed");
         remove_sibling(&j);
         assert!(!j.store.sibling_admissible(&j.sib, now_secs()), "the store cut it; its certificate is still valid");
-        assert!(j.store.device_cert_revoked(&j.sib));
+        assert!(j.store.device_cert_revoked(&j.sib, now_secs()));
         assert!(j.store.sibling_dial_names(now_secs()).is_empty(), "a removed sibling is not dialed");
         let _ = std::fs::remove_dir_all(&j.root);
     }
@@ -1345,7 +1345,7 @@ mod sibling_mesh_standing {
         remove_sibling(&j);
         assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 1);
         assert!(names(&j.store).is_empty(), "a removed sibling must not stay listed");
-        assert!(j.store.device_cert_revoked(&j.sib), "the store, not the record, keeps it out");
+        assert!(j.store.device_cert_revoked(&j.sib, now_secs()), "the store, not the record, keeps it out");
         assert!(!j.store.sibling_admissible(&j.sib, now_secs()));
         let _ = std::fs::remove_dir_all(&j.root);
     }
@@ -1629,7 +1629,7 @@ mod forget_admission_precedence {
         .unwrap();
 
         let forgotten = revocations.device_key_revoked(&key, now);
-        let revoked = store.device_cert_revoked(&key);
+        let revoked = store.device_cert_revoked(&key, now_secs());
         assert!(forgotten, "the block names the key");
         assert!(
             revoked,
@@ -1653,7 +1653,7 @@ mod forget_admission_precedence {
         )
         .unwrap();
         let forgotten = revocations.device_key_revoked(&key, now);
-        let revoked = store.device_cert_revoked(&key);
+        let revoked = store.device_cert_revoked(&key, now_secs());
         assert!(!forgotten, "no block was written");
         assert!(revoked, "the kept record is marked revoked");
         let _ = std::fs::remove_dir_all(&root);

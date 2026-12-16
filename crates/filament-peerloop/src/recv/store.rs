@@ -896,8 +896,8 @@ impl DeviceStore {
             .collect()
     }
 
-    pub fn device_record_revoked(&self, name: &str) -> bool {
-        self.devices_records()
+    pub fn device_record_revoked(&self, name: &str, now: u64) -> bool {
+        self.devices_records_at(now)
             .iter()
             .any(|d| d["name"].as_str() == Some(name) && record_is_revoked(d))
     }
@@ -907,9 +907,9 @@ impl DeviceStore {
     /// reading: an absent store means no records; an existing but unreadable or
     /// unparseable store is treated as revoked, never as "nothing". The
     /// separate key list is consulted first.
-    pub fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
+    pub fn device_cert_revoked(&self, device_pub: &[u8; 32], now: u64) -> bool {
         crate::test_hooks::trace_store_read("device_cert_revoked");
-        if RevocationStore::open(&self.root).device_key_revoked(device_pub, now_secs()) {
+        if RevocationStore::open(&self.root).device_key_revoked(device_pub, now) {
             return true;
         }
         let p = self.devices_path();
@@ -938,11 +938,11 @@ impl DeviceStore {
             // the owner cut (removed or frozen) stays refused after its record
             // is gone; a stranger is not "revoked", it was never admitted.
             None => matches!(
-                self.mesh_standing(device_pub, now_secs()),
+                self.mesh_standing(device_pub, now),
                 crate::access_store::Standing::Removed | crate::access_store::Standing::Frozen
             ),
             Some(d) => {
-                d["certRevoked"].as_bool().unwrap_or(false) || self.sibling_record_delisted(d, now_secs())
+                d["certRevoked"].as_bool().unwrap_or(false) || self.sibling_record_delisted(d, now)
             }
         }
     }
@@ -1089,7 +1089,7 @@ impl DeviceStore {
                 let name = d["name"].as_str()?;
                 let pub_hex = d["deviceCert"]["devicePub"].as_str()?;
                 let device_pub: [u8; 32] = hex::decode(pub_hex).ok()?.try_into().ok()?;
-                (self.sibling_admissible(&device_pub, now) && !self.device_cert_revoked(&device_pub))
+                (self.sibling_admissible(&device_pub, now) && !self.device_cert_revoked(&device_pub, now))
                     .then(|| name.to_string())
             })
             .collect()

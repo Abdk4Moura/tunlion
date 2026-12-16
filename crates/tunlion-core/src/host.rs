@@ -322,7 +322,7 @@ impl HostServices for CoreHost {
     }
 
     fn device_record_revoked(&self, name: &str) -> bool {
-        self.store.device_record_revoked(name)
+        self.store.device_record_revoked(name, filament_peerloop::access_store::now_utc_secs())
     }
 
     fn revoked_record_names(&self, _devices: &[(String, String)]) -> std::collections::HashSet<String> {
@@ -377,7 +377,7 @@ impl HostServices for CoreHost {
 
     fn cert_revoked_for(&self, device_pub: Option<&[u8; 32]>) -> bool {
         device_pub
-            .map(|p| self.store.device_cert_revoked(p))
+            .map(|p| self.store.device_cert_revoked(p, filament_peerloop::access_store::now_utc_secs()))
             .unwrap_or(false)
     }
 
@@ -445,7 +445,7 @@ impl HostServices for CoreHost {
                 reason: filament_peerloop::refusal::UNRECOGNIZED_REASON.to_string(),
             });
         }
-        if self.store.device_cert_revoked(idev) {
+        if self.store.device_cert_revoked(idev, filament_peerloop::access_store::now_utc_secs()) {
             return Some(LiveCut {
                 cause: LiveCutCause::Revoked,
                 expires_at: None,
