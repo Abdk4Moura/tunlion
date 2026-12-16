@@ -797,7 +797,7 @@ impl RecvLoop<'_> {
                         // link (no fleet standing), so the cut and lapse
                         // sweeps end the link when its membership ends.
                         if let Some(proved) = vouched_key {
-                            conn.note_announced_key(&pid, proved);
+                            conn.bind_mesh_member(&pid, proved);
                             log.say_folded(&format!(
                                 "a device of another owner ({}) is connected through your mesh: it stays connected as a member of the mesh, not as one of your devices",
                                 &hex::encode(proved)[..16]

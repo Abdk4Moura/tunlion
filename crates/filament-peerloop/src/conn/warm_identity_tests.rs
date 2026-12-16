@@ -10788,6 +10788,27 @@ async fn a_link_kept_for_the_mesh_has_one_verdict_for_every_consumer() {
     );
 }
 
+/// A key-joined member's link is admitted by its proved key like any other:
+/// the link's identity IS that key (liveness, placement and the access matcher
+/// read it), with no fleet standing and no owner of its own.
+#[tokio::test]
+async fn a_key_joined_members_link_has_its_proved_key_as_identity() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = [0x43u8; 32];
+    let mut link = direct_link("sid-kj", "kj", "key-joined", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    conn.links.insert("sid-kj".into(), link);
+    conn.bind_mesh_member("sid-kj", key);
+    let l = &conn.links["sid-kj"];
+    assert_eq!(l.identity_device_pub, Some(key), "the proved key is the link's identity");
+    assert_eq!(l.identity_state, IdentityState::Resolved);
+    assert_eq!(conn.authenticated_device_key("sid-kj"), Some(key));
+    assert!(!l.is_sibling_link(), "a mesh member is not one of the owner's fleet siblings");
+    assert!(l.identity_user_pub.is_none() && l.identity_cert_expires.is_none());
+}
+
 /// A `Conn` whose log is recorded, to read back what the daemon says of its
 /// links.
 async fn logged_conn() -> (Conn, Arc<crate::host::VecLog>, tokio::net::TcpStream) {

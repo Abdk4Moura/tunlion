@@ -642,6 +642,17 @@ impl Link {
         self.principal_kind = PrincipalKind::FleetSibling;
     }
 
+    /// A key the access store counts a member (not one of the owner's devices)
+    /// proved on this link by a hello: the link's identity is that key, found
+    /// by key like any other. No fleet standing, no owner, no end of its own:
+    /// the store ends a membership, and the cut closes the link.
+    pub fn bind_mesh_member_key(&mut self, device_pub: [u8; 32]) {
+        self.identity_device_pub = Some(device_pub);
+        self.identity_binding = BindingStrength::Proven;
+        self.identity_state = IdentityState::Resolved;
+        self.announced_device_pub = Some(device_pub);
+    }
+
     /// Identity bound by a verified fleet-hello: Proven possession of a cert
     /// chaining to our owner key, with `verified_name` resolved from that
     /// cert's device key (never a claimed name). That answers the question the
@@ -1293,6 +1304,14 @@ impl Conn {
     pub fn transport_epoch(&self, pid: &str) -> Option<(u32, u64)> {
         let l = self.links.get(pid)?;
         Some((l.generation, l.transport_id))
+    }
+
+    /// A key the access store counts a member proved on `pid` by a hello: the
+    /// link's identity is that key (`Link::bind_mesh_member_key`).
+    pub fn bind_mesh_member(&mut self, pid: &str, key: [u8; 32]) {
+        if let Some(l) = self.links.get_mut(pid) {
+            l.bind_mesh_member_key(key);
+        }
     }
 
     /// A verified overlay announce on `pid` proved `key` (the overlay key is

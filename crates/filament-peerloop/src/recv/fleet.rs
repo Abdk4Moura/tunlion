@@ -197,7 +197,7 @@ mod rejected_hello_tests {
         }
         // Its one effect: the proved key on the link, for the cut sweep.
         assert_eq!(arm.matches("conn.").count(), 1, "one link effect only: {arm}");
-        assert!(arm.contains("conn.note_announced_key(&pid, proved)"), "{arm}");
+        assert!(arm.contains("conn.bind_mesh_member(&pid, proved)"), "{arm}");
         // The vouching is read from the published snapshot, never the store.
         let decide = &src[src.find("let vouched_key").expect("the vouching")..];
         let decide = &decide[..decide.find("let mesh_vouched").expect("its end")];
