@@ -119,9 +119,14 @@ start_acceptor "$DA"
 ALPHA_PID=${FIX_PIDS[-1]}
 enroll_delegate bravo --allow transfer
 enroll_delegate charlie --allow transfer
-# bravo sends to charlie's daemon on a files grant in charlie's access store.
-HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" files >"$WORK/grant-charlie.log" 2>&1 \
+# bravo sends to charlie's daemon on a files grant: the OWNER grants it (both are
+# its members; a joined device holds no access store of its own to grant from).
+env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" grant "$(access_key "$WORK/bravo")" files --on "$(access_key "$WORK/charlie")" --json >"$WORK/grant-charlie.log" 2>&1
+# exit 17 is the owner-confirmation queue answering: confirmed next, by the owner's phrase.
+case $? in 0|17) ;; *) false ;; esac \
   || fixture_die "setup: files grant on charlie failed: $(tail -3 "$WORK/grant-charlie.log" | tr '\n' ' ')"
+access_confirm "$DA" >>"$WORK/grant-charlie.log" 2>&1 \
+  || fixture_die "setup: confirming the grant on charlie failed: $(tail -3 "$WORK/grant-charlie.log" | tr '\n' ' ')"
 
 say "setup: bravo and charlie daemons, direct link"
 start_sibling bravo
