@@ -819,6 +819,9 @@ impl RecvLoop<'_> {
             // Warm-all is the DEFAULT (auto-warm setting, opt-out). L3 forces it on:
             // the overlay routes over these links, opting out must not break L3.
             let auto_warm = l3.is_some() || settings.auto_warm;
+            if let Some(said) = conn.warm_hold.overlay_override_notice(settings.auto_warm, l3.is_some()) {
+                log.say(&format!("  {said}"));
+            }
             let warm_scope = conn.scope_store_view(Some(Arc::new(view)));
             let _ = conn.warm_hold_tick_with(&settings, auto_warm).await;
             // Members the registry vouches for have no pairing record, so the
