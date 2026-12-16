@@ -15,7 +15,6 @@ use crate::fleet_ui;
 use crate::identity;
 use crate::local_device_cert;
 use crate::ui;
-use crate::warm_device_names;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -184,56 +183,38 @@ mod presence_tests {
     use super::presence;
     use serde_json::{json, Value};
 
-    const NOW: u64 = 1_800_000_000;
-
     fn warm(links: &[(&str, Option<[u8; 32]>)]) -> Value {
-        json!({"links": links.iter().map(|(n, k)| json!({"name": n, "key": k.map(hex::encode).unwrap_or_default(), "warm": true})).collect::<Vec<_>>()})
+        json!({"ok": true, "links": links.iter().map(|(n, k)| json!({"name": n, "key": k.map(hex::encode), "warm": true})).collect::<Vec<_>>()})
     }
 
     #[test]
-    fn a_link_whose_peer_is_there_is_online_whatever_the_stamp() {
-        assert_eq!(presence(Some(&warm(&[("mac", Some([1; 32]))])), "mac", Some([1; 32])), Some(true));
+    fn a_device_whose_key_has_a_link_is_online_whatever_the_stamp() {
+        assert_eq!(presence(Some(&warm(&[("mac", Some([1; 32]))])), Some([1; 32])), Some(true));
     }
 
-    /// Names match exactly, as stored: no case folding.
+    /// A frozen peer's link failed its heartbeat and is dropped from the replies.
     #[test]
-    fn names_match_exactly() {
-        assert_eq!(presence(Some(&warm(&[("Mac", None)])), "mac", None), Some(false));
-        assert_eq!(presence(Some(&warm(&[("mac", None)])), "Mac", None), Some(false));
-    }
-
-    /// A frozen peer's link failed its ping and is dropped from the replies.
-    #[test]
-    fn a_daemon_link_that_failed_its_ping_is_offline() {
-        assert_eq!(presence(Some(&warm(&[])), "mac", Some([1; 32])), Some(false));
-    }
-
-    /// "Online" is the link verdict and nothing else: a stamp, however fresh,
-    /// never makes a device online. A killed peer used to read online again
-    /// ~20 s after its kill because the daemon's own liveness stamp (written
-    /// while the verdict still read Up) was read back as "a process here saw
-    /// it now"; `lastSeen` is display history.
-    #[test]
-    fn a_fresh_stamp_never_makes_a_device_online() {
-        assert_eq!(presence(Some(&warm(&[])), "dvps", None), Some(false));
-        assert_eq!(presence(Some(&warm(&[("other", None)])), "mac", None), Some(false));
+    fn a_device_with_no_listed_link_is_offline() {
+        assert_eq!(presence(Some(&warm(&[])), Some([1; 32])), Some(false));
+        assert_eq!(presence(Some(&warm(&[("other", Some([2; 32]))])), Some([1; 32])), Some(false));
     }
 
     /// A device is its key: the link of a device that goes by the same name
-    /// does not make this one online.
+    /// does not make this one online, whatever the case of the name.
     #[test]
     fn a_link_of_another_device_with_the_same_name_does_not_make_this_one_online() {
         let (old, new) = ([1; 32], [2; 32]);
-        let w = warm(&[("b", Some(new))]);
-        assert_eq!(presence(Some(&w), "b", Some(new)), Some(true));
-        assert_eq!(presence(Some(&w), "b", Some(old)), Some(false));
+        let w = warm(&[("b", Some(new)), ("B", None)]);
+        assert_eq!(presence(Some(&w), Some(new)), Some(true));
+        assert_eq!(presence(Some(&w), Some(old)), Some(false));
     }
 
-    /// #217: no daemon answer is unknown, never offline and never online.
+    /// #217: no daemon answer is unknown, never offline and never online; a
+    /// device with no key cannot be matched, so it is unknown too.
     #[test]
-    fn with_no_daemon_nothing_is_said() {
-        assert_eq!(presence(None, "mac", None), None);
-        assert_eq!(presence(None, "mac", Some([1; 32])), None);
+    fn with_no_daemon_or_no_key_nothing_is_said() {
+        assert_eq!(presence(None, Some([1; 32])), None);
+        assert_eq!(presence(Some(&warm(&[("mac", Some([1; 32]))])), None), None);
     }
 }
 
@@ -422,21 +403,14 @@ pub(crate) fn list_tier(
 /// `lastSeen` is display history ("seen 2 min ago") and is never read here: a
 /// stamp written while a link's verdict still read Up was read back as
 /// presence for 25 s and a killed peer flapped online.
-pub(crate) fn presence(warm: Option<&Value>, name: &str, key: Option<[u8; 32]>) -> Option<bool> {
-    let links = warm?.get("links").and_then(Value::as_array).cloned().unwrap_or_default();
-    Some(links.iter().filter(|l| l["warm"].as_bool() == Some(true)).any(|l| {
-        let link_key = l["key"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
-        match (key, link_key) {
-            // The device is its key: two devices that share a name are two.
-            (Some(k), Some(lk)) => k == lk,
-            // A link that has proved no key is known only by its name.
-            _ => l["name"].as_str() == Some(name),
-        }
-    }))
+pub(crate) fn presence(warm: Option<&Value>, key: Option<[u8; 32]>) -> Option<bool> {
+    let view = filament_peerloop::warm_view::WarmView::parse(warm?);
+    // A device is its key: a name is never matched against a link, so a device
+    // with no key cannot be matched and is unknown, not offline.
+    Some(view.online(&key?))
 }
 
 pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::DeviceEntry> {
-    let warm_names = warm_device_names(warm);
     let same_owner = same_owner_key();
     // This device joined someone and its own access has ended: the rows of
     // that owner's devices say so instead of listing what it may no longer do.
@@ -499,7 +473,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 list_tier(cert.as_ref(), same_owner.as_ref(), invited_as_person)
             };
             let (last_seen, _, _) = devices_info(&name).unwrap_or((0, None, None));
-            let online = presence(warm, &name, cert.as_ref().map(|c| c.device_pub));
+            let online = presence(warm, cert.as_ref().map(|c| c.device_pub));
             let last_seen = (last_seen > 0).then(|| {
                 let ago = now.saturating_sub(last_seen);
                 if ago < 60 {
@@ -593,7 +567,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 // `warm` is None and the row omits the status instead of
                 // rendering "offline" for every device always (`presence`).
                 online,
-                route: crate::warm_device_route(warm, &name),
+                route: crate::warm_device_route(warm, cert.as_ref().map(|c| c.device_pub)),
                 verdict,
                 detail,
                 countdown,
@@ -602,7 +576,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
         })
         .collect::<Vec<_>>()
         .into_iter()
-        .chain(enrolled_entries(&records, warm, &warm_names, now))
+        .chain(enrolled_entries(&records, warm, now))
         .collect()
 }
 
@@ -615,7 +589,6 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
 fn enrolled_entries(
     records: &[Value],
     warm: Option<&Value>,
-    warm_names: &std::collections::HashSet<String>,
     now: u64,
 ) -> Vec<fleet_ui::devices::DeviceEntry> {
     let enrolled = crate::device_names::enrolled_members_here();
@@ -625,14 +598,14 @@ fn enrolled_entries(
         .into_iter()
         .map(|d| {
             let device = crate::dispatch::devices_view::DeviceRef::resolve(&d, &labels);
-            let online = presence(warm, &device.key_name, Some(device.key));
+            let online = presence(warm, Some(device.key));
             fleet_ui::devices::DeviceEntry {
                 verdict: None,
                 key: Some(device.key),
                 name: device.label.clone(),
                 tier: fleet_ui::devices::DeviceTier::Fleet,
                 online,
-                route: crate::warm_device_route(warm, &device.key_name),
+                route: crate::warm_device_route(warm, Some(device.key)),
                 detail: String::new(),
                 countdown: String::new(),
                 last_seen: None,

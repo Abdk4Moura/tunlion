@@ -32,16 +32,17 @@
       ]
     },
     "link_online": {
-      "says": "Online is the link verdict (an answering Up link) and nothing else; lastSeen is display history.",
+      "says": "The link verdict for a device: ONE answer. Up means the peer's daemon answered a heartbeat within the window (a transport acks only while its own receive loop makes passes), Suspect/Down from silence. devices (text and JSON), reach, exec/send placement, the summary line and status all read it and nothing else; no consumer probes a peer on its own. lastSeen is display history.",
       "model": [
         "online_member",
         "separated"
       ],
       "code": [
         "cli/src/device_view.rs::presence",
-        "crates/filament-proto/src/link_liveness.rs::advance"
+        "crates/filament-proto/src/link_liveness.rs::advance",
+        "crates/filament-peerloop/src/conn/heartbeat.rs::link_liveness"
       ],
-      "guard": "cli/src/device_view.rs::a_fresh_stamp_never_makes_a_device_online",
+      "guard": "cli/src/dispatch/devices_view.rs::no_consumer_probes_a_peer_on_its_own",
       "second_sources": [
         {
           "surface": "frontend",
@@ -70,7 +71,7 @@
       ],
       "code": [
         "cli/src/l2/proxy.rs::access_member_for",
-        "crates/filament-peerloop/src/conn.rs::link_reaches"
+        "crates/filament-peerloop/src/conn.rs::link_reaches_in"
       ],
       "guard": "crates/filament-peerloop/src/conn/warm_identity_tests.rs::a_pong_on_the_link_that_placed_a_probe_wakes_it_whatever_the_spelling",
       "second_sources": []

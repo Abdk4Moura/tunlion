@@ -54,183 +54,6 @@ pub async fn sshd_listening(port: u16) -> bool {
     false
 }
 
-/// Outstanding `reach` liveness probes owned by ONE daemon/control invocation.
-///
-/// A warm link is only reported once the PEER answers on it, because a link
-/// whose far end was stopped or killed -9 stays "alive" locally until QUIC's
-/// idle timeout (~22-29 s measured), and reach used to say ok, warm, verified,
-/// exit 0 for that whole window.
-///
-/// This used to be a process-global map plus a process-global nonce counter.
-/// Two engines in one process therefore shared waiter state: a `reach-pong`
-/// delivered by either receive loop could wake the other engine's probe, and
-/// neither engine's shutdown could reap the other's waiters. The registry is
-/// now an ordinary value. The owner (the receive/control loop) creates one and
-/// passes a `&LivenessProbes` to the ping handler and to the pong arm; clones
-/// are cheap handles to the same table, so a spawned probe task can hold its
-/// own copy while the loop keeps dispatching.
-///
-/// Nonces come from a process-wide counter, so a nonce is unique across every
-/// registry in the process even though each registry keeps its own waiter
-/// table. That is what makes cross-engine delivery safe: the same pong cannot
-/// find a waiter in two registries. The woken probe is still narrowed to the
-/// peer/link (`pid`) it was sent on, so a pong with a matching number on the
-/// wrong link or from the wrong peer is ignored.
-#[derive(Clone)]
-pub struct LivenessProbes {
-    state: std::sync::Arc<LivenessState>,
-}
-
-struct LivenessState {
-    /// nonce -> the bound waiter. Guarded by `Arc` above: this map belongs to
-    /// the invocation, never to the process.
-    waiters: std::sync::Mutex<HashMap<u64, Waiter>>,
-}
-
-struct Waiter {
-    peer: String,
-    pid: String,
-    tx: tokio::sync::oneshot::Sender<()>,
-}
-
-/// Allocate a nonce that no other registry in this process will hand out.
-/// The waiter MAP stays invocation-owned; only the number space is shared, so
-/// a pong for one engine's probe can never match another engine's waiter.
-fn next_liveness_nonce() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-impl Default for LivenessProbes {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LivenessProbes {
-    pub fn new() -> Self {
-        Self {
-            state: std::sync::Arc::new(LivenessState {
-                waiters: std::sync::Mutex::new(HashMap::new()),
-            }),
-        }
-    }
-
-    /// Register a probe bound to the peer and link pid it is sent on. The
-    /// returned waiter owns the table entry: its receiver resolves when the
-    /// matching pong arrives, and dropping it (timeout, cancellation, or an
-    /// aborted task) removes the entry.
-    pub fn register(&self, peer: &str, pid: &str) -> LivenessWait {
-        let nonce = next_liveness_nonce();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.state
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                nonce,
-                Waiter {
-                    peer: peer.to_string(),
-                    pid: pid.to_string(),
-                    tx,
-                },
-            );
-        LivenessWait {
-            probes: self.clone(),
-            nonce,
-            rx,
-        }
-    }
-
-    /// A `reach-pong` arrived on link `pid`. Wake its waiter only when the
-    /// nonce, the link AND the peer match, where "the link reaches the peer"
-    /// is `reaches`: the SAME predicate placement used to choose the link
-    /// (`conn::link_reaches`), so a probe the daemon placed by a device's key
-    /// name is answered by a link that proved that device by name, and the
-    /// other way round. An unknown, late, peer-mismatched or other-link pong
-    /// is ignored and leaves any waiter intact. Returns whether a live waiter
-    /// was woken (a send that fails because its receiver is already gone
-    /// returns `false`).
-    pub fn answered(&self, reaches: &dyn Fn(&str) -> bool, pid: &str, pong: &Value) -> bool {
-        let Some(nonce) = pong["n"].as_u64() else {
-            return false;
-        };
-        let tx = {
-            let mut waiters = self.state.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            let matches = waiters.get(&nonce).is_some_and(|w| {
-                w.pid == pid && reaches(&w.peer)
-            });
-            if matches {
-                waiters.remove(&nonce).map(|w| w.tx)
-            } else {
-                None
-            }
-        };
-        tx.is_some_and(|tx| tx.send(()).is_ok())
-    }
-
-    /// How many probes this invocation still has outstanding. Observability
-    /// for tests and logs; it never reaches the control reply formats.
-    pub fn outstanding(&self) -> usize {
-        self.state
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
-    }
-
-    fn forget(&self, nonce: u64) {
-        self.state
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&nonce);
-    }
-}
-
-/// One outstanding probe. Not `Clone`: exactly one task awaits it, and dropping
-/// the wait is what unregisters the nonce.
-pub struct LivenessWait {
-    probes: LivenessProbes,
-    nonce: u64,
-    rx: tokio::sync::oneshot::Receiver<()>,
-}
-
-impl LivenessWait {
-    pub fn nonce(&self) -> u64 {
-        self.nonce
-    }
-
-    /// Resolve when the matching pong arrives. A closed channel (the registry
-    /// dropped the sender) also returns `false`, never a false positive.
-    pub async fn answered(&mut self) -> bool {
-        (&mut self.rx).await.is_ok()
-    }
-}
-
-impl Drop for LivenessWait {
-    fn drop(&mut self) {
-        self.probes.forget(self.nonce);
-    }
-}
-
-/// The `reach-ping` a daemon sends on a held link; the peer answers with a
-/// `reach-pong` carrying the same `n`. An older peer ignores the unknown type,
-/// so its warm link simply does not confirm and reach falls back to the full
-/// probe, which works with any version.
-// Called only by the unix control socket's warm ping (no control socket
-// elsewhere), so other targets see it unused.
-#[allow(dead_code)]
-pub fn liveness_ping(n: u64) -> Value {
-    json!({ "type": "reach-ping", "n": n })
-}
-
-/// The answer to a `reach-ping`, echoing its nonce.
-pub fn liveness_pong(ping: &Value) -> Value {
-    json!({ "type": "reach-pong", "n": ping["n"].clone() })
-}
-
 /// What a warm `Ping` reply says about the held link. Every reader of that
 /// reply (`tunlion reach`, the Core library) reads it through
 /// [`warm_reach`], so they cannot disagree about a relayed path.
@@ -264,20 +87,6 @@ pub fn is_relay_route(route: &str) -> bool {
     matches!(route, "relay" | "relayed")
 }
 
-/// How long a warm link has to answer `reach-ping` (TUNLION_REACH_PING_MS,
-/// default 1500 ms) before reach treats it as unconfirmed.
-// Called only by the unix control socket's warm ping (no control socket
-// elsewhere), so other targets see it unused.
-#[allow(dead_code)]
-pub fn liveness_window() -> Duration {
-    let ms = std::env::var("TUNLION_REACH_PING_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(1500);
-    Duration::from_millis(ms)
-}
-
 /// Answer a `tunlion reach`: report the daemon's warm link to `peer` (route,
 /// remote address, RTT, verified name). Synchronous - every fact is local (quinn
 /// already measured the RTT/addr; the route is the link's own label/ICE state), so
@@ -287,7 +96,7 @@ pub fn liveness_window() -> Duration {
 /// `probes` is the calling invocation's registry; the pong is routed back to it
 /// by the same receive loop, never through process-wide state.
 #[cfg(unix)]
-pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control::Req) {
+pub async fn handle_warm_ping(conn: &Conn, req: control::Req) {
     let control::ReqKind::Ping { peer } = &req.kind else {
         return;
     };
@@ -322,36 +131,19 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
         "verified": link.and_then(|l| l.verified_name.clone()),
         "path": Value::Null,
     });
-    // Confirm the far end is there before saying so: one reach-ping round
-    // trip, bounded. Spawned, so the event loop never waits on the peer (F8).
-    let mut probe = probes.register(&peer, &pid);
-    let sent = t.send_control(&liveness_ping(probe.nonce())).await.is_ok();
-    let window = liveness_window();
-    let log = conn.log.clone();
+    // The far end's answer is the registry's: `warm_link_for` placed this
+    // request only on a link at the Up verdict (the peer daemon answered a
+    // heartbeat within the window, and its transport acks only while its
+    // loop makes progress). Nothing is probed here; a second probe of its
+    // own was a second opinion on one link.
+    let verdict = conn.link_liveness(&pid);
     tokio::spawn(async move {
-        let t0 = Instant::now();
-        let ok = sent
-            && matches!(
-                tokio::time::timeout(window, probe.answered()).await,
-                Ok(true)
-            );
-        let alive_ms = t0.elapsed().as_millis() as u64;
         if let Some(f) = facts {
             reply["route"] = json!(link_route(f).await);
         }
         reply["path"] = net::describe_path(t.as_ref(), peer_ref.as_deref()).await.to_json();
-        if ok {
-            reply["alive_ms"] = json!(alive_ms);
-            req.reply(&reply).await;
-        } else {
-            // Drop the waiter before answering so a late pong cannot find it.
-            drop(probe);
-            log.debug(&format!(
-                "reach: warm link to '{peer}' did not answer a liveness ping in {}ms",
-                window.as_millis()
-            ));
-            req.reject("warm link did not answer").await;
-        }
+        reply["alive_ms"] = json!(verdict.rtt_ms());
+        req.reply(&reply).await;
     });
 }
 
@@ -747,7 +539,6 @@ pub async fn handle_warm_req(
     _conn: &Conn,
     _l2_muxes: &mut crate::l2::MuxMap,
     _warm_ptys: &WarmPtys,
-    _probes: &LivenessProbes,
     _tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>,
     req: control::Req,
 ) {
@@ -759,7 +550,6 @@ pub async fn handle_warm_req(
     conn: &Conn,
     l2_muxes: &mut crate::l2::MuxMap,
     warm_ptys: &WarmPtys,
-    probes: &LivenessProbes,
     tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>,
     req: control::Req,
 ) {
@@ -773,12 +563,12 @@ pub async fn handle_warm_req(
         control::ReqKind::Resize { .. } => handle_warm_resize(l2_muxes, warm_ptys, req).await,
         control::ReqKind::WarmPtyReason { .. } => handle_warm_pty_reason(req).await,
         control::ReqKind::Exec { .. } => {
-            crate::l2::warm_exec::handle_warm_exec(conn, l2_muxes, tx, probes, req).await
+            crate::l2::warm_exec::handle_warm_exec(conn, l2_muxes, tx, req).await
         }
         control::ReqKind::SendLink { .. } => {
-            crate::l2::warm_send::handle_warm_send(conn, probes, req).await
+            crate::l2::warm_send::handle_warm_send(conn, req).await
         }
-        control::ReqKind::Ping { .. } => handle_warm_ping(conn, probes, req).await,
+        control::ReqKind::Ping { .. } => handle_warm_ping(conn, req).await,
         control::ReqKind::RemoteLockdown { .. } => handle_remote_lockdown(conn, req).await,
         // Bootstrap is dispatched before this (it defers its reply), so it never
         // reaches here; reject defensively so a future caller falls back to cold.
@@ -1381,202 +1171,6 @@ mod route_label_tests {
 mod liveness_tests {
     use super::*;
 
-    fn pong_reply(nonce: u64) -> Value {
-        json!({ "type": "reach-pong", "n": nonce })
-    }
-
-    /// A pong echoing the ping's nonce wakes exactly that probe; a stray or
-    /// late pong wakes nothing.
-    #[tokio::test]
-    async fn a_pong_answers_its_own_ping_only() {
-        let probes = LivenessProbes::new();
-        let mut first = probes.register("alice", "pid-a");
-        let mut second = probes.register("alice", "pid-a");
-        let n = first.nonce();
-        let ping = liveness_ping(n);
-        assert_eq!(ping["type"], json!("reach-ping"));
-        let pong = liveness_pong(&ping);
-        assert_eq!(pong, json!({ "type": "reach-pong", "n": n }));
-        assert!(probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), first.answered()).await,
-            Ok(true)
-        ));
-        assert!(
-            !probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong),
-            "a pong answers one waiter, never a second probe"
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), second.answered())
-                .await
-                .is_err(),
-            "probe {} must still be waiting",
-            second.nonce()
-        );
-        assert_eq!(probes.outstanding(), 1);
-        assert!(!probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_reply(999_999_999)));
-        assert!(!probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &json!({ "type": "reach-pong" })));
-        assert!(!probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_reply(0)));
-        assert_eq!(probes.outstanding(), 1);
-        assert!(liveness_window() >= Duration::from_millis(1));
-    }
-
-    /// One rule decides whether a link reaches a peer: placement's. No host
-    /// matches a pong by the link's proven name (a second spelling that missed
-    /// whenever the probe was placed by key name). Source guard over the
-    /// three hosts' `reach_pong`, plus the detector run on the old shape.
-    #[test]
-    fn every_host_matches_a_pong_by_the_placement_rule() {
-        fn reach_pong_body(src: &str) -> String {
-            let at = src.find("async fn reach_pong").expect("a reach_pong");
-            let rest = &src[at..];
-            rest[..rest.find("\n    }\n").map_or(rest.len(), |e| e + 7)].to_string()
-        }
-        fn uses_name(body: &str) -> bool {
-            body.contains("link_peer_name")
-        }
-        assert!(uses_name("let peer = conn.link_peer_name(pid);\n self.liveness.answered(peer.as_deref(), pid, v);"), "the detector sees the old shape");
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        for f in ["src/sim/world.rs", "../tunlion-core/src/host.rs", "../../cli/src/recv_ports.rs"] {
-            let src = std::fs::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
-            assert!(!uses_name(&reach_pong_body(&src)), "{f}: reach_pong matches by the link's name, not link_reaches");
-        }
-    }
-
-    /// A probe belongs to the peer and link it was sent on. A pong carrying the
-    /// right nonce but delivered for another peer, another link, or a link with
-    /// no peer identity left leaves the waiter intact.
-    #[tokio::test]
-    async fn a_pong_must_match_the_bound_peer_and_link() {
-        let probes = LivenessProbes::new();
-        let mut wait = probes.register("Alice", "pid-a");
-        let pong = pong_reply(wait.nonce());
-        assert!(
-            !probes.answered(&|p: &str| p.eq_ignore_ascii_case("bob"), "pid-a", &pong),
-            "another peer's pong must not complete this probe"
-        );
-        assert!(
-            !probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-b", &pong),
-            "the same nonce on another link must not complete this probe"
-        );
-        assert!(
-            !probes.answered(&|_: &str| false, "pid-a", &pong),
-            "a link that no longer names its peer cannot confirm a probe"
-        );
-        assert_eq!(probes.outstanding(), 1);
-        assert!(
-            probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong),
-            "peer names match case-insensitively, exactly as warm selection does"
-        );
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), wait.answered()).await,
-            Ok(true)
-        ));
-        assert_eq!(probes.outstanding(), 0);
-    }
-
-    /// Two engines in one process each own a registry, and probe nonces are
-    /// unique across both. A pong is therefore accepted by at most one
-    /// registry; delivering it to the other one is rejected and leaves the
-    /// first engine's probe outstanding.
-    #[tokio::test]
-    async fn same_process_registries_are_isolated() {
-        let engine_a = LivenessProbes::new();
-        let engine_b = LivenessProbes::new();
-        let mut probe_a = engine_a.register("alice", "pid-a");
-        let mut probe_b = engine_b.register("alice", "pid-a");
-        assert_ne!(
-            probe_a.nonce(),
-            probe_b.nonce(),
-            "nonces must be unique across registry instances"
-        );
-        let pong_a = pong_reply(probe_a.nonce());
-        let pong_b = pong_reply(probe_b.nonce());
-
-        // B's pong is foreign to A: it matches no waiter there.
-        assert!(!engine_a.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_b));
-        assert_eq!(engine_a.outstanding(), 1);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), probe_a.answered())
-                .await
-                .is_err(),
-            "B's pong must not complete A's probe"
-        );
-
-        // B's own registry accepts it; A is still outstanding.
-        assert!(engine_b.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_b));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), probe_b.answered()).await,
-            Ok(true)
-        ));
-        assert_eq!(engine_b.outstanding(), 0);
-        assert_eq!(engine_a.outstanding(), 1);
-
-        // A's pong is foreign to B for the same reason.
-        assert!(!engine_b.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_a));
-
-        // A's own registry accepts it; only now does A wake.
-        assert!(engine_a.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_a));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), probe_a.answered()).await,
-            Ok(true)
-        ));
-        assert_eq!(engine_a.outstanding(), 0);
-    }
-
-    /// Dropping a waiter (timeout, cancellation, task teardown) unregisters it;
-    /// a pong that arrives afterwards finds nothing.
-    #[tokio::test]
-    async fn dropping_a_waiter_forgets_the_probe() {
-        let probes = LivenessProbes::new();
-        let wait = probes.register("alice", "pid-a");
-        let n = wait.nonce();
-        drop(wait);
-        assert_eq!(probes.outstanding(), 0);
-        assert!(
-            !probes.answered(&|p: &str| p.eq_ignore_ascii_case("alice"), "pid-a", &pong_reply(n)),
-            "a late pong cannot wake a dropped waiter"
-        );
-    }
-
-    /// Letting the probe time out and dropping the wait leaves no entry behind.
-    #[tokio::test]
-    async fn a_timed_out_probe_leaves_no_waiter() {
-        let probes = LivenessProbes::new();
-        let mut wait = probes.register("alice", "pid-a");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), wait.answered())
-                .await
-                .is_err(),
-            "silence must never confirm a probe"
-        );
-        drop(wait);
-        assert_eq!(probes.outstanding(), 0);
-    }
-
-    /// Cancelling the task that owns a probe drops its waiter too (the pattern
-    /// `handle_warm_ping` relies on when its spawned task goes away).
-    #[tokio::test]
-    async fn cancelling_the_probe_task_forgets_the_probe() {
-        let probes = LivenessProbes::new();
-        let wait = probes.register("alice", "pid-a");
-        let held = tokio::spawn(async move {
-            let _wait = wait;
-            std::future::pending::<()>().await;
-        });
-        assert_eq!(probes.outstanding(), 1);
-        held.abort();
-        let _ = held.await;
-        assert_eq!(probes.outstanding(), 0);
-    }
-}
-
-#[cfg(test)]
-mod warm_pty_end_tests {
-    /// #927: the warm bridge tells a client that went away from one that only
-    /// finished sending. Negative controls: a live client, and a half-close (a
-    /// scripted one-shot at stdin EOF, still reading output), are not hangups.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_closed_client_is_a_hangup_and_a_half_close_is_not() {
         use super::{hangup_probe_fd, peer_hung_up};
