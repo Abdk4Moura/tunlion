@@ -268,6 +268,13 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
         }
         OwnerActionKind::Rename => {
             let want = req.new_name.clone().unwrap_or_default();
+            // A name is read only for a device the owner enrolled (or removed or froze);
+            // a rename signed for any other would never show, so none is offered.
+            let named = filament_peerloop::access_store::owner_given_names(ps.store(), Some(&me), ps.local_state(), now);
+            let enrolled = filament_peerloop::access_store::owner_enrolled_devices(ps.store(), Some(&me), ps.local_state(), now);
+            if !named.contains_key(&device) && !enrolled.contains(&device) {
+                return Err(CoreError::Usage(format!("{shown} is not one of your devices, so it cannot be renamed from here")));
+            }
             let taken: std::collections::BTreeMap<[u8; 32], String> =
                 filament_peerloop::access_store::owner_given_names(ps.store(), Some(&me), ps.local_state(), now)
                     .into_iter()

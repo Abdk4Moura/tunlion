@@ -1489,6 +1489,28 @@ mod tests {
         assert!(begin(dir.path(), 0, &bad).is_err(), "no usable name is refused before any screen");
     }
 
+    /// A rename is read only for a device the owner enrolled (or removed or
+    /// froze). A legacy delegated device is none of those, so a signed rename
+    /// would never show: the screen refuses it, with the reason, before any touch.
+    #[test]
+    fn a_rename_is_refused_for_a_device_the_list_cannot_name() {
+        use crate::owner_action::{begin, OwnerActionKind, OwnerActionRequest};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, _me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let delegated: DeviceKey = [5; 32];
+        let req = OwnerActionRequest { kind: OwnerActionKind::Rename, device_key: hex::encode(delegated), new_name: Some("peer-one".into()), grant: None, verb: None, grantee_key: None, until: None };
+        match begin(dir.path(), 0, &req) {
+            Err(CoreError::Usage(m)) => assert!(m.contains("not one of your devices"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let laptop: DeviceKey = [2; 32];
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let ok = OwnerActionRequest { device_key: hex::encode(laptop), ..req };
+        assert!(begin(dir.path(), 0, &ok).is_ok());
+    }
+
     /// A client with no terminal runs the owner's remove in two calls: the
     /// screen, then the answer. One touch signs it; a "no" signs nothing; the
     /// device ends Removed.
