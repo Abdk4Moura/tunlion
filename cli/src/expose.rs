@@ -9,8 +9,9 @@
 //!
 //! Access control is the overlay's inbound gate (`filament_peerloop::l3::gate`,
 //! deciding with `tunlion-access`): an exposed port is a published service,
-//! granted to the peers `--peer` names (`mine`: the owner's own devices;
-//! `all`: everyone; a port saved before `--peer` was required is everyone),
+//! granted to the peers `--peer` names (`mine`: the owner's own devices, as
+//! the engine decides them when a packet arrives, so a device enrolled later
+//! reaches it too; a port saved before `--peer` was required is `mine`),
 //! signed into the access store by this device (by `setup` for a port exposed
 //! before it). The listener relays to a target off the overlay, so the gate
 //! asks the port as a localhost port: the share's grant or a shell, never the
@@ -208,10 +209,9 @@ fn resolve_target(port: u16, to: &Option<String>) -> String {
     }
 }
 
-/// `--peer mine`: every device of this owner, never a runner.
+/// `--peer mine`: every device of this owner, never a runner (a key-joined
+/// device is never "everyone": the engine's `Grantee::All` is owner-enrolled).
 pub(crate) const PEER_MINE: &str = "mine";
-/// `--peer all`: everyone in this mesh, including CI runners.
-pub(crate) const PEER_ALL: &str = "all";
 
 pub(crate) fn is_keyword(peer: &str, kw: &str) -> bool {
     peer.trim().eq_ignore_ascii_case(kw)
@@ -300,26 +300,16 @@ pub(crate) fn own_keys(reachers: &[Reacher]) -> Vec<[u8; 32]> {
     reachers.iter().filter(|r| r.kind == Kind::Own).map(|r| r.key).collect()
 }
 
-fn runners_in(reachers: &[Reacher]) -> usize {
-    reachers.iter().filter(|r| r.kind == Kind::Runner).count()
-}
-
-/// "everyone incl. 2 runners". Pure.
-pub(crate) fn everyone_text(runners: usize) -> String {
-    format!("everyone incl. {runners} runner{}", if runners == 1 { "" } else { "s" })
-}
-
-/// Who can reach a port, in words: device names, `mine`, or everyone with
-/// the number of runners that includes. A binding saved before `--peer` was
-/// required (no peers at all) is everyone. Pure.
-pub(crate) fn reach_text(peers: &Option<Vec<String>>, runners: usize) -> String {
+/// Who can reach a port, in words: device names, or `mine`. A binding saved
+/// before `--peer` was required (no peers at all) is `mine`. Pure.
+pub(crate) fn reach_text(peers: &Option<Vec<String>>) -> String {
     match peers {
-        Some(p) if !p.is_empty() && !p.iter().any(|x| is_keyword(x, PEER_ALL)) => p
+        Some(p) if !p.is_empty() => p
             .iter()
             .map(|x| if is_keyword(x, PEER_MINE) { PEER_MINE.to_string() } else { x.trim().to_string() })
             .collect::<Vec<_>>()
             .join(", "),
-        _ => everyone_text(runners),
+        _ => PEER_MINE.to_string(),
     }
 }
 
@@ -334,7 +324,7 @@ fn to_arg(port: u16, target: &str) -> String {
 }
 
 /// `--peer name:<device>` names a device whose name is a keyword (a device
-/// called `mine` or `all`); the prefix is never part of a device name.
+/// called `mine`); the prefix is never part of a device name.
 pub(crate) const NAME_PREFIX: &str = "name:";
 
 /// The device name a `--peer` value names, with any `name:` prefix removed.
@@ -347,7 +337,7 @@ pub(crate) fn peer_name(peer: &str) -> &str {
 /// The `--peer` value that names device `name`: with the `name:` prefix
 /// when the name is a keyword. Pure.
 pub(crate) fn peer_arg(name: &str) -> String {
-    if is_keyword(name, PEER_MINE) || is_keyword(name, PEER_ALL) {
+    if is_keyword(name, PEER_MINE) {
         format!("{NAME_PREFIX}{name}")
     } else {
         name.to_string()
@@ -355,29 +345,14 @@ pub(crate) fn peer_arg(name: &str) -> String {
 }
 
 /// The command that publishes `b` again exactly as saved: its port, its
-/// target when not the default, and who can reach it (`all` for a binding
-/// saved with no `--peer`, which is everyone). Pure.
+/// target when not the default, and who can reach it (`mine` for a binding
+/// saved with no `--peer`). Pure.
 pub(crate) fn rerun_command(b: &Binding) -> String {
     let peers = match &b.peers {
         Some(p) if !p.is_empty() => p.join(","),
-        _ => PEER_ALL.to_string(),
+        _ => PEER_MINE.to_string(),
     };
     format!("tunlion expose {}{} --peer {peers}", b.port, to_arg(b.port, &b.target))
-}
-
-/// The line `status` and `expose --list` add under a port saved with no
-/// `--peer` (the old default): it is open to every member, runners included,
-/// and here is the command that narrows it to the owner's devices. Pure.
-pub(crate) fn legacy_flag(b: &Binding) -> Option<String> {
-    if b.peers.as_ref().is_some_and(|p| !p.is_empty()) {
-        return None;
-    }
-    Some(format!(
-        ":{} is reachable by everyone including CI runners:  tunlion expose {}{} --peer {PEER_MINE}",
-        b.port,
-        b.port,
-        to_arg(b.port, &b.target)
-    ))
 }
 
 /// The refusal for `expose <port>` with no `--peer` where nothing can ask
@@ -395,14 +370,6 @@ pub(crate) fn refusal_text(port: u16, target: &str, reachers: &[Reacher]) -> Str
     )
 }
 
-/// The line `--peer all` prints: how many runners everyone includes. Pure.
-pub(crate) fn all_warning(port: u16, runners: usize) -> String {
-    format!(
-        "Everyone in this mesh can reach :{port}, including {runners} CI runner{} and any runner added later.",
-        if runners == 1 { "" } else { "s" }
-    )
-}
-
 /// One row of the share picker. Pure.
 pub(crate) fn picker_row(r: &Reacher, ticked: bool, width: usize) -> String {
     let what = match r.kind {
@@ -414,39 +381,24 @@ pub(crate) fn picker_row(r: &Reacher, ticked: bool, width: usize) -> String {
     format!("[{}] {}{}  {what}", if ticked { "x" } else { " " }, r.name, " ".repeat(pad))
 }
 
-/// The everyone row, last before the finish row. Pure.
-pub(crate) fn everyone_row(ticked: bool) -> String {
-    format!(
-        "[{}] Everyone in this mesh, including CI runners: any runner can connect",
-        if ticked { "x" } else { " " }
-    )
-}
-
 /// The finish row: what choosing it publishes. Pure.
-pub(crate) fn finish_row(chosen: usize, everyone: bool) -> String {
-    if everyone {
-        "Publish to everyone in this mesh".to_string()
-    } else if chosen == 0 {
+pub(crate) fn finish_row(chosen: usize) -> String {
+    if chosen == 0 {
         "Publish (tick at least one device first)".to_string()
     } else {
         format!("Publish to {chosen} device{}", if chosen == 1 { "" } else { "s" })
     }
 }
 
-/// The picker's starting ticks: the owner's own devices, nothing else (the
-/// everyone row is never ticked to start). Pure.
+/// The picker's starting ticks: the owner's own devices, nothing else. Pure.
 pub(crate) fn initial_ticks(reachers: &[Reacher]) -> Vec<bool> {
     reachers.iter().map(|r| r.kind == Kind::Own).collect()
 }
 
-/// What `--peer` saves for the picker's answer: `all` when everyone is
-/// ticked; `mine` for exactly the owner's own devices (so the list reads
+/// What `--peer` saves for the picker's answer: `mine` for exactly the owner's own devices (so the list reads
 /// "mine"), with any other ticked device by name. `None` when nothing is
 /// ticked. Pure.
-pub(crate) fn peers_from_ticks(reachers: &[Reacher], ticks: &[bool], everyone: bool) -> Option<Vec<String>> {
-    if everyone {
-        return Some(vec![PEER_ALL.to_string()]);
-    }
+pub(crate) fn peers_from_ticks(reachers: &[Reacher], ticks: &[bool]) -> Option<Vec<String>> {
     let own: Vec<usize> = (0..reachers.len()).filter(|i| reachers[*i].kind == Kind::Own).collect();
     let all_own = !own.is_empty() && own.iter().all(|i| ticks.get(*i) == Some(&true));
     let mut out = Vec::new();
@@ -463,39 +415,31 @@ pub(crate) fn peers_from_ticks(reachers: &[Reacher], ticks: &[bool], everyone: b
 
 /// The share picker: who may reach `target` once it is published. Built on
 /// the shared picker (`codeentry::pick_opts`): own devices (ticked), then
-/// people, then everyone (unticked). Enter on a row ticks or unticks it, and
+/// people. Enter on a row ticks or unticks it, and
 /// the finish row (selected to start, so Enter alone takes
 /// the preselected own devices) publishes. Esc leaves with nothing
 /// published; Ctrl-C exits 130.
 fn pick_audience(port: u16, target: &str, reachers: &[Reacher]) -> Result<Option<Vec<String>>> {
     use crate::codeentry::{pick_opts, Collapse, PickOpts, Picked};
     ui::say(&format!("  {target} on this device's mesh address, as port {port}."));
-    // Runners are not offered one by one: the everyone row is how they are
-    // included (`--peer <runner>` still names one).
+    // Runners are not offered one by one (`--peer <runner>` still names one).
     let reachers: Vec<Reacher> = reachers.iter().filter(|r| r.kind != Kind::Runner).cloned().collect();
     let reachers = reachers.as_slice();
     let width = reachers.iter().map(|r| r.name.chars().count()).max().unwrap_or(0);
     let mut ticks = initial_ticks(reachers);
-    let mut everyone = false;
-    let every_row = reachers.len();
-    let finish = every_row + 1;
+    let finish = reachers.len();
     let mut sel = finish;
     loop {
         let chosen = ticks.iter().filter(|t| **t).count();
         let mut rows: Vec<String> = reachers.iter().zip(&ticks).map(|(r, t)| picker_row(r, *t, width)).collect();
-        rows.push(everyone_row(everyone));
-        rows.push(finish_row(chosen, everyone));
+        rows.push(finish_row(chosen));
         let opts = PickOpts { collapse: Some(Collapse::Erase), initial: sel, ..Default::default() };
         match pick_opts("Who can reach it (Enter ticks a device)", &rows, opts)? {
-            Picked::Item(i) if i < every_row => {
+            Picked::Item(i) if i < finish => {
                 ticks[i] = !ticks[i];
                 sel = i;
             }
-            Picked::Item(i) if i == every_row => {
-                everyone = !everyone;
-                sel = i;
-            }
-            Picked::Item(_) => match peers_from_ticks(reachers, &ticks, everyone) {
+            Picked::Item(_) => match peers_from_ticks(reachers, &ticks) {
                 Some(p) => return Ok(Some(p)),
                 None => sel = finish,
             },
@@ -512,7 +456,7 @@ pub(crate) fn can_ask(interactive: bool) -> bool {
     interactive && std::io::stderr().is_terminal()
 }
 
-/// `tunlion expose [<port>] [--to <host:port>] [--peer a,b|mine|all] [--list]`.
+/// `tunlion expose [<port>] [--to <host:port>] [--peer a,b|mine] [--list]`.
 pub async fn expose_cmd(
     port: Option<u16>,
     to: Option<String>,
@@ -531,12 +475,7 @@ pub async fn expose_cmd(
         peers
     } else if can_ask(ui_caps.interactive) {
         match pick_audience(port, &target, &reachers)? {
-            Some(p) => {
-                if p.iter().any(|x| is_keyword(x, PEER_ALL)) {
-                    ui_caps.confirm("publish it to everyone in this mesh, including CI runners")?;
-                }
-                p
-            }
+            Some(p) => p,
             None => {
                 ui::say(&ui::paint(ui::Tone::Dim, "  Nothing was published."));
                 return Err(crate::policy::cancelled());
@@ -551,10 +490,7 @@ pub async fn expose_cmd(
              Name each device that may reach it with --peer, by its name or its device key."
         );
     }
-    ui::say(&format!("  Publishing {target} as port {port}, reachable by {}.", reach_text(&Some(peers.clone()), runners_in(&reachers))));
-    if peers.iter().any(|x| is_keyword(x, PEER_ALL)) {
-        ui::say(&ui::paint(ui::Tone::Warn, &format!("  {}", all_warning(port, runners_in(&reachers)))));
-    }
+    ui::say(&format!("  Publishing {target} as port {port}, reachable by {}.", reach_text(&Some(peers.clone()))));
     let peers = Some(peers);
 
     let binding = Binding { port, target: target.clone(), peers: peers.clone() };
@@ -563,11 +499,11 @@ pub async fn expose_cmd(
     let rerun = rerun_command(&binding);
     // With an access store the port is a share: this device publishes it and
     // grants connect to exactly the peers named (`mine` is each of the
-    // owner's own devices, `all` everyone), before any listener exists. A
+    // owner's own devices, live), before any listener exists. A
     // name with no known key refuses the whole command rather than widening
     // or silently narrowing the share.
     if let Some((mut ps, id)) = crate::owner_proof::open_store_for_share()? {
-        let grantees = crate::owner_proof::expose_grantees(peers.as_deref(), &own_keys(&reachers))?;
+        let grantees = crate::owner_proof::expose_grantees(peers.as_deref())?;
         crate::owner_proof::share_port_in_store(
             &mut ps,
             id.public_key_bytes(),
@@ -609,7 +545,7 @@ pub async fn expose_cmd(
                 ui::paint(ui::Tone::Ok, ui::glyph_ok()),
                 ui::glyph_arrow(),
                 target,
-                reach_text(&peers, runners_in(&reachers)),
+                reach_text(&peers),
                 ui::paint(ui::Tone::Dim, &format!("[bound on the overlay, daemon pid {daemon}]")),
             ));
             if !at.is_empty() {
@@ -726,7 +662,6 @@ async fn print_list() -> Result<()> {
     let state = bound_state(daemon);
     let l3 = crate::l3_state::current().await;
     let l3_ready = crate::l3_state::is_ready(&l3);
-    let runners = runners_in(&reachers());
     ui::say("  exposed on this device's overlay addresses:");
     for b in cfg {
         // Distinguish REQUESTED from SERVED. Printing "exposed" for a port that
@@ -750,16 +685,13 @@ async fn print_list() -> Result<()> {
             b.port,
             ui::glyph_arrow(),
             b.target,
-            reach_text(&b.peers, runners)
+            reach_text(&b.peers)
         ));
         if bound {
             let at = where_text(&state, b.port);
             if !at.is_empty() {
                 ui::say(&ui::paint(ui::Tone::Dim, &format!("      on {at}")));
             }
-        }
-        if let Some(flag) = legacy_flag(&b) {
-            ui::say(&ui::paint(ui::Tone::Warn, &format!("      {flag}")));
         }
     }
     Ok(())
@@ -1082,13 +1014,11 @@ mod tests {
 
     #[test]
     fn scope_rendering() {
-        assert_eq!(reach_text(&None, 2), "everyone incl. 2 runners");
-        assert_eq!(reach_text(&Some(vec![]), 1), "everyone incl. 1 runner");
-        assert_eq!(reach_text(&Some(vec!["a".into(), "b".into()]), 0), "a, b");
-        assert_eq!(reach_text(&Some(vec!["MINE".into()]), 3), "mine");
-        assert_eq!(reach_text(&Some(vec!["mine".into(), "ana-phone".into()]), 3), "mine, ana-phone");
-        assert_eq!(reach_text(&Some(vec!["all".into()]), 0), "everyone incl. 0 runners");
-        assert_eq!(reach_text(&Some(vec!["laptop".into(), "All".into()]), 4), "everyone incl. 4 runners");
+        assert_eq!(reach_text(&None), "mine", "a port saved before --peer was required is mine");
+        assert_eq!(reach_text(&Some(vec![])), "mine");
+        assert_eq!(reach_text(&Some(vec!["a".into(), "b".into()])), "a, b");
+        assert_eq!(reach_text(&Some(vec!["MINE".into()])), "mine");
+        assert_eq!(reach_text(&Some(vec!["mine".into(), "ana-phone".into()])), "mine, ana-phone");
     }
 
     fn r(name: &str, seed: u8, kind: Kind) -> Reacher {
@@ -1115,30 +1045,28 @@ mod tests {
         assert_eq!(own_keys(&v), vec![[4; 32], [3; 32]]);
     }
 
-    /// The picker starts with the owner's own devices ticked and everyone
-    /// unticked; its answer is saved as `mine`, names, or `all`.
+    /// The picker starts with the owner's own devices ticked; its answer is
+    /// saved as `mine` or names. There is no everyone row: a runner joined by
+    /// a key is not in `mine`, and `mine` is the only wide answer.
     #[test]
     fn the_picker_preselects_own_devices_and_saves_keywords() {
         let v = vec![r("air", 4, Kind::Own), r("mac", 3, Kind::Own), r("ana-phone", 2, Kind::Person), r("ci-7", 1, Kind::Runner)];
         let ticks = initial_ticks(&v);
         assert_eq!(ticks, [true, true, false, false]);
-        assert_eq!(peers_from_ticks(&v, &ticks, false), Some(vec!["mine".to_string()]));
+        assert_eq!(peers_from_ticks(&v, &ticks), Some(vec!["mine".to_string()]));
         assert_eq!(
-            peers_from_ticks(&v, &[true, true, true, false], false),
+            peers_from_ticks(&v, &[true, true, true, false]),
             Some(vec!["mine".to_string(), "ana-phone".to_string()])
         );
-        assert_eq!(peers_from_ticks(&v, &[true, false, true, false], false), Some(vec!["air".to_string(), "ana-phone".to_string()]));
-        assert_eq!(peers_from_ticks(&v, &[false; 4], false), None, "nothing ticked publishes nothing");
-        assert_eq!(peers_from_ticks(&v, &[false; 4], true), Some(vec!["all".to_string()]));
-        assert_eq!(peers_from_ticks(&[], &[], false), None);
-        // Rows: names first, what each device is, the everyone row unticked with its warning.
+        assert_eq!(peers_from_ticks(&v, &[true, false, true, false]), Some(vec!["air".to_string(), "ana-phone".to_string()]));
+        assert_eq!(peers_from_ticks(&v, &[false; 4]), None, "nothing ticked publishes nothing");
+        assert_eq!(peers_from_ticks(&[], &[]), None);
+        // Rows: names first, what each device is, the finish row.
         assert_eq!(picker_row(&v[0], true, 9), "[x] air        your device");
         assert_eq!(picker_row(&v[2], false, 9), "[ ] ana-phone  someone else's device");
-        assert_eq!(everyone_row(false), "[ ] Everyone in this mesh, including CI runners: any runner can connect");
-        assert_eq!(finish_row(2, false), "Publish to 2 devices");
-        assert_eq!(finish_row(1, false), "Publish to 1 device");
-        assert_eq!(finish_row(0, true), "Publish to everyone in this mesh");
-        assert_eq!(finish_row(0, false), "Publish (tick at least one device first)");
+        assert_eq!(finish_row(2), "Publish to 2 devices");
+        assert_eq!(finish_row(1), "Publish to 1 device");
+        assert_eq!(finish_row(0), "Publish (tick at least one device first)");
     }
 
     /// A pipe or script with no `--peer` is refused with a command that works
@@ -1159,28 +1087,10 @@ mod tests {
             "Nothing was published. Say who can reach it:  tunlion expose 8080 --peer <device>",
             "a placeholder only where no own device is known"
         );
-        for t in [refusal_text(4096, "127.0.0.1:4096", &v), all_warning(4096, 2), legacy_flag(&Binding { port: 1, target: "127.0.0.1:1".into(), peers: None }).unwrap()] {
+        for t in [refusal_text(4096, "127.0.0.1:4096", &v)] {
             assert!(!t.contains('\u{2014}'), "no em dash: {t}");
             assert!(!t.chars().any(|c| "\u{25cf}\u{2713}\u{2717}\u{26a0}\u{2192}".contains(c)), "no decorative glyph: {t}");
         }
-    }
-
-    #[test]
-    fn a_port_saved_without_peers_is_flagged_with_the_narrowing_command() {
-        let legacy = Binding { port: 4096, target: "127.0.0.1:4096".into(), peers: None };
-        assert_eq!(
-            legacy_flag(&legacy).as_deref(),
-            Some(":4096 is reachable by everyone including CI runners:  tunlion expose 4096 --peer mine")
-        );
-        let elsewhere = Binding { port: 80, target: "127.0.0.1:8080".into(), peers: Some(vec![]) };
-        assert_eq!(
-            legacy_flag(&elsewhere).as_deref(),
-            Some(":80 is reachable by everyone including CI runners:  tunlion expose 80 --to 127.0.0.1:8080 --peer mine"),
-            "the command keeps the target"
-        );
-        assert_eq!(legacy_flag(&Binding { peers: Some(vec!["all".into()]), ..legacy.clone() }), None, "an explicit all is a choice");
-        assert_eq!(legacy_flag(&Binding { peers: Some(vec!["mine".into()]), ..legacy }), None);
-        assert_eq!(all_warning(4096, 2), "Everyone in this mesh can reach :4096, including 2 CI runners and any runner added later.");
     }
 
     /// Every hint that says to run `expose` again carries `--peer` (and `--to`
@@ -1193,7 +1103,7 @@ mod tests {
             rerun_command(&b("10.0.0.5:80", Some(vec!["air".into(), "ana-phone".into()]))),
             "tunlion expose 4096 --to 10.0.0.5:80 --peer air,ana-phone"
         );
-        assert_eq!(rerun_command(&b("127.0.0.1:4096", None)), "tunlion expose 4096 --peer all", "the old default was everyone");
+        assert_eq!(rerun_command(&b("127.0.0.1:4096", None)), "tunlion expose 4096 --peer mine", "the old default is mine");
     }
 
     /// A device named like a keyword is reached with `name:`; the keywords
@@ -1201,19 +1111,18 @@ mod tests {
     #[test]
     fn a_device_named_like_a_keyword_is_named_with_a_prefix() {
         assert_eq!(peer_name("name:mine"), "mine");
-        assert_eq!(peer_name(" name:all "), "all");
+        assert_eq!(peer_name(" name:mine "), "mine");
         assert_eq!(peer_name("laptop"), "laptop");
         assert!(!is_keyword("name:mine", PEER_MINE));
-        assert!(!is_keyword("name:all", PEER_ALL));
         assert!(is_keyword(" Mine ", PEER_MINE));
-        assert_eq!(reach_text(&Some(vec!["name:all".into()]), 3), "name:all", "not everyone");
+        assert_eq!(reach_text(&Some(vec!["name:mine".into()])), "name:mine", "a device, not the keyword");
         assert_eq!(peer_arg("mine"), "name:mine");
         assert_eq!(peer_arg("laptop"), "laptop");
-        let v = vec![r("all", 1, Kind::Person), r("air", 2, Kind::Own)];
+        let v = vec![r("mine", 1, Kind::Person), r("air", 2, Kind::Own)];
         assert_eq!(
-            peers_from_ticks(&v, &[true, false], false),
-            Some(vec!["name:all".to_string()]),
-            "a picked device named `all` is saved by name, never as everyone"
+            peers_from_ticks(&v, &[true, false]),
+            Some(vec!["name:mine".to_string()]),
+            "a picked device named `mine` is saved by name, never as the keyword"
         );
     }
 
@@ -1399,6 +1308,18 @@ mod tests {
             !bound_now(&state, &b, false),
             "matching PID is not enough when L3 is down"
         );
+    }
+
+    /// F30a: `mine` is the owner's own devices as the engine decides them
+    /// when a packet arrives (`Grantee::All`: enrolled with owner proof, live),
+    /// never the list of devices known when `expose` ran. A device enrolled
+    /// later reaches the port with no second `expose`.
+    #[test]
+    fn mine_is_a_live_grantee_not_a_snapshot() {
+        for word in ["mine", "MINE", " mine "] {
+            let got = crate::owner_proof::expose_grantees(Some(&[word.to_string()]));
+            assert_eq!(got.as_deref().ok(), Some(&[tunlion_objects::Grantee::All][..]), "{word:?}: {got:?}");
+        }
     }
 
     #[test]

@@ -238,14 +238,15 @@ when that access is within the user's request and the service's policy permits i
 ### Publish a local port to the mesh
 
 ```bash
-tunlion expose <port> [--to <host:port>] --peer <device>,...|mine|all
+tunlion expose <port> [--to <host:port>] --peer <device>,...|mine
 tunlion expose --list
 tunlion expose <port> --off
 ```
 
-`--peer` is required in a script: device names or keys, `mine` (every device of
-the owner, no runners) or `all` (everyone in the mesh, CI runners included).
-A device actually named `mine` or `all` is `name:mine` / `name:all` (or its key).
+`--peer` is required in a script: device names or keys, or `mine` (every device
+of the owner as the mesh counts them when the peer connects, so one added later
+reaches it too; never a CI runner). A device actually named `mine` is
+`name:mine` (or its key).
 Peers reach it at `<this-device>:<port>` (or `<this-device>.<mesh name>:<port>`),
 over the IPv4 and the IPv6 overlay address alike. It persists across restarts.
 

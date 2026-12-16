@@ -72,13 +72,17 @@ pub(crate) async fn answer(verb: &ReadVerb) -> Result<Value> {
 /// from the same builder. `status` says no number of its own. No identity or
 /// nothing to list is none.
 pub(crate) async fn device_count() -> usize {
-    match devices().await {
-        Ok(v) => v["data"]["devices"].as_array().map_or(0, Vec::len),
-        Err(_) => 0,
-    }
+    devices_listing().await.map_or(0, |v| v["data"]["devices"].as_array().map_or(0, Vec::len))
 }
 
 async fn devices() -> Result<Value> {
+    devices_listing().await.ok_or_else(|| crate::identity_flow::no_identity(true))
+}
+
+/// The `devices` answer, or none when there is nothing to list and no identity.
+/// Saying "no identity" is the caller's (it prints); a count asks without
+/// printing.
+async fn devices_listing() -> Option<Value> {
     let all = crate::devices_store::devices_load();
     // Every row below reads the device and access stores through this one
     // snapshot (`listing_snapshot`).
@@ -92,7 +96,7 @@ async fn devices() -> Result<Value> {
         )
     });
     if nothing_to_list {
-        return Err(crate::identity_flow::no_identity(true));
+        return None;
     }
     // ONE source of truth for "online": the same answering links and the same
     // per-row rule the human list uses. `data.l3` makes the local endpoint's
@@ -107,7 +111,7 @@ async fn devices() -> Result<Value> {
     // Set when the owner removed or froze THIS device (the same words `status`
     // says); null otherwise.
     envelope["data"]["standing"] = crate::status_cmd::standing_json();
-    Ok(envelope)
+    Some(envelope)
 }
 
 async fn addr(device: Option<&str>) -> Result<Value> {

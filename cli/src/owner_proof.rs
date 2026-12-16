@@ -2148,27 +2148,21 @@ pub(crate) fn unshare_port_in_store(
 }
 
 /// The grantees `expose --peer` names: each name must resolve to a device key
-/// (no name is dropped). `all` is everyone; `mine` is each key in `mine`
-/// (the owner's own devices); no name means everyone (a binding saved before
-/// `--peer` was required).
-pub(crate) fn expose_grantees(peers: Option<&[String]>, mine: &[[u8; 32]]) -> Result<Vec<Grantee>> {
-    use crate::expose::{is_keyword, PEER_ALL, PEER_MINE};
+/// (no name is dropped). `mine` is `Grantee::All`, which the engine decides
+/// when a packet arrives (enrolled with owner proof, live, not cut), so a
+/// device enrolled after the expose reaches it; no name is `mine` too (a
+/// binding saved before `--peer` was required).
+pub(crate) fn expose_grantees(peers: Option<&[String]>) -> Result<Vec<Grantee>> {
+    use crate::expose::{is_keyword, PEER_MINE};
     let Some(names) = peers.filter(|p| !p.is_empty()) else {
         return Ok(vec![Grantee::All]);
     };
-    // `all` is everyone, whatever else is named alongside it.
-    if names.iter().any(|n| is_keyword(n, PEER_ALL)) {
-        return Ok(vec![Grantee::All]);
-    }
     let mut out = Vec::new();
     let mut unknown = Vec::new();
     for name in names {
         if is_keyword(name, PEER_MINE) {
-            // `mine`: each of the owner's own devices this one knows now.
-            for k in mine {
-                if !out.contains(&Grantee::Device(*k)) {
-                    out.push(Grantee::Device(*k));
-                }
+            if !out.contains(&Grantee::All) {
+                out.push(Grantee::All);
             }
             continue;
         }
@@ -2225,70 +2219,53 @@ fn migrate_legacy_config_into_store(
             Object::Publish { service: svc.clone(), port: binding.port },
             inserted_count,
         )?;
-        // The `all` keyword is the everyone grant below; `mine` is each own
-        // device this one knows, by key.
-        let peers: Option<Vec<String>> = binding.peers.as_ref().filter(|p| {
-            !p.iter().any(|x| crate::expose::is_keyword(x, crate::expose::PEER_ALL))
-        }).map(|p| {
-            p.iter()
-                .flat_map(|x| {
-                    if crate::expose::is_keyword(x, crate::expose::PEER_MINE) {
-                        crate::expose::own_keys(&crate::expose::reachers()).iter().map(hex::encode).collect::<Vec<String>>()
-                    } else {
-                        vec![x.clone()]
-                    }
-                })
-                .collect()
-        });
-        // Everyone only for a binding that names no one, or names `all`: a
-        // `mine` with no own device known grants nothing, never everyone.
-        let everyone = binding.peers.as_ref().is_none_or(|p| p.is_empty()) || peers.is_none();
-        match &peers {
-            Some(peers) if !everyone => {
-                // An owner-proof grant counts only for a member of the mesh
-                // (enrolled, or joined by key); a peer that is only paired
-                // would get a grant that rests on nothing, so it is skipped
-                // and said.
-                let members = filament_peerloop::access_store::member_keys(
-                    ps.store(),
-                    Some(&self_dev),
-                    ps.local_state(),
-                    now_utc_secs(),
-                );
-                for peer in peers {
-                    if let Some(pk) = resolve_peer(peer).filter(|pk| members.contains(pk)) {
-                        record_signed_object(
-                            ps,
-                            owner_pk,
-                            &sign_owner,
-                            Object::Grant(Grant {
-                                intro: None,
-                                from: Grantee::Device(pk),
-                                verb: GrantVerb::Connect,
-                                target: Target::Service(self_dev, svc.clone()),
-                                until: None,
-                            }),
-                            inserted_count,
-                        )?;
-                    } else {
-                        summary.skipped_expose_peers.push((binding.port, peer.clone()));
-                    }
-                }
-            }
-            _ => {
+        // `mine` (or no name at all) is the live grant below, which the
+        // engine decides when a packet arrives; each other name is a key.
+        let named: Vec<String> = binding
+            .peers
+            .iter()
+            .flatten()
+            .filter(|x| !crate::expose::is_keyword(x, crate::expose::PEER_MINE))
+            .cloned()
+            .collect();
+        let mine = binding.peers.as_ref().is_none_or(|p| p.is_empty())
+            || binding.peers.iter().flatten().any(|x| crate::expose::is_keyword(x, crate::expose::PEER_MINE));
+        if mine {
+            record_signed_object(
+                ps,
+                owner_pk,
+                &sign_owner,
+                Object::Grant(Grant {
+                    intro: None,
+                    from: Grantee::All,
+                    verb: GrantVerb::Connect,
+                    target: Target::Service(self_dev, svc.clone()),
+                    until: None,
+                }),
+                inserted_count,
+            )?;
+        }
+        // An owner-proof grant counts only for a member of the mesh (enrolled,
+        // or joined by key); a peer that is only paired would get a grant that
+        // rests on nothing, so it is skipped and said.
+        let members = filament_peerloop::access_store::member_keys(ps.store(), Some(&self_dev), ps.local_state(), now_utc_secs());
+        for peer in &named {
+            if let Some(pk) = resolve_peer(peer).filter(|pk| members.contains(pk)) {
                 record_signed_object(
                     ps,
                     owner_pk,
                     &sign_owner,
                     Object::Grant(Grant {
                         intro: None,
-                        from: Grantee::All,
+                        from: Grantee::Device(pk),
                         verb: GrantVerb::Connect,
-                        target: Target::Service(self_dev, svc),
+                        target: Target::Service(self_dev, svc.clone()),
                         until: None,
                     }),
                     inserted_count,
                 )?;
+            } else {
+                summary.skipped_expose_peers.push((binding.port, peer.clone()));
             }
         }
         summary.exposed += 1;

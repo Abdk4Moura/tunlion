@@ -280,7 +280,6 @@ pub(crate) async fn status_json() -> (Value, i32) {
         let bound = expose::bound_state(h.serving_pid());
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
-        let runners = expose::reachers().iter().filter(|r| r.kind == expose::Kind::Runner).count();
         let exposed: Vec<Value> = expose::load()
             .iter()
             .map(|b| {
@@ -288,8 +287,7 @@ pub(crate) async fn status_json() -> (Value, i32) {
                     "port": b.port,
                     "target": b.target,
                     "peers": b.peers.clone().unwrap_or_default(),
-                    "reachableBy": expose::reach_text(&b.peers, runners),
-                    "everyoneByDefault": expose::legacy_flag(b).is_some(),
+                    "reachableBy": expose::reach_text(&b.peers),
                     "bound": expose::bound_now(&bound, b, l3_ready),
                     "addrs": bound.addrs.get(&b.port).cloned().unwrap_or_default(),
                     "addrErrors": bound.addr_errors.get(&b.port).cloned().unwrap_or_default(),
@@ -373,7 +371,7 @@ pub(crate) async fn status_json() -> (Value, i32) {
                 // This device's key (`key`, 64 hex) and the name others
                 // address it by when no petname is given (`keyName`), or
                 // null when the key cannot be read.
-                "device": device_json(crate::overlay::overlay_pubkey_bytes().ok().as_ref()),
+                "device": device_json(crate::overlay::existing_pubkey_bytes().as_ref()),
                 // Its membership in its access mesh: `by` "owner" (enrolled
                 // with owner proof) or "key" (a join key, with the key, its
                 // groups, its end and whether it is ephemeral), and the
@@ -529,10 +527,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         let bound = expose::bound_state(h.serving_pid());
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
-        let runners = expose::reachers().iter().filter(|r| r.kind == expose::Kind::Runner).count();
         ui::say(&ui::paint(ui::Tone::Dim, "  exposed on the overlay:"));
         for b in exposed {
-            let scope = format!("reachable by {}", expose::reach_text(&b.peers, runners));
+            let scope = format!("reachable by {}", expose::reach_text(&b.peers));
             let is_bound = expose::bound_now(&bound, &b, l3_ready);
             let state = if is_bound {
                 String::new()
@@ -553,9 +550,6 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 if !at.is_empty() {
                     ui::say(&ui::paint(ui::Tone::Dim, &format!("      on {at}")));
                 }
-            }
-            if let Some(flag) = expose::legacy_flag(&b) {
-                ui::say(&ui::paint(ui::Tone::Warn, &format!("      {flag}")));
             }
         }
     }

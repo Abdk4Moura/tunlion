@@ -551,8 +551,8 @@ class LocalMesh:
         sys.stderr.flush()
 
     def _expose_to_peers(self, up):
-        """Each device offers its port to the devices it lists now (`--peer all`
-        only covers those present when it ran). Idempotent."""
+        """Each device offers its port to the devices it lists now, by name.
+        Idempotent."""
         for l in up:
             d = self.devs[l]
             peers = [self._name_seen(d, o) for o in up if o != l]

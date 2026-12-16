@@ -49,6 +49,12 @@ pub fn overlay_pubkey_bytes() -> Result<[u8; 32]> {
     Ok(load_identity()?.public_key_bytes())
 }
 
+/// This device's public key if it already has one; never makes one. What a
+/// read (`status`, `devices`) asks: looking at a directory leaves it as found.
+pub fn existing_pubkey_bytes() -> Option<[u8; 32]> {
+    key_path().exists().then(|| overlay_pubkey_bytes().ok()).flatten()
+}
+
 /// Convenience: sign arbitrary bytes with this device's overlay private key.
 pub fn overlay_sign_possession(msg: &[u8]) -> Result<[u8; 64]> {
     Ok(load_identity()?.sign(msg))

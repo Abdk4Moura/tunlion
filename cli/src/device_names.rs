@@ -226,7 +226,8 @@ pub(crate) fn own_standing_sentence(standing: filament_peerloop::access_store::S
 /// [`own_standing_sentence`] for this device now, from its own store.
 pub(crate) fn own_standing_here() -> Option<(&'static str, String)> {
     use filament_peerloop::access_store::Standing;
-    let me = crate::overlay::overlay_pubkey_bytes().ok()?;
+    // A read never makes a key: a directory with no key has no standing.
+    let me = crate::overlay::existing_pubkey_bytes()?;
     let standing = standing_here(&me);
     let state = match standing {
         Standing::Removed => "removed",
@@ -629,7 +630,7 @@ fn names_two_keys(name: &str, known: &[Known]) -> bool {
 
 /// An `expose --peer` value, resolved ONCE to the device key it names and
 /// carried as that key from here on: a grant is written for the key and never
-/// looks a name up again. Keywords (`mine`, `all`, `name:<kw>`) stay as they
+/// looks a name up again. Keywords (`mine`, `name:<kw>`) stay as they
 /// are; a value that names nothing is left for `expose` to refuse in its own
 /// words; an ambiguous one is refused here. Pure.
 pub(crate) fn peer_as_key(
@@ -637,9 +638,9 @@ pub(crate) fn peer_as_key(
     known: &[Known],
     given: &std::collections::HashMap<[u8; 32], String>,
 ) -> Result<String> {
-    use crate::expose::{is_keyword, PEER_ALL, PEER_MINE};
+    use crate::expose::{is_keyword, PEER_MINE};
     let v = input.trim();
-    if is_keyword(v, PEER_ALL) || is_keyword(v, PEER_MINE) || v.starts_with(crate::expose::NAME_PREFIX) {
+    if is_keyword(v, PEER_MINE) || v.starts_with(crate::expose::NAME_PREFIX) {
         return Ok(input.to_string());
     }
     if filament_peerloop::access_store::parse_device_id(v).is_some() {

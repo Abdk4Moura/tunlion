@@ -911,10 +911,10 @@ fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
     // resolver, by the key name the dispatcher gives it, by the given name, and
     // by the full device key.
     for name in [key_name.clone(), "dovm".to_string(), hex::encode(sibling)] {
-        let got = crate::owner_proof::expose_grantees(Some(std::slice::from_ref(&name)), &[]);
+        let got = crate::owner_proof::expose_grantees(Some(std::slice::from_ref(&name)));
         assert_eq!(got.as_deref().ok(), Some(&[tunlion_objects::Grantee::Device(sibling)][..]), "expose --peer {name}: {got:?}");
     }
-    assert!(crate::owner_proof::expose_grantees(Some(&["zzz-not-a-device".to_string()]), &[]).is_err());
+    assert!(crate::owner_proof::expose_grantees(Some(&["zzz-not-a-device".to_string()])).is_err());
     // A rename is a new owner-signed object: the new name holds everywhere, the
     // old one is gone, and it still needs no link.
     {
@@ -923,11 +923,11 @@ fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
     }
     assert_eq!(crate::access_target::label(&sibling), "server");
     assert_eq!(
-        crate::owner_proof::expose_grantees(Some(&["server".to_string()]), &[]).ok().as_deref(),
+        crate::owner_proof::expose_grantees(Some(&["server".to_string()])).ok().as_deref(),
         Some(&[tunlion_objects::Grantee::Device(sibling)][..]),
         "--peer takes the renamed name"
     );
-    assert!(crate::owner_proof::expose_grantees(Some(&["dovm".to_string()]), &[]).is_err(), "the old name no longer names a device");
+    assert!(crate::owner_proof::expose_grantees(Some(&["dovm".to_string()])).is_err(), "the old name no longer names a device");
     let unknown = require_known_device("zzz-not-a-device").unwrap_err().to_string();
     assert!(!unknown.contains("not paired any devices yet"), "an enrolled device is a device: {unknown}");
     assert!(unknown.contains("server"), "the known list names the enrolled device by its signed name: {unknown}");
