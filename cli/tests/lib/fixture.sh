@@ -155,32 +155,18 @@ start_acceptor() {
   sleep 2
 }
 
-# $1 = device name, $2... = extra `add` flags (e.g. `--allow shell`). Enroll a
-# delegated device from the owner config, then have it join from a fresh dir.
-# A setup step that never returns used to hang the whole gate until the job's own timeout,
-# which reports as a CANCELLED job with no failing test named. Both of these calls talk to
-# the server, so both are bounded through `fs_bounded`, whose whole purpose is to tell a
-# refusal from a hang. A wedge is a failure with a name, not a slow pass.
+# $1 = device name, $2... = `--allow VERBS` (what the device may do on the owner).
+# Make a delegated device one of the owner's, the way a person does: the owner
+# runs `add --for device`, the device runs `join <code>` (lib/ceremony.sh), once.
+# A device is enrolled by the ceremony only: an earlier invitation-file join left
+# a certificate and records under a key that `access_allow` then reset and
+# replaced, so the owner kept records of a device that no longer existed. What the
+# device may do is a grant the owner signs (`ACCESS_UNTIL` ends it).
 enroll_delegate() {
   local name="$1"; shift
   local ddir="$WORK/$name"; mkdir -p "$ddir"
-  local out state
-  out=$(fs_bounded 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for "$name" "$@" --out "$WORK/$name-inv.txt" --yes)
-  state=$(fs_state)
-  case "$state" in
-    ok) ;;
-    err)  fixture_die "setup: 'add --for $name' failed (fs_state=$state): $(printf '%s' "$out" | tail -2 | tr '\n' ' ')" ;;
-    *)    fixture_die "setup: 'add --for $name' WEDGED after 45s (fs_state=$state). A hang is a failure, not a slow pass; see lib/fixture.sh fs_bounded." ;;
-  esac
-  out=$(fs_bounded 45 env TUNLION_CONFIG_DIR="$ddir" "$BIN" --server "$SERVER" join --invite-file "$WORK/$name-inv.txt" --name "$name" --no-interactive)
-  state=$(fs_state)
-  case "$state" in
-    ok) ;;
-    err)  fixture_die "setup: 'join --name $name' failed (fs_state=$state): $(printf '%s' "$out" | tail -2 | tr '\n' ' ')" ;;
-    *)    fixture_die "setup: 'join --name $name' WEDGED after 45s (fs_state=$state). A hang is a failure, not a slow pass; see lib/fixture.sh fs_bounded." ;;
-  esac
-  printf '%s\n' "$out" > "$WORK/$name-join.log"
-  # Joining names the device; what it may do here is a grant on the acceptor.
+  env TUNLION_CONFIG_DIR="$ddir" "$BIN" set name "$name" >/dev/null 2>&1 \
+    || fixture_die "setup: naming $name failed"
   local verbs=() prev=""
   for a in "$@"; do
     case "$prev" in --allow) IFS=, read -r -a verbs <<<"$a" ;; esac
