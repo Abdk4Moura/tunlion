@@ -36,7 +36,7 @@ export TUNLION_NONINTERACTIVE=1
 at() { local d="$1"; shift; env TUNLION_CONFIG_DIR="$d" "$BIN" --server "$SERVER" "$@"; }
 own_identity() { # $1 = dir, $2 = name: a device that is the owner of its own fleet
   mkdir -p "$1"
-  at "$1" setup --posture files --primary-device --name "$2" --phrase-out "$1/rec.txt" --yes >/dev/null 2>&1 || fixture_die "setup: init $2"
+  at "$1" setup --posture files --primary-device --name "$2" --phrase-out "$1.rec.txt" --yes >/dev/null 2>&1 || fixture_die "setup: init $2"
 }
 make_key() { # $1 = output file
   local kj

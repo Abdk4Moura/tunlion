@@ -73,7 +73,7 @@ pair() {
   # successful transfer. The invitation flow is the supported non-interactive
   # ceremony; the owner's daemon must be UP or `join` only times out.
   # `add --for` needs an owner identity ("no identity. Run `tunlion init` first").
-  env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA/rec.txt" --yes \
+  env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA.rec.txt" --yes \
       >"$WORK/pair-a-init.log" 2>&1 || { echo "init failed"; cat "$WORK/pair-a-init.log"; return 1; }
   env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" up --dir "$DDROP" \
       >"$WORK/pair-a-daemon.log" 2>&1 &

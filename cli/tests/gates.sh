@@ -1417,7 +1417,7 @@ say "21: up waits for the network instead of exiting; up --detach reports a dead
 # Each config dir gets an identity first: `up` with no identity AND nothing
 # paired now refuses with exit 9 (it would serve no one), which is not what
 # this gate measures. A device that has either still runs `up`.
-g21_init() { TUNLION_CONFIG_DIR="$1" "$BIN" setup --posture files --primary-device --name "$2" --phrase-out "$1/rec.txt" --yes >/dev/null 2>&1; }
+g21_init() { TUNLION_CONFIG_DIR="$1" "$BIN" setup --posture files --primary-device --name "$2" --phrase-out "$1.rec.txt" --yes >/dev/null 2>&1; }
 D21="$WORK/g21-cfg"; rm -rf "$D21"; mkdir -p "$D21"; g21_init "$D21" g21a
 TUNLION_CONFIG_DIR="$D21" "$BIN" --server http://127.0.0.1:9 up --dir "$WORK/g21-drop" >"$WORK/g21-up.log" 2>&1 &
 P21=$!; pids+=($P21)
