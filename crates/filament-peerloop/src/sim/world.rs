@@ -458,7 +458,7 @@ impl SimIdentity {
         );
         // `DeviceStore::sibling_recognized`: a record, or the access store
         // holding the key as a member.
-        let recognized = recorded || self.shipped_store().is_some_and(|s| s.sibling_admissible(&cert.device_pub));
+        let recognized = recorded || self.shipped_store().is_some_and(|s| s.sibling_admissible(&cert.device_pub, SIM_NOW));
         crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized }
     }
 }
@@ -726,11 +726,11 @@ impl RecvIdentity for SimIdentity {
         self.base.device_cert_revoked(device_pub)
     }
 
-    fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
+    fn sibling_admissible(&self, device_pub: &[u8; 32], now: u64) -> bool {
         // The access store enrols every member of the sim fleet.
         match &self.fleet {
-            Some(_) => self.shipped_store().is_some_and(|s| s.sibling_admissible(device_pub)),
-            None => self.base.sibling_admissible(device_pub),
+            Some(_) => self.shipped_store().is_some_and(|s| s.sibling_admissible(device_pub, now)),
+            None => self.base.sibling_admissible(device_pub, now),
         }
     }
 

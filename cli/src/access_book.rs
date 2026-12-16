@@ -136,7 +136,7 @@ pub(crate) fn records() -> Vec<serde_json::Value> {
             return h.records.clone();
         }
     }
-    let records = crate::devices_store::store().devices_records_in(current().as_deref());
+    let records = crate::devices_store::store().devices_records_in(current().as_deref(), filament_peerloop::access_store::now_utc_secs());
     *held = Some(HeldRecords { dir, stamp, records: records.clone() });
     records
 }

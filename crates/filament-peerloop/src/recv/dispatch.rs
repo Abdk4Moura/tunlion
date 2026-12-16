@@ -2014,7 +2014,7 @@ fn lan_dial_plan(
                 .map(|(n, _)| n.clone())
                 .collect();
             let remembered: Vec<String> = lan_store.load().into_keys().collect();
-            let siblings = store.sibling_dial_names();
+            let siblings = store.sibling_dial_names(host.now_secs());
             let targets = crate::lan_glue::dial_targets(
                 &devices,
                 &remembered,

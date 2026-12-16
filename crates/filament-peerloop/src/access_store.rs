@@ -7729,9 +7729,9 @@ mod tests {
         let cert = serde_json::json!({ "cert": { "devicePub": hex::encode(me), "userPub": hex::encode([7u8; 32]), "expires": u64::MAX, "issued": 1, "sig": hex::encode([0u8; 64]) } });
         let store = crate::recv::store::DeviceStore::open(&dir.0);
         store.write_local_device_cert_record(&cert).unwrap();
-        assert!(store.sibling_admissible(&a), "an enrolled device is admitted by the store");
-        assert!(!store.sibling_admissible(&b), "a removed device is refused though the roster lists it");
-        assert!(!store.sibling_admissible(&stranger), "a roster listing admits nobody");
+        assert!(store.sibling_admissible(&a, crate::access_store::now_utc_secs()), "an enrolled device is admitted by the store");
+        assert!(!store.sibling_admissible(&b, crate::access_store::now_utc_secs()), "a removed device is refused though the roster lists it");
+        assert!(!store.sibling_admissible(&stranger, crate::access_store::now_utc_secs()), "a roster listing admits nobody");
     }
 
     /// ONE answer to "is this key one of the owner's devices": the published

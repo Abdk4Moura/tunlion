@@ -1270,12 +1270,51 @@ mod sibling_mesh_standing {
             .collect()
     }
 
+    /// Membership is judged at the CALLER's clock: the daemon passes the wall
+    /// clock, the simulator its own, and a replay judges every object's window
+    /// at the same instant. Far past the mesh window with nothing heard since,
+    /// the same store, the same key, gives a different answer.
+    #[test]
+    fn membership_is_judged_at_the_callers_now() {
+        let j = joined("callers-now");
+        let temp = [3u8; 32];
+        let t0 = now_secs();
+        let mut ps = crate::access_store::PersistentAccessStore::open(&j.root).unwrap();
+        ps.insert_signed(&sign(&j.phrase, Object::Enrol { device: temp, until: Some(t0 + 3600), name: None })).unwrap();
+        drop(ps);
+        assert!(j.store.sibling_admissible(&temp, t0), "inside its window it is admitted");
+        assert!(
+            !j.store.sibling_admissible(&temp, t0 + 7200),
+            "the same store and key at a later caller's clock are outside the window"
+        );
+        assert!(j.store.sibling_admissible(&j.sib, t0), "an open-ended enrolment is unaffected");
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
+    /// The membership functions take `now`; none reads a clock of its own.
+    #[test]
+    fn no_membership_function_reads_a_clock() {
+        let src = include_str!("../store.rs");
+        for name in ["mesh_standing", "mesh_reader", "sibling_admissible", "sibling_recognized", "sibling_dial_names"] {
+            let at = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name}"));
+            let sig_end = src[at..].find('{').unwrap() + at;
+            assert!(src[at..sig_end].contains("now: u64"), "{name} takes the caller's now");
+            // The body runs to the next `    pub fn ` / `    fn ` at this indent.
+            let rest = &src[sig_end..];
+            let end = rest.find("\n    pub fn ").into_iter().chain(rest.find("\n    fn ")).min().unwrap_or(rest.len());
+            let body = &rest[..end];
+            for clock in [concat!("now", "_secs()"), "SystemTime", "Instant::now"] {
+                assert!(!body.contains(clock), "{name} reads a clock (`{clock}`) instead of its `now`");
+            }
+        }
+    }
+
     #[test]
     fn an_enrolled_sibling_is_admissible_recognized_dialed_and_not_revoked() {
         let j = joined("enrolled");
-        assert!(j.store.sibling_admissible(&j.sib));
-        assert!(j.store.sibling_recognized(&j.sib));
-        assert_eq!(j.store.sibling_dial_names(), vec!["sib".to_string()]);
+        assert!(j.store.sibling_admissible(&j.sib, now_secs()));
+        assert!(j.store.sibling_recognized(&j.sib, now_secs()));
+        assert_eq!(j.store.sibling_dial_names(now_secs()), vec!["sib".to_string()]);
         assert!(!j.store.device_cert_revoked(&j.sib));
         let _ = std::fs::remove_dir_all(&j.root);
     }
@@ -1284,9 +1323,9 @@ mod sibling_mesh_standing {
     fn a_sibling_the_owner_removed_is_refused_and_reads_revoked_with_a_valid_certificate() {
         let j = joined("removed");
         remove_sibling(&j);
-        assert!(!j.store.sibling_admissible(&j.sib), "the store cut it; its certificate is still valid");
+        assert!(!j.store.sibling_admissible(&j.sib, now_secs()), "the store cut it; its certificate is still valid");
         assert!(j.store.device_cert_revoked(&j.sib));
-        assert!(j.store.sibling_dial_names().is_empty(), "a removed sibling is not dialed");
+        assert!(j.store.sibling_dial_names(now_secs()).is_empty(), "a removed sibling is not dialed");
         let _ = std::fs::remove_dir_all(&j.root);
     }
 
@@ -1307,7 +1346,7 @@ mod sibling_mesh_standing {
         assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 1);
         assert!(names(&j.store).is_empty(), "a removed sibling must not stay listed");
         assert!(j.store.device_cert_revoked(&j.sib), "the store, not the record, keeps it out");
-        assert!(!j.store.sibling_admissible(&j.sib));
+        assert!(!j.store.sibling_admissible(&j.sib, now_secs()));
         let _ = std::fs::remove_dir_all(&j.root);
     }
 
@@ -1315,7 +1354,7 @@ mod sibling_mesh_standing {
     fn a_device_with_no_access_store_admits_no_sibling_and_prunes_nothing() {
         let j = joined("nostore");
         let _ = std::fs::remove_dir_all(j.root.join("access"));
-        assert!(!j.store.sibling_admissible(&j.sib));
+        assert!(!j.store.sibling_admissible(&j.sib, now_secs()));
         assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 0, "no store is not 'removed'");
         assert_eq!(names(&j.store), vec!["sib"]);
         let _ = std::fs::remove_dir_all(&j.root);
@@ -1335,7 +1374,7 @@ mod sibling_mesh_standing {
             .unwrap(),
         )
         .unwrap();
-        assert!(!j.store.sibling_admissible(&j.sib), "a roster that lists a removed device admits nothing");
+        assert!(!j.store.sibling_admissible(&j.sib, now_secs()), "a roster that lists a removed device admits nothing");
         let _ = std::fs::remove_dir_all(&j.root);
     }
 

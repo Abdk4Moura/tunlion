@@ -355,7 +355,7 @@ impl RecvLoop<'_> {
                     Ok(ok)
                         if sibling_link
                             && !ports.identity.device_cert_revoked(&ok.device_pub)
-                            && !ports.identity.sibling_admissible(&ok.device_pub) =>
+                            && !ports.identity.sibling_admissible(&ok.device_pub, host.now_secs()) =>
                     {
                         // Certificate fine, the access store does not
                         // hold the key as a member yet: not admitted.
