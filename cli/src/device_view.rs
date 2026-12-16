@@ -493,7 +493,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     let access_store = filament_peerloop::access_store::PersistentAccessStore::has_files(&config_dir)
         .then(|| filament_peerloop::access_store::PersistentAccessStore::open(&config_dir).ok())
         .flatten();
-    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+    let self_dev = crate::overlay::existing_pubkey_bytes();
     let records: Vec<Value> = crate::listing_snapshot::device_records();
     // The roster closure below is `move`; it dedupes against these.
     let known = records.clone();
@@ -648,7 +648,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             crate::roster::stored_roster()
                 .and_then(|r| r["devices"].as_array().cloned())
                 .map(|arr| {
-                    let self_pub = crate::overlay::overlay_pubkey_bytes().ok();
+                    let self_pub = crate::overlay::existing_pubkey_bytes();
                     let my_name = crate::display_name();
                     arr.into_iter()
                         .filter_map(move |d| {

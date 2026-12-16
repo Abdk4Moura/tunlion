@@ -99,7 +99,7 @@ impl Snapshot {
     }
 
     fn me(&self) -> Option<[u8; 32]> {
-        *self.me.get_or_init(|| crate::overlay::overlay_pubkey_bytes().ok())
+        *self.me.get_or_init(|| crate::overlay::existing_pubkey_bytes())
     }
 
     fn access(&self) -> Option<&PersistentAccessStore> {

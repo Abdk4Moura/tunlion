@@ -140,7 +140,7 @@ pub(crate) fn resolve_device_as(input: &str, store: &Store, at_prompt: bool) -> 
         &store_devices(store),
         |n| {
             if n == crate::display_name() {
-                return crate::overlay::overlay_pubkey_bytes().ok();
+                return crate::overlay::existing_pubkey_bytes();
             }
             crate::device_names::given_names_here()
                 .into_iter()

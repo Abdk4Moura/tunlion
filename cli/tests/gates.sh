@@ -1347,25 +1347,13 @@ fi  # want 19
 
 if want 20; then
 say "20: U1 implicit identity: minted once by a verb that signs, never by one that only looks"
-# The config dir is NOT pre-created: the accessor makes it (0700) and the key
-# (0600). `id` used to be the minting verb here; it no longer mints (a fresh
-# machine that ran `tunlion id` was then refused by `tunlion join` for already
-# having an identity). So: `id` on a fresh dir answers "no identity yet" with
-# exit 9 (ExitKind::NoIdentity) and writes nothing, `id --json` answers
-# `"identity": null` with exit 9 and writes nothing, and the minting is proven
-# on `add --for`, a verb that SIGNS (the invitation, offline): run 1 creates and
-# says so once on stderr, run 2
-# says nothing (both runs exit 0: a second run that fails instead of reusing
-# the key is not "silent"), `id` then prints the same identity twice, and `init`
-# afterwards still refuses. Then the two that must NOT mint: the bare tour
-# screen, and a signing verb under the opt-out (still fails fast).
-#
-# The signing verb was `grant` until the access redesign removed it; #1002
-# brings `grant` back on the access engine and returns this gate to it.
-#
-# Changed with the exit-code taxonomy: the opt-out `id` used to exit 0 with
-# "no identity yet"; it now exits 9 like every keyless `id` (documented in
-# `tunlion --help`, EXIT CODES).
+# There is no implicit identity: only `setup` mints one. `id` on a fresh dir
+# answers "no identity yet" with exit 9 (ExitKind::NoIdentity) and writes
+# nothing, `id --json` answers `"identity": null` with exit 9 and writes
+# nothing, and a verb that SIGNS (`add --for`) refuses with "no identity. Run
+# `tunlion setup` first" and writes nothing. `setup --primary-device` then makes
+# the key once (0600) and says so; `id` prints the same identity twice; a
+# second `setup` refuses; the bare tour screen and the opt-out mint nothing.
 D20="$WORK/g20-cfg"; rm -rf "$D20"
 D20Z="$WORK/g20-fresh"; rm -rf "$D20Z"
 TUNLION_CONFIG_DIR="$D20Z" "$BIN" id >"$WORK/g20-0.out" 2>"$WORK/g20-0.err"; R20Z=$?
@@ -1378,11 +1366,13 @@ print('ok' if v.get('identity',1) is None and v.get('ok') is False and v['error'
 " 2>/dev/null)
 TUNLION_CONFIG_DIR="$D20" "$BIN" --server "$SERVER" add --for g20peer --out "$WORK/g20-inv1.txt" --yes </dev/null >"$WORK/g20-1.out" 2>"$WORK/g20-1.err"; R20S1=$?
 TUNLION_CONFIG_DIR="$D20" "$BIN" --server "$SERVER" add --for g20peer2 --out "$WORK/g20-inv2.txt" --yes </dev/null >"$WORK/g20-2.out" 2>"$WORK/g20-2.err"; R20S2=$?
-N20A=$(grep -c "created your identity" "$WORK/g20-1.err"); N20B=$(grep -c "created your identity" "$WORK/g20-2.err")
-M20K=$(stat -c %a "$D20/access/owner-device.pkcs8" 2>/dev/null); M20D=$(stat -c %a "$D20" 2>/dev/null)
+N20A=$(grep -c "no identity. Run .tunlion setup. first" "$WORK/g20-1.err"); N20B=$(grep -c "no identity. Run .tunlion setup. first" "$WORK/g20-2.err")
+S20K=$([ -e "$D20/access/owner-device.pkcs8" ] && echo made || echo none)
+TUNLION_CONFIG_DIR="$D20" "$BIN" setup --posture files --primary-device --yes --name g20 --phrase-out "$WORK/g20-rec" >"$WORK/g20-set1.log" 2>&1; R20M=$?
+M20K=$(stat -c %a "$D20/access/owner-device.pkcs8" 2>/dev/null)
 TUNLION_CONFIG_DIR="$D20" "$BIN" id >"$WORK/g20-id1.out" 2>&1; R20A=$?
 TUNLION_CONFIG_DIR="$D20" "$BIN" id >"$WORK/g20-id2.out" 2>&1; R20B=$?
-TUNLION_CONFIG_DIR="$D20" "$BIN" setup --posture files --primary-device --yes --name g20 --phrase-out "$WORK/g20-rec" >"$WORK/g20-init.log" 2>&1; R20I=$?
+TUNLION_CONFIG_DIR="$D20" "$BIN" setup --posture files --primary-device --yes --name g20 --phrase-out "$WORK/g20-rec2" >"$WORK/g20-init.log" 2>&1; R20I=$?
 D20T="$WORK/g20-tour"; rm -rf "$D20T"
 TUNLION_CONFIG_DIR="$D20T" "$BIN" >"$WORK/g20-t.log" 2>&1; R20T=$?
 D20N="$WORK/g20-noimplicit"; rm -rf "$D20N"
@@ -1390,16 +1380,17 @@ TUNLION_NO_IMPLICIT_INIT=1 TUNLION_CONFIG_DIR="$D20N" "$BIN" id >"$WORK/g20-n.lo
 TUNLION_NO_IMPLICIT_INIT=1 TUNLION_CONFIG_DIR="$D20N" "$BIN" --server "$SERVER" add --for g20peer --out "$WORK/g20-invn.txt" --yes </dev/null >"$WORK/g20-g.log" 2>&1; R20G=$?
 if [ $R20Z -eq 9 ] && grep -q "no identity yet" "$WORK/g20-0.err" && [ ! -e "$D20Z/access/owner-device.pkcs8" ] \
    && [ $R20J -eq 9 ] && [ "$J20" = ok ] && [ ! -e "$D20J/access/owner-device.pkcs8" ] \
-   && [ $R20S1 -eq 0 ] && [ $R20S2 -eq 0 ] && [ "$N20A" = 1 ] && [ "$N20B" = 0 ] && [ "$M20K" = 600 ] && [ "$M20D" = 700 ] \
+   && [ $R20S1 -ne 0 ] && [ $R20S2 -ne 0 ] && [ "$N20A" = 1 ] && [ "$N20B" = 1 ] && [ "$S20K" = none ] \
+   && [ $R20M -eq 0 ] && [ "$M20K" = 600 ] \
    && [ $R20A -eq 0 ] && [ $R20B -eq 0 ] && cmp -s "$WORK/g20-id1.out" "$WORK/g20-id2.out" \
-   && [ $R20I -ne 0 ] && grep -q "already has identity" "$WORK/g20-init.log" \
+   && [ $R20I -ne 0 ] && grep -q "already set up here" "$WORK/g20-init.log" \
    && [ $R20T -eq 0 ] && grep -q "do this:" "$WORK/g20-t.log" && [ ! -e "$D20T/access/owner-device.pkcs8" ] \
    && [ $R20N -eq 9 ] && grep -q "no identity yet" "$WORK/g20-n.log" \
-   && [ $R20G -ne 0 ] && grep -q "tunlion init" "$WORK/g20-g.log" && [ ! -e "$D20N/access/owner-device.pkcs8" ]; then
-  ok "U1: created once ($N20A line, key $M20K, dir $M20D) by a signing verb, second run silent, init refuses; id and id --json mint nothing (exit 9), tour and opt-out mint nothing"
+   && [ $R20G -ne 0 ] && grep -q "Run .tunlion setup. first" "$WORK/g20-g.log" && [ ! -e "$D20N/access/owner-device.pkcs8" ]; then
+  ok "U1: only setup makes the identity (key $M20K); a signing verb with none refuses and writes nothing, setup twice refuses; id and id --json mint nothing (exit 9), tour and opt-out mint nothing"
 else
   bad "u1-implicit-init"
-  echo "  rc: id-fresh=$R20Z id-json=$R20J/$J20 sign=$R20S1/$R20S2 lines=$N20A/$N20B key=$M20K dir=$M20D id=$R20A/$R20B init=$R20I tour=$R20T optout-id=$R20N optout-grant=$R20G"
+  echo "  rc: id-fresh=$R20Z id-json=$R20J/$J20 sign=$R20S1/$R20S2 lines=$N20A/$N20B key=$M20K id=$R20A/$R20B init=$R20I tour=$R20T optout-id=$R20N optout-grant=$R20G"
   tail -n 3 "$WORK/g20-0.err" "$WORK/g20-j.out" "$WORK/g20-1.err" "$WORK/g20-2.err" "$WORK/g20-init.log" "$WORK/g20-t.log" "$WORK/g20-n.log" "$WORK/g20-g.log"
 fi
 fi  # want 20
@@ -1466,7 +1457,7 @@ e=v['error']
 print('ok' if v['ok'] is False and e['code']=='usage' and e['exit']==2 and 'g22-no-such-file' in e['message'] and 'peer' not in e['message'].lower() else 'bad')
 " 2>/dev/null)
 D22I="$WORK/g22-init"; rm -rf "$D22I"
-TUNLION_CONFIG_DIR="$D22I" "$BIN" init --no-interactive --name g22 </dev/null >"$WORK/g22-init.log" 2>&1; R22I=$?
+TUNLION_CONFIG_DIR="$D22I" "$BIN" setup --no-interactive --name g22 </dev/null >"$WORK/g22-init.log" 2>&1; R22I=$?
 TUNLION_CONFIG_DIR="$D22" "$BIN" add g22a --for g22b </dev/null >"$WORK/g22-add.log" 2>&1; R22A=$?
 TUNLION_CONFIG_DIR="$D22" "$BIN" setup --window-secs 0 >"$WORK/g22-setup.log" 2>&1; R22W=$?
 TUNLION_CONFIG_DIR="$D22" "$BIN" grant g22peer nosuchcap >"$WORK/g22-grant.log" 2>&1; R22G=$?
@@ -1476,7 +1467,7 @@ T22=$(date +%s)
 TUNLION_CONFIG_DIR="$D22" timeout 50 "$BIN" --server "$SERVER" send "$SMALL" --to g22off >"$WORK/g22-off.out" 2>"$WORK/g22-off.err"; R22O=$?
 E22=$(( $(date +%s) - T22 ))
 if [ $R22S -eq 2 ] && [ $R22SJ -eq 2 ] && [ "$J22" = ok ] \
-   && [ $R22I -eq 2 ] && grep -q "non-interactive init needs" "$WORK/g22-init.log" \
+   && [ $R22I -eq 2 ] && grep -q "non-interactive setup requires --yes and --phrase-out" "$WORK/g22-init.log" \
    && [ $R22A -eq 2 ] && grep -q "named the invitee twice" "$WORK/g22-add.log" \
    && [ $R22W -eq 2 ] && grep -q "window-secs must be greater than zero" "$WORK/g22-setup.log" \
    && [ $R22G -eq 2 ] && grep -q "unknown verb 'nosuchcap'" "$WORK/g22-grant.log" \

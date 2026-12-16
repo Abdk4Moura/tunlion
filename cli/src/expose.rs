@@ -256,7 +256,7 @@ pub(crate) fn classify(own_cert: bool, invited_as: Option<&str>, ephemeral: bool
 /// then runners, each by name. This device, removed devices and runners
 /// whose time has ended are left out.
 pub(crate) fn reachers() -> Vec<Reacher> {
-    let me = crate::overlay::overlay_pubkey_bytes().ok();
+    let me = crate::overlay::existing_pubkey_bytes();
     let owner = crate::device_view::same_owner_key();
     let now = crate::identity::now_secs();
     let mut out: Vec<Reacher> = crate::devices_store::store()
