@@ -110,7 +110,7 @@ runs:
       run: |
         set -uo pipefail
         declare -A EXPECT=(
-          [cli/tests/roster-gates.sh]=8
+          [cli/tests/membership-gates.sh]=8
           [cli/tests/shell-gates.sh]=10
           [cli/tests/whoami-candidate-gates.sh]=8
           [cli/tests/warm-hold-idle-gates.sh]=9
@@ -240,7 +240,7 @@ runs:
               cli/tests/daemon-path-gates.sh
               cli/tests/hostile-env-gates.sh
               cli/tests/fixture-cleanup-gates.sh
-              cli/tests/roster-gates.sh
+              cli/tests/membership-gates.sh
               cli/tests/shell-gates.sh
               cli/tests/config-scope-gates.sh
               cli/tests/identity-relink-gates.sh

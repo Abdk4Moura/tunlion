@@ -4,8 +4,8 @@
 # WHY THEY ARE WIRED HERE RATHER THAN MARKED DIAGNOSTIC. Every script below was
 # measured green against the exact commit that wires it, and each one asserts a
 # user-visible property rather than describing one:
-#   roster-gates.sh            a spoke can SEE the mesh from the owner-signed
-#                              roster, and roster presence never authorises
+#   membership-gates.sh        a spoke can SEE the mesh from the owner-signed
+#                              enrolments, and a valid certificate never admits
 #   shell-gates.sh             a shell refusal reaches the initiator as a
 #                              nonzero exit WITH a reason (#219/#223)
 #   config-scope-gates.sh      a second config dir (XDG_CONFIG_HOME) gets no
@@ -159,7 +159,7 @@ on:
       - 'cli/tests/fixture-cleanup-gates.sh'
       - 'cli/tests/reach-until-direct-gates.sh'
       - 'cli/tests/exec-stream-gates.sh'
-      - 'cli/tests/roster-gates.sh'
+      - 'cli/tests/membership-gates.sh'
       - 'cli/tests/shell-gates.sh'
       - 'cli/tests/whoami-candidate-gates.sh'
       - 'cli/tests/warm-hold-idle-gates.sh'

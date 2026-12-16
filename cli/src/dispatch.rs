@@ -22,7 +22,7 @@ use crate::add_for::add_for_cmd;
 use crate::backup;
 use crate::cancelled;
 use crate::capability_list_summary;
-use crate::certified_device_names;
+use crate::enrolled_device_names;
 use crate::channel_of;
 use crate::classify_bare_token;
 use crate::codeentry;
@@ -1079,15 +1079,14 @@ pub(crate) async fn async_main() -> Result<()> {
                         Some(uk_pub) => {
                             let fp = hex::encode(&uk_pub[..4]);
                             let pub_hex = hex::encode(uk_pub);
-                            let certified = certified_device_names(&uk_pub);
+                            let enrolled = enrolled_device_names();
                             if ui_caps.json {
-                                let devices = certified
+                                let devices = enrolled
                                     .iter()
-                                    .map(|(name, cert)| {
+                                    .map(|(name, key)| {
                                         json!({
                                             "name": name,
-                                            "devicePub": hex::encode(cert.device_pub),
-                                            "expires": cert.expires,
+                                            "devicePub": hex::encode(key),
                                         })
                                     })
                                     .collect::<Vec<_>>();
@@ -1119,19 +1118,8 @@ pub(crate) async fn async_main() -> Result<()> {
                                 ui::paint(ui::Tone::Dim, &pub_hex)
                             );
                             let mut found = 0usize;
-                            for (name, cert) in certified {
-                                let exp = if identity::now_secs() >= cert.expires {
-                                    "EXPIRED".to_string()
-                                } else {
-                                    crate::device_view::remaining_span(
-                                        cert.expires.saturating_sub(identity::now_secs()),
-                                    )
-                                };
-                                crate::outln!(
-                                    "  {} {}",
-                                    ui::paint(ui::Tone::Bold, &name),
-                                    ui::paint(ui::Tone::Dim, &format!("(valid {exp})"))
-                                );
+                            for (name, _) in enrolled {
+                                crate::outln!("  {}", ui::paint(ui::Tone::Bold, &name));
                                 found += 1;
                             }
                             if found == 0 {
@@ -1139,7 +1127,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                     "  {}",
                                     ui::paint(
                                         ui::Tone::Warn,
-                                        "no stored local device record; this device's certificate is minted on demand from the identity above"
+                                        "no other device is enrolled yet"
                                     )
                                 );
                             }

@@ -1036,27 +1036,21 @@ fn local_device_cert_path() -> PathBuf {
 
 
 
-fn certified_device_names(user_pub: &[u8; 32]) -> Vec<(String, identity::DeviceCert)> {
-    let mut result = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(local_device_cert_path()) {
-        if let Ok(record) = serde_json::from_str::<Value>(&raw) {
-            if let (Some(name), Some(cert)) = (
-                record["name"].as_str(),
-                identity::DeviceCert::from_json(&record["cert"]),
-            ) {
-                if cert.user_pub == *user_pub {
-                    result.push((name.to_string(), cert));
-                }
-            }
-        }
-    }
-    let records = crate::devices_store::store().devices_records();
-    result.extend(records.into_iter().filter_map(|record| {
-            let name = record["name"].as_str()?.to_string();
-            let cert = identity::DeviceCert::from_json(&record["deviceCert"])?;
-            (cert.user_pub == *user_pub).then_some((name, cert))
-        }));
-    result
+/// The owner's other devices as the access store holds them: each enrolled
+/// device with owner proof and not cut, under the name the owner gave it, else
+/// its key name. The store says who is a member; no certificate does.
+fn enrolled_device_names() -> Vec<(String, [u8; 32])> {
+    let given = crate::device_names::given_names_here();
+    crate::device_names::enrolled_members_here()
+        .into_iter()
+        .map(|key| {
+            let name = given
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name);
+            (name, key)
+        })
+        .collect()
 }
 
 

@@ -1903,22 +1903,12 @@ async fn pair_with_purpose(
                         if same_person {
                             ui::say(&fleet_ui::pair_ui::render_same_person_banner(&n));
                         }
-                        // A device this side certified in this ceremony is
-                        // recorded with the certificate it was issued (and an
-                        // `--expires` bound), not the self-certificate it showed.
-                        peer_identity_cert = if let Some((dpub, _)) = &issued_mesh_enrol {
-                            filament_peerloop::owner_authority::load_owner_device_signer(&crate::settings::config_dir())
-                                .ok()
-                                .and_then(|kp| {
-                                    identity::DeviceCert::certify_with(
-                                        &kp,
-                                        *dpub,
-                                        identity::now_secs(),
-                                        enrol_ttl.unwrap_or(identity::CERT_TTL_SECS),
-                                    )
-                                    .ok()
-                                })
-                                .or_else(|| peer_identity_cert.filter(|c| c.is_self_cert()))
+                        // A device this side made one of the owner's in this
+                        // ceremony is a member by the signed `Enrol`, which is
+                        // all that says so: the record keeps no certificate
+                        // for it (the joiner holds the one it was issued).
+                        peer_identity_cert = if issued_mesh_enrol.is_some() {
+                            None
                         } else {
                             cert_to_record(peer_identity_cert, issued_cert.is_some())
                         };
