@@ -68,7 +68,7 @@
         {
           "surface": "crates",
           "pattern": "principalState\"\\]\\.as_str\\(\\)\\s*==\\s*Some\\((crate::)?PRINCIPAL_STATE_REVOKED",
-          "allow": [],
+          "allow": ["crates/filament-peerloop/src/recv/store/records.rs::principal_revoked"],
           "why": "a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading)"
         },
         {

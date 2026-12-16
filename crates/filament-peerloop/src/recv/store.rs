@@ -66,7 +66,7 @@ pub use transfers::{MAX_TRANSFERS_RECORDS, TRANSFERS_FILE, TransferStore};
 pub use records::{
     effective_principal_deadline, ephemeral_record_ended, free_device_name,
     insert_new_peer_record, place_joined_owner, principal_from_records, record_is_ephemeral,
-    record_is_revoked, refuse_unowned_rewrite, reinvite_from_record, sanitize_device_name,
+    principal_revoked, record_is_revoked, refuse_unowned_rewrite, reinvite_from_record, sanitize_device_name,
     sibling_record_ended, sweep_lapsed, sweep_stale_provisional,
     upsert_peer_record,
 };
@@ -557,6 +557,18 @@ pub struct DeviceStore {
     owner_pub: Option<[u8; 32]>,
 }
 
+/// What `key` is to the mesh the opened store `ps` holds, for the device
+/// `me` at `now`: the ONE reading the store's owners ([`DeviceStore::mesh_standing`]
+/// and the listing over an already opened store) share.
+fn standing_in(
+    ps: &crate::access_store::PersistentAccessStore,
+    me: Option<&[u8; 32]>,
+    key: &[u8; 32],
+    now: u64,
+) -> crate::access_store::Standing {
+    crate::access_store::standing_of(ps.store(), me, ps.local_state(), key, now)
+}
+
 impl DeviceStore {
     /// Open the store rooted at `root`. Does not create or read anything.
     pub fn open(root: impl Into<PathBuf>) -> Self {
@@ -982,9 +994,7 @@ impl DeviceStore {
         }
         let ps = PersistentAccessStore::open(&self.root).ok()?;
         let me = self.local_device_pub();
-        Some(move |key: &[u8; 32]| {
-            crate::access_store::standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now)
-        })
+        Some(move |key: &[u8; 32]| standing_in(&ps, me.as_ref(), key, now))
     }
 
     /// This device's own key, from its certificate record.
@@ -1002,9 +1012,7 @@ impl DeviceStore {
         now: u64,
     ) -> impl Fn(&[u8; 32]) -> crate::access_store::Standing + 'a {
         let me = self.local_device_pub();
-        move |key: &[u8; 32]| {
-            crate::access_store::standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now)
-        }
+        move |key: &[u8; 32]| standing_in(ps, me.as_ref(), key, now)
     }
 
     /// The records a reader sees: a sibling's record is in the list only while

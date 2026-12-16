@@ -19,7 +19,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 
 | decision | status | model | code | guard | second makers (OPEN) |
 |---|---|---|---|---|---|
-| membership | mapped | 1 | 2 | yes | 58 |
+| membership | mapped | 1 | 2 | yes | 52 |
 | link_online | mapped | 2 | 3 | yes | 0 |
 | dialable_peer | mapped | 1 | 3 | yes | 0 |
 | exec_send_outcome | mapped | 2 | 2 | yes | 0 |
@@ -44,7 +44,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | member_stream | mapped | 0 | 2 | yes | 0 |
 | owner_actions | mapped | 0 | 2 | yes | 0 |
 
-## OPEN violations: 96
+## OPEN violations: 90
 
 ### android (owner: claude-build-1-93b02bd8 (work/android-one-interface))
 
@@ -67,14 +67,9 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `cli/src/dispatch/devices_view.rs:448`
   - `cli/src/dispatch/devices_view.rs:457`
   - `cli/src/dispatch/devices_view.rs:500`
-- **membership**: a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading): 4 site(s)
-  - `cli/src/device_access.rs:29`
-  - `cli/src/main.rs:989`
-  - `cli/src/send_cmd/wording.rs:259`
-  - `cli/src/status_cmd.rs:955`
 - **membership**: a verdict on a device (barred, revoked, active) with its own order of reasons beside standing_here: 2 site(s)
   - `cli/src/device_access.rs:24`
-  - `cli/src/main.rs:1322`
+  - `cli/src/main.rs:1321`
 - **owner_authority**: an owner/identity fingerprint formatted here instead of one function: 9 site(s)
   - `cli/src/dispatch.rs:1000`
   - `cli/src/dispatch.rs:1081`
@@ -112,7 +107,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-fleet/src/lib.rs:149`
   - `crates/filament-id/src/lib.rs:244`
   - `crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs:268`
-  - `crates/filament-peerloop/src/recv/store/records.rs:240`
+  - `crates/filament-peerloop/src/recv/store/records.rs:237`
   - `crates/filament-peerloop/src/recv/store.rs:1022`
   - `crates/filament-peerloop/src/recv/store.rs:1063`
   - `crates/filament-peerloop/src/removal.rs:185`
@@ -120,27 +115,20 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/tunlion-core/src/devices.rs:10`
   - `crates/tunlion-core/src/devices.rs:475`
   - `crates/tunlion-core/src/devices.rs:748`
-- **membership**: a revoked/removed verdict read from a pairing record instead of standing_of: 14 site(s)
-  - `crates/filament-peerloop/src/recv/identity.rs:581`
+- **membership**: a revoked/removed verdict read from a pairing record instead of standing_of: 18 site(s)
+  - `crates/filament-peerloop/src/consent.rs:413`
+  - `crates/filament-peerloop/src/recv/enrollment.rs:766`
+  - `crates/filament-peerloop/src/recv/identity.rs:432`
+  - `crates/filament-peerloop/src/recv/identity.rs:580`
   - `crates/filament-peerloop/src/recv/ports.rs:215`
   - `crates/filament-peerloop/src/recv/ports.rs:660`
-  - `crates/filament-peerloop/src/recv/store/records.rs:205`
-  - `crates/filament-peerloop/src/recv/store/records.rs:234`
-  - `crates/filament-peerloop/src/recv/store/records.rs:248`
+  - `crates/filament-peerloop/src/recv/store/records.rs:172`
+  - `crates/filament-peerloop/src/recv/store/records.rs:202`
+  - `crates/filament-peerloop/src/recv/store/records.rs:231`
+  - `crates/filament-peerloop/src/recv/store/records.rs:245`
   - `crates/filament-peerloop/src/recv/store.rs:894`
   - `crates/filament-peerloop/src/recv/store.rs:902`
-  - `crates/filament-peerloop/src/recv/store.rs:910`
-  - `crates/filament-peerloop/src/recv/store.rs:1087`
-  - `crates/filament-peerloop/src/removal.rs:223`
-  - `crates/filament-peerloop/src/sim/world.rs:729`
-  - ... and 2 more
-- **membership**: a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading): 6 site(s)
-  - `crates/filament-peerloop/src/recv/enrollment.rs:767`
-  - `crates/filament-peerloop/src/recv/identity.rs:433`
-  - `crates/filament-peerloop/src/recv/store/records.rs:173`
-  - `crates/filament-peerloop/src/recv/store/records.rs:250`
-  - `crates/filament-peerloop/src/removal.rs:538`
-  - `crates/tunlion-core/src/host.rs:140`
+  - ... and 6 more
 - **owner_ceremony**: a record-based way to cut or forget a device beside the owner's signed remove/freeze: 4 site(s)
   - `crates/tunlion-core/src/ffi.rs:245`
   - `crates/tunlion-core/src/ffi.rs:251`
@@ -151,7 +139,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/host.rs:330`
   - `crates/filament-peerloop/src/owner_authority.rs:263`
   - `crates/filament-peerloop/src/recv/fleet_rv.rs:100`
-  - `crates/filament-peerloop/src/recv/identity.rs:585`
+  - `crates/filament-peerloop/src/recv/identity.rs:584`
   - `crates/filament-peerloop/src/recv/ports.rs:225`
   - `crates/filament-peerloop/src/recv/ports.rs:666`
   - `crates/filament-peerloop/src/recv/store.rs:1482`
@@ -168,6 +156,8 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 
 ## Rules with no second maker found
 
+- membership / cli: a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading): 0 sites
+- membership / crates: a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading): 0 sites
 - link_online / frontend: online/idle decided from a stamp: 0 sites
 - link_online / android: online decided from a stamp: 0 sites
 - link_online / desktop: online decided from a stamp: 0 sites

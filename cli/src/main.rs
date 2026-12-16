@@ -189,7 +189,7 @@ mod touchid_digest;
 mod fido_digest;
 /// Device lookups and views.
 mod device_view;
-pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
+pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, record_is_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
 #[cfg(test)]
 pub(crate) use device_view::devices_touch_at;
 /// Mount planning/implementation and reset.
@@ -985,8 +985,7 @@ async fn link_fingerprints(conn: &conn::Conn, pid: &str) -> Option<(String, Stri
 /// REVOKED is a decision and is not revivable by any fresh invitation; LAPSED
 /// (an accident) revives. None means the enrollment may proceed.
 fn enrollment_refusal(prior: &Value) -> Option<String> {
-    let revoked = prior["certRevoked"].as_bool() == Some(true)
-        || prior["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED);
+    let revoked = record_is_revoked(prior);
     if revoked {
         Some("this device was revoked; the owner must forget it there first (`tunlion devices` there lists it) before it can join again".to_string())
     } else {
@@ -1334,7 +1333,7 @@ pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]
             None => Some(RequestBar::Forgotten),
         };
     };
-    if record["certRevoked"].as_bool().unwrap_or(false) {
+    if record_is_revoked(record) {
         return Some(RequestBar::Revoked);
     }
     if let Some(key) = record["deviceCert"]["devicePub"]

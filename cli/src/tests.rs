@@ -5160,10 +5160,16 @@ fn a_barred_device_is_named_for_why_and_live_devices_are_not_barred() {
         json!({ "name": "rev", "certRevoked": true }),
         json!({ "name": "gone-by", "principalKind": "delegated", "principalExpires": 10, "principalCeiling": ["transfer"] }),
         json!({ "name": "fine" }),
+        json!({ "name": "durable", "principalState": PRINCIPAL_STATE_REVOKED }),
     ];
     assert_eq!(
         request_bar_in(&store, "rev", None, now),
         Some(RequestBar::Revoked)
+    );
+    assert_eq!(
+        request_bar_in(&store, "durable", None, now),
+        Some(RequestBar::Revoked),
+        "a durable device revoke bars a request as the certificate marker does"
     );
     assert!(matches!(
         request_bar_in(&store, "gone-by", None, now),
