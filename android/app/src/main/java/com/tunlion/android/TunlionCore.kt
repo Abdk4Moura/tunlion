@@ -106,6 +106,8 @@ interface TunlionCore {
     /** The core's screen for an owner action (remove, rename, freeze...). Signs nothing. */
     suspend fun ownerActionBegin(request: CoreOwnerActionRequest): CoreOwnerActionResult<CoreOwnerActionScreen> =
         CoreOwnerActionResult.Failed("this build can't do owner actions")
+    /** The grants the core lists, for a revoke to pick from. */
+    suspend fun ownerGrants(): List<CoreOwnerGrant> = emptyList()
     /** The one answer: consent and the kept items. The chip key signs once. Returns the core's result lines. */
     suspend fun ownerActionAnswer(request: CoreOwnerActionRequest, keep: List<String>, consent: Boolean): CoreOwnerActionResult<List<String>> =
         CoreOwnerActionResult.Failed("this build can't do owner actions")

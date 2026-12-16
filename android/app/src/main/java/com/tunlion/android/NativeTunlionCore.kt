@@ -502,6 +502,12 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             catch (error: CoreException) { CoreOwnerActionResult.Failed(coreFailure(error).message) }
         }
 
+    override suspend fun ownerGrants(): List<CoreOwnerGrant> = withContext(Dispatchers.IO) {
+        try { session.ownerGrants(utcOffsetMinutes()).map { CoreOwnerGrant(it.id, it.sentence, it.counts) } }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { emptyList() }
+    }
+
     override suspend fun ownerActionAnswer(request: CoreOwnerActionRequest, keep: List<String>, consent: Boolean): CoreOwnerActionResult<List<String>> =
         withContext(Dispatchers.IO) {
             try { CoreOwnerActionResult.Ok(session.ownerActionAnswer(nativeRequest(request), keep, consent, utcOffsetMinutes()).lines) }

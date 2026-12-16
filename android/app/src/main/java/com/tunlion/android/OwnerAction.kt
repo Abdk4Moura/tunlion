@@ -35,6 +35,9 @@ data class CoreOwnerActionScreen(
     val question: String, val defaultYes: Boolean,
 )
 
+/** One grant the core lists; [sentence] is the core's words, [counts] says it is in force now. */
+data class CoreOwnerGrant(val id: String, val sentence: String, val counts: Boolean)
+
 sealed interface CoreOwnerActionResult<out T> {
     data class Ok<T>(val value: T) : CoreOwnerActionResult<T>
     /** The core's own refusal text. */
@@ -123,13 +126,15 @@ private val GRANT_VERBS = listOf("files", "folders", "shell", "connect")
  */
 @Composable
 internal fun OwnerActionAsk(
-    kind: CoreOwnerActionKind, device: CoreDevice, others: List<CoreDevice>,
+    core: TunlionCore, kind: CoreOwnerActionKind, device: CoreDevice, others: List<CoreDevice>,
     onRequest: (CoreOwnerActionRequest) -> Unit, onDismiss: () -> Unit,
 ) {
     val key = device.deviceKey ?: return
     val tl = LocalTl.current
     var name by remember { mutableStateOf(device.name) }
     var from by remember { mutableStateOf<CoreDevice?>(null) }
+    var grants by remember { mutableStateOf<List<CoreOwnerGrant>?>(null) }
+    LaunchedEffect(kind) { if (kind == CoreOwnerActionKind.REVOKE) grants = core.ownerGrants() }
     Dialog(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().panel().padding(20.dp).verticalScroll(rememberScrollState()).testTag("owner-action-ask"),
             verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
@@ -157,6 +162,11 @@ internal fun OwnerActionAsk(
                                 onRequest(CoreOwnerActionRequest(kind, key, verb = verb, granteeKey = f.deviceKey))
                             }
                         }
+                    }
+                }
+                CoreOwnerActionKind.REVOKE -> grants?.filter { it.counts }?.forEach { g ->
+                    SecondaryButton(g.sentence, modifier = Modifier.fillMaxWidth().testTag("revoke-grant")) {
+                        onRequest(CoreOwnerActionRequest(kind, key, grant = g.id))
                     }
                 }
                 else -> onDismiss()
