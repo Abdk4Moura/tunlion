@@ -1319,31 +1319,31 @@ fn devices_store_snapshot() -> Option<Vec<Value>> {
 /// Pure but for the key-revocation file: why `peer` (a device name) is barred
 /// from requests, judged against the device records `arr` at `now`.
 pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]>, now: u64) -> Option<RequestBar> {
-    let Some(record) = arr.iter().find(|d| d["name"].as_str() == Some(peer)) else {
+    let record = arr.iter().find(|d| d["name"].as_str() == Some(peer));
+    // The device key to judge: the one the caller knows, else the one the
+    // record's certificate holds.
+    let key = device.copied().or_else(|| {
+        record?["deviceCert"]["devicePub"]
+            .as_str()
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+    });
+    let Some(record) = record else {
         // No record under that name. A member known only by its key (an owned
         // key, a group key, a device the owner made) has none, and is judged
         // by that key: cut or revoked bars it, nothing else does. Only a name
         // with no key to judge is forgotten.
-        return match device {
-            Some(key) if crate::fleet_support::device_key_revoked(key, now) => Some(RequestBar::Revoked),
-            Some(key) => match crate::device_names::standing_here(key) {
-                filament_peerloop::access_store::Standing::Removed | filament_peerloop::access_store::Standing::Frozen => Some(RequestBar::Revoked),
-                _ => None,
-            },
+        return match key {
+            Some(key) if crate::devices_store::store().device_cert_revoked(&key, now) => Some(RequestBar::Revoked),
+            Some(_) => None,
             None => Some(RequestBar::Forgotten),
         };
     };
-    if record_is_revoked(record) {
+    // One reading of "revoked": the record's own marker or durable revoke, and
+    // the device store's answer for the key (its key-revocation list, the
+    // owner's cut): `DeviceStore::device_cert_revoked`.
+    if record_is_revoked(record) || key.is_some_and(|k| crate::devices_store::store().device_cert_revoked(&k, now)) {
         return Some(RequestBar::Revoked);
-    }
-    if let Some(key) = record["deviceCert"]["devicePub"]
-        .as_str()
-        .and_then(|h| hex::decode(h).ok())
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-    {
-        if crate::fleet_support::device_key_revoked(&key, now) {
-            return Some(RequestBar::Revoked);
-        }
     }
     match crate::identity_state::delegated_access_from_record(record) {
         Some(a) if a.expired(now) => Some(RequestBar::Expired(a.deadline)),

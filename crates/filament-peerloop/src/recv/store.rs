@@ -928,14 +928,15 @@ impl DeviceStore {
         let read = match snapshot_read(&p) {
             Some(read) => read,
             None => match std::fs::metadata(&p) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+                // No device file: no records to refuse by; the store answers.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("[]".to_string()),
                 Err(_) => return true,
                 Ok(_) => std::fs::read_to_string(&p),
             },
         };
         let raw = match read {
             Ok(raw) => raw,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => "[]".to_string(),
             Err(_) => return true,
         };
         let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) else {
@@ -953,9 +954,7 @@ impl DeviceStore {
                 self.mesh_standing(device_pub, now),
                 crate::access_store::Standing::Removed | crate::access_store::Standing::Frozen
             ),
-            Some(d) => {
-                d["certRevoked"].as_bool().unwrap_or(false) || self.sibling_record_delisted(d, now)
-            }
+            Some(d) => record_is_revoked(d) || self.sibling_record_delisted(d, now),
         }
     }
 
