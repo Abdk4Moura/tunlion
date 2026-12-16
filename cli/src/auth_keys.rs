@@ -244,7 +244,7 @@ pub(crate) async fn key_create_cmd(
     // devices. Neither is a default, and they share no flags.
     let owned_name = match &own {
         Some(raw) => {
-            let taken: Vec<String> = crate::device_names::given_names_here().into_values().collect();
+            let taken: Vec<String> = crate::device_names::taken_names_here().into_values().collect();
             Some(owned_key_name(raw, &taken)?)
         }
         None => None,

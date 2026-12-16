@@ -295,7 +295,12 @@ pub(crate) fn member_labels_here(warm: Option<&Value>) -> std::collections::Hash
         .filter(|d| !given.contains_key(*d) && !enrolled.contains(*d))
         .map(|d| (*d, name_by_link(warm, d)))
         .collect();
-    labels_for(&devices, &given, &by_link, &taken_names())
+    let removed: std::collections::HashSet<DeviceKey> = devices
+        .iter()
+        .filter(|d| crate::device_names::standing_here(d) == filament_peerloop::access_store::Standing::Removed)
+        .copied()
+        .collect();
+    labels_for(&devices, &given, &by_link, &removed, &taken_names())
 }
 
 /// The label of each member: the owner's signed name outright (it is not a
@@ -306,6 +311,7 @@ pub(crate) fn labels_for(
     devices: &[DeviceKey],
     given: &std::collections::HashMap<DeviceKey, String>,
     by_link: &std::collections::HashMap<DeviceKey, Option<String>>,
+    removed: &std::collections::HashSet<DeviceKey>,
     taken: &[String],
 ) -> std::collections::HashMap<DeviceKey, String> {
     let facts: Vec<filament_peerloop::device_name::NameFacts> = devices
@@ -316,7 +322,7 @@ pub(crate) fn labels_for(
             record: None,
             link_said: by_link.get(d).cloned().flatten(),
             membership: filament_peerloop::device_name::Membership::KeyJoined,
-            removed: false,
+            removed: removed.contains(d),
         })
         .collect();
     filament_peerloop::device_name::display_names(&facts, taken)
@@ -641,9 +647,24 @@ mod key_member_label_tests {
         let (b, c) = (key([0x21, 0x80, 0xc7, 0x22]), key([0x0c, 0x4f, 0x1a, 0x9e]));
         let given: std::collections::HashMap<DeviceKey, String> = [(b, "b".to_string())].into();
         let by_link: std::collections::HashMap<DeviceKey, Option<String>> = [(c, Some("b".to_string()))].into();
-        let got = labels_for(&[b, c], &given, &by_link, &["b".to_string()]);
+        let got = labels_for(&[b, c], &given, &by_link, &Default::default(), &["b".to_string()]);
         assert_eq!(got[&b], "b");
         assert_eq!(got[&c], "b (key 0c4f 1a9e)", "a claimed name that the owner's device holds is labelled");
+    }
+
+    /// The owner removed `b` and signed `c` the name "b": `c` is "b", and `b`
+    /// reads as a key, never under the live device's name.
+    #[test]
+    fn a_removed_key_is_never_labelled_with_a_live_devices_name() {
+        let (b, c) = (key([0x21, 0x80, 0xc7, 0x22]), key([0x0c, 0x4f, 0x1a, 0x9e]));
+        let given: std::collections::HashMap<DeviceKey, String> = [(b, "b".to_string()), (c, "b".to_string())].into();
+        let removed: std::collections::HashSet<DeviceKey> = [b].into();
+        let got = labels_for(&[b, c], &given, &Default::default(), &removed, &[]);
+        assert_eq!(got[&c], "b");
+        assert_ne!(got[&b], "b", "a removed key does not carry the name a live device does: {got:?}");
+        // Not removed, the two would both read "b".
+        let both = labels_for(&[b, c], &given, &Default::default(), &Default::default(), &[]);
+        assert_eq!(both[&b], "b");
     }
 
     /// A key member is shown by the name it says it has; where that name is

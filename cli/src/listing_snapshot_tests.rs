@@ -14,6 +14,15 @@ const DEVICES: usize = 24;
 /// pairing and a grant per device (some with an end), two runners joined
 /// through an ephemeral auth key, some history, and a record per device.
 pub(crate) fn fixture(dir: &std::path::Path) {
+    fixture_with(dir, |_, _| {});
+}
+
+/// [`fixture`], with `extra` run on the store, given a signer for the owner's
+/// phrase, before it is activated.
+pub(crate) fn fixture_with(
+    dir: &std::path::Path,
+    extra: impl FnOnce(&mut filament_peerloop::access_store::PersistentAccessStore, &dyn Fn(Object) -> Signed),
+) {
     use filament_peerloop::access_store::PersistentAccessStore;
     let me_kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().unwrap();
     let me: [u8; 32] = me_kp.public_key().as_ref().try_into().unwrap();
@@ -77,6 +86,7 @@ pub(crate) fn fixture(dir: &std::path::Path) {
         let proof = tok.sign_redemption(&runner, n, at).unwrap();
         ps.insert_signed(&by_me(Object::Redeem { key_id: tok.key_id, device: runner, nonce: n, at, proof })).unwrap();
     }
+    extra(&mut ps, &by_phrase);
     // Heard from the mesh just now, so outsiders are not paused.
     ps.record_heard(now).unwrap();
     ps.mark_setup_complete_and_activate(&me).unwrap();
@@ -144,4 +154,35 @@ fn a_command_that_names_a_device_opens_the_access_store_once() {
     let _ = crate::device_names::known_devices();
     let opened = opens_in_process() - before;
     assert!(opened <= 1, "the command opened the access store {opened} times; it reads it once");
+}
+
+/// A name a removed device held is free for a new device; a frozen device's is
+/// not. The names the CLI shows and resolves still include the removed one's
+/// (a verb naming it says why it is out).
+#[test]
+fn a_removed_devices_name_is_free_for_a_new_device_and_a_frozen_ones_is_not() {
+    let _cfg = crate::tests::scratch_config_dir("taken-names");
+    let dir = crate::settings::config_dir();
+    let (gone, cold) = ([0x50u8; 32], [0x51u8; 32]);
+    fixture_with(&dir, |ps, by_phrase| {
+        for o in [
+            Object::Enrol { device: gone, until: None, name: Some("ghost".into()) },
+            Object::Enrol { device: cold, until: None, name: Some("icebox".into()) },
+            Object::Remove { device: gone },
+            Object::Freeze { device: cold },
+        ] {
+            ps.insert_signed(&by_phrase(o)).unwrap();
+        }
+    });
+    let given = crate::device_names::given_names_here();
+    assert_eq!(given.get(&gone).map(String::as_str), Some("ghost"), "a removed key keeps its name for display");
+    let taken = crate::device_names::taken_names_here();
+    assert!(!taken.contains_key(&gone), "a removed key releases its name: {taken:?}");
+    assert_eq!(taken.get(&cold).map(String::as_str), Some("icebox"), "a frozen device keeps its name taken");
+    // So a new device may take the released name, and not the frozen one's.
+    let mut among: std::collections::BTreeMap<[u8; 32], String> = taken.into_iter().collect();
+    let obj = crate::device_names::enrol_named_among(&mut among, [0x60; 32], None, "ghost");
+    assert!(matches!(&obj, Object::Enrol { name: Some(n), .. } if n == "ghost"), "{obj:?}");
+    let obj = crate::device_names::enrol_named_among(&mut among, [0x61; 32], None, "icebox");
+    assert!(matches!(&obj, Object::Enrol { name: Some(n), .. } if n != "icebox"), "{obj:?}");
 }

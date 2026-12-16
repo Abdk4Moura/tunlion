@@ -196,7 +196,7 @@ pub(crate) async fn rename_cmd(device: String, new_name: String, auth: OwnerAuth
     let c = Ceremony::begin(json_out, yes, &auth)?;
     let dev = crate::access_target::resolve_device_as(&device, ps.store(), c.attended())?;
     refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Rename)?;
-    let taken: std::collections::BTreeMap<[u8; 32], String> = crate::device_names::given_names_here().into_iter().collect();
+    let taken: std::collections::BTreeMap<[u8; 32], String> = crate::device_names::taken_names_here().into_iter().collect();
     let Some(object) = rename_object(&taken, dev, &new_name, now_utc_secs()) else {
         return Err(err(ExitKind::Usage, format!("'{new_name}' leaves no usable name (letters, digits and dashes)")));
     };

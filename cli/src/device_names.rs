@@ -311,13 +311,30 @@ pub(crate) fn addressed_by_key(mut known: Vec<Known>) -> Vec<Known> {
     known
 }
 
+/// The names a NEW name must not take: the given names minus those of devices
+/// the owner removed (a removed key releases its name; a frozen one keeps it
+/// taken). [`filament_peerloop::access_store::owner_taken_names`]. Display and
+/// lookup keep reading [`given_names_here`].
+pub(crate) fn taken_names_here() -> std::collections::HashMap<[u8; 32], String> {
+    use filament_peerloop::access_store::{owner_taken_names, PersistentAccessStore};
+    let now = crate::identity::now_secs();
+    let me = crate::overlay::existing_pubkey_bytes();
+    let read = |ps: &PersistentAccessStore| -> std::collections::HashMap<[u8; 32], String> {
+        owner_taken_names(ps.store(), me.as_ref(), ps.local_state(), now).into_iter().collect()
+    };
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.unwrap_or_default();
+    }
+    crate::access_book::read_active(read).unwrap_or_default()
+}
+
 /// The `Enrol` the owner signs for `device`: with the name the owner confirmed
 /// (`want`, cleaned to a label), made distinct from every name already given
 /// ([`filament_peerloop::access_store::unique_device_name`]). With no usable
 /// name it takes the one the device would give itself (`device-1bec`), never
 /// none. Reads the names given so far itself.
 pub(crate) fn enrol_named(device: [u8; 32], until: Option<u64>, want: &str) -> tunlion_objects::Object {
-    let mut taken: std::collections::BTreeMap<[u8; 32], String> = given_names_here().into_iter().collect();
+    let mut taken: std::collections::BTreeMap<[u8; 32], String> = taken_names_here().into_iter().collect();
     enrol_named_among(&mut taken, device, until, want)
 }
 
