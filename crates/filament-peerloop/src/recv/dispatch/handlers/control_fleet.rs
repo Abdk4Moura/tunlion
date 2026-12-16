@@ -796,12 +796,11 @@ impl RecvLoop<'_> {
                         // The key the hello proved on this link goes on the
                         // link (no fleet standing), so the cut and lapse
                         // sweeps end the link when its membership ends.
+                        // A member of the mesh is not met as a stranger: the
+                        // link stays and says nothing (the verdict line below
+                        // records it for the trace).
                         if let Some(proved) = vouched_key {
                             conn.bind_mesh_member(&pid, proved);
-                            log.say_folded(&format!(
-                                "a device of another owner ({}) is connected through your mesh: it stays connected as a member of the mesh, not as one of your devices",
-                                &hex::encode(proved)[..16]
-                            ));
                         }
                         fleet_hello_note(
                             log.as_ref(),
