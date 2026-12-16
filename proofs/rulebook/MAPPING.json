@@ -376,9 +376,9 @@
         },
         {
           "surface": "cli",
-          "pattern": "fn resolve_device_(in|as)\\b",
+          "pattern": "find\\(\\|\\(_, name\\)\\| name == n\\)",
           "allow": [],
-          "why": "a second name resolver (grants, freeze, remove) beside device_names::resolve: `HomeBox` resolves in exec and not in freeze"
+          "why": "an exact-only name match beside device_names::resolve (the one name rule): `HomeBox` must mean the same device for exec and for freeze"
         },
         {
           "surface": "crates",
