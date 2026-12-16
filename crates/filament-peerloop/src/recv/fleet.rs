@@ -24,6 +24,35 @@ pub fn shaped_link(conn: &Conn, pid: &str, rv: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+/// Does the access store count the key this hello proves on one of these
+/// bindings one of the owner's own devices? The ONE membership question a
+/// hello is admitted by, read from the snapshot published off the loop. The
+/// certificate (the issuer's, or none) does not enter it.
+#[cfg(feature = "fleet")]
+pub fn hello_store_owned(v: &serde_json::Value, bindings: &[Vec<u8>], cache: &crate::access_store::SharedAccessStore) -> bool {
+    bindings
+        .iter()
+        .any(|cb| filament_fleet::proved_key(v, cb).is_ok_and(|key| cache.owner_device_now(&key)))
+}
+
+/// The verdict on a hello for one binding: a key the store counts as the
+/// owner's is proved by possession alone; any other key must carry a
+/// certificate that chains to this device's own owner key.
+#[cfg(feature = "fleet")]
+pub fn check_hello(
+    v: &serde_json::Value,
+    cb: &[u8],
+    owner: Option<[u8; 32]>,
+    store_owned: bool,
+    now: u64,
+) -> anyhow::Result<filament_fleet::Verified> {
+    match owner {
+        _ if store_owned => filament_fleet::store_member_hello(v, cb),
+        Some(owner) => filament_fleet::verify_hello(v, cb, &owner, now),
+        None => Err(anyhow::anyhow!("no owner key")),
+    }
+}
+
 /// What a `fleet-hello` that does not verify for this owner does to its link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectedHello {
@@ -102,6 +131,20 @@ pub fn identity_pending(conn: &Conn, pid: &str, pending: bool, verified: bool) -
     conn.link(pid)
         .map(|l| l.expected_secret.is_none())
         .unwrap_or(true)
+}
+
+/// The dispatch asks the store, and only through the one pair of functions:
+/// a hello is never judged by the issuer of its certificate on this device.
+#[cfg(all(test, feature = "fleet"))]
+mod admission_wiring_tests {
+    #[test]
+    fn the_hello_handler_admits_through_the_store_question_only() {
+        let src = include_str!("dispatch/handlers/control_fleet.rs");
+        assert!(src.contains("crate::recv::fleet::hello_store_owned("), "the handler asks the store");
+        assert!(src.contains("crate::recv::fleet::check_hello("), "the verdict is the one function's");
+        assert!(!src.contains("fleet::verify_hello("), "a certificate issuer decides admission beside the store");
+        assert!(!src.contains("store_member_hello("), "the handler builds its own store verdict");
+    }
 }
 
 #[cfg(test)]

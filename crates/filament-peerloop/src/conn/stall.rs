@@ -88,12 +88,13 @@ pub struct ResilienceState {
     /// Sids that left signaling while a direct link to them was up
     /// (`Conn::note_sid_departed`): the link's end is not counted as a strike.
     pub departed: SimHashSet<String>,
-    /// The device key a link proved, by the install uid its peer announced.
+    /// The device key a link proved, by the presence name its peer announced.
     /// A HINT for choosing WebRTC over direct when a dial has no proved key
-    /// yet (a restarted peer: a new session id, the same install). Written
-    /// only from a proved key, read only to cool the dial to that session: a
-    /// peer announcing someone else's uid can only steer its own dial.
-    pub uid_devices: SimHashMap<String, [u8; 32]>,
+    /// yet (a restarted peer: a new session id and install uid, the same
+    /// name). Written only from a proved key, read only to cool the dial to
+    /// that session: a peer announcing someone else's name can only steer
+    /// its own dial, never another device's.
+    pub name_devices: SimHashMap<String, [u8; 32]>,
 }
 
 /// The flap memory's tunables: `FlapParams::DEFAULT`. A `--features
@@ -1747,10 +1748,8 @@ impl Conn {
         let device = link
             .and_then(|l| l.identity_device_pub.or(l.announced_device_pub))
             .or_else(|| {
-                let uid = link
-                    .and_then(|l| l.uid.clone())
-                    .or_else(|| self.roster.get(pid).and_then(|v| v["uid"].as_str().map(String::from)))?;
-                self.resil.uid_devices.get(&uid).copied()
+                let shown = self.roster.get(pid).and_then(|v| v["name"].as_str().map(str::to_string)).or_else(|| link.map(|l| l.name.clone()))?;
+                self.resil.name_devices.get(&shown.to_ascii_lowercase()).copied()
             })
             .or_else(|| {
             let record = name
@@ -1815,11 +1814,12 @@ impl Conn {
             end = DirectEnd::Neutral;
         }
         let now = filament_transport::clock::now_ms();
-        if let (Some(uid), Some(device)) = (l.uid.clone(), l.identity_device_pub.or(l.announced_device_pub)) {
-            if self.resil.uid_devices.len() >= 512 && !self.resil.uid_devices.contains_key(&uid) {
-                self.resil.uid_devices.clear();
+        if let Some(device) = l.identity_device_pub.or(l.announced_device_pub) {
+            let shown = self.roster.get(pid).and_then(|v| v["name"].as_str().map(str::to_string)).unwrap_or_else(|| l.name.clone()).to_ascii_lowercase();
+            if self.resil.name_devices.len() >= 512 && !self.resil.name_devices.contains_key(&shown) {
+                self.resil.name_devices.clear();
             }
-            self.resil.uid_devices.insert(uid, device);
+            self.resil.name_devices.insert(shown, device);
         }
         for key in self.flap_keys_for(pid, None) {
             let st = self.resil.direct_flap.get(&key).copied().unwrap_or_default();

@@ -7710,6 +7710,57 @@ mod tests {
         assert!(!cache.owner_device_now(&stranger), "a stranger is not");
     }
 
+    /// The hello admission, end to end over a real store: a device that holds
+    /// no certificate (it joined through the store) is admitted as the owner's
+    /// device by the key its hello proves, and a key the store does not count
+    /// is not, certificate or none. The wiring `control_fleet` runs.
+    #[cfg(feature = "fleet")]
+    #[test]
+    fn a_certless_hello_from_an_enrolled_device_is_admitted_by_the_store_alone() {
+        let ident = || {
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+            filament_overlay::Identity::from_pkcs8(pkcs8.as_ref()).unwrap()
+        };
+        let (mac, stranger) = (ident(), ident());
+        let dir = TempDir::new("hello-admission");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: mac.public_key_bytes(), until: None, name: Some("mac".into()) }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        drop(ps);
+        let cache = SharedAccessStore::default();
+        cache.refresh_cut_snapshot(&dir.0, Some(&me), 100);
+        let cb = b"this-link".to_vec();
+        let hello = |id: &filament_overlay::Identity| filament_fleet::build_hello(&id.announce(1, &cb), None, "peer");
+        let (from_mac, from_stranger) = (hello(&mac), hello(&stranger));
+        let bindings = [cb.clone()];
+
+        let owned = crate::recv::fleet::hello_store_owned(&from_mac, &bindings, &cache);
+        assert!(owned, "the owner's enrolled device is counted by the store");
+        // This device has no owner key and no certificate of its own (owner None).
+        let verified = crate::recv::fleet::check_hello(&from_mac, &cb, None, owned, 100).unwrap();
+        assert_eq!(verified.device_pub, mac.public_key_bytes());
+
+        let not_owned = crate::recv::fleet::hello_store_owned(&from_stranger, &bindings, &cache);
+        assert!(!not_owned, "a key the store does not count is not the owner's");
+        assert!(crate::recv::fleet::check_hello(&from_stranger, &cb, None, not_owned, 100).is_err());
+        assert!(crate::recv::fleet::check_hello(&from_stranger, &cb, Some([9; 32]), not_owned, 100).is_err());
+        // A hello replayed onto another link proves nothing, enrolled or not.
+        assert!(!crate::recv::fleet::hello_store_owned(&from_mac, &[b"another-link".to_vec()], &cache));
+    }
+
     /// What a member tells a cut device: the signed Remove or Freeze naming it
     /// (alone or in a batch) and nothing about any other device.
     #[test]
