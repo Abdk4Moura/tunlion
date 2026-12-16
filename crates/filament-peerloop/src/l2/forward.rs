@@ -190,7 +190,7 @@ pub async fn admit_forward_open(
             Some(ask) => access_gate::decide_link(conn, pid, ask),
             None => Verdict::refused(Reason::NoGrant),
         };
-        let as_name = conn.link(pid).and_then(|l| l.verified_name.clone());
+        let as_name = conn.link_peer_name(pid);
         engine_reason = Some(verdict.reason);
         let mut refusal = Refusal::from_verdict(verdict, "forward", as_name);
         if !port_ok {

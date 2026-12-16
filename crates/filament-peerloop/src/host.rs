@@ -629,7 +629,7 @@ pub trait HostServices: Send + Sync + 'static {
     /// inert host records no devices, so it answers `None`; an approval it
     /// cannot act on still fails explicitly at
     /// [`device_set_cap`](HostServices::device_set_cap).
-    fn request_bar(&self, _peer: &str) -> Option<RequestBar> {
+    fn request_bar(&self, _peer: &str, _device: Option<&[u8; 32]>) -> Option<RequestBar> {
         None
     }
     /// Record one pending consent request for a refused open.
@@ -977,7 +977,7 @@ mod tests {
         let mut requests = Vec::new();
         host.requests_expire(&mut requests);
         assert!(requests.is_empty());
-        assert_eq!(host.request_bar("alpha"), None);
+        assert_eq!(host.request_bar("alpha", None), None);
         // A grant is never recorded on a host with no device key or store.
         let cache = crate::access_store::SharedAccessStore::new();
         let granted = crate::access_gate::grant_here(&host, &cache, [1; 32], tunlion_access::Verb::Shell, Some(1));

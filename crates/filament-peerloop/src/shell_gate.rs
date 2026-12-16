@@ -44,7 +44,7 @@ impl ShellGate {
 /// Ask the engine whether the peer on `pid` may open a shell here.
 pub fn shell_gate(conn: &Conn, pid: &str) -> ShellGate {
     let link = conn.link(pid);
-    let device = link.and_then(|l| l.verified_name.clone());
+    let device = conn.link_peer_name(pid);
     let device_pub = conn.authenticated_device_key(pid);
     let stale_cert = link
         .and_then(|l| {
@@ -84,7 +84,7 @@ impl TerminalSessionScope {
     pub fn capture(conn: &Conn, pid: &str) -> Self {
         let link = conn.link(pid);
         Self {
-            name: link.and_then(|l| l.verified_name.clone()),
+            name: conn.link_peer_name(pid),
             device: conn.authenticated_device_key(pid),
             cache: conn.access_cache().clone(),
         }
@@ -289,6 +289,19 @@ mod tests {
         l.announced_device_pub = Some(announced);
         let (conn, _far) = conn_with(host, l).await;
         shell_gate(&conn, PID)
+    }
+
+    /// A member known only by its key has a name for a refusal and for an ask:
+    /// its key name, from the one naming path (`Conn::link_peer_name`). Without
+    /// one, `ask_subject` found no subject and an ask by such a member (an
+    /// `exec --request` from a device the owner made) was never filed.
+    #[tokio::test]
+    async fn a_member_known_only_by_its_key_may_ask() {
+        let rig = Rig::new();
+        let g = announced_gate(&rig, rig.peer).await;
+        let r = g.refusal();
+        assert_eq!(r.as_name.as_deref(), Some(crate::petname::key_name(&rig.peer).as_str()));
+        assert!(crate::shell::off::ask_subject(&r).is_some(), "an ask by a key-named member has a subject: {r:?}");
     }
 
     /// The engine decides a link known only by its announced key exactly as

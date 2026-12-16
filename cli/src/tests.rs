@@ -5358,18 +5358,22 @@ fn a_barred_device_is_named_for_why_and_live_devices_are_not_barred() {
         json!({ "name": "fine" }),
     ];
     assert_eq!(
-        request_bar_in(&store, "rev", now),
+        request_bar_in(&store, "rev", None, now),
         Some(RequestBar::Revoked)
     );
     assert!(matches!(
-        request_bar_in(&store, "gone-by", now),
+        request_bar_in(&store, "gone-by", None, now),
         Some(RequestBar::Expired(_))
     ));
     assert_eq!(
-        request_bar_in(&store, "forgotten", now),
+        request_bar_in(&store, "forgotten", None, now),
         Some(RequestBar::Forgotten)
     );
-    assert_eq!(request_bar_in(&store, "fine", now), None);
+    assert_eq!(request_bar_in(&store, "fine", None, now), None);
+    // A member known only by its key has no record under any name: it is
+    // judged by that key, not called forgotten (an `exec --request` from a
+    // device the owner made was refused as "did not record an access request").
+    assert_eq!(request_bar_in(&store, "184f2d2e91feaf6c7ed6", Some(&[9u8; 32]), now), None);
 
     let r = request_bar_refusal(2, "guest2", RequestBar::Revoked);
     assert!(

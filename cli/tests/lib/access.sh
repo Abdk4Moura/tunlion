@@ -80,10 +80,13 @@ access_confirm() {
 # runs `join <code>` (lib/ceremony.sh). A device that holds a mesh of its own is
 # not joined by anyone: it is reset first, as its person would.
 access_make_device() {
-  local d=$1 s=$2
+  local d=$1 s=$2 name
+  name=$(env TUNLION_CONFIG_DIR="$s" "$BIN" set name 2>/dev/null)
   if [ -d "$s/access" ] || [ -f "$s/identity/device-cert.json" ]; then
     env TUNLION_CONFIG_DIR="$s" "$BIN" reset --yes >/dev/null 2>&1 || { echo "access fixture: reset $s failed"; return 1; }
   fi
+  # The device keeps the name its person gave it (reset clears it).
+  [ -n "$name" ] && env TUNLION_CONFIG_DIR="$s" "$BIN" set name "$name" >/dev/null 2>&1
   own_device_by_code "$d" "$s" "member-$(basename "$s")" \
     || { echo "access fixture: $s did not become a device of $d"; tail -5 "$WORK/member-$(basename "$s").owner.log" "$WORK/member-$(basename "$s").join.log" 2>/dev/null; return 1; }
 }
@@ -104,6 +107,24 @@ access_allow() {
       >/dev/null 2>&1 || { echo "access fixture: grant $v failed"; return 1; }
   done
   access_confirm "$d"
+}
+
+# $1 dir, $2 name, $3 log file. A device the owner made reaches its owner's
+# other devices over the link its own daemon holds (there is no cold dial to a
+# member), so a gate that execs, mounts, syncs or sends FROM such a device
+# starts that daemon here, once. Waits until it answers; the pid is in
+# ACCESS_DAEMON_PID for the gate's own cleanup.
+access_daemon_up() {
+  local d=$1 name=$2 log=$3 drop _
+  if env TUNLION_CONFIG_DIR="$d" "$BIN" --server "$SERVER" status --json 2>/dev/null | grep -q '"responding": *true\|"responding":true'; then return 0; fi
+  drop="$d.drop"; mkdir -p "$drop"
+  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$d" TUNLION_NAME="$name" "$BIN" up --dir "$drop" --server "$SERVER" >"$log" 2>&1 &
+  ACCESS_DAEMON_PID=$!
+  for _ in $(seq 1 60); do
+    env TUNLION_CONFIG_DIR="$d" "$BIN" --server "$SERVER" status --json 2>/dev/null | grep -q '"responding": *true\|"responding":true' && return 0
+    sleep 0.5
+  done
+  echo "access fixture: the daemon of $name never answered"; tail -5 "$log"; return 1
 }
 
 access_freeze() {

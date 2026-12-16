@@ -1306,7 +1306,7 @@ fn expire_requests(requests: &mut Vec<PendingRequest>) {
             changed = true;
         } else if store
             .as_deref()
-            .and_then(|arr| request_bar_in(arr, &r.peer, now))
+            .and_then(|arr| request_bar_in(arr, &r.peer, r.device_key().as_ref(), now))
             .is_some()
         {
             // The device was revoked, forgotten or ran out of access after it
@@ -1353,9 +1353,20 @@ fn devices_store_snapshot() -> Option<Vec<Value>> {
 
 /// Pure but for the key-revocation file: why `peer` (a device name) is barred
 /// from requests, judged against the device records `arr` at `now`.
-pub(crate) fn request_bar_in(arr: &[Value], peer: &str, now: u64) -> Option<RequestBar> {
+pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]>, now: u64) -> Option<RequestBar> {
     let Some(record) = arr.iter().find(|d| d["name"].as_str() == Some(peer)) else {
-        return Some(RequestBar::Forgotten);
+        // No record under that name. A member known only by its key (an owned
+        // key, a group key, a device the owner made) has none, and is judged
+        // by that key: cut or revoked bars it, nothing else does. Only a name
+        // with no key to judge is forgotten.
+        return match device {
+            Some(key) if crate::fleet_support::device_key_revoked(key, now) => Some(RequestBar::Revoked),
+            Some(key) => match crate::device_names::standing_here(key) {
+                filament_peerloop::access_store::Standing::Removed | filament_peerloop::access_store::Standing::Frozen => Some(RequestBar::Revoked),
+                _ => None,
+            },
+            None => Some(RequestBar::Forgotten),
+        };
     };
     if record["certRevoked"].as_bool().unwrap_or(false) {
         return Some(RequestBar::Revoked);
@@ -1377,8 +1388,8 @@ pub(crate) fn request_bar_in(arr: &[Value], peer: &str, now: u64) -> Option<Requ
 
 /// [`request_bar_in`] against this device's store. None when the store
 /// cannot be read.
-pub(crate) fn request_bar(peer: &str) -> Option<RequestBar> {
-    request_bar_in(&devices_store_snapshot()?, peer, crate::capability::now_secs())
+pub(crate) fn request_bar(peer: &str, device: Option<&[u8; 32]>) -> Option<RequestBar> {
+    request_bar_in(&devices_store_snapshot()?, peer, device, crate::capability::now_secs())
 }
 
 /// Why `requests approve` refuses a barred device, with the one command that
@@ -1422,7 +1433,7 @@ fn enqueue_if_requestable(dev_petname: &str, device: [u8; 32], cap: &str) {
     // A revoked, forgotten or expired device's refusals are final: no grant
     // can let it in, so a request from it only invites an approval that does
     // nothing (and lets a barred device spam the owner's queue).
-    if request_bar(name).is_some() {
+    if request_bar(name, Some(&device)).is_some() {
         return;
     }
     let mut requests = load_requests();

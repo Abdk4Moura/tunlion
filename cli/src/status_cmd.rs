@@ -1022,7 +1022,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             // grant: the gate refuses it first. Approving used to exit 0 with
             // "ok ... can act as you" while every open was still refused.
             if let Some(req) = req {
-                if let Some(bar) = crate::request_bar(&req.peer) {
+                if let Some(bar) = crate::request_bar(&req.peer, req.device_key().as_ref()) {
                     crate::withdraw_requests_for(&req.peer);
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,

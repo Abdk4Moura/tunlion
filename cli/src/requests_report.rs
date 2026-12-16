@@ -98,7 +98,7 @@ pub(crate) fn report(
         .iter()
         .filter(|r| r.status == "pending")
         .filter(|r| now.saturating_sub(r.timestamp) <= crate::REQUEST_TTL_SECS)
-        .filter(|r| store.and_then(|s| crate::request_bar_in(s, &r.peer, now)).is_none())
+        .filter(|r| store.and_then(|s| crate::request_bar_in(s, &r.peer, r.device_key().as_ref(), now)).is_none())
         .map(|r| api::Ask::new(ago(now, r.timestamp), r.capability.clone(), r.id, r.peer.clone(), r.ask().map(crate::ask_window::wire_word)))
         .collect();
 

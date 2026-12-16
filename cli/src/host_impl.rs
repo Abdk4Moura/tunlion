@@ -364,8 +364,8 @@ impl HostServices for CliHost {
     fn requests_expire(&self, requests: &mut Vec<PendingRequest>) {
         crate::expire_requests(requests);
     }
-    fn request_bar(&self, peer: &str) -> Option<RequestBar> {
-        crate::request_bar(peer)
+    fn request_bar(&self, peer: &str, device: Option<&[u8; 32]>) -> Option<RequestBar> {
+        crate::request_bar(peer, device)
     }
     fn enqueue_request_if_requestable(&self, peer: &str, device: [u8; 32], capability: &str) {
         // The CLI keeps its unverified/empty-name filter, capability filter,

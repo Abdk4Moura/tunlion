@@ -468,8 +468,7 @@ pub async fn admit_sync_open(
     };
 
     let who = conn
-        .link(pid)
-        .and_then(|l| l.verified_name.clone())
+        .link_peer_name(pid)
         .unwrap_or_else(|| "<unverified>".into());
 
     // Writing files here is the engine's "files" verb, the same question a

@@ -563,7 +563,7 @@ impl RecvLoop<'_> {
                     if let Some(r) = requests.iter_mut().find(|r| r.id == id && crate::consent::approvable_status(&r.status)) {
                         let peer = r.peer.clone();
                         let cap = r.capability.clone();
-                        if let Some(bar) = host.request_bar(&peer) {
+                        if let Some(bar) = host.request_bar(&peer, r.device_key().as_ref()) {
                             // The gate refuses this device whatever is
                             // granted; never record an approval for it.
                             r.status = REQUEST_WITHDRAWN.to_string();
