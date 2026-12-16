@@ -1089,24 +1089,24 @@ mod tests {
         // (the network verdict for a daemon that died starting), which are
         // up's codes. status's own codes are decided in one function,
         // status_exit_code, and asserted below.
-        let sources: [(&str, &str); 7] = [
+        let sources: [(&str, String); 7] = [
             (
                 "send",
-                concat!(
-                    include_str!("send_cmd.rs"),
-                    include_str!("send_cmd/policy.rs"),
-                    include_str!("send_cmd/spool.rs"),
-                    include_str!("send_cmd/wording.rs"),
-                    include_str!("send_report.rs"),
-                    include_str!("send_source.rs")
-                ),
+                [
+tunlion_source_scan::source!("send_cmd.rs"),
+tunlion_source_scan::source!("send_cmd/policy.rs"),
+tunlion_source_scan::source!("send_cmd/spool.rs"),
+tunlion_source_scan::source!("send_cmd/wording.rs"),
+tunlion_source_scan::source!("send_report.rs"),
+tunlion_source_scan::source!("send_source.rs")
+].concat(),
             ),
-            ("sync", include_str!("sync_cmd.rs")),
-            ("exec", include_str!("exec_send.rs")),
-            ("reach", include_str!("ping.rs")),
-            ("receive", include_str!("recv_cmd.rs")),
-            ("skill", include_str!("skill.rs")),
-            ("demo", include_str!("demo.rs")),
+            ("sync", tunlion_source_scan::source!("sync_cmd.rs")),
+            ("exec", tunlion_source_scan::source!("exec_send.rs")),
+            ("reach", tunlion_source_scan::source!("ping.rs")),
+            ("receive", tunlion_source_scan::source!("recv_cmd.rs")),
+            ("skill", tunlion_source_scan::source!("skill.rs")),
+            ("demo", tunlion_source_scan::source!("demo.rs")),
         ];
         for (verb, src) in sources {
             let allowed = verb_exit_codes(verb);

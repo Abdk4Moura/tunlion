@@ -4686,7 +4686,7 @@ mod daemon_link_name_tests {
 mod remember_capture_pin {
     #[test]
     fn the_remember_proof_is_checked_with_the_links_code_authority() {
-        let src = include_str!("send_cmd.rs");
+        let src = tunlion_source_scan::source!("send_cmd.rs");
         let src: String = src.split("mod remember_capture_pin").next().unwrap().split_whitespace().collect();
         let start = src.find("Some(\"identity-expose\")ifremember_nonce").expect("the remember arm");
         let arm = &src[start..];

@@ -3,43 +3,17 @@
 //! function defines the said-name rule or builds a name from a key as a
 //! fallback; the surfaces call it.
 
-use std::path::{Path, PathBuf};
-
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.is_dir() {
-            if p.file_name().is_some_and(|n| n == "target" || n == "tests") {
-                continue;
-            }
-            rust_files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") {
-            out.push(p);
-        }
-    }
-}
-
 #[test]
 fn only_device_name_assembles_a_display_name() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut files = Vec::new();
-    for d in ["cli/src", "crates", "desktop"] {
-        if root.join(d).exists() {
-            rust_files(&root.join(d), &mut files);
-        }
-    }
     let mut bad = Vec::new();
-    for f in files {
-        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src", "crates", "desktop"]) {
         if rel.ends_with("filament-peerloop/src/device_name.rs") || rel.ends_with("tests.rs") || rel.contains("/tests/") {
             continue;
         }
-        let text = std::fs::read_to_string(&f).unwrap();
+        // Production code: the file without its test modules.
+        let text = tunlion_source_scan::production(&text);
         let lines: Vec<&str> = text.lines().collect();
-        let cut = (0..lines.len())
-            .find(|&i| lines[i].trim() == "#[cfg(test)]" && lines.get(i + 1).is_some_and(|l| l.contains("mod ")))
-            .unwrap_or(lines.len());
-        for (i, l) in lines[..cut].iter().enumerate() {
+        for (i, l) in lines.iter().enumerate() {
             let t = l.trim_start();
             if t.starts_with("//") {
                 continue;

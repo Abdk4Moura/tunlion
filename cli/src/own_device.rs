@@ -677,7 +677,7 @@ mod tests {
         );
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for f in ["cli/src/pair_cmd.rs", "crates/tunlion-core/src/join_codes.rs"] {
-            let full = std::fs::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+            let full = tunlion_source_scan::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
             // pair_cmd.rs has an early test module, so both are read whole.
             let src = &full;
             assert!(!opens_grant_itself(src), "{f}: opens the sealed grant itself (use open_enrol_grant)");
@@ -721,10 +721,8 @@ mod tests {
         ];
         let mut found = Vec::new();
         for f in files {
-            let text = std::fs::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
-            // A Windows checkout has CRLF line ends: split on one form of them.
-            let text = text.replace("\r\n", "\n");
-            let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
+            let code = tunlion_source_scan::production(&tunlion_source_scan::read(root.join(f)));
+            let code = code.as_str();
             for q in second_questions {
                 if code.contains(q) {
                     found.push(format!("{f}: {q}"));
@@ -741,7 +739,7 @@ mod tests {
     #[test]
     fn the_owner_says_it_is_waiting_and_says_when_it_is_done() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let text = std::fs::read_to_string(root.join("src/pair_cmd.rs")).unwrap();
+        let text = tunlion_source_scan::read_to_string(root.join("src/pair_cmd.rs")).unwrap();
         // The whole file: its test modules sit among the code, and they never
         // call these.
         for call in ["render::own_device_waiting(", "render::own_device_done("] {

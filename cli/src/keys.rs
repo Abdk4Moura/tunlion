@@ -85,9 +85,9 @@ mod tests {
                 if !name.ends_with(".rs") || allowed.contains(&name.as_str()) || name.ends_with("_tests.rs") {
                     continue;
                 }
-                let src = std::fs::read_to_string(&p).unwrap();
-                // Production code only: cut at the test module.
-                let src = src.split("#[cfg(test)]").next().unwrap_or("");
+                // Production code only: without the test modules.
+                let src = tunlion_source_scan::production(&tunlion_source_scan::read(&p));
+                let src = src.as_str();
                 for needle in ["event::read(", "event::poll(", "Char('\\r')", "Char('\\n')"] {
                     if src.contains(needle) {
                         offenders.push(format!("{}: {needle}", p.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap().display()));

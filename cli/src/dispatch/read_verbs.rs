@@ -213,11 +213,12 @@ mod tests {
             let b = a + src[a..].find(to).unwrap_or_else(|| panic!("{to} not found"));
             &src[a..b]
         }
-        let src = include_str!("../dispatch.rs");
+        let src = tunlion_source_scan::source!("../dispatch.rs");
+        let status_src = tunlion_source_scan::source!("../status_cmd.rs");
         let arms = [
-            ("devices --json", arm(src, "None if json || ui_caps.json =>", "                None => {")),
-            ("addr", arm(src, "Cmd::Addr { device, v4 } =>", "Cmd::Id { action } =>")),
-            ("status --json", arm(include_str!("../status_cmd.rs"), "pub(crate) async fn status_cmd(json: bool)", "let Gathered {")),
+            ("devices --json", arm(&src, "None if json || ui_caps.json =>", "                None => {")),
+            ("addr", arm(&src, "Cmd::Addr { device, v4 } =>", "Cmd::Id { action } =>")),
+            ("status --json", arm(&status_src, "pub(crate) async fn status_cmd(json: bool)", "let Gathered {")),
         ];
         for (what, body) in arms {
             assert!(body.contains("read_verbs::answer"), "{what}: does not use the one read path");
@@ -233,8 +234,9 @@ mod tests {
     /// same question: "0 known devices" beside five listed.)
     #[test]
     fn status_counts_the_rows_devices_lists() {
-        let src = include_str!("../status_cmd.rs");
-        let production = src.split("#[cfg(test)]").next().unwrap();
+        let src = tunlion_source_scan::source!("../status_cmd.rs");
+        let production = tunlion_source_scan::production(&src);
+        let production = production.as_str();
         for second in ["known_device_count", "count_others", "known_devices("] {
             assert!(!production.contains(second), "status counts devices itself ({second})");
         }

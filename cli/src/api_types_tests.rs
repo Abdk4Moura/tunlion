@@ -10,7 +10,7 @@ use serde_json::{from_str, to_string};
 /// serde and std only, and nothing of the CLI's. Comments are not code.
 #[test]
 fn the_file_stays_self_contained() {
-    let src = include_str!("api_types.rs");
+    let src = tunlion_source_scan::source!("api_types.rs");
     for (n, line) in src.lines().enumerate() {
         let code = line.trim();
         if code.starts_with("//") {

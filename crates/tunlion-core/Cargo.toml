@@ -72,6 +72,7 @@ base64 = "0.22"
 zeroize = "1.8"
 
 [dev-dependencies]
+tunlion-source-scan = { path = "../tunlion-source-scan" }
 tempfile = "3"
 # A software P-256 key stands in for the Keystore key in owner_key tests.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }

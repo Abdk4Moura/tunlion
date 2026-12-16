@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 
 /// The production files: the loop and its submodules. No test file is in it,
 /// so a scan over it cannot match its own needles, test names or messages.
+// The tables name each file with `include_str!` (a const cannot call `lf`):
+// every reader below normalises through `tunlion_source_scan::lf`.
 const PRODUCTION: &[(&str, &str)] = &[
     ("dispatch.rs", include_str!("../../dispatch.rs")),
     ("dispatch/binding.rs", include_str!("../binding.rs")),
@@ -86,13 +88,13 @@ const TESTS: &[(&str, &str)] = &[
 /// Every production file, concatenated.
 pub(super) fn production() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| PRODUCTION.iter().map(|(_, text)| *text).collect())
+    TEXT.get_or_init(|| PRODUCTION.iter().map(|(_, text)| tunlion_source_scan::lf(text)).collect())
 }
 
 /// Every file of the module, production and tests, concatenated.
 pub(super) fn everything() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| PRODUCTION.iter().chain(TESTS).map(|(_, text)| *text).collect())
+    TEXT.get_or_init(|| PRODUCTION.iter().chain(TESTS).map(|(_, text)| tunlion_source_scan::lf(text)).collect())
 }
 
 /// The lists above are the whole module: every `mod name;` declared in a
@@ -163,20 +165,6 @@ fn no_handler_touches_disk_outside_the_allowlist() {
         "devices_store_new(",
         "devices_store_remembered(",
     ];
-    fn production_text(text: &str) -> &str {
-        let mut from = 0;
-        while let Some(rel) = text[from..].find("#[cfg(") {
-            let at = from + rel;
-            let Some(end) = text[at..].find(")]") else { break };
-            let gate = &text[at..at + end];
-            let rest = text[at + end + 2..].trim_start();
-            if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
-                return &text[..at];
-            }
-            from = at + 1;
-        }
-        text
-    }
     let mut sites: std::collections::BTreeSet<(String, String, String)> =
         std::collections::BTreeSet::new();
     for (path, text) in PRODUCTION {
@@ -185,7 +173,7 @@ fn no_handler_touches_disk_outside_the_allowlist() {
             continue;
         }
         let mut enclosing = String::new();
-        for raw in production_text(text).lines() {
+        for raw in tunlion_source_scan::production(text).lines() {
             let line = raw.trim();
             let line = match line.find(" //") {
                 Some(i) => line[..i].trim_end(),

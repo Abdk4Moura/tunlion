@@ -2224,8 +2224,8 @@ mod provisional_record_tests {
     /// timed sweep or a reset to find it.
     #[test]
     fn the_loop_marks_a_record_at_its_proof_and_clears_it_when_the_link_ends() {
-        let store_done = include_str!("dispatch/phases/store_done.rs");
-        let gates = include_str!("dispatch/phases/fleet_gates.rs");
+        let store_done = tunlion_source_scan::source!("dispatch/phases/store_done.rs");
+        let gates = tunlion_source_scan::source!("dispatch/phases/fleet_gates.rs");
         assert!(store_done.contains("provisional_held.insert("), "the proof must mark the record");
         assert!(gates.contains("provisional_records_to_clear("), "the link end must clear it");
     }
@@ -2277,9 +2277,9 @@ mod member_presence_tests {
     #[test]
     fn the_warm_tick_and_registry_growth_dial_members_through_one_function() {
         for (name, src) in [
-            ("phases/upkeep.rs", include_str!("dispatch/phases/upkeep.rs")),
-            ("phases/store_done.rs", include_str!("dispatch/phases/store_done.rs")),
-            ("recv_loop.rs", include_str!("dispatch/recv_loop.rs")),
+            ("phases/upkeep.rs", tunlion_source_scan::source!("dispatch/phases/upkeep.rs")),
+            ("phases/store_done.rs", tunlion_source_scan::source!("dispatch/phases/store_done.rs")),
+            ("recv_loop.rs", tunlion_source_scan::source!("dispatch/recv_loop.rs")),
         ] {
             assert!(src.contains("dial_unlinked_members("), "{name} must dial members through the one function");
             assert!(!src.contains("unlinked_member_presences("), "{name} must not select members itself");

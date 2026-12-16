@@ -3625,7 +3625,7 @@ mod enrol_flow_tests {
             EnrolOfferDecision::Decline
         );
         // No variant signs by itself: the decision type has no "certify".
-        assert!(!include_str!("pair_cmd.rs").contains(&format!("EnrolOfferDecision::{}", "Certify")));
+        assert!(!tunlion_source_scan::source!("pair_cmd.rs").contains(&format!("EnrolOfferDecision::{}", "Certify")));
         // Not said: ask the person here.
         assert_eq!(enrol_offer_decision(base()), EnrolOfferDecision::Ask);
         // A device WITHOUT the owner key can never certify or ask, whatever the

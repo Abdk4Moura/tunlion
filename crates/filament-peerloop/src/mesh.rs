@@ -347,11 +347,12 @@ mod dial_name_tests {
         // The handlers go through these: no record write or rename keyed by
         // the displayed (possibly claimed) name.
         for (file, src) in [
-            ("channel_ready.rs", include_str!("recv/dispatch/handlers/channel_ready.rs")),
-            ("control_fleet.rs", include_str!("recv/dispatch/handlers/control_fleet.rs")),
-            ("upkeep.rs", include_str!("recv/dispatch/phases/upkeep.rs")),
+            ("channel_ready.rs", tunlion_source_scan::source!("recv/dispatch/handlers/channel_ready.rs")),
+            ("control_fleet.rs", tunlion_source_scan::source!("recv/dispatch/handlers/control_fleet.rs")),
+            ("upkeep.rs", tunlion_source_scan::source!("recv/dispatch/phases/upkeep.rs")),
         ] {
-            let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+            let code = tunlion_source_scan::production(&src);
+            let code = code.as_str();
             for bad in [
                 concat!("devices_touch(&", "who"),
                 concat!("rename_peer(&pid, &sanitize_host(&", "shown"),

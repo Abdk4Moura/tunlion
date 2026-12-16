@@ -281,7 +281,7 @@ mod tests {
     /// signing path of the ceremony is the confirmed one.
     #[test]
     fn a_confirmed_ceremony_signs_without_a_second_question() {
-        let src = include_str!("owner_ceremony.rs");
+        let src = tunlion_source_scan::source!("owner_ceremony.rs");
         let finish = &src[src.find("pub(crate) async fn finish").unwrap()..src.find("pub(crate) fn queue_only").unwrap()];
         assert!(finish.contains("self.consent_given"), "finish signs as confirmed exactly when the screen asked");
     }
@@ -315,8 +315,8 @@ mod tests {
                 if !name.ends_with(".rs") || allowed.contains(&name.as_str()) || name == "tests.rs" || name.ends_with("_tests.rs") {
                     continue;
                 }
-                let src = std::fs::read_to_string(&p).unwrap();
-                let src = src.split("#[cfg(test)]").next().unwrap_or("");
+                let src = tunlion_source_scan::production(&tunlion_source_scan::read(&p));
+                let src = src.as_str();
                 for n in needles {
                     // The signer's own definitions (and the docs naming them)
                     // are not callers.
@@ -337,7 +337,7 @@ mod tests {
     /// question, no signing and no recording of its own.
     #[test]
     fn pending_confirm_is_the_ceremony_not_a_second_path() {
-        let src = include_str!("owner_proof.rs");
+        let src = tunlion_source_scan::source!("owner_proof.rs");
         let from = src.find("pub(crate) async fn pending_cmd(").unwrap();
         let body = &src[from..src.find("/// The passkey test signers").unwrap()];
         let confirm = &body[body.find("PendingAction::Confirm").unwrap()..body.find("PendingAction::Clear").unwrap()];
@@ -352,8 +352,9 @@ mod tests {
     /// so the app and the desktop render the same screen.
     #[test]
     fn the_removal_screen_is_the_shared_plan() {
-        let src = include_str!("freeze_cmd.rs");
-        let production = src.split("#[cfg(test)]").next().unwrap();
+        let src = tunlion_source_scan::source!("freeze_cmd.rs");
+        let production = tunlion_source_scan::production(&src);
+        let production = production.as_str();
         for own in ["fn default_keep", "fn keepable", "fn plan_keep", "fn undone", "fn needs_rank2", "fn protected_devices"] {
             assert!(!production.contains(own), "freeze_cmd defines {own} itself instead of owner_plan");
         }

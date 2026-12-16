@@ -3,8 +3,6 @@
 //! `access_gate::peer_device_key`, a teardown sweep `link_named_keys`, and a
 //! caller that checks the binding itself `Link::claimed_key()`.
 
-use std::path::{Path, PathBuf};
-
 /// The files that own the field: the link struct and its builders, the
 /// identity proofs, the gate.
 const OWNERS: &[&str] = &[
@@ -18,29 +16,15 @@ const OWNERS: &[&str] = &[
     "access_gate.rs",
 ];
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.is_dir() {
-            rust_files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") {
-            out.push(p);
-        }
-    }
-}
-
 #[test]
 fn no_file_outside_the_identity_machine_reads_the_raw_link_key() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_files(&src, &mut files);
     let mut bad = Vec::new();
-    for f in files {
-        let rel = f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+    for (full, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        let rel = full.strip_prefix("crates/filament-peerloop/src/").unwrap_or(&full).to_string();
         if OWNERS.contains(&rel.as_str()) {
             continue;
         }
-        for (i, line) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {
+        for (i, line) in text.lines().enumerate() {
             if line.contains(".identity_device_pub") || line.trim_start().starts_with("identity_device_pub:") && !rel.ends_with("sync.rs") && !rel.ends_with("shell.rs") && !rel.ends_with("shell_gate.rs") {
                 bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
             }
@@ -58,16 +42,13 @@ fn no_file_outside_the_identity_machine_reads_the_raw_link_key() {
 /// reading `identity_binding` itself.
 #[test]
 fn no_file_outside_the_identity_machine_compares_the_link_binding() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_files(&src, &mut files);
     let mut bad = Vec::new();
-    for f in files {
-        let rel = f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+    for (full, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        let rel = full.strip_prefix("crates/filament-peerloop/src/").unwrap_or(&full).to_string();
         if OWNERS.contains(&rel.as_str()) || rel.contains("/tests/") || rel.ends_with("tests.rs") {
             continue;
         }
-        for (i, line) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {
+        for (i, line) in text.lines().enumerate() {
             let reads = line.contains(".identity_binding") && !line.contains(".identity_binding =");
             if reads || line.contains("gate_binding(") {
                 bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
@@ -82,16 +63,12 @@ fn no_file_outside_the_identity_machine_compares_the_link_binding() {
 /// proof-bound uses proved_key.
 #[test]
 fn every_use_of_a_claimed_key_says_why() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_files(&src, &mut files);
     let mut bad = Vec::new();
-    for f in files {
-        let rel = f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+    for (full, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+        let rel = full.strip_prefix("crates/filament-peerloop/src/").unwrap_or(&full).to_string();
         if OWNERS.contains(&rel.as_str()) {
             continue;
         }
-        let text = std::fs::read_to_string(&f).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         for (i, line) in lines.iter().enumerate() {
             if line.contains(".claimed_key()") && !line.trim_start().starts_with("//") {

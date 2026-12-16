@@ -1948,7 +1948,7 @@ mod tests {
         if let Some(original) = crate::fd_limit::child_soft_limit() {
             assert_eq!(got, original.to_string());
         }
-        let src = include_str!("mod.rs");
+        let src = tunlion_source_scan::source!("mod.rs");
         let bare = ["std::process::Command", "::new("].concat();
         assert!(!src.contains(&bare), "a bare spawn in l3 skips the helper");
     }

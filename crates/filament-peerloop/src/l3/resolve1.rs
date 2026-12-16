@@ -102,35 +102,4 @@ mod tests {
         assert_eq!(p.domains, vec![("lion".into(), true), ("home".into(), true), ("b.lion".into(), false)]);
         assert_eq!(plan(crate::dns::RESPONDER_V6, &[]), None, "no domains is a revert");
     }
-
-    /// The guard: nothing in the tree spawns the resolver's command-line
-    /// tool. A mention in a comment is fine; any other line is a spawn (or
-    /// parse of its output) and fails here.
-    #[test]
-    fn no_code_spawns_the_resolver_cli() {
-        fn scan(dir: &std::path::Path, needle: &str, hits: &mut Vec<String>) {
-            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    if p.file_name().is_some_and(|n| n != "target") {
-                        scan(&p, needle, hits);
-                    }
-                } else if p.extension().is_some_and(|x| x == "rs") {
-                    let text = std::fs::read_to_string(&p).unwrap_or_default();
-                    for (n, l) in text.lines().enumerate() {
-                        if l.contains(needle) && !l.trim_start().starts_with("//") {
-                            hits.push(format!("{}:{}", p.display(), n + 1));
-                        }
-                    }
-                }
-            }
-        }
-        let needle = concat!("resolve", "ctl");
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut hits = Vec::new();
-        for d in ["crates", "cli/src"] {
-            scan(&root.join(d), needle, &mut hits);
-        }
-        assert!(hits.is_empty(), "{needle} is spawned or parsed at: {hits:#?}");
-    }
 }

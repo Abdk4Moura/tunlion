@@ -14,6 +14,6 @@ fn a_code_is_consent_and_nothing_else_is() {
 
 #[test]
 fn the_receive_help_promises_what_the_code_path_does() {
-    let help = include_str!("../../../../../../cli/src/cli_def.rs");
+    let help = tunlion_source_scan::source!("../../../../../../cli/src/cli_def.rs");
     assert!(help.contains("`receive <code>` never asks"));
 }

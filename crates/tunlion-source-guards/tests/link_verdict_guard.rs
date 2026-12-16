@@ -3,7 +3,6 @@
 //! strings aren't reads, and splitting a field access over multiple lines must
 //! not bypass the guard.
 use proc_macro2::{TokenStream, TokenTree};
-use std::path::Path;
 
 struct Consumer<'a> {
     file: &'a str,
@@ -166,11 +165,9 @@ fn raw_reads(tokens: TokenStream, forbid_established_at: bool, hits: &mut Vec<(u
 
 #[test]
 fn link_verdict_guard() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     let mut hits = Vec::new();
     for c in CONSUMERS {
-        let source = std::fs::read_to_string(root.join(c.file))
-            .unwrap_or_else(|e| panic!("read {}: {e}", c.file));
+        let source = tunlion_source_scan::workspace_read(c.file);
         let stream: TokenStream = source
             .parse()
             .unwrap_or_else(|e| panic!("parse {}: {e}", c.file));
@@ -237,25 +234,16 @@ const CLI_SESSION_IO_ALLOWED: &[&str] = &[
 
 #[test]
 fn cli_link_verdict_guard() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
-    let out = std::process::Command::new("git")
-        .args(["ls-files", "cli/src"])
-        .current_dir(root)
-        .output()
-        .expect("git ls-files");
-    assert!(out.status.success());
-    let listing = String::from_utf8(out.stdout).unwrap();
     let mut scanned = 0;
     let mut hits = Vec::new();
-    for rel in listing.lines() {
-        if !rel.ends_with(".rs")
-            || rel.ends_with("_tests.rs")
+    for (rel, source) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+        let rel = rel.as_str();
+        if rel.ends_with("_tests.rs")
             || rel.ends_with("tests.rs")
             || CLI_SESSION_IO_ALLOWED.contains(&rel)
         {
             continue;
         }
-        let Ok(source) = std::fs::read_to_string(root.join(rel)) else { continue };
         scanned += 1;
         let stream: TokenStream = source
             .parse()

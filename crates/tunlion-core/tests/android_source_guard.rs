@@ -5,7 +5,6 @@
 //! join text is, a device list read from a file. Each rule names the core
 //! answer to render instead. An allowed use is listed by file with its reason.
 
-use std::path::{Path, PathBuf};
 
 struct Rule {
     /// The text that marks the pattern (matched on code lines, comments skipped).
@@ -50,22 +49,6 @@ const RULES: &[Rule] = &[
     Rule { needle: "access/local.json", also: None, use_instead: "the core's status", allowed: &[] },
 ];
 
-fn kotlin_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(read) = std::fs::read_dir(dir) else { return };
-    for entry in read.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            // The generated bindings are the core's own surface, not app code.
-            if path.file_name().is_some_and(|n| n == "uniffi") {
-                continue;
-            }
-            kotlin_files(&path, out);
-        } else if path.extension().is_some_and(|e| e == "kt") {
-            out.push(path);
-        }
-    }
-}
-
 fn is_comment(line: &str) -> bool {
     let t = line.trim_start();
     t.starts_with("//") || t.starts_with("/*") || t.starts_with('*')
@@ -100,19 +83,20 @@ fn the_guard_sees_each_known_second_source() {
 
 #[test]
 fn android_renders_the_core_and_decides_nothing() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
-    let mut files = Vec::new();
-    // The debug demo core fabricates sample data and is not shipped.
-    for tree in ["android/app/src/main"] {
-        kotlin_files(&root.join(tree), &mut files);
-    }
+    // The debug demo core fabricates sample data and is not shipped. The
+    // generated bindings (`uniffi`) are the core's own surface, not app code.
+    let files: Vec<(String, std::path::PathBuf)> =
+        tunlion_source_scan::workspace_files_with(&["android/app/src/main"], "kt")
+            .into_iter()
+            .filter(|(rel, _)| !rel.split('/').any(|c| c == "uniffi"))
+            .collect();
     assert!(!files.is_empty(), "no Kotlin sources found under android/app/src");
     let mut report = Vec::new();
-    for path in files {
+    for (rel, path) in files {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let source = std::fs::read_to_string(&path).unwrap();
+        let source = tunlion_source_scan::read(&path);
         for (line, needle, instead) in violations(&name, &source) {
-            report.push(format!("{}:{line}: `{needle}`; render {instead}", path.strip_prefix(root).unwrap().display()));
+            report.push(format!("{rel}:{line}: `{needle}`; render {instead}"));
         }
     }
     assert!(report.is_empty(), "second sources in the Android app:\n{}", report.join("\n"));
