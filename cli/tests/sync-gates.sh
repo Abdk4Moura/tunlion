@@ -266,8 +266,7 @@ else cat "$WORK/H.err"; jstates "$WORK/H.jsonl"; bad "gateH: resume moved the wr
 say I
 DO="$WORK/owner"
 init_owner "$DO"
-# init_owner made the owner's mesh; the access fixture finds its phrase by this name.
-cp "$DO.rec.txt" "$(access_phrase "$DO")"
+# init_owner made the owner's mesh and wrote its phrase where access_phrase looks.
 env TUNLION_CONFIG_DIR="$DO" TUNLION_NAME=alpha "$BIN" --server "$SERVER" up --dir "$WORK/owner-drop" >"$WORK/up-owner.log" 2>&1 &
 FIX_PIDS+=($!)
 sleep 3

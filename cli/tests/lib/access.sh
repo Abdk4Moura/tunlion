@@ -5,7 +5,7 @@
 #
 #   access_pair  A_DIR A_NAME B_DIR B_NAME   two identities paired with a code
 #                                            (the link and its identity, not authority)
-#   access_root  DIR                         an access store on DIR (phrase in DIR.phrase.txt,
+#   access_root  DIR                         an access store on DIR (phrase in DIR.rec.txt,
 #                                            outside the config dir, as setup requires)
 #   access_allow DIR SUBJECT_DIR VERB...     make SUBJECT one of DIR's devices (the pair ceremony, once) and grant it
 #                                            VERBs on DIR (DIR signs); ACCESS_UNTIL=<unix secs> ends the grants
@@ -53,7 +53,7 @@ access_pair() {
 
 # An access store on $1: genesis, mesh, $1 enrolled. Posture files (a files
 # grant to every enrolled device), as `tl setup` offers by default.
-access_phrase() { printf '%s.phrase.txt' "${1%/}"; }
+access_phrase() { printf '%s.rec.txt' "${1%/}"; }
 
 access_root() {
   [ -f "$(access_phrase "$1")" ] && return 0
