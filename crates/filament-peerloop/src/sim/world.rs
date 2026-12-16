@@ -1193,7 +1193,7 @@ impl NodeState {
         let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::from_entropy(&[7u8; 16]);
         let sk = phrase.signing_key();
         let Ok(mut ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
-        let o = tunlion_objects::Object::Enrol { device: m.device_pub(), until: None, name: None };
+        let o = tunlion_objects::Object::Enrol { device: m.device_pub(), until: None, name: Some(device.to_string()) };
         ps.insert_signed(&tunlion_objects::Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec())).is_ok()
     }
 
