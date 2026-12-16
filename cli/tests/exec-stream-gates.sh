@@ -66,15 +66,12 @@ for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
 
 DA="$WORK/cfg-A"; DB="$WORK/cfg-B"; mkdir -p "$DA" "$DB"
-env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA.rec.txt" --yes >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA.phrase.txt" --yes >/dev/null 2>&1
 env TUNLION_L2=1 TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" up --dir "$WORK/A-drop" >"$WORK/A-up.log" 2>&1 &
 pids+=($!)
 sleep 4
-env TUNLION_CONFIG_DIR="$DA" timeout 45 "$BIN" --server "$SERVER" add --for boxb --allow shell --out "$WORK/inv.txt" --yes >"$WORK/add.log" 2>&1
-env TUNLION_CONFIG_DIR="$DB" timeout 45 "$BIN" --server "$SERVER" join --invite-file "$WORK/inv.txt" --name boxb --no-interactive >"$WORK/join.log" 2>&1
-if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
-  echo "setup: boxb did not join"; tail -5 "$WORK/add.log" "$WORK/join.log"; exit 2
-fi
+# boxb becomes one of boxa's devices (the pair ceremony), then boxa grants it shell.
+env TUNLION_CONFIG_DIR="$DB" "$BIN" set name boxb >/dev/null 2>&1 || true
 access_allow "$DA" "$DB" shell >"$WORK/grant.log" 2>&1 \
   || { echo "setup: grant failed"; cat "$WORK/grant.log"; exit 2; }
 
@@ -159,12 +156,17 @@ else
 fi
 
 # ===================================================================== C1 ======
-say "C1: cold exec, 40 MB to a reader that stops for 15 s"
+# A member has no cold dial: its daemon holds the only link. With that link not
+# used the exec is refused at once, with the reason, and streams nothing.
+say "C1: no daemon link, a member is refused with the reason and nothing streams"
 run_exec C1 stall TUNLION_NO_WARM_REUSE=1
-if grep -q "riding the local daemon's warm link" "$WORK/C1.err"; then
-  bad "C1: the cold path was not taken (it rode the warm link)"
+if [ "$rc" != "0" ] && [ "$got" = "0" ] && [ "$took" -lt 20 ] \
+   && ! grep -q "riding the local daemon's warm link" "$WORK/C1.err" \
+   && grep -q "link this device's daemon holds\|the daemon holds none now" "$WORK/C1.err"; then
+  ok "C1: a member with no daemon link was refused with the reason (rc=$rc, ${took}s), nothing streamed"
 else
-  check C1 "cold exec to a stalled reader"
+  bad "C1: a member with no daemon link was not refused cleanly (rc=$rc, $got bytes, ${took}s)"
+  tail -5 "$WORK/C1.err"
 fi
 
 echo
