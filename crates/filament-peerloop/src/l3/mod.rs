@@ -2652,7 +2652,7 @@ mod peerlink_tests {
             owner(Object::Enrol { device: me, until: None, name: None }),
             pair,
             here(Object::Publish { service: "web".into(), port }),
-            here(Object::Grant(Grant {
+            here(Object::Grant(Grant { accounts: None,
                 intro: Some(pair_hash),
                 from: Grantee::Device(a),
                 verb: GrantVerb::Connect,

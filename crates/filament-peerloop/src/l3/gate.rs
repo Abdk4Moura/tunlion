@@ -541,7 +541,7 @@ mod tests {
         }
         /// A connect grant made under the pair `intro`.
         fn connect(&mut self, to: OGrantee, intro: [u8; 32]) {
-            self.here(OObject::Grant(OGrant {
+            self.here(OObject::Grant(OGrant { accounts: None,
                 intro: Some(intro),
                 from: to,
                 verb: OVerb::Connect,
@@ -551,7 +551,7 @@ mod tests {
         }
         fn route(&mut self, cidr: &str, len: u8) {
             let prefix = ObjPrefix::new(cidr.parse().unwrap(), len).unwrap();
-            self.here(OObject::Grant(OGrant {
+            self.here(OObject::Grant(OGrant { accounts: None,
                 intro: None,
                 from: OGrantee::All,
                 verb: OVerb::Route(prefix),
@@ -845,7 +845,7 @@ mod tests {
                 &sign_d(
                     &me_kp,
                     me_dev,
-                    Object::Grant(Grant {
+                    Object::Grant(Grant { accounts: None,
                         intro: None,
                         from: Grantee::Group("ci".into()),
                         verb: GrantVerb::Connect,
@@ -863,7 +863,7 @@ mod tests {
                 &sign_d(
                     &me_kp,
                     me_dev,
-                    Object::Grant(Grant {
+                    Object::Grant(Grant { accounts: None,
                         intro: Some(Signed::decode(&out_pair).unwrap().hash()),
                         from: Grantee::Device(out_dev),
                         verb: GrantVerb::Connect,
@@ -881,7 +881,7 @@ mod tests {
                 &sign_d(
                     &me_kp,
                     me_dev,
-                    Object::Grant(Grant {
+                    Object::Grant(Grant { accounts: None,
                         intro: None,
                         from: Grantee::All,
                         verb: GrantVerb::Route(ObjPrefix::new("10.66.0.0".parse().unwrap(), 24).unwrap()),

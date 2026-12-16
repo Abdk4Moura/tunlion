@@ -118,7 +118,7 @@ fn build_dovm_fixture(
         |m| phrase_signer.sign(m).to_vec(),
     );
     let grant = Signed::sign(
-        Object::Grant(Grant {
+        Object::Grant(Grant { accounts: None,
             from: Grantee::Device(mac_dev),
             verb: GrantVerb::Use(tunlion_objects::Verb::Shell),
             target: Target::Device(dovm_dev),

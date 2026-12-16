@@ -532,6 +532,13 @@ fn convert_grantee(g: &Grantee) -> AccessGrantee {
     }
 }
 
+fn convert_accounts(a: &tunlion_objects::Accounts) -> tunlion_access::Accounts {
+    match a {
+        tunlion_objects::Accounts::Named(v) => tunlion_access::Accounts::Named(v.clone()),
+        tunlion_objects::Accounts::Any => tunlion_access::Accounts::Any,
+    }
+}
+
 fn convert_target(t: &Target) -> AccessTarget {
     match t {
         Target::Device(dk) => AccessTarget::Device(device_id(dk)),
@@ -556,6 +563,7 @@ fn convert_grant(store: &Store, g: &Grant, signer: AccessSigner, creds: &BTreeSe
         GrantVerb::Route(p) => AccessGrantVerb::Route(convert_prefix(p)?),
     };
     Some(AccessGrant {
+        accounts: g.accounts.as_ref().map(convert_accounts),
         from: convert_grantee(&g.from),
         verb,
         target: convert_target(&g.target),
@@ -5362,7 +5370,7 @@ mod tests {
                 ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
             }
             ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "touched".into() }, 0x01)).unwrap();
-            let shell = Grant {
+            let shell = Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(Verb::Shell),
@@ -5556,7 +5564,7 @@ mod tests {
             ps.insert_signed(&touch_only(Object::Enrol { device: x, until: None, name: None })).unwrap();
             let granted = sign_phrase(
                 &phrase,
-                Object::Grant(Grant {
+                Object::Grant(Grant { accounts: None,
                     intro: None,
                     from: Grantee::All,
                     verb: GrantVerb::Use(Verb::Shell),
@@ -5594,7 +5602,7 @@ mod tests {
             Object::Mesh { window: 3600, until: None },
             Object::Enrol { device: srv, until: None, name: None },
             Object::Enrol { device: mac, until: None, name: None },
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(Verb::Shell),
@@ -5655,7 +5663,7 @@ mod tests {
             Object::CredAdd {
                 cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac), label: "mac".into(), held_on: Some(devices[0]) },
             },
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(Verb::Shell),
@@ -5912,7 +5920,7 @@ mod tests {
 
         let shell_grant = sign_phrase(
             &phrase,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Group("laptops".into()),
                 verb: GrantVerb::Use(Verb::Shell),
@@ -5937,7 +5945,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Grant(Grant {
+                Object::Grant(Grant { accounts: None,
                     intro: Some(guest_pair_hash),
                     from: Grantee::Device(guest_dev),
                     verb: GrantVerb::Connect,
@@ -5983,7 +5991,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Grant(Grant {
+                Object::Grant(Grant { accounts: None,
                     intro: None,
                     from: Grantee::Group("ci".into()),
                     verb: GrantVerb::Connect,
@@ -6065,7 +6073,7 @@ mod tests {
         pstore.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: u_dev, until: None, name: None })).unwrap();
         let u_grant = sign_phrase(
             &phrase,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(u_dev),
                 verb: GrantVerb::Use(Verb::Folders),
@@ -6880,7 +6888,7 @@ mod tests {
             .unwrap();
         ps.insert_signed(&sign_phrase(
             &phrase,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(mac_dev),
                 verb: GrantVerb::Use(Verb::Shell),
@@ -7157,7 +7165,7 @@ mod tests {
         // Test with a batch referencing a grant we later insert.
         let real_grant = sign_phrase(
             &phrase,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(a_dev),
                 verb: GrantVerb::Use(Verb::Files),
@@ -7559,7 +7567,7 @@ mod tests {
             },
         ))
         .unwrap();
-        let shell = Grant {
+        let shell = Grant { accounts: None,
             intro: None,
             from: Grantee::Device(laptop),
             verb: GrantVerb::Use(Verb::Shell),
@@ -7628,7 +7636,7 @@ mod tests {
         for d in [srv, laptop] {
             ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
         }
-        let shell = Grant {
+        let shell = Grant { accounts: None,
             intro: None,
             from: Grantee::Device(laptop),
             verb: GrantVerb::Use(Verb::Shell),
@@ -8722,7 +8730,7 @@ mod tests {
         note: Option<&str>,
     ) -> Object {
         Object::Request {
-            grant: Grant {
+            grant: Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(asker),
                 verb: GrantVerb::Use(verb),
@@ -8739,7 +8747,7 @@ mod tests {
     }
 
     fn answer_scope(asker: DeviceKey, target: DeviceKey, verb: Verb, until: u64) -> Grant {
-        Grant {
+        Grant { accounts: None,
             intro: None,
             from: Grantee::Device(asker),
             verb: GrantVerb::Use(verb),
@@ -9230,7 +9238,7 @@ mod tests {
         let end = at + 14 * 3600; // the next local midnight, 14 h away
         let note = "ask:files for:today\nfor movie night";
         let today = sign_ed(&asker_kp, Object::Request {
-            grant: Grant {
+            grant: Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(asker),
                 verb: GrantVerb::Use(Verb::Files),

@@ -101,7 +101,7 @@ fn objects_built_here_match_the_reference_bytes() {
     // The mesh name: an owner object built here matches the reference bytes.
     assert_eq!(sign(Object::MeshName { name: "home".into(), at: now }, 1).encode(), by_name("meshname"));
 
-    let route = Object::Grant(Grant {
+    let route = Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::Device(mac),
         verb: GrantVerb::Route(Prefix::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24).unwrap()),
@@ -146,7 +146,7 @@ fn objects_built_here_match_the_reference_bytes() {
             BatchItem { queued_by: mac, object: Object::Freeze { device: x1 } },
             BatchItem {
                 queued_by: pop,
-                object: Object::Grant(Grant {
+                object: Object::Grant(Grant { accounts: None,
                     intro: None,
                     from: Grantee::Group("laptops".into()),
                     verb: GrantVerb::Use(Verb::Files),
@@ -158,7 +158,7 @@ fn objects_built_here_match_the_reference_bytes() {
     };
     assert_eq!(sign(batch, 1).encode(), by_name("batch"));
 
-    let jellyfin = |until| Grant {
+    let jellyfin = |until| Grant { accounts: None,
         intro: None,
         from: Grantee::Device(ana),
         verb: GrantVerb::Connect,
@@ -174,7 +174,7 @@ fn objects_built_here_match_the_reference_bytes() {
     let scope = Grant { intro: Some(pair.hash()), ..jellyfin(now + 2 * 86_400) };
     let answer = Object::Answer { request: request.hash(), scope: Some(scope) };
     assert_eq!(sign(answer, 11).encode(), by_name("answer-allow"));
-    let under = Object::Grant(Grant {
+    let under = Object::Grant(Grant { accounts: None,
         intro: Some(pair.hash()),
         from: Grantee::Device(ana),
         verb: GrantVerb::Use(Verb::Files),

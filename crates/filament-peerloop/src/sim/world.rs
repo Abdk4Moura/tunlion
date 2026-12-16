@@ -1102,7 +1102,7 @@ impl NodeState {
                     owner(Object::Enrol { device: m.device_pub(), until: None, name: None })?;
                 }
             }
-            owner(Object::Grant(Grant {
+            owner(Object::Grant(Grant { accounts: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(Verb::Files),
                 target: Target::All,

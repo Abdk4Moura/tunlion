@@ -213,7 +213,7 @@ pub fn use_verb(s: &str) -> Option<tunlion_objects::Verb> {
 /// the terminal and the phone. `intro` is a pairing the grantee rests on, for
 /// a grantee that is no member (the terminal attaches it). Pure.
 pub fn grant_object(from: Grantee, verb: GrantVerb, target: Target, until: Option<u64>, intro: Option<tunlion_objects::Hash>) -> Grant {
-    Grant { intro, from, verb, target, until }
+    Grant { accounts: None, intro, from, verb, target, until }
 }
 
 /// Why a grant from `from` on `target` is refused without an intro: a device
@@ -353,7 +353,7 @@ mod tests {
         let me = [7; 32];
         let x1 = item(1, Object::Enrol { device: [1; 32], until: None, name: None });
         let fr = item(2, Object::Freeze { device: [2; 32] });
-        let gr = item(3, Object::Grant(Grant {
+        let gr = item(3, Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Group("laptops".into()),
             verb: GrantVerb::Use(Verb::Shell),

@@ -1565,7 +1565,7 @@ mod tests {
         // revoke: a grant the owner signed, named by the start of its name.
         let sk = phrase.signing_key();
         let pk = sk.public_key();
-        let grant = tunlion_objects::Grant {
+        let grant = tunlion_objects::Grant { accounts: None,
             intro: None,
             from: tunlion_objects::Grantee::Device(laptop),
             verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Files),

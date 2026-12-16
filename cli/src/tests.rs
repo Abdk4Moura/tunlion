@@ -2692,7 +2692,7 @@ fn printed_hints_parse_as_typed() {
         let store = tunlion_objects::Store::new([0u8; 32]);
         let local = filament_peerloop::access_store::LocalState::default();
         for device_layer in [false, true] {
-            let mut g = Grant {
+            let mut g = Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device([0xcd; 32]),
                 verb: GrantVerb::Use(Verb::Shell),

@@ -2349,7 +2349,7 @@ mod tests {
         }
         ps.insert_signed(&sign_phrase(
             &mesh.phrase,
-            Object::Grant(tunlion_objects::Grant {
+            Object::Grant(tunlion_objects::Grant { accounts: None,
                 from: tunlion_objects::Grantee::Device(o),
                 verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell),
                 target: tunlion_objects::Target::Group("ci".into()),

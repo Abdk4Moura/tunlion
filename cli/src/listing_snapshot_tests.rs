@@ -46,7 +46,7 @@ fn fixture(dir: &std::path::Path) {
         };
         for v in verbs {
             let until = (i % 2 == 0).then_some(now + 3600 + i as u64);
-            let g = Grant { from: Grantee::Device(device), verb: GrantVerb::Use(*v), target: Target::Device(me), until, intro };
+            let g = Grant { accounts: None, from: Grantee::Device(device), verb: GrantVerb::Use(*v), target: Target::Device(me), until, intro };
             ps.insert_signed(&by_me(Object::Grant(g))).unwrap();
         }
         ps.append_history(&me, now - 100 + i as u64, device, "shell", "allowed", |m| me_kp.sign(m).as_ref().to_vec())

@@ -2109,7 +2109,7 @@ pub(crate) fn share_port_in_store(
             }
             _ => None,
         };
-        let mut grant = Grant {
+        let mut grant = Grant { accounts: None,
             from: who.clone(),
             verb: GrantVerb::Connect,
             target: target.clone(),
@@ -2235,7 +2235,7 @@ fn migrate_legacy_config_into_store(
                 ps,
                 owner_pk,
                 &sign_owner,
-                Object::Grant(Grant {
+                Object::Grant(Grant { accounts: None,
                     intro: None,
                     from: Grantee::All,
                     verb: GrantVerb::Connect,
@@ -2255,7 +2255,7 @@ fn migrate_legacy_config_into_store(
                     ps,
                     owner_pk,
                     &sign_owner,
-                    Object::Grant(Grant {
+                    Object::Grant(Grant { accounts: None,
                         intro: None,
                         from: Grantee::Device(pk),
                         verb: GrantVerb::Connect,
@@ -2279,7 +2279,7 @@ fn migrate_legacy_config_into_store(
             ps,
             owner_pk,
             &sign_owner,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Route(prefix),
@@ -2503,7 +2503,7 @@ pub(crate) async fn setup_cmd(
             &mut ps,
             &genesis_pk,
             sign_phrase_fn,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(v),

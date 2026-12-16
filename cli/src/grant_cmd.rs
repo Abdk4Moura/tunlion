@@ -628,7 +628,7 @@ mod tests {
     fn row(target: Target, signer: PublicKey) -> GrantRow {
         GrantRow {
             name: [0xab; 32],
-            grant: Grant { intro: None, from: Grantee::All, verb: GrantVerb::Use(Verb::Files), target, until: None },
+            grant: Grant { accounts: None, intro: None, from: Grantee::All, verb: GrantVerb::Use(Verb::Files), target, until: None },
             signer,
             signer_live: true,
             revoked: false,
@@ -697,7 +697,7 @@ mod tests {
             else {
                 panic!("not a grant: {line}")
             };
-            let mut g = Grant {
+            let mut g = Grant { accounts: None,
                 intro: None,
                 from: parse_grantee(&from, ps.store()).unwrap(),
                 verb: parse_grant_verb(&verb).unwrap(),
@@ -712,7 +712,7 @@ mod tests {
         }
 
         // Neither a member nor paired: refused, nothing signed.
-        let mut g = Grant {
+        let mut g = Grant { accounts: None,
             intro: None,
             from: Grantee::Device(stranger),
             verb: GrantVerb::Use(Verb::Shell),
@@ -793,7 +793,7 @@ mod tests {
         else {
             panic!("not a grant: {printed}")
         };
-        let mut g = Grant {
+        let mut g = Grant { accounts: None,
             intro: None,
             from: parse_grantee(&from, ps.store()).unwrap(),
             verb: parse_grant_verb(&verb).unwrap(),
@@ -815,7 +815,7 @@ mod tests {
         // the command parses and resolves as typed, with no prompt. Unnamed
         // (this test's store has no record for it): words that point at the
         // full key the refusal shows first, which resolves as printed.
-        let mut g = Grant {
+        let mut g = Grant { accounts: None,
             intro: None,
             from: Grantee::Device(paired),
             verb: GrantVerb::Use(Verb::Shell),
@@ -843,7 +843,7 @@ mod tests {
         let _cfg = crate::tests::scratch_config_dir("a_shell_grant_on_an_owner_device_warns_o");
         let me = [1; 32];
         let other = [2; 32];
-        let g = |from, verb, target| Grant { intro: None, from, verb, target, until: None };
+        let g = |from, verb, target| Grant { accounts: None, intro: None, from, verb, target, until: None };
         let shell = GrantVerb::Use(Verb::Shell);
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),

@@ -985,7 +985,7 @@ fn object_verb(verb: Verb) -> tunlion_objects::Verb {
 
 /// The grant on `self_key` to `subject` for `verb`, as this device writes it.
 fn here_grant(self_key: DeviceKey, subject: DeviceKey, verb: Verb, until: Option<u64>) -> tunlion_objects::Grant {
-    tunlion_objects::Grant {
+    tunlion_objects::Grant { accounts: None,
         intro: None,
         from: tunlion_objects::Grantee::Device(subject),
         verb: tunlion_objects::GrantVerb::Use(object_verb(verb)),
@@ -1385,7 +1385,7 @@ pub(crate) mod test_store {
 
         /// An owner-signed grant on this device to `subject` for `verb`.
         pub(crate) fn grant(&self, subject: DeviceKey, verb: tunlion_objects::Verb) -> tunlion_objects::Hash {
-            self.owner(Object::Grant(Grant {
+            self.owner(Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(subject),
                 verb: GrantVerb::Use(verb),
@@ -1503,7 +1503,7 @@ mod tests {
             self.store.insert(&raw, &OwnerVerifier::tunlion()).unwrap();
         }
         fn grant(&mut self, verb: GrantVerb) {
-            self.owner(Object::Grant(Grant {
+            self.owner(Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(self.peer),
                 verb,
@@ -1787,7 +1787,7 @@ mod tests {
         let mut m = Mesh::new();
         let end = now() + 3600;
         let (peer, me) = (m.peer, m.me);
-        m.owner(Object::Grant(Grant {
+        m.owner(Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(peer),
             verb: GrantVerb::Use(ObjVerb::Shell),
@@ -1806,7 +1806,7 @@ mod tests {
         let local = LocalState { last_heard: now(), ..LocalState::default() };
         // `me` installs routes `peer` advertises.
         assert!(!route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), "no grant, no route");
-        m.owner(Object::Grant(Grant {
+        m.owner(Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(me),
             verb: GrantVerb::Route(tunlion_objects::Prefix::new("10.0.0.0".parse().unwrap(), 8).unwrap()),
@@ -1859,7 +1859,7 @@ mod tests {
         // grant would look live forever, so the decision fails closed.
         let mut m = Mesh::new();
         let (peer, me) = (m.peer, m.me);
-        m.owner(Object::Grant(Grant {
+        m.owner(Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(peer),
             verb: GrantVerb::Use(ObjVerb::Shell),
@@ -1898,7 +1898,7 @@ mod tests {
         let mut m = Mesh::new();
         let (peer, me) = (m.peer, m.me);
         for (a, l) in [("0.0.0.0", 0), ("::", 0)] {
-            m.owner(Object::Grant(Grant {
+            m.owner(Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(peer),
                 verb: GrantVerb::Route(tunlion_objects::Prefix::new(a.parse().unwrap(), l).unwrap()),
@@ -1993,7 +1993,7 @@ mod may_serve_shells_tests {
     const PEER: [u8; 32] = [0x32; 32];
 
     fn shell_grant() -> Object {
-        Object::Grant(Grant {
+        Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(PEER),
             verb: GrantVerb::Use(Verb::Shell),
@@ -2067,7 +2067,7 @@ mod introduction_tests {
         /// A grant this device signs by hand (an older build, or a bug), made
         /// under `intro` with its own `until`.
         fn grant_under(&self, subject: DeviceKey, verb: ObjVerb, intro: Option<tunlion_objects::Hash>, until: Option<u64>) {
-            let g = Object::Grant(Grant {
+            let g = Object::Grant(Grant { accounts: None,
                 from: Grantee::Device(subject),
                 verb: GrantVerb::Use(verb),
                 target: Target::Device(self.me),

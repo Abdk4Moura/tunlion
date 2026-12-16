@@ -30,7 +30,7 @@ fn genesis() -> (Vec<Object>, BTreeMap<String, Local>) {
     for d in ["mac", "pop", "dvps", "phone"] {
         objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("phrase") });
     }
-    objs.push(Object::Grant(Grant {
+    objs.push(Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::All,
         verb: GrantVerb::Use(Verb::Files),
@@ -168,7 +168,7 @@ fn a_key_joined_device_is_in_its_groups_only_and_reaches_only_what_they_are_gran
     let w = world();
     objs.push(authkey("k2", None, FOREVER, false));
     objs.push(redeem("k2", &("ci1", 1, 1, true, "dvps")));
-    objs.push(Object::Grant(Grant {
+    objs.push(Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::Group("ci".into()),
         verb: GrantVerb::Connect,
@@ -318,7 +318,7 @@ fn a_departure_record_about_one_device_changes_nothing_about_another() {
     base.push(authkey("k1", None, FOREVER, true));
     base.push(redeem("k1", &("ci1", 1, 2, true, "dvps")));
     base.push(redeem("k1", &("x1", 2, 2, true, "dvps")));
-    base.push(Object::Grant(Grant {
+    base.push(Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::Device("mac".into()),
         verb: GrantVerb::Use(Verb::Shell),
@@ -326,7 +326,7 @@ fn a_departure_record_about_one_device_changes_nothing_about_another() {
         until: FOREVER,
         signer: cred("pk1"),
     }));
-    base.push(Object::Grant(Grant {
+    base.push(Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::Group("ci".into()),
         verb: GrantVerb::Use(Verb::Files),

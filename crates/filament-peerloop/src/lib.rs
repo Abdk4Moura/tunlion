@@ -120,6 +120,7 @@ pub mod self_guard;
 pub mod send;
 pub mod session;
 pub mod shell;
+pub mod login_account;
 pub mod shell_gate;
 #[cfg(feature = "sim")]
 pub mod sim;

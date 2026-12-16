@@ -237,7 +237,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     store
         .insert(
             &sign_as(
-                Object::Grant(Grant {
+                Object::Grant(Grant { accounts: None,
                     intro: None,
                     from: Grantee::Group("ci".into()),
                     verb: GrantVerb::Use(ObjVerb::Folders),
@@ -499,7 +499,7 @@ fn parse_grant(a: &[Json]) -> Grant {
     // `intro`, named by its hash. A pair the wire cannot carry (signed by a
     // device other than its target) names a hash no store holds.
     let intro = (a.len() == 7).then(|| build_model_signed(&a[5]).map_or([0xEE; 32], |p| p.hash()));
-    Grant {
+    Grant { accounts: None,
         intro,
         from: parse_grantee(&a[1]),
         verb,

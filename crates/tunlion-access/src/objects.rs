@@ -75,6 +75,15 @@ pub enum Target {
     ServiceGroup(Id),
 }
 
+/// The local accounts a shell grant covers (the owner's say on which account a
+/// grantee may log in as). Mirrors the signed object's.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Accounts {
+    Named(Vec<String>),
+    /// Any lent account but root.
+    Any,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Grant {
     pub from: Grantee,
@@ -85,6 +94,8 @@ pub struct Grant {
     /// ends with it, and a later introduction of the same subject never
     /// revives it. An outsider's grant that names none rests on nothing.
     pub intro: Option<Pair>,
+    /// A shell grant's accounts; `None` = the device's default account only.
+    pub accounts: Option<Accounts>,
     pub signer: Signer,
 }
 

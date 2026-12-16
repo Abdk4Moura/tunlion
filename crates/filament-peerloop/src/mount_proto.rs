@@ -4311,7 +4311,7 @@ pub(crate) mod tests {
     ) -> (bool, Option<String>) {
         let mesh = crate::access_gate::test_store::TestMesh::new(ME, &[PEER]);
         let now = crate::access_store::now_utc_secs();
-        let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant {
+        let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant { accounts: None,
             intro: None,
             from: tunlion_objects::Grantee::Device(PEER),
             verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Folders),

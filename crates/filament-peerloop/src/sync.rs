@@ -1409,7 +1409,7 @@ pub mod serving {
             withdraw: impl FnOnce(&crate::access_gate::test_store::TestMesh, tunlion_objects::Hash, &crate::mount_proto::tests::EngineHost),
         ) -> (Result<(), String>, bool, Vec<Value>) {
             let mesh = crate::access_gate::test_store::TestMesh::new(ME, &[PEER]);
-            let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant {
+            let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant { accounts: None,
                 intro: None,
                 from: tunlion_objects::Grantee::Device(PEER),
                 verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Files),

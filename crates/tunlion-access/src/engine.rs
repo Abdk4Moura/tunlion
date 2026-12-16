@@ -89,6 +89,14 @@ enum Inside {
     Linked,
 }
 
+/// What the owner's grants say about the accounts a device may use for a
+/// shell (see [`Engine::shell_cover`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellCover {
+    pub accounts: Vec<Option<Accounts>>,
+    pub owner_device: bool,
+}
+
 /// One evaluation of the held objects at one time. Cheap to build for the
 /// object counts a device holds; build a new one when anything changes.
 pub struct Engine<'a> {
@@ -1183,6 +1191,23 @@ impl<'a> Engine<'a> {
             }
             _ => None,
         })
+    }
+
+    /// What the owner's say is on the account `s` may log in as on `t`: the
+    /// accounts of every live shell grant that covers `s` (`None` = the
+    /// default account only), and whether `s` is one of the owner's own devices
+    /// (the only kind a wildcard counts for). Empty when no grant carries the
+    /// shell (an owner allowance, say): the default account only.
+    pub fn shell_cover(&self, t: &str, s: &str) -> ShellCover {
+        let ask = Ask::Use(Verb::Shell);
+        ShellCover {
+            accounts: self
+                .matching(t, s, &ask)
+                .filter(|g| !self.is_revoked(g) && self.grant_end(g, t, s) > self.now)
+                .map(|g| g.accounts.clone())
+                .collect(),
+            owner_device: self.owner_enrolled(s),
+        }
     }
 
     /// Whether a counting revoke names `g`.
