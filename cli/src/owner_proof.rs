@@ -822,11 +822,9 @@ pub(crate) fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
 }
 
 pub(crate) fn parse_use_verb(s: &str) -> Result<Verb> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "files" => Ok(Verb::Files),
-        "folders" => Ok(Verb::Folders),
-        "shell" => Ok(Verb::Shell),
-        other => bail_usage!("unknown verb '{other}': expected files, folders, or shell"),
+    match filament_peerloop::owner_plan::use_verb(s) {
+        Some(v) => Ok(v),
+        None => bail_usage!("unknown verb '{}': expected files, folders, or shell", s.trim().to_ascii_lowercase()),
     }
 }
 

@@ -684,6 +684,29 @@ pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<S
             detail: String::new(),
             subtitle: String::new(),
         }),
+        Object::Freeze { device } => Some(OwnerPrompt {
+            title: format!("Freeze {}: its sessions close everywhere", label(device)?),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
+        Object::Revoke { grant } => Some(OwnerPrompt {
+            title: format!("Revoke grant {}", &filament_peerloop::access_store::hash_id(grant)[..12]),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
+        Object::Never { device, verb } => Some(OwnerPrompt {
+            title: format!(
+                "Never let anyone use {} on {}",
+                match verb {
+                    tunlion_objects::Verb::Files => "files",
+                    tunlion_objects::Verb::Folders => "folders",
+                    tunlion_objects::Verb::Shell => "a shell",
+                },
+                label(device)?
+            ),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
         Object::Unfreeze { .. } => Some(OwnerPrompt {
             title: "Unfreeze a device".into(),
             detail: String::new(),
@@ -1437,7 +1460,7 @@ mod tests {
         enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
         let laptop: DeviceKey = [2; 32];
         enrol_device(dir.path(), &laptop, &chip).unwrap();
-        let req = OwnerActionRequest { kind: OwnerActionKind::Rename, device_key: hex::encode(laptop), new_name: Some("Work Laptop".into()) };
+        let req = OwnerActionRequest { kind: OwnerActionKind::Rename, device_key: hex::encode(laptop), new_name: Some("Work Laptop".into()), grant: None, verb: None };
         let screen = begin(dir.path(), 0, &req).unwrap();
         assert!(screen.title.ends_with("to work-laptop"), "{}", screen.title);
         answer(dir.path(), 0, &req, &[], true, &chip).unwrap();
@@ -1463,7 +1486,7 @@ mod tests {
         enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
         let laptop: DeviceKey = [2; 32];
         enrol_device(dir.path(), &laptop, &chip).unwrap();
-        let req = OwnerActionRequest { kind: OwnerActionKind::Remove, device_key: hex::encode(laptop), new_name: None };
+        let req = OwnerActionRequest { kind: OwnerActionKind::Remove, device_key: hex::encode(laptop), new_name: None, grant: None, verb: None };
 
         let screen = begin(dir.path(), 0, &req).unwrap();
         assert!(screen.title.starts_with("Remove a device") || screen.title.starts_with("Remove "), "{}", screen.title);
@@ -1485,6 +1508,79 @@ mod tests {
             filament_peerloop::access_store::standing_of(ps.store(), Some(&me), ps.local_state(), &laptop, filament_id::now_secs()),
             filament_peerloop::access_store::Standing::Removed
         );
+    }
+
+    /// Freeze, never and revoke through the same two calls as remove: one
+    /// touch each, the sentence from the object, a "no" signs nothing, and the
+    /// store ends in the state the verb names.
+    #[test]
+    fn freeze_never_and_revoke_are_a_screen_then_one_answer() {
+        use crate::owner_action::{answer, begin, OwnerActionKind, OwnerActionRequest};
+        use filament_peerloop::access_store::{grant_rows, standing_of, Standing};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let laptop: DeviceKey = [2; 32];
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let ask = |kind, grant: Option<String>, verb: Option<&str>| OwnerActionRequest {
+            kind,
+            device_key: hex::encode(laptop),
+            new_name: None,
+            grant,
+            verb: verb.map(str::to_string),
+        };
+
+        // never: refused for an unknown verb before any screen; one touch signs it.
+        assert!(begin(dir.path(), 0, &ask(OwnerActionKind::Never, None, Some("telnet"))).is_err());
+        let never = ask(OwnerActionKind::Never, None, Some("shell"));
+        let screen = begin(dir.path(), 0, &never).unwrap();
+        assert!(screen.title.starts_with("Never shell on "), "{}", screen.title);
+        let touches = chip.prompts.lock().unwrap().len();
+        assert!(answer(dir.path(), 0, &never, &[], false, &chip).is_err(), "a no signs nothing");
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches);
+        answer(dir.path(), 0, &never, &[], true, &chip).unwrap();
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches + 1, "one touch");
+        assert!(chip.prompts.lock().unwrap().last().unwrap().title.starts_with("Never let anyone use a shell on"));
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert!(ps.store().iter().any(|(_, s)| matches!(&s.object, Object::Never { device, .. } if *device == laptop)));
+
+        // revoke: a grant the owner signed, named by the start of its name.
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let grant = tunlion_objects::Grant {
+            intro: None,
+            from: tunlion_objects::Grantee::Device(laptop),
+            verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Files),
+            target: tunlion_objects::Target::Device(me),
+            until: None,
+        };
+        let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
+        ps.insert_signed(&Signed::sign(Object::Grant(grant), pk, |m| sk.sign(m).to_vec())).unwrap();
+        let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs());
+        let name = filament_peerloop::access_store::hash_id(&rows[0].name);
+        let revoke = ask(OwnerActionKind::Revoke, Some(name[..12].to_string()), None);
+        assert!(begin(dir.path(), 0, &ask(OwnerActionKind::Revoke, Some("abc".into()), None)).is_err(), "too short a name");
+        assert!(begin(dir.path(), 0, &ask(OwnerActionKind::Revoke, Some("ffffff".into()), None)).is_err(), "no such grant");
+        let screen = begin(dir.path(), 0, &revoke).unwrap();
+        assert_eq!(screen.lines.len(), 1, "the grant's own sentence");
+        answer(dir.path(), 0, &revoke, &[], true, &chip).unwrap();
+        assert!(chip.prompts.lock().unwrap().last().unwrap().title.starts_with("Revoke grant "));
+        assert!(
+            matches!(begin(dir.path(), 0, &revoke), Err(CoreError::Refused(m)) if m.contains("already revoked")),
+            "a second revoke is refused"
+        );
+
+        // freeze: the device ends Frozen, not Removed; one touch.
+        let freeze = ask(OwnerActionKind::Freeze, None, None);
+        let screen = begin(dir.path(), 0, &freeze).unwrap();
+        assert!(screen.title.starts_with("Freeze "), "{}", screen.title);
+        assert!(screen.items.is_empty(), "no join key was created on it");
+        let touches = chip.prompts.lock().unwrap().len();
+        answer(dir.path(), 0, &freeze, &[], true, &chip).unwrap();
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches + 1, "one touch");
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert_eq!(standing_of(ps.store(), Some(&me), ps.local_state(), &laptop, filament_id::now_secs()), Standing::Frozen);
     }
 
     #[test]

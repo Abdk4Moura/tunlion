@@ -16,9 +16,12 @@
 use std::path::Path;
 
 use filament_peerloop::access_store::{device_id, hash_id, now_utc_secs, PersistentAccessStore};
-use filament_peerloop::owner_plan::{removal_items, removal_objects, PlanItem};
+use filament_peerloop::authkey_access::list_auth_keys;
+use filament_peerloop::owner_plan::{
+    find_grant, freeze_objects, keys_created_on, removal_items, removal_objects, revoke_refusal, use_verb,
+};
 use filament_peerloop::owner_words::{offset_minutes, sentence, Names};
-use tunlion_objects::{BatchItem, DeviceKey, Kind, Object};
+use tunlion_objects::{BatchItem, DeviceKey, Object};
 
 use crate::owner_key::{self, OwnerSigner};
 use crate::CoreError;
@@ -28,18 +31,32 @@ pub enum OwnerActionKind {
     Remove,
     Unfreeze,
     Rename,
+    /// Freeze a device now; the screen offers to revoke the join keys created
+    /// on it in the same confirmation.
+    Freeze,
+    /// Revoke one grant, named by `grant`.
+    Revoke,
+    /// Switch a verb off on a device for everyone, named by `verb`.
+    Never,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct OwnerActionRequest {
     pub kind: OwnerActionKind,
-    /// The device the action is about: its 64-hex key.
+    /// The device the action is about: its 64-hex key. Unused by a revoke.
     pub device_key: String,
     /// The new name, for a rename.
     pub new_name: Option<String>,
+    /// The grant to revoke: the start of its name as `grants` lists it (at
+    /// least 6 hex characters), for a revoke.
+    pub grant: Option<String>,
+    /// `files`, `folders` or `shell`, for a never.
+    pub verb: Option<String>,
 }
 
-/// One choice on the screen: keep this item the removed device added.
+/// One choice on the screen. Ticked means: for a removal, keep the item the
+/// removed device added (re-signed); for a freeze, revoke the join keys it
+/// created too.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct OwnerActionItem {
     /// What the answer names it by.
@@ -71,11 +88,12 @@ pub struct OwnerActionDone {
 
 struct Plan {
     me: DeviceKey,
-    device: DeviceKey,
-    name: String,
     objects_for: Box<dyn Fn(&[bool]) -> Vec<Object>>,
-    items: Vec<PlanItem>,
+    /// Each item's id and whether it can be ticked, in screen order.
+    items: Vec<(String, bool)>,
     screen: OwnerActionScreen,
+    /// What the done screen says, given how many of the items were ticked.
+    done: Box<dyn Fn(usize) -> String>,
 }
 
 fn parse_key(hex_key: &str) -> Result<DeviceKey, CoreError> {
@@ -86,18 +104,44 @@ fn parse_key(hex_key: &str) -> Result<DeviceKey, CoreError> {
 }
 
 fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result<Plan, CoreError> {
-    let device = parse_key(&req.device_key)?;
     let me = owner_key::self_device_key(dir).ok_or_else(|| CoreError::Identity("this phone has no device key yet".into()))?;
+    let ps = owner_key::open_rooted_store(dir)?
+        .ok_or_else(|| CoreError::Refused("this phone is not one of your devices yet".into()))?;
+    let tz = offset_minutes(utc_offset_minutes);
+    let now = now_utc_secs();
+    if req.kind == OwnerActionKind::Revoke {
+        let rows = filament_peerloop::access_store::grant_rows(ps.store(), Some(&me), ps.local_state(), now);
+        let row = find_grant(&rows, req.grant.as_deref().unwrap_or_default()).map_err(CoreError::Usage)?;
+        if let Some(why) = revoke_refusal(row) {
+            return Err(CoreError::Refused(why));
+        }
+        let object = Object::Revoke { grant: row.name };
+        let grant_object = Object::Grant(row.grant.clone());
+        let names = Names::for_objects([&grant_object], |dk| owner_key::record_name(dir, dk));
+        let text = sentence(&grant_object, &names, now, &tz);
+        let screen = OwnerActionScreen {
+            title: format!("Revoke grant {}", &hash_id(&row.name)[..12]),
+            lines: vec![text],
+            items: Vec::new(),
+            question: "Revoke it?".into(),
+            default_yes: false,
+        };
+        return Ok(Plan {
+            me,
+            objects_for: Box::new(move |_| vec![object.clone()]),
+            items: Vec::new(),
+            screen,
+            done: Box::new(|_| "the grant is revoked".into()),
+        });
+    }
+    let device = parse_key(&req.device_key)?;
     if device == me {
         return Err(CoreError::Usage("this phone cannot do that to itself".into()));
     }
-    let ps = owner_key::open_rooted_store(dir)?
-        .ok_or_else(|| CoreError::Refused("this phone is not one of your devices yet".into()))?;
     let name = owner_key::record_name(dir, &device).unwrap_or_else(|| "a device".into());
     let shown = format!("{name} ({})", &device_id(&device)[..8]);
-    let tz = offset_minutes(utc_offset_minutes);
-    let now = now_utc_secs();
     match req.kind {
+        OwnerActionKind::Revoke => unreachable!("a revoke is planned above"),
         OwnerActionKind::Remove => {
             let items = removal_items(&ps, &me, &device, &[], true);
             let names = Names::for_objects(items.iter().map(|p| &p.item.object), |dk| owner_key::record_name(dir, dk));
@@ -126,14 +170,15 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
                 question: format!("Remove {name} now?"),
                 default_yes: false,
             };
-            let for_items = items.clone();
+            let ids: Vec<(String, bool)> = items.iter().map(|p| (hash_id(&p.item.name), p.keepable)).collect();
             Ok(Plan {
                 me,
-                device,
-                name,
-                objects_for: Box::new(move |keeps| removal_objects(device, &for_items, keeps)),
-                items,
+                objects_for: Box::new(move |keeps| removal_objects(device, &items, keeps)),
+                items: ids,
                 screen,
+                done: Box::new(move |kept| {
+                    format!("{name} is removed; {kept} item{} it added re-signed", if kept == 1 { "" } else { "s" })
+                }),
             })
         }
         OwnerActionKind::Unfreeze => {
@@ -154,7 +199,13 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
                 question: "Unfreeze it?".into(),
                 default_yes: false,
             };
-            Ok(Plan { me, device, name, objects_for: Box::new(move |_| frozen.clone()), items: Vec::new(), screen })
+            Ok(Plan {
+                me,
+                objects_for: Box::new(move |_| frozen.clone()),
+                items: Vec::new(),
+                screen,
+                done: Box::new(move |_| format!("{name} is no longer frozen")),
+            })
         }
         OwnerActionKind::Rename => {
             let want = req.new_name.clone().unwrap_or_default();
@@ -172,7 +223,84 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
                 question: "Rename it?".into(),
                 default_yes: false,
             };
-            Ok(Plan { me, device, name, objects_for: Box::new(move |_| vec![object.clone()]), items: Vec::new(), screen })
+            Ok(Plan {
+                me,
+                objects_for: Box::new(move |_| vec![object.clone()]),
+                items: Vec::new(),
+                screen,
+                done: Box::new(move |_| format!("{name} is renamed")),
+            })
+        }
+        OwnerActionKind::Freeze => {
+            let all = list_auth_keys(ps.store(), Some(&me), ps.local_state(), now);
+            let keys: Vec<_> = keys_created_on(&all, &device).into_iter().cloned().collect();
+            let items = if keys.is_empty() {
+                Vec::new()
+            } else {
+                vec![OwnerActionItem {
+                    id: "revoke-join-keys".into(),
+                    text: format!(
+                        "Revoke the {} join key{} it created: {}",
+                        keys.len(),
+                        if keys.len() == 1 { "" } else { "s" },
+                        keys.iter().map(|k| k.key_id.chars().take(12).collect::<String>()).collect::<Vec<_>>().join(", ")
+                    ),
+                    keepable: true,
+                    keep: true,
+                    why_not: None,
+                }]
+            };
+            let ids: Vec<(String, bool)> = items.iter().map(|i| (i.id.clone(), i.keepable)).collect();
+            let screen = OwnerActionScreen {
+                title: format!("Freeze {shown}"),
+                lines: vec![
+                    "Its sessions close everywhere now, and everything it added stops counting until you decide (keep or remove each one when you remove it).".into(),
+                    "This is final: to use this device again later, you add it back as a new device.".into(),
+                ],
+                items,
+                question: format!("Freeze {name} now?"),
+                default_yes: false,
+            };
+            let for_keys = keys.clone();
+            Ok(Plan {
+                me,
+                objects_for: Box::new(move |ticked| {
+                    let refs: Vec<&_> = for_keys.iter().collect();
+                    freeze_objects(device, &refs, ticked.first().copied().unwrap_or(true), now).0
+                }),
+                items: ids,
+                screen,
+                done: Box::new(move |revoked| {
+                    if revoked == 0 {
+                        format!("{name} is frozen")
+                    } else {
+                        format!("{name} is frozen; its join keys are revoked")
+                    }
+                }),
+            })
+        }
+        OwnerActionKind::Never => {
+            let word = req.verb.clone().unwrap_or_default();
+            let verb = use_verb(&word).ok_or_else(|| CoreError::Usage(format!("unknown verb '{word}': expected files, folders or shell")))?;
+            let object = Object::Never { device, verb };
+            let names = Names::for_objects([&object], |dk| owner_key::record_name(dir, dk));
+            let screen = OwnerActionScreen {
+                title: format!("Never {} on {shown}", word.trim().to_ascii_lowercase()),
+                lines: vec![
+                    sentence(&object, &names, now, &tz),
+                    "It wins over every rule. Only that device can switch it off again.".into(),
+                ],
+                items: Vec::new(),
+                question: "Switch it on?".into(),
+                default_yes: false,
+            };
+            Ok(Plan {
+                me,
+                objects_for: Box::new(move |_| vec![object.clone()]),
+                items: Vec::new(),
+                screen,
+                done: Box::new(move |_| format!("never {} on {name}", word.trim().to_ascii_lowercase())),
+            })
         }
     }
 }
@@ -182,7 +310,7 @@ pub(crate) fn begin(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionReques
     Ok(plan(dir, utc_offset_minutes, req)?.screen)
 }
 
-/// The person's answer: `keep` names the items kept (by `OwnerActionItem::id`),
+/// The person's answer: `keep` names the items ticked (by `OwnerActionItem::id`),
 /// `consent` is the one yes. Signs with the chip key through `signer` (its
 /// biometric prompt names the action) and records it. A "no" signs nothing.
 pub(crate) fn answer(
@@ -198,13 +326,13 @@ pub(crate) fn answer(
     }
     let p = plan(dir, utc_offset_minutes, req)?;
     for k in keep {
-        match p.items.iter().find(|i| hash_id(&i.item.name) == *k) {
-            Some(i) if i.keepable => {}
+        match p.items.iter().find(|(id, _)| id == k) {
+            Some((_, true)) => {}
             Some(_) => return Err(CoreError::Usage(format!("{k} cannot be kept: it goes with the device"))),
             None => return Err(CoreError::Refused("the screen is out of date: an item it named is gone".into())),
         }
     }
-    let keeps: Vec<bool> = p.items.iter().map(|i| keep.contains(&hash_id(&i.item.name))).collect();
+    let keeps: Vec<bool> = p.items.iter().map(|(id, _)| keep.contains(id)).collect();
     let objects = (p.objects_for)(&keeps);
     let object = match objects.as_slice() {
         [one] => one.clone(),
@@ -220,14 +348,11 @@ pub(crate) fn answer(
         .ok_or_else(|| CoreError::Refused("this phone is not one of your devices yet".into()))?;
     ps.reload_incremental().map_err(|e| CoreError::Engine(e.to_string()))?;
     ps.insert_signed(&signed).map_err(|e| CoreError::Refused(format!("it was not recorded: {e}")))?;
-    let lines = match req.kind {
-        OwnerActionKind::Remove => {
-            let kept = objects.len() - 1;
-            vec![format!("{} is removed; {kept} item{} it added re-signed", p.name, if kept == 1 { "" } else { "s" })]
-        }
-        OwnerActionKind::Unfreeze => vec![format!("{} is no longer frozen", p.name)],
-        OwnerActionKind::Rename => vec![format!("{} is renamed", p.name)],
+    // A removal says how many items it re-signed: every object after the
+    // removal itself. Other actions say whether their one item was ticked.
+    let ticked = match req.kind {
+        OwnerActionKind::Remove => objects.len() - 1,
+        _ => keeps.iter().filter(|k| **k).count(),
     };
-    let _ = (p.device, Kind::Batch);
-    Ok(OwnerActionDone { lines, object_hash: hash_id(&signed.hash()) })
+    Ok(OwnerActionDone { lines: vec![(p.done)(ticked)], object_hash: hash_id(&signed.hash()) })
 }

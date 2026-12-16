@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use tunlion_objects::{DeviceKey, Kind, Object, Store};
 
 use crate::access_store::{
-    added_by_device, device_id, effective_now, hash_id, now_utc_secs, AddedItem, PersistentAccessStore,
+    added_by_device, device_id, effective_now, hash_id, now_utc_secs, AddedItem, GrantRow, PersistentAccessStore,
 };
+use crate::authkey_access::{parse_key_id, AuthKeySummary};
 
 /// Whether keeping an item is offered as the default: only a freeze or a
 /// removal (design section 4), and never one of the confirming device or of
@@ -195,6 +196,61 @@ pub fn removal_objects(device: DeviceKey, items: &[PlanItem], keeps: &[bool]) ->
         }
     }
     objects
+}
+
+/// The one verb a `never` names: `files`, `folders` or `shell`. Pure.
+pub fn use_verb(s: &str) -> Option<tunlion_objects::Verb> {
+    use tunlion_objects::Verb;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "files" => Some(Verb::Files),
+        "folders" => Some(Verb::Folders),
+        "shell" => Some(Verb::Shell),
+        _ => None,
+    }
+}
+
+/// The open join keys whose record a credential held on `dev` signed. Pure.
+pub fn keys_created_on<'a>(keys: &'a [AuthKeySummary], dev: &DeviceKey) -> Vec<&'a AuthKeySummary> {
+    let id = device_id(dev);
+    keys.iter().filter(|k| k.created_on.as_deref() == Some(id.as_str()) && !k.revoked && !k.expired).collect()
+}
+
+/// What the one confirmation of a freeze signs: the freeze, then (when the
+/// person keeps the default) a revoke of each join key created on the device.
+/// Returns the objects and the key ids they revoke. Pure.
+pub fn freeze_objects(device: DeviceKey, keys: &[&AuthKeySummary], revoke: bool, at: u64) -> (Vec<Object>, Vec<String>) {
+    let mut objects = vec![Object::Freeze { device }];
+    let mut revoked = Vec::new();
+    if revoke {
+        for k in keys {
+            if let Some(kid) = parse_key_id(&k.key_id) {
+                objects.push(Object::KeyRevoke { key_id: kid, at });
+                revoked.push(k.key_id.clone());
+            }
+        }
+    }
+    (objects, revoked)
+}
+
+/// The grant a person named by the start of its name (at least 6 hex
+/// characters, as `grants` lists it). Pure.
+pub fn find_grant<'a>(rows: &'a [GrantRow], input: &str) -> Result<&'a GrantRow, String> {
+    let t = input.trim().to_ascii_lowercase();
+    if t.len() < 6 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("name the grant by its name from `tunlion grants` (at least 6 hex characters)".into());
+    }
+    let hits: Vec<&GrantRow> = rows.iter().filter(|r| hash_id(&r.name).starts_with(&t)).collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        [] => Err(format!("no grant {t} here (see `tunlion grants`)")),
+        _ => Err(format!("{t} matches {} grants; give more of the name", hits.len())),
+    }
+}
+
+/// Why a revoke must not be signed. A grant a counting revoke already names is
+/// done: a second would change nothing and leave a redundant record. Pure.
+pub fn revoke_refusal(r: &GrantRow) -> Option<String> {
+    r.revoked.then(|| format!("grant {} is already revoked; nothing was signed", &hash_id(&r.name)[..12]))
 }
 
 #[cfg(test)]

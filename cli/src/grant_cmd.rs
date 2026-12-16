@@ -455,29 +455,10 @@ pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
 
 /// Find a grant by its name or a unique prefix (at least 6 characters). Pure.
 pub(crate) fn find_grant<'a>(rows: &'a [GrantRow], input: &str) -> Result<&'a GrantRow> {
-    let t = input.trim().to_ascii_lowercase();
-    if t.len() < 6 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
-        bail_usage!("name the grant by its name from `tunlion grants` (at least 6 hex characters)");
-    }
-    let hits: Vec<&GrantRow> = rows.iter().filter(|r| hash_id(&r.name).starts_with(&t)).collect();
-    match hits.as_slice() {
-        [one] => Ok(one),
-        [] => bail_usage!("no grant {t} here (see `tunlion grants`)"),
-        _ => bail_usage!("{t} matches {} grants; give more of the name", hits.len()),
-    }
+    filament_peerloop::owner_plan::find_grant(rows, input).map_err(|m| err(ExitKind::Usage, m))
 }
 
-/// Why this revoke must not be signed, in prose. A grant that a counting
-/// revoke already names is done: a second revoke would change nothing and
-/// leave a redundant record. Pure.
-pub(crate) fn revoke_refusal(r: &GrantRow) -> Option<String> {
-    r.revoked.then(|| {
-        format!(
-            "grant {} is already revoked; nothing was signed",
-            owner_sign::short(&r.name)
-        )
-    })
-}
+pub(crate) use filament_peerloop::owner_plan::revoke_refusal;
 
 /// Whether this device may sign the revoke itself: the grant is on this
 /// device (or one of its services), or this device signed it. Pure.

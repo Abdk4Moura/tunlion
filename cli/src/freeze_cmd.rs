@@ -17,7 +17,7 @@ use filament_peerloop::access_store::{
     AddedItem, PersistentAccessStore, added_by_device, device_id, effective_now, freezes_of, hash_id, now_utc_secs,
 };
 use filament_peerloop::owner_plan::{needs_rank2, removal_items, removal_objects};
-use filament_peerloop::authkey_access::{AuthKeySummary, list_auth_keys, parse_key_id};
+use filament_peerloop::authkey_access::{AuthKeySummary, list_auth_keys};
 use serde_json::json;
 use tunlion_objects::{DeviceKey, Kind, Object, Store};
 use tunlion_owner_proof::OwnerVerifier;
@@ -40,11 +40,7 @@ fn cut_state(ps: &PersistentAccessStore, me: &DeviceKey, dev: &DeviceKey) -> (bo
     (e.is_frozen(&id), e.is_cut_final(&id), !e.device_ok(&id))
 }
 
-/// The open join keys whose record a credential held on `dev` signed. Pure.
-pub(crate) fn keys_created_on<'a>(keys: &'a [AuthKeySummary], dev: &DeviceKey) -> Vec<&'a AuthKeySummary> {
-    let id = device_id(dev);
-    keys.iter().filter(|k| k.created_on.as_deref() == Some(id.as_str()) && !k.revoked && !k.expired).collect()
-}
+pub(crate) use filament_peerloop::owner_plan::keys_created_on;
 
 fn other_device(dev: &DeviceKey, me: &DeviceKey, verb: &str) -> Result<()> {
     if dev == me {
@@ -98,16 +94,7 @@ pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bo
     }
     let answers = c.ask(&Screen { entries, question: format!("  Freeze {name} now?"), default_yes: false })?;
     let revoke_keys = if keys.is_empty() { true } else { answers[0] };
-    let mut objects = vec![Object::Freeze { device: dev }];
-    let mut revoked = Vec::new();
-    if revoke_keys {
-        for k in &keys {
-            if let Some(kid) = parse_key_id(&k.key_id) {
-                objects.push(Object::KeyRevoke { key_id: kid, at: now });
-                revoked.push(k.key_id.clone());
-            }
-        }
-    }
+    let (objects, revoked) = filament_peerloop::owner_plan::freeze_objects(dev, &keys, revoke_keys, now);
     match c.finish(&mut ps, &objects, me, &auth, json_out, true).await? {
         Outcome::Challenged => Ok(()),
         Outcome::Queued { added, count, review } => {
@@ -416,5 +403,38 @@ mod tests {
         let keys = vec![k("a", Some(&id), false), k("b", Some(&id), true), k("c", None, false), k("d", Some("ff"), false)];
         let got: Vec<&str> = keys_created_on(&keys, &mac).iter().map(|k| k.key_id.as_str()).collect();
         assert_eq!(got, vec!["a"]);
+    }
+
+    /// One confirmation signs the freeze, and the revokes of the join keys only
+    /// when the person leaves them ticked; the terminal and the phone both
+    /// ask `owner_plan::freeze_objects`.
+    #[test]
+    fn a_freeze_revokes_its_join_keys_only_when_asked() {
+        let key = AuthKeySummary {
+            key_id: "ab".repeat(8),
+            groups: vec![],
+            uses: None,
+            used: 0,
+            devices: vec![],
+            expires: u64::MAX,
+            ephemeral: false,
+            owned: None,
+            revoked: false,
+            revoked_at: None,
+            expired: false,
+            signer_live: true,
+            created_by: "c".into(),
+            created_on: None,
+            public: [0; 32],
+            used_up_at: None,
+        };
+        let dev = [3u8; 32];
+        let (kept, none) = filament_peerloop::owner_plan::freeze_objects(dev, &[&key], false, 10);
+        assert_eq!(kept, vec![Object::Freeze { device: dev }]);
+        assert!(none.is_empty());
+        let (all, ids) = filament_peerloop::owner_plan::freeze_objects(dev, &[&key], true, 10);
+        assert_eq!(all.len(), 2);
+        assert!(matches!(all[1], Object::KeyRevoke { at: 10, .. }));
+        assert_eq!(ids, vec![key.key_id.clone()]);
     }
 }
