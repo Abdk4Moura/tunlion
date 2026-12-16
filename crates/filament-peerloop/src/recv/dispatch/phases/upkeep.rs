@@ -378,7 +378,7 @@ impl RecvLoop<'_> {
     /// effective one) outlive the entries, so retiring a link sooner never
     /// makes a device that was there look silent. Once per second at most.
     pub(in crate::recv::dispatch) fn note_link_attempts(&mut self) {
-        let now = crate::access_store::now_utc_secs();
+        let now = self.host.now_secs();
         let RecvLoop {
             ref conn,
             reads: StoreReads {
@@ -456,12 +456,13 @@ impl RecvLoop<'_> {
         }
         *last_gossip = Instant::now();
         let config_dir = host.config_dir();
+        let host_now = host.now_secs();
         if config_dir.as_os_str().is_empty()
             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
         {
             return;
         }
-        let now_sec = crate::access_store::now_utc_secs();
+        let now_sec = host.now_secs();
         // Claims made by another device about this one are refused by the
         // runtime guard; say each refusal once, at info.
         for line in crate::self_guard::drain_refusals() {
@@ -524,7 +525,7 @@ impl RecvLoop<'_> {
         let cache = access_cache.clone();
         store_lane.write("access tick", move || {
             match cache.with_store(&config_dir, |ps| {
-                let raw_now = crate::access_store::now_utc_secs();
+                let raw_now = host_now;
                 // One clock: stamps are judged, and records signed, on this
                 // device's effective clock.
                 let now = crate::access_store::effective_now(raw_now, ps.store(), self_key.as_ref(), ps.local_state());
