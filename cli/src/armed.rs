@@ -44,7 +44,7 @@ pub struct ArmMeta {
     pub created: u64,
 }
 
-fn reuse_to_json(reuse: &filament_cap::ephemeral::Reuse) -> Value {
+pub(crate) fn reuse_to_json(reuse: &filament_cap::ephemeral::Reuse) -> Value {
     use filament_cap::ephemeral::Reuse;
     match reuse {
         Reuse::Once => json!("once"),

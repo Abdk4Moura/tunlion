@@ -369,7 +369,7 @@ pub fn key_groups(devs: &[Device]) -> Vec<KeyGroup> {
     out
 }
 
-fn side_row(d: &Device, now: u64) -> SideRow {
+pub fn side_row(d: &Device, now: u64) -> SideRow {
     let status = status_line(d, now);
     let line = row_line(d);
     SideRow {

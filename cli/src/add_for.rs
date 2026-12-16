@@ -434,7 +434,7 @@ pub(crate) async fn add_for_cmd(
         });
         // Absent --reuse keeps the envelope byte-identical to earlier releases.
         if !matches!(mint_reuse, crate::ephemeral::Reuse::Once) {
-            envelope["reuse"] = reuse_json(&mint_reuse);
+            envelope["reuse"] = crate::armed::reuse_to_json(&mint_reuse);
         }
         crate::outln!(
             "{}",
@@ -875,15 +875,6 @@ pub(crate) fn reuse_phrase(reuse: &crate::ephemeral::Reuse) -> String {
         Reuse::N(1) => "1 machine".to_string(),
         Reuse::N(n) => format!("up to {n} machines"),
         Reuse::Reusable => "any number of machines".to_string(),
-    }
-}
-
-fn reuse_json(reuse: &crate::ephemeral::Reuse) -> serde_json::Value {
-    use crate::ephemeral::Reuse;
-    match reuse {
-        Reuse::Once => json!("once"),
-        Reuse::N(n) => json!(n),
-        Reuse::Reusable => json!("forever"),
     }
 }
 
