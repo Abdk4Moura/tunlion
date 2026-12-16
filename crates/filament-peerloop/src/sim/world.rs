@@ -733,7 +733,6 @@ impl RecvIdentity for SimIdentity {
 struct SimDaemon {
     pid: u32,
     inner: NoDaemon,
-    /// The daemon's liveness probes, for a warm send's preflight ping.
 }
 
 #[async_trait]

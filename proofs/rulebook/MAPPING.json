@@ -71,7 +71,7 @@
       ],
       "code": [
         "cli/src/l2/proxy.rs::access_member_for",
-        "crates/filament-peerloop/src/conn.rs::link_reaches"
+        "crates/filament-peerloop/src/conn.rs::link_reaches_in"
       ],
       "guard": "crates/filament-peerloop/src/conn/warm_identity_tests.rs::a_pong_on_the_link_that_placed_a_probe_wakes_it_whatever_the_spelling",
       "second_sources": []
