@@ -115,10 +115,12 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         session.beginIdentity().also { pending = it }.phrase()
     }
 
-    override suspend fun confirmIdentity(phrase: String): CoreResult = guarded {
+    override suspend fun confirmIdentity(phrase: String, name: String): CoreResult = guarded {
         withContext(Dispatchers.IO) {
             val draft = pending ?: return@withContext CoreResult.Failure(CoreErrorKind.INVALID_INPUT, "Open identity setup again.")
             session.commitIdentity(draft, phrase)
+            // The core checks and records the name; its refusal text is the answer.
+            session.setDeviceName(name)
             discardIdentity()
             CoreResult.Success
         }

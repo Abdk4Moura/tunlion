@@ -31,7 +31,7 @@ class NativeAdapterAcceptanceTest {
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
             val phrase = core.prepareIdentity()
-            assertEquals(CoreResult.Success, core.confirmIdentity(phrase))
+            assertEquals(CoreResult.Success, core.confirmIdentity(phrase, "test-phone"))
             assertNotNull(core.refresh().fingerprint)
             assertEquals(CoreResult.Success, core.receiveCode(code))
             val record = core.refresh().transfers.single { it.incoming && it.name == expectedName }

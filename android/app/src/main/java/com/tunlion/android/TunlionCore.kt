@@ -8,7 +8,8 @@ interface TunlionCore {
     fun status(): CoreStatus
     suspend fun refresh(): CoreStatus
     suspend fun prepareIdentity(): String
-    suspend fun confirmIdentity(phrase: String): CoreResult
+    /** Save the identity; [name] is the name the person gave this phone, which the core checks and records. */
+    suspend fun confirmIdentity(phrase: String, name: String): CoreResult
     fun discardIdentity()
     suspend fun start(): CoreResult
     suspend fun stop(): CoreResult

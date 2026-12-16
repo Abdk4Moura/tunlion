@@ -77,6 +77,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var showActions by rememberSaveable { mutableStateOf(false) }
     // A join that finished with no question: the joined state, then Home.
     var joinedDone by rememberSaveable { mutableStateOf(false) }
+    var setupName by rememberSaveable { mutableStateOf("") }
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
     var inviteLength by rememberSaveable { mutableStateOf<Long?>(null) }
     // This phone's security chip as an owner key: the core's word (a live owner credential in this
@@ -423,7 +424,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 requestNotifications()
                                 perform({ core.receiveCode(code) }) { navigate(Screen.FILES) }
                             })
-                        Screen.SETUP -> SetupIntro(busy, onCreate = {
+                        Screen.SETUP -> SetupIntro(busy, setupName, { setupName = it }, onCreate = {
                             if (!busy) scope.launch {
                                 busy = true
                                 try {
@@ -441,7 +442,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 SecondaryText("Setup was interrupted. No identity has been saved.")
                                 PrimaryButton("Start again", onClick = { navigate(Screen.SETUP) })
                             } else RecoveryScreen(phrase, busy) {
-                                perform({ core.confirmIdentity(phrase) }) { navigate(Screen.HOME) }
+                                perform({ core.confirmIdentity(phrase, setupName) }) { navigate(Screen.HOME) }
                             }
                         }
                         Screen.WHOSE -> WhoseScreen(

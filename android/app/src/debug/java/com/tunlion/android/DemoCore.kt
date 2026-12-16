@@ -31,7 +31,7 @@ class DemoCore : TunlionCore {
     override suspend fun refresh() = status()
     private fun no() = CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "Demo mode: nothing is sent or changed.")
     override suspend fun prepareIdentity(): String = throw IllegalStateException("demo")
-    override suspend fun confirmIdentity(phrase: String): CoreResult = no()
+    override suspend fun confirmIdentity(phrase: String, name: String): CoreResult = no()
     override fun discardIdentity() = Unit
     override suspend fun start(): CoreResult { running = true; return CoreResult.Success }
     override suspend fun stop(): CoreResult { running = false; return CoreResult.Success }
