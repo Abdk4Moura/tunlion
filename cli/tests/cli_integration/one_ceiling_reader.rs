@@ -91,3 +91,26 @@ fn grant_vs_ceiling_asks_ceiling_covers() {
     let body = text.split("fn grant_vs_ceiling").nth(1).unwrap().split("\n}\n").next().unwrap();
     assert!(body.contains("ceiling_covers("), "grant_vs_ceiling tests containment by hand");
 }
+
+/// "Is this delegated device's access over": `park::delegated_expired`. The
+/// parked-on-deny staleness test was a closure typed four times (servers.rs x2,
+/// shell.rs, exec_server.rs).
+#[test]
+fn the_parked_on_deny_staleness_closure_is_written_once() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut hits = Vec::new();
+    for rel in [
+        "crates/filament-peerloop/src/recv/servers.rs",
+        "crates/filament-peerloop/src/recv/servers/shell.rs",
+        "crates/filament-peerloop/src/shell/exec_server.rs",
+    ] {
+        let text = std::fs::read_to_string(root.join(rel)).unwrap();
+        let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        for (i, l) in code.lines().enumerate() {
+            if l.contains(".delegated_access_for(p)") {
+                hits.push(format!("{rel}:{}", i + 1));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "a hand-written delegated-expiry closure; call park::delegated_expired:\n{}", hits.join("\n"));
+}

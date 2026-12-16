@@ -935,10 +935,7 @@ pub async fn handle_exec_open(
             // attributable to it; otherwise the live verdict stands.
             let known = |p: &[u8; 32]| host.device_key_known(p);
             let revoked = |p: &[u8; 32]| host.cert_revoked_for(Some(p));
-            let delegated = |p: &[u8; 32]| {
-                host.delegated_access_for(p)
-                    .is_some_and(|a| a.expired(filament_id::now_secs()))
-            };
+            let delegated = |p: &[u8; 32]| crate::recv::dispatch::park::delegated_expired(&*host, p);
             if d.refusal.code != crate::refusal::Code::StaleCert
                 && park_on_deny(
                     &known,

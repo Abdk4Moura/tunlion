@@ -92,7 +92,7 @@ mod gates;
 mod handlers;
 mod offers;
 mod outcome;
-mod park;
+pub(crate) mod park;
 mod phases;
 mod recv_loop;
 mod state;

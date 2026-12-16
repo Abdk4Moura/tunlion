@@ -144,6 +144,13 @@ pub fn deny_is_proof_attributable(engine: Option<tunlion_access::Reason>) -> boo
 /// explicitly denied (durable states keep their live verdict), and budget
 /// remains. Returns true when the caller must return immediately, having
 /// either parked or sent the fast deny itself.
+/// Whether a delegated device's access is over now: the staleness the
+/// parked-on-deny rule asks about a device whose deny may rest on an old view.
+/// The one closure the four servers each typed.
+pub fn delegated_expired(host: &dyn crate::host::HostServices, device: &[u8; 32]) -> bool {
+    host.delegated_access_for(device).is_some_and(|a| a.expired(filament_id::now_secs()))
+}
+
 pub async fn park_on_deny(
     known_device: &(dyn Fn(&[u8; 32]) -> bool + Send + Sync),
     revoked: &(dyn Fn(&[u8; 32]) -> bool + Send + Sync),
