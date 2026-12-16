@@ -1294,7 +1294,7 @@ mod sibling_mesh_standing {
     /// The membership functions take `now`; none reads a clock of its own.
     #[test]
     fn no_membership_function_reads_a_clock() {
-        let src = include_str!("../store.rs");
+        let src = tunlion_source_scan::source!("../store.rs");
         for name in ["mesh_standing", "mesh_reader", "sibling_admissible", "sibling_recognized", "sibling_dial_names", "device_cert_revoked", "device_record_revoked", "devices_records_at", "listed", "sibling_record_delisted"] {
             let at = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name}"));
             let sig_end = src[at..].find('{').unwrap() + at;

@@ -44,7 +44,7 @@ mod tests {
                 continue;
             }
             let src = tunlion_source_scan::read(path);
-            let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+            let prod = tunlion_source_scan::production(&src);
             if prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains("warm link died")) {
                 stray.push(rel);
             }

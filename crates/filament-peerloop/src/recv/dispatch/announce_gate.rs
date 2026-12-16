@@ -219,7 +219,7 @@ mod tests {
         for (rel, f) in files {
             let src = tunlion_source_scan::read(&f);
             // Test modules may quote a text to assert it.
-            let code = src.split("#[cfg(test)]").next().unwrap();
+            let code = tunlion_source_scan::production(&src);
             for b in banned {
                 if code.contains(b) {
                     found.push(format!("{rel}: `{b}`"));

@@ -266,7 +266,7 @@ fn no_handler_touches_disk_outside_the_allowlist() {
 fn the_access_sync_and_tick_read_the_hosts_clock_not_the_process_clock() {
     for (path, text) in PRODUCTION {
         if matches!(*path, "dispatch/phases/ctl.rs" | "dispatch/phases/upkeep.rs") {
-            let code = text.split("#[cfg(test)]").next().unwrap();
+            let code = tunlion_source_scan::production(text);
             assert!(!code.contains(concat!("now_utc", "_secs(")), "{path} reads the process clock");
         }
     }

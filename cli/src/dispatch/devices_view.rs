@@ -583,21 +583,16 @@ mod split_by_ping_tests {
     /// `reach`'s reply, not the warm send's preflight.
     #[test]
     fn no_consumer_probes_a_peer_on_its_own() {
-        // Sources are read as checked out: a Windows checkout ends lines in
-        // CRLF, so the scan reads them with LF endings.
-        let strip = |s: &str| {
-            let s = s.replace("\r\n", "\n");
-            s.split_once("#[cfg(test)]").map_or(s.clone(), |(h, _)| h.to_string())
-        };
-        let listing = strip(include_str!("devices_view.rs"));
+        let strip = |s: String| tunlion_source_scan::production(&s);
+        let listing = strip(tunlion_source_scan::source!("devices_view.rs"));
         assert!(!listing.contains(concat!("try_ping", "_verdict")), "the device listing probes a peer on its own");
-        let dispatch = strip(include_str!("../dispatch.rs"));
+        let dispatch = strip(tunlion_source_scan::source!("../dispatch.rs"));
         assert!(!dispatch.contains(concat!("answering", "_links")), "a listing still asks for the ping-split links");
-        let send = strip(include_str!("../../../crates/filament-peerloop/src/l2/warm_send.rs"));
+        let send = strip(tunlion_source_scan::source!("../../../crates/filament-peerloop/src/l2/warm_send.rs"));
         for needle in [concat!("link", "_answers"), concat!("liveness", "_ping(")] {
             assert!(!send.contains(needle), "the warm send probes the peer itself ({needle})");
         }
-        let ctl = strip(include_str!("../../../crates/filament-peerloop/src/daemon_ctl.rs"));
+        let ctl = strip(tunlion_source_scan::source!("../../../crates/filament-peerloop/src/daemon_ctl.rs"));
         let reply = &ctl[ctl.find("pub async fn handle_warm_ping").expect("the reach reply")..];
         let reply = &reply[..reply.find("\n}\n").expect("its end")];
         for needle in [concat!("probes", ".register"), concat!("liveness", "_ping(")] {

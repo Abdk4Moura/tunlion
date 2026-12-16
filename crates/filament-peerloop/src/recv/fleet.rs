@@ -170,7 +170,7 @@ pub fn identity_pending(conn: &Conn, pid: &str, pending: bool, verified: bool) -
 mod admission_wiring_tests {
     #[test]
     fn the_hello_handler_admits_through_the_store_question_only() {
-        let src = include_str!("dispatch/handlers/control_fleet.rs");
+        let src = tunlion_source_scan::source!("dispatch/handlers/control_fleet.rs");
         assert!(src.contains("crate::recv::fleet::hello_store_owned("), "the handler asks the store");
         assert!(src.contains("crate::recv::fleet::check_hello("), "the verdict is the one function's");
         assert!(!src.contains(concat!("fleet::verify", "_hello(")), "a certificate issuer decides admission beside the store");

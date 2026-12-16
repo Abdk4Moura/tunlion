@@ -5350,10 +5350,9 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
     );
     // The handler's verdict goes through `check_hello`, and the own key is
     // refused right after it.
-    let handler = std::fs::read_to_string(
+    let handler = tunlion_source_scan::read(
         root.join("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs"),
-    )
-    .expect("handler readable");
+    );
     let at = handler.find("check_hello(").expect("the handler asks check_hello");
     let window: String = handler[at..].chars().take(4000).collect();
     assert!(

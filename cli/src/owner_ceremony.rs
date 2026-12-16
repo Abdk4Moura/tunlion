@@ -339,7 +339,7 @@ mod tests {
     /// ceremony's own code.
     #[test]
     fn the_code_join_enrol_is_signed_only_through_the_shared_door() {
-        let src = include_str!("pair_cmd.rs");
+        let src = tunlion_source_scan::source!("pair_cmd.rs");
         let src = &src[..src.find("\n#[cfg(test)]\nmod enrol_flow_tests").unwrap_or(src.len())];
         let door = src.find("impl filament_peerloop::pair_host::EnrolSigner for").expect("the terminal's EnrolSigner");
         // The impl is the last item of its block; everything else in the file is outside the door.

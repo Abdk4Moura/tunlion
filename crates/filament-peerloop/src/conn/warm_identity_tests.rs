@@ -11017,7 +11017,7 @@ async fn the_daemons_loop_pass_stamps_every_links_transport() {
     conn.observe_heartbeats();
     assert_eq!((a.noted.load(Ordering::Relaxed), b.noted.load(Ordering::Relaxed)), (1, 1));
     // And the receive loop's pass does call it, before it answers anything.
-    let src = include_str!("../recv/dispatch/recv_loop.rs");
+    let src = tunlion_source_scan::source!("../recv/dispatch/recv_loop.rs");
     let pass = &src[src.find("pub(super) async fn pass(").expect("the loop's pass")..];
     assert!(pass.contains("self.conn.observe_heartbeats()"), "the loop's pass no longer stamps its transports");
     // And the overlay plane is told which links are Up on that same pass: it

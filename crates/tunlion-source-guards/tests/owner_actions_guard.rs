@@ -3,13 +3,8 @@
 //! the needle; a listed file says why it may. Test modules are excluded.
 fn production_text(text: &str) -> String {
     let mut out = String::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim() == "#[cfg(test)]" && lines.peek().is_some_and(|n| n.trim_start().starts_with("mod ")) {
-            break;
-        }
-        let t = line.trim_start();
-        if t.starts_with("//") {
+    for line in tunlion_source_scan::production(text).lines() {
+        if line.trim_start().starts_with("//") {
             continue;
         }
         out.push_str(line);

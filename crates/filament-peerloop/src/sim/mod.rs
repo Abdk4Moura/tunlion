@@ -36,7 +36,7 @@ mod shipped_membership_tests {
     /// code did something else.)
     #[test]
     fn the_sim_identity_asks_the_shipped_store_for_membership() {
-        let world = include_str!("world.rs");
+        let world = tunlion_source_scan::source!("world.rs");
         for banned in [concat!("fn in_", "mesh"), concat!("self.in_", "mesh("), concat!("standing", "_of(")] {
             assert!(!world.contains(banned), "sim/world.rs answers membership itself: `{banned}`");
         }
