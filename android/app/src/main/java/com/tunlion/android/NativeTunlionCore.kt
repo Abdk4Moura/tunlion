@@ -509,7 +509,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         }
 
     override suspend fun ownerGrants(): List<CoreOwnerGrant> = withContext(Dispatchers.IO) {
-        try { session.ownerGrants(utcOffsetMinutes()).map { CoreOwnerGrant(it.id, it.sentence, it.target, it.counts) } }
+        try { session.ownerGrants(utcOffsetMinutes()).map { CoreOwnerGrant(it.id, it.sentence, it.targetKey, it.counts) } }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: CoreException) { emptyList() }
     }

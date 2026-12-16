@@ -1087,7 +1087,7 @@ private fun SendFab(expanded: Boolean, modifier: Modifier = Modifier, onClick: (
 @Composable
 private fun AccessFold(device: CoreDevice, grants: List<CoreOwnerGrant>, busy: Boolean, onOwnerAction: (CoreOwnerActionKind) -> Unit) {
     val tl = LocalTl.current
-    val here = grants.filter { it.counts && it.target == device.name }
+    val here = grants.filter { it.counts && it.targetKey != null && it.targetKey == device.deviceKey }
     var open by rememberSaveable(device.name) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().panel().testTag("owner-access")) {
         Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 16.dp, vertical = 14.dp)

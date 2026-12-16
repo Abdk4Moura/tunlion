@@ -104,6 +104,8 @@ pub struct OwnerGrant {
     pub sentence: String,
     pub grantee: String,
     pub target: String,
+    /// The target device's key (64 hex) when the grant is on one device: how a client picks the grants of a device.
+    pub target_key: Option<String>,
     /// `files`, `folders`, `shell`, `connect` or `route:<cidr>`.
     pub verb: String,
     /// Its own end in Unix seconds; none: until revoked.
@@ -135,6 +137,7 @@ pub(crate) fn grants(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<OwnerGra
                 sentence: v.sentence,
                 grantee: v.grantee,
                 target: v.target,
+                target_key: v.target_key,
                 verb: v.verb,
                 until: v.until,
                 state: v.state.to_string(),

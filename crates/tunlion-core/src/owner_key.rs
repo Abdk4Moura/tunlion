@@ -1598,6 +1598,9 @@ mod tests {
         ps.insert_signed(&Signed::sign(Object::Grant(grant), pk, |m| sk.sign(m).to_vec())).unwrap();
         let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs());
         let name = filament_peerloop::access_store::hash_id(&rows[0].name);
+        // The list says which device a grant is on, by key, so a client picks a device's grants without matching words.
+        let listed = crate::owner_action::grants(dir.path(), 0).unwrap();
+        assert_eq!(listed[0].target_key.as_deref(), Some(hex::encode(me).as_str()));
         // The list a client offers a revoke from: the same grant, with its id.
         let listed = crate::owner_action::grants(dir.path(), 0).unwrap();
         assert_eq!(listed.len(), 1);

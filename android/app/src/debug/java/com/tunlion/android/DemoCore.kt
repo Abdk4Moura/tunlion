@@ -78,6 +78,7 @@ class DemoCore : TunlionCore {
             deviceKeyShort = "a3f9 1c2e", deviceKeyFull = "a3f91c2e" + "0".repeat(56))
     }
 
+    private fun keyOf(name: String) = name.toByteArray().joinToString("") { "%02x".format(it) }.padEnd(64, '0')
     private fun demo(name: String, online: Boolean?, route: String?, rel: CoreRelationship,
         send: CoreAccessState, expiry: String? = null, link: LinkState? = null, frozen: Boolean = false) = CoreDevice(
         id = "demo-$name", name = name, online = online, route = route,
@@ -92,8 +93,8 @@ class DemoCore : TunlionCore {
     // The demo phone is an owner phone, so the device page shows the owner's actions.
     override suspend fun ownerKey(): CoreOwnerKeyState = CoreOwnerKeyState.READY
     override suspend fun ownerGrants(): List<CoreOwnerGrant> = listOf(
-        CoreOwnerGrant("a1", "Let laptop open a shell on nas, until revoked", "nas", true),
-        CoreOwnerGrant("a2", "Let build-01 send files to nas, until Fri 15 Jan", "nas", true))
+        CoreOwnerGrant("a1", "Let laptop open a shell on nas, until revoked", keyOf("nas"), true),
+        CoreOwnerGrant("a2", "Let build-01 send files to nas, until Fri 15 Jan", keyOf("nas"), true))
     override suspend fun ownerActionBegin(request: CoreOwnerActionRequest): CoreOwnerActionResult<CoreOwnerActionScreen> =
         CoreOwnerActionResult.Ok(CoreOwnerActionScreen("Demo: ${request.kind.name.lowercase()} a device", listOf("Nothing is changed in the demo."),
             emptyList(), "Go on?", false))
