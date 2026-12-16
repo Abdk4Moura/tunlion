@@ -911,14 +911,6 @@ impl RecvDaemon for CoreDaemon {
     ) {
         Self::reject(req, "warm bootstrap");
     }
-    async fn reach_ping(&mut self, conn: &Conn, pid: &str, _v: &Value) {
-        conn.log.say(&format!(
-            "core: reach is not served in this profile (peer {pid})"
-        ));
-    }
-    async fn reach_pong(&mut self, _conn: &Conn, _pid: &str, _v: &Value) {
-        // Nothing here probes a peer: reach reads the registry's verdict.
-    }
     fn peer_present(
         &self,
         _alive: bool,

@@ -64,7 +64,6 @@ pub async fn handle_warm_exec(
     conn: &Conn,
     muxes: &mut MuxMap,
     tx: &mpsc::UnboundedSender<filament_transport::net::Ev>,
-    _probes: &crate::daemon_ctl::LivenessProbes,
     req: control::Req,
 ) {
     let control::ReqKind::Exec {

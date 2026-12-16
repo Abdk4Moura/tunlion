@@ -70,49 +70,6 @@ impl RecvLoop<'_> {
     }
 
 
-    /// `Some("reach-ping")`.
-    pub(in crate::recv::dispatch) async fn on_reach_ping(
-        &mut self,
-        pid: String,
-        v: Value,
-        event_source: Option<net::SourceId>,
-    ) {
-        let RecvLoop {
-            ref log,
-            ref mut conn,
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        if let Some(t) = conn.transport_of(&pid) {
-            log.debug(&format!(
-                "reach-pong start pid={pid} incoming={event_source:?} outgoing={:?}",
-                t.source_id(),
-            ));
-            let result = t.send_control(&crate::daemon_ctl::liveness_pong(&v)).await;
-            log.debug(&format!("reach-pong sent pid={pid} result={result:?}"));
-        } else {
-            log.debug(&format!("reach-pong not sent pid={pid}: no current transport"));
-        }
-    }
-
-    /// `Some("reach-pong")`.
-    pub(in crate::recv::dispatch) async fn on_reach_pong(
-        &mut self,
-        pid: String,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref mut ports,
-            ref mut conn,
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        // Only THIS loop's registry, bound to the link the pong
-        // actually arrived on and the peer that link names. A pong
-        // on another engine's link cannot complete this probe.
-        ports.daemon.reach_pong(&conn, &pid, &v).await;
-    }
-
     /// `Some("brb")`.
     pub(in crate::recv::dispatch) fn on_brb(
         &mut self,

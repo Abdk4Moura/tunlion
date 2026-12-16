@@ -426,8 +426,6 @@ pub trait RecvDaemon: Send + Sync {
         tx: &mpsc::UnboundedSender<Ev>,
         req: crate::control::Req,
     );
-    async fn reach_ping(&mut self, conn: &Conn, pid: &str, v: &Value);
-    async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value);
     fn peer_present(&self, alive: bool, direct: bool, heard_ms: Option<u64>, idle_ms: u64) -> bool;
     async fn complete_warm_bootstrap(&mut self, conn: &Conn, pid: &str, reply: &Value);
     fn reap_warm_bootstraps(&mut self);
@@ -844,8 +842,6 @@ pub mod test_support {
             _: crate::control::Req,
         ) {
         }
-        async fn reach_ping(&mut self, _: &Conn, _: &str, _: &Value) {}
-        async fn reach_pong(&mut self, _: &Conn, _: &str, _: &Value) {}
         fn peer_present(&self, _: bool, _: bool, _: Option<u64>, _: u64) -> bool {
             false
         }

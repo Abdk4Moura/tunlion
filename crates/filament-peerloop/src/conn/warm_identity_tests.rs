@@ -505,14 +505,6 @@ async fn a_pong_on_the_link_that_placed_a_probe_wakes_it_whatever_the_spelling()
     assert_eq!(conn.link_peer_name("sid-sib").as_deref(), Some("boxb"), "the link names the device by its proven name");
     assert_ne!(conn.link_peer_name("sid-sib").as_deref(), Some(key_name.as_str()), "which is not the spelling the probe used");
     assert!(warm_link_for(&conn, &key_name).is_some(), "placement finds the link by the key name");
-    let probes = crate::daemon_ctl::LivenessProbes::new();
-    let mut wait = probes.register(&key_name, "sid-sib");
-    let pong = crate::daemon_ctl::liveness_pong(&crate::daemon_ctl::liveness_ping(wait.nonce()));
-    assert!(
-        probes.answered(&|peer: &str| link_reaches(&conn, "sid-sib", peer), "sid-sib", &pong),
-        "the pong on the placed link must wake the probe"
-    );
-    assert!(matches!(tokio::time::timeout(Duration::from_secs(1), wait.answered()).await, Ok(true)));
 }
 
 #[tokio::test]

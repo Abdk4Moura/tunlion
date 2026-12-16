@@ -1,6 +1,56 @@
 use filament_transport::clock::now_ms;
 
 use super::{Conn, DropReason, Link};
+
+/// How long a window the loop's longest gap is reported over.
+const GAP_WINDOW_MS: u64 = 60_000;
+
+/// The longest gap between two passes of the receive loop, per window. The
+/// gap is what a transport's heartbeat gate sees (`LOOP_ANSWER_BOUND_MS`), so
+/// this is the number to read against it: if it nears the bound, healthy
+/// peers start reading Suspect. One value per window, said once.
+#[derive(Debug, Default)]
+pub(crate) struct PassGap {
+    last: Option<u64>,
+    longest: u64,
+    since: Option<u64>,
+}
+
+impl PassGap {
+    /// A pass at `now_ms`. Returns `(longest gap in ms, window length in s)`
+    /// once a window has run its length, and starts the next one.
+    pub(crate) fn pass(&mut self, now_ms: u64) -> Option<(u64, u64)> {
+        let since = *self.since.get_or_insert(now_ms);
+        if let Some(last) = self.last {
+            self.longest = self.longest.max(now_ms.saturating_sub(last));
+        }
+        self.last = Some(now_ms);
+        if now_ms.saturating_sub(since) < GAP_WINDOW_MS {
+            return None;
+        }
+        let said = (self.longest, now_ms.saturating_sub(since) / 1000);
+        self.longest = 0;
+        self.since = Some(now_ms);
+        Some(said)
+    }
+}
+
+#[cfg(test)]
+mod pass_gap_tests {
+    use super::*;
+
+    #[test]
+    fn the_longest_gap_is_said_once_per_window_and_then_starts_over() {
+        let mut g = PassGap::default();
+        assert_eq!(g.pass(0), None);
+        assert_eq!(g.pass(1_500), None);
+        assert_eq!(g.pass(5_500), None, "a 4 s gap is the longest so far");
+        assert_eq!(g.pass(7_000), None);
+        assert_eq!(g.pass(60_000), Some((53_000, 60)), "the window closes with its longest gap");
+        assert_eq!(g.pass(61_000), None);
+        assert_eq!(g.pass(120_000), Some((59_000, 60)), "the next window starts over");
+    }
+}
 use crate::link_manager::liveness::{Liveness, RedialIntent};
 
 impl Conn {
@@ -12,6 +62,12 @@ impl Conn {
         self.heartbeat
             .retain(|pid, _| links.get(pid).is_some_and(|l| l.transport.is_some()));
         let now = now_ms();
+        if let Some((longest_ms, secs)) = self.pass_gap.pass(now) {
+            self.log.say(&format!(
+                "loop: longest gap between passes {longest_ms} ms in the last {secs} s (a peer's heartbeat is withheld past {} ms)",
+                filament_transport::heartbeat::LOOP_ANSWER_BOUND_MS
+            ));
+        }
         // LAN device reservations authenticate against the current store;
         // read it once per pass, and only when such a link is present.
         let lan_devices: Vec<(String, String)> =
