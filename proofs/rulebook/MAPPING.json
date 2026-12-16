@@ -386,9 +386,11 @@
           "allow": [
             "crates/filament-peerloop/src/access_gate.rs",
             "crates/filament-peerloop/src/conn.rs",
-            "crates/filament-peerloop/src/conn/",
             "crates/filament-peerloop/src/identity.rs",
-            "crates/filament-peerloop/src/recv/identity.rs"
+            "crates/filament-peerloop/src/recv/identity.rs",
+            "crates/filament-peerloop/src/conn/direct.rs",
+            "crates/filament-peerloop/src/conn/stall.rs",
+            "crates/filament-peerloop/src/conn/builds.rs"
           ],
           "why": "a read of the raw link identity key outside the identity machine: a decision asks access_gate::peer_device_key, a sweep link_named_keys, a binding-checking caller Link::claimed_key(); guard: tests/link_identity_guard.rs"
         }
