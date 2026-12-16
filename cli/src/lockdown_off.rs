@@ -398,8 +398,7 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     // device this one has on record, by a plain name.
     // The key on record for that name: only from a certificate this owner
     // signed, never a self-cert (#1099).
-    let owner = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
-        .or_else(|| crate::identity_flow::local_device_cert().map(|c| c.user_pub));
+    let owner = crate::identity_role::Role::current().owner_key();
     let recorded = verified_record_key(
         crate::device_view::device_cert_for(device).as_ref(),
         owner.as_ref(),

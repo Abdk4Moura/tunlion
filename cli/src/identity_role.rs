@@ -63,6 +63,16 @@ impl Role {
         }
     }
 
+    /// The owner's public key: this device's own, or the issuer of its
+    /// certificate. Reads files; never mints a self-certificate.
+    pub(crate) fn owner_key(&self) -> Option<[u8; 32]> {
+        match self {
+            Role::Owner(pk) => Some(*pk),
+            Role::Joined { cert: Some(c) } => Some(c.user_pub),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_owner(&self) -> bool {
         matches!(self, Role::Owner(_))
     }

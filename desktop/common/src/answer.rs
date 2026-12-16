@@ -227,7 +227,7 @@ pub fn result_line(out: &str) -> String {
 }
 
 /// `out` without terminal colour codes.
-fn plain(out: &str) -> String {
+pub fn plain(out: &str) -> String {
     let mut clean = String::with_capacity(out.len());
     let mut it = out.chars().peekable();
     while let Some(c) = it.next() {
