@@ -22,6 +22,7 @@ import socket
 import subprocess
 import threading
 
+from . import model as m
 from .real import LocalMesh
 
 BRIDGE = "tlbr"
@@ -139,7 +140,7 @@ class NetnsMesh(LocalMesh):
                     if not peer.addr_known():
                         continue
                     label = (self.j(d, ["status"]).get("names") or {}).get("label")
-                    for n in (peer.label, f"{peer.label}.{label}"):
+                    for n in (m.host_name(peer.label), f"{m.host_name(peer.label)}.{label}"):
                         r = subprocess.run(self.prefix(d) + ["python3", "-c", ASK, n, RESPONDER], capture_output=True, text=True)
                         f.write(f"$ ask responder for {n} (want {peer.addr}) rc {r.returncode}: {r.stdout.strip()} {r.stderr.strip()[-200:]}\n")
                 for root, _, files in os.walk(d.dir):
