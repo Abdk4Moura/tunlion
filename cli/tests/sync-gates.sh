@@ -105,6 +105,10 @@ DROP="$WORK/Bdrop"; mkdir -p "$DROP"
 env TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb "$BIN" up --dir "$DROP" --server "$SERVER" >"$WORK/up.log" 2>&1 &
 FIX_PIDS+=($!)
 sleep 3
+# boxa is one of boxb's devices: it reaches boxb over the link its own daemon holds.
+access_daemon_up "$DA" boxa "$WORK/upA.log" || fixture_die "setup: boxa's daemon did not start"
+FIX_PIDS+=("$ACCESS_DAEMON_PID")
+access_link_up "$DA" "$DB" || echo "## boxa holds no link to boxb"
 
 SYNC=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa timeout 120 "$BIN" --server "$SERVER")
 CHUNK=262144
@@ -262,7 +266,8 @@ else cat "$WORK/H.err"; jstates "$WORK/H.jsonl"; bad "gateH: resume moved the wr
 say I
 DO="$WORK/owner"
 init_owner "$DO"
-access_root "$DO" >"$WORK/owner-access.log" 2>&1 || fixture_die "setup: owner access store failed: $(tail -3 "$WORK/owner-access.log")"
+# init_owner made the owner's mesh; the access fixture finds its phrase by this name.
+cp "$DO.rec.txt" "$(access_phrase "$DO")"
 env TUNLION_CONFIG_DIR="$DO" TUNLION_NAME=alpha "$BIN" --server "$SERVER" up --dir "$WORK/owner-drop" >"$WORK/up-owner.log" 2>&1 &
 FIX_PIDS+=($!)
 sleep 3
@@ -279,7 +284,12 @@ for d in nosend cansend; do
 done
 access_allow "$DO" "$WORK/cansend" files >>"$WORK/owner-access.log" 2>&1 \
   || fixture_die "setup: files grant to cansend failed: $(tail -3 "$WORK/owner-access.log")"
-sleep 2
+# Each joined device reaches the owner over the link its own daemon holds.
+for d in nosend cansend; do
+  access_daemon_up "$WORK/$d" "$d" "$WORK/up-$d.log" || fixture_die "setup: $d's daemon did not start"
+  FIX_PIDS+=("$ACCESS_DAEMON_PID")
+  access_link_up "$WORK/$d" "$DO" || echo "## $d holds no link to the owner"
+done
 mkdir -p "$WORK/itree"; head -c 100 /dev/urandom > "$WORK/itree/f"
 
 # NEGATIVE: no files grant -> refused, exit 4, and the owner's log carries the

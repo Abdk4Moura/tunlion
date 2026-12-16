@@ -436,70 +436,125 @@ async fn sync_inner(
     rep.tally.files_total = (files.len() + skipped.len()) as u64;
     rep.tally.bytes_total = total;
 
-    let (t, mut rx, guard, _diag) = match tokio::time::timeout(
-        Duration::from_secs(45),
-        l2::bring_up_to_known(server, peer, relay, "sync"),
-    )
-    .await
-    {
-        Ok(Ok(x)) => x,
-        Ok(Err(e)) if e.to_string().contains("no known device") => {
-            return Err(fail(3, "unknown_device", e.to_string()));
+    let sync_open = |sid_frame: &mut Value| {
+        sid_frame["root"] = json!(remote_dir);
+        sid_frame["delete"] = json!(opts.delete);
+        sid_frame["dry_run"] = json!(opts.dry_run);
+    };
+    // A member is reached over the link its own daemon holds, by the one member
+    // stream every stream verb uses (`member_stream`); only a pairing is dialled.
+    #[cfg(unix)]
+    let member = crate::device_names::is_key_member_only(peer);
+    #[cfg(not(unix))]
+    let member = false;
+    let (t, mut rx, mux, sid, mut pipe): (
+        Arc<dyn Transport>,
+        Option<mpsc::UnboundedReceiver<Ev>>,
+        Arc<l2::Mux>,
+        u32,
+        mpsc::Receiver<Option<Bytes>>,
+    );
+    if member {
+        #[cfg(unix)]
+        {
+            let mut frame = json!({ "type": "sync-open" });
+            sync_open(&mut frame);
+            match crate::member_stream::open(peer, &frame, |_| None).await {
+                crate::member_stream::Opened::Stream(ms) => {
+                    rep.dest = ms.ack["dest"].as_str().map(str::to_string);
+                    mux = l2::Mux::new(ms.t.clone(), crate::host_impl::cli_host());
+                    t = ms.t;
+                    sid = ms.sid;
+                    pipe = ms.pipe;
+                    rx = None;
+                }
+                crate::member_stream::Opened::Refused(reason) => {
+                    return Err(fail(
+                        4,
+                        "denied",
+                        match crate::refusal::lockdown_refusal(peer, &reason) {
+                            Some([first, files]) => format!("{first}\n  {files}"),
+                            None => format!("'{peer}' refused sync: {reason}"),
+                        },
+                    ));
+                }
+                crate::member_stream::Opened::NoPath(why) => {
+                    return Err(fail(6, "unreachable", l2::key_member_unreachable(peer, &[], &l2::member_cause(&why))));
+                }
+            }
         }
-        Ok(Err(e)) => return Err(fail(6, "unreachable", e.to_string())),
-        Err(_) => {
-            return Err(fail(
+        #[cfg(not(unix))]
+        unreachable!("a member is reached over a unix socket");
+    } else {
+        let (ct, crx, guard, _diag) = match tokio::time::timeout(
+            Duration::from_secs(45),
+            l2::bring_up_to_known(server, peer, relay, "sync"),
+        )
+        .await
+        {
+            Ok(Ok(x)) => x,
+            Ok(Err(e)) if e.to_string().contains("no known device") => {
+                return Err(fail(3, "unknown_device", e.to_string()));
+            }
+            Ok(Err(e)) => return Err(fail(6, "unreachable", e.to_string())),
+            Err(_) => {
+                return Err(fail(
+                    6,
+                    "unreachable",
+                    format!("couldn't reach '{peer}' in 45s"),
+                ))
+            }
+        };
+        guard.forget();
+        let cmux = l2::Mux::new(ct.clone(), crate::host_impl::cli_host());
+        let csid = cmux.alloc_sid();
+        let cpipe = cmux
+            .register_stream(csid)
+            .await
+            .ok_or_else(|| fail(1, "error", format!("sid {csid:#x} already in use")))?;
+        let mut frame = json!({ "type": "sync-open", "sid": csid });
+        sync_open(&mut frame);
+        ct.send_control(&frame).await?;
+        let mut crx = crx;
+        // Ack wait, exec's four outcomes: ack, refusal with the receiver's reason,
+        // stream closed, silence.
+        let ack = tokio::time::timeout(
+            Duration::from_secs(15),
+            wait_open_ack(&mut crx, ct.source_id(), &cmux, csid),
+        )
+        .await
+        .map_err(|_| {
+            fail(
                 6,
                 "unreachable",
-                format!("couldn't reach '{peer}' in 45s"),
-            ))
+                format!("no answer from '{peer}' (is `tunlion up` running there?)"),
+            )
+        })?;
+        match ack {
+            Err(reason) => {
+                return Err(fail(
+                    4,
+                    "denied",
+                    match crate::refusal::lockdown_refusal(peer, &reason) {
+                        Some([first, files]) => format!("{first}\n  {files}"),
+                        None => format!("'{peer}' refused sync: {reason}"),
+                    },
+                ));
+            }
+            Ok(dest) => rep.dest = dest,
         }
-    };
-    guard.forget();
-    let mux = l2::Mux::new(t.clone(), crate::host_impl::cli_host());
-    let sid = mux.alloc_sid();
-    let mut pipe = mux
-        .register_stream(sid)
-        .await
-        .ok_or_else(|| fail(1, "error", format!("sid {sid:#x} already in use")))?;
-    t.send_control(&json!({
-        "type": "sync-open", "sid": sid, "root": remote_dir,
-        "delete": opts.delete, "dry_run": opts.dry_run,
-    }))
-    .await?;
-    // Ack wait, exec's four outcomes: ack, refusal with the receiver's reason,
-    // stream closed, silence.
-    let ack = tokio::time::timeout(
-        Duration::from_secs(15),
-        wait_open_ack(&mut rx, t.source_id(), &mux, sid),
-    )
-    .await
-    .map_err(|_| {
-        fail(
-            6,
-            "unreachable",
-            format!("no answer from '{peer}' (is `tunlion up` running there?)"),
-        )
-    })?;
-    match ack {
-        Err(reason) => {
-            return Err(fail(
-                4,
-                "denied",
-                match crate::refusal::lockdown_refusal(peer, &reason) {
-                    Some([first, files]) => format!("{first}\n  {files}"),
-                    None => format!("'{peer}' refused sync: {reason}"),
-                },
-            ));
-        }
-        Ok(dest) => rep.dest = dest,
+        t = ct;
+        rx = Some(crx);
+        mux = cmux;
+        sid = csid;
+        pipe = cpipe;
     }
     let mut recs = Records::default();
     send_json(&t, sid, &json!({ "type": "manifest", "files": files })).await?;
     let plan: Plan = serde_json::from_value(
         next_json(
             &mut pipe,
-            Some(&mut rx),
+            rx.as_mut(),
             &mux,
             sid,
             &mut recs,
@@ -565,7 +620,7 @@ async fn sync_inner(
         send_json(&t, sid, &json!({ "type": "file-end" })).await?;
         let ack = next_json(
             &mut pipe,
-            Some(&mut rx),
+            rx.as_mut(),
             &mux,
             sid,
             &mut recs,
@@ -595,7 +650,7 @@ async fn sync_inner(
             send_json(&t, sid, &json!({ "type": "delete", "paths": plan.extra })).await?;
             let ack = next_json(
                 &mut pipe,
-                Some(&mut rx),
+                rx.as_mut(),
                 &mux,
                 sid,
                 &mut recs,

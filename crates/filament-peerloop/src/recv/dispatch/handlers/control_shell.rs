@@ -56,6 +56,18 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// `Some("mount-open-ack") | Some("sync-open-ack")`.
+    pub(in crate::recv::dispatch) async fn on_stream_open_ack(&mut self, pid: String, v: Value) {
+        let RecvLoop { ref mut l2_muxes, .. } = *self;
+        if let Some(sid) = l2::wire_sid(&v) {
+            if let Some(mux) = l2_muxes.get(&pid) {
+                if let Some(tx) = mux.take_open_ack(sid).await {
+                    let _ = tx.send(crate::l2::mux::OpenOutcome::Opened(v));
+                }
+            }
+        }
+    }
+
     /// `Some("l2-close") | Some("l2-open")`.
     pub(in crate::recv::dispatch) async fn on_l2_frame(
         &mut self,

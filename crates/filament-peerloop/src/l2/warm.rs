@@ -179,6 +179,52 @@ pub async fn open_stream_verified_reason(
     }
 }
 
+/// How a member stream open ended (see [`open_member_stream`]).
+pub enum MemberOpen {
+    /// The peer acked: the sid, the inbound pipe and the ack frame.
+    Opened(u32, mpsc::Receiver<PipeItem>, serde_json::Value),
+    /// The peer answered with a refusal; the link is healthy.
+    Refused(String),
+    /// This end could not use the link for it (its own sid table).
+    Unavailable(String),
+    /// The open never left, or the peer said nothing in `wait`: the link does
+    /// not deliver.
+    Dead(String),
+}
+
+/// ONE open for every stream a member is reached by: allocate the sid, send
+/// `open` (the frame, `sid` filled in here) over the existing link's `mux` and
+/// wait for the acceptor's `*-open-ack` or its refusal. The caller bridges the
+/// returned pipe. mount, sync and any later stream verb open through this;
+/// none of them dials a member itself.
+pub async fn open_member_stream(mux: &Arc<Mux>, mut open: serde_json::Value, wait: Duration) -> MemberOpen {
+    let sid = mux.alloc_sid();
+    let Some(rx) = mux.register(sid).await else {
+        return MemberOpen::Unavailable(format!("sid {sid:#x} already in use"));
+    };
+    let outcome = mux.arm_open_ack(sid).await;
+    open["sid"] = json!(sid);
+    if let Err(e) = mux.transport().send_control(&open).await {
+        mux.drop_stream(sid).await;
+        return MemberOpen::Dead(e.to_string());
+    }
+    match tokio::time::timeout(wait, outcome).await {
+        Ok(Ok(crate::l2::mux::OpenOutcome::Opened(ack))) => MemberOpen::Opened(sid, rx, ack),
+        Ok(Ok(crate::l2::mux::OpenOutcome::Refused(reason))) => {
+            mux.drop_stream(sid).await;
+            MemberOpen::Refused(reason)
+        }
+        Ok(Ok(crate::l2::mux::OpenOutcome::ClosedWithoutAck)) => {
+            mux.drop_stream(sid).await;
+            MemberOpen::Refused("connection closed by the peer".into())
+        }
+        Ok(Err(_)) | Err(_) => {
+            mux.drop_stream(sid).await;
+            MemberOpen::Dead("no answer to the open".into())
+        }
+    }
+}
+
 /// Bridge a verified warm stream to the client `sock`, replaying the already-read
 /// `first` frame so no peer bytes are lost.
 #[cfg(unix)]

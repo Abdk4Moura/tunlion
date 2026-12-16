@@ -545,27 +545,47 @@ pub(crate) async fn bring_up_to_known(
     Ok(up)
 }
 
+/// May a verb dial this device cold (a fresh establish with a pair secret)?
+/// A pairing may; a member the owner made has none and never does. Pure.
+pub(crate) fn dials_cold(paired: bool, member_only: bool) -> bool {
+    paired || !member_only
+}
+
 /// Why a device with no pairing here could not be reached: it is reached only
 /// over the link this device's daemon holds with it, and there was none. When
 /// the daemon holds a refusal (`refused`: name, reason), that is the cause, said
 /// first: an unreachable device and a device that REFUSED this one are different
 /// problems, and "check that `tunlion up` runs" sends the person the wrong way.
 /// Pure.
-pub(crate) fn key_member_unreachable(peer: &str, refused: &[(String, String, u64)]) -> String {
+pub(crate) fn key_member_unreachable(peer: &str, refused: &[(String, String, u64)], cause: &str) -> String {
     if let Some((by, why, _)) = refused.first() {
         return format!(
             "'{by}' refused this device: {why}. If its owner removed this device from the mesh, it stays out until it joins again (`tunlion join <code>`, with a code from `tunlion add --for device` on the owner's device). Nothing is wrong with the link to '{peer}'"
         );
     }
     format!(
-        "'{peer}' is a member of this mesh without a pairing here (one of your devices, or a device that joined with a join key): it is reached over the link this device's daemon holds with it, and the daemon holds none now. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
+        "'{peer}' is a member of this mesh without a pairing here (one of your devices, or a device that joined with a join key): it is reached over the link this device's daemon holds with it, and {cause}. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
     )
 }
 
-/// [`key_member_unreachable`] with what the daemon holds now.
+/// The cause the daemon's own words name, as a clause: no daemon at all, no
+/// link to the peer, or a link that did not deliver. Anything else is said as
+/// the daemon said it. Pure.
+pub(crate) fn member_cause(daemon_said: &str) -> String {
+    match daemon_said {
+        "no daemon answers here" => "no daemon is running here".to_string(),
+        "no warm link to that peer" => "the daemon holds no link to it".to_string(),
+        "warm link unresponsive" => "the link the daemon holds with it did not answer".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// [`key_member_unreachable`] with what the daemon holds now: no daemon, or a
+/// daemon with no link to it.
 pub(crate) async fn key_member_unreachable_now(peer: &str) -> String {
     let warm = crate::ctl::try_list_warm().await;
-    key_member_unreachable(peer, &crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default())
+    let cause = member_cause(if warm.is_none() { "no daemon answers here" } else { "no warm link to that peer" });
+    key_member_unreachable(peer, &crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default(), &cause)
 }
 
 /// The ICE route of the last WebRTC link this process brought up, per peer
@@ -651,10 +671,17 @@ async fn bring_up_to_known_in_span(
     // the daemon dials such peers with. `fleet_mode` matters at the return sites:
     // that secret proves MEMBERSHIP, not identity, so the certificate has to be
     // checked before the link is handed to the caller.
-    let (secret, fleet_mode) = match crate::devices_load()
-        .into_iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(peer_name))
-        .map(|(_, s)| s)
+    let pairing = crate::device_names::pairing_of(peer_name).map(|(_, s)| s);
+    // No verb cold-dials a member: it has no pairing to dial with and is
+    // reached over the link its own daemon holds (`member_stream`). Before the
+    // fleet fallback below, which would meet it on the fleet channel.
+    if !dials_cold(pairing.is_some(), crate::device_names::is_key_member_only(peer_name)) {
+        return Err(crate::exit_codes::err(
+            crate::exit_codes::ExitKind::Unreachable,
+            key_member_unreachable_now(peer_name).await,
+        ));
+    }
+    let (secret, fleet_mode) = match pairing
     {
         Some(s) => (s, false),
         None => {
@@ -2457,6 +2484,12 @@ pub async fn mount_cmd(
     relay: bool,
     root: &str,
 ) -> Result<crate::mount_proto::MountClient> {
+    // A member is reached over the link its own daemon holds, by the one
+    // member stream every stream verb uses; only a pairing is dialled.
+    #[cfg(unix)]
+    if crate::device_names::is_key_member_only(peer) {
+        return mount_member(peer, root).await;
+    }
     let (t, rx, guard, _diag) = bring_up_to_known(server, peer, relay, "mount").await?;
     guard.forget();
     let mux = Mux::new(t.clone(), crate::host_impl::cli_host());
@@ -2464,6 +2497,30 @@ pub async fn mount_cmd(
     let (sid, pipe_rx, caps) = open_mount_stream(&mux, root).await?;
     let client = crate::mount_proto::MountClient::from_mux_v2(t.clone(), sid, pipe_rx, caps);
     Ok(client)
+}
+
+/// `mount_cmd` for a member: the open, the ack with the server's caps and the
+/// stream all come from the daemon's link (`member_stream`).
+#[cfg(unix)]
+async fn mount_member(peer: &str, root: &str) -> Result<crate::mount_proto::MountClient> {
+    use crate::member_stream::Opened;
+    let encoded = crate::mount_proto::path_encode(std::path::Path::new(root));
+    let open = json!({ "type": "mount-open", "root": encoded });
+    let after = |ack: &serde_json::Value| {
+        let caps = crate::mount_proto::parse_mount_caps(ack.get("caps").cloned().unwrap_or(serde_json::Value::Null)).ok()?;
+        Some(json!({ "type": "mount-cap-ack", "binary_frames": caps.protocol_version >= 2 }))
+    };
+    match crate::member_stream::open(peer, &open, after).await {
+        Opened::Stream(s) => {
+            let caps = crate::mount_proto::parse_mount_caps(s.ack.get("caps").cloned().unwrap_or(serde_json::Value::Null))?;
+            Ok(crate::mount_proto::MountClient::from_mux_v2(s.t, s.sid, s.pipe, caps))
+        }
+        Opened::Refused(reason) => Err(anyhow!("mount denied by {reason}")),
+        Opened::NoPath(why) => Err(crate::exit_codes::err(
+            crate::exit_codes::ExitKind::Unreachable,
+            key_member_unreachable(peer, &[], &member_cause(&why)),
+        )),
+    }
 }
 
 #[cfg(feature = "forward-server")]
@@ -3033,19 +3090,48 @@ fn panel_teardown(view: &crate::forward_view::ForwardView) {
 }
 
 #[cfg(test)]
+mod cold_dial_tests {
+    use super::dials_cold;
+
+    /// No verb cold-dials a member: a pairing dials, a stranger falls to the
+    /// fleet/unknown paths, a member-only device never reaches a dial.
+    #[test]
+    fn a_member_with_no_pairing_is_never_dialled_cold() {
+        assert!(dials_cold(true, false));
+        assert!(dials_cold(false, false));
+        assert!(!dials_cold(false, true));
+    }
+}
+
+#[cfg(test)]
 mod key_member_unreachable_tests {
-    use super::key_member_unreachable;
+    use super::{key_member_unreachable, member_cause};
 
     /// A removed device used to be told "check that `tunlion up` runs" for a
     /// link that was refused on purpose. The daemon holds the refusal; the
     /// sentence is that refusal.
     #[test]
     fn a_refusal_the_daemon_holds_is_the_reason_not_a_missing_link() {
-        let said = key_member_unreachable("dovm", &[("mac".into(), "device revoked".into(), 7)]);
+        let said = key_member_unreachable("dovm", &[("mac".into(), "device revoked".into(), 7)], "the daemon holds no link to it");
         assert!(said.contains("'mac' refused this device: device revoked"), "{said}");
         assert!(!said.contains("Check that `tunlion up` runs"), "{said}");
-        let none = key_member_unreachable("dovm", &[]);
-        assert!(none.contains("holds none now"), "{none}");
+    }
+
+    /// The text names the cause it was given, not a guess: no daemon here is
+    /// not "the daemon holds none", and neither is a link that did not deliver.
+    #[test]
+    fn the_text_states_the_real_cause() {
+        for cause in [
+            member_cause("no daemon answers here"),
+            member_cause("no warm link to that peer"),
+            member_cause("warm link unresponsive"),
+        ] {
+            let said = key_member_unreachable("dovm", &[], &cause);
+            assert!(said.contains(&cause), "{said}");
+        }
+        assert_eq!(member_cause("no daemon answers here"), "no daemon is running here");
+        assert_eq!(member_cause("no warm link to that peer"), "the daemon holds no link to it");
+        assert!(!key_member_unreachable("dovm", &[], &member_cause("no daemon answers here")).contains("holds none now"));
     }
 }
 

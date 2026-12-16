@@ -572,7 +572,7 @@ pub(crate) async fn send_cmd(
     // does not give up when the server is unreachable.
     let lan_target: Option<(String, String)> = to
         .as_deref()
-        .and_then(|t| devices_load().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(t)))
+        .and_then(|t| crate::device_names::pairing_of(t))
         .filter(|_| filament_transport::lan::enabled(&transport_context));
     // Used only when the server turns out to be unreachable, so a one-shot
     // never forms a second link beside the signaled one, and sends nothing on
@@ -722,9 +722,7 @@ pub(crate) async fn send_cmd(
     if brokered_target.is_none() && std::env::var("TUNLION_FLEET_SEND").as_deref() != Ok("1") {
         if let Some(t) = to.as_deref() {
             if fleet_indexed_name(t)
-                && !devices_load()
-                    .iter()
-                    .any(|(n, _)| n.eq_ignore_ascii_case(t))
+                && crate::device_names::pairing_of(t).is_none()
             {
                 bail!(
                     "send --to '{t}': your daemon has no verified link to it right now, so it \
@@ -735,9 +733,7 @@ pub(crate) async fn send_cmd(
         }
     }
     let known_target: Option<(String, String)> = brokered_target.clone().or_else(|| to.as_ref().and_then(|t| {
-        devices_load()
-            .into_iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(t))
+        crate::device_names::pairing_of(t)
             .or_else(|| {
                 // INCOMPLETE, opt-in only. Everything up to identity proof works
                 // and is verified: the sender dials the fleet channel, skips a

@@ -15,21 +15,22 @@
 #   S1  WARM: with A's daemon holding the link, `send --to boxb` rides it: rc 0,
 #       the file lands byte-exact, --json says ok with the receiver's verified
 #       sha256, and the send never went looking on the server for boxb.
-#   S2  COLD, explicit: TUNLION_NO_WARM_REUSE=1 builds its own link exactly as
-#       before (rc 0, byte-exact, no warm claim).
+#   S2  COLD, explicit: boxb is a member of boxa's mesh (made by the owner's
+#       ceremony), not a pairing, so it has no cold dial: TUNLION_NO_WARM_REUSE=1
+#       is refused with the member reason (rc 6, nothing landed).
 #   S3  TWO AT ONCE: two warm sends of different files to the same device over
 #       the one daemon link both land byte-exact (each gets its own stream ids).
 #   S4  THE WARM LINK DIES MID-TRANSFER: A's daemon is killed while a slowed
-#       transfer rides its link. The send falls back to its own link, resumes,
-#       and still ends with the receiver's whole-file delivery-ack: rc 0 and the
-#       file byte-exact (never a false success, never a corrupt file).
+#       transfer rides its link. A member has no link of its own to fall back
+#       to: the send ends with the member reason, rc != 0, and never lands a
+#       whole file it did not finish (never a false success, never a corrupt file).
 #   S6  THE RECEIVER RESTARTS MID-TRANSFER: boxb's daemon is killed while a
 #       slowed transfer rides A's link and comes back a second later. A's daemon
 #       repairs its link and the send rides that repaired link (it does not race
 #       the repair with a build of its own), resumes, and ends on the whole-file
 #       delivery-ack: rc 0, byte-exact.
-#   S5  NO DAEMON: with A's daemon gone, a send builds its own link (rc 0,
-#       byte-exact, no warm claim).
+#   S5  NO DAEMON: with A's daemon gone, a send to a member is refused with the
+#       member reason naming the cause (no daemon here): rc 6, nothing landed.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -79,6 +80,8 @@ DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB" "$WORK/Adrop" "$WORK/Bdrop"
 access_pair "$DA" boxa "$DB" boxb || { echo "setup: pairing boxa and boxb failed"; exit 2; }
 access_allow "$DB" "$DA" files >"$WORK/grant.log" 2>&1 || { echo "setup: files grant failed"; cat "$WORK/grant.log"; exit 2; }
 A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa)
+# boxb is a member of boxa's mesh: every device names it by its key name.
+BKEY=$(access_key "$DB" | cut -c1-20)
 
 start_b() {
   env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb \
@@ -91,12 +94,8 @@ start_a() {
   env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa \
     "$BIN" up --dir "$WORK/Adrop" --server "$SERVER" >>"$WORK/upA.log" 2>&1 &
   APID=$!; pids+=($APID)
-  # The daemon holds the link to boxb (warm-hold), and it is direct.
-  local i
-  for i in $(seq 1 60); do
-    grep -qE "warm-hold: (established connection to|skip) 'boxb'" "$WORK/upA.log" && return 0
-    sleep 0.5
-  done
+  # The daemon holds the link to boxb: its `devices` row says online.
+  access_link_up "$DA" "$DB" && return 0
   echo "-- upA.log --"; tail -20 "$WORK/upA.log"
   return 1
 }
@@ -113,8 +112,9 @@ landed() {
   return 1
 }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
-WARM="riding the local daemon's warm link to 'boxb'"
-SERVER_LOOK="found 'boxb' on the tunlion server"
+WARM="riding the local daemon's link to '$BKEY'"
+SERVER_LOOK="found '$BKEY' on the tunlion server"
+MEMBER_REASON="is a member of this mesh without a pairing here"
 
 # ===================================================================== S1 ======
 say "S1: warm"
@@ -149,11 +149,11 @@ TUNLION_NO_WARM_REUSE=1 timeout 60 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v se
   >"$WORK/s2.out" 2>"$WORK/s2.err" </dev/null
 rc=$?
 echo "## rc=$rc"
-if [ "$rc" = 0 ] && landed s2.bin "$WORK/s2.bin" && ! grep -q "$WARM" "$WORK/s2.err"; then
-  ok "S2: TUNLION_NO_WARM_REUSE=1 built its own link (rc 0, byte-exact, no warm claim)"
+if [ "$rc" = 6 ] && grep -q "$MEMBER_REASON" "$WORK/s2.err" && [ ! -e "$WORK/Bdrop/s2.bin" ]; then
+  ok "S2: a member has no cold dial: refused with the member reason (rc 6, nothing landed)"
 else
   echo "-- s2.err --"; tail -30 "$WORK/s2.err"
-  bad "S2: explicit cold send (rc=$rc)"
+  bad "S2: explicit cold send to a member (rc=$rc)"
 fi
 
 # ===================================================================== S3 ======
@@ -197,7 +197,7 @@ rc=$(cat "$WORK/s6.rc")
 echo "## rc=$rc"
 if [ "$rc" = 0 ] && landed s6.bin "$WORK/s6.bin" \
    && grep -q "warm link ended" "$WORK/s6.err" \
-   && grep -q "riding the local daemon's repaired link to 'boxb'" "$WORK/s6.err"; then
+   && grep -q "riding the local daemon's repaired link to '$BKEY'" "$WORK/s6.err"; then
   ok "S6: the receiver restarted mid-transfer; the send rode A's repaired link and the receiver verified the whole file"
 else
   echo "-- s6.err --"; grep -v "^\[STALL\]" "$WORK/s6.err" | tail -40
@@ -224,17 +224,11 @@ kill -9 "$APID" 2>/dev/null
 wait "$P4"
 rc=$(cat "$WORK/s4.rc")
 echo "## rc=$rc"
-if [ "$rc" = 0 ] && landed s4.bin "$WORK/s4.bin" \
+if [ "$rc" != 0 ] && ! cmp -s "$WORK/Bdrop/s4.bin" "$WORK/s4.bin" \
    && grep -q "$WARM" "$WORK/s4.err" \
-   && grep -q "warm link ended" "$WORK/s4.err" \
-   && "$PYV" - "$WORK/s4.json" "$(sha "$WORK/s4.bin")" <<'PY'
-import json, sys
-d = json.loads([l for l in open(sys.argv[1]) if l.strip()][-1])
-assert d["ok"] is True, d
-assert sys.argv[2] in json.dumps(d), d
-PY
+   && grep -q "$MEMBER_REASON" "$WORK/s4.err"
 then
-  ok "S4: the warm link died mid-transfer; the send resumed on its own link and the receiver verified the whole file"
+  ok "S4: the warm link died mid-transfer; a member has no link of its own, so the send ended with the member reason and landed no whole file"
 else
   echo "-- s4.json --"; cat "$WORK/s4.json"; echo "-- s4.err --"; tail -40 "$WORK/s4.err"
   echo "-- upB.log --"; tail -30 "$WORK/upB.log"
@@ -249,8 +243,9 @@ timeout 60 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v send "$WORK/s5.bin" --to b
   >"$WORK/s5.out" 2>"$WORK/s5.err" </dev/null
 rc=$?
 echo "## rc=$rc"
-if [ "$rc" = 0 ] && landed s5.bin "$WORK/s5.bin" && ! grep -q "$WARM" "$WORK/s5.err"; then
-  ok "S5: with no daemon the send built its own link (rc 0, byte-exact, no warm claim)"
+if [ "$rc" = 6 ] && grep -q "$MEMBER_REASON" "$WORK/s5.err" && grep -q "no daemon is running here" "$WORK/s5.err" \
+   && [ ! -e "$WORK/Bdrop/s5.bin" ]; then
+  ok "S5: with no daemon a send to a member is refused naming the cause (rc 6, nothing landed)"
 else
   echo "-- s5.err --"; tail -30 "$WORK/s5.err"
   bad "S5: send with no daemon (rc=$rc)"

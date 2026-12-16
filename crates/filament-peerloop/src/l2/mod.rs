@@ -53,7 +53,7 @@ pub use mux::{
     StreamRecheck, TreeSignal, is_l2_sid, is_peer_sid, note_inbound_sid, our_half_sid_opens,
     serve_stream, wire_sid,
 };
-pub use warm::{open_stream, open_stream_verified_reason, WarmOpen};
+pub use warm::{open_member_stream, open_stream, open_stream_verified_reason, MemberOpen, WarmOpen};
 #[cfg(unix)]
 pub use warm::{
     open_pty_stream_verified, serve_opened_stream, serve_verified_stream,

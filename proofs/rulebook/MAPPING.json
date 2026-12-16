@@ -376,15 +376,44 @@
           "surface": "cli",
           "pattern": "devices_load\\(\\)[^;{]{0,120}eq_ignore_ascii_case",
           "allow": [
-            "cli/src/device_names.rs"
+            "cli/src/device_names.rs",
+            "cli/src/l2/proxy.rs"
           ],
-          "why": "a verb matching the name it was handed against the pairing list itself (review each site: does a member the owner named reach it? ask device_names::is_reachable_name)"
+          "why": "a verb matching the name it was handed against the pairing list itself (read a pairing through device_names::pairing_of, ask reachability through device_names::is_reachable_name; l2/proxy.rs matches a normalised label and asks the member resolver too)"
         },
         {
           "surface": "crates",
           "pattern": "devices_load\\(\\)[^;{]{0,120}eq_ignore_ascii_case",
-          "allow": [],
-          "why": "the engine matching a name against the pairing list itself"
+          "allow": [
+            "crates/filament-peerloop/src/send/engine.rs",
+            "crates/filament-peerloop/src/recv/dispatch/handlers/control_links.rs",
+            "crates/filament-peerloop/src/recv/dispatch/handlers/signaling.rs"
+          ],
+          "why": "the engine matching a name against the pairing list itself (the three sites that remain read a pairing's SECRET by name through HostServices::devices_load; a member has none)"
+        }
+      ]
+    },
+    "member_stream": {
+      "says": "How a device with no pairing here (a member the owner made) is reached by a stream verb: ONE daemon-held stream (ReqKind::Stream, l2::open_member_stream, cli member_stream::open). mount and sync open through it; no verb cold-dials a member (l2::dials_cold).",
+      "model": null,
+      "model_gap": "the model's `exec` and `send` probes observe the outcome, not the transport a verb rides",
+      "code": [
+        "crates/filament-peerloop/src/l2/warm.rs::open_member_stream",
+        "cli/src/l2.rs::dials_cold"
+      ],
+      "guard": "cli/src/l2.rs::a_member_with_no_pairing_is_never_dialled_cold",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "is_key_member_only\\(",
+          "allow": [
+            "cli/src/device_names.rs",
+            "cli/src/l2.rs",
+            "cli/src/sync_cmd.rs",
+            "cli/src/l2/proxy.rs",
+            "cli/src/send_cmd.rs"
+          ],
+          "why": "a verb deciding by itself how to reach a member (review each site: does it open through member_stream?)"
         }
       ]
     }

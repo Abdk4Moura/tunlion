@@ -90,10 +90,21 @@ impl Client {
 #[cfg(unix)]
 pub use imp::{read_line, try_list_warm_at, try_open_at};
 
+/// How [`Client::try_stream`] ended.
+#[cfg(unix)]
+pub enum StreamOpen {
+    /// The peer acked; the socket now carries the stream.
+    Opened(tokio::net::UnixStream, serde_json::Value),
+    /// The peer refused, with its reason.
+    Refused(String),
+    /// No daemon, or it holds no usable link to the peer; the text says which.
+    NoPath(String),
+}
+
 // --------------------------------------------------------------- unix impl ----
 #[cfg(unix)]
 mod imp {
-    use super::{reuse_disabled, Client};
+    use super::{reuse_disabled, Client, StreamOpen};
     use anyhow::{anyhow, Result};
     use serde_json::{json, Value};
     use std::path::Path;
@@ -374,6 +385,46 @@ mod imp {
                 line.push(b'\n');
                 let _ = s.write_all(&line).await;
                 let _ = s.flush().await;
+            }
+        }
+
+        /// Ask the daemon to open ONE stream to `peer` over the link it holds
+        /// (`open` is the open frame without its `sid`), and hand it over. The
+        /// answer is how the stream ended up: no daemon or no link (`NoPath`, the
+        /// caller may use another way if the peer has one), the peer's refusal
+        /// (`Refused`, final), or the stream with the peer's ack. After `Opened`,
+        /// send ONE line back (`{}` or `{"control": {...}}`, a frame the daemon
+        /// sends now the ack is in), then the socket carries the stream's raw
+        /// bytes both ways.
+        pub async fn try_stream(&self, peer: &str, open: &Value) -> StreamOpen {
+            if reuse_disabled() {
+                return StreamOpen::NoPath("the daemon is not used (TUNLION_NO_REUSE)".into());
+            }
+            let Ok(mut s) = UnixStream::connect(self.path()).await else {
+                return StreamOpen::NoPath("no daemon answers here".into());
+            };
+            let req = json!({ "op": "stream", "peer": peer, "open": open });
+            let Ok(mut line) = serde_json::to_vec(&req) else {
+                return StreamOpen::NoPath("the request could not be written".into());
+            };
+            line.push(b'\n');
+            if s.write_all(&line).await.is_err() || s.flush().await.is_err() {
+                return StreamOpen::NoPath("the daemon closed the socket".into());
+            }
+            let reply = match tokio::time::timeout(std::time::Duration::from_secs(25), read_line(&mut s, 64 * 1024)).await {
+                Ok(Ok(r)) => r,
+                _ => return StreamOpen::NoPath("the daemon did not answer".into()),
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&reply) else {
+                return StreamOpen::NoPath("the daemon's answer was not understood".into());
+            };
+            if v["ok"].as_bool() == Some(true) {
+                return StreamOpen::Opened(s, v["ack"].clone());
+            }
+            let err = v["err"].as_str().unwrap_or("refused").to_string();
+            match err.strip_prefix("refused: ") {
+                Some(reason) => StreamOpen::Refused(reason.to_string()),
+                None => StreamOpen::NoPath(err),
             }
         }
 

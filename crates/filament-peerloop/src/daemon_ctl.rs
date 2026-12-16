@@ -769,6 +769,7 @@ pub async fn handle_warm_req(
         // answer defensively if it ever reaches here.
         control::ReqKind::Dial { .. } => req.reject("dial not handled here").await,
         control::ReqKind::Pty { .. } => handle_warm_pty(conn, l2_muxes, warm_ptys, tx, req).await,
+        control::ReqKind::Stream { .. } => handle_warm_stream(conn, l2_muxes, tx, req).await,
         control::ReqKind::Resize { .. } => handle_warm_resize(l2_muxes, warm_ptys, req).await,
         control::ReqKind::WarmPtyReason { .. } => handle_warm_pty_reason(req).await,
         control::ReqKind::Exec { .. } => {
@@ -932,6 +933,84 @@ pub async fn handle_warm_open(
             }
         }
     });
+}
+
+/// A stream to `peer` over its held link, for every verb that reaches a member
+/// (see [`control::ReqKind::Stream`]). The daemon opens and waits; the client
+/// only ever sees the answer, then the bytes.
+#[cfg(unix)]
+pub async fn handle_warm_stream(
+    conn: &Conn,
+    l2_muxes: &mut crate::l2::MuxMap,
+    tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>,
+    req: control::Req,
+) {
+    let control::ReqKind::Stream { peer, open } = &req.kind else {
+        return;
+    };
+    let (peer, open) = (peer.clone(), open.clone());
+    let Some((pid, t)) = warm_link_for(conn, &peer) else {
+        log_warm_miss(conn, &peer);
+        req.reject("no warm link to that peer").await;
+        return;
+    };
+    log_warm_pick(conn, &peer, &pid);
+    let mux = l2_muxes
+        .entry(pid.clone())
+        .or_insert_with(|| crate::l2::Mux::new(t, conn.host.clone()))
+        .clone();
+    let tx = tx.clone();
+    let log = conn.log.clone();
+    tokio::spawn(async move {
+        match crate::l2::open_member_stream(&mux, open, Duration::from_secs(15)).await {
+            crate::l2::MemberOpen::Opened(sid, rx, ack) => {
+                let mut sock = req.accept_with(&json!({ "ack": ack })).await;
+                // One line back: a frame to send now the ack is in, or `{}`.
+                let follow = read_one_line(&mut sock).await;
+                if let Some(frame) = follow.as_ref().and_then(|v| v.get("control")).filter(|c| c.is_object()) {
+                    let mut frame = frame.clone();
+                    frame["sid"] = json!(sid);
+                    let _ = mux.transport().send_control(&frame).await;
+                }
+                crate::l2::mux::serve_stream(mux, sid, sock, rx, true, None, None, None).await;
+            }
+            crate::l2::MemberOpen::Refused(reason) => {
+                log.debug(&format!("tunlion: stream to '{peer}' refused by the peer ({reason})"));
+                req.reject(&format!("refused: {reason}")).await;
+            }
+            crate::l2::MemberOpen::Unavailable(why) => {
+                req.reject(&format!("no warm path: {why}")).await;
+            }
+            crate::l2::MemberOpen::Dead(e) => {
+                log.debug(&format!("tunlion: warm link to '{peer}' did not deliver ({e}); dropping it"));
+                let _ = tx.send(filament_transport::net::Ev::DropLink(pid.clone()));
+                req.reject("warm link unresponsive").await;
+            }
+        }
+    });
+}
+
+/// One JSON line off a client socket, read a byte at a time so the stream bytes
+/// that follow are never consumed. None when the client closed, sent no JSON
+/// object, or ran past a small bound.
+#[cfg(unix)]
+async fn read_one_line(sock: &mut tokio::net::UnixStream) -> Option<Value> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    loop {
+        if sock.read(&mut byte).await.ok()? == 0 {
+            return None;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        buf.push(byte[0]);
+        if buf.len() > 4096 {
+            return None;
+        }
+    }
+    serde_json::from_slice::<Value>(&buf).ok().filter(|v| v.is_object())
 }
 
 /// Does the daemon keep the warm link after this open verdict? Only a link

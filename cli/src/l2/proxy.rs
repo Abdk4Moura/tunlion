@@ -725,6 +725,8 @@ fn mesh_peer_known(peer: &str) -> bool {
     crate::devices_load()
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case(peer) || norm(n.as_str()) == want)
+        // A member the owner made is reached over the daemon's link.
+        || crate::device_names::is_key_member_only(peer)
 }
 
 /// Which proxy protocol is waiting for the CONNECT answer.

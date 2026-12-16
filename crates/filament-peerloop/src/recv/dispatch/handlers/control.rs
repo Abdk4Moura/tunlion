@@ -422,6 +422,12 @@ impl RecvLoop<'_> {
                 self.on_l2_open_ack(pid, v).await;
                 Step::Proceed
             }
+            // The acceptor's answer to a stream a verb opened over this link
+            // (`l2::open_member_stream`): delivered to the open's waiter.
+            Some("mount-open-ack") | Some("sync-open-ack") => {
+                self.on_stream_open_ack(pid, v).await;
+                Step::Proceed
+            }
             // L2 (ssh/TCP tunnel) acceptor. Opt-in (TUNLION_L2=1). The
             // capability gate is the proof-verified `trusted` flag on this
             // link (placeholder for L1-a caps); localhost-only is enforced in

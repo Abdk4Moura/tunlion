@@ -76,7 +76,7 @@ pub use imp::{
     try_read, daemon_present, daemon_responds, forward_probe, serve_at, serve_read_at, read_sock_path, try_access_sync,
     try_approve_request, try_bootstrap, try_cap_status, try_deny_request, try_dial,
     try_dial_reason, try_fleet_rendezvous, try_l3_state, try_list_pending, try_list_warm,
-    try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason, try_remote_lockdown,
+    try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason, try_remote_lockdown, try_stream,
     try_reconfigure_to, try_reconfigure_with, try_reload, try_reload_expose, try_resize, try_revocation_sync,
     try_unmount, try_wake, try_depart, warm_pty_end_reason,
 };
@@ -147,6 +147,11 @@ mod imp {
 
     /// Carries this process's pending access ask (`access_ask::pty_ask`) as
     /// the request's `ask`, as the call did before it moved.
+    /// One stream to a member over the daemon's link (see `member_stream`).
+    pub async fn try_stream(peer: &str, open: &Value) -> tunlion_client::StreamOpen {
+        client().try_stream(peer, open).await
+    }
+
     pub async fn try_pty_reason(
         peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
     ) -> std::result::Result<UnixStream, Option<String>> {
@@ -440,6 +445,15 @@ mod imp {
                         let keep = v["keep"].as_bool().unwrap_or(false);
                         let account = v["as"].as_str().filter(|a| tunlion_objects::account_name_ok(a)).map(str::to_string);
                         ReqKind::Pty { peer, session, cols, rows, term, cmd, ask, keep, account }
+                    }
+                    Some("stream") => {
+                        let Some(peer) = v["peer"].as_str().filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_string) else { return };
+                        let open = v["open"].clone();
+                        // An open frame names its type and is one small object.
+                        if !open.is_object() || open["type"].as_str().is_none() || open.to_string().len() > 64 * 1024 {
+                            return;
+                        }
+                        ReqKind::Stream { peer, open }
                     }
                     Some("resize") => {
                         let Some(session) = v["session"].as_str().map(str::to_string) else { return };

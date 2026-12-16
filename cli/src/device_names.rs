@@ -695,11 +695,36 @@ pub(crate) fn member_only_in(
     key_named(known, given, name).is_some_and(|k| members.contains(&k))
 }
 
+/// The pairing record of the device called `name` (its name and pair secret),
+/// if there is one: the one place a verb reads a pairing by name. A member the
+/// owner made has none (it is reached over the daemon's link). Pure over the
+/// store.
+pub(crate) fn pairing_of(name: &str) -> Option<(String, String)> {
+    pairing_in(&crate::devices_load(), &known_devices(), &given_names_here(), name)
+}
+
+/// [`pairing_of`] over its facts. The name may be the pairing's own or the key
+/// name every verb now addresses the device by (the resolver turns a paired
+/// device's name into its key name): both reach the same pairing. Pure.
+pub(crate) fn pairing_in(
+    paired: &[(String, String)],
+    known: &[Known],
+    given: &std::collections::HashMap<[u8; 32], String>,
+    name: &str,
+) -> Option<(String, String)> {
+    if let Some(p) = paired.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        return Some(p.clone());
+    }
+    let key = key_named(known, given, name)?;
+    let own = known.iter().find(|k| k.key == Some(key))?;
+    paired.iter().find(|(n, _)| n.eq_ignore_ascii_case(&own.name)).cloned()
+}
+
 /// Does `name` reach a device here: a pairing of that name, or a member the
 /// owner made (reached over the daemon's link)? The one answer for every verb
 /// that checks its target before it dials. Pure over the stores.
 pub(crate) fn is_reachable_name(name: &str) -> bool {
-    crate::devices_load().iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) || is_key_member_only(name)
+    pairing_of(name).is_some() || is_key_member_only(name)
 }
 
 /// Normalize a name the person is GIVING a device. Says the final name when it
@@ -771,12 +796,27 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
 
 /// [`canonicalize_cmd`] with the daemon's link list (see [`links_for`]). The
 /// store is read lazily: most verbs name no device.
+/// The device `mount` was given, resolved the way every verb resolves one:
+/// `device:/path` (when no remote path was given apart) or a bare device.
+/// Pure over the known devices.
+pub(crate) fn mount_peer_in(peer: &str, remote_given: bool, known: &[Known]) -> Result<String> {
+    if !remote_given && peer.contains(':') {
+        resolve_prefixed(peer, known, false)
+    } else {
+        resolve_arg_in(peer, known)
+    }
+}
+
 pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -> Result<Cmd> {
     let mut cache: Option<Vec<Known>> = None;
     let mut known = || -> Vec<Known> { cache.get_or_insert_with(|| known_labelled(warm.as_ref())).clone() };
     let opt = |v: Option<String>, known: &mut dyn FnMut() -> Vec<Known>| -> Result<Option<String>> {
         v.map(|d| resolve_arg_in(&d, &known())).transpose()
     };
+    let mut cmd = cmd;
+    if let Cmd::Mount { peer: Some(p), remote, .. } = &mut cmd {
+        *p = mount_peer_in(p, remote.is_some(), &known())?;
+    }
     Ok(match cmd {
         Cmd::Shell { peer, ssh, request, for_, args } => {
             Cmd::Shell { peer: opt(account_split(peer)?, &mut known)?, ssh, request, for_, args }
@@ -1175,6 +1215,44 @@ pub(crate) fn addr_facts(
             Some(filament_overlay::addr_v4_from_pubkey(&k).to_string()),
         ),
         None => (seen, v6, v4),
+    }
+}
+
+#[cfg(test)]
+mod pairing_lookup_tests {
+    use super::*;
+
+    /// A paired device is reached by its key name too: the resolver hands
+    /// verbs the key name, and the pairing is filed under the device's name.
+    #[test]
+    fn a_pairing_is_found_by_the_key_name_the_resolver_hands_out() {
+        let key = [9u8; 32];
+        let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+        let known = vec![Known { name: "alpha".into(), key: Some(key), addr: Some(key_name.clone()), is_self: false }];
+        let paired = vec![("alpha".to_string(), "sec".to_string())];
+        let given = std::collections::HashMap::new();
+        assert_eq!(pairing_in(&paired, &known, &given, "alpha").unwrap().1, "sec");
+        assert_eq!(pairing_in(&paired, &known, &given, &key_name).unwrap().1, "sec");
+        assert!(pairing_in(&[], &known, &given, &key_name).is_none());
+    }
+}
+
+#[cfg(test)]
+mod mount_target_tests {
+    use super::*;
+
+    /// `mount boxb:/dir` and `mount boxb /dir` name the device the way every
+    /// other verb does: the member's key name, which is what the daemon places
+    /// its link by. Before, mount passed the typed name through and the daemon
+    /// found no link under it.
+    #[test]
+    fn mount_addresses_a_member_by_the_name_every_verb_resolves_to() {
+        let key = [5u8; 32];
+        let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+        let known = vec![Known { name: "boxb".into(), key: Some(key), addr: Some(key_name.clone()), is_self: false }];
+        assert_eq!(mount_peer_in("boxb:/srv", false, &known).unwrap(), format!("{key_name}:/srv"));
+        assert_eq!(mount_peer_in("boxb", true, &known).unwrap(), key_name);
+        assert_eq!(mount_peer_in("nobody:/x", false, &known).unwrap(), "nobody:/x");
     }
 }
 

@@ -629,7 +629,7 @@ impl RecvLoop<'_> {
                     // short, repeated use that should keep one link warm
                     // for the next one; the warm-hold machine owns the
                     // per-peer cap and the dial policy, not each CLI.
-                    if let ReqKind::Pty { peer, .. } | ReqKind::Exec { peer, .. } | ReqKind::SendLink { peer, .. } = &req.kind {
+                    if let ReqKind::Pty { peer, .. } | ReqKind::Exec { peer, .. } | ReqKind::SendLink { peer, .. } | ReqKind::Stream { peer, .. } = &req.kind {
                         conn.note_warm_use(peer);
                     }
                     // Served against a store read made after it

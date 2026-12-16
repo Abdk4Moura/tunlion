@@ -79,6 +79,16 @@ pub enum ReqKind {
     /// only to resume a send whose warm link died, when the daemon's repaired
     /// link is what reaches the device now.
     SendLink { peer: String, ids: Vec<String>, any: bool },
+    /// ONE stream to a member over the daemon's link, for every verb that
+    /// opens a stream the acceptor answers with an `*-open-ack` (`mount-open`,
+    /// `sync-open`, ...). `open` is the open frame without its `sid`: the
+    /// daemon allocates the sid, sends it, waits for the answer and replies
+    /// `{ok:true, ack}` (or `{ok:false, err}` with `refused: <reason>` when
+    /// the peer refused), then reads ONE line from the client (`{}` or
+    /// `{"control": {...}}`, a frame to send once the ack is in) and bridges
+    /// the raw bytes both ways. A member has no cold dial: this is how it is
+    /// reached.
+    Stream { peer: String, open: serde_json::Value },
     /// Run the ssh `shell-bootstrap` over the daemon's warm link instead of a
     /// fresh cold establish: return `peer`'s ssh host keys + login. Nothing is
     /// installed on the peer. The reply is deferred (it awaits the
@@ -180,6 +190,7 @@ impl ReqKind {
             ReqKind::Open { .. } => "Open",
             ReqKind::Dial { .. } => "Dial",
             ReqKind::Pty { .. } => "Pty",
+            ReqKind::Stream { .. } => "Stream",
             ReqKind::Resize { .. } => "Resize",
             ReqKind::WarmPtyReason { .. } => "WarmPtyReason",
             ReqKind::Exec { .. } => "Exec",
