@@ -19,6 +19,99 @@ class Settled(unittest.TestCase):
         self.assertTrue(oracle.settled(want, l3, fresh))
 
 
+class FleetHistories(unittest.TestCase):
+    """The starting states of the real fleet: a build mix and a legacy join."""
+
+    def fleet(self, previous):
+        s = m.initial(["a", "b", "c"], previous)
+        return s
+
+    def test_the_legacy_invitation_needs_the_previous_build_at_both_ends(self):
+        s = m.apply(self.fleet(["a", "b"]), "setup", {"d": "a"})
+        self.assertIn(("legacy_join", {"d": "b"}), m.enabled(s))
+        self.assertNotIn(("legacy_join", {"d": "c"}), m.enabled(s), "c runs the build under test: it has no such flow")
+        head_owner = m.apply(self.fleet(["b"]), "setup", {"d": "a"})
+        self.assertNotIn(("legacy_join", {"d": "b"}), m.enabled(head_owner), "the owner's build makes the file")
+
+    def test_a_delegated_device_is_a_member_to_every_purpose(self):
+        s = m.apply(m.apply(self.fleet(["a", "b"]), "setup", {"d": "a"}), "legacy_join", {"d": "b"})
+        want = m.expect(s)
+        self.assertEqual(want["members"], ["a", "b"])
+        self.assertTrue(want["listing"]["a>b"])
+        self.assertTrue(want["l3"]["a>b"])
+        self.assertFalse(want["notice"]["a>b"], "a member is never another owner's device")
+        self.assertFalse(want["ignored"]["a>b"], "a member's l3-announce is never ignored")
+        self.assertEqual(want["exec"]["a>b"], "not-granted")
+
+    def test_an_upgrade_changes_the_build_and_nothing_else(self):
+        s = m.apply(m.apply(self.fleet(["a", "b"]), "setup", {"d": "a"}), "legacy_join", {"d": "b"})
+        t = m.apply(s, "upgrade", {"d": "b"})
+        self.assertEqual(t.d("b").version, m.HEAD)
+        self.assertEqual(m.expect(t), m.expect(s), "what every consumer must observe does not depend on the build")
+        with self.assertRaises(m.Refused):
+            m.apply(t, "upgrade", {"d": "b"})
+
+    def test_no_journey_of_the_default_mesh_offers_the_fleet_actions(self):
+        names = {n for n, _ in m.enabled(m.initial(["a", "b", "c"]))}
+        self.assertFalse(names & {"legacy_join", "upgrade"})
+
+    def test_the_fleet_journeys_are_valid_in_the_model(self):
+        from . import journeys
+
+        for name, (labels, previous, actions) in journeys.FLEET_JOURNEYS.items():
+            s = m.initial(labels, previous)
+            for step in actions:
+                s = m.apply(s, *step)
+
+
+class OneMembership(unittest.TestCase):
+    """Two membership answers in one daemon: the listing says member, the daemon
+    meets the same device as another owner's and ignores its l3-announce."""
+
+    def setUp(self):
+        s = m.initial(["a", "b"])
+        self.s = m.apply(m.apply(s, "setup", {"d": "a"}), "owned_join", {"d": "b"})
+
+    def test_agreement_is_silent(self):
+        want = m.expect(self.s)
+        obs = {"listing": dict(want["listing"]), "notice": {"a>b": False}, "ignored": {"a>b": False}}
+        self.assertEqual(oracle.compare(self.s, obs), [])
+
+    def test_a_listed_member_met_as_another_owners_device_is_a_divergence(self):
+        bad = oracle.compare(self.s, {"listing": {"a>b": True}, "notice": {"a>b": True}})
+        self.assertEqual([b["what"] for b in bad], ["notice a>b"])
+        self.assertEqual(bad[0]["decision"], "membership")
+
+    def test_an_ignored_announce_from_a_member_is_a_divergence(self):
+        bad = oracle.compare(self.s, {"ignored": {"b>a": True}})
+        self.assertEqual([b["what"] for b in bad], ["ignored b>a"])
+
+    def test_a_member_the_listing_leaves_out_is_a_divergence(self):
+        bad = oracle.compare(self.s, {"listing": {"a>b": False}})
+        self.assertEqual([b["what"] for b in bad], ["listing a>b"])
+
+
+class NoStaleUpNoStaleDown(unittest.TestCase):
+    """devices, reach and a real exec are three views of one link."""
+
+    def test_three_agreeing_views_are_silent(self):
+        self.assertEqual(oracle.views_disagree({"a>b": {"devices": True, "reach": True, "exec": True},
+                                                "b>a": {"devices": False, "reach": False, "exec": False}}), [])
+
+    def test_exec_works_while_devices_says_offline(self):
+        bad = oracle.views_disagree({"a>b": {"devices": False, "reach": False, "exec": True}})
+        self.assertEqual([b["what"] for b in bad], ["views a>b"])
+
+    def test_devices_says_up_while_nothing_reaches(self):
+        bad = oracle.views_disagree({"a>b": {"devices": True, "reach": False, "exec": False}})
+        self.assertEqual(len(bad), 1)
+
+    def test_compare_carries_the_views(self):
+        s = m.apply(m.initial(["a", "b"]), "setup", {"d": "a"})
+        bad = oracle.compare(s, {"views": {"a>b": {"devices": False, "reach": False, "exec": True}}})
+        self.assertEqual(bad[0]["decision"], "link_online")
+
+
 class EveryRuleIsDriven(unittest.TestCase):
     def test_every_model_rule_has_a_real_driver(self):
         """A rule the model has and the driver cannot do is a decision nothing

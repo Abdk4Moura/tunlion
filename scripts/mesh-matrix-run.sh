@@ -8,7 +8,8 @@ mkdir -p mesh-out
 args=(--mesh netns --service "$service" --tunlion "$PWD/bin/tunlion" --backend-py "$MESH_PY" --backend-dir "$PWD/backend")
 run() { sudo env "PATH=$PATH" RULEBOOK_UID="$(id -u)" RULEBOOK_DIAG="$PWD/mesh-out/diag" RULEBOOK_L3="${RULEBOOK_L3:-kernel}" python3 -m "$@"; }
 case "$mode" in
-  journeys) run proofs.rulebook.run --journey all "${args[@]}" --lane "$lane" --out "mesh-out/journeys-$lane.json"; rc=$? ;;
+  journeys) prev=(); [ -x "$PWD/bin-prev/tunlion" ] && prev=(--previous-tunlion "$PWD/bin-prev/tunlion" --require-previous)
+            run proofs.rulebook.run --journey all "${args[@]}" "${prev[@]}" --lane "$lane" --out "mesh-out/journeys-$lane.json"; rc=$? ;;
   fuzz) run proofs.rulebook.fuzz "${args[@]}" --seqs "${SEQS_PER_SHARD:-20}" --len "${RULEBOOK_LEN:-8}" \
           --seed "$((shard * 1000 + $(date +%s) % 1000))" --lane "$lane" --out "mesh-out/fuzz-$lane-$shard.json"; rc=$? ;;
 esac

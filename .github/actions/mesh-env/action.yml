@@ -5,9 +5,13 @@ runs:
   steps:
     - uses: actions/download-artifact@v4
       with: {name: tunlion-bin, path: bin}
+    - uses: actions/download-artifact@v4
+      continue-on-error: true      # only the journeys need the previous build
+      with: {name: tunlion-prev-bin, path: bin-prev}
     - shell: bash
       run: |
         chmod +x bin/tunlion
+        [ -f bin-prev/tunlion ] && chmod +x bin-prev/tunlion || true
         python3 -m venv "$RUNNER_TEMP/venv"
         "$RUNNER_TEMP/venv/bin/pip" install -q -r backend/requirements.txt
         sudo apt-get install -y -q iptables iproute2 >/dev/null

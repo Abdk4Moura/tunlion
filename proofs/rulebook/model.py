@@ -13,7 +13,17 @@ A device's HISTORY is how it got where it is:
              the name the owner signed
   primary    holds an owner key (the first device after setup, or any owned
              device after `owner add`)
+  delegated  joined by the legacy signed invitation file (`filament-invite:v2:`,
+             `tunlion join <file>`), a flow only the PREVIOUS build has: a
+             delegated pairing record (caps [transfer], an expiry) that the
+             owner's mesh counts as a member like any other. It is a starting
+             state: only a device on the previous build can reach it.
   revoked    removed by the owner
+
+A device also has a build: `head` (the build under test) or `previous` (the
+last release, or the parent commit). A fleet mid-upgrade has both; the rules
+below do not depend on the build, which is the point: a member is a member to
+every purpose whichever build answers.
 
 Membership is ONE notion: a device is a member iff its history is code, group,
 ownedkey or primary. Every purpose (L3 route, name, exec, send) asks it.
@@ -24,7 +34,9 @@ from dataclasses import dataclass, field, replace
 from itertools import product
 
 FRESH, CODE, GROUP, OWNEDKEY, PRIMARY, REVOKED = "fresh", "code", "group", "ownedkey", "primary", "revoked"
-MEMBER = {CODE, GROUP, OWNEDKEY, PRIMARY}
+DELEGATED = "delegated"
+MEMBER = {CODE, GROUP, OWNEDKEY, PRIMARY, DELEGATED}
+HEAD, PREVIOUS = "head", "previous"
 OWNER_DEVICE = {CODE, OWNEDKEY, PRIMARY}
 
 
@@ -58,8 +70,10 @@ class State:
         return [l for l, _ in self.devs]
 
 
-def initial(labels) -> State:
-    return State(devs=tuple((l, Dev()) for l in sorted(labels)))
+def initial(labels, previous=()) -> State:
+    """A mesh with nothing in it. `previous` lists the devices running the
+    previous build (the starting state of an upgrade journey)."""
+    return State(devs=tuple((l, Dev(version=PREVIOUS if l in previous else HEAD)) for l in sorted(labels)))
 
 
 def is_member(s: State, l) -> bool:
@@ -119,6 +133,24 @@ def r_owned_join(s, d):
     _joinable(s, d, "ownedkey")
     # The key's name is signed at creation; here it is the label.
     return s.with_dev(d, replace(s.d(d), hist=OWNEDKEY, name=host_name(d)))
+
+
+def r_legacy_join(s, d):
+    """The legacy invitation file: the owner's previous build makes it
+    (`add --for device --via file`), the joiner's previous build claims it
+    (`join <file>`). The new build has no such flow."""
+    p = _joinable(s, d, "legacy")
+    _need(s.d(d).version == PREVIOUS, f"{d} is not on the previous build, which alone joins by invitation file")
+    _need([x for x in p if s.d(x).version == PREVIOUS], "no previous-build owner-key device to make the invitation")
+    return s.with_dev(d, replace(s.d(d), hist=DELEGATED, name=host_name(d)))
+
+
+def r_upgrade(s, d):
+    """The device's daemon is stopped and started again on the build under
+    test, in place: same config directory, same key, same records."""
+    _need(s.d(d).version == PREVIOUS, f"{d} is not on the previous build")
+    _need(s.d(d).online, f"{d} is offline")
+    return s.with_dev(d, replace(s.d(d), version=HEAD))
 
 
 def r_owner_add(s, d):
@@ -199,6 +231,8 @@ RULES = {
     "code_join": (("d",), r_code_join),
     "group_join": (("d",), r_group_join),
     "owned_join": (("d",), r_owned_join),
+    "legacy_join": (("d",), r_legacy_join),
+    "upgrade": (("d",), r_upgrade),
     "owner_add": (("d",), r_owner_add),
     "rename": (("d",), r_rename),
     "remove": (("d",), r_remove),
@@ -314,8 +348,22 @@ def expect(s: State) -> dict:
     # A group-key member's name is whatever it calls itself, no owner signed one.
     named = [b for b in members if s.d(b).hist != GROUP]
     names = {a: {b: s.d(b).name + (NAME_SUFFIX if s.d(b).ghost and b != a else "") for b in named} for a in on}
+    # ONE membership: every purpose asks the engine and gets the answer the
+    # others get. A member is listed by every member's `devices`, is never met
+    # with "a device of another owner" and never has its l3-announce ignored as
+    # "not a member". (Two answers in one daemon is the fleet bug of F-fleet.)
+    listing, notice, ignored = {}, {}, {}
+    for a in on:
+        for b in ls:
+            if a == b:
+                continue
+            listing[f"{a}>{b}"] = b in members
+            if b in on:
+                notice[f"{a}>{b}"] = False
+                ignored[f"{a}>{b}"] = False
     return {
         "members": members,
+        "listing": listing, "notice": notice, "ignored": ignored,
         "l3": l3, "dns": dns, "links": links,
         "names": names,
         "exec": execs, "send": sends,

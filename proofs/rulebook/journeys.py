@@ -87,3 +87,66 @@ JOURNEYS = {
     "group_join": (["a", "c"], GROUP_JOIN),
     "restart": (["a", "b"], RESTART),
 }
+
+
+# ----------------------------------------------------------------- fleet-shaped
+# A journey that starts from a history the real fleet has, not from fresh
+# meshes: (labels, previous, actions). `previous` names the devices that run
+# the PREVIOUS build (the last release, or the parent commit: --previous-tunlion
+# or RULEBOOK_PREVIOUS_BIN) until an `upgrade` step moves them. The histories
+# are made by the flows that make them, never by writing files:
+#   1  legacy_join   the previous build's invitation file (`add --for device
+#                    --out`, `join FILE`): a delegated record (caps [transfer],
+#                    an expiry), a member the owner's mesh counts
+#   2  reset_device, then a join again: the owner still lists the abandoned key
+#   3  upgrade       one device on the previous build while the others moved
+# Reach by IP and name is observed for every pair after every step; after each
+# stage every ordered pair also runs a real exec, and the oracle compares the four membership answers (listing, hello and
+# announce, the "another owner" notice) and the three views of every link
+# (devices, reach, exec).
+
+def _probes(labels):
+    out = []
+    for a in labels:
+        for b in labels:
+            if a != b:
+                out.append(("exec", {"a": a, "b": b}))
+    return out
+
+
+# (a) Upgrade in place of a fleet with histories 1, 2 and 3.
+FLEET_UPGRADE = [
+    ("setup", {"d": "a"}),
+    ("legacy_join", {"d": "b"}),
+    ("code_join", {"d": "c"}),
+    ("reset_device", {"d": "c"}),
+    ("code_join", {"d": "c"}),
+    ("grant", {"a": "a", "b": "b"}),
+    *_probes(["a", "b", "c"]),
+    ("upgrade", {"d": "a"}),       # the owner first: the others still on the previous build
+    *_probes(["a", "b", "c"]),
+    ("upgrade", {"d": "b"}),
+    *_probes(["a", "b", "c"]),
+    ("upgrade", {"d": "c"}),
+    ("rename", {"d": "b"}),        # an owner action on the delegated device: it must fully apply
+    *_probes(["a", "b", "c"]),
+    ("remove", {"d": "b"}),        # and the removal of it too
+    *_probes(["a", "c"]),
+]
+
+# (b) One device stays on the previous build while the others run the one under test.
+FLEET_MIXED = [
+    ("setup", {"d": "a"}),
+    ("code_join", {"d": "b"}),
+    ("code_join", {"d": "c"}),
+    ("grant", {"a": "a", "b": "c"}),
+    *_probes(["a", "b", "c"]),
+    ("restart", {"d": "a"}),
+    ("owner_add", {"d": "b"}),
+    *_probes(["a", "b", "c"]),
+]
+
+FLEET_JOURNEYS = {
+    "fleet_upgrade": (["a", "b", "c"], ["a", "b", "c"], FLEET_UPGRADE),
+    "fleet_mixed": (["a", "b", "c"], ["c"], FLEET_MIXED),
+}
