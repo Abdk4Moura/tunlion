@@ -19,5 +19,16 @@ class Settled(unittest.TestCase):
         self.assertTrue(oracle.settled(want, l3, fresh))
 
 
+class EveryRuleIsDriven(unittest.TestCase):
+    def test_every_model_rule_has_a_real_driver(self):
+        """A rule the model has and the driver cannot do is a decision nothing
+        checks against the product. (Fixed journeys cover only some rules; the
+        rest run in the random sequences. See F54.)"""
+        from . import real
+
+        undriven = [r for r in m.RULES if not hasattr(real.LocalMesh, f"do_{r}")]
+        self.assertEqual(undriven, [], "rules real.py never handles")
+
+
 if __name__ == "__main__":
     unittest.main()

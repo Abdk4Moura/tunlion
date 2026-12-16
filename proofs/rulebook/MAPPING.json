@@ -223,9 +223,9 @@
         "cli/src/freeze_cmd.rs::remove_cmd",
         "cli/src/pair_cmd.rs::enrolment_outcome"
       ],
-      "guard": null,
+      "guard": "proofs/rulebook/test_oracle.py::test_every_model_rule_has_a_real_driver",
       "second_sources": [],
-      "guard_gap": "the rule book's own oracle and journeys are the guard (proofs/rulebook/journeys.py, J1)"
+      "guard_gap": "the guard checks every model rule has a driver; a fixed journey exists for 8 of 15 owner rules only (group_join, restart, partition, heal have none, they run in the random sequences): F54"
     },
     "owner_ceremony": {
       "says": "Every owner-signed action (freeze, unfreeze, rename, remove, grant, revoke, never, owner enrol, join keys, credential add) goes through one ceremony: begin (mode from terminal and flags), ask (one consent, per-item choices), finish (sign behind the owner key / queue / challenge), result.",
