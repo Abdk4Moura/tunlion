@@ -116,9 +116,6 @@ impl RecvIdentity for SlowIdentity {
     fn device_cert_revoked(&self, _: &[u8; 32]) -> bool {
         false
     }
-    fn device_tombstoned(&self, _: &[u8; 32]) -> bool {
-        false
-    }
     fn sibling_admissible(&self, _: &[u8; 32]) -> bool {
         false
     }
@@ -140,9 +137,6 @@ impl RecvIdentity for SlowIdentity {
     }
     fn is_armed(&self) -> bool {
         false
-    }
-    fn verify_and_store_roster(&self, _: &Value, _: &[u8; 32], _: u64) -> anyhow::Result<bool> {
-        Ok(false)
     }
     fn verify_depart(
         &self,

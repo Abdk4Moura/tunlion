@@ -168,25 +168,6 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
             // A row whose key no record holds (an owner's device known by its
             // signed Enrol) is not the record that happens to share its name.
             let is_record = key.is_none_or(|k| record_keys.contains(&k));
-            if *tier == crate::fleet_ui::devices::DeviceTier::MeshRoster {
-                // Known by name and key from the owner's roster, never in
-                // contact here: nothing is granted here and liveness is
-                // unknown (#217).
-                return json!({
-                    "name": n,
-                    "tier": tier_word(*tier),
-                    "ephemeral": false,
-                    "channel": Value::Null,
-                    "caps": [],
-                    "state": "active",
-                    "lastSeen": Value::Null,
-                    "address": "",
-                    "mesh": crate::l3::device_host(n, mesh_name.as_deref()),
-                    "online": Value::Null,
-                    "route": Value::Null,
-                    "status": Value::Null,
-                });
-            }
             let (last_seen, v6, v4) = if is_record { devices_info(n).unwrap_or((0, None, None)) } else { (0, None, None) };
             let addr = v6.clone().or_else(|| v4.clone()).unwrap_or_default();
             let mesh = crate::l3::device_host(n, mesh_name.as_deref());
@@ -615,8 +596,6 @@ pub(crate) fn key_member_row(
     })
 }
 
-/// The row's tier in the words the window's rows use. `MESH` is one of
-/// your devices known only from your owner's roster.
 /// `capEnds` for a `devices --json` row: each capability in `caps` that ends
 /// on its own, with the end the gates hold it to (the earliest end applies),
 /// e.g. `{"shell": 1796036400}`. A grant from an approved ask has one; it
@@ -631,13 +610,13 @@ fn cap_ends_json(name: &str, caps: &Value, now: u64) -> Value {
     Value::Object(out)
 }
 
+/// The row's tier in the words the window's rows use.
 pub(crate) fn tier_word(t: crate::fleet_ui::devices::DeviceTier) -> &'static str {
     use crate::fleet_ui::devices::DeviceTier as T;
     match t {
         T::Fleet => "FLEET",
         T::External => "EXTERNAL",
         T::NeedsReview => "NEEDS REVIEW",
-        T::MeshRoster => "MESH",
         T::Paired => "PAIRED",
         T::Ephemeral => "EPHEMERAL",
     }

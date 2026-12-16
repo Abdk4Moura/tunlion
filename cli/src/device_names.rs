@@ -271,26 +271,24 @@ pub(crate) fn given_names_here() -> std::collections::HashMap<[u8; 32], String> 
 }
 
 /// Of `enrolled`, the ones no row lists yet: no record holds their key (as
-/// `deviceCert.devicePub`) and no roster row names their key. Pure.
-pub(crate) fn enrolled_unlisted(enrolled: &[[u8; 32]], records: &[serde_json::Value], roster_pubs: &[String]) -> Vec<[u8; 32]> {
+/// `deviceCert.devicePub`). Pure.
+pub(crate) fn enrolled_unlisted(enrolled: &[[u8; 32]], records: &[serde_json::Value]) -> Vec<[u8; 32]> {
     enrolled
         .iter()
         .filter(|d| {
             let hex = hex::encode(d);
             !records.iter().any(|r| r["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
-                && !roster_pubs.iter().any(|p| p == &hex)
         })
         .copied()
         .collect()
 }
 
 /// Every device this machine knows, from `records` (the device store), the
-/// names of paired devices, the owner-signed roster and the key members.
+/// names of paired devices and the key members.
 /// A key member with a record is known once, by the record's name. Pure.
 pub(crate) fn known_from(
     records: &[serde_json::Value],
     paired: &[String],
-    roster: &[String],
     key_members: &[[u8; 32]],
 ) -> Vec<Known> {
     let mut known: Vec<Known> = records
@@ -300,7 +298,7 @@ pub(crate) fn known_from(
             Some(Known { name, key: record_key(r), addr: None, is_self: false })
         })
         .collect();
-    for n in paired.iter().chain(roster) {
+    for n in paired {
         if !known.iter().any(|k| &k.name == n) {
             known.push(Known::named(n));
         }
@@ -412,7 +410,7 @@ pub(crate) fn key_named(
 }
 
 /// Every device this machine knows: each stored record (with or without a
-/// pair secret), each sibling on the owner-signed roster, and each device
+/// pair secret) and each device
 /// that is a member of this mesh through a join key.
 pub(crate) fn known_devices() -> Vec<Known> {
     // One read of the records (the listing's snapshot inside a scope): the
@@ -423,7 +421,7 @@ pub(crate) fn known_devices() -> Vec<Known> {
         .filter(|d| d["secret"].as_str().is_some())
         .filter_map(|d| d["name"].as_str().map(str::to_string))
         .collect();
-    let known = known_from(&records, &paired, &crate::roster::roster_device_names(), &member_keys_here());
+    let known = known_from(&records, &paired, &member_keys_here());
     let given = given_names_here();
     let known = match crate::overlay::existing_pubkey_bytes() {
         Some(me) => with_this_device(known, me, given.get(&me).cloned().unwrap_or_else(crate::display_name)),
@@ -1077,7 +1075,7 @@ mod tests {
     fn an_enrolled_device_is_addressed_by_the_name_its_link_says() {
         use filament_peerloop::device_ref::{short_key, DeviceRef};
         let (a, b) = ([0xa1; 32], [0xb2; 32]);
-        let known = known_from(&[], &[], &[], &union_member_keys(&[a], &[a, b]));
+        let known = known_from(&[], &[], &union_member_keys(&[a], &[a, b]));
         assert_eq!(known.len(), 2, "one device is known once, whichever way it is a member");
         let labels: std::collections::HashMap<[u8; 32], String> =
             [(a, "dovm".to_string()), (b, short_key(&b))].into();
@@ -1091,17 +1089,17 @@ mod tests {
     #[test]
     fn a_key_member_is_known_by_its_petname_else_its_key_name() {
         let (a, b) = ([0xa1; 32], [0xb2; 32]);
-        let known = known_from(&[rec("runner-1", b)], &names(&["home-box"]), &names(&["mac"]), &[a, b]);
+        let known = known_from(&[rec("runner-1", b)], &names(&["home-box"]), &[a, b]);
         let names_of: Vec<&str> = known.iter().map(|k| k.name.as_str()).collect();
-        assert_eq!(names_of, vec!["runner-1", "home-box", "mac", "a1a1a1a1a1a1a1a1a1a1"]);
-        assert_eq!(known[3].key, Some(a));
+        assert_eq!(names_of, vec!["runner-1", "home-box", "a1a1a1a1a1a1a1a1a1a1"]);
+        assert_eq!(known[2].key, Some(a));
         assert_eq!(known.iter().filter(|k| k.key == Some(b)).count(), 1);
     }
 
     #[test]
     fn a_key_name_or_unique_key_prefix_resolves_to_the_device() {
         let (a, b) = ([0xa1; 32], [0xb2; 32]);
-        let known = known_from(&[rec("runner-1", b)], &names(&["home-box"]), &[], &[a, b]);
+        let known = known_from(&[rec("runner-1", b)], &names(&["home-box"]), &[a, b]);
         let full_a = hex::encode(a);
         for typed in ["a1a1a1a1a1a1a1a1a1a1"] {
             assert_eq!(resolve_known(typed, &known), Resolution::Exact("a1a1a1a1a1a1a1a1a1a1".into()));
@@ -1124,7 +1122,7 @@ mod tests {
     #[test]
     fn a_petnamed_key_member_is_addressed_by_its_key_name() {
         let (a, b) = ([0xa1; 32], [0xb2; 32]);
-        let known = known_from(&[rec("runner-1", a), rec("laptop", b)], &names(&["laptop"]), &[], &[a, b]);
+        let known = known_from(&[rec("runner-1", a), rec("laptop", b)], &names(&["laptop"]), &[a, b]);
         assert_eq!(resolve_known("runner-1", &known), Resolution::Exact("a1a1a1a1a1a1a1a1a1a1".into()));
         assert_eq!(resolve_known("Runner 1", &known), Resolution::Unique("a1a1a1a1a1a1a1a1a1a1".into()));
         assert_eq!(resolve_known(&hex::encode(a), &known), Resolution::Unique("a1a1a1a1a1a1a1a1a1a1".into()));
@@ -1139,7 +1137,7 @@ mod tests {
         let mut b = [0x11; 32];
         a[31] = 1;
         b[31] = 2;
-        let known = known_from(&[], &[], &[], &[a, b]);
+        let known = known_from(&[], &[], &[a, b]);
         // Both have the same key name, so the key name alone is ambiguous too.
         let kn = filament_peerloop::device_ref::DeviceRef::for_key(&a, None).key_name;
         assert!(matches!(resolve_known(&kn, &known), Resolution::Ambiguous(_)), "one name, two keys");

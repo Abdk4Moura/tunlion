@@ -286,9 +286,6 @@ impl HostServices for TestHost {
     fn channel_of(&self, secret: &str) -> String {
         format!("channel-of-{secret}")
     }
-    fn roster_snapshot_json(&self) -> Option<String> {
-        None
-    }
     fn fleet_rv_present(&self) -> bool {
         self.fleet_rv
     }

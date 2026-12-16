@@ -1051,9 +1051,6 @@ mod tests {
         fn channel_of(&self, secret: &str) -> String {
             NoHost.channel_of(secret)
         }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            NoHost.roster_snapshot_json()
-        }
         fn fleet_rv_present(&self) -> bool {
             false
         }

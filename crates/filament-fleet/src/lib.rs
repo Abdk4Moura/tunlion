@@ -69,6 +69,14 @@ pub struct Verified {
 ///
 /// Order matters for what an error MEANS, not for what passes: all three checks
 /// are required.
+///
+/// What this decides and what it does not. The possession proof is
+/// `Announce::verify(cb)`: the sender holds the announced key, on THIS link. The
+/// certificate says which owner the key claims and until when (the link's
+/// deadline); it is no proof of membership, because a removed device still
+/// holds a valid owner-signed one. Whether the key is a member is decided by
+/// the access store alone (`DeviceStore::sibling_admissible`), by the key proved
+/// here, never by this verdict.
 pub fn verify_hello(
     v: &Value,
     cb: &[u8],

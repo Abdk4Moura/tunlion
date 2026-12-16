@@ -1450,7 +1450,7 @@ async fn recv_run(
     let last_sweep = Instant::now();
     // The lapsed sweep and the LAN state file run OFF the loop (see their
     // sites below); each keeps at most one job in flight.
-    let sweep_job: Option<tokio::task::JoinHandle<(usize, Option<String>)>> = None;
+    let sweep_job: Option<tokio::task::JoinHandle<usize>> = None;
     let lan_state_job: Option<tokio::task::JoinHandle<()>> = None;
     // Local discovery rounds being planned on the StoreLane: the periodic one
     // (at most one in flight) and one per device a beacon was heard from, by
@@ -1460,13 +1460,11 @@ async fn recv_run(
     let lan_beacon_planning: HashMap<String, Instant> = HashMap::new();
     // Whether the delisted-sibling store problem was already said (once per
     // episode, not every sweep).
-    let delisted_problem_said = false;
     let last_renewal_check = Instant::now();
     let last_route_reconcile = Instant::now();
     let last_wg_check = Instant::now();
     // Owner-only roster push: mint + push the mesh roster on membership change,
     // validity refresh, or a newly-established link.
-    let last_roster_push = Instant::now();
     let last_gossip = Instant::now();
     let gossip_cursor: usize = 0;
     let hello_sent: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
@@ -1749,11 +1747,9 @@ async fn recv_run(
             lan_state_job,
             lan_round_planning,
             lan_beacon_planning,
-            delisted_problem_said,
             last_renewal_check,
             last_route_reconcile,
             last_wg_check,
-            last_roster_push,
             last_gossip,
             gossip_cursor,
             hello_sent,

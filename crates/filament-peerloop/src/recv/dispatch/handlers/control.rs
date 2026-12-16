@@ -185,10 +185,6 @@ impl RecvLoop<'_> {
                 self.on_depart(pid, v);
                 Step::Proceed
             }
-            Some("roster") => {
-                self.on_roster(v);
-                Step::Proceed
-            }
             Some(crate::authkey_access::AUTHKEY_HELLO_TYPE)
                 if self.conn.links.contains_key(&pid) =>
             {

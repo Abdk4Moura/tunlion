@@ -144,7 +144,6 @@ impl RecvLoop<'_> {
             ticks: Ticks {
                 ref mut last_sweep,
                 ref mut sweep_job,
-                ref mut delisted_problem_said,
                 ..
             },
             ..
@@ -163,7 +162,7 @@ impl RecvLoop<'_> {
         // that was never paused (chaos finding d5fc523a8b, O11), and 100 to
         // 220 ms per sweep with only the disk loaded.
         if sweep_job.as_ref().is_some_and(|j| j.is_finished()) {
-            if let Some(Ok((lapsed, problem))) = match sweep_job.take() {
+            if let Some(Ok(lapsed)) = match sweep_job.take() {
                 Some(j) => Some(j.await),
                 None => None,
             } {
@@ -173,22 +172,13 @@ impl RecvLoop<'_> {
                         log.paint(Tone::Warn, log.glyph_warn())
                     ));
                 }
-                match problem {
-                    Some(why) if !*delisted_problem_said => {
-                        *delisted_problem_said = true;
-                        log.critical(&format!("fleet: delisted-sibling store: {why}"));
-                    }
-                    Some(_) => {}
-                    None => *delisted_problem_said = false,
-                }
             }
         }
         if daemon && sweep_job.is_none() && last_sweep.elapsed() >= Duration::from_secs(30) {
             *last_sweep = Instant::now();
             let store = ports.store.clone();
             *sweep_job = Some(tokio::task::spawn_blocking(move || {
-                let lapsed = store.devices_sweep_lapsed(filament_id::now_secs());
-                (lapsed, store.delisted_siblings_problem())
+                store.devices_sweep_lapsed(filament_id::now_secs())
             }));
         }
     }
@@ -376,37 +366,6 @@ impl RecvLoop<'_> {
             for pid in live {
                 ports.identity.maybe_request_cert_renewal(&conn, &pid).await;
             }
-        }
-    }
-
-    /// The roster push to the server (budget phase `roster-push`).
-    pub(in crate::recv::dispatch) fn roster_push(&mut self) {
-        let RecvLoop {
-            ref mut conn,
-            ref mut loop_budget,
-            run: RunArgs {
-                daemon,
-                ..
-            },
-            ticks: Ticks {
-                ref mut last_roster_push,
-                ..
-            },
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        // ROSTER (v1, owner-only): push the mesh roster over live links on a
-        // membership change, a validity refresh, or a newly-established link.
-        // Runs faster than the sweep so a new link gets the roster promptly.
-        // The mint (a state-file write) and the pushes run off the loop; this
-        // starts a round every 5 s and applies a finished one on any pass.
-        loop_budget.enter("roster-push");
-        if daemon {
-            let due = last_roster_push.elapsed() >= Duration::from_secs(5);
-            if due {
-                *last_roster_push = Instant::now();
-            }
-            conn.roster_maintenance(due);
         }
     }
 

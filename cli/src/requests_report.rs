@@ -40,10 +40,8 @@ pub(crate) fn own_devices<'a>(active: &[&'a Value], perms: &[Value]) -> Vec<&'a 
             .to_string()
     };
     let temporary = |d: &Value| d["ephemeral"].as_bool() == Some(true) || tier(d) == "EPHEMERAL";
-    // MESH: one of your devices known from your owner's roster, not yet in
-    // contact here. Still yours.
     let mine: Vec<&Value> =
-        active.iter().copied().filter(|d| !temporary(d) && matches!(tier(d).as_str(), "FLEET" | "MESH")).collect();
+        active.iter().copied().filter(|d| !temporary(d) && tier(d) == "FLEET").collect();
     if !mine.is_empty() {
         return mine;
     }
@@ -268,15 +266,14 @@ mod tests {
     }
 
     /// On a joined device (a Mac): the owner it paired with, a fleet sibling
-    /// indexed without a pair secret, and one known only from the owner's
-    /// roster are all yours. The rows carry their own tier; there are no
-    /// perms rows for the last one. It counted "1 of 1".
+    /// indexed without a pair secret are yours. The rows carry their own
+    /// tier.
     #[test]
-    fn a_joined_device_counts_its_siblings_and_roster_devices() {
+    fn a_joined_device_counts_its_siblings() {
         let devices = vec![
             json!({"name": "dvps", "tier": "FLEET", "state": "active", "online": true, "caps": []}),
             json!({"name": "studio", "tier": "FLEET", "state": "active", "online": false, "caps": []}),
-            json!({"name": "laptop", "tier": "MESH", "state": "active", "online": null, "caps": []}),
+            json!({"name": "laptop", "tier": "FLEET", "state": "active", "online": null, "caps": []}),
             json!({"name": "friend", "tier": "EXTERNAL", "state": "active", "online": true, "caps": []}),
         ];
         let r = report(&[], None, &devices, &[], NOW);

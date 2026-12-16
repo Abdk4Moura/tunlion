@@ -250,10 +250,6 @@ pub struct MountTransport {
 /// The non-terminal host facts `Conn` reads. Same rationale as [`LogSink`]: one
 /// owned object per session, implemented by the CLI over its own modules.
 ///
-/// `roster_snapshot_json` deliberately returns JSON TEXT, not a `serde_json`
-/// `Value`, so this crate keeps no serde dependency and the returned blob's
-/// ownership is unambiguous; the caller parses it exactly once.
-///
 /// The mesh and overlay-key methods exist only with the `mesh` Cargo feature
 /// (enabled by default). Disabling it removes those ports and the mesh module,
 /// not common identity, authorization or stream multiplexing.
@@ -398,9 +394,6 @@ pub trait HostServices: Send + Sync + 'static {
     fn relay_forbidden(&self) -> bool;
     /// The rendezvous channel for a pair secret (frozen protocol derivation).
     fn channel_of(&self, secret: &str) -> String;
-    /// The owner-signed roster blob, serialized, or `None` when this device has
-    /// no owner key or minting fails.
-    fn roster_snapshot_json(&self) -> Option<String>;
     /// Is there a fleet rendezvous value on this machine at all?
     fn fleet_rv_present(&self) -> bool;
     /// This machine's short host label, as the mesh uses it for its device name.
@@ -819,9 +812,6 @@ impl HostServices for NoHost {
     fn channel_of(&self, _secret: &str) -> String {
         String::new()
     }
-    fn roster_snapshot_json(&self) -> Option<String> {
-        None
-    }
     fn fleet_rv_present(&self) -> bool {
         false
     }
@@ -939,7 +929,6 @@ mod tests {
         assert!(!host.is_self_uid("me", Some("me-1")));
         assert!(!host.relay_forbidden());
         assert!(!host.fleet_rv_present());
-        assert_eq!(host.roster_snapshot_json(), None);
         // The store reads answer inertly: no revocation, no delegated guest,
         // no device key and no store. None of them can turn a refusal into an
         // allow.

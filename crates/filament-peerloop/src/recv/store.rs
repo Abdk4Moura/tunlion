@@ -53,7 +53,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod invitations;
 mod records;
 mod revocations;
-mod roster;
 mod transfers;
 
 pub use invitations::{
@@ -63,7 +62,6 @@ pub use invitations::{
     WITHDRAWN_WIRE_REASON,
 };
 pub use revocations::{KEY_REVOCATIONS_FILE, KEY_REVOCATIONS_LOCK_FILE, RevocationStore};
-pub use roster::{ROSTER_FILE, RosterStore};
 pub use transfers::{MAX_TRANSFERS_RECORDS, TRANSFERS_FILE, TransferStore};
 pub use records::{
     effective_principal_deadline, ephemeral_record_ended, free_device_name,
@@ -77,55 +75,6 @@ pub use records::{
 pub const DEVICES_FILE: &str = "devices.json";
 /// The cross-process lock sidecar used for `devices.json` writes.
 pub const DEVICES_LOCK_FILE: &str = "devices.json.lock";
-/// On a JOINED device: the keys of fleet siblings whose index record the sweep
-/// removed because the owner's roster stopped listing them. Removing the record
-/// must not remove the revocation it carried, so each removal leaves an entry
-/// here, read while the held roster still does not list the key. Not the
-/// forget block above: an entry here means "delisted by the owner", and it
-/// lifts by itself once the owner lists the device again.
-pub const DELISTED_SIBLINGS_FILE: &str = "delisted-siblings.json";
-
-/// A read of [`DELISTED_SIBLINGS_FILE`]: its entries, or why it is unusable.
-type DelistedRead = std::result::Result<Vec<Value>, String>;
-/// The last read of each store's file, by path: mtime, length, when it was
-/// read, and what it held. Process-wide because callers open a fresh
-/// `DeviceStore` per call; a daemon has one path, so this stays tiny, and it
-/// is emptied if it ever grows past [`DELISTED_CACHE_PATHS`].
-#[allow(clippy::type_complexity)]
-static DELISTED_CACHE: std::sync::Mutex<
-    Option<std::collections::HashMap<PathBuf, (Option<SystemTime>, u64, SystemTime, DelistedRead)>>,
-> = std::sync::Mutex::new(None);
-const DELISTED_CACHE_PATHS: usize = 256;
-/// A cached read is trusted only for a file whose mtime was at least this far
-/// before the read. File times are coarse (a clock tick, or worse on some
-/// filesystems), so a same-length rewrite inside one tick of the previous
-/// write keeps (mtime, length); such a recently written file is re-read every
-/// time instead, and any later rewrite lands on a later mtime.
-const DELISTED_CACHE_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
-/// This process's last failed write to [`DELISTED_SIBLINGS_FILE`], by the
-/// path it was for.
-static DELISTED_WRITE_ERROR: std::sync::Mutex<Option<(PathBuf, String)>> =
-    std::sync::Mutex::new(None);
-
-/// How to recover a damaged delisted-sibling store at `p`: restore its `.bak`
-/// when there is one, else move it aside. Shared with `tunlion doctor`.
-pub fn delisted_recovery(p: &Path) -> String {
-    let bak = backup_path(p);
-    if bak.exists() {
-        format!("restore the last good copy: cp {} {}", bak.display(), p.display())
-    } else {
-        "move it aside to start with an empty one (that drops what it held)".to_string()
-    }
-}
-
-/// May a cached read of a file with this mtime, taken at `read_at`, stand in
-/// for reading it again? Only when the file had settled before the read. Pure.
-fn delisted_cache_trusted(mtime: Option<SystemTime>, read_at: SystemTime) -> bool {
-    mtime.is_some_and(|m| {
-        m.checked_add(DELISTED_CACHE_SETTLE)
-            .is_some_and(|settled| settled <= read_at)
-    })
-}
 /// The local device certificate record, relative to the root.
 pub const LOCAL_DEVICE_CERT_FILE: &str = "identity/device-cert.json";
 /// How long a provisional identity is worth keeping. It exists to bridge one
@@ -823,13 +772,12 @@ impl DeviceStore {
     }
 
     /// The files a `ReadSnapshot` for a decision on the loop covers: the
-    /// device records, the key revocations, the roster, this device's
+    /// device records, the key revocations, this device's
     /// certificate, the config and the fleet secret.
     pub fn read_snapshot_paths(&self) -> Vec<PathBuf> {
         vec![
             self.devices_path(),
             RevocationStore::open(&self.root).path(),
-            RosterStore::open(&self.root).path(),
             self.local_device_cert_path(),
             self.config_path(),
             self.root.join("fleet.rv"),
@@ -957,96 +905,17 @@ impl DeviceStore {
             .iter()
             .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(&key))
         {
-            // Unknown device: not revoked, unless it is a sibling whose record
-            // was removed for being delisted (the removal kept its revocation).
-            None => self.delisted_sibling_tombstoned(device_pub),
+            // No record to refuse it by: the access store is the answer. A key
+            // the owner cut (removed or frozen) stays refused after its record
+            // is gone; a stranger is not "revoked", it was never admitted.
+            None => matches!(
+                self.mesh_standing(device_pub),
+                crate::access_store::Standing::Removed | crate::access_store::Standing::Frozen
+            ),
             Some(d) => {
                 d["certRevoked"].as_bool().unwrap_or(false) || self.sibling_record_delisted(d)
             }
         }
-    }
-
-    /// The delisted-sibling entries: `None` when the file is absent, `Err`
-    /// (with why) when it exists but cannot be read or parsed. Parsed once per
-    /// change of the file (path, mtime, length), so an unknown key at the
-    /// transfer gate costs a `stat`, not a read; a file written within
-    /// [`DELISTED_CACHE_SETTLE`] of the read is always re-read.
-    fn delisted_entries(&self) -> Option<DelistedRead> {
-        crate::test_hooks::trace_store_read("delisted_entries");
-        let p = self.root.join(DELISTED_SIBLINGS_FILE);
-        let meta = match std::fs::metadata(&p) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-            Err(e) => return Some(Err(format!("cannot be read ({e})"))),
-        };
-        let (mtime, len) = (meta.modified().ok(), meta.len());
-        if let Ok(cache) = DELISTED_CACHE.lock() {
-            if let Some((cm, cl, read_at, read)) = cache.as_ref().and_then(|c| c.get(&p)) {
-                if *cm == mtime && *cl == len && delisted_cache_trusted(*cm, *read_at) {
-                    return Some(read.clone());
-                }
-            }
-        }
-        let read_at = SystemTime::now();
-        // An empty file does not parse either: nothing writes one, so it is a
-        // truncation, never "no entries".
-        let read: DelistedRead = match std::fs::read_to_string(&p) {
-            Ok(raw) => serde_json::from_str::<Vec<Value>>(&raw)
-                .map_err(|e| format!("cannot be parsed ({e})")),
-            Err(e) => Err(format!("cannot be read ({e})")),
-        };
-        if let Ok(mut cache) = DELISTED_CACHE.lock() {
-            let c = cache.get_or_insert_with(Default::default);
-            if c.len() >= DELISTED_CACHE_PATHS {
-                c.clear();
-            }
-            c.insert(p, (mtime, len, read_at, read.clone()));
-        }
-        Some(read)
-    }
-
-    /// Does a delisted-sibling entry (see [`DELISTED_SIBLINGS_FILE`]) still
-    /// refuse `device_pub`? Only on a joined device, only while the entry's
-    /// certificate has not run out, and only while neither the entry's owner
-    /// nor the owner this device answers to NOW lists the key in the held
-    /// roster. Fail-closed like the record read: absent is nothing, unreadable
-    /// or unparseable refuses (and is reported, see
-    /// [`DeviceStore::delisted_siblings_problem`]).
-    pub fn delisted_sibling_tombstoned(&self, device_pub: &[u8; 32]) -> bool {
-        if crate::owner_authority::owner_pub(&self.root).is_some() {
-            return false;
-        }
-        // No owner key here, so the owner this device answers to is its own
-        // certificate's issuer: the rest of `owner_pub_for_resources`, without
-        // loading the keystore a second time.
-        let entries = match self.delisted_entries() {
-            None => return false,
-            Some(Err(_)) => return true,
-            Some(Ok(entries)) => entries,
-        };
-        let key = hex::encode(device_pub);
-        let now = now_secs();
-        let current_owner = self.joined_owner_pub();
-        entries.iter().any(|e| {
-            if e["devicePub"].as_str() != Some(key.as_str())
-                || !e["certExpires"].as_u64().is_some_and(|exp| exp > now)
-            {
-                return false;
-            }
-            // Lifted once the owner lists the device again, including an
-            // entry written under an earlier enrolment's owner.
-            if current_owner.is_some_and(|o| self.owner_roster_lists(device_pub, &o)) {
-                return false;
-            }
-            let owner = e["ownerPub"]
-                .as_str()
-                .and_then(|h| hex::decode(h).ok())
-                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
-            match owner {
-                Some(owner) => !self.owner_roster_lists(device_pub, &owner),
-                None => true,
-            }
-        })
     }
 
     /// The owner a joined device answers to, from its own certificate record:
@@ -1059,127 +928,38 @@ impl DeviceStore {
             .map(|cert| cert.user_pub)
     }
 
-    /// Why the delisted-sibling store needs a person, if it does: the file
-    /// exists but does not read or parse (every key with no record is then
-    /// refused as revoked), and/or this process's last write to it failed (a
-    /// removed sibling's revocation could not be kept, so its record was; the
-    /// next successful sweep clears this). The daemon says this loudly;
-    /// `None` when all is well.
-    pub fn delisted_siblings_problem(&self) -> Option<String> {
-        let p = self.root.join(DELISTED_SIBLINGS_FILE);
-        let damaged = match self.delisted_entries() {
-            Some(Err(why)) => Some(format!(
-                "{} {why}; until it is fixed every device with no record here is refused as revoked. Fix it, or {}",
-                p.display(),
-                delisted_recovery(&p)
-            )),
-            _ => None,
+    /// What the access store held here says `key` is to this mesh. The ONE
+    /// membership answer for a sibling: admission, recognition, the dial plan
+    /// and the sweep all read it, by the key a hello proved. `Outside` when
+    /// this device holds no access store (no opinion, so no admission).
+    pub fn mesh_standing(&self, key: &[u8; 32]) -> crate::access_store::Standing {
+        use crate::access_store::{standing_of, PersistentAccessStore, Standing};
+        crate::test_hooks::trace_store_read("mesh_standing");
+        if !PersistentAccessStore::exists(&self.root) {
+            return Standing::Outside;
+        }
+        let Ok(ps) = PersistentAccessStore::open(&self.root) else {
+            return Standing::Outside;
         };
-        let failed_write = DELISTED_WRITE_ERROR
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().filter(|(at, _)| *at == p).map(|(_, why)| why.clone()));
-        match (damaged, failed_write) {
-            (Some(d), Some(w)) => Some(format!("{d}; and {w}")),
-            (d, w) => d.or(w),
-        }
+        let me: Option<[u8; 32]> = self
+            .local_device_cert_record()
+            .as_ref()
+            .and_then(|record| DeviceCert::from_json(&record["cert"]))
+            .map(|cert| cert.device_pub);
+        standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now_secs())
     }
 
-    /// Record that the sweep removed these delisted siblings' records:
-    /// `(device key hex, certificate expiry)`. Called under the devices lock,
-    /// BEFORE the shortened device list is written, so there is no moment at
-    /// which the record is gone and the entry is not there yet. The outcome is
-    /// kept for [`DeviceStore::delisted_siblings_problem`].
-    fn tombstone_delisted_siblings(
-        &self,
-        owner: &[u8; 32],
-        removed: &[(String, u64)],
-        now: u64,
-    ) -> Result<()> {
-        let p = self.root.join(DELISTED_SIBLINGS_FILE);
-        let r = self.write_delisted(&p, owner, removed, now);
-        if let Ok(mut cache) = DELISTED_CACHE.lock() {
-            if let Some(c) = cache.as_mut() {
-                c.remove(&p);
-            }
-        }
-        if let Ok(mut last) = DELISTED_WRITE_ERROR.lock() {
-            match &r {
-                Err(e) => {
-                    *last = Some((
-                        p.clone(),
-                        format!(
-                            "{}: a removed sibling's revocation could not be kept ({e:#}); its record was kept instead",
-                            p.display()
-                        ),
-                    ))
-                }
-                // A success clears this path's failure, never another's.
-                Ok(()) => {
-                    if last.as_ref().is_some_and(|(at, _)| *at == p) {
-                        *last = None;
-                    }
-                }
-            }
-        }
-        r
-    }
-
-    fn write_delisted(
-        &self,
-        p: &Path,
-        owner: &[u8; 32],
-        removed: &[(String, u64)],
-        now: u64,
-    ) -> Result<()> {
-        // A file that does not parse is never written over: it stays for a
-        // person to inspect or restore (the state-file doctrine).
-        let mut entries: Vec<Value> = match std::fs::read_to_string(p) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .map_err(|e| anyhow::anyhow!("{} cannot be parsed ({e})", p.display()))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(anyhow::anyhow!("read {}: {e}", p.display())),
-        };
-        let owner_hex = hex::encode(owner);
-        // An entry whose certificate ran out refuses nothing any more.
-        entries.retain(|e| e["certExpires"].as_u64().is_some_and(|exp| exp > now));
-        for (key, expires) in removed {
-            entries.retain(|e| {
-                !(e["devicePub"].as_str() == Some(key.as_str())
-                    && e["ownerPub"].as_str() == Some(owner_hex.as_str()))
-            });
-            entries.push(json!({
-                "devicePub": key,
-                "ownerPub": owner_hex,
-                "certExpires": expires,
-            }));
-        }
-        keep_backup(p);
-        secret_write::SecretFile::write_str(p, &serde_json::to_string_pretty(&entries)?)
-            .context("atomic write delisted-siblings.json")?;
-        Ok(())
-    }
-
-    /// Fleet auto-mesh revocation, as seen from a JOINED device.
-    ///
-    /// A sibling is a device we never paired with: we hold no pair secret for
-    /// it, only the index record a verified `fleet-hello` wrote. We did not
-    /// decide to trust it, the owner did, by certifying it. So the owner is
-    /// also the only one who can withdraw that decision, and the owner's
-    /// statement of who is still in the fleet is the signed roster it pushes
-    /// (`recv::roster`). A sibling the newest roster we hold no longer lists
-    /// was revoked or forgotten on the owner, and is refused here exactly as a
-    /// locally revoked device is.
-    ///
-    /// The roster only ever NARROWS: being listed authorizes nothing (the
-    /// certificate is still the evidence, and capability is still the gate).
-    /// Not transitive: the roster is signed by the owner key this device
-    /// already holds, never by a peer.
+    /// Fleet auto-mesh revocation, as seen from a JOINED device: a sibling is
+    /// a device we never paired with (no pair secret, only the index record a
+    /// verified `fleet-hello` wrote). The owner decided it, so the owner's
+    /// signed objects in the access store are the only statement of whether it
+    /// still is one ([`DeviceStore::mesh_standing`]). A record whose key the
+    /// store no longer has in the mesh is refused exactly as a locally revoked
+    /// device is.
     ///
     /// Not delisted, by construction: anything on the owner device (its own
-    /// records are authoritative), a device we hold a pair secret for (that is
-    /// our own pairwise decision, unchanged by auto-mesh), and a certificate
-    /// from a different owner (cross-owner behaviour is unchanged).
+    /// records are authoritative), a device we hold a pair secret for (our own
+    /// pairwise decision), and a certificate from a different owner.
     fn sibling_record_delisted(&self, record: &Value) -> bool {
         if record["secret"].as_str().is_some_and(|s| !s.is_empty()) {
             return false;
@@ -1196,25 +976,15 @@ impl DeviceStore {
         if cert.user_pub != owner {
             return false;
         }
-        !self.owner_roster_lists(&cert.device_pub, &owner)
+        self.mesh_standing(&cert.device_pub) != crate::access_store::Standing::InMesh
     }
 
-    /// May a same-owner sibling be admitted over the fleet channel at all?
-    /// On the owner device: yes (its local records and revocations decide).
-    /// On a joined device: only when the newest owner-signed roster it holds
-    /// lists the device. No roster held means no admission: without a roster
-    /// there is no channel by which a revocation could reach us, so admitting
-    /// would make revocation unenforceable here. Expiry of the held roster is
-    /// deliberately not consulted: it is still the owner's latest statement,
-    /// and a listing can only narrow.
+    /// May a same-owner sibling be admitted over the fleet channel at all? Only
+    /// when the access store holds the key it proved in the mesh: enrolled with
+    /// owner proof and not cut. A valid owner-signed certificate is not enough
+    /// (a removed device still holds one); the store decides.
     pub fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
-        if crate::owner_authority::owner_pub(&self.root).is_some() {
-            return true;
-        }
-        let Some(owner) = self.owner_pub_for_resources(None) else {
-            return false;
-        };
-        self.owner_roster_lists(device_pub, &owner)
+        self.mesh_standing(device_pub) == crate::access_store::Standing::InMesh
     }
 
     /// The siblings local discovery may dial (#932): a record that carries an
@@ -1239,42 +1009,10 @@ impl DeviceStore {
     }
 
     /// Is `device_pub` a sibling this device recognizes for a possession proof:
-    /// a device record carries it, OR, on a JOINED device only, the owner's
-    /// signed roster lists it. On a joined device the roster is the
-    /// authorization fact and the record is only an index entry whose write can
-    /// fail or be refused, so a listed sibling without one keeps its kind. On
-    /// the OWNER device the roster is not the authority (its own records are),
-    /// so there only a record counts: a key with no record is not recognized,
-    /// even though `sibling_admissible` admits every key there. Revocation is
-    /// unaffected: a recognized but revoked key is still cut by the sweep.
+    /// a device record carries it, or the access store has it in the mesh.
+    /// Revocation is unaffected: a recognized but cut key is still refused.
     pub fn sibling_recognized(&self, device_pub: &[u8; 32]) -> bool {
-        if self.devices_find_by_device_pub(device_pub).is_some() {
-            return true;
-        }
-        if crate::owner_authority::owner_pub(&self.root).is_some() {
-            return false;
-        }
-        self.joined_owner_pub()
-            .is_some_and(|owner| self.owner_roster_lists(device_pub, &owner))
-    }
-
-    /// Does the stored roster (signed by `owner`, verified at receipt) list
-    /// `device_pub`? A missing, unreadable or foreign-owner roster lists no one.
-    pub fn owner_roster_lists(&self, device_pub: &[u8; 32], owner: &[u8; 32]) -> bool {
-        crate::test_hooks::trace_store_read("owner_roster_lists");
-        let Ok(raw) = RosterStore::open(&self.root).read_text() else {
-            return false;
-        };
-        let Ok(r) = serde_json::from_str::<Value>(&raw) else {
-            return false;
-        };
-        if r["owner_pub"].as_str() != Some(hex::encode(owner).as_str()) {
-            return false;
-        }
-        let key = hex::encode(device_pub);
-        r["devices"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|d| d["device_pub"].as_str() == Some(key.as_str())))
+        self.devices_find_by_device_pub(device_pub).is_some() || self.sibling_admissible(device_pub)
     }
 
     /// Update the `lastSeen` timestamp and overlay addresses for a known device.
@@ -1330,46 +1068,33 @@ impl DeviceStore {
     /// records newly lapsed, plus how many ended records were removed: an
     /// ephemeral device whose lease or offline budget is over, and (on a
     /// joined device) a fleet sibling whose certificate expired or that the
-    /// owner's roster no longer lists. Those are not evidence worth keeping,
-    /// they are the stale rows a device list should not show.
+    /// access store no longer has in the mesh. Those are not evidence worth
+    /// keeping, they are the stale rows a device list should not show; the
+    /// refusal itself is the store's, not this file's.
     pub fn devices_sweep_lapsed(&self, now: u64) -> usize {
         // On a joined device: the owner whose siblings we index, and whether
-        // we hold a roster from it (no roster means we cannot tell a delisted
+        // we hold its access store (without one we cannot tell a removed
         // sibling from one we simply have not heard about, so nothing is
-        // pruned for delisting). Read outside the devices lock.
+        // pruned for it). Read outside the devices lock.
         let sibling_owner = if crate::owner_authority::owner_pub(&self.root).is_none() {
             self.owner_pub_for_resources(None)
         } else {
             None
         };
-        let roster_held = sibling_owner.is_some_and(|o| self.owner_roster_held(&o));
+        let mesh_held = sibling_owner.is_some() && crate::access_store::PersistentAccessStore::exists(&self.root);
         self.with_devices_mut(|arr| {
             let lapsed = sweep_lapsed(arr, now);
             let before = arr.len();
-            // Siblings removed for being DELISTED (certificate still valid):
-            // their revocation outlives the record (DELISTED_SIBLINGS_FILE).
-            let mut delisted: Vec<(String, u64)> = Vec::new();
             arr.retain(|record| {
                 if record_is_ephemeral(record) {
                     return !ephemeral_record_ended(record, now);
                 }
                 let Some(owner) = sibling_owner else { return true };
-                let ended = sibling_record_ended(record, &owner, now, |device_pub| {
-                    roster_held && !self.owner_roster_lists(device_pub, &owner)
-                });
-                if ended {
-                    if let Some(cert) = DeviceCert::from_json(&record["deviceCert"]) {
-                        if cert.expires > now {
-                            delisted.push((hex::encode(cert.device_pub), cert.expires));
-                        }
-                    }
-                }
-                !ended
+                !sibling_record_ended(record, &owner, now, |device_pub| {
+                    mesh_held
+                        && self.mesh_standing(device_pub) != crate::access_store::Standing::InMesh
+                })
             });
-            if let (Some(owner), false) = (sibling_owner, delisted.is_empty()) {
-                // Fails the whole sweep (nothing removed) if it cannot be kept.
-                self.tombstone_delisted_siblings(&owner, &delisted, now)?;
-            }
             Ok(lapsed + (before - arr.len()))
         })
         .unwrap_or(0)
@@ -1407,16 +1132,6 @@ impl DeviceStore {
             }
             Ok(())
         })
-    }
-
-    /// Do we hold a roster signed by `owner` at all?
-    fn owner_roster_held(&self, owner: &[u8; 32]) -> bool {
-        crate::test_hooks::trace_store_read("owner_roster_held");
-        RosterStore::open(&self.root)
-            .read_text()
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .is_some_and(|r| r["owner_pub"].as_str() == Some(hex::encode(owner).as_str()))
     }
 
     pub fn devices_remove(&self, name: &str) -> Result<()> {
@@ -1937,9 +1652,6 @@ mod port_impl {
 
         fn devices_sweep_lapsed(&self, now: u64) -> usize {
             DeviceStore::devices_sweep_lapsed(self, now)
-        }
-        fn delisted_siblings_problem(&self) -> Option<String> {
-            DeviceStore::delisted_siblings_problem(self)
         }
 
         fn devices_upsert_atomic(

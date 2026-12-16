@@ -1537,7 +1537,6 @@ mod tests {
             fn relay_banner(&self) -> String { String::new() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, _: &str) -> String { String::new() }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
         }
 
@@ -2176,7 +2175,6 @@ mod tests {
             fn relay_banner(&self) -> String { String::new() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, _: &str) -> String { String::new() }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
             async fn connect_local_stream(&self, host: &str, port: u16) -> std::io::Result<tokio::net::TcpStream> {
                 tokio::net::TcpStream::connect((host, port)).await
@@ -2276,7 +2274,6 @@ mod tests {
         fn relay_banner(&self) -> String { String::new() }
         fn relay_forbidden(&self) -> bool { false }
         fn channel_of(&self, _: &str) -> String { String::new() }
-        fn roster_snapshot_json(&self) -> Option<String> { None }
         fn fleet_rv_present(&self) -> bool { false }
         fn config_dir(&self) -> PathBuf { self.dir.clone() }
         fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.me) }
@@ -2307,7 +2304,6 @@ mod tests {
             fn relay_banner(&self) -> String { String::new() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, _: &str) -> String { String::new() }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
             fn config_dir(&self) -> PathBuf { self.0.dir.clone() }
         }

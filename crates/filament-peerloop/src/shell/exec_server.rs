@@ -2390,7 +2390,6 @@ process.stdout.write('ok\n');
             fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, s: &str) -> String { crate::host::NoHost.channel_of(s) }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
         }
         let host: Arc<dyn crate::host::HostServices> = Arc::new(ExecTestHost { dir: dir.clone(), mac_pub });
@@ -2499,7 +2498,6 @@ process.stdout.write('ok\n');
             fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, s: &str) -> String { crate::host::NoHost.channel_of(s) }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
         }
         let host: Arc<dyn crate::host::HostServices> = Arc::new(LegacyCertHost { dir: dir.clone(), mac_pub });

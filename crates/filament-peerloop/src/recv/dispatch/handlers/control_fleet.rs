@@ -260,7 +260,7 @@ impl RecvLoop<'_> {
             .unwrap_or_else(|| "none".into());
         drop(hello_t);
         // A sibling link (met on the fleet channel, no pair secret):
-        // the only kind the owner's roster governs. A paired link
+        // the only kind the access store's membership governs. A paired link
         // carries its own, pairwise, authorization and is unchanged.
         // The hello's certificate names an owner other than this one.
         let cross_owner = identity::DeviceCert::from_json(&v["cert"])
@@ -351,17 +351,18 @@ impl RecvLoop<'_> {
                             && !ports.identity.device_cert_revoked(&ok.device_pub)
                             && !ports.identity.sibling_admissible(&ok.device_pub) =>
                     {
-                        // Certificate fine, owner roster silent on
-                        // it: not admitted. Re-tried on the next
-                        // accepted roster (see fleet_unlisted_hellos).
+                        // Certificate fine, the access store does not
+                        // hold the key as a member yet: not admitted.
+                        // Re-tried when membership arrives over gossip
+                        // (see fleet_unlisted_hellos).
                         log.debug(&format!(
-                            "fleet-hello from {pid} held: not listed in the owner's roster"
+                            "fleet-hello from {pid} held: not a member in the access store yet"
                         ));
                         fleet_hello_note(
                             log.as_ref(),
                             fleet_trace.as_deref(),
                             &format!(
-                                "fhello-verdict {fhello_ctx} outcome=held why=not-in-owner-roster dev={}",
+                                "fhello-verdict {fhello_ctx} outcome=held why=not-a-member dev={}",
                                 hex::encode(ok.device_pub)
                             ),
                         );
@@ -372,7 +373,7 @@ impl RecvLoop<'_> {
                             &conn,
                             &pid,
                             "held",
-                            "not-in-owner-roster",
+                            "not-a-member",
                             hello_cb,
                             &hex::encode(ok.device_pub)[..16],
                         );
@@ -1244,40 +1245,6 @@ impl RecvLoop<'_> {
                 }
             }
         }
-    }
-
-
-    /// `Some("roster")`.
-    pub(in crate::recv::dispatch) fn on_roster(
-        &mut self,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref mut ports,
-            reads: StoreReads {
-                ref priority_lane,
-                ..
-            },
-            ..
-        } = *self;
-        // A newer roster is stored (a tmp write, an fsync and a
-        // rename) before it counts: off the loop, in order, on the
-        // priority lane (a roster that drops a device revokes it, so it
-        // never waits behind gossip or LAN work on the store lane). What it means for the loop is applied when
-        // the write is done. The certificate it is checked
-        // against is read there too.
-        let (identity, v, now) = (ports.identity.clone(), v.clone(), identity::now_secs());
-        priority_lane.write("roster", move || StoreDone::RosterStored {
-            epoch: v["epoch"].as_u64().unwrap_or(0),
-            // No certificate here: nothing to check it against,
-            // and nothing is stored (as before).
-            result: match identity.local_device_cert() {
-                Some(cert) => identity
-                    .verify_and_store_roster(&v, &cert.user_pub, now)
-                    .map_err(|e| e.to_string()),
-                None => Ok(false),
-            },
-        });
     }
 }
 

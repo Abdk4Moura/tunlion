@@ -189,12 +189,6 @@ impl HostServices for CliHost {
     fn channel_of(&self, secret: &str) -> String {
         crate::channel_of(secret)
     }
-    fn roster_snapshot_json(&self) -> Option<String> {
-        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&crate::settings::config_dir()).ok()?;
-        let now = crate::identity::now_secs();
-        let (blob, _changed) = crate::roster::mint_roster(&owner, now).ok()?;
-        serde_json::to_string(&blob).ok()
-    }
     fn fleet_rv_present(&self) -> bool {
         crate::fleet::rv().is_some()
     }

@@ -111,31 +111,16 @@ async fn probe_mode(
 }
 
 /// Every state-file problem under `dir`, one line each: the corrupt-state
-/// error (path, parse error, `.bak` recovery) for each checked file, and for
-/// the delisted-sibling store its own report (which also covers a failed
-/// write) plus where its last good copy is.
+/// error (path, parse error, `.bak` recovery) for each checked file.
 pub(crate) fn state_problems(dir: &std::path::Path) -> Vec<String> {
-    let delisted = filament_peerloop::recv::store::DELISTED_SIBLINGS_FILE;
-    let mut out: Vec<String> = crate::state_files::FILES
+    crate::state_files::FILES
         .iter()
-        .filter(|(name, _)| *name != delisted)
         .filter_map(|(name, shape)| {
             crate::state_files::check_file(&dir.join(name), *shape)
                 .err()
                 .map(|e| e.to_string())
         })
-        .collect();
-    let store = filament_peerloop::recv::store::DeviceStore::open(dir.to_path_buf());
-    if let Some(why) = store.delisted_siblings_problem() {
-        let bak = crate::state_files::backup_path(&dir.join(delisted));
-        let copy = if bak.exists() {
-            format!(" (last good copy: {})", bak.display())
-        } else {
-            " (no backup copy exists)".to_string()
-        };
-        out.push(format!("{why}{copy}"));
-    }
-    out
+        .collect()
 }
 
 /// The line doctor prints before a probe: who, and the longest it will wait.
@@ -1145,22 +1130,6 @@ mod tests {
         assert_eq!(exit_codes::classify(&err).code(), 2);
     }
 
-    #[test]
-    fn the_preflight_reports_a_damaged_delisted_store_and_its_backup() {
-        let name = filament_peerloop::recv::store::DELISTED_SIBLINGS_FILE;
-        let d = std::env::temp_dir().join(format!("tunlion-doctor-delisted-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        assert!(state_problems(&d).is_empty(), "a clean directory has no problems");
-        std::fs::write(d.join(name), "{garbage").unwrap();
-        let p = state_problems(&d);
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert!(p[0].contains(name) && p[0].contains("no backup copy exists"), "{p:?}");
-        std::fs::write(crate::state_files::backup_path(&d.join(name)), "[]").unwrap();
-        let p = state_problems(&d);
-        assert!(p[0].contains("last good copy") && p[0].contains(".bak"), "{p:?}");
-        let _ = std::fs::remove_dir_all(&d);
-    }
     use crate::diag::PhaseTiming;
     use crate::l2::ProbeOutcome;
 

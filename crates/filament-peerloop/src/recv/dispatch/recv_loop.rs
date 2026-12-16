@@ -294,15 +294,13 @@ pub(super) struct Ticks {
     pub(super) last_link_health: Instant,
     pub(super) last_liveness_observe: Instant,
     pub(super) last_sweep: Instant,
-    pub(super) sweep_job: Option<tokio::task::JoinHandle<(usize, Option<String>)>>,
+    pub(super) sweep_job: Option<tokio::task::JoinHandle<usize>>,
     pub(super) lan_state_job: Option<tokio::task::JoinHandle<()>>,
     pub(super) lan_round_planning: Option<Instant>,
     pub(super) lan_beacon_planning: HashMap<String, Instant>,
-    pub(super) delisted_problem_said: bool,
     pub(super) last_renewal_check: Instant,
     pub(super) last_route_reconcile: Instant,
     pub(super) last_wg_check: Instant,
-    pub(super) last_roster_push: Instant,
     pub(super) last_gossip: Instant,
     pub(super) gossip_cursor: usize,
     /// The transport each link was last sent a fingerprint hello on: one
@@ -439,7 +437,6 @@ impl RecvLoop<'_> {
         self.wg_reconcile().await;
         self.route_reconcile().await;
         self.cert_renewal().await;
-        self.roster_push();
         self.note_link_attempts();
         self.link_sync();
         self.object_gossip();

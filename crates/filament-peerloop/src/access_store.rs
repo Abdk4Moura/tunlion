@@ -7596,6 +7596,56 @@ mod tests {
         assert_eq!(at(&ps, &b), Standing::Removed);
     }
 
+    /// A sibling is admitted by the access store alone, by the key it proves:
+    /// an enrolled device is admitted, a removed one is refused even while a
+    /// roster file still lists it (and holds a valid owner-signed certificate),
+    /// and a roster that lists a stranger admits nobody.
+    #[test]
+    fn a_sibling_is_admitted_by_the_store_not_by_a_roster_file() {
+        let dir = TempDir::new("sibling-admission");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let (_, stranger) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: Some("a".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: b, until: None, name: Some("b".into()) }),
+            sign_phrase(&phrase, Object::Remove { device: b }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        drop(ps);
+        // A roster file that lists the removed device and the stranger, and not `a`.
+        std::fs::write(
+            dir.0.join("roster.json"),
+            serde_json::json!({
+                "owner_pub": hex::encode(me), "epoch": 1, "valid_until": u64::MAX,
+                "devices": [
+                    { "device_pub": hex::encode(b), "petname": "b" },
+                    { "device_pub": hex::encode(stranger), "petname": "s" },
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cert = serde_json::json!({ "cert": { "devicePub": hex::encode(me), "userPub": hex::encode([7u8; 32]), "expires": u64::MAX, "issued": 1, "sig": hex::encode([0u8; 64]) } });
+        let store = crate::recv::store::DeviceStore::open(&dir.0);
+        store.write_local_device_cert_record(&cert).unwrap();
+        assert!(store.sibling_admissible(&a), "an enrolled device is admitted by the store");
+        assert!(!store.sibling_admissible(&b), "a removed device is refused though the roster lists it");
+        assert!(!store.sibling_admissible(&stranger), "a roster listing admits nobody");
+    }
+
     /// What a member tells a cut device: the signed Remove or Freeze naming it
     /// (alone or in a batch) and nothing about any other device.
     #[test]

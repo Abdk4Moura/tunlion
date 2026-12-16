@@ -192,15 +192,14 @@ fn armed_json_has_one_owner() {
     );
 }
 
+/// Membership has one home, the access store: no production code names a
+/// roster file, so no admission, dial plan, recognition or device name can
+/// read one. The one file allowed to name it is the store test that writes one
+/// to prove it is never read.
 #[test]
-fn roster_json_has_one_owner() {
-    check_state_file_ownership(
-        "roster.json",
-        &[
-            "crates/filament-peerloop/src/recv/store/roster.rs",
-            "cli/src/state_files.rs",
-        ],
-    );
+fn roster_json_has_no_owner() {
+    check_state_file_ownership("roster.json", &["crates/filament-peerloop/src/recv/store/tests.rs"]);
+    check_state_file_ownership("roster-state.json", &[]);
 }
 
 #[test]

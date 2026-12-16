@@ -63,7 +63,7 @@ pub fn overlay_sign_possession(msg: &[u8]) -> Result<[u8; 64]> {
 #[cfg(test)]
 mod read_paths_never_mint_tests {
     /// The modules a look reads through (the device listing, the one name
-    /// resolver, the roster, the access target, the expose picker) ask for
+    /// resolver, the access target, the expose picker) ask for
     /// this device's key with `existing_pubkey_bytes`, which never makes one.
     /// `overlay_pubkey_bytes` makes the key on first use, so a cancelled `add`
     /// or a `devices` on an empty directory left `overlay.ed25519` behind.
@@ -71,7 +71,7 @@ mod read_paths_never_mint_tests {
     fn the_read_modules_never_ask_for_a_key_that_mints() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut bad = Vec::new();
-        for f in ["device_names.rs", "roster.rs", "listing_snapshot.rs", "device_view.rs", "expose.rs", "access_target.rs"] {
+        for f in ["device_names.rs", "listing_snapshot.rs", "device_view.rs", "expose.rs", "access_target.rs"] {
             let text = std::fs::read_to_string(src.join(f)).unwrap();
             let body = text.split("#[cfg(test)]").next().unwrap();
             for (i, line) in body.lines().enumerate() {

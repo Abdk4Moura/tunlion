@@ -209,11 +209,11 @@ pub struct ProofFacts<'a> {
     /// The device key the proof names.
     pub proven_device: &'a [u8; 32],
     /// Is the proven key a recognized sibling: a device record carries it, OR,
-    /// on a joined device only, the owner's roster lists it
-    /// ([`crate::recv::store::DeviceStore::sibling_recognized`]). On a joined
-    /// device the roster is the authorization fact and the index record may
-    /// be missing (a failed or refused index write); on the owner device only
-    /// a record counts.
+    /// on a joined device only, the access store holds it as
+    /// a member ([`crate::recv::store::DeviceStore::sibling_recognized`]). On a
+    /// joined device the store is the authorization fact and the index record
+    /// may be missing (a failed or refused index write); on the owner device
+    /// only a record counts.
     pub recognized: bool,
     /// The proven certificate's own expiry.
     pub cert_expires: u64,
@@ -225,8 +225,8 @@ pub struct ProofFacts<'a> {
 ///
 /// A link the fleet hello already admitted as a SIBLING keeps that kind, with
 /// its certificate's own expiry, when the proof names the same device key and
-/// that key is recognized (recorded, or on a joined device listed by the
-/// owner's roster). The persisted principal cannot stand in for it: a
+/// that key is recognized (recorded, or on a joined device held as a member by
+/// the access store). The persisted principal cannot stand in for it: a
 /// sibling's index record carries no principal kind and reads back as an owner
 /// device, and an unrelated record's deadline is not the sibling's. A proof
 /// naming a DIFFERENT key than the admitted one is refused: one link cannot be
@@ -370,7 +370,6 @@ mod proves_key_tests {
         fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
         fn relay_forbidden(&self) -> bool { crate::host::NoHost.relay_forbidden() }
         fn channel_of(&self, secret: &str) -> String { crate::host::NoHost.channel_of(secret) }
-        fn roster_snapshot_json(&self) -> Option<String> { None }
         fn fleet_rv_present(&self) -> bool { false }
         fn config_dir(&self) -> PathBuf { PathBuf::new() }
         fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }

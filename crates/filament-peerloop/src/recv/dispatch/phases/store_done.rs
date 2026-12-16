@@ -426,23 +426,6 @@ impl RecvLoop<'_> {
                         let _ = tx.send(ov.into_event(&p));
                     }
                 }
-                StoreDone::RosterStored { epoch, result } => match result {
-                    Ok(true) => {
-                        log.debug(&format!("roster: accepted epoch {epoch} from owner"));
-                        // The roster is the owner's revocation channel for
-                        // siblings: sweep NOW, so a sibling the owner removed
-                        // loses its link at once rather than on the next store
-                        // change.
-                        *revocation_sweep_now = true;
-                        for (hp, hv) in std::mem::take(fleet_unlisted_hellos) {
-                            if conn.links.contains_key(&hp) {
-                                let _ = tx.send(hv.into_event(&hp));
-                            }
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(e) => log.debug(&format!("roster: rejected: {e}")),
-                },
                 StoreDone::RecvCompleted { pid, sid, ack_sid, id, sender, outcome } => {
                     let reoffers = st
                         .completing
@@ -818,10 +801,7 @@ impl RecvLoop<'_> {
                                     crate::recv::revocation::revoked_identity_must_close(
                                         l.identity_device_pub.as_ref(),
                                         held_pair_for_device,
-                                        &|p: &[u8; 32]| {
-                                            sweep.revoked(p) == Some(true)
-                                                || sweep.tombstoned(p) == Some(true)
-                                        },
+                                        &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
                                     );
                                 let close = sibling_cut
                                     || revoked_identity_cut
@@ -1021,6 +1001,18 @@ impl RecvLoop<'_> {
                             w.note_covered(&pid);
                         }
                         answer_finished_access_syncs(access_sync_waiters, conn);
+                    }
+                    // A membership change reached this device's store: the
+                    // owner's statement of who is a member moved. Sweep NOW, so
+                    // a sibling the owner removed loses its link at once, and
+                    // re-try the fleet hellos held for not being a member yet.
+                    if inserted > 0 {
+                        *revocation_sweep_now = true;
+                        for (hp, hv) in std::mem::take(fleet_unlisted_hellos) {
+                            if conn.links.contains_key(&hp) {
+                                let _ = tx.send(hv.into_event(&hp));
+                            }
+                        }
                     }
                     let mut sends: Vec<(String, Value)> =
                         outgoing.into_iter().map(|m| (pid.clone(), m)).collect();

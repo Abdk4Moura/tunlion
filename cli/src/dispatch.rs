@@ -1656,14 +1656,6 @@ pub(crate) async fn async_main() -> Result<()> {
                         let warm = answering_links(ctl::try_list_warm().await).await;
                         let pending = ctl::try_list_pending().await;
                         let now = identity::now_secs();
-                        // Honest roster heading: show the epoch and when it was
-                        // received, never "current"; and distinguish an expired
-                        // roster (stale in both directions) from one never seen.
-                        let roster_heading = crate::roster::mesh_heading(
-                            filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_some(),
-                            crate::roster::roster_staleness(now),
-                            now,
-                        );
                         // One name column for the whole screen: the device
                         // list and the key-joined block line up.
                         let (entries, key_rows) = listing.run(|| {
@@ -1693,7 +1685,6 @@ pub(crate) async fn async_main() -> Result<()> {
                         let rendered = fleet_ui::devices::render_devices_for(
                             &entries,
                             pending_request_count(pending.as_ref()),
-                            roster_heading,
                             filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()).is_some(),
                             w,
                         );
@@ -2034,8 +2025,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // its certificate. So reach asks the daemon about THAT link
                     // instead of attempting a cold dial that cannot work.
                     let sibling = !devices_load().iter().any(|(n, _)| n == &d)
-                        && (crate::fleet_indexed_name(&d)
-                            || crate::roster::roster_device_names().iter().any(|n| n == &d));
+                        && crate::fleet_indexed_name(&d);
                     if sibling && !until_direct {
                         // `--until-direct` already watches the daemon's link,
                         // which is the sibling's link, so it needs no branch.

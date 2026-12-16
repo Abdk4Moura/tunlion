@@ -51,9 +51,8 @@ pub(super) struct SweepFacts {
     pub gone: HashSet<String>,
     /// The stored certificate of each held pair, by name.
     pub cert_for: HashMap<String, Option<identity::DeviceCert>>,
-    /// Of `link_pubs` and `broker_pubs`: revoked, tombstoned, forget-listed.
+    /// Of `link_pubs` and `broker_pubs`: revoked (or cut by the access store), forget-listed.
     pub revoked: HashSet<[u8; 32]>,
-    pub tombstoned: HashSet<[u8; 32]>,
     pub key_listed: HashSet<[u8; 32]>,
     /// Every key these facts answer for.
     pub covered: HashSet<[u8; 32]>,
@@ -72,9 +71,6 @@ impl SweepFacts {
     /// Is this key revoked? `None` when the read did not cover it.
     pub fn revoked(&self, p: &[u8; 32]) -> Option<bool> {
         self.covered.contains(p).then(|| self.revoked.contains(p))
-    }
-    pub fn tombstoned(&self, p: &[u8; 32]) -> Option<bool> {
-        self.covered.contains(p).then(|| self.tombstoned.contains(p))
     }
     pub fn key_listed(&self, p: &[u8; 32]) -> Option<bool> {
         self.covered.contains(p).then(|| self.key_listed.contains(p))
@@ -97,7 +93,6 @@ pub(super) fn read(
                 gone: HashSet::new(),
                 cert_for: HashMap::new(),
                 revoked: HashSet::new(),
-                tombstoned: HashSet::new(),
                 key_listed: HashSet::new(),
                 covered: HashSet::new(),
             };
@@ -106,14 +101,10 @@ pub(super) fn read(
         let gone = reads.prune_to_store(&mut pruned);
         let covered: HashSet<[u8; 32]> = q.link_pubs.union(&q.broker_pubs).copied().collect();
         let mut revoked = HashSet::new();
-        let mut tombstoned = HashSet::new();
         let mut key_listed = HashSet::new();
         for p in &covered {
             if identity.device_cert_revoked(p) {
                 revoked.insert(*p);
-            }
-            if identity.device_tombstoned(p) {
-                tombstoned.insert(*p);
             }
             if reads.key_listed(p) {
                 key_listed.insert(*p);
@@ -125,7 +116,6 @@ pub(super) fn read(
             gone,
             cert_for: HashMap::new(),
             revoked,
-            tombstoned,
             key_listed,
             covered,
         }

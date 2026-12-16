@@ -235,13 +235,9 @@ struct SimHost {
     access_dir: Option<std::path::PathBuf>,
 }
 
-/// The roster clock. Production mints against the wall clock; the sim fixes
-/// "now" so a roster's bytes replay. It lies after any real wall clock a run
-/// can see, so the spoke's expiry check (which reads the wall clock) passes.
-/// With a fixed clock the validity is never refreshed: only a membership
-/// change (and the first mint) writes the owner state.
-const SIM_ROSTER_NOW: u64 = 4_000_000_000;
-const SIM_ROSTER_TTL: u64 = 15 * 60;
+/// The sim's fixed "now", so a run's bytes replay. It lies after any real wall
+/// clock a run can see, so every certificate's expiry check passes.
+const SIM_NOW: u64 = 4_000_000_000;
 
 #[async_trait]
 impl HostServices for SimHost {
@@ -282,39 +278,6 @@ impl HostServices for SimHost {
         crate::recv::store::channel_of(secret)
     }
 
-    /// As production `roster::mint_roster`: a primary snapshots the other
-    /// members, moves the epoch or the validity by the production rule
-    /// (`roster::next_roster_mark`) and, when either changed, writes the owner
-    /// state durably on this node's disk before it returns the signed roster.
-    /// Any other node holds no owner key and mints nothing.
-    fn roster_snapshot_json(&self) -> Option<String> {
-        let f = self.fleet.as_ref().filter(|f| f.is_primary(&self.node))?;
-        let devices = f.roster_devices(&self.node);
-        let hash = crate::recv::roster::snapshot_hash(&devices);
-        let (pe, ph, pu) = self.store.owner_roster_state();
-        let (epoch, valid_until) = crate::recv::roster::next_roster_mark(
-            pe,
-            &ph,
-            pu,
-            &hash,
-            SIM_ROSTER_NOW,
-            SIM_ROSTER_TTL,
-        );
-        let roster = filament_id::MeshRoster {
-            owner_pub: f.owner_pub(),
-            epoch,
-            valid_until,
-            devices,
-        };
-        let sig = f.sign_roster(&roster).ok()?;
-        if epoch != pe || valid_until != pu {
-            self.store.save_owner_roster_state(epoch, hash, valid_until);
-            self.log.debug(&format!("roster: owner state written, epoch {epoch}"));
-        }
-        let mut blob = roster.to_json();
-        blob["sig"] = serde_json::json!(hex::encode(sig));
-        serde_json::to_string(&blob).ok()
-    }
 
     fn fleet_rv_present(&self) -> bool {
         self.fleet_member.is_some()
@@ -332,7 +295,7 @@ impl HostServices for SimHost {
     /// The access engine decides at a trusted time. The sim fixes it, so a
     /// run replays; it lies inside every sim certificate's validity.
     fn now_secs(&self) -> u64 {
-        SIM_ROSTER_NOW
+        SIM_NOW
     }
 
     fn overlay_pubkey(&self) -> std::result::Result<[u8; 32], String> {
@@ -379,9 +342,20 @@ struct SimIdentity {
     /// The production announce sequence over this node's store, opened when
     /// the node starts (before its loop), as the CLI daemon opens its own.
     announce_seq: Arc<filament_overlay::AnnounceSeq>,
+    /// This node's config directory holding its access store (a fleet world).
+    access_dir: Option<std::path::PathBuf>,
 }
 
 impl SimIdentity {
+    /// As `DeviceStore::mesh_standing` is in production: the access store at
+    /// this node's directory says whether `key` is held as a member.
+    fn in_mesh(&self, key: &[u8; 32]) -> bool {
+        let (Some(dir), Some((_, me))) = (self.access_dir.as_ref(), self.fleet.as_ref()) else { return false };
+        let Ok(ps) = crate::access_store::PersistentAccessStore::open(dir) else { return false };
+        crate::access_store::standing_of(ps.store(), Some(&me.device_pub()), ps.local_state(), key, SIM_NOW)
+            == crate::access_store::Standing::InMesh
+    }
+
     /// The fleet member this node is, when it runs possession proofs.
     fn prover(&self) -> Option<&(Arc<SimFleet>, Arc<SimFleetMember>)> {
         self.fleet.as_ref().filter(|_| self.proofs)
@@ -415,9 +389,9 @@ impl SimIdentity {
             last_seen,
             max_offline,
         );
-        // `DeviceStore::sibling_recognized`: a record, or (on a joined
-        // device, not the owner's) the owner's roster.
-        let recognized = recorded || (!f.is_primary(&self.node) && f.lists(&cert.device_pub));
+        // `DeviceStore::sibling_recognized`: a record, or the access store
+        // holding the key as a member.
+        let recognized = recorded || self.in_mesh(&cert.device_pub);
         crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized }
     }
 }
@@ -685,14 +659,10 @@ impl RecvIdentity for SimIdentity {
         self.base.device_cert_revoked(device_pub)
     }
 
-    fn device_tombstoned(&self, device_pub: &[u8; 32]) -> bool {
-        self.base.device_tombstoned(device_pub)
-    }
-
     fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
-        // The owner's roster lists every member of the sim fleet.
+        // The access store enrols every member of the sim fleet.
         match &self.fleet {
-            Some((f, _)) => f.lists(device_pub),
+            Some(_) => self.in_mesh(device_pub),
             None => self.base.sibling_admissible(device_pub),
         }
     }
@@ -721,41 +691,6 @@ impl RecvIdentity for SimIdentity {
         self.base.is_armed()
     }
 
-    /// As production `roster::verify_and_store_roster` for a fleet member:
-    /// the owner key and the signature are checked, an expired or not newer
-    /// roster is a no-op, and a newer one is one durable write.
-    fn verify_and_store_roster(
-        &self,
-        v: &Value,
-        from_pub: &[u8; 32],
-        now: u64,
-    ) -> Result<bool> {
-        if self.fleet.is_none() {
-            return self.base.verify_and_store_roster(v, from_pub, now);
-        }
-        let Some(roster) = filament_id::MeshRoster::from_json(v) else {
-            anyhow::bail!("malformed roster");
-        };
-        if roster.owner_pub != *from_pub {
-            anyhow::bail!("roster owner does not match the owner key in this device's certificate");
-        }
-        let sig: [u8; 64] = hex::decode(v["sig"].as_str().unwrap_or(""))?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("roster signature has the wrong length"))?;
-        roster.verify(&sig)?;
-        if roster.valid_until <= now {
-            return Ok(false);
-        }
-        let (seen_epoch, seen_until) = match self.store.stored_roster() {
-            Some((e, u)) => (Some(e), Some(u)),
-            None => (None, None),
-        };
-        if !crate::recv::roster::roster_is_newer(roster.epoch, roster.valid_until, seen_epoch, seen_until) {
-            return Ok(false);
-        }
-        self.store.store_roster(roster.epoch, roster.valid_until);
-        Ok(true)
-    }
 
     fn verify_depart(
         &self,
@@ -905,14 +840,6 @@ impl RecvDaemon for SimDaemon {
         self.inner.is_armed()
     }
 
-    fn verify_and_store_roster(
-        &self,
-        v: &Value,
-        from_pub: &[u8; 32],
-        now: u64,
-    ) -> Result<bool> {
-        self.inner.verify_and_store_roster(v, from_pub, now)
-    }
 
     fn verify_depart(
         &self,
@@ -1109,7 +1036,7 @@ impl NodeState {
                 until: None,
                 intro: None,
             }))?;
-            ps.record_heard(SIM_ROSTER_NOW)?;
+            ps.record_heard(SIM_NOW)?;
             ps.mark_setup_complete_and_activate(&me)?;
             Ok(())
         })();
@@ -1130,7 +1057,7 @@ impl NodeState {
         let Ok(mut ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
         for other in fleet.member_names().filter(|n| n.as_str() != node) {
             if let Some(m) = fleet.member(other) {
-                let o = tunlion_objects::Object::Rename { device: m.device_pub(), name: format!("{other}-renamed"), at: SIM_ROSTER_NOW };
+                let o = tunlion_objects::Object::Rename { device: m.device_pub(), name: format!("{other}-renamed"), at: SIM_NOW };
                 if ps.insert_signed(&tunlion_objects::Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec())).is_err() {
                     return false;
                 }
@@ -1204,7 +1131,7 @@ fn spawn_daemon(
         fleet: fleet.as_ref().map(|(f, _)| f.clone()),
         store: store.clone(),
         log: log.clone(),
-        access_dir,
+        access_dir: access_dir.clone(),
     });
     let env = build_recv_env(spec, pid);
     let ports = RecvPorts::new(
@@ -1219,6 +1146,7 @@ fn spawn_daemon(
             announce_seq: filament_overlay::AnnounceSeq::open(Box::new(
                 crate::sim::store::SimSeqStore(store.clone()),
             )),
+            access_dir,
         }),
         store,
         Box::new(NoServers),

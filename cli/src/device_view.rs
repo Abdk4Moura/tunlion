@@ -179,104 +179,6 @@ pub(crate) fn devices_info(name: &str) -> Option<(u64, Option<String>, Option<St
 /// The tier no longer changes the sentence, because the tier does not change
 /// the fact. If renewal is ever built, this is where the distinction earns its
 /// way back, and not before.
-/// What a roster row says about a sibling. A roster entry under THIS
-/// device's own name but another key is this device before a reset: the owner
-/// still lists the old key until it forgets it. It was shown as an ordinary
-/// sibling ("p9-b  known via owner") on p9-b itself. Pure.
-/// Is this roster entry already a row from the local store? By device KEY (a
-/// renamed record is the same device), then by name, case-insensitively as the
-/// store compares names. Reads RAW records. Pure.
-pub(crate) fn roster_entry_listed(records: &[Value], petname: &str, device_pub_hex: Option<&str>) -> bool {
-    records.iter().any(|r| {
-        device_pub_hex.is_some_and(|k| {
-            crate::identity::DeviceCert::from_json(&r["deviceCert"])
-                .is_some_and(|c| hex::encode(c.device_pub).eq_ignore_ascii_case(k))
-        }) || r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(petname))
-    })
-}
-
-#[cfg(test)]
-mod presence_tests {
-    use super::presence;
-    use serde_json::{json, Value};
-
-    const NOW: u64 = 1_800_000_000;
-
-    fn warm(links: &[(&str, Option<[u8; 32]>)]) -> Value {
-        json!({"links": links.iter().map(|(n, k)| json!({"name": n, "key": k.map(hex::encode).unwrap_or_default(), "warm": true})).collect::<Vec<_>>()})
-    }
-
-    #[test]
-    fn a_link_whose_peer_is_there_is_online_whatever_the_stamp() {
-        assert_eq!(presence(Some(&warm(&[("mac", Some([1; 32]))])), "mac", Some([1; 32])), Some(true));
-    }
-
-    /// Names match exactly, as stored: no case folding.
-    #[test]
-    fn names_match_exactly() {
-        assert_eq!(presence(Some(&warm(&[("Mac", None)])), "mac", None), Some(false));
-        assert_eq!(presence(Some(&warm(&[("mac", None)])), "Mac", None), Some(false));
-    }
-
-    /// A frozen peer's link failed its ping and is dropped from the replies.
-    #[test]
-    fn a_daemon_link_that_failed_its_ping_is_offline() {
-        assert_eq!(presence(Some(&warm(&[])), "mac", Some([1; 32])), Some(false));
-    }
-
-    /// "Online" is the link verdict and nothing else: a stamp, however fresh,
-    /// never makes a device online. A killed peer used to read online again
-    /// ~20 s after its kill because the daemon's own liveness stamp (written
-    /// while the verdict still read Up) was read back as "a process here saw
-    /// it now"; `lastSeen` is display history.
-    #[test]
-    fn a_fresh_stamp_never_makes_a_device_online() {
-        assert_eq!(presence(Some(&warm(&[])), "dvps", None), Some(false));
-        assert_eq!(presence(Some(&warm(&[("other", None)])), "mac", None), Some(false));
-    }
-
-    /// A device is its key: the link of a device that goes by the same name
-    /// does not make this one online.
-    #[test]
-    fn a_link_of_another_device_with_the_same_name_does_not_make_this_one_online() {
-        let (old, new) = ([1; 32], [2; 32]);
-        let w = warm(&[("b", Some(new))]);
-        assert_eq!(presence(Some(&w), "b", Some(new)), Some(true));
-        assert_eq!(presence(Some(&w), "b", Some(old)), Some(false));
-    }
-
-    /// #217: no daemon answer is unknown, never offline and never online.
-    #[test]
-    fn with_no_daemon_nothing_is_said() {
-        assert_eq!(presence(None, "mac", None), None);
-        assert_eq!(presence(None, "mac", Some([1; 32])), None);
-    }
-}
-
-#[cfg(test)]
-mod roster_dedupe_tests {
-    use super::roster_entry_listed;
-    use serde_json::json;
-
-    /// Eval item 7: a fleet sibling indexed WITHOUT a secret was listed twice,
-    /// once from the store and once from the roster.
-    #[test]
-    fn a_secretless_fleet_record_hides_its_roster_twin() {
-        let recs = vec![json!({"name": "u2-a", "caps": []})]; // no secret, as fleet-hello indexes it
-        assert!(roster_entry_listed(&recs, "u2-a", Some(&"cd".repeat(32))));
-        assert!(roster_entry_listed(&recs, "U2-A", None));
-        assert!(!roster_entry_listed(&recs, "u2-b", Some(&"cd".repeat(32))));
-    }
-}
-
-pub(crate) fn roster_row_label(petname: &str, my_name: &str) -> &'static str {
-    if !my_name.is_empty() && petname.eq_ignore_ascii_case(my_name) {
-        "a previous identity of this device (the owner can forget it)"
-    } else {
-        "known via owner"
-    }
-}
-
 /// THE device-expiry sentence, so one device never reads "cert expires in
 /// 90d" on one screen and "no expiry" on another. Pure.
 pub(crate) fn cert_expiry_text(cert_expires: Option<u64>, now: u64) -> String {
@@ -495,8 +397,6 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
         .flatten();
     let self_dev = crate::overlay::existing_pubkey_bytes();
     let records: Vec<Value> = crate::listing_snapshot::device_records();
-    // The roster closure below is `move`; it dedupes against these.
-    let known = records.clone();
     // The first record under each name (what a by-name lookup finds), and
     // the names any record of which is revoked: one pass, not a scan of
     // every record for every row.
@@ -586,7 +486,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             // A fleet SIBLING: certified by our owner, never paired here (no
             // pair secret). Its kind implies transfer and nothing else; any
             // other capability is this device's own grant or an owner-signed
-            // grant about this device. The owner's roster dropping it is a
+            // grant about this device. The owner's access store removing it is a
             // revocation (DeviceStore::device_cert_revoked).
             let sibling_pub = record
                 .filter(|r| r["secret"].as_str().is_none_or(str::is_empty))
@@ -644,52 +544,6 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
         })
         .collect::<Vec<_>>()
         .into_iter()
-        .chain(
-            crate::roster::stored_roster()
-                .and_then(|r| r["devices"].as_array().cloned())
-                .map(|arr| {
-                    let self_pub = crate::overlay::existing_pubkey_bytes();
-                    let my_name = crate::display_name();
-                    arr.into_iter()
-                        .filter_map(move |d| {
-                            let name = d["petname"].as_str()?.to_string();
-                            // Skip a sibling that is ALREADY a row from the local store.
-                            // Against the RAW records: a fleet sibling is indexed
-                            // without a secret, so the old `devices_load()` check
-                            // missed it and the same device was listed twice
-                            // ("[fleet] u2-a" and "[mesh] u2-a known via owner").
-                            if roster_entry_listed(&known, &name, d["device_pub"].as_str()) {
-                                return None;
-                            }
-                            // Skip MYSELF: the roster lists the owner's devices, and on a
-                            // spoke that includes this device's own key, which must never
-                            // render as its own sibling.
-                            if let (Some(self_pub), Some(hex_pub)) =
-                                (self_pub.as_ref(), d["device_pub"].as_str())
-                            {
-                                if let Ok(decoded) = hex::decode(hex_pub) {
-                                    if decoded.as_slice() == self_pub {
-                                        return None;
-                                    }
-                                }
-                            }
-                            let detail = roster_row_label(&name, &my_name).to_string();
-                            Some(fleet_ui::devices::DeviceEntry {
-                                verdict: None,
-                                key: d["device_pub"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()),
-                                name,
-                                tier: fleet_ui::devices::DeviceTier::MeshRoster,
-                                online: None, // unknown liveness (#217), never idle/offline
-                                route: None,
-                                detail,
-                                countdown: String::new(),
-                                last_seen: None,
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-        )
         .chain(enrolled_entries(&records, warm, &warm_names, now))
         .collect()
 }
@@ -706,14 +560,8 @@ fn enrolled_entries(
     warm_names: &std::collections::HashSet<String>,
     now: u64,
 ) -> Vec<fleet_ui::devices::DeviceEntry> {
-    let roster_pubs: Vec<String> = crate::roster::stored_roster()
-        .and_then(|r| r["devices"].as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|d| d["device_pub"].as_str().map(str::to_string))
-        .collect();
     let enrolled = crate::device_names::enrolled_members_here();
-    let unlisted = crate::device_names::enrolled_unlisted(&enrolled, records, &roster_pubs);
+    let unlisted = crate::device_names::enrolled_unlisted(&enrolled, records);
     let labels = if unlisted.is_empty() { Default::default() } else { crate::dispatch::devices_view::member_labels_here(warm) };
     unlisted
         .into_iter()
@@ -786,19 +634,6 @@ mod span_tests {
         assert_eq!(remaining_span(3600 * 5 - 1), "5h");
         assert_eq!(remaining_span(61), "2m");
         assert_eq!(remaining_span(59), "59s");
-    }
-}
-
-#[cfg(test)]
-mod roster_row_label_tests {
-    use super::roster_row_label;
-
-    #[test]
-    fn this_devices_old_key_is_named_as_such() {
-        assert!(roster_row_label("p9-b", "p9-b").contains("previous identity of this device"));
-        assert!(roster_row_label("P9-B", "p9-b").contains("previous identity"));
-        assert_eq!(roster_row_label("alpha", "p9-b"), "known via owner");
-        assert_eq!(roster_row_label("alpha", ""), "known via owner");
     }
 }
 

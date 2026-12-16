@@ -165,7 +165,6 @@ pub(crate) mod link_fixture {
         fn relay_banner(&self) -> String { NoHost.relay_banner() }
         fn relay_forbidden(&self) -> bool { NoHost.relay_forbidden() }
         fn channel_of(&self, secret: &str) -> String { NoHost.channel_of(secret) }
-        fn roster_snapshot_json(&self) -> Option<String> { NoHost.roster_snapshot_json() }
         fn fleet_rv_present(&self) -> bool { false }
         fn config_dir(&self) -> PathBuf { self.dir.clone() }
         fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.me) }

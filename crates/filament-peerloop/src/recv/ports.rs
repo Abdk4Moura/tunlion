@@ -213,8 +213,6 @@ pub trait RecvIdentity: Send + Sync {
         None
     }
     fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool;
-    /// Owner-roster tombstone, irrespective of whether a device record exists.
-    fn device_tombstoned(&self, device_pub: &[u8; 32]) -> bool;
     /// Fleet auto-mesh: may this same-owner sibling be admitted over the fleet
     /// channel? See `DeviceStore::sibling_admissible` (the owner's signed
     /// roster is the revocation channel on a joined device).
@@ -233,12 +231,6 @@ pub trait RecvIdentity: Send + Sync {
     ) -> crate::refusal::Refusal;
     fn enroll_channel(&self, public_key: &[u8; 32]) -> String;
     fn is_armed(&self) -> bool;
-    fn verify_and_store_roster(
-        &self,
-        blob: &Value,
-        owner_pub: &[u8; 32],
-        now: u64,
-    ) -> anyhow::Result<bool>;
     fn verify_depart(
         &self,
         device_pub: &[u8; 32],
@@ -307,11 +299,6 @@ pub trait RecvStore: Send + Sync {
     ) -> anyhow::Result<String>;
     fn device_was_introduced(&self, name: &str) -> bool;
     fn devices_sweep_lapsed(&self, now: u64) -> usize;
-    /// A delisted-sibling store problem a person must hear about (see
-    /// `DeviceStore::delisted_siblings_problem`). The default is for mocks.
-    fn delisted_siblings_problem(&self) -> Option<String> {
-        None
-    }
     #[allow(clippy::too_many_arguments)]
     fn devices_upsert_atomic(
         &self,
@@ -458,12 +445,6 @@ pub trait RecvDaemon: Send + Sync {
     }
     fn enroll_channel(&self, public_key: &[u8; 32]) -> String;
     fn is_armed(&self) -> bool;
-    fn verify_and_store_roster(
-        &self,
-        blob: &Value,
-        owner_pub: &[u8; 32],
-        now: u64,
-    ) -> anyhow::Result<bool>;
     fn verify_depart(
         &self,
         device_pub: &[u8; 32],
@@ -682,9 +663,6 @@ pub mod test_support {
         fn device_cert_revoked(&self, _: &[u8; 32]) -> bool {
             false
         }
-        fn device_tombstoned(&self, _: &[u8; 32]) -> bool {
-            false
-        }
         fn sibling_admissible(&self, _: &[u8; 32]) -> bool {
             false
         }
@@ -706,9 +684,6 @@ pub mod test_support {
         }
         fn is_armed(&self) -> bool {
             false
-        }
-        fn verify_and_store_roster(&self, _: &Value, _: &[u8; 32], _: u64) -> anyhow::Result<bool> {
-            Ok(false)
         }
         fn verify_depart(
             &self,
@@ -884,9 +859,6 @@ pub mod test_support {
         }
         fn is_armed(&self) -> bool {
             false
-        }
-        fn verify_and_store_roster(&self, _: &Value, _: &[u8; 32], _: u64) -> anyhow::Result<bool> {
-            Ok(false)
         }
         fn verify_depart(
             &self,

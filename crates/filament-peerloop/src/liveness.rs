@@ -157,9 +157,6 @@ mod tests {
         fn channel_of(&self, _secret: &str) -> String {
             String::new()
         }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            None
-        }
         fn fleet_rv_present(&self) -> bool {
             false
         }

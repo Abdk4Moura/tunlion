@@ -94,7 +94,6 @@ pub(super) enum StoreDone {
     /// A pushed roster was judged and, if newer, stored. `Ok(true)` means it
     /// was accepted; the loop sweeps revocations and re-drives the fleet
     /// hellos that waited for a roster listing them.
-    RosterStored { epoch: u64, result: std::result::Result<bool, String> },
     /// A receive completion ran (`start_completion`). The loop answers the
     /// sender only now: the delivery-ack after the durable write, the
     /// whole-file check and the rename; a refusal or a re-fetch otherwise.

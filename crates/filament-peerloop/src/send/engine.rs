@@ -1665,7 +1665,6 @@ mod key_gate_tests {
         fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
         fn relay_forbidden(&self) -> bool { crate::host::NoHost.relay_forbidden() }
         fn channel_of(&self, secret: &str) -> String { crate::host::NoHost.channel_of(secret) }
-        fn roster_snapshot_json(&self) -> Option<String> { None }
         fn fleet_rv_present(&self) -> bool { false }
         fn config_dir(&self) -> PathBuf { PathBuf::new() }
         fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {

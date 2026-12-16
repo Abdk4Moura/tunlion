@@ -350,20 +350,6 @@ impl HostServices for CoreHost {
         filament_peerloop::recv::store::channel_of(secret)
     }
 
-    fn roster_snapshot_json(&self) -> Option<String> {
-        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.root).ok()?;
-        let self_pub = self.overlay.public_key_bytes().ok();
-        let ttl = self.settings.u64("roster.ttl").unwrap_or(15 * 60);
-        let (blob, _) = filament_peerloop::recv::roster::mint_roster(
-            &self.store,
-            &owner,
-            now_secs(),
-            self_pub.as_ref(),
-            ttl,
-        )
-        .ok()?;
-        serde_json::to_string(&blob).ok()
-    }
 
     fn fleet_rv_present(&self) -> bool {
         #[cfg(feature = "fleet")]
@@ -648,9 +634,6 @@ impl RecvIdentity for CoreIdentity {
     fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
         self.identity.device_cert_revoked(device_pub)
     }
-    fn device_tombstoned(&self, device_pub: &[u8; 32]) -> bool {
-        self.identity.device_tombstoned(device_pub)
-    }
     fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
         self.identity.store().sibling_admissible(device_pub)
     }
@@ -678,17 +661,6 @@ impl RecvIdentity for CoreIdentity {
     }
     fn is_armed(&self) -> bool {
         self.identity.is_armed()
-    }
-    fn verify_and_store_roster(
-        &self,
-        blob: &Value,
-        _owner_pub: &[u8; 32],
-        now: u64,
-    ) -> anyhow::Result<bool> {
-        let Some(trusted) = self.trusted_owner() else {
-            anyhow::bail!("this device holds no trusted owner key for roster verification");
-        };
-        filament_peerloop::recv::roster::verify_and_store_roster(&self.store, blob, &trusted, now)
     }
     fn verify_depart(
         &self,
@@ -973,17 +945,6 @@ impl RecvDaemon for CoreDaemon {
     }
     fn is_armed(&self) -> bool {
         filament_peerloop::recv::store::ArmedStore::open(self.store.root()).is_armed()
-    }
-    fn verify_and_store_roster(
-        &self,
-        blob: &Value,
-        _owner_pub: &[u8; 32],
-        now: u64,
-    ) -> anyhow::Result<bool> {
-        let Some(trusted) = trusted_owner_pub(&self.store, &self.overlay) else {
-            anyhow::bail!("this device holds no trusted owner key for roster verification");
-        };
-        filament_peerloop::recv::roster::verify_and_store_roster(&self.store, blob, &trusted, now)
     }
     fn verify_depart(
         &self,

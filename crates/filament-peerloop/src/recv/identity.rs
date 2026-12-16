@@ -260,7 +260,7 @@ impl IdentityService {
             .store
             .persisted_principal_for_cert(cert, own_user_pub.as_ref());
         // Is the proven key a recognized sibling (recorded, or on a joined
-        // device listed by the owner's roster)?
+        // device the access store holds as a member)?
         let recognized = self.store.sibling_recognized(&cert.device_pub);
         let (deadline, _clock) =
             effective_principal_deadline(cert.expires, not_after, last_seen, max_offline);
@@ -582,10 +582,6 @@ impl IdentityService {
         self.store.device_cert_revoked(device_pub)
     }
 
-    pub fn device_tombstoned(&self, device_pub: &[u8; 32]) -> bool {
-        self.store.delisted_sibling_tombstoned(device_pub)
-    }
-
     pub fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {
         let local = self.overlay.public_key_bytes().ok();
         self.store.owner_pub_for_resources(local.as_ref())
@@ -649,7 +645,7 @@ pub struct ExposeRecord {
     /// Its composed deadline (`effective_principal_deadline`).
     pub deadline: u64,
     /// The proven key is a recognized sibling (recorded, or on a joined
-    /// device listed by the owner's roster).
+    /// device the access store holds as a member).
     pub recognized: bool,
 }
 
@@ -1429,7 +1425,6 @@ mod tests {
             fn relay_banner(&self) -> String { NoHost.relay_banner() }
             fn relay_forbidden(&self) -> bool { NoHost.relay_forbidden() }
             fn channel_of(&self, secret: &str) -> String { NoHost.channel_of(secret) }
-            fn roster_snapshot_json(&self) -> Option<String> { NoHost.roster_snapshot_json() }
             fn fleet_rv_present(&self) -> bool { false }
             fn config_dir(&self) -> std::path::PathBuf { self.access.clone() }
             fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.me) }

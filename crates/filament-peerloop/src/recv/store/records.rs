@@ -222,7 +222,7 @@ pub fn ephemeral_record_ended(record: &Value, now: u64) -> bool {
 
 /// On a joined device: has this fleet-sibling index record ended? A sibling
 /// record is one we hold no pair secret for, certified by `owner`. It ends when
-/// its certificate expired or `delisted` says the owner's roster dropped it. A
+/// its certificate expired or `delisted` says the access store no longer holds it as a member. A
 /// record carrying a local revoke is kept (that is this device's own decision),
 /// and so is anything we paired with ourselves. Pure but for `delisted`.
 pub fn sibling_record_ended(

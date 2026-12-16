@@ -36,7 +36,6 @@ fn an_uncovered_key_has_no_answer() {
         gone: HashSet::new(),
         cert_for: HashMap::new(),
         revoked: [revoked].into_iter().collect(),
-        tombstoned: HashSet::new(),
         key_listed: [revoked].into_iter().collect(),
         covered: [covered, revoked].into_iter().collect(),
     };
@@ -44,7 +43,6 @@ fn an_uncovered_key_has_no_answer() {
     assert_eq!(facts.revoked(&revoked), Some(true));
     assert_eq!(facts.key_listed(&revoked), Some(true));
     assert_eq!(facts.revoked(&late), None);
-    assert_eq!(facts.tombstoned(&late), None);
     assert_eq!(facts.key_listed(&late), None);
 }
 

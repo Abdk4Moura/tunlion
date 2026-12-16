@@ -101,7 +101,6 @@ mod platform;
 pub(crate) use filament_pair as pake;
 mod pake_ceremony;
 mod ping;
-mod roster;
 mod sdnotify;
 /// Stopping the daemon for real, and naming who holds its election.
 mod daemon_stop;
