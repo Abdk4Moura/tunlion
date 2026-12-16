@@ -149,6 +149,46 @@ pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::
     crate::access_book::read_active(read).unwrap_or(Standing::Outside)
 }
 
+/// Is the device `key` one of this device's own owner's devices: enrolled with
+/// owner proof and not cut, by the access store ([`GossipPeerScope::OwnerEnrolled`]),
+/// whatever certificate or pairing record it does or does not carry. `false`
+/// when this device holds no access store: it has no opinion.
+pub(crate) fn owner_device_here(key: &[u8; 32]) -> bool {
+    use filament_peerloop::access_store::{classify_peer_scope, GossipPeerScope, PersistentAccessStore};
+    let now = crate::identity::now_secs();
+    let me = crate::overlay::existing_pubkey_bytes();
+    let read = |ps: &PersistentAccessStore| {
+        classify_peer_scope(ps.store(), me.as_ref(), ps.local_state(), key, now) == GossipPeerScope::OwnerEnrolled
+    };
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.unwrap_or(false);
+    }
+    crate::access_book::read_active(read).unwrap_or(false)
+}
+
+/// [`owner_device_here`] for the device a person calls `name` (as the CLI
+/// resolves names: the paired name, the owner's given name, a key name).
+pub(crate) fn owner_device_named(name: &str) -> bool {
+    known_devices()
+        .iter()
+        .find(|k| k.name.eq_ignore_ascii_case(name) || k.addr.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name)))
+        .and_then(|k| k.key)
+        .is_some_and(|key| owner_device_here(&key))
+}
+
+/// How a picker labels a device: one of the owner's own (`MY DEVICE`, by the
+/// store), one that carries another owner's certificate (`EXTERNAL`), or one
+/// only paired with (`PAIRED`).
+pub(crate) fn device_relation(name: &str) -> &'static str {
+    if owner_device_named(name) {
+        "MY DEVICE"
+    } else if crate::device_view::device_cert_for(name).is_some() {
+        "EXTERNAL"
+    } else {
+        "PAIRED"
+    }
+}
+
 /// The refusal for a command aimed at a device the owner removed or froze, in
 /// the cause's own words, before anything is dialled: the device would answer
 /// "not granted" about a mesh it no longer belongs to. None for any other

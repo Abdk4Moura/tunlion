@@ -186,3 +186,20 @@ fn a_removed_devices_name_is_free_for_a_new_device_and_a_frozen_ones_is_not() {
     let obj = crate::device_names::enrol_named_among(&mut among, [0x61; 32], None, "icebox");
     assert!(matches!(&obj, Object::Enrol { name: Some(n), .. } if n != "icebox"), "{obj:?}");
 }
+
+/// "Is this one of my owner's own devices" is a membership question, and the
+/// access store answers it: a device the owner enrolled is one with no
+/// certificate and no pairing record at all, and a device only paired with
+/// is not one whatever certificate its record carries.
+#[test]
+fn an_owners_own_device_is_the_one_the_store_enrolled_not_the_one_a_certificate_names() {
+    let _cfg = crate::tests::scratch_config_dir("owner-device-by-store");
+    let dir = crate::settings::config_dir();
+    let mine = [0x60u8; 32];
+    fixture_with(&dir, |ps, by_phrase| {
+        ps.insert_signed(&by_phrase(Object::Enrol { device: mine, until: None, name: Some("desk".into()) })).unwrap();
+    });
+    assert!(crate::device_names::owner_device_named("desk"), "enrolled by the owner, no certificate or record here");
+    assert!(!crate::device_names::owner_device_named("dev-01"), "paired only: not one of the owner's devices");
+    assert!(!crate::device_names::owner_device_named("nobody"), "unknown");
+}
