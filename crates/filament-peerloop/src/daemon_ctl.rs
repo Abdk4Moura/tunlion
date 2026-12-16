@@ -287,7 +287,7 @@ pub fn liveness_window() -> Duration {
 /// `probes` is the calling invocation's registry; the pong is routed back to it
 /// by the same receive loop, never through process-wide state.
 #[cfg(unix)]
-pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control::Req) {
+pub async fn handle_warm_ping(conn: &Conn, req: control::Req) {
     let control::ReqKind::Ping { peer } = &req.kind else {
         return;
     };
@@ -322,36 +322,19 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
         "verified": link.and_then(|l| l.verified_name.clone()),
         "path": Value::Null,
     });
-    // Confirm the far end is there before saying so: one reach-ping round
-    // trip, bounded. Spawned, so the event loop never waits on the peer (F8).
-    let mut probe = probes.register(&peer, &pid);
-    let sent = t.send_control(&liveness_ping(probe.nonce())).await.is_ok();
-    let window = liveness_window();
-    let log = conn.log.clone();
+    // The far end's answer is the registry's: `warm_link_for` placed this
+    // request only on a link at the Up verdict (the peer daemon answered a
+    // heartbeat within the window, and its transport acks only while its
+    // loop makes progress). Nothing is probed here; a second probe of its
+    // own was a second opinion on one link.
+    let verdict = conn.link_liveness(&pid);
     tokio::spawn(async move {
-        let t0 = Instant::now();
-        let ok = sent
-            && matches!(
-                tokio::time::timeout(window, probe.answered()).await,
-                Ok(true)
-            );
-        let alive_ms = t0.elapsed().as_millis() as u64;
         if let Some(f) = facts {
             reply["route"] = json!(link_route(f).await);
         }
         reply["path"] = net::describe_path(t.as_ref(), peer_ref.as_deref()).await.to_json();
-        if ok {
-            reply["alive_ms"] = json!(alive_ms);
-            req.reply(&reply).await;
-        } else {
-            // Drop the waiter before answering so a late pong cannot find it.
-            drop(probe);
-            log.debug(&format!(
-                "reach: warm link to '{peer}' did not answer a liveness ping in {}ms",
-                window.as_millis()
-            ));
-            req.reject("warm link did not answer").await;
-        }
+        reply["alive_ms"] = json!(verdict.rtt_ms());
+        req.reply(&reply).await;
     });
 }
 
@@ -776,9 +759,9 @@ pub async fn handle_warm_req(
             crate::l2::warm_exec::handle_warm_exec(conn, l2_muxes, tx, probes, req).await
         }
         control::ReqKind::SendLink { .. } => {
-            crate::l2::warm_send::handle_warm_send(conn, probes, req).await
+            crate::l2::warm_send::handle_warm_send(conn, req).await
         }
-        control::ReqKind::Ping { .. } => handle_warm_ping(conn, probes, req).await,
+        control::ReqKind::Ping { .. } => handle_warm_ping(conn, req).await,
         control::ReqKind::RemoteLockdown { .. } => handle_remote_lockdown(conn, req).await,
         // Bootstrap is dispatched before this (it defers its reply), so it never
         // reaches here; reject defensively so a future caller falls back to cold.

@@ -16,92 +16,6 @@ pub(crate) fn devices_json_envelope(rows: Vec<Value>, l3: Value) -> Value {
 }
 
 
-pub(super) async fn answering_links(warm: Option<Value>) -> Option<Value> {
-    let warm = warm?;
-    // Each warm link is pinged under its identity: its key (as the key name a
-    // request goes under) when it proved one, else its name. Two devices that
-    // go by one name are two links with two answers.
-    let links: Vec<(String, String)> = warm["links"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|l| l["warm"].as_bool() == Some(true))
-        .filter_map(|l| Some((link_id(l)?, link_address(l)?)))
-        .collect();
-    let verdicts: Vec<(String, Result<(), String>)> = futures_util::future::join_all(links.into_iter().map(|(id, addr)| async move {
-        let v = ctl::try_ping_verdict(&addr).await.map(|_| ());
-        (id, v)
-    }))
-    .await;
-    Some(split_by_ping(warm, &verdicts))
-}
-
-/// A warm link's key, when it proved one.
-fn link_key(l: &Value) -> Option<[u8; 32]> {
-    l["key"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-}
-
-/// What a link is known by in a ping verdict: its key in hex, else its name.
-pub(crate) fn link_id(l: &Value) -> Option<String> {
-    link_key(l).map(hex::encode).or_else(|| l["name"].as_str().map(str::to_string))
-}
-
-/// What a ping for this link is addressed to: its key name, else its name.
-fn link_address(l: &Value) -> Option<String> {
-    link_key(l)
-        .map(|k| filament_peerloop::device_ref::DeviceRef::for_key(&k, None).key_name)
-        .or_else(|| l["name"].as_str().map(str::to_string))
-}
-
-/// The daemon's answer when it holds no link to a device's DAEMON.
-const NO_DAEMON_LINK: &str = "no warm link";
-
-/// What `list-warm` listed, sorted by what each ping said. Pure.
-///
-/// - The daemon link answered: the device is there.
-/// - `no warm link`: the daemon holds no link to that device's daemon, so the
-///   listed link reaches one of its command processes (the owner's `tunlion
-///   shell` from a laptop). list-warm lists only a link whose peer is present
-///   (`peer_present`), so the device is there.
-/// - Anything else (the daemon link stayed silent, or our daemon did not
-///   reply in time): the device is not shown there. A frozen or powered-off
-///   peer keeps a direct link "alive" until the QUIC idle timeout and the
-///   daemon stamps `lastSeen` for it meanwhile; a fresh stamp must not undo
-///   the failed ping, so the name is listed in `silent`.
-pub(crate) fn split_by_ping(mut warm: Value, verdicts: &[(String, Result<(), String>)]) -> Value {
-    let present = |r: &Result<(), String>| match r {
-        Ok(()) => true,
-        Err(e) => e == NO_DAEMON_LINK,
-    };
-    // Verdicts are by link identity (`link_id`): key, else name.
-    let here: std::collections::HashSet<&str> =
-        verdicts.iter().filter(|(_, r)| present(r)).map(|(n, _)| n.as_str()).collect();
-    let silent_ids: std::collections::HashSet<&str> =
-        verdicts.iter().filter(|(_, r)| !present(r)).map(|(n, _)| n.as_str()).collect();
-    let mut silent: Vec<String> = Vec::new();
-    if let Some(links) = warm.get_mut("links").and_then(Value::as_array_mut) {
-        for l in links.iter() {
-            if link_id(l).is_some_and(|id| silent_ids.contains(id.as_str())) {
-                if let Some(n) = l["name"].as_str() {
-                    silent.push(n.to_string());
-                }
-            }
-        }
-        links.retain(|l| link_id(l).is_some_and(|id| here.contains(id.as_str())));
-    }
-    warm["silent"] = json!(silent);
-    warm
-}
-
-/// The names [`split_by_ping`] found silent. Empty for a reply without them.
-pub(crate) fn silent_names(warm: Option<&Value>) -> std::collections::HashSet<String> {
-    warm.and_then(|w| w["silent"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|n| n.as_str().map(str::to_string))
-        .collect()
-}
-
 /// The rows of `devices --json` (`data.devices`), one per stored device: what
 /// the gate enforces now, liveness from the daemon's answering links, and the
 /// address. Shared by `devices --json` and `requests --json` so both say the
@@ -110,7 +24,9 @@ pub(crate) async fn devices_json_rows_in(
     all: &[(String, String)],
     listing: &crate::listing_snapshot::Listing,
 ) -> Vec<Value> {
-    let warm = answering_links(ctl::try_list_warm().await).await;
+    // list-warm lists only the links the registry holds Up (a peer daemon
+    // that answered within the window): that is the whole of "online".
+    let warm = ctl::try_list_warm().await;
     listing.run(|| devices_json_rows_from(all, warm.as_ref()))
 }
 
@@ -680,69 +596,37 @@ mod split_by_ping_tests {
         json!({ "ok": true, "links": names.iter().map(|n| json!({ "name": n, "warm": true })).collect::<Vec<_>>() })
     }
 
-    fn kept(v: &Value) -> Vec<String> {
-        crate::warm_device_names(Some(v)).into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    /// One verdict per device: what list-warm lists (the registry's Up links)
+    /// is what every row reads. No second probe of its own.
+    #[test]
+    fn a_listed_link_is_online_and_an_unlisted_one_is_not_with_no_second_probe() {
+        let w = warm(&["studio", "mac"]);
+        assert_eq!(crate::device_view::presence(Some(&w), "mac", None), Some(true));
+        assert_eq!(crate::device_view::presence(Some(&w), "frozen", None), Some(false));
+        assert_eq!(crate::device_view::presence(None, "mac", None), None);
     }
 
-    /// An answered ping keeps the link; a link to a device's command process
-    /// (the daemon holds no link to its daemon: "no warm link") is kept too,
-    /// since list-warm lists only a present peer.
+    /// One verdict for a link: the registry's (`conn.link_liveness`, fed by
+    /// the heartbeat a transport answers only while its peer's loop makes
+    /// passes). No consumer probes a peer on its own: not the listing, not
+    /// `reach`'s reply, not the warm send's preflight.
     #[test]
-    fn answered_and_command_process_links_are_kept() {
-        let v = split_by_ping(
-            warm(&["studio", "mac"]),
-            &[("studio".into(), Ok(())), ("mac".into(), Err("no warm link".into()))],
-        );
-        assert_eq!(kept(&v), vec!["mac".to_string(), "studio".to_string()]);
-        assert!(silent_names(Some(&v)).is_empty());
-    }
-
-    /// The daemon link stayed silent (a frozen peer), or our daemon gave no
-    /// reply: the link is dropped and the name is reported silent, so a fresh
-    /// stamp cannot bring it back (device_view::presence).
-    #[test]
-    fn a_silent_link_is_dropped_and_named() {
-        let v = split_by_ping(
-            warm(&["frozen", "late", "ok"]),
-            &[
-                ("frozen".into(), Err("warm link did not answer".into())),
-                ("late".into(), Err("no reply".into())),
-                ("ok".into(), Ok(())),
-            ],
-        );
-        assert_eq!(kept(&v), vec!["ok".to_string()]);
-        let silent = silent_names(Some(&v));
-        assert!(silent.contains("frozen") && silent.contains("late") && silent.len() == 2);
-    }
-
-    /// Two devices that go by one name are two links with two answers: the one
-    /// that answered does not make the silent one present.
-    #[test]
-    fn two_links_under_one_name_do_not_share_an_answer() {
-        let (k1, k2) = ([1u8; 32], [2u8; 32]);
-        let w = json!({"links": [
-            {"name": "b", "key": hex::encode(k1), "warm": true},
-            {"name": "b", "key": hex::encode(k2), "warm": true},
-        ]});
-        let v = split_by_ping(w, &[(hex::encode(k1), Ok(())), (hex::encode(k2), Err("warm link did not answer".into()))]);
-        let kept: Vec<String> = v["links"].as_array().unwrap().iter().map(|l| l["key"].as_str().unwrap().to_string()).collect();
-        assert_eq!(kept, vec![hex::encode(k1)]);
-        assert_eq!(v["silent"], json!(["b"]));
-    }
-
-    /// The review case, end to end through both steps: the daemon holds a
-    /// link, its ping failed, and the device was stamped a second ago. Offline.
-    #[test]
-    fn daemon_link_present_ping_failed_fresh_stamp_is_offline() {
-        let now = 1_800_000_000;
-        let v = split_by_ping(warm(&["mac"]), &[("mac".into(), Err("warm link did not answer".into()))]);
-        assert_eq!(crate::device_view::presence(Some(&v), "mac", None), Some(false));
-    }
-
-    #[test]
-    fn no_reply_at_all_names_nothing_silent() {
-        assert!(silent_names(None).is_empty());
-        assert!(silent_names(Some(&json!({ "ok": true, "links": [] }))).is_empty());
+    fn no_consumer_probes_a_peer_on_its_own() {
+        let strip = |s: &str| s.split_once("#[cfg(test)]").map_or(s.to_string(), |(h, _)| h.to_string());
+        let listing = strip(include_str!("devices_view.rs"));
+        assert!(!listing.contains(concat!("try_ping", "_verdict")), "the device listing probes a peer on its own");
+        let dispatch = strip(include_str!("../dispatch.rs"));
+        assert!(!dispatch.contains(concat!("answering", "_links")), "a listing still asks for the ping-split links");
+        let send = strip(include_str!("../../../crates/filament-peerloop/src/l2/warm_send.rs"));
+        for needle in [concat!("link", "_answers"), concat!("liveness", "_ping(")] {
+            assert!(!send.contains(needle), "the warm send probes the peer itself ({needle})");
+        }
+        let ctl = strip(include_str!("../../../crates/filament-peerloop/src/daemon_ctl.rs"));
+        let reply = &ctl[ctl.find("pub async fn handle_warm_ping").expect("the reach reply")..];
+        let reply = &reply[..reply.find("\n}\n").expect("its end")];
+        for needle in [concat!("probes", ".register"), concat!("liveness", "_ping(")] {
+            assert!(!reply.contains(needle), "the reach reply probes the peer itself ({needle})");
+        }
     }
 }
 
