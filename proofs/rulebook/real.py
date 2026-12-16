@@ -46,6 +46,11 @@ class Dev:
         self.key = None
         self.current_name = m.host_name(label)
         self.phrase = None
+        self.addr = None
+        self.notes = []     # what the commands that start the device said
+
+    def addr_known(self):
+        return bool(self.addr)
 
 
 class LocalMesh:
@@ -79,6 +84,24 @@ class LocalMesh:
 
     def prefix(self, d):
         return []
+
+    def up_flags(self, d):
+        """The flags `up` takes for this device's service mode (and the place a
+        mode prepares the device's config before it starts)."""
+        return ["--userspace"]
+
+    def web_bind(self, d):
+        return "127.0.0.1"
+
+    def _serve_web(self, d):
+        """The probe's HTTP service, in the device's own network namespace."""
+        if self.mode == "userspace":   # every device shares this host's ports
+            import socket
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", d.port)) == 0:
+                    raise RuntimeError(f"port {d.port} is already served: the probe would read another program")
+        d.web_proc = subprocess.Popen(self.prefix(d) + ["python3", "-m", "http.server", str(d.port), "--bind", self.web_bind(d)],
+                                      cwd=d.web, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def run(self, d, args, stdin=None, timeout=CMD_TIMEOUT, daemon=False):
         try:
@@ -173,15 +196,10 @@ class LocalMesh:
 
     def _up(self, d):
         flags = os.environ.get("RULEBOOK_UP_FLAGS", "").split()
-        rc, out = self.run(d, [*flags, "up", "--detach", "--userspace", "--dir", d.inbox], timeout=60, daemon=True)
+        rc, out = self.run(d, [*flags, "up", "--detach", *self.up_flags(d), "--dir", d.inbox], timeout=60, daemon=True)
+        d.notes.append(f"up rc={rc}: {out.strip()[-600:]}")
         if d.web_proc is None:
-            import socket
-            with socket.socket() as probe:
-                if probe.connect_ex(("127.0.0.1", d.port)) == 0:
-                    raise RuntimeError(f"port {d.port} is already served: the probe would read another program")
-            d.web_proc = subprocess.Popen(["python3", "-m", "http.server", str(d.port), "--bind", "127.0.0.1"],
-                                          cwd=d.web, start_new_session=True, stdout=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL)
+            self._serve_web(d)
         self.run(d, ["expose", str(d.port), "--peer", "mine"], timeout=30)
         return rc
 
@@ -197,12 +215,14 @@ class LocalMesh:
         getattr(self, "do_" + name)(before, **args)
 
     def do_setup(self, st, d):
+        online = st.d(d).online
         d = self.devs[d]
         rc, out = self.run(d, ["setup", "--posture", "files", "--primary-device", "--name", m.host_name(d.label),
                                 "--phrase-out", self.root + f"/{d.label}-phrase.txt", "--yes"], daemon=True)
         assert rc == 0, out
         d.phrase = open(self.root + f"/{d.label}-phrase.txt").read()
-        self._up(d)
+        if online:      # a device the model has offline keeps no daemon
+            self._up(d)
 
     # A person at both ends is a terminal: the oracle is that person, on a
     # pseudo-terminal, answering the prompts the product shows.
@@ -212,7 +232,8 @@ class LocalMesh:
         if pid == 0:
             os.environ.update(self.env(d))
             os.environ.pop("TUNLION_NONINTERACTIVE", None)
-            os.execv(self.bin, [self.bin, *args])
+            argv = self.prefix(d) + [self.bin, *args]
+            os.execvp(argv[0], argv)
         return pid, fd
 
     @staticmethod
@@ -289,15 +310,14 @@ class LocalMesh:
     def _key_join(self, st, label, extra):
         owner, j = self.owner_of(st), self.devs[label]
         rc, out = self.run(owner, ["join-key", "create", *extra, "--phrase-file", "-", "--json"], stdin=self._phrase(st))
-        tok = json.loads(out[out.index("{"):])["token"]
+        tok = json.JSONDecoder().raw_decode(out[out.index("{"):])[0]["token"]
         env = self.daemon_env(j)
         env["TUNLION_JOIN_KEY"] = tok
-        r = subprocess.run(self.prefix(j) + [self.bin, "up", "--detach", "--userspace", "--dir", j.inbox], env=env,
+        r = subprocess.run(self.prefix(j) + [self.bin, "up", "--detach", *self.up_flags(j), "--dir", j.inbox], env=env,
                            text=True, capture_output=True, timeout=120)
         assert r.returncode == 0, r.stdout + r.stderr
         self.run(j, ["expose", str(j.port), "--peer", "mine"], timeout=30)
-        j.web_proc = subprocess.Popen(["python3", "-m", "http.server", str(j.port), "--bind", "127.0.0.1"], cwd=j.web,
-                                      start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._serve_web(j)
 
     def _phrase(self, st):
         for l in st.labels:
@@ -446,7 +466,7 @@ class LocalMesh:
 
     def _probe_exec(self, a, b):
         da = self.devs[a]
-        rc, out = self.run(da, ["exec", self._name_seen(da, b) or b, "--", "hostname"], timeout=45)
+        rc, out = self.run(da, ["exec", self._name_seen(da, b) or m.host_name(b), "--", "hostname"], timeout=45)
         return self._classify(rc, out)
 
     def _probe_send(self, a, b):
@@ -455,7 +475,7 @@ class LocalMesh:
         with open(src, "wb") as f:
             f.write(os.urandom(4096))
         want = hashlib.sha256(open(src, "rb").read()).hexdigest()
-        rc, out = self.run(da, ["send", "--to", self._name_seen(da, b) or b, "--", src], timeout=60)
+        rc, out = self.run(da, ["send", "--to", self._name_seen(da, b) or m.host_name(b), "--", src], timeout=60)
         if rc == 0:
             got = os.path.join(db.inbox, "probe.bin")
             if not (os.path.exists(got) and hashlib.sha256(open(got, "rb").read()).hexdigest() == want):
@@ -540,16 +560,20 @@ class LocalMesh:
                     members.add(v) if st.d(v).hist in m.MEMBER else None
                 names[v] = seen
             obs["names"], obs["members"] = names, sorted(members)
-            l3 = {}
+            if any(st.d(l).hist in m.MEMBER and not st.d(l).online for l in st.labels):
+                del obs["members"]      # an offline member cannot report: not observable, not compared
+            l3, dns = {}, {}
             for a in up:
                 for b in up:
                     if a != b:
                         l3[f"{a}>{b}"] = self._l3(a, b, names)
-            obs["l3"], obs["dns"] = l3, dict(l3)
+                        dns[f"{a}>{b}"] = self._dns(a, b, names)
+            obs["l3"], obs["dns"] = l3, dns
             # Settled means every claim agrees, names included: a signed name
             # reaching a device is part of what the bound is about.
             obs["settled_after"] = round(time.time() - (deadline - BOUND), 1)
-            if time.time() > deadline or oracle.settled(want, l3, names):
+            if time.time() > deadline or (oracle.settled(want, l3, names)
+                                          and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])):
                 break
         if obs.get("settled_after", 0) > SLOW_SETTLE:
             self._explain_slow(obs)
@@ -584,6 +608,12 @@ class LocalMesh:
                 self.run(d, ["expose", str(d.port), "--peer", ",".join(peers)], timeout=30)
 
     def _l3(self, a, b, names):
+        return self._by_name_over_proxy(a, b, names)
+
+    def _dns(self, a, b, names):
+        return self._by_name_over_proxy(a, b, names)
+
+    def _by_name_over_proxy(self, a, b, names):
         da, db = self.devs[a], self.devs[b]
         target = names.get(a, {}).get(b)
         if not target:
@@ -598,7 +628,7 @@ class LocalMesh:
             return False
         tok = open(tp).read().strip()
         try:
-            r = subprocess.run(["curl", "-sS", "-m", "8", "-x", f"socks5h://tunlion:{tok}@{addr}",
+            r = subprocess.run(self.prefix(da) + ["curl", "-sS", "-m", "8", "-x", f"socks5h://tunlion:{tok}@{addr}",
                                 f"http://{target}:{db.port}/"], capture_output=True, text=True, timeout=15)
             return r.stdout.strip() == b
         except Exception:
