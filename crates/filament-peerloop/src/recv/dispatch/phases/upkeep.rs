@@ -991,7 +991,7 @@ impl RecvLoop<'_> {
             let forced = std::mem::take(revocation_sweep_now);
             let waiters = std::mem::take(revocation_waiters);
             let link_pubs: HashSet<[u8; 32]> =
-                conn.links.values().filter_map(|l| l.identity_device_pub).collect();
+                conn.links.values().filter_map(|l| l.claimed_key()).collect();
             let broker_pubs: HashSet<[u8; 32]> = brokered
                 .values()
                 .map(|(_, b)| b.device_pub)
@@ -1001,7 +1001,7 @@ impl RecvLoop<'_> {
                 .links
                 .iter()
                 .filter(|(pid, _)| !expired_unrouted.contains(*pid))
-                .filter_map(|(_, l)| l.identity_device_pub)
+                .filter_map(|(_, l)| l.claimed_key())
                 .collect();
             let q = devices_scan::ScanQuery {
                 prev_snap: revocation_snap.clone(),

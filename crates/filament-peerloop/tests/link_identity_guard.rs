@@ -1,0 +1,54 @@
+//! The raw `Link::identity_device_pub` field belongs to the identity machine.
+//! Every other file asks for a link's key by what it needs: a decision reads
+//! `access_gate::peer_device_key`, a teardown sweep `link_named_keys`, and a
+//! caller that checks the binding itself `Link::claimed_key()`.
+
+use std::path::{Path, PathBuf};
+
+/// The files that own the field: the link struct and its builders, the
+/// identity proofs, the gate.
+const OWNERS: &[&str] = &[
+    "conn.rs",
+    "conn/direct.rs",
+    "conn/stall.rs",
+    "conn/builds.rs",
+    "conn/warm_identity_tests.rs",
+    "identity.rs",
+    "recv/identity.rs",
+    "access_gate.rs",
+];
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            rust_files(&p, out);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+#[test]
+fn no_file_outside_the_identity_machine_reads_the_raw_link_key() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    let mut bad = Vec::new();
+    for f in files {
+        let rel = f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        if OWNERS.contains(&rel.as_str()) {
+            continue;
+        }
+        for (i, line) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {
+            if line.contains(".identity_device_pub") || line.trim_start().starts_with("identity_device_pub:") && !rel.ends_with("sync.rs") && !rel.ends_with("shell.rs") && !rel.ends_with("shell_gate.rs") {
+                bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "these files read the raw link key; use peer_device_key (decision), link_named_keys (sweep) or Link::claimed_key():\n{}",
+        bad.join("\n")
+    );
+}

@@ -162,7 +162,7 @@ pub async fn park_on_deny(
     let (binding_proven, device_pub, generation) = match conn.link(pid) {
         Some(l) => (
             l.identity_binding == cap::BindingStrength::Proven,
-            l.identity_device_pub,
+            l.claimed_key(),
             l.generation,
         ),
         None => (false, None, 0),

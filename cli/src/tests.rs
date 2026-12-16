@@ -4394,6 +4394,9 @@ fn the_default_device_name_is_the_short_hostname() {
 
 #[test]
 fn the_default_device_name_comes_from_the_os_not_a_constant() {
+    // Reads the overlay key from the config dir: its own scratch dir (this test
+    // was red on its own before the names work: it took no config lock).
+    let _cfg = scratch_config_dir("default-device-name");
     // The old unix path read /etc/hostname, which macOS does not have, so every
     // Mac was called "cli". The OS call must return the real name.
     let os = crate::platform::os_hostname();

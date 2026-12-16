@@ -416,7 +416,7 @@ impl RecvLoop<'_> {
         // certificate is re-signed for the key the link proved.
         if let Some(link) = conn.link(&pid) {
             let proven = (crate::identity::gate_binding(link) == cap::BindingStrength::Proven)
-                .then_some(link.identity_device_pub)
+                .then_some(link.claimed_key())
                 .flatten();
             match proven {
                 None => {

@@ -500,7 +500,7 @@ impl ProvenPeer {
         if matches!(link.principal_kind, filament_cap::capability::PrincipalKind::Delegated { .. }) {
             return Err(AccessError::Unsupported);
         }
-        link.identity_device_pub.map(|key| Self(key, None)).ok_or(AccessError::InvalidProof)
+        link.claimed_key().map(|key| Self(key, None)).ok_or(AccessError::InvalidProof)
     }
     pub fn public_key(self) -> [u8; 32] { self.0 }
     #[cfg(feature = "dispatch")]

@@ -20,7 +20,7 @@ pub fn link_bound_key(link: &Link, current: Option<&(String, String)>) -> Option
         return None;
     }
     let (proven, now) = (link.identity_proven_fps.as_ref()?, current?);
-    crate::conn::same_fps((&proven.0, &proven.1), (&now.0, &now.1)).then_some(link.identity_device_pub).flatten()
+    crate::conn::same_fps((&proven.0, &proven.1), (&now.0, &now.1)).then_some(link.claimed_key()).flatten()
 }
 
 /// The certificate a remember records for link `link`: the one whose key

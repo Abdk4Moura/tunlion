@@ -126,7 +126,7 @@ impl RecvLoop<'_> {
             if let Some(l) = conn.link_mut(&pid) {
                 crate::identity::resolve_peer_identity(l);
             }
-            if let Some(dk) = conn.link(&pid).and_then(|l| l.identity_device_pub) {
+            if let Some(dk) = conn.link(&pid).and_then(|l| l.claimed_key()) {
                 if super::control_links::check_peer_cut(access_cache, &dk) {
                     super::control_links::drop_cut_link_on_bind(conn, &pid, access_cache, log.as_ref());
                     return Ok(());
@@ -136,7 +136,7 @@ impl RecvLoop<'_> {
                 .link(&pid)
                 .map(|l| {
                     (
-                        l.identity_device_pub.is_some(),
+                        l.claimed_key().is_some(),
                         l.identity_binding
                             == filament_cap::capability::BindingStrength::Proven,
                     )

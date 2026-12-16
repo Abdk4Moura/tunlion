@@ -384,9 +384,13 @@
           "surface": "crates",
           "pattern": "\\.identity_device_pub\\b",
           "allow": [
-            "crates/filament-peerloop/src/access_gate.rs"
+            "crates/filament-peerloop/src/access_gate.rs",
+            "crates/filament-peerloop/src/conn.rs",
+            "crates/filament-peerloop/src/conn/",
+            "crates/filament-peerloop/src/identity.rs",
+            "crates/filament-peerloop/src/recv/identity.rs"
           ],
-          "why": "a read of the raw link identity key instead of access_gate::peer_device_key (which falls back to the announced overlay key): review each site, sweep or decision?"
+          "why": "a read of the raw link identity key outside the identity machine: a decision asks access_gate::peer_device_key, a sweep link_named_keys, a binding-checking caller Link::claimed_key(); guard: tests/link_identity_guard.rs"
         }
       ]
     },
