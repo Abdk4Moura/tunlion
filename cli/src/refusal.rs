@@ -69,19 +69,18 @@ pub(crate) struct PeerFacts {
 
 /// [`PeerFacts`] for `peer`, read from this device's stores.
 pub(crate) fn peer_facts(peer: &str) -> PeerFacts {
-    use filament_peerloop::access_store::{member_keys, PersistentAccessStore};
+    use filament_peerloop::access_store::member_keys;
     let member = key_member(peer);
     let key_groups = member.as_ref().map(|m| m.groups.clone());
-    let dir = crate::settings::config_dir();
     let theirs = crate::device_view::device_cert_for(peer).map(|c| c.device_pub).or(member.map(|m| m.device));
     let (Some(theirs), Ok(mine)) = (theirs, crate::overlay::overlay_pubkey_bytes()) else {
         return PeerFacts { in_mesh: false, key_groups };
     };
-    let in_mesh = PersistentAccessStore::has_files(&dir)
-        && PersistentAccessStore::open(&dir).is_ok_and(|ps| {
-            let members = member_keys(ps.store(), Some(&mine), ps.local_state(), crate::identity::now_secs());
-            members.contains(&mine) && members.contains(&theirs)
-        });
+    let in_mesh = crate::access_book::read(|ps| {
+        let members = member_keys(ps.store(), Some(&mine), ps.local_state(), crate::identity::now_secs());
+        members.contains(&mine) && members.contains(&theirs)
+    })
+    .unwrap_or(false);
     PeerFacts { in_mesh, key_groups }
 }
 

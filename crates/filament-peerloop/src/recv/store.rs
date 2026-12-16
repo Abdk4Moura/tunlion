@@ -797,6 +797,16 @@ impl DeviceStore {
     /// The raw records, tolerating a missing or malformed store (the read-side
     /// contract every existing caller had).
     pub fn devices_records(&self) -> Vec<Value> {
+        use crate::access_store::PersistentAccessStore;
+        let opened = PersistentAccessStore::has_files(&self.root)
+            .then(|| PersistentAccessStore::open(&self.root).ok())
+            .flatten();
+        self.devices_records_in(opened.as_ref())
+    }
+
+    /// [`Self::devices_records`] over the access store the caller already
+    /// opened (`None`: this device holds none that opens).
+    pub fn devices_records_in(&self, opened: Option<&crate::access_store::PersistentAccessStore>) -> Vec<Value> {
         crate::test_hooks::trace_store_read("devices_records");
         let path = self.devices_path();
         let raw = match snapshot_read(&path) {
@@ -813,7 +823,7 @@ impl DeviceStore {
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
             .unwrap_or_default();
-        self.listed(records)
+        self.listed(records, opened)
     }
 
     /// `(name, secret)` pairs for records that have a pair secret. A record
@@ -954,27 +964,45 @@ impl DeviceStore {
     /// The access store opened once, as a function of a key: for the readers
     /// that ask about several devices. `None` when this device holds none.
     fn mesh_reader(&self) -> Option<impl Fn(&[u8; 32]) -> crate::access_store::Standing> {
-        use crate::access_store::{standing_of, PersistentAccessStore};
+        use crate::access_store::PersistentAccessStore;
         if !PersistentAccessStore::exists(&self.root) {
             return None;
         }
         let ps = PersistentAccessStore::open(&self.root).ok()?;
-        let me: Option<[u8; 32]> = self
-            .local_device_cert_record()
+        let me = self.local_device_pub();
+        Some(move |key: &[u8; 32]| {
+            crate::access_store::standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now_secs())
+        })
+    }
+
+    /// This device's own key, from its certificate record.
+    fn local_device_pub(&self) -> Option<[u8; 32]> {
+        self.local_device_cert_record()
             .as_ref()
             .and_then(|record| DeviceCert::from_json(&record["cert"]))
-            .map(|cert| cert.device_pub);
-        Some(move |key: &[u8; 32]| standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now_secs()))
+            .map(|cert| cert.device_pub)
+    }
+
+    /// [`Self::mesh_reader`] over a store the caller already opened.
+    fn standing_over<'a>(
+        &self,
+        ps: &'a crate::access_store::PersistentAccessStore,
+    ) -> impl Fn(&[u8; 32]) -> crate::access_store::Standing + 'a {
+        let me = self.local_device_pub();
+        move |key: &[u8; 32]| {
+            crate::access_store::standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now_secs())
+        }
     }
 
     /// The records a reader sees: a sibling's record is in the list only while
     /// the access store holds its key in the mesh, the moment the store says
     /// (no sweep). Without a store nothing is hidden: no opinion.
-    fn listed(&self, records: Vec<Value>) -> Vec<Value> {
-        if crate::owner_authority::owner_pub(&self.root).is_some() {
+    fn listed(&self, records: Vec<Value>, opened: Option<&crate::access_store::PersistentAccessStore>) -> Vec<Value> {
+        use crate::access_store::PersistentAccessStore;
+        if crate::owner_authority::owner_pub_in(&self.root, opened).is_some() {
             return records;
         }
-        let Some(owner) = self.owner_pub_for_resources(None) else { return records };
+        let Some(owner) = self.owner_pub_for_resources_in(None, opened) else { return records };
         let is_sibling = |r: &Value| {
             r["secret"].as_str().is_none_or(str::is_empty)
                 && r["certRevoked"].as_bool() != Some(true)
@@ -983,7 +1011,8 @@ impl DeviceStore {
         if !records.iter().any(is_sibling) {
             return records;
         }
-        let Some(standing) = self.mesh_reader() else { return records };
+        let Some(ps) = opened.filter(|_| PersistentAccessStore::exists(&self.root)) else { return records };
+        let standing = self.standing_over(ps);
         records
             .into_iter()
             .filter(|r| {
@@ -1438,7 +1467,21 @@ impl DeviceStore {
     /// registry if this device holds one, else the issuer key in its own
     /// certificate or the rooted access store.
     pub fn owner_pub_for_resources(&self, local_device_pub: Option<&[u8; 32]>) -> Option<[u8; 32]> {
-        if let Some(pub_bytes) = crate::owner_authority::owner_pub(&self.root) {
+        use crate::access_store::PersistentAccessStore;
+        let opened = PersistentAccessStore::has_files(&self.root)
+            .then(|| PersistentAccessStore::open(&self.root).ok())
+            .flatten();
+        self.owner_pub_for_resources_in(local_device_pub, opened.as_ref())
+    }
+
+    /// [`Self::owner_pub_for_resources`] over the access store the caller
+    /// already opened (`None`: none opens here).
+    pub fn owner_pub_for_resources_in(
+        &self,
+        local_device_pub: Option<&[u8; 32]>,
+        opened: Option<&crate::access_store::PersistentAccessStore>,
+    ) -> Option<[u8; 32]> {
+        if let Some(pub_bytes) = crate::owner_authority::owner_pub_in(&self.root, opened) {
             return Some(pub_bytes);
         }
         if let Some(cert) = local_device_pub.and_then(|p| self.own_cert_ignoring_expiry(p)) {
@@ -1452,12 +1495,7 @@ impl DeviceStore {
         {
             return Some(pub_bytes);
         }
-        if crate::access_store::PersistentAccessStore::has_files(&self.root) {
-            if let Ok(ps) = crate::access_store::PersistentAccessStore::open(&self.root) {
-                return Some(*ps.store().root());
-            }
-        }
-        None
+        opened.map(|ps| *ps.store().root())
     }
 
 

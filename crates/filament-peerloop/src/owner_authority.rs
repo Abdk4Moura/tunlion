@@ -88,7 +88,12 @@ fn device_label(dir: &Path, key: &DeviceKey) -> String {
     format!("{} ({})", named.unwrap_or_else(|| "a device".into()), short(key))
 }
 
-fn open_rooted(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerError> {
+fn is_rooted(ps: &PersistentAccessStore) -> bool {
+    ps.store().of_kind(Kind::Genesis).next().is_some()
+}
+
+/// The store in `dir` opened, `None` when it holds no store files.
+fn open_any(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerError> {
     if !PersistentAccessStore::has_files(dir) {
         return Ok(None);
     }
@@ -98,8 +103,11 @@ fn open_rooted(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerE
             dir.display()
         ))
     })?;
-    let rooted = ps.store().of_kind(Kind::Genesis).next().is_some();
-    Ok(rooted.then_some(ps))
+    Ok(Some(ps))
+}
+
+fn open_rooted(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerError> {
+    Ok(open_any(dir)?.filter(is_rooted))
 }
 
 fn owner_device_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
@@ -162,10 +170,20 @@ pub fn is_proven_absent(path: &Path) -> bool {
 /// Fails closed on any store or key read error; returns `Bootstrap` only on
 /// a proven blank state.
 pub fn owner_authority(dir: &Path) -> OwnerAuthority {
+    match open_any(dir) {
+        Ok(opened) => owner_authority_in(dir, opened.as_ref()),
+        Err(_) => OwnerAuthority::None,
+    }
+}
+
+/// [`owner_authority`] over the access store the caller already opened
+/// (`None`: this device holds no store files). A caller that asks several
+/// questions of one store opens it once.
+pub fn owner_authority_in(dir: &Path, opened: Option<&PersistentAccessStore>) -> OwnerAuthority {
     let store = DeviceStore::open(dir);
-    let ps = match open_rooted(dir) {
-        Ok(Some(ps)) => ps,
-        Ok(None) => {
+    let ps = match opened.filter(|ps| is_rooted(ps)) {
+        Some(ps) => ps,
+        None => {
             let blank = !PersistentAccessStore::has_files(dir)
                 && is_proven_absent(&dir.join("access"))
                 && is_proven_absent(&store.local_device_cert_path());
@@ -175,7 +193,6 @@ pub fn owner_authority(dir: &Path) -> OwnerAuthority {
                 OwnerAuthority::None
             };
         }
-        Err(_) => return OwnerAuthority::None,
     };
     let Some(me) = self_device(dir) else {
         return OwnerAuthority::None;
@@ -239,14 +256,21 @@ pub fn owner_authority(dir: &Path) -> OwnerAuthority {
 /// The mesh owner public key when this device holds live owner authority
 /// (`OwnerDevice` or `PasskeyHere`).
 pub fn owner_pub(dir: &Path) -> Option<[u8; 32]> {
+    let opened = open_any(dir).ok()?;
+    owner_pub_in(dir, opened.as_ref())
+}
+
+/// [`owner_pub`] over the access store the caller already opened.
+pub fn owner_pub_in(dir: &Path, opened: Option<&PersistentAccessStore>) -> Option<[u8; 32]> {
     use ring::signature::KeyPair as _;
-    match owner_authority(dir) {
+    match owner_authority_in(dir, opened) {
         OwnerAuthority::OwnerDevice => {
-            let kp = load_owner_device_signer(dir).ok()?;
+            let ps = opened.filter(|p| is_rooted(p))?;
+            let kp = load_owner_device_signer_in(dir, ps).ok()?;
             kp.public_key().as_ref().try_into().ok()
         }
         OwnerAuthority::PasskeyHere => {
-            let ps = open_rooted(dir).ok().flatten()?;
+            let ps = opened.filter(|p| is_rooted(p))?;
             let me = self_device(dir)?;
             let now = effective_now(now_utc_secs(), ps.store(), Some(&me), ps.local_state());
             let b = bridge_store(

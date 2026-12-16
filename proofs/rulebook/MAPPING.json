@@ -407,7 +407,24 @@
         "crates/filament-peerloop/src/recv/store.rs"
       ],
       "guard": "crates/filament-peerloop/tests/state_store_guard.rs",
-      "second_sources": []
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "PersistentAccessStore::open(_with_verifier)?\\(",
+          "allow": [
+            "cli/src/access_book.rs",
+            "cli/src/listing_snapshot.rs",
+            "cli/src/auth_keys.rs",
+            "cli/src/owner_proof.rs",
+            "cli/src/pair_cmd.rs",
+            "cli/src/grant_cmd.rs",
+            "cli/src/lockdown_off.rs",
+            "cli/src/phone_ask.rs"
+          ],
+          "allow_note": "the files that WRITE the store or run one membership check at `up`; every verb-path reader (device_names, device_view, refusal, membership, l2/proxy, l3) asks crate::access_book, which opens the store once and again only when its files change",
+          "why": "a verb-path reader that opens the access store itself: each open reads the whole object log and verifies every signature, 22 to 32 times in one `exec dev -- true` (about a second); ask crate::access_book::read instead"
+        }
+      ]
     },
     "access_decision": {
       "says": "Access decisions have one evaluator over an immutable snapshot.",

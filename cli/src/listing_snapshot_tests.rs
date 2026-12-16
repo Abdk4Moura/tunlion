@@ -13,7 +13,7 @@ const DEVICES: usize = 24;
 /// A config dir with an owner-enrolled device holding an access store: a
 /// pairing and a grant per device (some with an end), two runners joined
 /// through an ephemeral auth key, some history, and a record per device.
-fn fixture(dir: &std::path::Path) {
+pub(crate) fn fixture(dir: &std::path::Path) {
     use filament_peerloop::access_store::PersistentAccessStore;
     let me_kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().unwrap();
     let me: [u8; 32] = me_kp.public_key().as_ref().try_into().unwrap();
@@ -112,4 +112,36 @@ fn a_listing_reads_the_stores_once_and_says_the_same() {
     assert_eq!(second, plain, "no row read a store again inside the scope");
     // Outside the scope every reader goes to disk again.
     assert!(crate::dispatch::devices_json_rows_from(&all, None).is_empty());
+}
+
+/// A verb that names one device reads the access store ONCE, however many
+/// answers it asks of it on the way (the device's name, its standing, the
+/// names the owner gave, the members through a key). Before, each answer
+/// opened the store itself and verified every signature in its log again:
+/// 22 opens and about a second of a plain `exec dev -- true` on a real
+/// mesh, none of it on the network.
+#[test]
+fn a_command_that_names_a_device_opens_the_access_store_once() {
+    use filament_peerloop::access_store::opens_in_process;
+    let _cfg = crate::tests::scratch_config_dir("one-store-read");
+    let dir = crate::settings::config_dir();
+    fixture(&dir);
+    let before = opens_in_process();
+    let cmd = crate::cli_def::Cmd::Exec {
+        peer: Some("dev-03".into()),
+        shell: false,
+        tty: false,
+        cwd: None,
+        env: vec![],
+        request: false,
+        for_: None,
+        argv: vec!["true".into()],
+    };
+    let cmd = crate::device_names::canonicalize_cmd_with(cmd, None).unwrap();
+    assert!(matches!(&cmd, crate::cli_def::Cmd::Exec { .. }));
+    let _ = crate::device_names::named_standing_refusal("dev-03");
+    let _ = crate::device_names::given_names_here();
+    let _ = crate::device_names::known_devices();
+    let opened = opens_in_process() - before;
+    assert!(opened <= 1, "the command opened the access store {opened} times; it reads it once");
 }

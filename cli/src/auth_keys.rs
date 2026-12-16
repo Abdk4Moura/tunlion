@@ -468,21 +468,14 @@ pub(crate) fn up_token(flag: Option<&str>, file: Option<&Path>) -> Result<Option
 /// Whether this device is a member only through an ephemeral join key, so
 /// `tunlion down` should tell the mesh it is leaving.
 pub(crate) fn self_ephemeral() -> bool {
-    let config_dir = crate::settings::config_dir();
-    if !PersistentAccessStore::exists(&config_dir) {
-        return false;
-    }
-    let (Ok(ps), Ok(self_key)) =
-        (PersistentAccessStore::open(&config_dir), crate::overlay::overlay_pubkey_bytes())
-    else {
-        return false;
-    };
-    filament_peerloop::authkey_access::is_self_ephemeral_key_joined(
+    let Ok(self_key) = crate::overlay::overlay_pubkey_bytes() else { return false };
+    crate::access_book::read_active(|ps| filament_peerloop::authkey_access::is_self_ephemeral_key_joined(
         ps.store(),
         &self_key,
         ps.local_state(),
         now_utc_secs(),
-    )
+    ))
+    .unwrap_or(false)
 }
 
 /// Record in this device's own store that it left its mesh now (`down` on a
@@ -510,34 +503,23 @@ pub(crate) fn departed_refusal(departed_at: Option<u64>) -> Option<anyhow::Error
 /// When this device left its mesh, from its own store; `None` when it has
 /// not, or holds no store.
 pub(crate) fn departed_at() -> Option<u64> {
-    let config_dir = crate::settings::config_dir();
-    if !PersistentAccessStore::exists(&config_dir) {
-        return None;
-    }
-    PersistentAccessStore::open(&config_dir).ok()?.local_state().departed_at
+    crate::access_book::read_active(|ps| ps.local_state().departed_at).flatten()
 }
 
 /// Was this device ever a mesh member here (owner enrolment, a join key, or
 /// a recorded departure)? False without an access store.
 pub(crate) fn ever_a_member() -> bool {
-    let config_dir = crate::settings::config_dir();
-    if !PersistentAccessStore::exists(&config_dir) {
-        return false;
-    }
-    let (Ok(ps), Ok(self_key)) = (PersistentAccessStore::open(&config_dir), crate::overlay::overlay_pubkey_bytes()) else {
-        return false;
-    };
-    filament_peerloop::authkey_access::ever_a_member(ps.store(), &self_key, ps.local_state())
+    let Ok(self_key) = crate::overlay::overlay_pubkey_bytes() else { return false };
+    crate::access_book::read_active(|ps| {
+        filament_peerloop::authkey_access::ever_a_member(ps.store(), &self_key, ps.local_state())
+    })
+    .unwrap_or(false)
 }
 
 /// This device as a member of its mesh, with the mesh's ID (the 16 hex `up`
 /// prints when it joins). `None`: no access store, no readable device key,
 /// or not a member now (removed, frozen, lapsed, departed).
 pub(crate) fn self_membership() -> Option<(filament_peerloop::authkey_access::SelfMembership, String)> {
-    let config_dir = crate::settings::config_dir();
-    if !PersistentAccessStore::exists(&config_dir) {
-        return None;
-    }
     let of = |ps: &PersistentAccessStore| {
         let self_key = crate::overlay::overlay_pubkey_bytes().ok()?;
         let m = filament_peerloop::authkey_access::self_membership(ps.store(), &self_key, ps.local_state(), now_utc_secs())?;
@@ -547,21 +529,17 @@ pub(crate) fn self_membership() -> Option<(filament_peerloop::authkey_access::Se
     if let Some(listed) = crate::listing_snapshot::with_active_access(of) {
         return listed.flatten();
     }
-    of(&PersistentAccessStore::open(&config_dir).ok()?)
+    crate::access_book::read_active(of).flatten()
 }
 
 /// The owner key of the mesh this device holds the access store of: the
 /// store's root. `None` with no store.
 pub(crate) fn store_owner_key() -> Option<[u8; 32]> {
-    let config_dir = crate::settings::config_dir();
-    if !PersistentAccessStore::exists(&config_dir) {
-        return None;
-    }
     let of = |ps: &PersistentAccessStore| Some(*ps.store().root());
     if let Some(listed) = crate::listing_snapshot::with_active_access(of) {
         return listed.flatten();
     }
-    of(&PersistentAccessStore::open(&config_dir).ok()?)
+    crate::access_book::read_active(of).flatten()
 }
 
 /// `up` was given a key it could not use where it would have mattered: said,

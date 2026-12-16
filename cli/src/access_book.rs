@@ -1,0 +1,150 @@
+//! The one read of this device's access store for a command.
+//!
+//! Opening the store reads the whole object log and verifies every signature
+//! in it (about 30 ms on a log of a few hundred objects, 0.6 s on 5k). A verb
+//! that names a device asks the store a dozen questions on its way (the
+//! device's name, its standing, the names the owner gave, the members through
+//! a key), and each question used to open the store for itself: 22 to 32
+//! opens, about a second of a plain `exec dev -- true`, before a byte left
+//! the machine.
+//!
+//! Here the store is opened once and kept for the process. It is the same
+//! store as the files hold, not a copy that can age: every read first looks at
+//! the files' length, modification time and inode, and opens again when any of
+//! them moved. So a command that writes the store (a grant, a rename) and then
+//! reads it sees its own write, with no call to make in between, and a
+//! long-running verb never answers from a log that has since grown.
+//!
+//! Only readers come through here. A writer opens the store itself, under
+//! the access lock, as it always did.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use filament_peerloop::access_store::PersistentAccessStore;
+
+/// The files the opened store is read from.
+const STORE_FILES: [&str; 4] =
+    ["access/objects.log", "access/local.json", "access/log.gen", "access/active"];
+
+/// The files the device records are read from: the records themselves, and
+/// what decides which of them are listed (the access store, this device's
+/// key and certificate, the owner signer it may hold).
+const RECORD_FILES: [&str; 10] = [
+    "devices.json",
+    "identity/device-cert.json",
+    "overlay.ed25519",
+    "access/owner-device.pkcs8",
+    "access/touchid-key.bin",
+    "access/touchid-key.pub",
+    "access/objects.log",
+    "access/local.json",
+    "access/log.gen",
+    "access/active",
+];
+
+/// What on disk the opened store was read from.
+#[derive(Clone, PartialEq, Eq)]
+struct Stamp(Vec<Option<(u64, Option<std::time::SystemTime>, u64)>>);
+
+impl Stamp {
+    fn of(dir: &Path, files: &[&str]) -> Stamp {
+        Stamp(
+            files
+                .iter()
+                .map(|f| {
+                    std::fs::metadata(dir.join(f))
+                        .ok()
+                        .map(|m| (m.len(), m.modified().ok(), inode(&m)))
+                })
+                .collect(),
+        )
+    }
+}
+
+#[cfg(unix)]
+fn inode(m: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(m)
+}
+
+#[cfg(not(unix))]
+fn inode(_: &std::fs::Metadata) -> u64 {
+    0
+}
+
+struct Held {
+    dir: PathBuf,
+    stamp: Stamp,
+    store: Option<Arc<PersistentAccessStore>>,
+}
+
+static BOOK: Mutex<Option<Held>> = Mutex::new(None);
+
+/// The store as the files hold it now: `None` when this device has no access
+/// store files, or they do not open. Opened at most once while the files stay
+/// as they are.
+pub(crate) fn current() -> Option<Arc<PersistentAccessStore>> {
+    let dir = crate::settings::config_dir();
+    let stamp = Stamp::of(&dir, &STORE_FILES);
+    let mut book = BOOK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(held) = book.as_ref() {
+        if held.dir == dir && held.stamp == stamp {
+            return held.store.clone();
+        }
+    }
+    let store = PersistentAccessStore::has_files(&dir)
+        .then(|| PersistentAccessStore::open(&dir).ok())
+        .flatten()
+        .map(Arc::new);
+    // Stamped before the open could have raced a writer: a write that lands
+    // while the store is read moves the stamp, and the next read opens again.
+    *book = Some(Held { dir, stamp, store: store.clone() });
+    store
+}
+
+/// Run `f` on the opened store, whatever its marker says. `None` when there
+/// is no store to read.
+pub(crate) fn read<R>(f: impl FnOnce(&PersistentAccessStore) -> R) -> Option<R> {
+    current().map(|ps| f(&ps))
+}
+
+/// Run `f` on the opened store when it is active (setup finished), as the
+/// readers that ask `PersistentAccessStore::exists` first see it. `None`
+/// otherwise.
+pub(crate) fn read_active<R>(f: impl FnOnce(&PersistentAccessStore) -> R) -> Option<R> {
+    if !PersistentAccessStore::exists(&crate::settings::config_dir()) {
+        return None;
+    }
+    read(f)
+}
+
+#[cfg(test)]
+#[path = "access_book_tests.rs"]
+mod tests;
+
+struct HeldRecords {
+    dir: PathBuf,
+    stamp: Stamp,
+    records: Vec<serde_json::Value>,
+}
+
+static RECORDS: Mutex<Option<HeldRecords>> = Mutex::new(None);
+
+/// The device records a reader sees ([`DeviceStore::devices_records`]), read
+/// once while the files they come from stand. Listing them opens the access
+/// store (to know which sibling records the mesh still lists), so a verb that
+/// asks for them in several steps paid that open in each.
+pub(crate) fn records() -> Vec<serde_json::Value> {
+    let dir = crate::settings::config_dir();
+    let stamp = Stamp::of(&dir, &RECORD_FILES);
+    let mut held = RECORDS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(h) = held.as_ref() {
+        if h.dir == dir && h.stamp == stamp {
+            return h.records.clone();
+        }
+    }
+    let records = crate::devices_store::store().devices_records_in(current().as_deref());
+    *held = Some(HeldRecords { dir, stamp, records: records.clone() });
+    records
+}
+

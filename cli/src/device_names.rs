@@ -97,20 +97,18 @@ pub(crate) fn key_members_here() -> Vec<filament_peerloop::authkey_access::KeyMe
     if let Some(members) = crate::listing_snapshot::key_members_but_me(crate::identity::now_secs()) {
         return members;
     }
-    let dir = crate::platform::Paths::config_dir();
-    if !PersistentAccessStore::exists(&dir) {
-        return Vec::new();
-    }
-    let Ok(ps) = PersistentAccessStore::open(&dir) else { return Vec::new() };
     let me = crate::overlay::existing_pubkey_bytes();
-    let mut members = filament_peerloop::authkey_access::key_members(
-        ps.store(),
-        me.as_ref(),
-        ps.local_state(),
-        crate::identity::now_secs(),
-    );
-    members.retain(|m| Some(m.device) != me);
-    members
+    crate::access_book::read_active(|ps| {
+        let mut members = filament_peerloop::authkey_access::key_members(
+            ps.store(),
+            me.as_ref(),
+            ps.local_state(),
+            crate::identity::now_secs(),
+        );
+        members.retain(|m| Some(m.device) != me);
+        members
+    })
+    .unwrap_or_default()
 }
 
 /// The owner's devices by the access store's signed `Enrol`s, other than
@@ -133,11 +131,7 @@ pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
     if let Some(got) = crate::listing_snapshot::with_active_access(read) {
         return got.unwrap_or_default();
     }
-    let dir = crate::platform::Paths::config_dir();
-    if !PersistentAccessStore::exists(&dir) {
-        return Vec::new();
-    }
-    PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or_default()
+    crate::access_book::read_active(read).unwrap_or_default()
 }
 
 /// What the owner's signed objects say `key` is to this mesh ([`Standing`]):
@@ -152,11 +146,7 @@ pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::
     if let Some(got) = crate::listing_snapshot::with_active_access(read) {
         return got.unwrap_or(Standing::Outside);
     }
-    let dir = crate::platform::Paths::config_dir();
-    if !PersistentAccessStore::exists(&dir) {
-        return Standing::Outside;
-    }
-    PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or(Standing::Outside)
+    crate::access_book::read_active(read).unwrap_or(Standing::Outside)
 }
 
 /// The refusal for a command aimed at a device the owner removed or froze, in
@@ -262,11 +252,7 @@ pub(crate) fn given_names_here() -> std::collections::HashMap<[u8; 32], String> 
     if let Some(got) = crate::listing_snapshot::with_active_access(read) {
         return got.unwrap_or_default();
     }
-    let dir = crate::platform::Paths::config_dir();
-    if !PersistentAccessStore::exists(&dir) {
-        return Default::default();
-    }
-    PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or_default()
+    crate::access_book::read_active(read).unwrap_or_default()
 }
 
 /// Of `enrolled`, the ones no row lists yet: no record holds their key (as

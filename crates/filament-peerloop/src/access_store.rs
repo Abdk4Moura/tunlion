@@ -89,6 +89,17 @@ pub const MAX_OUTSIDER_OBJECTS_PER_SIGNER: usize = 32;
 
 const ACCESS_DIR: &str = "access";
 const LOCK_FILE: &str = "access.lock";
+
+/// How many times this thread has opened (read and verified) an access
+/// store: what a guard counts to hold a command to one read.
+thread_local! {
+    static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The store opens the calling thread has made so far.
+pub fn opens_in_process() -> u64 {
+    OPENS.with(|n| n.get())
+}
 const OBJECTS_LOG: &str = "objects.log";
 const LOG_GEN_FILE: &str = "log.gen";
 const LOCAL_FILE: &str = "local.json";
@@ -3938,6 +3949,7 @@ impl PersistentAccessStore {
         config_dir: &Path,
         verifier: Arc<dyn Verifier + Send + Sync>,
     ) -> Result<Self> {
+        OPENS.with(|n| n.set(n.get() + 1));
         let dir = config_dir.join(ACCESS_DIR);
         let lock_path = dir.join(LOCK_FILE);
         let objects_path = dir.join(OBJECTS_LOG);
