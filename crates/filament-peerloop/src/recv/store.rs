@@ -190,6 +190,16 @@ impl OverlayKey {
         Ok(out)
     }
 
+    /// This device's public key if it has one: a look makes no key.
+    pub fn existing_public_key_bytes(&self) -> Option<[u8; 32]> {
+        use ring::signature::KeyPair;
+        let pkcs8 = std::fs::read(&self.path).ok()?;
+        let keypair = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8).ok()?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(keypair.public_key().as_ref());
+        Some(out)
+    }
+
     pub fn sign(&self, msg: &[u8]) -> Result<[u8; 64]> {
         let keypair = self.keypair()?;
         let mut out = [0u8; 64];

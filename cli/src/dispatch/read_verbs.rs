@@ -121,7 +121,7 @@ async fn addr(device: Option<&str>) -> Result<Value> {
         let Ok(id) = crate::overlay::load_identity() else {
             return Err(crate::identity_flow::no_identity(crate::exit_codes::json_mode()));
         };
-        let my_name = crate::config_get("name").unwrap_or_else(crate::l3::hostname);
+        let my_name = crate::display_name();
         let mesh_name = crate::l3::sanitize_host(&my_name);
         return Ok(json!({
             "ok": true,

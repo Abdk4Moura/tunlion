@@ -4375,7 +4375,7 @@ fn tour_screen_never_mints_an_identity() {
 
 #[test]
 fn the_default_device_name_is_the_short_hostname() {
-    use crate::short_host_label as l;
+    use filament_peerloop::device_name::host_name as l;
     assert_eq!(l("laptop"), "laptop");
     assert_eq!(l("Robin-MacBook-Pro.local"), "robin-macbook-pro");
     assert_eq!(l("box123.example.net"), "box123");

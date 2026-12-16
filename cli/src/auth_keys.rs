@@ -79,7 +79,7 @@ pub(crate) fn owned_expiry(raw: Option<&str>, now: u64) -> Result<u64> {
 /// owner signs the key: a usable label that no device of the mesh holds now.
 /// Pure over the names `taken`.
 pub(crate) fn owned_key_name(input: &str, taken: &[String]) -> Result<String> {
-    let Some(label) = crate::device_names::user_label(input) else {
+    let Some(label) = filament_peerloop::device_name::label(input) else {
         bail_usage!("--name '{input}' has no letters or digits to name a device with; use letters, digits and dashes, e.g. build-2");
     };
     if filament_peerloop::device_ref::DeviceRef::is_key_name(&label) {

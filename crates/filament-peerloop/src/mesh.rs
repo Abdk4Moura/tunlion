@@ -181,33 +181,6 @@ pub fn sanitize_host(name: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
-/// `Robin-MacBook.local` -> `robin-macbook`: the first DNS label, lowercased,
-/// with anything outside [a-z0-9-] turned into `-`, so the name works as a
-/// DNS label. Falls back to "device" when nothing usable is left.
-pub fn short_host_label(host: &str) -> String {
-    let first = host.trim().split('.').next().unwrap_or("");
-    let mut label = String::new();
-    for c in first.chars() {
-        let c = c.to_ascii_lowercase();
-        let c = if c.is_ascii_alphanumeric() || c == '-' {
-            c
-        } else {
-            '-'
-        };
-        if c == '-' && (label.is_empty() || label.ends_with('-')) {
-            continue;
-        }
-        label.push(c);
-    }
-    let label: String = label.trim_end_matches('-').chars().take(63).collect();
-    let label = label.trim_end_matches('-').to_string();
-    if label.is_empty() {
-        "device".to_string()
-    } else {
-        label
-    }
-}
-
 /// Which advertised prefixes may actually be installed from one peer.
 ///
 /// TWO GATES, both required, and they answer different questions:

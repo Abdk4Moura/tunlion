@@ -1269,6 +1269,15 @@ impl Core {
         Ok((event_rx, generation))
     }
 
+    /// This device's name from the one maker: the configured name, else a name
+    /// derived from the device's key (the core has no host name to ask), never a
+    /// bare constant two devices would share.
+    pub(crate) fn own_device_name(dir: &std::path::Path) -> String {
+        let configured = CoreSettings::load(dir).ok().and_then(|s| s.get("name"));
+        let key = filament_peerloop::recv::store::OverlayKey::in_dir(dir).existing_public_key_bytes();
+        filament_peerloop::device_name::own_name(configured.as_deref(), "", key.as_ref())
+    }
+
     /// The explicit-root host/identity/store/transport composition for one
     /// send. The sender never reads `TUNLION_CONFIG_DIR` or spawns the CLI.
     fn prepare_send(&self) -> Result<(SendParts, CoreLease), CoreError> {
@@ -1282,10 +1291,7 @@ impl Core {
             .try_acquire_engine_lease()
             .map_err(|e| CoreError::Engine(format!("engine lease: {e}")))?
             .ok_or(CoreError::EngineLease)?;
-        let display_name = settings
-            .get("name")
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string());
+        let display_name = Core::own_device_name(&self.dir);
         let uid = format!(
             "core-s-{}-{}",
             std::process::id(),
@@ -1354,10 +1360,7 @@ impl Core {
             .map_err(|e| CoreError::Engine(format!("engine lease: {e}")))?
             .ok_or(CoreError::EngineLease)?;
 
-        let display_name = settings
-            .get("name")
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string());
+        let display_name = Core::own_device_name(&self.dir);
         let uid = format!(
             "core-r-{}-{}",
             std::process::id(),

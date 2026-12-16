@@ -1,6 +1,6 @@
 //! Device names: one spelling rule, and a forgiving lookup.
 //!
-//! The hostname default already goes through `short_host_label` (lowercase,
+//! The hostname default already goes through `device_name::host_label` (lowercase,
 //! `[a-z0-9-]`, everything else to `-`, dashes collapsed and trimmed), so it
 //! works as a DNS label (`<name>.<mesh name>`). A name the person TYPES (`add "home box"`,
 //! `--name`, `devices rename`) used to keep its spaces, which made a name that
@@ -20,12 +20,11 @@ use crate::cli_def::{Cmd, DevicesAction};
 use crate::ui;
 use anyhow::Result;
 
-pub(crate) use filament_peerloop::owner_plan::user_label;
 
 /// The comparison key for the forgiving lookup: the label with its dashes
 /// dropped, so `home-box`, `homebox`, `HomeBox` and `home box` share one key. Pure.
 pub(crate) fn match_key(name: &str) -> String {
-    user_label(name).unwrap_or_default().replace('-', "")
+    filament_peerloop::device_name::label(name).unwrap_or_default().replace('-', "")
 }
 
 /// What a typed device name resolves to among the known names.
@@ -343,7 +342,7 @@ pub(crate) fn enrol_named_among(
     until: Option<u64>,
     want: &str,
 ) -> tunlion_objects::Object {
-    let name = user_label(want).map(|w| filament_peerloop::access_store::unique_device_name(taken, &device, &w));
+    let name = filament_peerloop::device_name::label(want).map(|w| filament_peerloop::access_store::unique_device_name(taken, &device, &w));
     if let Some(n) = &name {
         taken.insert(device, n.clone());
     }
@@ -738,7 +737,7 @@ pub(crate) fn normalize_new_name(input: &str) -> Result<String> {
     if input.trim().is_empty() {
         return Ok(input.to_string());
     }
-    let Some(label) = user_label(input) else {
+    let Some(label) = filament_peerloop::device_name::label(input) else {
         crate::bail_usage!(
             "'{input}' has no letters or digits to name a device with; use letters, digits and dashes, e.g. home-box"
         );
@@ -976,20 +975,20 @@ mod tests {
 
     #[test]
     fn a_typed_name_takes_the_hostname_rule() {
-        assert_eq!(user_label("home box").as_deref(), Some("home-box"));
-        assert_eq!(user_label("Home Box").as_deref(), Some("home-box"));
-        assert_eq!(user_label("  Robin's  MacBook!! ").as_deref(), Some("robin-s-macbook"));
-        assert_eq!(user_label("home.box").as_deref(), Some("home-box"));
-        assert_eq!(user_label("--a__b--").as_deref(), Some("a-b"));
-        assert_eq!(user_label("home-box").as_deref(), Some("home-box"));
-        assert_eq!(user_label("!!!"), None);
-        assert_eq!(user_label(""), None);
+        assert_eq!(filament_peerloop::device_name::label("home box").as_deref(), Some("home-box"));
+        assert_eq!(filament_peerloop::device_name::label("Home Box").as_deref(), Some("home-box"));
+        assert_eq!(filament_peerloop::device_name::label("  Robin's  MacBook!! ").as_deref(), Some("robin-s-macbook"));
+        assert_eq!(filament_peerloop::device_name::label("home.box").as_deref(), Some("home-box"));
+        assert_eq!(filament_peerloop::device_name::label("--a__b--").as_deref(), Some("a-b"));
+        assert_eq!(filament_peerloop::device_name::label("home-box").as_deref(), Some("home-box"));
+        assert_eq!(filament_peerloop::device_name::label("!!!"), None);
+        assert_eq!(filament_peerloop::device_name::label(""), None);
         // Same characters as the hostname default for a single label.
         for h in ["home-box", "Robin-MacBook", "desk_1", "Ünïcode box"] {
-            assert_eq!(user_label(h).unwrap(), crate::short_host_label(h), "{h}");
+            assert_eq!(filament_peerloop::device_name::label(h).unwrap(), filament_peerloop::device_name::host_name(h), "{h}");
         }
         // A mesh label is at most 63 characters.
-        assert!(user_label(&"a".repeat(80)).unwrap().len() <= 63);
+        assert!(filament_peerloop::device_name::label(&"a".repeat(80)).unwrap().len() <= 63);
     }
 
     #[test]

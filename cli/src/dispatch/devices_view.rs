@@ -463,7 +463,7 @@ pub(crate) use filament_peerloop::device_ref::{short_key, DeviceRef};
 /// for typed names (letters, digits and dashes), and never a run of 20 or
 /// more hex characters (which reads as a key). Pure.
 fn usable_said(said: &str) -> Option<String> {
-    let label = crate::device_names::user_label(said)?;
+    let label = filament_peerloop::device_name::label(said)?;
     let mut run = 0usize;
     for b in label.bytes() {
         run = if b.is_ascii_hexdigit() { run + 1 } else { 0 };

@@ -510,7 +510,7 @@ impl ProvenPeer {
 impl AgreementEngine {
     pub fn new(local_peer: [u8; 32], remembered_names: impl IntoIterator<Item = String>) -> Self {
         let mut state = State::default();
-        state.names = remembered_names.into_iter().map(|s| dns_label(&s)).collect();
+        state.names = remembered_names.into_iter().map(|s| agreement_label(&s)).collect();
         Self {
             state: Arc::new(Mutex::new(state)),
             local_peer,
@@ -1316,19 +1316,13 @@ fn check_revision(s: &AgreementSnapshot, revision: u64) -> Result<(), AccessErro
     Ok(())
 }
 
-/// ASCII DNS label only. This is a label, not a name-resolution readiness claim.
-pub fn dns_label(raw: &str) -> String {
-    let mut label = String::new();
-    for b in raw.bytes() {
-        if label.len() == 63 { break; }
-        if b.is_ascii_alphanumeric() { label.push((b as char).to_ascii_lowercase()); }
-        else if !label.is_empty() && !label.ends_with('-') { label.push('-'); }
-    }
-    let label = label.trim_end_matches('-');
-    if label.is_empty() { "device".to_string() } else { label.to_string() }
+/// A name inside an agreement: the one label rule, `device` when nothing usable is left.
+fn agreement_label(raw: &str) -> String {
+    crate::device_name::label(raw).unwrap_or_else(|| crate::device_name::NO_NAME.to_string())
 }
+
 fn allocate_name(names: &BTreeSet<String>, raw: &str) -> String {
-    let base = dns_label(raw);
+    let base = agreement_label(raw);
     if !names.contains(&base) { return base; }
     for n in 1u64.. {
         let suffix = format!("-{n}");
@@ -1708,8 +1702,8 @@ mod tests {
             accept(&e, &s, &k, 10);
             assert_eq!(e.snapshot(&s.id, 1000).unwrap().name, s.name);
         }
-        assert_eq!(dns_label("  A_B..C!  "), "a-b-c");
-        assert_eq!(dns_label("💻"), "device");
+        assert_eq!(agreement_label("  A_B..C!  "), "a-b-c");
+        assert_eq!(agreement_label("💻"), "device");
         let long = "a".repeat(80);
         let first = e.offer(peer(&k), &long, spec(), Lifetime::UntilEnded, 50, 10).unwrap();
         let second = e.offer(peer(&k), &long, spec(), Lifetime::UntilEnded, 50, 10).unwrap();
