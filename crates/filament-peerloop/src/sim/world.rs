@@ -750,12 +750,12 @@ impl RecvDaemon for SimDaemon {
         // does (see sim::sender). Everything else stays unserved.
         #[cfg(unix)]
         if matches!(req.kind, ReqKind::SendLink { .. }) {
-            crate::l2::warm_send::handle_warm_send(conn, &self.liveness, req).await;
+            crate::l2::warm_send::handle_warm_send(conn, req).await;
             return;
         }
         #[cfg(unix)]
         if matches!(req.kind, ReqKind::Ping { .. }) {
-            crate::daemon_ctl::handle_warm_ping(conn, &self.liveness, req).await;
+            crate::daemon_ctl::handle_warm_ping(conn, req).await;
             return;
         }
         self.inner.warm_req(conn, muxes, tx, req).await;
