@@ -278,7 +278,12 @@ impl RecvLoop<'_> {
         // snapshot published off the loop: never the store or its file lock
         // here. A hello of this owner never reaches this; an unverifiable
         // certificate is not "another owner" and is handled as before.
-        let vouched_key: Option<[u8; 32]> = if sibling_link && cross_owner {
+        // The access store's answer for the key this hello proves on THIS
+        // link: one of the owner's own devices. It decides admission whoever
+        // issued (or never issued) a certificate; a device that joined through
+        // the store has none, and is no stranger to its own mesh for that.
+        let store_owned = sibling_link && crate::recv::fleet::hello_store_owned(&v, &hello_cbs, access_cache);
+        let vouched_key: Option<[u8; 32]> = if sibling_link && cross_owner && !store_owned {
             owner.as_ref().and_then(|mine| {
                 let now_s = identity::now_secs();
                 hello_cbs
@@ -291,14 +296,15 @@ impl RecvLoop<'_> {
         };
         let mesh_vouched = vouched_key.is_some();
         match (cb, owner) {
-            (Some(cb), Some(owner)) => {
+            (Some(cb), owner) if store_owned || owner.is_some() => {
                 let now_s = identity::now_secs();
-                let mut verdict = fleet::verify_hello(&v, &cb, &owner, now_s);
+                let check = |cb: &[u8]| crate::recv::fleet::check_hello(&v, cb, owner, store_owned, now_s);
+                let mut verdict = check(&cb);
                 for (i, alt) in hello_cbs.iter().enumerate().skip(1) {
                     if verdict.is_ok() {
                         break;
                     }
-                    verdict = fleet::verify_hello(&v, alt, &owner, now_s);
+                    verdict = check(alt);
                     if verdict.is_ok() {
                         log.debug(&format!(
                             "fleet-hello from {pid} verified with retired nonce #{i}"

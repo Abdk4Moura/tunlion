@@ -70,6 +70,7 @@ pub mod conn;
 pub mod consent;
 pub mod control;
 pub mod daemon_ctl;
+pub mod warm_view;
 pub mod device_ref;
 pub mod driver;
 pub mod download_output;
@@ -104,7 +105,9 @@ pub mod mount_proto;
 #[cfg(feature = "mesh")]
 pub mod mesh;
 pub mod owner_authority;
+pub mod owner_actions;
 pub mod owner_plan;
+pub mod pair_host;
 pub mod owner_words;
 pub mod petname;
 pub mod present;

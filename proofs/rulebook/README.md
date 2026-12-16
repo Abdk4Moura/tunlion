@@ -62,3 +62,32 @@ each divergence with its decision (`observations`).
 `DISCOVERY.md` counts, in every language the repo has (Rust, Kotlin, JavaScript,
 Python), where a decision is made a second time, and lists the OPEN violations
 per surface owner. A decision with no code yet says PLANNED (`owner_ceremony`).
+
+
+## Fleet histories (starting states)
+
+A journey may start from a history the real fleet has instead of a fresh mesh:
+`journeys.FLEET_JOURNEYS` is `{name: (labels, previous, actions)}`. `previous`
+lists the devices that run the PREVIOUS build (`--previous-tunlion BIN` or
+`RULEBOOK_PREVIOUS_BIN`: the last release or the parent commit, built or
+downloaded in CI) until an `upgrade` step. Histories are made by the flow that
+makes them, never by writing files: `legacy_join` is the previous build's
+invitation file (`add --for device --out F`, `join F`; the device is NOT a member
+and not one of the owner's devices, keeps only its transfer grant, and the owner
+is offered exactly `remove`), `reset_device` then a
+join again leaves the abandoned key's record, `upgrade` stops a daemon and
+starts it on the build under test over the same config directory.
+
+Invariants added to the observation (keys a consumer omits are not compared):
+
+    listing  {"a>b": true}   a's own `devices` lists b as owner's device or key member (== b is a member)
+    owner_actions {"b": ["remove"]}  what the owner is offered for a non-member record
+    notice   {"a>b": false}  a's daemon met b as "a device of another owner"
+    ignored  {"a>b": false}  a's daemon ignored b's l3-announce as "not a member" (read from the last
+                              poll's log window: before the enrolment lands, ignoring is right)
+    views    {"a>b": {"devices": bool, "reach": bool, "exec": bool}}
+                              three views of one link; they must agree
+
+One membership: a member is listed, never met as another owner's device and
+never has its announce ignored. No stale up, no stale down: `devices`, `reach`
+and a real `exec` say the same about every pair, whatever the model says.

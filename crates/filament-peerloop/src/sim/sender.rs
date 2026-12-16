@@ -140,7 +140,7 @@ async fn session(
     }
     let reply: Value = serde_json::from_str(line.trim()).map_err(|_| "bad-reply")?;
     if reply["ok"] != true {
-        return Err(format!("refused:{}", reply["error"].as_str().unwrap_or("?").replace(' ', "_")));
+        return Err(format!("refused:{}", reply["err"].as_str().unwrap_or("?").replace(' ', "_")));
     }
     let sid = reply["sid_base"].as_u64().ok_or("no-sid")? as u32;
     // One buffered reader for everything the daemon sends (it may already

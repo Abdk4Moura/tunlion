@@ -538,6 +538,8 @@ thread_local! {
 pub struct DirectTransport {
     conn: quinn::Connection,
     datagrams: std::sync::OnceLock<datagrams::PrimaryDatagrams>,
+    /// The owning loop's last pass; the datagram reader answers heartbeats only while it is fresh.
+    progress: crate::heartbeat::LoopProgress,
     send: Arc<Mutex<SendStream>>,
     /// Immutable identity of this transport attempt, captured before the reader
     /// can enqueue any inbound event.
@@ -609,7 +611,7 @@ impl DirectTransport {
     fn primary_datagrams(&self) -> Option<&datagrams::PrimaryDatagrams> {
         self.primary.then(|| {
             self.datagrams
-                .get_or_init(|| datagrams::PrimaryDatagrams::spawn(self.conn.clone()))
+                .get_or_init(|| datagrams::PrimaryDatagrams::spawn(self.conn.clone(), self.progress.clone()))
         })
     }
 
@@ -985,6 +987,9 @@ impl Transport for DirectTransport {
 
     fn take_heartbeat_ack(&self) -> Option<crate::heartbeat::HeartbeatAck> {
         self.primary_datagrams()?.take_ack()
+    }
+    fn note_loop_progress(&self) {
+        self.progress.note();
     }
     fn is_dead(&self) -> bool {
         // #312: a PRIMARY link whose peer ended its send half can never receive
@@ -1505,6 +1510,7 @@ pub fn make_transport_unread(
     let transport: Arc<dyn Transport> = Arc::new(DirectTransport {
         conn,
         datagrams: std::sync::OnceLock::new(),
+        progress: crate::heartbeat::LoopProgress::default(),
         send: Arc::new(Mutex::new(send)),
         source,
         attempt,

@@ -505,14 +505,6 @@ async fn a_pong_on_the_link_that_placed_a_probe_wakes_it_whatever_the_spelling()
     assert_eq!(conn.link_peer_name("sid-sib").as_deref(), Some("boxb"), "the link names the device by its proven name");
     assert_ne!(conn.link_peer_name("sid-sib").as_deref(), Some(key_name.as_str()), "which is not the spelling the probe used");
     assert!(warm_link_for(&conn, &key_name).is_some(), "placement finds the link by the key name");
-    let probes = crate::daemon_ctl::LivenessProbes::new();
-    let mut wait = probes.register(&key_name, "sid-sib");
-    let pong = crate::daemon_ctl::liveness_pong(&crate::daemon_ctl::liveness_ping(wait.nonce()));
-    assert!(
-        probes.answered(&|peer: &str| link_reaches(&conn, "sid-sib", peer), "sid-sib", &pong),
-        "the pong on the placed link must wake the probe"
-    );
-    assert!(matches!(tokio::time::timeout(Duration::from_secs(1), wait.answered()).await, Ok(true)));
 }
 
 #[tokio::test]
@@ -8861,6 +8853,8 @@ struct FlapQuic {
     /// Defaults preserve the instant-ack behavior every other test uses.
     ack_stamp: std::sync::Mutex<Option<u64>>,
     acks_on: AtomicBool,
+    /// How many times the owning loop said it made a pass.
+    noted: AtomicUsize,
 }
 impl FlapQuic {
     fn with(attempt: net::AttemptId, lived_ms: u64, lost: bool) -> Arc<Self> {
@@ -8873,6 +8867,7 @@ impl FlapQuic {
             beat_nonce: std::sync::Mutex::new(None),
             ack_stamp: std::sync::Mutex::new(None),
             acks_on: AtomicBool::new(true),
+            noted: AtomicUsize::new(0),
         })
     }
     /// The network lost this path `ms` after setup (QUIC idle timeout).
@@ -8916,6 +8911,9 @@ impl Transport for FlapQuic {
     fn heartbeat_ready(&self) -> bool {
         true
     }
+    fn note_loop_progress(&self) {
+        self.noted.fetch_add(1, Ordering::Relaxed);
+    }
     fn send_heartbeat(&self, nonce: u64) -> Result<()> {
         let stamp = self
             .ack_stamp
@@ -8952,7 +8950,14 @@ impl Transport for FlapQuic {
     }
 }
 
-const MAC_KEY: &str = "name:mac";
+const MAC_DEVICE: [u8; 32] = [0x3a; 32];
+const OTHER_DEVICE: [u8; 32] = [0x3b; 32];
+fn key_of(device: [u8; 32]) -> String {
+    crate::link_manager::flap_keys(Some(&device)).remove(0)
+}
+fn mac_key() -> String {
+    key_of(MAC_DEVICE)
+}
 
 fn mac_entry(pid: &str) -> Value {
     json!({ "id": pid, "name": "user@mac", "uid": "uid-mac", "channel": "channel-of-s-mac" })
@@ -8964,6 +8969,7 @@ fn mac_direct(pid: &str, t: Arc<dyn Transport>) -> Link {
     l.uid = Some("uid-mac".into());
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
     l.peer_daemon = true;
+    l.identity_device_pub = Some(MAC_DEVICE);
     l
 }
 
@@ -8973,6 +8979,16 @@ async fn flap_conn() -> (Conn, tokio::net::TcpStream, mpsc::UnboundedReceiver<Ev
             ("mac".to_string(), "s-mac".to_string()),
             ("other".to_string(), "s-other".to_string()),
         ],
+        certs: vec![(
+            "mac".to_string(),
+            filament_id::DeviceCert::certify_with(
+                &ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap(),
+                MAC_DEVICE,
+                filament_id::now_secs(),
+                3600,
+            )
+            .unwrap(),
+        )],
         ..Default::default()
     });
     let (mut conn, far, rx) = test_conn_with_host(host).await;
@@ -9010,7 +9026,7 @@ async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
 
     conn.links.insert("sid-d2".into(), mac_direct("sid-d2", FlapQuic::lost_after(26_000)));
     conn.drop_link("sid-d2", DropReason::VerdictDown);
-    let st = conn.resil.direct_flap.get(MAC_KEY).copied().expect("no flap record");
+    let st = conn.resil.direct_flap.get(&mac_key()).copied().expect("no flap record");
     assert_eq!(st.level, 1, "the second early death did not start a cooldown");
 
     conn.roster.insert("sid-d3".into(), mac_entry("sid-d3"));
@@ -9058,7 +9074,7 @@ async fn command_links_and_chosen_closes_never_cool_a_device() {
         conn.links.insert(pid.clone(), mac_direct(&pid, FlapQuic::closed_after(4_000)));
         conn.drop_link(&pid, DropReason::VerdictDown);
     }
-    assert!(conn.resil.direct_flap.get(MAC_KEY).is_none(), "a neutral end left a record");
+    assert!(conn.resil.direct_flap.get(&mac_key()).is_none(), "a neutral end left a record");
     conn.roster.insert("sid-n".into(), mac_entry("sid-n"));
     conn.start_direct("sid-n", "mac", "s-mac").await;
     assert!(conn.direct_pending.contains_key("sid-n"));
@@ -9082,7 +9098,7 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
     l.peer_daemon = true;
     conn.links.insert(pid.into(), l);
-    let until = conn.direct_cooldown_for(pid, None).expect("the device is not cooling down");
+    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("the device is not cooling down");
     conn.commit_flap_cooldown(pid, until);
 
     // Inside the cooldown: a network-change re-probe does not dial direct.
@@ -9141,7 +9157,7 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     // The upgraded path dies 25 s in: one death on probation re-cools,
     // doubled.
     conn.drop_link(pid, DropReason::VerdictDown);
-    let st = conn.resil.direct_flap.get(MAC_KEY).copied().unwrap();
+    let st = conn.resil.direct_flap.get(&mac_key()).copied().unwrap();
     assert_eq!(st.level, 2, "probation did not re-cool on one early death");
     let now = filament_transport::clock::now_ms();
     let left = st.cooled_until_ms.unwrap().saturating_sub(now);
@@ -9170,12 +9186,12 @@ async fn upgrade_holds_relay_and_reoffer_until_direct_proves_up() {
     l.peer_daemon = true;
     // The relay link resolved this peer and proved it over the relay
     // transport; the adopt carry downgrades that proof to Inferred.
-    l.identity_device_pub = Some([9; 32]);
+    l.identity_device_pub = Some(MAC_DEVICE);
     l.identity_state = IdentityState::Resolved;
     l.identity_binding = BindingStrength::Proven;
     l.trusted = false;
     conn.links.insert(pid.into(), l);
-    let until = conn.direct_cooldown_for(pid, None).expect("the device is not cooling down");
+    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("the device is not cooling down");
     conn.commit_flap_cooldown(pid, until);
     for st in conn.resil.direct_flap.values_mut() {
         st.cooled_until_ms = Some(filament_transport::clock::now_ms());
@@ -9216,7 +9232,7 @@ async fn upgrade_holds_relay_and_reoffer_until_direct_proves_up() {
     );
     assert_eq!(
         conn.authenticated_device_key(pid),
-        Some([9; 32]),
+        Some(MAC_DEVICE),
         "carried identity not authenticated on the adopted link"
     );
     conn.observe_heartbeats();
@@ -9475,58 +9491,6 @@ async fn a_link_rebuilt_during_the_cooldown_gets_its_prober_back() {
     );
 }
 
-/// Review 3: a fleet dial honours the cooldown. Fleet links that die before
-/// fleet-hello (no petname yet) count under the peer's uid, and cool the
-/// next fleet dial to that uid; they never cool a dial by NAME (re-review 1:
-/// the uid is the peer's own claim, no authority over a named device).
-#[tokio::test]
-async fn fleet_dials_are_cooled_by_pre_hello_deaths_but_named_dials_are_not() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    for (pid, lived) in [("sid-f1", 23_000), ("sid-f2", 26_000)] {
-        let mut l = mac_direct(pid, FlapQuic::lost_after(lived));
-        l.verified_name = None;
-        l.expected_secret = None;
-        conn.links.insert(pid.into(), l);
-        conn.drop_link(pid, DropReason::VerdictDown);
-    }
-    assert!(conn.resil.direct_flap.contains_key("uid:uid-mac"));
-    assert!(!conn.resil.direct_flap.contains_key("name:mac"));
-    // A fleet dial (no petname, only the uid): cooled.
-    conn.roster.insert("sid-fl".into(), mac_entry("sid-fl"));
-    conn.start_direct_fleet("sid-fl", "fleet-rv").await;
-    assert!(!conn.direct_pending.contains_key("sid-fl"), "a fleet dial bypassed the cooldown");
-    assert!(conn.resil.relay_committed.contains("sid-fl"));
-    // A dial by name: the uid-keyed record is not consulted.
-    conn.roster.insert("sid-p".into(), mac_entry("sid-p"));
-    conn.start_direct("sid-p", "mac", "s-mac").await;
-    assert!(conn.direct_pending.contains_key("sid-p"), "a uid-keyed strike cooled a named dial");
-    assert!(!conn.resil.relay_committed.contains("sid-p"));
-}
-
-/// Re-review 1: a paired peer that announces ANOTHER device's uid cannot
-/// make its own early deaths cool dials to that device. Its ends are keyed
-/// by its own petname; the claimed uid is never a key while a name is known.
-#[tokio::test]
-async fn a_claimed_uid_never_cools_another_named_device() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    for (pid, lived) in [("sid-m1", 23_000), ("sid-m2", 26_000), ("sid-m3", 24_000)] {
-        // "mac" is proven by its pair secret but announces other's uid.
-        let mut l = mac_direct(pid, FlapQuic::lost_after(lived));
-        l.uid = Some("uid-other".into());
-        conn.links.insert(pid.into(), l);
-        conn.drop_link(pid, DropReason::VerdictDown);
-    }
-    assert!(conn.resil.direct_flap.contains_key("name:mac"), "the liar's own record");
-    assert!(!conn.resil.direct_flap.contains_key("uid:uid-other"), "the claimed uid became a key");
-    conn.roster.insert(
-        "sid-o".into(),
-        json!({ "id": "sid-o", "name": "user@other", "uid": "uid-other", "channel": "channel-of-s-other" }),
-    );
-    conn.start_direct("sid-o", "other", "s-other").await;
-    assert!(conn.direct_pending.contains_key("sid-o"), "another device was cooled by a claimed uid");
-    assert!(!conn.resil.relay_committed.contains("sid-o"));
-}
-
 /// Re-review 2: the peer re-dials first and we answer as the responder, so
 /// the WebRTC link installs before our own dial's relay branch runs. The
 /// link still gets its prober, held to the cooldown's end.
@@ -9554,7 +9518,7 @@ async fn a_responder_link_for_a_committed_pid_gets_its_prober() {
     // The responder link learns the device's name at pair-proof; until the
     // cooldown ends the prober still holds off, then it fires.
     conn.links.get_mut(pid).unwrap().verified_name = Some("mac".into());
-    let until = conn.direct_cooldown_for(pid, None).expect("still cooling");
+    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("still cooling");
     conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
     let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
@@ -9634,43 +9598,6 @@ async fn a_failed_joined_upgrade_uncommits() {
     conn.mark_probe_failed(pid);
     assert!(!conn.resil.relay_committed.contains(pid), "a failed join left us committed");
     assert!(!conn.resil.upgrade_probe.contains_key(pid));
-}
-
-/// #892, the Mac as a fleet sibling: an earlier pair-proof proved uid
-/// `uid-mac` is "mac" (its MAC covers the uid). Two early deaths are
-/// recorded under name:mac; a later fleet dial that carries only the uid
-/// honours that cooldown.
-#[tokio::test]
-async fn a_fleet_dial_to_a_proven_uid_honours_the_named_cooldown() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    conn.note_proven_uid("uid-mac", "Mac");
-    two_early_deaths(&mut conn);
-    assert!(conn.resil.direct_flap.contains_key("name:mac"));
-    assert!(!conn.resil.direct_flap.contains_key("uid:uid-mac"));
-    conn.roster.insert("sid-fl".into(), mac_entry("sid-fl"));
-    conn.start_direct_fleet("sid-fl", "fleet-rv").await;
-    assert!(!conn.direct_pending.contains_key("sid-fl"), "the fleet dial ignored the proven name's cooldown");
-    assert!(conn.resil.relay_committed.contains("sid-fl"));
-}
-
-/// The negative: a uid that was only ever CLAIMED (presence, a link that
-/// never ran pair-proof) maps to nothing. A fleet dial carrying it is not
-/// cooled by the named device's record, and a peer proven as one device
-/// that claims another's uid does not bind that uid to anything.
-#[tokio::test]
-async fn an_unproven_uid_claim_maps_to_no_device() {
-    let (mut conn, _far, _rx) = flap_conn().await;
-    two_early_deaths(&mut conn); // name:mac, links that claimed uid-mac
-    assert!(conn.resil.proven_uids.is_empty(), "a claimed uid was recorded as proven");
-    conn.roster.insert("sid-fl".into(), mac_entry("sid-fl"));
-    conn.start_direct_fleet("sid-fl", "fleet-rv").await;
-    assert!(conn.direct_pending.contains_key("sid-fl"), "an unproven uid claim cooled a fleet dial");
-    assert!(!conn.resil.relay_committed.contains("sid-fl"));
-    // A proof binds the uid THAT peer proved, only to the name it proved.
-    conn.note_proven_uid("uid-other", "other");
-    conn.roster.insert("sid-fl2".into(), mac_entry("sid-fl2"));
-    conn.start_direct_fleet("sid-fl2", "fleet-rv").await;
-    assert!(conn.direct_pending.contains_key("sid-fl2"), "another device's proof cooled this uid");
 }
 
 /// A live link whose far end is at `remote`.
@@ -10828,4 +10755,166 @@ async fn the_ceremony_binds_a_direct_link_and_it_is_judged_up() {
         conn.link_liveness("sid-temp"),
         crate::link_manager::liveness::Liveness::Up { .. }
     ), "a direct temporary link stayed {:?}", conn.link_liveness("sid-temp"));
+}
+
+/// A device of another owner admitted for the mesh (the KeepForMesh arm of
+/// the fleet hello): no verified name, no identity of its own, the key its
+/// hello proved noted on the link. One link, one device: every question
+/// "is it linked" must get one answer for it.
+#[tokio::test]
+async fn a_link_kept_for_the_mesh_has_one_verdict_for_every_consumer() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = [0x42u8; 32];
+    let mut link = direct_link("sid-mac", "mac", "macs-macbook-pro", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = true;
+    conn.links.insert("sid-mac".into(), link);
+    conn.note_announced_key("sid-mac", key);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+
+    let key_name = crate::device_ref::DeviceRef::for_key(&key, None).key_name;
+    let verdict = conn.link_liveness("sid-mac");
+    let placed = warm_link_for(&conn, &key_name).map(|(p, _)| p);
+    let listed = crate::access_gate::peer_device_key(&conn.links["sid-mac"]);
+    eprintln!("verdict={verdict:?} placed_by_key_name={placed:?} listed_key={listed:?}");
+    let up = matches!(verdict, crate::link_manager::liveness::Liveness::Up { .. });
+    assert_eq!(
+        (up, placed.is_some(), listed.is_some()),
+        (true, true, true),
+        "the registry, placement and the listing disagree about one link: verdict={verdict:?} placed={placed:?} listed={listed:?}"
+    );
+}
+
+/// A `Conn` whose log is recorded, to read back what the daemon says of its
+/// links.
+async fn logged_conn() -> (Conn, Arc<crate::host::VecLog>, tokio::net::TcpStream) {
+    let (sio, far) = filament_signal::Client::loopback().await.expect("loopback client");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let log = Arc::new(crate::host::VecLog::new());
+    let conn = Conn::for_command(
+        filament_transport::TransportContext::default(),
+        "http://127.0.0.1:9",
+        sio,
+        tx,
+        "zz-me".to_string(),
+        false,
+        None,
+        false,
+        false,
+        log.clone(),
+        Arc::new(TestHost::default()),
+    );
+    (conn, log, far)
+}
+
+fn info_lines(log: &crate::host::VecLog) -> Vec<String> {
+    log.take()
+        .into_iter()
+        .filter(|(l, _)| matches!(l, crate::host::Level::Info))
+        .map(|(_, s)| s)
+        .collect()
+}
+
+/// A daemon that cannot explain its own links is the defect behind "the warm
+/// link died" with an empty journal: every open, verdict change and close of
+/// a link says so at info, once, with the link's identity and the cause.
+#[tokio::test]
+async fn a_links_open_verdict_and_close_are_each_said_once_with_their_cause() {
+    let (mut conn, log, _far) = logged_conn().await;
+    let key = [0x42u8; 32];
+    let key_name = crate::device_ref::DeviceRef::for_key(&key, None).key_name;
+    let t = FakeQuic::flowing();
+    let mut link = direct_link("sid-mac", "mac", "macs-macbook-pro", t.clone());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = true;
+    conn.links.insert("sid-mac".into(), link);
+    conn.note_link_open("sid-mac", "test");
+    let opened = info_lines(&log);
+    assert_eq!(opened.len(), 1, "an open is said once: {opened:?}");
+    assert!(opened[0].contains("link opened") && opened[0].contains("sid-mac") && opened[0].contains("direct-quic"), "{opened:?}");
+
+    conn.note_announced_key("sid-mac", key);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let changes = info_lines(&log);
+    assert!(
+        changes.iter().any(|l| l.contains("link verdict") && l.contains("Up") && l.contains(&key_name)),
+        "the verdict reaching Up is said, with the key it proved: {changes:?}"
+    );
+    conn.observe_heartbeats();
+    assert!(info_lines(&log).is_empty(), "an unchanged verdict is not said again");
+
+    t.alive.store(false, Ordering::Relaxed);
+    conn.observe_heartbeats();
+    let down = info_lines(&log);
+    assert!(
+        down.iter().any(|l| l.contains("link verdict") && l.contains("Down") && l.contains("transport")),
+        "the fall to Down names its cause: {down:?}"
+    );
+
+    conn.drop_link("sid-mac", DropReason::VerdictDown);
+    let closed = info_lines(&log);
+    assert_eq!(closed.len(), 1, "a close is said once: {closed:?}");
+    assert!(closed[0].contains("link closed") && closed[0].contains("VerdictDown") && closed[0].contains(&key_name), "{closed:?}");
+}
+
+/// A peer whose daemon loop is wedged while its transport lives gets no ack
+/// from its carrier (`LoopProgress`). Seen from here that is ack silence on a
+/// live transport: the verdict must go Suspect, then Down, and no request may
+/// be placed on the link while it is not Up.
+#[tokio::test]
+async fn a_peer_whose_loop_stalls_reads_suspect_then_down_and_is_not_placed() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = [0x42u8; 32];
+    let key_name = crate::device_ref::DeviceRef::for_key(&key, None).key_name;
+    let t = FlapQuic::healthy();
+    let mut link = direct_link("sid-mac", "mac", "macs-macbook-pro", t.clone());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = true;
+    conn.links.insert("sid-mac".into(), link);
+    conn.note_announced_key("sid-mac", key);
+    let tid = conn.links["sid-mac"].transport_id;
+    let up = |c: &Conn| matches!(c.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Up { .. });
+
+    // The peer's loop is making passes: it acks, the link is Up and is placed.
+    *t.ack_stamp.lock().unwrap() = Some(0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    assert!(up(&conn), "premise: {:?}", conn.link_liveness("sid-mac"));
+    assert!(warm_link_for(&conn, &key_name).is_some(), "premise: an Up link is placed");
+
+    // The peer's loop wedges: the transport is alive and connected, and says
+    // nothing.
+    t.acks_on.store(false, Ordering::Relaxed);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 7_000);
+    assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Suspect);
+    assert!(warm_link_for(&conn, &key_name).is_none(), "a Suspect link must not carry an exec");
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 10_000);
+    assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Down);
+    assert!(warm_link_for(&conn, &key_name).is_none(), "a Down link must not carry an exec");
+    assert!(!t.is_dead(), "the transport itself never died");
+}
+
+/// A transport answers heartbeats only for a loop that stamps it. The daemon
+/// must never run unstamped by accident: every pass of its receive loop goes
+/// through `observe_heartbeats`, and that stamps every link's transport.
+#[tokio::test]
+async fn the_daemons_loop_pass_stamps_every_links_transport() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (a, b) = (FlapQuic::healthy(), FlapQuic::healthy());
+    conn.links.insert("sid-a".into(), direct_link("sid-a", "a", "a", a.clone()));
+    conn.links.insert("sid-b".into(), direct_link("sid-b", "b", "b", b.clone()));
+    conn.observe_heartbeats();
+    assert_eq!((a.noted.load(Ordering::Relaxed), b.noted.load(Ordering::Relaxed)), (1, 1));
+    // And the receive loop's pass does call it, before it answers anything.
+    let src = include_str!("../recv/dispatch/recv_loop.rs");
+    let pass = &src[src.find("pub(super) async fn pass(").expect("the loop's pass")..];
+    assert!(pass.contains("self.conn.observe_heartbeats()"), "the loop's pass no longer stamps its transports");
 }

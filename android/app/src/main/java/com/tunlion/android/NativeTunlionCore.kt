@@ -1,6 +1,7 @@
 package com.tunlion.android
 
 import android.content.Context
+import android.os.Build
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -115,14 +116,19 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         session.beginIdentity().also { pending = it }.phrase()
     }
 
-    override suspend fun confirmIdentity(phrase: String): CoreResult = guarded {
+    override suspend fun confirmIdentity(phrase: String, name: String): CoreResult = guarded {
         withContext(Dispatchers.IO) {
             val draft = pending ?: return@withContext CoreResult.Failure(CoreErrorKind.INVALID_INPUT, "Open identity setup again.")
             session.commitIdentity(draft, phrase)
+            // The core checks and records the name; its refusal text is the answer.
+            session.setDeviceName(name)
             discardIdentity()
             CoreResult.Success
         }
     }
+
+    /** The platform's word for this phone is only the hint; the core makes it a servable name. */
+    override suspend fun suggestDeviceName(): String = withContext(Dispatchers.IO) { session.suggestDeviceName(Build.MODEL) }
 
     override fun discardIdentity() { pending?.close(); pending = null }
 
@@ -476,6 +482,21 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         catch (error: CoreException) { coreFailure(error).message }
     }
 
+    override suspend fun ownerActionsFor(deviceKey: String): Set<CoreOwnerActionKind> = withContext(Dispatchers.IO) {
+        try {
+            session.ownerActionsFor(deviceKey).mapNotNull {
+                when (it) {
+                    uniffi.tunlion_core.OwnerActionKind.REMOVE -> CoreOwnerActionKind.REMOVE
+                    uniffi.tunlion_core.OwnerActionKind.UNFREEZE -> CoreOwnerActionKind.UNFREEZE
+                    uniffi.tunlion_core.OwnerActionKind.RENAME -> CoreOwnerActionKind.RENAME
+                    uniffi.tunlion_core.OwnerActionKind.FREEZE -> CoreOwnerActionKind.FREEZE
+                    else -> null
+                }
+            }.toSet()
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: CoreException) { emptySet() }
+    }
+
     private fun nativeRequest(r: CoreOwnerActionRequest) = uniffi.tunlion_core.OwnerActionRequest(
         kind = when (r.kind) {
             CoreOwnerActionKind.REMOVE -> uniffi.tunlion_core.OwnerActionKind.REMOVE
@@ -503,7 +524,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         }
 
     override suspend fun ownerGrants(): List<CoreOwnerGrant> = withContext(Dispatchers.IO) {
-        try { session.ownerGrants(utcOffsetMinutes()).map { CoreOwnerGrant(it.id, it.sentence, it.counts) } }
+        try { session.ownerGrants(utcOffsetMinutes()).map { CoreOwnerGrant(it.id, it.sentence, it.targetKey, it.counts) } }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: CoreException) { emptyList() }
     }

@@ -271,13 +271,6 @@ impl RecvLoop<'_> {
                 self.conn.note_peer_caps(&pid, &v);
                 Step::Proceed
             }
-            // `reach` liveness: answer a peer's ping on this link, and wake
-            // our own waiting probe when its pong comes back. Not gated on
-            // L2: it opens nothing and only proves this end is here.
-            Some("reach-ping") => {
-                self.on_reach_ping(pid, v, event_source).await;
-                Step::Proceed
-            }
             // Lockdown across the owner's own devices: a challenge and an
             // approval, answered only to a proven same-owner sibling (even
             // while locked down: they open nothing), its answers handed to the
@@ -408,10 +401,6 @@ impl RecvLoop<'_> {
                 if let (Some(name), Some(locked)) = (self.conn.link_peer_name(&pid), v["lockdown"].as_bool()) {
                     crate::lockdown_remote::note_state(&pid, &name, locked);
                 }
-                Step::Proceed
-            }
-            Some("reach-pong") => {
-                self.on_reach_pong(pid, v).await;
                 Step::Proceed
             }
             Some("l2-open-ack") => {
