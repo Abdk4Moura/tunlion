@@ -205,13 +205,13 @@ pub(crate) async fn grant_cmd(
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let mut grant = Grant {
-        intro: None,
-        from: parse_grantee(&from, ps.store())?,
+    let mut grant = filament_peerloop::owner_plan::grant_object(
+        parse_grantee(&from, ps.store())?,
         verb,
-        target: parse_target(on.as_deref(), me, ps.store())?,
+        parse_target(on.as_deref(), me, ps.store())?,
         until,
-    };
+        None,
+    );
     if matches!(grant.verb, GrantVerb::Route(_)) && !matches!(grant.target, Target::Device(_)) {
         bail_usage!("a route grant is on one device (the router): --on <device>");
     }

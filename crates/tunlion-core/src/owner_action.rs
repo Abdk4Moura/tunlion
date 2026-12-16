@@ -18,10 +18,10 @@ use std::path::Path;
 use filament_peerloop::access_store::{device_id, hash_id, now_utc_secs, PersistentAccessStore};
 use filament_peerloop::authkey_access::list_auth_keys;
 use filament_peerloop::owner_plan::{
-    find_grant, freeze_objects, keys_created_on, removal_items, removal_objects, revoke_refusal, use_verb,
+    find_grant, freeze_objects, grant_object, grant_refusal, keys_created_on, removal_items, removal_objects, revoke_refusal, use_verb,
 };
 use filament_peerloop::owner_words::{offset_minutes, sentence, Names};
-use tunlion_objects::{BatchItem, DeviceKey, Object};
+use tunlion_objects::{BatchItem, DeviceKey, GrantVerb, Grantee, Object, Target};
 
 use crate::owner_key::{self, OwnerSigner};
 use crate::CoreError;
@@ -38,6 +38,10 @@ pub enum OwnerActionKind {
     Revoke,
     /// Switch a verb off on a device for everyone, named by `verb`.
     Never,
+    /// Let one device use a verb on another: `grantee_key`, `verb`,
+    /// `device_key` (the device it is on), `until`. Both devices must be
+    /// members; a grant to anything else is refused here.
+    Grant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -50,8 +54,12 @@ pub struct OwnerActionRequest {
     /// The grant to revoke: the start of its name as `grants` lists it (at
     /// least 6 hex characters), for a revoke.
     pub grant: Option<String>,
-    /// `files`, `folders` or `shell`, for a never.
+    /// `files`, `folders` or `shell` for a never; those or `connect` for a grant.
     pub verb: Option<String>,
+    /// The device a grant is from: its 64-hex key.
+    pub grantee_key: Option<String>,
+    /// When a grant ends, in Unix seconds; none: no end.
+    pub until: Option<u64>,
 }
 
 /// One choice on the screen. Ticked means: for a removal, keep the item the
@@ -135,7 +143,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
         });
     }
     let device = parse_key(&req.device_key)?;
-    if device == me {
+    if device == me && req.kind != OwnerActionKind::Grant {
         return Err(CoreError::Usage("this phone cannot do that to itself".into()));
     }
     let name = owner_key::record_name(dir, &device).unwrap_or_else(|| "a device".into());
@@ -277,6 +285,46 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
                         format!("{name} is frozen; its join keys are revoked")
                     }
                 }),
+            })
+        }
+        OwnerActionKind::Grant => {
+            let word = req.verb.clone().unwrap_or_default().trim().to_ascii_lowercase();
+            let verb = match word.as_str() {
+                "connect" => GrantVerb::Connect,
+                w => GrantVerb::Use(use_verb(w).ok_or_else(|| {
+                    CoreError::Usage(format!("unknown verb '{word}': expected files, folders, shell or connect"))
+                })?),
+            };
+            let from = parse_key(req.grantee_key.as_deref().unwrap_or_default())?;
+            if let Some(end) = req.until {
+                if end <= now {
+                    return Err(CoreError::Usage("that end has already passed".into()));
+                }
+            }
+            let mut members: std::collections::BTreeSet<DeviceKey> =
+                filament_peerloop::access_store::member_keys(ps.store(), Some(&me), ps.local_state(), now).into_iter().collect();
+            members.insert(me);
+            let grant = grant_object(Grantee::Device(from), verb, Target::Device(device), req.until, None);
+            let dir_owned = dir.to_path_buf();
+            let who = move |d: &DeviceKey| owner_key::device_label(&dir_owned, d);
+            if let Some(why) = grant_refusal(&members, &grant.from, &grant.target, &who) {
+                return Err(CoreError::Refused(why));
+            }
+            let object = Object::Grant(grant);
+            let names = Names::for_objects([&object], |dk| owner_key::record_name(dir, dk));
+            let screen = OwnerActionScreen {
+                title: "Grant".into(),
+                lines: vec![sentence(&object, &names, now, &tz)],
+                items: Vec::new(),
+                question: "Sign it?".into(),
+                default_yes: false,
+            };
+            Ok(Plan {
+                me,
+                objects_for: Box::new(move |_| vec![object.clone()]),
+                items: Vec::new(),
+                screen,
+                done: Box::new(|_| "the grant is signed".into()),
             })
         }
         OwnerActionKind::Never => {

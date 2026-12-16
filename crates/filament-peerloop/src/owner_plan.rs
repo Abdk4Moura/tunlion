@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tunlion_objects::{DeviceKey, Kind, Object, Store};
+use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Kind, Object, Store, Target};
 
 use crate::access_store::{
     added_by_device, device_id, effective_now, hash_id, now_utc_secs, AddedItem, GrantRow, PersistentAccessStore,
@@ -207,6 +207,36 @@ pub fn use_verb(s: &str) -> Option<tunlion_objects::Verb> {
         "shell" => Some(Verb::Shell),
         _ => None,
     }
+}
+
+/// The grant an owner signs: the ONE place its fields are put together, for
+/// the terminal and the phone. `intro` is a pairing the grantee rests on, for
+/// a grantee that is no member (the terminal attaches it). Pure.
+pub fn grant_object(from: Grantee, verb: GrantVerb, target: Target, until: Option<u64>, intro: Option<tunlion_objects::Hash>) -> Grant {
+    Grant { intro, from, verb, target, until }
+}
+
+/// Why a grant from `from` on `target` is refused without an intro: a device
+/// it names that is not one of the mesh's devices. `members` are the mesh's
+/// devices (this one included). `name` words a device for the person. Pure.
+pub fn grant_refusal(
+    members: &BTreeSet<DeviceKey>,
+    from: &Grantee,
+    target: &Target,
+    name: &dyn Fn(&DeviceKey) -> String,
+) -> Option<String> {
+    let named = match from {
+        Grantee::Device(d) => Some(d),
+        _ => None,
+    }
+    .into_iter()
+    .chain(match target {
+        Target::Device(d) | Target::Service(d, _) => Some(d),
+        _ => None,
+    });
+    named.into_iter().find(|d| !members.contains(*d)).map(|d| {
+        format!("{} is not one of your devices; add it from a device that holds its pairing", name(d))
+    })
 }
 
 /// The open join keys whose record a credential held on `dev` signed. Pure.

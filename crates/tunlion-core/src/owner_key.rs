@@ -33,7 +33,7 @@ use filament_peerloop::access_store::{
 };
 use sha2::{Digest, Sha256};
 use tunlion_access::Engine;
-use tunlion_objects::{Alg, CredKind, Credential, DeviceKey, Kind, Object, PublicKey, Signed, Store};
+use tunlion_objects::{Alg, CredKind, Credential, DeviceKey, GrantVerb, Grantee, Kind, Object, PublicKey, Signed, Store, Target};
 use tunlion_owner_proof::phrase::RecoveryPhrase;
 use tunlion_owner_proof::webauthn::{self, Assertion, RelyingParty, TUNLION_RP_ID};
 use tunlion_owner_proof::OwnerVerifier;
@@ -694,6 +694,21 @@ pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<S
             detail: String::new(),
             subtitle: String::new(),
         }),
+        Object::Grant(g) => {
+            let (Grantee::Device(from), Target::Device(on)) = (&g.from, &g.target) else { return None };
+            let what = match &g.verb {
+                GrantVerb::Use(tunlion_objects::Verb::Files) => "use files on",
+                GrantVerb::Use(tunlion_objects::Verb::Folders) => "use folders on",
+                GrantVerb::Use(tunlion_objects::Verb::Shell) => "use a shell on",
+                GrantVerb::Connect => "connect to",
+                GrantVerb::Route(_) => return None,
+            };
+            Some(OwnerPrompt {
+                title: format!("Let {} {what} {}", label(from)?, label(on)?),
+                detail: String::new(),
+                subtitle: String::new(),
+            })
+        }
         Object::Never { device, verb } => Some(OwnerPrompt {
             title: format!(
                 "Never let anyone use {} on {}",
@@ -1460,7 +1475,7 @@ mod tests {
         enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
         let laptop: DeviceKey = [2; 32];
         enrol_device(dir.path(), &laptop, &chip).unwrap();
-        let req = OwnerActionRequest { kind: OwnerActionKind::Rename, device_key: hex::encode(laptop), new_name: Some("Work Laptop".into()), grant: None, verb: None };
+        let req = OwnerActionRequest { kind: OwnerActionKind::Rename, device_key: hex::encode(laptop), new_name: Some("Work Laptop".into()), grant: None, verb: None, grantee_key: None, until: None };
         let screen = begin(dir.path(), 0, &req).unwrap();
         assert!(screen.title.ends_with("to work-laptop"), "{}", screen.title);
         answer(dir.path(), 0, &req, &[], true, &chip).unwrap();
@@ -1486,7 +1501,7 @@ mod tests {
         enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
         let laptop: DeviceKey = [2; 32];
         enrol_device(dir.path(), &laptop, &chip).unwrap();
-        let req = OwnerActionRequest { kind: OwnerActionKind::Remove, device_key: hex::encode(laptop), new_name: None, grant: None, verb: None };
+        let req = OwnerActionRequest { kind: OwnerActionKind::Remove, device_key: hex::encode(laptop), new_name: None, grant: None, verb: None, grantee_key: None, until: None };
 
         let screen = begin(dir.path(), 0, &req).unwrap();
         assert!(screen.title.starts_with("Remove a device") || screen.title.starts_with("Remove "), "{}", screen.title);
@@ -1529,6 +1544,8 @@ mod tests {
             new_name: None,
             grant,
             verb: verb.map(str::to_string),
+            grantee_key: None,
+            until: None,
         };
 
         // never: refused for an unknown verb before any screen; one touch signs it.
@@ -1581,6 +1598,40 @@ mod tests {
         assert_eq!(chip.prompts.lock().unwrap().len(), touches + 1, "one touch");
         let ps = PersistentAccessStore::open(dir.path()).unwrap();
         assert_eq!(standing_of(ps.store(), Some(&me), ps.local_state(), &laptop, filament_id::now_secs()), Standing::Frozen);
+    }
+
+    /// A grant from the phone is to members only: both devices it names must be
+    /// the mesh's, else it is refused in the core with the reason.
+    #[test]
+    fn a_grant_from_the_phone_is_to_members_only() {
+        use crate::owner_action::{answer, begin, OwnerActionKind, OwnerActionRequest};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let laptop: DeviceKey = [2; 32];
+        let stranger: DeviceKey = [5; 32];
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let ask = |from: DeviceKey, on: DeviceKey| OwnerActionRequest {
+            kind: OwnerActionKind::Grant,
+            device_key: hex::encode(on),
+            new_name: None,
+            grant: None,
+            verb: Some("files".into()),
+            grantee_key: Some(hex::encode(from)),
+            until: None,
+        };
+        let refused = begin(dir.path(), 0, &ask(stranger, me)).unwrap_err();
+        assert!(matches!(&refused, CoreError::Refused(m) if m.contains("is not one of your devices")), "{refused:?}");
+        assert!(begin(dir.path(), 0, &ask(laptop, stranger)).is_err(), "the target too");
+        let req = ask(laptop, me);
+        assert_eq!(begin(dir.path(), 0, &req).unwrap().title, "Grant");
+        let touches = chip.prompts.lock().unwrap().len();
+        answer(dir.path(), 0, &req, &[], true, &chip).unwrap();
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches + 1);
+        assert!(chip.prompts.lock().unwrap().last().unwrap().title.contains("use files on"));
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert!(ps.store().iter().any(|(_, s)| matches!(&s.object, Object::Grant(g) if g.from == Grantee::Device(laptop))));
     }
 
     #[test]
