@@ -733,8 +733,6 @@ impl RecvIdentity for SimIdentity {
 struct SimDaemon {
     pid: u32,
     inner: NoDaemon,
-    /// The daemon's liveness probes, for a warm send's preflight ping.
-    liveness: crate::daemon_ctl::LivenessProbes,
 }
 
 #[async_trait]
@@ -750,12 +748,12 @@ impl RecvDaemon for SimDaemon {
         // does (see sim::sender). Everything else stays unserved.
         #[cfg(unix)]
         if matches!(req.kind, ReqKind::SendLink { .. }) {
-            crate::l2::warm_send::handle_warm_send(conn, &self.liveness, req).await;
+            crate::l2::warm_send::handle_warm_send(conn, req).await;
             return;
         }
         #[cfg(unix)]
         if matches!(req.kind, ReqKind::Ping { .. }) {
-            crate::daemon_ctl::handle_warm_ping(conn, &self.liveness, req).await;
+            crate::daemon_ctl::handle_warm_ping(conn, req).await;
             return;
         }
         self.inner.warm_req(conn, muxes, tx, req).await;
@@ -798,16 +796,6 @@ impl RecvDaemon for SimDaemon {
         req: Req,
     ) {
         self.inner.warm_bootstrap(conn, tx, req).await;
-    }
-
-    async fn reach_ping(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        if let Some(t) = conn.transport_of(pid) {
-            let _ = t.send_control(&crate::daemon_ctl::liveness_pong(v)).await;
-        }
-    }
-
-    async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        self.liveness.answered(&|peer: &str| crate::conn::link_reaches(conn, pid, peer), pid, v);
     }
 
     fn peer_present(
@@ -1153,7 +1141,6 @@ fn spawn_daemon(
         Box::new(SimDaemon {
             pid,
             inner: NoDaemon,
-            liveness: crate::daemon_ctl::LivenessProbes::new(),
         }),
         Arc::new(NoPrompt),
         Box::new(NoPty),

@@ -170,10 +170,8 @@ pub struct DevicePolicy {
 /// A device counts as live when the engine's link snapshot names its key, or,
 /// for a record without a key, its name. Pure.
 pub(crate) fn is_live(access: &DeviceAccess, live: &crate::link::LiveLinks) -> bool {
-    match &access.device_key {
-        Some(k) => live.keys.contains(&k.to_ascii_lowercase()),
-        None => live.names.contains(&access.name),
-    }
+    // A device is its key; a name is never matched against a link.
+    access.device_key.as_ref().is_some_and(|k| live.keys.contains(&k.to_ascii_lowercase()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -792,6 +790,33 @@ fn engine_access(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Which link is which device is the key and nothing else: a device that
+    /// carries no key is not "live" because a link elsewhere is listed under
+    /// its name (two devices share names; a case differs).
+    #[test]
+    fn a_device_is_live_by_its_key_and_never_by_a_name() {
+        let k = |b: u8| hex::encode([b; 32]);
+        let reply = format!(
+            r#"{{"ok":true,"links":[{{"name":"Mac","warm":true,"key":"{}"}}]}}"#,
+            k(1)
+        );
+        let live = crate::link::live_links_from_reply(&reply);
+        let device = |name: &str, key: Option<String>| DeviceAccess {
+            name: name.into(),
+            device_key: key,
+            relationship: DeviceRelationship::Paired,
+            expires_at: None,
+            revoked: false,
+            presence: DevicePresence::Unknown,
+            actions: vec![],
+            may_send: false,
+            may_shell: false,
+        };
+        assert!(is_live(&device("mac", Some(k(1).to_uppercase())), &live), "its key, in any case");
+        assert!(!is_live(&device("mac", Some(k(2))), &live), "a same-named device with another key");
+        assert!(!is_live(&device("Mac", None), &live), "a name alone matches no link");
+    }
 
     #[test]
     fn inspection_never_bootstraps_identity_or_claims_remote_access() {

@@ -107,7 +107,8 @@ pub fn parse_devices(v: &serde_json::Value) -> Vec<Dev> {
                 .filter_map(|x| {
                     Some(Dev {
                         name: x.get("name")?.as_str()?.to_string(),
-                        online: x.get("online").and_then(|o| o.as_bool()).unwrap_or(false),
+                        // null stays unknown: the CLI says offline only when the daemon answered.
+                        online: x.get("online").and_then(|o| o.as_bool()),
                         route: x.get("route").and_then(|r| r.as_str()).map(str::to_string),
                         last_seen: x.get("lastSeen").and_then(|t| t.as_u64()),
                     })
@@ -116,7 +117,7 @@ pub fn parse_devices(v: &serde_json::Value) -> Vec<Dev> {
         })
         .unwrap_or_default();
     // Online first, then most recently seen.
-    out.sort_by(|a, b| b.online.cmp(&a.online).then(b.last_seen.cmp(&a.last_seen)));
+    out.sort_by(|a, b| (b.online == Some(true)).cmp(&(a.online == Some(true))).then(b.last_seen.cmp(&a.last_seen)));
     out.truncate(12);
     out
 }
@@ -1173,6 +1174,23 @@ pub fn home() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    /// The CLI says `online: null` when the daemon did not answer; the tray
+    /// must not turn that into offline.
+    #[test]
+    fn a_device_whose_online_is_null_stays_unknown() {
+        let v = serde_json::json!({"devices": [
+            {"name": "a", "online": null},
+            {"name": "b", "online": false},
+            {"name": "c", "online": true},
+            {"name": "d"}
+        ]});
+        let got: Vec<_> = super::parse_devices(&v).into_iter().map(|d| (d.name, d.online)).collect();
+        assert_eq!(
+            got,
+            vec![("c".into(), Some(true)), ("a".into(), None), ("b".into(), Some(false)), ("d".into(), None)]
+        );
+    }
+
     use super::{popover_args, ui_dir, view_request};
     use crate::model::View;
 

@@ -1720,7 +1720,7 @@ impl Conn {
             })
     }
 
-    /// The name a link-keyed reply (the `reach-pong` registry) may key this link
+    /// The name a link-keyed line or reply may name this link
     /// by: a PROVEN `verified_name`, else the canonical current-store name of an
     /// exact authenticated LAN DEVICE binding, else the key name of the device
     /// key the link authenticated (a key-joined device, placed by that name:

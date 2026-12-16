@@ -5434,34 +5434,6 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
     }
 }
 
-/// `devices --json` names the held link's route as lan, direct or relay, from
-/// the daemon's own link list; the human row still calls out only lan.
-#[test]
-fn devices_json_route_names_lan_direct_and_relay() {
-    let links = json!({"links": [
-        {"name": "nas", "warm": true, "direct": true, "route": "lan"},
-        {"name": "Studio", "warm": true, "direct": true, "route": "direct-quic"},
-        {"name": "far", "warm": true, "direct": true, "route": "holepunched"},
-        {"name": "phone", "warm": true, "direct": false, "route": "relay"},
-        {"name": "cold", "warm": false, "direct": true, "route": "direct-quic"},
-        {"name": "webrtc", "warm": true, "direct": false, "route": "direct over eth0"},
-        {"name": "odd", "warm": true, "direct": false, "route": "something-new"},
-        {"name": "unlabelled", "warm": true, "direct": false},
-    ]});
-    let v = Some(&links);
-    assert_eq!(warm_route_kind(v, "nas"), Some("lan"));
-    assert_eq!(warm_route_kind(v, "studio"), Some("direct"));
-    assert_eq!(warm_route_kind(v, "far"), Some("direct"));
-    assert_eq!(warm_route_kind(v, "phone"), Some("relay"));
-    assert_eq!(warm_route_kind(v, "webrtc"), Some("direct"), "a direct ICE pair is direct, whatever `direct` says");
-    assert_eq!(warm_route_kind(v, "odd"), None, "an unknown label says nothing");
-    assert_eq!(warm_route_kind(v, "unlabelled"), None, "no label is not relay");
-    assert_eq!(warm_route_kind(v, "cold"), None, "not held");
-    assert_eq!(warm_route_kind(v, "absent"), None);
-    assert_eq!(warm_route_kind(None, "nas"), None);
-    assert_eq!(warm_device_route(v, "nas").as_deref(), Some("lan"));
-    assert_eq!(warm_device_route(v, "studio"), None, "the human row is unchanged");
-}
 
 /// quinn-proto's `__rustls-post-quantum-test` feature (enabled for
 /// `negotiated_group`) puts an `expect` on the key exchange group inside
@@ -5890,4 +5862,27 @@ fn each_job_has_exactly_one_verb() {
     }
     // A key kind is chosen once: a passkey and a device key are different jobs.
     assert!(crate::Cli::try_parse_from(["tunlion", "owner", "add", "--passkey", "--device-key", &"ab".repeat(32)]).is_err());
+}
+
+/// Two devices that share a name are two: each reads its own link's route and
+/// online word, a name that differs only in case is not a link, and a device
+/// with no key matches no link.
+#[test]
+fn the_cli_reads_one_link_per_key_never_per_name() {
+    let key = |b: u8| [b; 32];
+    let links = json!({"ok": true, "links": [
+        {"name": "mac", "warm": true, "key": hex::encode(key(1)), "route": "relay"},
+        {"name": "mac", "warm": true, "key": hex::encode(key(2)), "route": "lan"},
+    ]});
+    let v = Some(&links);
+    assert_eq!(warm_route_kind(v, Some(key(1))), Some("relay"));
+    assert_eq!(warm_route_kind(v, Some(key(2))), Some("lan"));
+    assert_eq!(warm_route_kind(v, Some(key(3))), None);
+    assert_eq!(warm_route_kind(v, None), None, "no key matches no link");
+    assert_eq!(warm_device_route(v, Some(key(2))).as_deref(), Some("lan"));
+    assert_eq!(warm_device_route(v, Some(key(1))), None, "the human row calls out only lan");
+    assert_eq!(crate::device_view::presence(v, Some(key(1))), Some(true));
+    assert_eq!(crate::device_view::presence(v, Some(key(3))), Some(false));
+    assert_eq!(crate::device_view::presence(v, None), None, "a device with no key cannot be matched, so it is unknown, not offline");
+    assert_eq!(crate::device_view::presence(None, Some(key(1))), None, "no daemon answer is unknown");
 }

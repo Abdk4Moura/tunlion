@@ -13,7 +13,6 @@ use async_trait::async_trait;
 use filament_id::{now_secs, DeviceCert};
 use filament_peerloop::conn::Conn;
 use filament_peerloop::control::Req;
-use filament_peerloop::daemon_ctl::LivenessProbes;
 use filament_peerloop::host::{
     DelegatedAccess, HostServices, LiveCut, LiveCutCause, LogSink, PersistedPrincipal,
 };
@@ -838,9 +837,6 @@ pub struct CoreDaemon {
     root: PathBuf,
     store: DeviceStore,
     overlay: OverlayKey,
-    /// This invocation's reach probes: a `Ping` registers one, the peer's
-    /// `reach-pong` wakes it.
-    liveness: LivenessProbes,
 }
 
 impl CoreDaemon {
@@ -849,7 +845,6 @@ impl CoreDaemon {
             root,
             store,
             overlay,
-            liveness: LivenessProbes::new(),
         }
     }
 
@@ -876,7 +871,7 @@ impl RecvDaemon for CoreDaemon {
         #[cfg(unix)]
         {
             if matches!(req.kind, filament_peerloop::control::ReqKind::Ping { .. }) {
-                filament_peerloop::daemon_ctl::handle_warm_ping(conn, &self.liveness, req).await;
+                filament_peerloop::daemon_ctl::handle_warm_ping(conn, req).await;
                 return;
             }
         }
@@ -915,16 +910,6 @@ impl RecvDaemon for CoreDaemon {
         req: filament_peerloop::control::Req,
     ) {
         Self::reject(req, "warm bootstrap");
-    }
-    async fn reach_ping(&mut self, conn: &Conn, pid: &str, _v: &Value) {
-        conn.log.say(&format!(
-            "core: reach is not served in this profile (peer {pid})"
-        ));
-    }
-    async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        // Only a link that reaches the probed peer, by the rule that placed the
-        // probe, may wake it (see the CLI's `reach_pong`).
-        self.liveness.answered(&|peer: &str| filament_peerloop::conn::link_reaches(conn, pid, peer), pid, v);
     }
     fn peer_present(
         &self,

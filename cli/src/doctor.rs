@@ -124,6 +124,16 @@ pub(crate) fn state_problems(dir: &std::path::Path) -> Vec<String> {
 }
 
 /// The line doctor prints before a probe: who, and the longest it will wait.
+/// Where the daemon's log is and whether it holds anything: the one file
+/// `tunlion logs` follows, and the one a service (a launchd job's output path)
+/// writes to. Pure over the path.
+pub(crate) fn daemon_log_facts(path: &std::path::Path) -> Value {
+    match std::fs::metadata(path) {
+        Ok(m) => json!({ "path": path.display().to_string(), "exists": true, "bytes": m.len() }),
+        Err(_) => json!({ "path": path.display().to_string(), "exists": false, "bytes": 0 }),
+    }
+}
+
 fn probe_progress_line(device: &str, secs: u64) -> String {
     format!(
         "tunlion doctor: probing '{device}' (signaling, presence, establishing; gives up after {secs}s)..."
@@ -491,6 +501,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     let state = state_problems(&crate::settings::config_dir());
     let names = crate::names_doctor::facts();
     let names_row = crate::names_doctor::row(std::env::consts::OS, &names);
+    let log = daemon_log_facts(&crate::platform::Paths::config_path("daemon.log"));
 
     if json_out {
         let mut v = preflight_json(server, &sig, &ice, &ifaces, &history);
@@ -499,6 +510,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         // that has since been replaced (status --json's `daemon`).
         v["daemon_version"] = json!(crate::daemon_version::current().map(|(i, _)| i));
         v["lan"] = lan;
+        v["daemon_log"] = log.clone();
         v["state_files"] = json!({ "ok": state.is_empty(), "problems": state });
         v["key_exchange"] = kx.iter().map(KxRow::to_json).collect::<Vec<_>>().into();
         v["names"] = match &names_row {
@@ -588,6 +600,20 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         "daemon",
         ui::paint(tone, word),
         ui::paint(Tone::Dim, &detail),
+    ));
+    // Where its log is (`tunlion logs -f` follows it).
+    ui::say(&format!(
+        "  {:<13} {}  {}",
+        "daemon log",
+        log["path"].as_str().unwrap_or(""),
+        ui::paint(
+            Tone::Dim,
+            &if log["exists"].as_bool() == Some(true) {
+                format!("({} bytes)", log["bytes"])
+            } else {
+                "(not written yet)".to_string()
+            }
+        ),
     ));
     // Kernel or userspace overlay: userspace means no other app reaches a device.
     if crate::daemon_alive().is_some() {
@@ -1110,6 +1136,22 @@ fn median(sorted: &[u64]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The doctor names the daemon's log: its path, and whether it holds
+    /// anything. A service whose output went nowhere had no such file at all.
+    #[test]
+    fn the_doctor_names_the_daemon_log_and_whether_it_exists() {
+        let dir = std::env::temp_dir().join(format!("doctor-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("daemon.log");
+        let missing = daemon_log_facts(&log);
+        assert_eq!(missing["exists"], json!(false));
+        assert_eq!(missing["path"], json!(log.display().to_string()));
+        std::fs::write(&log, "hello\n").unwrap();
+        let present = daemon_log_facts(&log);
+        assert_eq!((present["exists"].clone(), present["bytes"].clone()), (json!(true), json!(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_key_exchange_probe_targets_the_https_endpoint() {

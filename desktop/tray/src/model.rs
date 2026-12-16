@@ -65,7 +65,8 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dev {
     pub name: String,
-    pub online: bool,
+    /// None: the daemon did not say (never coerced to offline).
+    pub online: Option<bool>,
     pub route: Option<String>,
     pub last_seen: Option<u64>,
 }
@@ -257,7 +258,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         .devices
         .iter()
         .map(|d| Item::Action {
-            label: format!("{} · {}", d.name, if d.online { route_word(&d.route).to_string() } else { seen(c.snap.now, d.last_seen) }),
+            label: format!("{} · {}", d.name, match d.online { Some(true) => route_word(&d.route).to_string(), Some(false) => seen(c.snap.now, d.last_seen), None => "status unknown".to_string() }),
             cmd: Cmd::Open(View::Window(format!("device={}", d.name))),
         })
         .collect();
@@ -383,7 +384,7 @@ mod tests {
                 phone_available: false,
                 verb: "requests".into(),
             }),
-            devices: vec![Dev { name: "phone".into(), online: true, route: Some("lan".into()), last_seen: None }],
+            devices: vec![Dev { name: "phone".into(), online: Some(true), route: Some("lan".into()), last_seen: None }],
             me: Some("laptop".into()),
             now: 100,
             ..Default::default()
