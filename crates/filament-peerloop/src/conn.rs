@@ -85,7 +85,7 @@ use crate::identity::resolve_peer_identity;
 use crate::limits::{MAX_ATTEMPTS, REJOIN_WINDOW};
 #[cfg(test)]
 use crate::limits::{FLEET_LINK_NAME, STALL_MAX_REPAIRS};
-use crate::link_manager::{LinkObs, Placement, Work, peer_present, place};
+use crate::link_manager::{LinkObs, Placement, Work, place};
 use crate::present::{NoScreen, Presentation};
 use crate::test_hooks;
 use filament_cap::capability::{BindingStrength, IdentityState, PrincipalKind};
@@ -1676,35 +1676,27 @@ impl Conn {
     ///
     /// Two constraints keep the old behaviour where it was earning its keep:
     ///
-    /// * A dead, absent or half-closed transport is never kept. `peer_present`
-    ///   additionally rejects a relay link that stopped hearing the peer: relay
-    ///   has no QUIC keepalive, only the 5 s application keepalive, so 8 s of
-    ///   silence is a dead path (the relay stale window is owned by the link
-    ///   manager, not repeated here).
+    /// * Only a link at the registry's Up verdict is kept: a dead, closed,
+    ///   half-closed or silent transport is never Up, so none is kept.
     /// * A transfer that is IN FLIGHT is protected only while it is moving. If
     ///   it has gone quiet, the reconnect is the recovery path: that is the
     ///   frozen-receiver supersede gate 11 asserts. Without this clause an idle
     ///   shell and a SIGSTOPped receiver would look identical here.
     ///
-    /// The deferral is bounded by the transport, not by a timer we invent.
-    /// Direct QUIC closes a departed peer at its 21 s idle timeout (7 s
-    /// keepalive); a relay path stops passing `peer_present` after 8 s without
-    /// the peer's keepalive. The daemon's 8 s dead-link sweep then drops the
-    /// link and the next KnownPeer/warm-hold tick rebuilds it under the new sid.
-    /// A fixed grace shorter than the idle lifetime would recreate this bug; a
-    /// longer one would be an arbitrary number of minutes.
+    /// The deferral is bounded by the verdict: a peer that stops answering
+    /// heartbeats reads Suspect after 6 s and Down after 9 s, and the next
+    /// KnownPeer/warm-hold tick rebuilds the link under the new sid.
     fn old_link_survives_reconnect(&self, pid: &str) -> bool {
         let Some(l) = self.links.get(pid) else {
             return false;
         };
-        let Some(t) = l.transport.as_ref() else {
+        if l.transport.is_none() {
             return false;
-        };
-        // `is_alive` and `is_dead` answer different questions on a direct link:
-        // a primary whose peer ended its send half is still "alive" for writes
-        // but can never receive again, so it must not survive a reconnect.
-        let alive = t.is_alive() && !t.is_dead();
-        let usable = alive && peer_present(alive, l.direct, t.heard_ms(), t.idle_ms());
+        }
+        // The registry's verdict, and nothing read off the transport here: Up
+        // means the peer's daemon answered a heartbeat within the window, and
+        // a transport that is closed, dead or half-closed is never Up.
+        let usable = matches!(self.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. });
         if !usable {
             return false;
         }

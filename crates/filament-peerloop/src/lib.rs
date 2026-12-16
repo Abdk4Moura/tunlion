@@ -70,6 +70,7 @@ pub mod conn;
 pub mod consent;
 pub mod control;
 pub mod daemon_ctl;
+pub mod link_end;
 pub mod warm_view;
 pub mod device_ref;
 pub mod driver;

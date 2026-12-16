@@ -500,35 +500,6 @@ impl Conn {
         self.resil.warm_cutover.remove(pid);
     }
 
-    /// P0 liveness cross-check: is the link's CONTROL path still answering? A
-    /// black-holed *data* path (the case we recover) still carries reliable,
-    /// ordered control frames, so a successful control send distinguishes
-    /// "data wedged, link alive" (→ correction ladder) from "link dead" (→ the
-    /// established C3/C4 establishment-retry path, which already handles it).
-    /// We send a cheap `ping` control frame; success ⇒ alive. We do NOT await a
-    /// pong (F8: the event loop must never block on something a remote controls),
-    /// a send that returns Ok over a reliable channel is sufficient evidence
-    /// the transport itself is up; a dead transport errors or is flagged dead and
-    /// returns Err here.
-    ///
-    /// BOUNDED by [`CONTROL_PROBE_BUDGET`]: this runs inline in the event loop,
-    /// and a write to a peer that vanished without closing the association does
-    /// not error, it waits for an acknowledgement that never comes. A probe that
-    /// cannot even be queued within the budget is a link that is not answering.
-    pub async fn link_alive(&self, pid: &str) -> bool {
-        match self.transport_of(pid) {
-            Some(t) => matches!(
-                tokio::time::timeout(
-                    CONTROL_PROBE_BUDGET,
-                    t.send_control(&json!({ "type": "ping", "v": 1, "reason": "stall-probe" })),
-                )
-                .await,
-                Ok(Ok(()))
-            ),
-            None => false,
-        }
-    }
-
     /// Decide the correction RUNG for the current stall episode and (for rung c)
     /// repair the transport in place WITHOUT tearing the session down. Returns:
     ///   `Rung::Resume`: rung (a): caller re-offers unfinished transfers with

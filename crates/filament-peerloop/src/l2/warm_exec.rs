@@ -359,7 +359,7 @@ async fn run_warm_exec(
                         }
                     }
                     if failed {
-                        terminal = Some(warm_error("the warm link died while sending stdin"));
+                        terminal = Some(warm_error(&crate::link_end::warm_link_died("while sending stdin", None)));
                         break;
                     }
                 }
@@ -482,13 +482,13 @@ async fn run_warm_exec(
             },
             _ = ticker.tick() => {
                 if t.is_dead() {
-                    terminal = Some(warm_error("the warm link died during exec"));
+                    terminal = Some(warm_error(&crate::link_end::warm_link_died("during exec", None)));
                     break;
                 }
                 if last_heard.elapsed() >= EXEC_PEER_SILENT {
-                    terminal = Some(warm_error(&format!(
-                        "the warm link died during exec: no answer from the peer for {}s",
-                        EXEC_PEER_SILENT.as_secs()
+                    terminal = Some(warm_error(&crate::link_end::warm_link_died(
+                        "during exec",
+                        Some(&format!("no answer from the peer for {}s", EXEC_PEER_SILENT.as_secs())),
                     )));
                     break;
                 }
@@ -730,7 +730,7 @@ async fn await_ack(
                     return Ack::Refused(v);
                 }
                 if t.is_dead() {
-                    return Ack::Failed("the warm link died before the peer answered".to_string());
+                    return Ack::Failed(crate::link_end::warm_link_died("before the peer answered", None));
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {

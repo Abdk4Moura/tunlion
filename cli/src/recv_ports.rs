@@ -751,9 +751,6 @@ impl RecvDaemon for CliRecv {
     async fn start_overlay_servers(&mut self, _host: &dyn HostServices) -> Vec<String> {
         Vec::new()
     }
-    fn peer_present(&self, alive: bool, direct: bool, heard_ms: Option<u64>, idle_ms: u64) -> bool {
-        crate::link_manager::peer_present(alive, direct, heard_ms, idle_ms)
-    }
     fn daemon_alive(&self) -> Option<u32> {
         crate::daemon_alive()
     }

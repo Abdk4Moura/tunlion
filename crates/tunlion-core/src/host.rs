@@ -911,15 +911,6 @@ impl RecvDaemon for CoreDaemon {
     ) {
         Self::reject(req, "warm bootstrap");
     }
-    fn peer_present(
-        &self,
-        _alive: bool,
-        _direct: bool,
-        _heard_ms: Option<u64>,
-        _idle_ms: u64,
-    ) -> bool {
-        false
-    }
     async fn complete_warm_bootstrap(&mut self, _conn: &Conn, _pid: &str, _reply: &Value) {}
     fn reap_warm_bootstraps(&mut self) {}
     fn revocation_reads(&self) -> Arc<dyn filament_peerloop::recv::ports::RevocationReads> {

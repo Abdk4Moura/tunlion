@@ -1850,22 +1850,19 @@ pub(crate) async fn send_cmd(
             };
             // A dead channel is a stall here: the sender owns re-establishing it.
             if let Some(idle) = conn.detect_stall(&active, in_flight, true) {
-                let transport_dead = conn
-                    .transport_of(&active)
-                    .is_some_and(|t| Conn::transport_severed(t.as_ref()));
-                // A dead transport can't pass link_alive (write_framed sees
-                // dead=true and returns Err), but a structurally dead transport
-                // (I/O error, not a vanished peer) IS repairable via the
-                // ladder's re-dial rung. Only suppress the stall when the
-                // transport is NOT dead AND the control path is silent — which
-                // means the peer itself is gone (the C3/C4 establishment path
-                // owns that case).
+                let transport_dead = conn.link_ended(&active);
+                // A structurally dead transport (I/O error, not a vanished
+                // peer) IS repairable via the ladder's re-dial rung. Only
+                // suppress the stall when the transport has NOT ended AND the
+                // peer is not answering (the registry's verdict), which means
+                // the peer itself is gone (the C3/C4 establishment path owns
+                // that case).
                 // The daemon's warm link has no C3/C4 path of its own here,
                 // and its probe can sit behind a data write the daemon is not
                 // taking: the stall always goes to the warm grace (the
                 // TransferStalled arm), never to "the peer is gone".
                 let warm_active = warm_pid.as_deref() == Some(active.as_str());
-                if transport_dead || warm_active || conn.link_alive(&active).await {
+                if transport_dead || warm_active || conn.link_answers(&active) {
                     let _ = tx.send(Ev::TransferStalled(active, idle));
                 } else {
                     conn.note_progress(&active);
