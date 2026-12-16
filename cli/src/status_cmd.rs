@@ -126,6 +126,14 @@ pub(crate) fn device_json(key: Option<&[u8; 32]>) -> Value {
     }
 }
 
+/// `status --json`'s `standing`: this device's own, when it was cut.
+pub(crate) fn standing_json() -> Value {
+    match crate::device_names::own_standing_here() {
+        Some((state, text)) => json!({ "state": state, "text": text }),
+        None => Value::Null,
+    }
+}
+
 /// `status --json`'s `membership`. Pure.
 pub(crate) fn membership_json(m: Option<&(SelfMembership, String)>) -> Value {
     let end = |t: i64| (t != tunlion_access::FOREVER).then_some(t);
@@ -371,6 +379,10 @@ pub(crate) async fn status_json() -> (Value, i32) {
                 // groups, its end and whether it is ephemeral), and the
                 // mesh's ID; null when it is not a member now.
                 "membership": membership_json(membership.as_ref()),
+                // Set when the owner removed or froze THIS device: `state` and
+                // the sentence every verb says of such a device (from the
+                // signed objects, the one standing_of). Null otherwise.
+                "standing": standing_json(),
                 // The SOCKS proxy the daemon auto-starts without a TUN: its
                 // address and how to use it (the token's PATH, never the
                 // token), or null when none is running.
@@ -406,6 +418,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             crate::identity_flow::NO_IDENTITY_MSG
         };
         ui::say(&format!("  {} {why}", ui::paint(ui::Tone::Dim, "·")));
+    }
+    if let Some((_, text)) = crate::device_names::own_standing_here() {
+        ui::say(&format!("  {} {text}", ui::paint(ui::Tone::Err, ui::glyph_err())));
     }
     if let Some(line) = lockdown_line(crate::settings::lockdown_on()) {
         ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, line)));
@@ -707,6 +722,27 @@ mod status_exit_tests {
 
     /// A device that joined with a join key is a member: status says by
     /// what, in which mesh, with which key and groups; its own key is named.
+    #[test]
+    fn a_cut_device_states_its_standing_not_null() {
+        use filament_peerloop::access_store::Standing;
+        let said = |s| crate::device_names::own_standing_sentence(s);
+        assert_eq!(
+            said(Standing::Removed).as_deref(),
+            Some("this device was removed from this mesh by its owner; it comes back only as a new device")
+        );
+        assert_eq!(
+            said(Standing::Frozen).as_deref(),
+            Some("this device is frozen by its owner; nothing reaches it until it is unfrozen")
+        );
+        assert_eq!(said(Standing::InMesh), None);
+        assert_eq!(said(Standing::Outside), None, "a device that never joined has no standing to state");
+        // The same words as every verb says of any removed device.
+        assert_eq!(
+            crate::device_names::standing_refusal("laptop", Standing::Removed).as_deref().map(|t| t.replace("laptop", "this device")),
+            said(Standing::Removed)
+        );
+    }
+
     #[test]
     fn a_key_joined_device_reports_its_membership_and_key() {
         use filament_peerloop::authkey_access::{KeyMember, SelfMembership};

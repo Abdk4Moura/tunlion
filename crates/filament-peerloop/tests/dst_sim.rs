@@ -1141,40 +1141,44 @@ fn test_a_replaced_link_syncs_on_link_up_not_on_the_gossip_tick() {
 }
 
 /// A device the owner removed is TOLD, as signed state, before its link is
-/// refused: online at the cut, and offline at the cut then back. Without the
-/// notice the removed device never holds its own removal, so it never knows
-/// its standing and its responder keeps serving the mesh's names.
-#[test]
-fn test_a_removed_device_learns_its_removal_online_and_after_being_offline() {
+/// refused. Without the notice the removed device never holds its own removal,
+/// so it never knows its standing and its responder keeps serving the mesh's
+/// names. Two cases, each its own test: online at the cut, and offline at the
+/// cut then back (told at the first refusal after it returns).
+fn removal_config(restart: Option<(String, u64, u64)>) -> SimConfig {
     let node = |n: &str, u: &str, p: &str, s: &String| NodeSpec {
         name: n.to_string(),
         uid: u.to_string(),
         peers: vec![(p.to_string(), s.clone())],
     };
     let ab = "s-ab".to_string();
-    let base = |restart: Option<(String, u64, u64)>| {
-        let mut cfg = SimConfig {
-            seed: 23,
-            duration_ms: 60_000,
-            nodes: vec![node("alpha", "uid-alpha", "bravo", &ab), node("bravo", "uid-bravo", "alpha", &ab)],
-            reach: true,
-            fleet: true,
-            restart_node: restart,
-            owner_removes: vec![("alpha".into(), "bravo".into(), 11_000)],
-            identity_proofs: true,
-            ..Default::default()
-        };
-        cfg.removal_probes = (0..=50).map(|i| ("bravo".to_string(), 12_000 + i * 800)).collect();
-        cfg
+    let mut cfg = SimConfig {
+        seed: 23,
+        duration_ms: 60_000,
+        nodes: vec![node("alpha", "uid-alpha", "bravo", &ab), node("bravo", "uid-bravo", "alpha", &ab)],
+        reach: true,
+        fleet: true,
+        restart_node: restart,
+        owner_removes: vec![("alpha".into(), "bravo".into(), 11_000)],
+        identity_proofs: true,
+        ..Default::default()
     };
-    // Online at the cut.
-    let out = SimWorld::run(base(None));
+    cfg.removal_probes = (0..=50).map(|i| ("bravo".to_string(), 12_000 + i * 800)).collect();
+    cfg
+}
+
+#[test]
+fn test_a_device_online_at_its_removal_learns_it() {
+    let out = SimWorld::run(removal_config(None));
     assert!(
         out.removal_probe_results.iter().any(|(_, _, held)| *held),
         "bravo was online when alpha removed it and never received the removal"
     );
-    // Offline at the cut (killed 10 s, back 20 s), told when it reconnects.
-    let out = SimWorld::run(base(Some(("bravo".into(), 10_000, 20_000))));
+}
+
+#[test]
+fn test_a_device_offline_at_its_removal_learns_it_when_it_returns() {
+    let out = SimWorld::run(removal_config(Some(("bravo".into(), 10_000, 20_000))));
     let first = out.removal_probe_results.iter().find(|(_, _, held)| *held).map(|(_, at, _)| *at);
     let at = first.expect("bravo came back after its removal and was never told");
     assert!(at >= 20_000, "told before it was back: {at}");

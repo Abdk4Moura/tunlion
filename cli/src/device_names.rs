@@ -172,6 +172,27 @@ pub(crate) fn standing_refusal(name: &str, standing: filament_peerloop::access_s
     }
 }
 
+/// What THIS device says of its own standing when the owner cut it: the same
+/// sentence every verb says of any removed or frozen device, with "this
+/// device" as the subject. `status`, `devices` and the refusals all read it.
+/// None while it is in good standing (or outside any mesh). Pure.
+pub(crate) fn own_standing_sentence(standing: filament_peerloop::access_store::Standing) -> Option<String> {
+    standing_refusal("this device", standing)
+}
+
+/// [`own_standing_sentence`] for this device now, from its own store.
+pub(crate) fn own_standing_here() -> Option<(&'static str, String)> {
+    use filament_peerloop::access_store::Standing;
+    let me = crate::overlay::overlay_pubkey_bytes().ok()?;
+    let standing = standing_here(&me);
+    let state = match standing {
+        Standing::Removed => "removed",
+        Standing::Frozen => "frozen",
+        Standing::InMesh | Standing::Outside => return None,
+    };
+    own_standing_sentence(standing).map(|text| (state, text))
+}
+
 /// [`standing_refusal`] for a device named on the command line, by the key its
 /// name resolves to. None when the name is no known device or it is in good
 /// standing.

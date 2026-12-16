@@ -357,6 +357,22 @@ class LocalMesh:
     def do_remove(self, st, d):
         owner = self.owner_of(st)
         self._ceremony(owner, ["remove", self._name_seen(owner, d)], r"now\? \[y/N\]", "remove")
+        # A device that was online at its removal is told, as signed state, so
+        # its own status states its standing (not null: that is also a device
+        # that never joined). One that was offline is told when it returns.
+        if st.d(d).online:
+            dev = self.devs[d]
+            deadline = time.time() + 20
+            while True:
+                rc, out = self.run(dev, ["status", "--json"], timeout=30)
+                try:
+                    standing = json.loads(out).get("standing")
+                except ValueError:
+                    standing = None
+                if (standing or {}).get("state") == "removed" or time.time() > deadline:
+                    break
+                time.sleep(0.5)
+            assert (standing or {}).get("state") == "removed", f"{d} was never told it was removed: status standing={standing}"
 
     def do_grant(self, st, a, b):
         tgt = self.devs[b]

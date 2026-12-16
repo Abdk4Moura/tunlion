@@ -324,7 +324,7 @@
         "crates/filament-peerloop/src/access_store.rs::cert_revoked_frame",
         "crates/filament-peerloop/src/access_store.rs::cut_objects_for"
       ],
-      "guard": "crates/filament-peerloop/tests/dst_sim.rs::test_a_removed_device_learns_its_removal_online_and_after_being_offline",
+      "guard": "crates/filament-peerloop/tests/dst_sim.rs::test_a_device_offline_at_its_removal_learns_it_when_it_returns",
       "second_sources": [
         {
           "surface": "crates",

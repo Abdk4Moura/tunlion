@@ -104,6 +104,9 @@ async fn devices() -> Result<Value> {
     // "none" from "this version does not say".
     envelope["data"]["invitations"] =
         Value::Array(crate::armed::outstanding().iter().map(|o| o.to_json()).collect());
+    // Set when the owner removed or froze THIS device (the same words `status`
+    // says); null otherwise.
+    envelope["data"]["standing"] = crate::status_cmd::standing_json();
     Ok(envelope)
 }
 

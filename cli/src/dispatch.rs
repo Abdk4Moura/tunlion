@@ -1689,6 +1689,11 @@ pub(crate) async fn async_main() -> Result<()> {
                             None => rendered,
                         };
                         crate::outln!("{rendered}");
+                        // THIS device was cut by its owner: say so, in the words
+                        // `status` and every refusal use.
+                        if let Some((_, text)) = crate::device_names::own_standing_here() {
+                            crate::outln!("\n  {text}");
+                        }
                         if !key_rows.is_empty() {
                             crate::outln!("\n{}", devices_view::key_members_text(&key_rows, w));
                         }
