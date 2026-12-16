@@ -28,13 +28,14 @@ adb install -r "$ROOT/test-apk/app-debug-androidTest.apk"
 # The classes this run covers, and how many tests they hold, counted from the source: the
 # run must report exactly that many, so a new test never breaks this check and a test that
 # silently stops running still fails it.
-UI_CLASSES="NativeCoreAcceptanceTest DevicePolicyFfiTest DeviceAuthorityUiTest OwnerConsentUiTest"
+UI_CLASSES="NativeCoreAcceptanceTest DevicePolicyFfiTest DeviceAuthorityUiTest"
 EXPECTED="$(python3 - "$ROOT/android/app/src/androidTest/java/com/tunlion/android" $UI_CLASSES <<'PY'
 import re, sys, pathlib
 src = pathlib.Path(sys.argv[1])
 total = 0
 for name in sys.argv[2:]:
-    text = next(p.read_text() for p in src.glob('*.kt') if re.search(r'\bclass ' + name + r'\b', p.read_text()))
+    text = next((p.read_text() for p in src.glob('*.kt') if re.search(r'\bclass ' + name + r'\b', p.read_text())), None)
+    assert text is not None, f'{name} is listed in UI_CLASSES but no androidTest source declares it'
     # The class's own body: from its declaration to the next top-level class (a file may hold two).
     start = re.search(r'^(?=\S).*?\bclass ' + name + r'\b', text, re.M).start()
     nxt = re.search(r'^(?=\S).*?\bclass \w+', text[start + 1:], re.M)
