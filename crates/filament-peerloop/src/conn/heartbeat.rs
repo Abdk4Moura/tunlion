@@ -35,7 +35,40 @@ impl Conn {
                 suspect.push(intent);
             }
         }
+        self.say_verdict_changes();
         suspect
+    }
+
+    /// A link's verdict changing is said once, at info, with the link's
+    /// identity and what caused it: the transport ending, or its heartbeat
+    /// going unanswered. Without it a link can go from Up to gone with
+    /// nothing in the journal.
+    fn say_verdict_changes(&mut self) {
+        let mut lines = Vec::new();
+        let pids: Vec<String> = self.links.keys().cloned().collect();
+        for pid in pids {
+            let Some(link) = self.links.get(&pid) else { continue };
+            let Some(t) = link.transport.as_deref() else { continue };
+            let verdict = self.heartbeat.verdict(&pid, link.transport_id, t);
+            let kind = crate::link_manager::liveness::Registry::kind(&verdict);
+            let generation = Some((link.transport_id, t.source_id()));
+            let cause = if t.is_dead() {
+                "transport dead"
+            } else if !t.is_alive() {
+                "transport closed"
+            } else if matches!(kind, "Suspect" | "Down") {
+                "no heartbeat answer"
+            } else {
+                "heartbeat"
+            };
+            let facts = self.link_facts(&pid, link);
+            if let Some(prev) = self.heartbeat.tell(&pid, generation, kind) {
+                lines.push(format!("link verdict {prev} -> {kind} ({cause}): {facts}"));
+            }
+        }
+        for l in lines {
+            self.log.say(&l);
+        }
     }
 
     pub(crate) fn heartbeat_redial_is_current(&self, intent: &RedialIntent) -> bool {
