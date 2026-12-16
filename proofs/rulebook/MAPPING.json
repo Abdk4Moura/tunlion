@@ -423,6 +423,69 @@
           "why": "a verb deciding by itself how to reach a member (review each site: does it open through member_stream?)"
         }
       ]
+    },
+    "version_order": {
+      "says": "Which of two versions is newer (and which are prereleases): ONE order, for `update`, `which`, and the desktop's build check.",
+      "model_gap": "versions are not part of the mesh model",
+      "code": [
+        "cli/src/version_order.rs::lenient"
+      ],
+      "guard": "cli/tests/cli_integration/one_version_order.rs::only_version_order_parses_and_orders_versions",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "fn parse_version\\b|fn key\\(v: &str\\)",
+          "allow": [
+            "cli/src/version_order.rs"
+          ],
+          "why": "a second version parser or ordering"
+        },
+        {
+          "surface": "desktop",
+          "pattern": "fn parse_version\\b|\\.split_once\\('-'\\)",
+          "allow": [
+            "desktop/common/src/version_order.rs"
+          ],
+          "why": "a second version parser in the desktop"
+        }
+      ]
+    },
+    "restart_advice": {
+      "says": "What to tell a person to run to restart the daemon: ONE line that knows the supervisor (systemd/launchd restart, never a second unsupervised daemon).",
+      "model_gap": "restart advice is wording, not mesh state",
+      "code": [
+        "cli/src/update_cmd.rs::restart_line"
+      ],
+      "guard": "cli/tests/cli_integration/one_restart_advice.rs::only_update_cmd_spells_a_restart_as_down_then_up",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "tunlion down[^\\n\"]*&&[^\\n\"]*tunlion up",
+          "allow": [
+            "cli/src/update_cmd.rs"
+          ],
+          "why": "a hand-written down-and-up restart line"
+        }
+      ]
+    },
+    "device_role": {
+      "says": "What this device is to its mesh (owner, joined device, none) and the words for it: ONE reader that never mints.",
+      "model_gap": "the model has members, not the local owner-key/certificate files",
+      "code": [
+        "cli/src/identity_role.rs::current"
+      ],
+      "guard": "cli/tests/cli_integration/one_identity_role.rs::only_identity_role_decides_and_spells_the_role",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "\"joined-device\"|joined device \\(|owner_authority::owner_pub\\(",
+          "allow": [
+            "cli/src/identity_role.rs",
+            "cli/src/identity_flow.rs"
+          ],
+          "why": "a second reader or spelling of the device's role (identity_flow:422 reads the key to sign, not to name a role: review)"
+        }
+      ]
     }
   },
   "observations": {

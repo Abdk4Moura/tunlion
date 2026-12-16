@@ -132,6 +132,56 @@ def scan():
     return out
 
 
+SCRIPT_EXT = {".sh", ".ps1", ".yml", ".yaml", ".spec", ".service", ".plist"}
+SCRIPT_DIRS = ["scripts", "packaging", "desktop/packaging", "desktop/scripts", ".github"]
+
+
+def _all_sources() -> tuple[dict[str, str], dict[str, str]]:
+    """(production code of every surface, scripts and packaging), by relative path."""
+    code: dict[str, str] = {}
+    for s in SURFACES:
+        for p, rel in _files(s):
+            code[rel] = _production(p.read_text(errors="replace"), rel)
+    scripts: dict[str, str] = {}
+    for d in SCRIPT_DIRS:
+        base = ROOT / d
+        for p in sorted(base.rglob("*")) if base.exists() else []:
+            rel = str(p.relative_to(ROOT))
+            if p.suffix in SCRIPT_EXT and p.is_file() and "node_modules" not in rel and "target" not in p.parts:
+                scripts[rel] = p.read_text(errors="replace")
+    return code, scripts
+
+
+def generic_section() -> list[str]:
+    """The generic forms (generic_scan.py): candidates for a human, not violations."""
+    from . import generic_scan as g
+
+    code, scripts = _all_sources()
+    out = ["## Generic forms (candidates: review each, then map the real ones)", ""]
+    lits = g.same_literal(code)
+    out += [f"### same sentence in 2+ files: {len(lits)}", ""]
+    for lit, ps in lits[:25]:
+        out.append(f"- `{lit[:90]}` in {', '.join(f'`{p}`' for p in ps[:4])}{' ...' if len(ps) > 4 else ''}")
+    twins = g.twin_function(code)
+    out += ["", f"### twin functions (same body, different files): {len(twins)}", ""]
+    for grp in twins[:25]:
+        out.append("- " + ", ".join(f"`{p}::{n}`" for p, n in grp[:5]))
+    near = g.near_twin_function(code)
+    out += ["", f"### near twins (same identifiers, different control flow): {len(near)}", ""]
+    for j, a, b in near[:25]:
+        out.append(f"- {j}: `{a[0]}::{a[1]}` ~ `{b[0]}::{b[1]}`")
+    readers = g.leaf_reader(code)
+    out += ["", f"### one reader called from 5+ files (each caller decides what the answer means): {len(readers)}", ""]
+    for name, ps in readers[:25]:
+        out.append(f"- `{name}(` from {len(ps)} files")
+    sl = g.script_literal(code, scripts)
+    out += ["", f"### a literal in a script or packaging file and in code: {len(sl)}", ""]
+    for lit, sp, cp in sl[:25]:
+        out.append(f"- `{lit[:80]}` in {', '.join(f'`{p}`' for p in sp[:3])} and {', '.join(f'`{p}`' for p in cp[:3])}")
+    out.append("")
+    return out
+
+
 def discover() -> str:
     m = load()
     counts = {s: 0 for s in SURFACES}
@@ -180,6 +230,7 @@ def discover() -> str:
             if len(hits) > 12:
                 lines.append(f"  - ... and {len(hits) - 12} more")
         lines.append("")
+    lines += generic_section()
     lines += ["## Rules with no second maker found", ""]
     clean = [(n, s, w) for n, s, w, h, a in rows if not h]
     for n, s, w in clean:
