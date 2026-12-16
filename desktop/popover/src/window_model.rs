@@ -745,8 +745,12 @@ pub fn recent(status: &Value, here: &str, only: Option<&str>, max: usize) -> Vec
 }
 
 /// `status --json`: does tunlion run here, and which version.
+///
+/// The same answer the tray gives: `DaemonStatus::up`, the one reading of
+/// `running`, `responding` and `health` (a stalled daemon's process is alive but
+/// it is not running to the person).
 pub fn running(status: &Value) -> bool {
-    status["running"].as_bool() == Some(true)
+    tunlion_desktop_common::parse_status(status).up()
 }
 
 pub fn version(status: &Value) -> String {
@@ -1679,6 +1683,20 @@ pub fn rename_args(old: &str, new: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// The tray and the window ask one question: is the daemon USABLE. A daemon
+    /// whose process is alive but whose loop stalled is not running to the
+    /// person; the tray already said so, the window said "running".
+    #[test]
+    fn a_stalled_daemon_is_not_running_in_the_window_either() {
+        let alive = serde_json::json!({"running": true, "responding": true, "health": "stalled_loop", "pid": 7});
+        assert!(!running(&alive));
+        let serving = serde_json::json!({"running": true, "responding": true, "health": "serving", "pid": 7});
+        assert!(running(&serving));
+        let old_daemon = serde_json::json!({"running": true, "responding": true, "pid": 7});
+        assert!(running(&old_daemon), "no health word: the old rule");
+        assert!(!running(&serde_json::json!({"running": false})));
+    }
+
     use super::*;
 
     /// Another device's words are drawn only once control, bidi and
