@@ -723,6 +723,21 @@ mod status_exit_tests {
     /// A device that joined with a join key is a member: status says by
     /// what, in which mesh, with which key and groups; its own key is named.
     #[test]
+    fn a_name_a_member_holds_is_not_given_to_an_invitation() {
+        let group = crate::device_names::name_in_use_by_a_member("dev-c", false);
+        assert_eq!(
+            group,
+            "dev-c is already in your mesh through a group key; to make it your device, run `tunlion add --for device` here and `tunlion join <code>` on dev-c"
+        );
+        assert!(crate::device_names::name_in_use_by_a_member("dev-c", true).contains("already one of your devices"));
+        // A group-key member has no owner-given name: its link's name counts.
+        let warm = serde_json::json!({"links": [{"name": "0404", "said": "dev-c", "key": hex::encode([4u8; 32])}, {"name": "x"}]});
+        assert_eq!(crate::device_names::warm_link_key_named("dev-c", Some(&warm)), Some([4u8; 32]));
+        assert_eq!(crate::device_names::warm_link_key_named("x", Some(&warm)), None, "a link with no proven key names no device");
+        assert_eq!(crate::device_names::warm_link_key_named("dev-c", None), None);
+    }
+
+    #[test]
     fn a_cut_device_states_its_standing_not_null() {
         use filament_peerloop::access_store::Standing;
         let said = |s| crate::device_names::own_standing_sentence(s);

@@ -188,18 +188,41 @@ else
   bad "K10: a device that joined with an owned key is not one of the owner's devices under its signed name"
 fi
 
-# ------------------------------- K11 enrol of a key member lists it the same
-OUT11=$(owner_at_tty 60 y "$(cat "$WORK/phrase")" enrol "$JOIN_PUB" 2>&1)
+# ------------- K11 a key member becomes the owner's own device by the pair ceremony
+# There is no verb that promotes a member in place and `add <name>` is no way to
+# do it (K16): `add --for device` here, `join <code>` on the member. The
+# member's own consent is part of it: it runs `join` and answers.
+mkfifo "$WORK/k11in" "$WORK/k11jin"
+exec 7<>"$WORK/k11in" 8<>"$WORK/k11jin"
+OWN11=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$DA" NO_COLOR=1 "$BIN" --server "$SERVER" add --for device --via code)
+script -qec "$OWN11" /dev/null <&7 >"$WORK/k11owner.log" 2>&1 &
+FIX_PIDS+=($!)
+waitfor() {  # $1 = file, $2 = regex, $3 = seconds
+  for _ in $(seq 1 $(( $3 * 2 ))); do grep -qE "$2" "$1" 2>/dev/null && return 0; sleep 0.5; done; return 1
+}
+CODE11=""
+if waitfor "$WORK/k11owner.log" "press Enter for a generated pair" 30; then
+  printf '\r' >&7
+  waitfor "$WORK/k11owner.log" "tunlion.net/j#[a-z0-9-]+" 30 \
+    && CODE11=$(grep -oE "tunlion.net/j#[a-z0-9-]+" "$WORK/k11owner.log" | head -1 | sed 's/.*#//')
+fi
+if [ -n "$CODE11" ]; then
+  JOIN11=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$DJ" NO_COLOR=1 "$BIN" --server "$SERVER" join "$CODE11")
+  script -qec "$JOIN11" /dev/null <&8 >"$WORK/k11join.log" 2>&1 &
+  FIX_PIDS+=($!)
+  waitfor "$WORK/k11owner.log" "Add it\\? \\[y/N\\]" 60 && printf 'y\r' >&7
+  waitfor "$WORK/k11join.log" "reachable when this window is closed" 60 && printf 'n\r' >&8
+  waitfor "$WORK/k11owner.log" "is one of your devices" 60
+fi
+exec 7>&- 8>&-
 DEVS11=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
 LIST11=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)
-# It never served, so no link names it: its short key, never its key name.
-SHORT11="key ${JOIN_PUB:0:4} ${JOIN_PUB:4:4}"
-if grep -qF "is enrolled" <<<"$OUT11" && own_row "$DEVS11" "$JOIN_PUB" \
-   && named_row "$DEVS11" "$JOIN_PUB" "$SHORT11" && grep -qF "  $SHORT11 " <<<"$LIST11" && no_key_rows "$LIST11"; then
-  ok "K11: a key member enrolled with tunlion enrol is listed as one of the owner's devices, by its short key"
+if [ -n "$CODE11" ] && own_row "$DEVS11" "$JOIN_PUB" && no_key_rows "$LIST11"; then
+  ok "K11: a key member becomes the owner's own device by the pair ceremony"
 else
-  echo "## enrol: $(printf '%s' "$OUT11" | grep -v -F "$(head -c 12 "$WORK/phrase")" | tail -3)"; echo "## owner devices: $DEVS11"; echo "## owner list: $LIST11"
-  bad "K11: an enrolled key member is not listed as one of the owner's devices"
+  echo "## owner: $(tail -5 "$WORK/k11owner.log")"; echo "## joiner: $(tail -5 "$WORK/k11join.log" 2>/dev/null)"
+  echo "## owner devices: $DEVS11"; echo "## owner list: $LIST11"
+  bad "K11: the key member did not become the owner's own device by the pair ceremony"
 fi
 
 # ------------------------- K15 the owner shows a key member by its own name
@@ -230,6 +253,19 @@ sys.exit(0 if len(rows) == 1 and re.fullmatch("[0-9a-f]{20}", rows[0]["keyName"]
 else
   tail -5 "$WORK/upr.log"; echo "## owner devices --json: $DEVS15"
   bad "K15: the owner does not show the key member by its own name"
+fi
+
+# ---------------- K16 a name a member already goes by is not given to an invitation
+# runner is in the mesh through a group key (K15). `add --for device --name
+# runner` would make a second device of that name: refused, with the way to make
+# the member the owner's own device.
+REFUSE16=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --name runner 2>&1 </dev/null); rc16=$?
+if [ "$rc16" = 2 ] && grep -qF "runner is already in your mesh through a group key" <<<"$REFUSE16" \
+   && grep -qF "tunlion join <code>" <<<"$REFUSE16"; then
+  ok "K16: a name a group-key member already goes by is refused for a new invitation, with the way forward"
+else
+  echo "## refusal rc=$rc16: $REFUSE16"
+  bad "K16: a second device was invited under a member's name"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

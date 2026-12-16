@@ -101,6 +101,12 @@ pub(crate) async fn add_for_cmd(
     // device came back as a second record beside its stale self. Say so now,
     // while forgetting the old record first is still one command.
     if let Some(name) = _invitee_name.as_deref() {
+        let warm = crate::ctl::try_list_warm().await;
+        if let Some(why) = crate::device_names::member_named_refusal(name, warm.as_ref()) {
+            return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, why));
+        }
+    }
+    if let Some(name) = _invitee_name.as_deref() {
         if crate::device_view::device_record_exists(name) {
             let now = crate::identity::now_secs();
             let seen = crate::device_view::devices_info(name)

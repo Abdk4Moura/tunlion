@@ -172,6 +172,49 @@ pub(crate) fn standing_refusal(name: &str, standing: filament_peerloop::access_s
     }
 }
 
+/// Why an invitation cannot be made under `name`: a device of this mesh
+/// already goes by it, so the new device would share its name. Says how the
+/// device is in (a group key, or the owner's own) and the way forward. Pure.
+pub(crate) fn name_in_use_by_a_member(name: &str, by_owner_key: bool) -> String {
+    if by_owner_key {
+        format!("{name} is already one of your devices; give the new device another name")
+    } else {
+        format!(
+            "{name} is already in your mesh through a group key; to make it your device, run `tunlion add --for device` here and `tunlion join <code>` on {name}"
+        )
+    }
+}
+
+/// The key of the device a warm link calls `name`, when the link proved one.
+/// A device that joined with a group key has no owner-given name: the name it
+/// goes by is the one it announced on its link. Pure.
+pub(crate) fn warm_link_key_named(name: &str, warm: Option<&serde_json::Value>) -> Option<[u8; 32]> {
+    warm?["links"].as_array()?.iter().find_map(|l| {
+        // A link's `name` is its key name; `said` is the name the device
+        // announced, which is what the owner's list shows for it.
+        (l["name"].as_str() == Some(name) || l["said"].as_str() == Some(name))
+            .then(|| l["key"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()))
+            .flatten()
+    })
+}
+
+/// [`name_in_use_by_a_member`] for `name` typed on the command line: Some when
+/// it names a device in good standing here, whether the owner named it or only
+/// its link does (`warm` is the daemon's `list-warm`). A removed or frozen
+/// device keeps its name but is not a member, so a replacement may be named
+/// so (the owner's rename rule makes the names distinct).
+pub(crate) fn member_named_refusal(name: &str, warm: Option<&serde_json::Value>) -> Option<String> {
+    use filament_peerloop::access_store::Standing;
+    let given = given_names_here();
+    let key = key_named(&known_devices(), &given, name).or_else(|| warm_link_key_named(name, warm))?;
+    // A member in good standing: the owner's own device, or one that joined
+    // with a group key (its standing reads Outside: no owner enrolment).
+    let member = standing_here(&key) != Standing::Removed
+        && standing_here(&key) != Standing::Frozen
+        && member_keys_here().contains(&key);
+    member.then(|| name_in_use_by_a_member(name, given.contains_key(&key)))
+}
+
 /// What THIS device says of its own standing when the owner cut it: the same
 /// sentence every verb says of any removed or frozen device, with "this
 /// device" as the subject. `status`, `devices` and the refusals all read it.
