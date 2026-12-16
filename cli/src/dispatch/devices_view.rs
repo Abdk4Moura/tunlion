@@ -400,6 +400,7 @@ pub(crate) fn labels_for(
             record: None,
             link_said: by_link.get(d).cloned().flatten(),
             membership: filament_peerloop::device_name::Membership::KeyJoined,
+            removed: false,
         })
         .collect();
     filament_peerloop::device_name::display_names(&facts, taken)

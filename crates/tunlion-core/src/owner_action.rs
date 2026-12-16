@@ -269,7 +269,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
         OwnerActionKind::Rename => {
             let want = req.new_name.clone().unwrap_or_default();
             let taken: std::collections::BTreeMap<[u8; 32], String> =
-                filament_peerloop::access_store::owner_given_names(ps.store(), Some(&me), ps.local_state(), now)
+                filament_peerloop::access_store::owner_taken_names(ps.store(), Some(&me), ps.local_state(), now)
                     .into_iter()
                     .collect();
             let object = filament_peerloop::owner_plan::rename_object(&taken, device, &want, now)

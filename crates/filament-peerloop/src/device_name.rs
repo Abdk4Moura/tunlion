@@ -140,6 +140,9 @@ pub struct NameFacts {
     /// The name its live link says of itself.
     pub link_said: Option<String>,
     pub membership: Membership,
+    /// The owner removed it: its name is released, so no listing shows it under
+    /// a name a live device carries.
+    pub removed: bool,
 }
 
 /// The first step of the one rule, for a device that has a record: the
@@ -157,7 +160,19 @@ pub fn signed_over_record<'a>(record: &'a str, signed: Option<&'a str>) -> &'a s
 pub fn display_names(devices: &[NameFacts], taken: &[String]) -> HashMap<DeviceKey, String> {
     let mut out: HashMap<DeviceKey, String> = HashMap::new();
     let mut said: Vec<(DeviceKey, Option<String>)> = Vec::new();
+    let live_names: Vec<String> = devices
+        .iter()
+        .filter(|d| !d.removed)
+        .filter_map(|d| d.record.as_deref().map(|r| signed_over_record(r, d.signed.as_deref())).or(d.signed.as_deref()))
+        .map(match_key)
+        .collect();
     for d in devices {
+        let shown = d.record.as_deref().map(|r| signed_over_record(r, d.signed.as_deref())).or(d.signed.as_deref());
+        // A removed key never reads as a live device: its name was released.
+        if d.removed && shown.is_some_and(|n| live_names.contains(&match_key(n))) {
+            out.insert(d.key, crate::device_ref::short_key(&d.key));
+            continue;
+        }
         if let Some(n) = d.record.as_deref().map(|r| signed_over_record(r, d.signed.as_deref())).or(d.signed.as_deref()) {
             out.insert(d.key, n.to_string());
         } else {
@@ -221,6 +236,7 @@ mod tests {
             record: record.map(Into::into),
             link_said: said.map(Into::into),
             membership: m,
+            removed: false,
         }
     }
 
@@ -250,5 +266,18 @@ mod tests {
         assert_eq!(got[&[3; 32]], "runner (key 0303 0303)");
         let one = display_names(&d[..1], &["Runner".to_string()]);
         assert_eq!(one[&[3; 32]], "runner (key 0303 0303)", "clashes with an owned name");
+    }
+
+    #[test]
+    fn a_removed_key_is_never_listed_under_a_live_devices_name() {
+        use Membership::*;
+        let mut old = facts(1, Some("pixel"), None, None, Owned);
+        old.removed = true;
+        let live = facts(2, Some("pixel"), None, None, Owned);
+        let got = display_names(&[old.clone(), live], &[]);
+        assert_eq!(got[&[2; 32]], "pixel");
+        assert_eq!(got[&[1; 32]], "key 0101 0101", "the removed key reads as a key");
+        // Alone, a removed device keeps its name.
+        assert_eq!(display_names(&[old], &[])[&[1; 32]], "pixel");
     }
 }
