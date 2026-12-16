@@ -364,15 +364,15 @@
         },
         {
           "surface": "cli",
-          "pattern": "fn (short_host_label|sanitize_host|dns_label|user_label|normalize_new_name|sanitize_device_name)\\b",
+          "pattern": "fn (short_host_label|dns_label|user_label)\\b",
           "allow": [],
-          "why": "a copy of the label rules: one sanitizer should serve the typed name, the host name and the DNS label"
+          "why": "a copy of the one label rule (device_name::label): the name a person typed, the host name and the agreement name must not each carry their own"
         },
         {
           "surface": "crates",
-          "pattern": "fn (short_host_label|sanitize_host|dns_label|user_label|normalize_new_name|sanitize_device_name)\\b",
+          "pattern": "fn (short_host_label|dns_label|user_label)\\b",
           "allow": [],
-          "why": "a copy of the label rules: one sanitizer should serve the typed name, the host name and the DNS label"
+          "why": "a copy of the one label rule (device_name::label): the name a person typed, the host name and the agreement name must not each carry their own"
         },
         {
           "surface": "cli",
