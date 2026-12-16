@@ -30,6 +30,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn accept_seq(&self, _pubkey: &[u8; 32], _seq: u64) -> bool {
         false
     }
+    async fn seq_is_fresh(&self, _pubkey: &[u8; 32], _seq: u64) -> bool {
+        false
+    }
     async fn add_peer(
         &self,
         _pid: &str,

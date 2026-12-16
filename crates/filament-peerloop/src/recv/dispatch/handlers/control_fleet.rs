@@ -1075,10 +1075,23 @@ impl RecvLoop<'_> {
                                     ));
                                     return Ok(Step::NextPass);
                                 }
-                                // The sequence check is where the route is
-                                // installed (store_done.rs), after the
-                                // admission: a refused announce must not use up
-                                // the number its admitted copy arrives with.
+                                // Seq check AFTER verify, never before, so an
+                                // unauthenticated message cannot poison the
+                                // last-seen map. verify() proves address-is-key,
+                                // channel binding and possession; none of those
+                                // stop a GENUINE announce captured on this
+                                // channel from being replayed onto it later,
+                                // which is an address rollback (see accept_seq).
+                                // Looked at here, RECORDED when the route installs
+                                // (store_done): a check that is refused or
+                                // superseded must not spend the sequence.
+                                if !l3.seq_is_fresh(&ann.pubkey, ann.seq).await {
+                                    log.debug(&format!(
+                                        "  l3-announce from {pid} ignored: stale sequence {}",
+                                        ann.seq
+                                    ));
+                                    return Ok(Step::NextPass);
+                                }
                                 // The name the link PROVED, if any. A presence
                                 // name chose itself: it never selects a device
                                 // record, a pinned certificate or a provisional
