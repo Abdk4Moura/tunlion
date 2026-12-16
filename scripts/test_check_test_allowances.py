@@ -80,4 +80,26 @@ check("try-finally wording without a loop is allowed",
       diff_of("cli/tests/cli_integration/x_tests.rs", ["    assert!(result.is_ok());"]),
       False)
 
+def existing(text, path="cli/tests/x.rs"):
+    return chk.errors_for_existing(chk.existing_findings(path, text), state_of)
+
+
+def check_existing(name, text, expect_errors, expect_count=None):
+    found = chk.existing_findings("cli/tests/x.rs", text)
+    errors = chk.errors_for_existing(found, state_of)
+    assert bool(errors) == expect_errors, f"{name}: errors={errors}"
+    if expect_count is not None:
+        assert len(found) == expect_count, f"{name}: found={found}"
+    print(f"ok: {name}")
+
+
+check_existing("an old unmarked sleep in a touched file is found",
+               "fn t() {\n    std::thread::sleep(Duration::from_secs(8));\n}\n", True, 1)
+check_existing("a marked old sleep passes",
+               "// allowance: #4242 no ready line yet\nstd::thread::sleep(Duration::from_secs(8));\n", False, 1)
+check_existing("a sleep in a comment is not a finding",
+               "// we used to sleep(8) here\nlet x = 1;\n", False, 0)
+check_existing("a marker on a closed issue fails",
+               "// allowance: #999 old\nstd::thread::sleep(Duration::from_secs(1));\n", True, 1)
+
 print("test_check_test_allowances: all fixtures pass")

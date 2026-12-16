@@ -76,6 +76,7 @@ fn drain_pipe<R: Read + Send + 'static>(
     events: Arc<Mutex<Vec<CapturedChunk>>>,
     stream: ChildStream,
     arrived: Arc<std::sync::Condvar>,
+    gate: Arc<Mutex<Vec<u8>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut reader = pipe;
@@ -86,6 +87,10 @@ fn drain_pipe<R: Read + Send + 'static>(
                 Ok(n) => {
                     let bytes = chunk[..n].to_vec();
                     buffer.lock().unwrap().extend_from_slice(&bytes);
+                    // Take the waiters' lock (the stdout buffer) before the
+                    // notify, so a waiter between its check and its wait
+                    // cannot miss it.
+                    drop(gate.lock().unwrap());
                     arrived.notify_all();
                     events.lock().unwrap().push(CapturedChunk {
                         at: Instant::now(),
@@ -109,8 +114,8 @@ fn spawn_captured(mut command: Command) -> Result<LiveChild, String> {
     let events = Arc::new(Mutex::new(Vec::new()));
     let arrived = Arc::new(std::sync::Condvar::new());
     let readers = vec![
-        drain_pipe(child.stdout.take().ok_or("child stdout was not piped")?, stdout.clone(), events.clone(), ChildStream::Stdout, arrived.clone()),
-        drain_pipe(child.stderr.take().ok_or("child stderr was not piped")?, stderr.clone(), events.clone(), ChildStream::Stderr, arrived.clone()),
+        drain_pipe(child.stdout.take().ok_or("child stdout was not piped")?, stdout.clone(), events.clone(), ChildStream::Stdout, arrived.clone(), stdout.clone()),
+        drain_pipe(child.stderr.take().ok_or("child stderr was not piped")?, stderr.clone(), events.clone(), ChildStream::Stderr, arrived.clone(), stdout.clone()),
     ];
     Ok(LiveChild { child, stdout, stderr, events, arrived, readers })
 }
@@ -165,6 +170,24 @@ impl LiveChild {
         let mut guard = self.stdout.lock().unwrap();
         loop {
             if let Some(found) = find(&String::from_utf8_lossy(&guard)) {
+                return Some(found);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            guard = self.arrived.wait_timeout(guard, left).unwrap().0;
+        }
+    }
+
+    /// [`wait_stdout`](Self::wait_stdout) over both streams: `find` gets
+    /// `(stdout, stderr)` so far.
+    fn wait_output<T>(&self, timeout: Duration, find: impl Fn(&str, &str) -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.stdout.lock().unwrap();
+        loop {
+            let err = String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned();
+            if let Some(found) = find(&String::from_utf8_lossy(&guard), &err) {
                 return Some(found);
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -455,7 +478,6 @@ impl Harness {
         self.daemon_b = Some(child_b);
         self.daemon_a_log = log_a;
         self.daemon_b_log = log_b;
-        std::thread::sleep(Duration::from_secs(8));
     }
 
 }
@@ -514,6 +536,7 @@ fn spawn_daemon_inner(
                     if let Ok(mut log) = log_clone.lock() {
                         log.push(l);
                     }
+                    log_arrived();
                 }
             }
         });
@@ -528,21 +551,41 @@ fn spawn_daemon_inner(
     (child, stderr_log)
 }
 
-/// Poll stderr log for a line containing `needle`, up to `timeout`.
-/// Returns true if found, false on timeout.
+/// Wakes every `wait_for_line` when any daemon log gains a line.
+static LOG_ARRIVED: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+
+fn log_arrived() {
+    // Take the waiters' lock first: a waiter between its check and its wait
+    // cannot miss the wakeup.
+    drop(LOG_ARRIVED.0.lock().unwrap());
+    LOG_ARRIVED.1.notify_all();
+}
+
+/// Block until a daemon-log line contains `needle`, up to `timeout`, woken by
+/// each new log line. Returns true if found, false on timeout.
 fn wait_for_line(log: &Arc<Mutex<Vec<String>>>, needle: &str, timeout: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
+    let mut gate = LOG_ARRIVED.0.lock().unwrap();
     loop {
-        if let Ok(lines) = log.lock() {
-            if lines.iter().any(|l| l.contains(needle)) {
-                return true;
-            }
+        if log.lock().map(|lines| lines.iter().any(|l| l.contains(needle))).unwrap_or(false) {
+            return true;
         }
-        if std::time::Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        gate = LOG_ARRIVED.1.wait_timeout(gate, left).unwrap().0;
     }
+}
+
+/// Block until A's daemon holds the link to 'test-b' (its warm-hold line), up
+/// to `timeout`. The link is the event the old fixed waits stood for.
+fn wait_linked(log_a: &Arc<Mutex<Vec<String>>>, timeout: Duration) {
+    assert!(
+        wait_for_line(log_a, "warm-hold: established connection to 'test-b'", timeout)
+            || wait_for_line(log_a, "warm-hold: skip 'test-b'", Duration::from_secs(0)),
+        "A's daemon held no link to 'test-b' within {timeout:?}"
+    );
 }
 
 fn reqwest_blocking_head(url: &str) -> bool {
@@ -1005,24 +1048,17 @@ fn live_pair(
     let create_proc = spawn_captured(create).expect("pair create spawn");
 
     let word_lower = word.to_lowercase();
-    let started = Instant::now();
-    let code = loop {
-        let (stdout, stderr) = create_proc.snapshot();
-        let text = format!("{stdout}\n{stderr}");
-        let lower = text.to_lowercase();
-        if let Some(start) = lower.find(&word_lower) {
-            if let Some(tok) = text[start..].split_whitespace().find(|w| {
-                w.to_lowercase().contains(&word_lower) && w.split('-').count() >= 4
-            }) {
-                break tok.to_string();
-            }
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "pair create did not mint a code within 60s"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let code = create_proc
+        .wait_output(Duration::from_secs(60), |stdout, stderr| {
+            let text = format!("{stdout}\n{stderr}");
+            let lower = text.to_lowercase();
+            let start = lower.find(&word_lower)?;
+            text[start..]
+                .split_whitespace()
+                .find(|w| w.to_lowercase().contains(&word_lower) && w.split('-').count() >= 4)
+                .map(str::to_string)
+        })
+        .expect("pair create did not mint a code within 60s");
 
     // The create process BLOCKS until the other side claims the code, so the
     // claim MUST be spawned before we wait for the create to exit: waiting on
@@ -1384,19 +1420,15 @@ fn direct_blocked_falls_back_to_webrtc_promptly() {
         .arg("--word").arg(CODE_WORD)
         .arg("--server").arg(&server);
     let send_proc = spawn_captured(send).expect("send");
-    let code_started = Instant::now();
-    let full_code = loop {
-        let (stdout, stderr) = send_proc.snapshot();
-        let text = format!("{stdout}\n{stderr}");
-        let lower = text.to_lowercase();
-        if let Some(start) = lower.find(&CODE_WORD.to_lowercase()) {
+    let full_code = send_proc
+        .wait_output(Duration::from_secs(30), |stdout, stderr| {
+            let text = format!("{stdout}\n{stderr}");
+            let start = text.to_lowercase().find(&CODE_WORD.to_lowercase())?;
             let rest = &text[start..];
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            break rest[..end].to_lowercase();
-        }
-        assert!(code_started.elapsed() < Duration::from_secs(30), "send did not mint a code within 30s");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+            Some(rest[..end].to_lowercase())
+        })
+        .expect("send did not mint a code within 30s");
 
     let recv_dir = h.b_dir.join("received_fallback");
     std::fs::create_dir_all(&recv_dir).expect("create recv dir");
@@ -1620,14 +1652,13 @@ fn pty_one_shot_exec_smoke() {
         }
         h.daemon_a = None;
         h.daemon_b = None;
-        std::thread::sleep(Duration::from_secs(3));
         let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
         let (child_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
         h.daemon_a = Some(child_a);
         h.daemon_b = Some(child_b);
         h.daemon_a_log = log_a;
         h.daemon_b_log = log_b;
-        std::thread::sleep(Duration::from_secs(12));
+        wait_linked(&h.daemon_a_log, Duration::from_secs(90));
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1815,19 +1846,18 @@ fn shell_daemon_live_pairing_no_restart() {
         }
         h.daemon_a = None;
         h.daemon_b = None;
-        std::thread::sleep(Duration::from_secs(3));
         let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
         let (child_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
         h.daemon_a = Some(child_a);
         h.daemon_b = Some(child_b);
         h.daemon_a_log = log_a;
         h.daemon_b_log = log_b;
-        std::thread::sleep(Duration::from_secs(12));
+        wait_linked(&h.daemon_a_log, Duration::from_secs(90));
     }
     #[cfg(not(target_os = "macos"))]
     {
         eprintln!("waiting for live-pairing scan to discover the new device...");
-        std::thread::sleep(Duration::from_secs(15));
+        wait_linked(&h.daemon_a_log, Duration::from_secs(90));
     }
 
     let nonce = format!("LIVE-PTY-OK-{}", std::process::id());
@@ -1949,7 +1979,6 @@ fn warm_all_makes_first_contact_warm() {
     if let Some(ref mut c) = h.daemon_b { let _ = c.kill(); let _ = c.wait(); }
     h.daemon_a = None;
     h.daemon_b = None;
-    std::thread::sleep(Duration::from_secs(3));
 
     let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
     let (child_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
@@ -2050,7 +2079,6 @@ fn warm_all_makes_first_contact_warm() {
     eprintln!("warm_all: testing negative control (auto-warm off)");
     if let Some(ref mut c) = h.daemon_a { let _ = c.kill(); let _ = c.wait(); }
     h.daemon_a = None;
-    std::thread::sleep(Duration::from_secs(3));
 
     // Spawn auto-warm-OFF daemon via custom Command (spawn_daemon_inner doesn't
     // support TUNLION_AUTO_WARM override).
@@ -2103,12 +2131,11 @@ fn warm_all_makes_first_contact_warm() {
     // else userspace), and the overlay routes over live links, so it keeps
     // peers warm whatever `auto-warm` says. The product says so once, in the
     // daemon's log, rather than silently ignoring the setting.
-    std::thread::sleep(Duration::from_secs(35));
     assert!(
         wait_for_line(
             &log_a_off,
             "auto-warm is off, but the overlay is on",
-            Duration::from_secs(0),
+            Duration::from_secs(60),
         ),
         "auto-warm off on a mesh member: the daemon says the overlay keeps links warm"
     );
@@ -2223,7 +2250,6 @@ fn warm_one_shot_pty_reuse() {
     }
     h.daemon_a = None;
     h.daemon_b = None;
-    std::thread::sleep(Duration::from_secs(3));
     let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
     let (child_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
     h.daemon_a = Some(child_a);
@@ -2322,16 +2348,11 @@ mod captured_child_tests {
     #[test]
     fn captured_child_exposes_output_before_exit() {
         let child = spawn_captured(command_that_prints_then_waits()).expect("spawn");
-        let started = std::time::Instant::now();
-        let mut observed = false;
-        while started.elapsed() < Duration::from_secs(2) {
-            let (stdout, stderr) = child.snapshot();
-            if stdout.contains("live") || stderr.contains("live") {
-                observed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let observed = child
+            .wait_output(Duration::from_secs(2), |stdout, stderr| {
+                (stdout.contains("live") || stderr.contains("live")).then_some(())
+            })
+            .is_some();
         assert!(observed, "child output was not readable before child exit");
         let result = child.wait_until(Duration::from_secs(5));
         assert!(matches!(result.outcome, ChildOutcome::ExitedSuccess(_)));
@@ -2393,18 +2414,15 @@ fn freeze_stall_detector_classification() {
         .arg("--server").arg(&server);
     let send = spawn_captured(send).expect("spawn measured sender");
 
-    let started = std::time::Instant::now();
-    let code = loop {
-        let (stdout, stderr) = send.snapshot();
-        let text = format!("{stdout}\n{stderr}");
-        if let Some(start) = text.to_lowercase().find(&CODE_WORD.to_lowercase()) {
+    let code = send
+        .wait_output(Duration::from_secs(30), |stdout, stderr| {
+            let text = format!("{stdout}\n{stderr}");
+            let start = text.to_lowercase().find(&CODE_WORD.to_lowercase())?;
             let rest = &text[start..];
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            break rest[..end].to_string();
-        }
-        assert!(started.elapsed() < Duration::from_secs(30), "sender did not mint a code");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+            Some(rest[..end].to_string())
+        })
+        .expect("sender did not mint a code");
 
     let recv_dir = h.b_dir.join("stall_received");
     std::fs::create_dir_all(&recv_dir).expect("create receive directory");
@@ -2577,7 +2595,6 @@ fn warm_one_shot_pty_instant_eof() {
     }
     h.daemon_a = None;
     h.daemon_b = None;
-    std::thread::sleep(Duration::from_secs(3));
     let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
     let (child_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
     h.daemon_a = Some(child_a);

@@ -12,6 +12,11 @@ Modes:
                 exempt only when an `allowance: #NNNN` marker sits on the
                 line or within the three lines above it, and that issue is
                 open. A marker whose issue is closed fails.
+                A TOUCHED test file must also hold no unmarked sleep-as-readiness
+                at all (an old one too): touching the file is the moment to
+                convert it to the event it stands for.
+  --existing    list every unmarked sleep-as-readiness in the tree's test
+                surface, per file, with the total (does not fail).
   --markers     scan the tree's test surface for every allowance marker and
                 fail if any names a closed issue.
 
@@ -206,6 +211,55 @@ def evaluate(findings: list[dict], state_of) -> list[str]:
     return errors
 
 
+def existing_findings(path: str, text: str) -> list[dict]:
+    """Every sleep-as-readiness line in `text`, marked or not (comments skipped)."""
+    lines = text.splitlines()
+    out = []
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("//", "#")) and not line.lstrip().startswith("#["):
+            continue
+        if SLEEP_CALL.search(line) or SHELL_SLEEP.search(line):
+            out.append({"file": path, "line": i + 1, "kind": "sleep-as-readiness",
+                        "text": line.strip(), "issue": marker_near(lines, i)})
+    return out
+
+
+def errors_for_existing(findings: list[dict], state_of) -> list[str]:
+    return evaluate(findings, state_of)
+
+
+def tracked_test_files() -> list[str]:
+    files = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True).stdout.splitlines()
+    return [p for p in files if is_test_path(p) and p != "scripts/check_test_allowances.py"
+            and not p.startswith("scripts/test_")]
+
+
+def scan_existing() -> list[dict]:
+    out = []
+    for path in tracked_test_files():
+        try:
+            text = (ROOT / path).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        out += [f for f in existing_findings(path, text) if f["issue"] is None]
+    return out
+
+
+def touched_file_findings(base: str) -> list[dict]:
+    names = subprocess.run(["git", "diff", "--name-only", f"{base}...HEAD"], cwd=ROOT,
+                           capture_output=True, text=True, check=True).stdout.splitlines()
+    out = []
+    for path in names:
+        if not is_test_path(path) or path == "scripts/check_test_allowances.py" or path.startswith("scripts/test_"):
+            continue
+        try:
+            text = (ROOT / path).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue  # deleted in the diff
+        out += existing_findings(path, text)
+    return out
+
+
 def scan_markers(state_of) -> list[str]:
     errors = []
     files = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True).stdout.splitlines()
@@ -227,13 +281,25 @@ def scan_markers(state_of) -> list[str]:
 def main(argv: list[str]) -> int:
     if "--markers" in argv:
         errors = scan_markers(github_issue_state)
+    elif "--existing" in argv:
+        found = scan_existing()
+        by_file: dict[str, list[dict]] = {}
+        for f in found:
+            by_file.setdefault(f["file"], []).append(f)
+        for path in sorted(by_file):
+            print(f"{len(by_file[path]):4d}  {path}")
+        print(f"total unmarked sleep-as-readiness: {len(found)} in {len(by_file)} files")
+        return 0
     elif "--diff" in argv:
         base = argv[argv.index("--diff") + 1]
         diff = subprocess.run(
             ["git", "diff", "--unified=3", f"{base}...HEAD"], cwd=ROOT,
             capture_output=True, text=True, check=True,
         ).stdout
-        errors = evaluate(scan_diff(diff), github_issue_state)
+        found = scan_diff(diff)
+        seen = {(f["file"], f["line"]) for f in found}
+        found += [f for f in touched_file_findings(base) if (f["file"], f["line"]) not in seen]
+        errors = evaluate(found, github_issue_state)
     else:
         print(__doc__)
         return 2
