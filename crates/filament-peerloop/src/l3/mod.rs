@@ -842,6 +842,11 @@ impl L3 {
     ///
     /// Strictly increasing, not contiguous: the persisted counter may skip
     /// numbers after a crash and that is fine.
+    ///
+    /// This RECORDS the sequence: call it where the announce takes effect. A
+    /// check that may still refuse (not a member yet, superseded, mismatch)
+    /// uses [`L3::seq_is_fresh`] first and records here only once it installs,
+    /// or the next genuine announce reads as a replay and the route never comes.
     pub async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool {
         let mut seen = self.seen_seq.lock().await;
         if !filament_overlay::seq_is_fresh(seen.get(pubkey).copied(), seq) {
@@ -849,6 +854,11 @@ impl L3 {
         }
         seen.insert(*pubkey, seq);
         true
+    }
+
+    /// Whether `seq` would be accepted, without recording it.
+    pub async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool {
+        filament_overlay::seq_is_fresh(self.seen_seq.lock().await.get(pubkey).copied(), seq)
     }
 
     /// Attach a VERIFIED peer to the overlay: route its overlay addresses (already
@@ -1336,6 +1346,9 @@ impl MeshTunnel for L3 {
     }
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool {
         L3::accept_seq(self, pubkey, seq).await
+    }
+    async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool {
+        L3::seq_is_fresh(self, pubkey, seq).await
     }
     async fn add_peer(
         &self,
@@ -2311,6 +2324,22 @@ mod tests {
 
     /// A published `ready` is not immortal: when the endpoint pump dies, the
     /// daemon's liveness check must be able to downgrade it.
+    /// An announce that is checked but refused (the sender is not a member YET)
+    /// does not use up its sequence: the same announce, accepted once the
+    /// device is a member, must still install. Recording happens where the
+    /// route takes effect, never at the first look.
+    #[tokio::test]
+    async fn a_refused_announce_does_not_spend_its_sequence() {
+        let l3 = test_l3();
+        let key = [7u8; 32];
+        assert!(l3.seq_is_fresh(&key, 5).await);
+        assert!(l3.seq_is_fresh(&key, 5).await, "looking is not recording");
+        // The check refused: nothing was recorded, the same sequence is fresh.
+        assert!(l3.accept_seq(&key, 5).await, "the same announce installs once the device is a member");
+        assert!(!l3.seq_is_fresh(&key, 5).await, "installed: a replay of it is stale");
+        assert!(!l3.accept_seq(&key, 4).await, "an older one stays refused");
+    }
+
     #[tokio::test]
     async fn a_dead_endpoint_is_not_live() {
         let l3 = test_l3();

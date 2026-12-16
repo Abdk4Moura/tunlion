@@ -1076,7 +1076,10 @@ impl RecvLoop<'_> {
                                 // stop a GENUINE announce captured on this
                                 // channel from being replayed onto it later,
                                 // which is an address rollback (see accept_seq).
-                                if !l3.accept_seq(&ann.pubkey, ann.seq).await {
+                                // Looked at here, RECORDED when the route installs
+                                // (store_done): a check that is refused or
+                                // superseded must not spend the sequence.
+                                if !l3.seq_is_fresh(&ann.pubkey, ann.seq).await {
                                     log.debug(&format!(
                                         "  l3-announce from {pid} ignored: stale sequence {}",
                                         ann.seq
