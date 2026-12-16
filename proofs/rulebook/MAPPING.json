@@ -28,6 +28,42 @@
             "cli/src/device_view.rs"
           ],
           "why": "a local revocation store read (review each site: is it a membership decision?)"
+        },
+        {
+          "surface": "crates",
+          "pattern": "fn (member_keys|mesh_members|classify_peer_scope|key_members|key_member_in|peer_is_member_in|peer_is_member|mesh_vouches_now|owner_enrolled_devices|is_owner_enrolled|mesh_standing)\\b",
+          "allow": [],
+          "why": "a separate expression of 'counts as a member': each is a function over the engine, none is standing_of (KeepForMesh reads mesh_vouches_now, the announce reads peer_is_member_in)"
+        },
+        {
+          "surface": "crates",
+          "pattern": "cert\\.user_pub\\s*(==|!=)|\\.user_pub\\s*(==|!=)\\s*(owner|fleet_owner)",
+          "allow": [],
+          "why": "membership or 'one of your devices' decided from a certificate's issuer, not from the engine's standing"
+        },
+        {
+          "surface": "cli",
+          "pattern": "fn (tier_for|list_tier|tier_word|member_keys_here|enrolled_members_here|key_member_row)\\b|\"tier\"\\s*:\\s*\"KEY\"",
+          "allow": [],
+          "why": "a tier (FLEET/KEY/other) of a device decided by the CLI beside the engine's standing"
+        },
+        {
+          "surface": "crates",
+          "pattern": "enum DeviceRelationship|DeviceRelationship::Fleet",
+          "allow": [],
+          "why": "core's own relationship of a device (Fleet), decided from the certificate and the record"
+        },
+        {
+          "surface": "crates",
+          "pattern": "fn (record_is_revoked|device_cert_revoked)\\b|record_is_revoked\\(",
+          "allow": [],
+          "why": "a revoked/removed verdict read from a pairing record instead of standing_of"
+        },
+        {
+          "surface": "cli",
+          "pattern": "fn request_bar_in\\b|fn device_access_json\\b",
+          "allow": [],
+          "why": "a verdict on a device (barred, revoked, active) with its own order of reasons beside standing_here"
         }
       ]
     },
@@ -238,7 +274,29 @@
         "cli/src/owner_ceremony.rs::sign_blocking"
       ],
       "guard": "cli/src/owner_ceremony.rs::no_command_signs_an_owner_object_outside_the_ceremony",
-      "second_sources": []
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\\bchip_sign\\(",
+          "allow": [
+            "crates/tunlion-core/src/owner_key.rs",
+            "crates/tunlion-core/src/owner_action.rs"
+          ],
+          "why": "an owner object signed with the chip outside owner_action::sign_owner_action"
+        },
+        {
+          "surface": "crates",
+          "pattern": "fn (cut_off_device|forget_device)\\b",
+          "allow": [],
+          "why": "a record-based way to cut or forget a device beside the owner's signed remove/freeze"
+        },
+        {
+          "surface": "android",
+          "pattern": "ownerActions\\s*=|OwnerAction\\.(Freeze|Remove|Rename)",
+          "allow": [],
+          "why": "which owner actions a device is offered, decided in the app"
+        }
+      ]
     },
     "owner_authority": {
       "says": "Owner authority has one owner: nothing else reads the owner signing key files or re-derives 'is the owner key here'.",
@@ -248,7 +306,26 @@
         "crates/filament-peerloop/src/owner_authority.rs"
       ],
       "guard": "crates/filament-peerloop/tests/owner_authority_guard.rs",
-      "second_sources": []
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "\\.take\\(8\\)|\\[\\.\\.4\\]\\)|fn owner_fingerprint",
+          "allow": [],
+          "why": "an owner/identity fingerprint formatted here instead of one function"
+        },
+        {
+          "surface": "crates",
+          "pattern": "fn owner_pub_for_resources|fn owner_pub\\(|fn same_owner_key|fn self_membership",
+          "allow": [],
+          "why": "a function that answers 'who is my owner' with its own fallback chain beside owner_authority::owner_pub"
+        },
+        {
+          "surface": "cli",
+          "pattern": "fn owner_pub_for_resources|fn owner_pub\\(|fn same_owner_key|fn self_membership",
+          "allow": [],
+          "why": "a function that answers 'who is my owner' with its own fallback chain beside owner_authority::owner_pub"
+        }
+      ]
     },
     "link_verdict": {
       "says": "Link consumers use the generation's verdict; only Up is live. Silent partition of a member: every viewer reads it not Up within 6 s + one beat (dst_sim, green on the real link code; the netns gate confirms).",
@@ -268,7 +345,52 @@
         "crates/filament-peerloop/src/device_ref.rs"
       ],
       "guard": "crates/filament-peerloop/tests/device_ref_guard.rs",
-      "second_sources": []
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "unwrap_or_else\\(\\|\\| \"device\"",
+          "allow": [],
+          "why": "core's own fallback name \"device\": a device name made without the display-name chain (env, config, host label, key suffix)"
+        },
+        {
+          "surface": "crates",
+          "pattern": "unwrap_or_else\\((crate::)?l3::hostname\\)",
+          "allow": [],
+          "why": "a name taken from the OS hostname only (ignores `set name` and TUNLION_NAME): the join and addr paths"
+        },
+        {
+          "surface": "cli",
+          "pattern": "unwrap_or_else\\((crate::)?l3::hostname\\)",
+          "allow": [],
+          "why": "a name taken from the OS hostname only (ignores `set name` and TUNLION_NAME): the join and addr paths"
+        },
+        {
+          "surface": "cli",
+          "pattern": "fn (short_host_label|sanitize_host|dns_label|user_label|normalize_new_name|sanitize_device_name)\\b",
+          "allow": [],
+          "why": "a copy of the label rules: one sanitizer should serve the typed name, the host name and the DNS label"
+        },
+        {
+          "surface": "crates",
+          "pattern": "fn (short_host_label|sanitize_host|dns_label|user_label|normalize_new_name|sanitize_device_name)\\b",
+          "allow": [],
+          "why": "a copy of the label rules: one sanitizer should serve the typed name, the host name and the DNS label"
+        },
+        {
+          "surface": "cli",
+          "pattern": "fn resolve_device_(in|as)\\b",
+          "allow": [],
+          "why": "a second name resolver (grants, freeze, remove) beside device_names::resolve: `HomeBox` resolves in exec and not in freeze"
+        },
+        {
+          "surface": "crates",
+          "pattern": "\\.identity_device_pub\\b",
+          "allow": [
+            "crates/filament-peerloop/src/access_gate.rs"
+          ],
+          "why": "a read of the raw link identity key instead of access_gate::peer_device_key (which falls back to the announced overlay key): review each site, sweep or decision?"
+        }
+      ]
     },
     "state_store": {
       "says": "Each state file has one store module owning its format and locking.",
