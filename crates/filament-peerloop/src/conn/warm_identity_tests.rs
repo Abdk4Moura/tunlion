@@ -8861,6 +8861,8 @@ struct FlapQuic {
     /// Defaults preserve the instant-ack behavior every other test uses.
     ack_stamp: std::sync::Mutex<Option<u64>>,
     acks_on: AtomicBool,
+    /// How many times the owning loop said it made a pass.
+    noted: AtomicUsize,
 }
 impl FlapQuic {
     fn with(attempt: net::AttemptId, lived_ms: u64, lost: bool) -> Arc<Self> {
@@ -8873,6 +8875,7 @@ impl FlapQuic {
             beat_nonce: std::sync::Mutex::new(None),
             ack_stamp: std::sync::Mutex::new(None),
             acks_on: AtomicBool::new(true),
+            noted: AtomicUsize::new(0),
         })
     }
     /// The network lost this path `ms` after setup (QUIC idle timeout).
@@ -8915,6 +8918,9 @@ impl Transport for FlapQuic {
     }
     fn heartbeat_ready(&self) -> bool {
         true
+    }
+    fn note_loop_progress(&self) {
+        self.noted.fetch_add(1, Ordering::Relaxed);
     }
     fn send_heartbeat(&self, nonce: u64) -> Result<()> {
         let stamp = self
@@ -10934,4 +10940,60 @@ async fn a_links_open_verdict_and_close_are_each_said_once_with_their_cause() {
     let closed = info_lines(&log);
     assert_eq!(closed.len(), 1, "a close is said once: {closed:?}");
     assert!(closed[0].contains("link closed") && closed[0].contains("VerdictDown") && closed[0].contains(&key_name), "{closed:?}");
+}
+
+/// A peer whose daemon loop is wedged while its transport lives gets no ack
+/// from its carrier (`LoopProgress`). Seen from here that is ack silence on a
+/// live transport: the verdict must go Suspect, then Down, and no request may
+/// be placed on the link while it is not Up.
+#[tokio::test]
+async fn a_peer_whose_loop_stalls_reads_suspect_then_down_and_is_not_placed() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = [0x42u8; 32];
+    let key_name = crate::device_ref::DeviceRef::for_key(&key, None).key_name;
+    let t = FlapQuic::healthy();
+    let mut link = direct_link("sid-mac", "mac", "macs-macbook-pro", t.clone());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = true;
+    conn.links.insert("sid-mac".into(), link);
+    conn.note_announced_key("sid-mac", key);
+    let tid = conn.links["sid-mac"].transport_id;
+    let up = |c: &Conn| matches!(c.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Up { .. });
+
+    // The peer's loop is making passes: it acks, the link is Up and is placed.
+    *t.ack_stamp.lock().unwrap() = Some(0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    assert!(up(&conn), "premise: {:?}", conn.link_liveness("sid-mac"));
+    assert!(warm_link_for(&conn, &key_name).is_some(), "premise: an Up link is placed");
+
+    // The peer's loop wedges: the transport is alive and connected, and says
+    // nothing.
+    t.acks_on.store(false, Ordering::Relaxed);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 7_000);
+    assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Suspect);
+    assert!(warm_link_for(&conn, &key_name).is_none(), "a Suspect link must not carry an exec");
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 10_000);
+    assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Down);
+    assert!(warm_link_for(&conn, &key_name).is_none(), "a Down link must not carry an exec");
+    assert!(!t.is_dead(), "the transport itself never died");
+}
+
+/// A transport answers heartbeats only for a loop that stamps it. The daemon
+/// must never run unstamped by accident: every pass of its receive loop goes
+/// through `observe_heartbeats`, and that stamps every link's transport.
+#[tokio::test]
+async fn the_daemons_loop_pass_stamps_every_links_transport() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let (a, b) = (FlapQuic::healthy(), FlapQuic::healthy());
+    conn.links.insert("sid-a".into(), direct_link("sid-a", "a", "a", a.clone()));
+    conn.links.insert("sid-b".into(), direct_link("sid-b", "b", "b", b.clone()));
+    conn.observe_heartbeats();
+    assert_eq!((a.noted.load(Ordering::Relaxed), b.noted.load(Ordering::Relaxed)), (1, 1));
+    // And the receive loop's pass does call it, before it answers anything.
+    let src = include_str!("../recv/dispatch/recv_loop.rs");
+    let pass = &src[src.find("pub(super) async fn pass(").expect("the loop's pass")..];
+    assert!(pass.contains("self.conn.observe_heartbeats()"), "the loop's pass no longer stamps its transports");
 }

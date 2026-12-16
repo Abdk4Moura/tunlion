@@ -41,6 +41,8 @@ pub(super) struct Sidecar {
     outgoing: OnceLock<mpsc::Sender<Frame>>,
     ack_tx: mpsc::Sender<HeartbeatAck>,
     ack_rx: Mutex<mpsc::Receiver<HeartbeatAck>>,
+    /// The owning loop's last pass; probes are answered only while it is fresh.
+    progress: crate::heartbeat::LoopProgress,
 }
 
 impl Sidecar {
@@ -53,7 +55,12 @@ impl Sidecar {
             outgoing: OnceLock::new(),
             ack_tx,
             ack_rx: Mutex::new(ack_rx),
+            progress: crate::heartbeat::LoopProgress::default(),
         }
+    }
+
+    pub(super) fn note_progress(&self) {
+        self.progress.note();
     }
 
     pub(super) fn claim(&self) -> bool {
@@ -99,6 +106,7 @@ impl Sidecar {
                 }
                 let keys = self.keys.clone();
                 let acks = self.ack_tx.clone();
+                let progress = self.progress.clone();
                 let chan_state = Arc::downgrade(&channel);
                 let gate = Arc::new(Gate(tokio::sync::Mutex::new(())));
                 // Neither task retains the sidecar or the parent peer connection.
@@ -116,7 +124,9 @@ impl Sidecar {
                                     }
                                     match keys.open(&packet).and_then(Frame::decode) {
                                         Some(Frame::Probe(nonce)) => {
-                                            let _ = out.try_send(Frame::Ack(nonce));
+                                            if progress.answers() {
+                                                let _ = out.try_send(Frame::Ack(nonce));
+                                            }
                                         }
                                         Some(Frame::Ack(nonce)) => {
                                             let _ = acks.try_send(HeartbeatAck {

@@ -25,6 +25,9 @@ impl Conn {
             let Some(t) = link.transport.as_deref() else {
                 continue;
             };
+            // This loop is making a pass: its transports may answer the
+            // peers' heartbeats (see `LOOP_ANSWER_BOUND_MS`).
+            t.note_loop_progress();
             if let Some(intent) = self.heartbeat.observe(
                 pid,
                 link.transport_id,
