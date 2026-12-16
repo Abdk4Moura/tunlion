@@ -61,6 +61,78 @@
           "pattern": "(last_seen|lastSeen)[^\\n]{0,60}(SystemTime|now_secs|Instant)",
           "allow": [],
           "why": "online decided from a stamp"
+        },
+        {
+          "surface": "cli",
+          "pattern": "\\[\"warm\"\\]|get\\(\"links\"\\)|\\[\"links\"\\]\\.as_array",
+          "allow": [
+            "cli/src/ping.rs"
+          ],
+          "allow_note": "ping.rs writes the reply of one `reach`; nothing reads list-warm outside WarmView",
+          "why": "a second reader of the published link list (every consumer asks filament_peerloop::warm_view::WarmView)"
+        },
+        {
+          "surface": "crates",
+          "pattern": "\\[\"warm\"\\]|get\\(\"links\"\\)|\\[\"links\"\\]\\.as_array",
+          "allow": [
+            "crates/filament-peerloop/src/warm_view.rs",
+            "crates/tunlion-client/src/lib.rs"
+          ],
+          "allow_note": "warm_view.rs is the reader; tunlion-client builds a request",
+          "why": "a second reader of the published link list (every consumer asks filament_peerloop::warm_view::WarmView)"
+        },
+        {
+          "surface": "desktop",
+          "pattern": "get\\(\"online\"\\)[^\\n]{0,80}unwrap_or\\(false\\)",
+          "allow": [],
+          "why": "an unknown online value collapsed to offline"
+        },
+        {
+          "surface": "cli",
+          "pattern": "\\.is_dead\\(\\)|\\.is_alive\\(\\)|\\bpeer_present\\(|\\.heard_ms\\(\\)",
+          "allow": [
+            "cli/src/l2.rs",
+            "cli/src/l2/proxy.rs",
+            "cli/src/l2/terminal.rs",
+            "cli/src/exec_send.rs",
+            "cli/src/send_warm.rs",
+            "cli/src/send_cmd.rs"
+          ],
+          "allow_note": "the CLI's OWN link (its dial, its mux, its terminal): a process-local transport, not a published fact about a device",
+          "why": "a transport read where the registry's verdict is the answer"
+        },
+        {
+          "surface": "crates",
+          "pattern": "\\.is_dead\\(\\)|\\.is_alive\\(\\)|\\bpeer_present\\(|\\.heard_ms\\(\\)",
+          "allow": [
+            "crates/filament-peerloop/src/access_session.rs",
+            "crates/filament-peerloop/src/conn.rs",
+            "crates/filament-peerloop/src/conn/builds.rs",
+            "crates/filament-peerloop/src/conn/digest.rs",
+            "crates/filament-peerloop/src/conn/direct.rs",
+            "crates/filament-peerloop/src/conn/heartbeat.rs",
+            "crates/filament-peerloop/src/conn/promote.rs",
+            "crates/filament-peerloop/src/conn/source_routing.rs",
+            "crates/filament-peerloop/src/conn/stall.rs",
+            "crates/filament-peerloop/src/daemon_ctl.rs",
+            "crates/filament-peerloop/src/handoff.rs",
+            "crates/filament-peerloop/src/l2/mux.rs",
+            "crates/filament-peerloop/src/l2/warm.rs",
+            "crates/filament-peerloop/src/l2/warm_exec.rs",
+            "crates/filament-peerloop/src/l2/warm_send.rs",
+            "crates/filament-peerloop/src/l3/mod.rs",
+            "crates/filament-peerloop/src/link_manager.rs",
+            "crates/filament-peerloop/src/link_manager/liveness/registry.rs",
+            "crates/filament-peerloop/src/recv/dispatch.rs",
+            "crates/filament-peerloop/src/recv/dispatch/handlers/control_links.rs",
+            "crates/filament-peerloop/src/recv/dispatch/handlers/links.rs",
+            "crates/filament-peerloop/src/recv/dispatch/handlers/signaling.rs",
+            "crates/filament-peerloop/src/shell/exec_server.rs",
+            "crates/filament-transport/src/direct.rs",
+            "crates/filament-transport/src/net.rs"
+          ],
+          "allow_note": "teardown and repair mechanics (stall ladder, promotion, mux/exec/send watchers, the l3 pump, handoff) and the transport's own crate: each reacts to a transport ENDING, none says whether a device is online. Reviewed 2026-12-16; a new file here is a new decision",
+          "why": "a transport read where the registry's verdict is the answer"
         }
       ]
     },

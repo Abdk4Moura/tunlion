@@ -110,7 +110,36 @@ def _files(surface: str):
 
 
 def _production(src: str, path: str) -> str:
-    return src.split("#[cfg(test)]")[0] if path.endswith(".rs") else src
+    """The source without its test-only items. A Rust file is NOT cut at its
+    first `#[cfg(test)]`: a test-only `use` near the top used to hide the whole
+    file from every scan. Each `#[cfg(test)]` item is removed on its own (to its
+    `;` or its matching `}`)."""
+    if not path.endswith(".rs"):
+        return src
+    out, i, tag = [], 0, "#[cfg(test)]"
+    while True:
+        j = src.find(tag, i)
+        if j < 0:
+            out.append(src[i:])
+            return "".join(out)
+        out.append(src[i:j])
+        k, depth = j + len(tag), 0
+        while k < len(src):
+            c = src[k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth <= 0:
+                    k += 1
+                    break
+            elif c == ";" and depth == 0:
+                k += 1
+                break
+            k += 1
+        # keep line numbers: the removed item leaves its newlines behind
+        out.append("\n" * src.count("\n", j, k))
+        i = k
 
 
 def scan():
