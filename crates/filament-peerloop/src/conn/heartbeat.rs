@@ -207,6 +207,27 @@ impl Conn {
         };
         self.heartbeat.verdict(pid, link.transport_id, t)
     }
+
+    /// Is the peer at the other end of `pid`'s link answering? The registry's
+    /// Up verdict, never a probe of this caller's own: a connected transport
+    /// whose peer's loop wedged would still accept a control ping.
+    pub fn link_answers(&self, pid: &str) -> bool {
+        matches!(self.link_liveness(pid), Liveness::Up { .. })
+    }
+
+    /// The links at the Up verdict now (for the planes that carry traffic
+    /// over a link and have no registry of their own).
+    pub fn up_links(&self) -> Vec<String> {
+        self.links.keys().filter(|pid| self.link_answers(pid)).cloned().collect()
+    }
+
+    /// Has the link's transport itself ended (closed, or latched dead)? True
+    /// for a link that is gone, which is repairable by a re-dial, where a
+    /// silent peer on a live transport is not. One place reads it; callers
+    /// ask this.
+    pub fn link_ended(&self, pid: &str) -> bool {
+        self.links.get(pid).and_then(|l| l.transport.as_deref()).is_none_or(|t| Self::transport_severed(t))
+    }
 }
 
 fn verified_identity(

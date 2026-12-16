@@ -22,6 +22,9 @@ pub struct WarmLink {
     pub name: String,
     /// The daemon's route label (`lan`, `direct-quic`, `relay`, ...).
     pub route: Option<String>,
+    /// The name the device announced for itself on the link: a claim, for
+    /// display and for resolving a typed name to a key, never a match.
+    pub said: Option<String>,
 }
 
 /// The held links of one `list-warm` reply.
@@ -50,6 +53,7 @@ impl WarmView {
                     .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()),
                 name: l["name"].as_str().unwrap_or_default().to_string(),
                 route: l["route"].as_str().map(str::to_string),
+                said: l["said"].as_str().map(str::to_string),
             })
             .collect();
         WarmView { links }
@@ -70,6 +74,22 @@ impl WarmView {
     /// rather than guess.
     pub fn route_kind(&self, key: &[u8; 32]) -> Option<&'static str> {
         route_kind_of(self.link(key)?.route.as_deref()?)
+    }
+
+    /// The key of the device a held link calls `name` (its listed name or the
+    /// one it said): where a TYPED name becomes a key. The one direction a
+    /// name is read against links; everything after this works by key.
+    pub fn key_named(&self, name: &str) -> Option<[u8; 32]> {
+        self.links
+            .iter()
+            .find(|l| l.name == name || l.said.as_deref() == Some(name))
+            .and_then(|l| l.key)
+    }
+
+    /// The (listed name, said name) of the link held to this device.
+    pub fn names_of(&self, key: &[u8; 32]) -> Option<(&str, Option<&str>)> {
+        let l = self.link(key)?;
+        Some((l.name.as_str(), l.said.as_deref()))
     }
 
     /// The names the held links are listed under, sorted, for display only.
@@ -139,6 +159,18 @@ mod tests {
         assert_eq!(w.names(), vec!["old".to_string()]);
         assert_eq!(w.keys().count(), 0);
         assert!(!w.online(&key(1)));
+    }
+
+    #[test]
+    fn a_typed_name_is_turned_into_a_key_once() {
+        let w = WarmView::parse(&json!({ "ok": true, "links": [
+            { "name": "ab12", "said": "nas", "warm": true, "key": hex::encode(key(7)) },
+            { "name": "old", "warm": true },
+        ]}));
+        assert_eq!(w.key_named("nas"), Some(key(7)));
+        assert_eq!(w.key_named("ab12"), Some(key(7)));
+        assert_eq!(w.key_named("old"), None, "a link that proved no key names no device");
+        assert_eq!(w.key_named("Nas"), None, "no case folding");
     }
 
     #[test]

@@ -190,13 +190,7 @@ pub(crate) fn name_in_use_by_a_member(name: &str, by_owner_key: bool) -> String 
 /// A device that joined with a group key has no owner-given name: the name it
 /// goes by is the one it announced on its link. Pure.
 pub(crate) fn warm_link_key_named(name: &str, warm: Option<&serde_json::Value>) -> Option<[u8; 32]> {
-    warm?["links"].as_array()?.iter().find_map(|l| {
-        // A link's `name` is its key name; `said` is the name the device
-        // announced, which is what the owner's list shows for it.
-        (l["name"].as_str() == Some(name) || l["said"].as_str() == Some(name))
-            .then(|| l["key"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()))
-            .flatten()
-    })
+    filament_peerloop::warm_view::WarmView::parse(warm?).key_named(name)
 }
 
 /// [`name_in_use_by_a_member`] for `name` typed on the command line: Some when

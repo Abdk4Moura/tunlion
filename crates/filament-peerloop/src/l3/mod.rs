@@ -133,8 +133,8 @@ impl PeerLink {
         })?;
         if !self.tunnel.is_verified_peer(IpAddr::V6(addr)).await {
             return Err(format!(
-                "peer '{name}' resolved to {addr}, but that address is not a live verified \
-                 overlay route; refusing to dial an unverified address"
+                "peer '{name}' resolved to {addr}, but the link to it is not answering (it is \
+                 not at the Up verdict), so there is no live path; not dialling"
             ));
         }
         self.tunnel.dial(addr, port).await
@@ -348,6 +348,11 @@ pub struct L3 {
     /// pid -> every overlay IP that link installed (v6 always; v4 in dual-stack), so a
     /// link drop or re-key (keyed by pid in main.rs) can retract exactly those routes.
     by_pid: Mutex<HashMap<String, Vec<IpAddr>>>,
+    /// The links whose verdict is Up now, as the receive loop last said
+    /// (`note_link_verdicts`): the one liveness this plane reads. A route
+    /// outlives its link on purpose (continuity), so a route alone is not a
+    /// reachable peer.
+    up_links: std::sync::Mutex<std::collections::HashSet<String>>,
     /// This node's overlay identity (crypto mode) for signing announces; `None` in
     /// manual/PSK addressing mode (no announce, routes added out of band).
     identity: Option<Identity>,
@@ -588,6 +593,7 @@ impl L3 {
             routes: routes.clone(),
             readers: Mutex::new(HashMap::new()),
             by_pid: Mutex::new(HashMap::new()),
+            up_links: Default::default(),
             identity,
             kernel_subnets: Arc::new(Mutex::new(std::collections::HashSet::new())),
             exit_route_state: Mutex::new(None),
@@ -765,9 +771,23 @@ impl L3 {
         }
     }
 
-    /// True if `addr` is a currently-routed (verified) peer on the overlay.
-    pub async fn is_verified_peer(&self, addr: IpAddr) -> bool {
+    /// True if a route to `addr` is installed. Says nothing about the link:
+    /// a route outlives it on purpose.
+    pub async fn has_route(&self, addr: IpAddr) -> bool {
         self.routes.lock().await.contains_host(&addr)
+    }
+
+    /// The links at the Up verdict now. The receive loop says it every pass
+    /// (`Conn::up_links`); this plane keeps no liveness of its own.
+    pub fn note_link_verdicts(&self, up: Vec<String>) {
+        *self.up_links.lock().unwrap_or_else(|e| e.into_inner()) = up.into_iter().collect();
+    }
+
+    /// True if `addr` is a verified overlay peer: a route is installed for it
+    /// AND the link that carries it is at the registry's Up verdict.
+    pub async fn is_verified_peer(&self, addr: IpAddr) -> bool {
+        let Some(pid) = self.routes.lock().await.pid_of_host(&addr) else { return false };
+        self.up_links.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid)
     }
 
     /// Resolve a device name (`dvps` or `dvps.<mesh>`) to its overlay address,
@@ -1018,7 +1038,7 @@ impl L3 {
         self.sync_kernel_subnets().await;
     }
 
-    /// Of the advertised default routes, those whose transport is still alive.
+    /// Of the advertised default routes, those whose link is at the Up verdict.
     ///
     /// A default route pointing into a dead tunnel is indistinguishable from
     /// having lost the internet, so a peer that has gone away must stop being an
@@ -1028,6 +1048,7 @@ impl L3 {
         if defaults.is_empty() {
             return Vec::new();
         }
+        let up = self.up_links.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let table = self.routes.lock().await;
         defaults
             .iter()
@@ -1035,7 +1056,7 @@ impl L3 {
                 table
                     .subnets
                     .iter()
-                    .any(|(sn, sl, t, _)| sn == n && sl == l && t.is_alive())
+                    .any(|(sn, sl, _, pid)| sn == n && sl == l && up.contains(pid))
             })
             .copied()
             .collect()
@@ -1387,6 +1408,9 @@ impl MeshTunnel for L3 {
     async fn is_verified_peer(&self, addr: IpAddr) -> bool {
         L3::is_verified_peer(self, addr).await
     }
+    fn note_link_verdicts(&self, up: Vec<String>) {
+        L3::note_link_verdicts(self, up)
+    }
 }
 
 #[async_trait::async_trait]
@@ -1613,6 +1637,10 @@ impl RouteTable {
 
     fn contains_host(&self, ip: &IpAddr) -> bool {
         self.hosts.contains_key(ip)
+    }
+
+    fn pid_of_host(&self, ip: &IpAddr) -> Option<String> {
+        self.hosts.get(ip).map(|(_, pid)| pid.clone())
     }
 
     /// Test-only, and marked so rather than `allow(dead_code)`: an unused method
@@ -2286,6 +2314,7 @@ mod tests {
             routes: std::sync::Arc::new(tokio::sync::Mutex::new(RouteTable::default())),
             readers: tokio::sync::Mutex::new(HashMap::new()),
             by_pid: tokio::sync::Mutex::new(HashMap::new()),
+            up_links: Default::default(),
             identity: None,
             kernel_subnets: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             exit_route_state: tokio::sync::Mutex::new(None),
@@ -2486,6 +2515,28 @@ mod tests {
         let _ = helper.open_blocking("fd00::1/128", 1280);
     }
 
+    /// A route is not a verified peer: the overlay says a peer is reachable only
+    /// while the link's verdict is Up (the registry's, pushed by the loop), so
+    /// a dead or silent link is refused by name before a dial blackholes.
+    #[test]
+    fn a_route_is_verified_only_while_the_links_verdict_is_up() {
+        use super::Transport;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let l3 = test_l3();
+            let v6: IpAddr = "fdf1:1af7:c30d::aa".parse().unwrap();
+            let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
+            l3.add_peer("pidA", "host1", v6, None, None, t).await;
+            assert!(l3.has_route(v6).await, "the route is installed");
+            assert!(!l3.is_verified_peer(v6).await, "no verdict yet: not verified");
+            l3.note_link_verdicts(vec!["pidA".to_string()]);
+            assert!(l3.is_verified_peer(v6).await, "Up: verified");
+            l3.note_link_verdicts(vec!["pidB".to_string()]);
+            assert!(l3.has_route(v6).await, "the route stays, for continuity");
+            assert!(!l3.is_verified_peer(v6).await, "the link is no longer Up: not verified");
+        });
+    }
+
     #[test]
     fn magicdns_same_name_different_peers_publishes_neither() {
         use super::Transport;
@@ -2503,10 +2554,10 @@ mod tests {
             l3.add_peer("pidA", "host1", v6a, Some(v4a), None, ta).await;
             l3.add_peer("pidB", "host1", v6b, Some(v4b), None, tb).await;
             // Both addresses are routable
-            assert!(l3.is_verified_peer(v6a).await);
-            assert!(l3.is_verified_peer(v6b).await);
-            assert!(l3.is_verified_peer(v4a).await);
-            assert!(l3.is_verified_peer(v4b).await);
+            assert!(l3.has_route(v6a).await);
+            assert!(l3.has_route(v6b).await);
+            assert!(l3.has_route(v4a).await);
+            assert!(l3.has_route(v4b).await);
             // A name two devices answer to resolves to neither.
             assert_eq!(l3.addr_of("host1").await, None);
         });
@@ -2527,8 +2578,8 @@ mod tests {
             l3.add_peer("pidA", "Host1", v6a, None, None, ta).await;
             l3.add_peer("pidB", "host1", v6b, None, None, tb).await;
             // Both are routable
-            assert!(l3.is_verified_peer(v6a).await);
-            assert!(l3.is_verified_peer(v6b).await);
+            assert!(l3.has_route(v6a).await);
+            assert!(l3.has_route(v6b).await);
             // Names differing only in case are one DNS name: two devices
             // answering to it means neither resolves.
             assert_eq!(l3.addr_of("HOST1").await, None);
@@ -2709,6 +2760,9 @@ mod peerlink_tests {
         let (ab, ba) = TestLink::pair();
         a.add_peer("pid-b", "bob", IpAddr::V6(b_addr), None, Some(b_key), ab).await;
         b.add_peer("pid-a", "alice", IpAddr::V6(a_addr), None, Some(a_key), ba).await;
+        // The links answer heartbeats (the receive loop says so every pass).
+        a.note_link_verdicts(vec!["pid-b".into()]);
+        b.note_link_verdicts(vec!["pid-a".into()]);
 
         // A real listener on B's overlay address, accepting exactly one request
         // and answering 401 Unauthorized.

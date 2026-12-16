@@ -864,16 +864,6 @@ impl RecvDaemon for SimDaemon {
         self.inner.warm_bootstrap(conn, tx, req).await;
     }
 
-    fn peer_present(
-        &self,
-        alive: bool,
-        direct: bool,
-        _heard_ms: Option<u64>,
-        _idle_ms: u64,
-    ) -> bool {
-        alive || direct
-    }
-
     async fn complete_warm_bootstrap(&mut self, conn: &Conn, pid: &str, reply: &Value) {
         self.inner.complete_warm_bootstrap(conn, pid, reply).await;
     }

@@ -1151,11 +1151,21 @@ async fn establish_refuses_to_replace_a_live_link() {
     assert_eq!(t.closes.load(Ordering::Relaxed), 1, "the dropped transport was not closed");
 }
 
+/// Make a link read Up in the registry: the peer answers two heartbeats.
+fn make_up(conn: &mut Conn, pid: &str, t: &Arc<FakeQuic>) {
+    let _ = t;
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.link_answers(pid), "premise: the link reads Up");
+}
+
 /// The acceptance-soak regression: a shell sitting idle at a prompt has
 /// moved no bytes for minutes, but its direct transport is still alive. A
 /// cosmetic signaling reconnect (same uid, new sid) must keep that link and
 /// must not create a second one for the new sid. Pre-fix `link_flowing`
-/// called the quiet link supersedable and dropped the pty.
+/// called the quiet link supersedable and dropped the pty. It is kept
+/// because its verdict is Up (its peer answers heartbeats), not because its
+/// transport is open.
 #[tokio::test]
 async fn idle_alive_link_survives_a_cosmetic_same_uid_reconnect() {
     let (mut conn, _far, _rx) = test_conn().await;
@@ -1164,6 +1174,7 @@ async fn idle_alive_link_survives_a_cosmetic_same_uid_reconnect() {
     conn.links
         .insert("sid-old".into(), linked_direct("sid-old", "soak-b", "uid-b", t.clone()));
     conn.bind_active("sid-old");
+    make_up(&mut conn, "sid-old", &t);
 
     let active = conn
         .maybe_adopt(
@@ -1245,6 +1256,7 @@ async fn flowing_inflight_link_is_kept_on_same_uid_reconnect() {
     conn.links
         .insert("sid-old".into(), linked_direct("sid-old", "soak-b", "uid-b", t.clone()));
     conn.bind_active("sid-old");
+    make_up(&mut conn, "sid-old", &t);
     conn.resil
         .in_flight_since
         .insert("sid-old".into(), Instant::now());
@@ -1292,11 +1304,13 @@ async fn frozen_inflight_link_is_still_superseded() {
     assert!(conn.is_active("sid-new"));
 }
 
-/// A relay link has no QUIC keepalive, so `peer_present` uses the peer's 5 s
-/// application keepalive. A quiet but heard peer is an idle link and is
-/// kept; a peer that stopped being heard is a dead path and is superseded.
+/// A relay link has no QUIC keepalive; its life is the registry's verdict
+/// (the peer answering heartbeats). A quiet link whose peer answers reads Up
+/// and is kept; one whose peer does not answer never reads Up and is
+/// superseded. The old rule asked the transport how long ago it last heard
+/// the peer (`peer_present`); that second rule is gone.
 #[tokio::test]
-async fn relay_idle_link_is_kept_only_while_the_peer_is_still_heard() {
+async fn relay_idle_link_is_kept_only_while_its_verdict_is_up() {
     for (heard_ms, expect_keep) in [(2_000u64, true), (30_000u64, false)] {
         let (mut conn, _far, _rx) = test_conn().await;
         let t = FakeQuic::relay(120_000, heard_ms);
@@ -1304,6 +1318,11 @@ async fn relay_idle_link_is_kept_only_while_the_peer_is_still_heard() {
         old.direct = false; // relay/DataChannel link
         conn.links.insert("sid-old".into(), old);
         conn.bind_active("sid-old");
+        // A relay link whose peer is heard answers heartbeats and reads Up; a
+        // silent one never does (this fixture echoes, so it is left unobserved).
+        if expect_keep {
+            make_up(&mut conn, "sid-old", &t);
+        }
 
         let active = conn
             .maybe_adopt(
@@ -10923,6 +10942,51 @@ async fn a_peer_whose_loop_stalls_reads_suspect_then_down_and_is_not_placed() {
     assert!(!t.is_dead(), "the transport itself never died");
 }
 
+/// Whether an old link survives a signaling reconnect is the registry's
+/// verdict, not a second rule over the transport (`heard_ms`/`idle_ms`): a
+/// link whose peer's loop wedged is alive and connected to the transport and
+/// reads Suspect, and a reconnect must replace it, not keep it.
+#[tokio::test]
+async fn an_old_link_survives_a_reconnect_only_while_the_registry_says_up() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let t = FlapQuic::healthy();
+    conn.links.insert("sid-mac".into(), direct_link("sid-mac", "mac", "macs-macbook-pro", t.clone()));
+    let tid = conn.links["sid-mac"].transport_id;
+    *t.ack_stamp.lock().unwrap() = Some(0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    assert!(matches!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Up { .. }), "premise");
+    assert!(conn.old_link_survives_reconnect("sid-mac"), "an Up link survives");
+    t.acks_on.store(false, Ordering::Relaxed);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 7_000);
+    assert_eq!(conn.link_liveness("sid-mac"), crate::link_manager::liveness::Liveness::Suspect);
+    assert!(!t.is_dead() && t.is_alive(), "the transport itself is fine");
+    assert!(!conn.old_link_survives_reconnect("sid-mac"), "a Suspect link is replaced by the reconnect");
+}
+
+/// "Is the peer answering" and "has the transport ended" are read from the
+/// link's verdict, never from a probe of the link's own: a link whose peer's
+/// loop wedged is connected and would accept a control ping, yet it is not
+/// answering, and a stalled transfer on it is not a stall to repair.
+#[tokio::test]
+async fn a_stall_asks_the_verdict_whether_the_peer_answers_not_a_probe() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let t = FlapQuic::healthy();
+    conn.links.insert("sid-mac".into(), direct_link("sid-mac", "mac", "macs-macbook-pro", t.clone()));
+    let tid = conn.links["sid-mac"].transport_id;
+    *t.ack_stamp.lock().unwrap() = Some(0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 0);
+    assert!(conn.link_answers("sid-mac") && !conn.link_ended("sid-mac"), "an Up link answers");
+    t.acks_on.store(false, Ordering::Relaxed);
+    conn.heartbeat.observe("sid-mac", tid, t.as_ref(), true, 7_000);
+    assert!(!conn.link_answers("sid-mac"), "a silent peer does not answer");
+    assert!(!conn.link_ended("sid-mac"), "and its transport has not ended");
+    t.alive.store(false, Ordering::Relaxed);
+    assert!(conn.link_ended("sid-mac"), "a closed transport is an ended link");
+    assert!(!conn.link_answers("sid-mac"));
+}
+
 /// A transport answers heartbeats only for a loop that stamps it. The daemon
 /// must never run unstamped by accident: every pass of its receive loop goes
 /// through `observe_heartbeats`, and that stamps every link's transport.
@@ -10938,4 +11002,7 @@ async fn the_daemons_loop_pass_stamps_every_links_transport() {
     let src = include_str!("../recv/dispatch/recv_loop.rs");
     let pass = &src[src.find("pub(super) async fn pass(").expect("the loop's pass")..];
     assert!(pass.contains("self.conn.observe_heartbeats()"), "the loop's pass no longer stamps its transports");
+    // And the overlay plane is told which links are Up on that same pass: it
+    // keeps no liveness of its own.
+    assert!(pass.contains("note_link_verdicts(self.conn.up_links())"), "the loop no longer tells the overlay which links are Up");
 }

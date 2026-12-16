@@ -359,15 +359,12 @@ type DeviceKey = [u8; 32];
 /// proved (its certificate's), else what the device's presence said of
 /// itself (`said` in `list-warm`). Never its key name. Pure.
 fn name_by_link(warm: Option<&Value>, device: &DeviceKey) -> Option<String> {
-    let hex = hex::encode(device);
-    let link = warm?
-        .get("links")?
-        .as_array()?
-        .iter()
-        .find(|l| l["key"].as_str() == Some(hex.as_str()))?;
-    match link["name"].as_str() {
-        Some(n) if !n.is_empty() && !DeviceRef::is_key_name(n) => Some(n.to_string()),
-        _ => link["said"].as_str().map(str::to_string),
+    let view = filament_peerloop::warm_view::WarmView::parse(warm?);
+    let (name, said) = view.names_of(device)?;
+    if !name.is_empty() && !DeviceRef::is_key_name(name) {
+        Some(name.to_string())
+    } else {
+        said.map(str::to_string)
     }
 }
 

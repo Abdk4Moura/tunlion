@@ -426,7 +426,6 @@ pub trait RecvDaemon: Send + Sync {
         tx: &mpsc::UnboundedSender<Ev>,
         req: crate::control::Req,
     );
-    fn peer_present(&self, alive: bool, direct: bool, heard_ms: Option<u64>, idle_ms: u64) -> bool;
     async fn complete_warm_bootstrap(&mut self, conn: &Conn, pid: &str, reply: &Value);
     fn reap_warm_bootstraps(&mut self);
     /// The store reads a revocation decision rests on, as a handle a
@@ -841,9 +840,6 @@ pub mod test_support {
             _: &mpsc::UnboundedSender<Ev>,
             _: crate::control::Req,
         ) {
-        }
-        fn peer_present(&self, _: bool, _: bool, _: Option<u64>, _: u64) -> bool {
-            false
         }
         async fn complete_warm_bootstrap(&mut self, _: &Conn, _: &str, _: &Value) {}
         fn reap_warm_bootstraps(&mut self) {}
