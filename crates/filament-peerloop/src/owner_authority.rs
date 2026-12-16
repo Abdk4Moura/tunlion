@@ -125,6 +125,11 @@ fn owner_device_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
     *expected == PublicKey::ed25519(pub_bytes)
 }
 
+/// The files, under the config dir, that decide whether this device holds the
+/// owner's authority (the signer key and the passkey pair), so a reader that
+/// caches what depends on them watches exactly these.
+pub const AUTHORITY_FILES: [&str; 3] = ["access/owner-device.pkcs8", "access/touchid-key.bin", "access/touchid-key.pub"];
+
 /// Whether the sealed passkey file exists and its public half equals `expected`.
 pub fn passkey_files_match(
     dir: &Path,

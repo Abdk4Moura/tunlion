@@ -30,18 +30,21 @@ const STORE_FILES: [&str; 4] =
 /// The files the device records are read from: the records themselves, and
 /// what decides which of them are listed (the access store, this device's
 /// key and certificate, the owner signer it may hold).
-const RECORD_FILES: [&str; 10] = [
-    "devices.json",
-    "identity/device-cert.json",
-    "overlay.ed25519",
-    "access/owner-device.pkcs8",
-    "access/touchid-key.bin",
-    "access/touchid-key.pub",
-    "access/objects.log",
-    "access/local.json",
-    "access/log.gen",
-    "access/active",
-];
+const RECORD_FILES: [&str; 10] = {
+    let a = filament_peerloop::owner_authority::AUTHORITY_FILES;
+    [
+        "devices.json",
+        "identity/device-cert.json",
+        "overlay.ed25519",
+        a[0],
+        a[1],
+        a[2],
+        "access/objects.log",
+        "access/local.json",
+        "access/log.gen",
+        "access/active",
+    ]
+};
 
 /// What on disk the opened store was read from.
 #[derive(Clone, PartialEq, Eq)]
