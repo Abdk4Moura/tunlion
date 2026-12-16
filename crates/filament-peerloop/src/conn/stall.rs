@@ -1558,6 +1558,7 @@ fn release_retiring(retiring: RetiringLink) {
             link.trusted = true;
         }
         self.links.insert(pid.to_string(), link);
+        self.note_link_open(pid, "direct path adopted");
         self.flush_pending_source(source);
         self.discard_held(pid, "the direct path was adopted");
         DirectAdoption::Adopted { attempt, tkey }

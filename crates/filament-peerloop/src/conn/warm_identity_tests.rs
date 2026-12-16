@@ -10758,3 +10758,109 @@ async fn the_ceremony_binds_a_direct_link_and_it_is_judged_up() {
         crate::link_manager::liveness::Liveness::Up { .. }
     ), "a direct temporary link stayed {:?}", conn.link_liveness("sid-temp"));
 }
+
+/// A device of another owner admitted for the mesh (the KeepForMesh arm of
+/// the fleet hello): no verified name, no identity of its own, the key its
+/// hello proved noted on the link. One link, one device: every question
+/// "is it linked" must get one answer for it.
+#[tokio::test]
+async fn a_link_kept_for_the_mesh_has_one_verdict_for_every_consumer() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = [0x42u8; 32];
+    let mut link = direct_link("sid-mac", "mac", "macs-macbook-pro", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = true;
+    conn.links.insert("sid-mac".into(), link);
+    conn.note_announced_key("sid-mac", key);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+
+    let key_name = crate::device_ref::DeviceRef::for_key(&key, None).key_name;
+    let verdict = conn.link_liveness("sid-mac");
+    let placed = warm_link_for(&conn, &key_name).map(|(p, _)| p);
+    let listed = crate::access_gate::peer_device_key(&conn.links["sid-mac"]);
+    eprintln!("verdict={verdict:?} placed_by_key_name={placed:?} listed_key={listed:?}");
+    let up = matches!(verdict, crate::link_manager::liveness::Liveness::Up { .. });
+    assert_eq!(
+        (up, placed.is_some(), listed.is_some()),
+        (true, true, true),
+        "the registry, placement and the listing disagree about one link: verdict={verdict:?} placed={placed:?} listed={listed:?}"
+    );
+}
+
+/// A `Conn` whose log is recorded, to read back what the daemon says of its
+/// links.
+async fn logged_conn() -> (Conn, Arc<crate::host::VecLog>, tokio::net::TcpStream) {
+    let (sio, far) = filament_signal::Client::loopback().await.expect("loopback client");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let log = Arc::new(crate::host::VecLog::new());
+    let conn = Conn::for_command(
+        filament_transport::TransportContext::default(),
+        "http://127.0.0.1:9",
+        sio,
+        tx,
+        "zz-me".to_string(),
+        false,
+        None,
+        false,
+        false,
+        log.clone(),
+        Arc::new(TestHost::default()),
+    );
+    (conn, log, far)
+}
+
+fn info_lines(log: &crate::host::VecLog) -> Vec<String> {
+    log.take()
+        .into_iter()
+        .filter(|(l, _)| matches!(l, crate::host::Level::Info))
+        .map(|(_, s)| s)
+        .collect()
+}
+
+/// A daemon that cannot explain its own links is the defect behind "the warm
+/// link died" with an empty journal: every open, verdict change and close of
+/// a link says so at info, once, with the link's identity and the cause.
+#[tokio::test]
+async fn a_links_open_verdict_and_close_are_each_said_once_with_their_cause() {
+    let (mut conn, log, _far) = logged_conn().await;
+    let key = [0x42u8; 32];
+    let key_name = crate::device_ref::DeviceRef::for_key(&key, None).key_name;
+    let t = FakeQuic::flowing();
+    let mut link = direct_link("sid-mac", "mac", "macs-macbook-pro", t.clone());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = true;
+    conn.links.insert("sid-mac".into(), link);
+    conn.note_link_open("sid-mac", "test");
+    let opened = info_lines(&log);
+    assert_eq!(opened.len(), 1, "an open is said once: {opened:?}");
+    assert!(opened[0].contains("link opened") && opened[0].contains("sid-mac") && opened[0].contains("direct-quic"), "{opened:?}");
+
+    conn.note_announced_key("sid-mac", key);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let changes = info_lines(&log);
+    assert!(
+        changes.iter().any(|l| l.contains("link verdict") && l.contains("Up") && l.contains(&key_name)),
+        "the verdict reaching Up is said, with the key it proved: {changes:?}"
+    );
+    conn.observe_heartbeats();
+    assert!(info_lines(&log).is_empty(), "an unchanged verdict is not said again");
+
+    t.alive.store(false, Ordering::Relaxed);
+    conn.observe_heartbeats();
+    let down = info_lines(&log);
+    assert!(
+        down.iter().any(|l| l.contains("link verdict") && l.contains("Down") && l.contains("transport")),
+        "the fall to Down names its cause: {down:?}"
+    );
+
+    conn.drop_link("sid-mac", DropReason::VerdictDown);
+    let closed = info_lines(&log);
+    assert_eq!(closed.len(), 1, "a close is said once: {closed:?}");
+    assert!(closed[0].contains("link closed") && closed[0].contains("VerdictDown") && closed[0].contains(&key_name), "{closed:?}");
+}

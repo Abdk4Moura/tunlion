@@ -1360,7 +1360,7 @@ impl Conn {
         // cancelling any in-flight build. A drop_link here cancelled the
         // peer's other in-flight build (unlink -> cancel_build), which is how
         // a direct install starved a relay build that was still forming.
-        let (old, _events) = self.unlink_inner(&built.peer_id, false);
+        let (old, _events) = self.unlink_inner(&built.peer_id, false, "replaced by a proven build");
         if let Some(old) = old {
             close_dropped_link(old);
         }
@@ -1404,6 +1404,7 @@ impl Conn {
                 host: self.host.clone(),
             },
         );
+        self.note_link_open(&built.peer_id, "built");
         if let Some(episode) = carried {
             self.restore_stuck_episode(&built.peer_id, episode);
         }

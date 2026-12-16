@@ -877,6 +877,10 @@ pub async fn handle_warm_open(
         return;
     };
     log_warm_pick(conn, &peer, &pid);
+    conn.log.say(&format!(
+        "warm-open: '{peer}' port {rport} placed on {}",
+        conn.links.get(&pid).map_or_else(|| format!("pid={pid}"), |l| conn.link_facts(&pid, l))
+    ));
     // Reuse the SAME per-peer mux the event loop routes inbound L2 frames to.
     let mux = l2_muxes
         .entry(pid.clone())
