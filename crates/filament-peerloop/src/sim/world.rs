@@ -416,13 +416,11 @@ struct SimIdentity {
 }
 
 impl SimIdentity {
-    /// As `DeviceStore::mesh_standing` is in production: the access store at
-    /// this node's directory says whether `key` is held as a member.
-    fn in_mesh(&self, key: &[u8; 32]) -> bool {
-        let (Some(dir), Some((_, me))) = (self.access_dir.as_ref(), self.fleet.as_ref()) else { return false };
-        let Ok(ps) = crate::access_store::PersistentAccessStore::open(dir) else { return false };
-        crate::access_store::standing_of(ps.store(), Some(&me.device_pub()), ps.local_state(), key, SIM_NOW)
-            == crate::access_store::Standing::InMesh
+    /// The SHIPPED `DeviceStore` over this node's real access store: every
+    /// membership answer (`mesh_standing`, `sibling_admissible`) is the one the
+    /// daemon gives, not a copy of it. `None` in a world with no fleet.
+    fn shipped_store(&self) -> Option<crate::recv::store::DeviceStore> {
+        self.access_dir.as_ref().map(crate::recv::store::DeviceStore::open)
     }
 
     /// The fleet member this node is, when it runs possession proofs.
@@ -460,7 +458,7 @@ impl SimIdentity {
         );
         // `DeviceStore::sibling_recognized`: a record, or the access store
         // holding the key as a member.
-        let recognized = recorded || self.in_mesh(&cert.device_pub);
+        let recognized = recorded || self.shipped_store().is_some_and(|s| s.sibling_admissible(&cert.device_pub));
         crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized }
     }
 }
@@ -731,7 +729,7 @@ impl RecvIdentity for SimIdentity {
     fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
         // The access store enrols every member of the sim fleet.
         match &self.fleet {
-            Some(_) => self.in_mesh(device_pub),
+            Some(_) => self.shipped_store().is_some_and(|s| s.sibling_admissible(device_pub)),
             None => self.base.sibling_admissible(device_pub),
         }
     }
