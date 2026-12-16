@@ -153,6 +153,14 @@ class NetnsMesh(LocalMesh):
                             text = open(os.path.join(root, n), errors="replace").read()
                             f.write(f"--- {n}\n" + text[-6000:] + "\n--- names lines\n"
                                     + "\n".join(x for x in text.splitlines() if "names:" in x)[-4000:] + "\n")
+                            # The verdicts the oracle reads ("ignored", "another owner's
+                            # device") are logged early in a step: the tail above misses
+                            # them. Keep the whole log (capped), and those lines alone.
+                            with open(os.path.join(base, f"{l}-{n}"), "w") as full:
+                                full.write(text[-3_000_000:])
+                            f.write("--- verdict lines\n" + "\n".join(
+                                x for x in text.splitlines()
+                                if "l3-announce from" in x or "a device of another owner" in x)[-6000:] + "\n")
 
     def stop(self):
         self.diagnose()
