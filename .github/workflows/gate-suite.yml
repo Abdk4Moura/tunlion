@@ -197,6 +197,7 @@ on:
       - 'cli/tests/shell-exit-gates.sh'
       - 'cli/tests/shell-hangup-gates.sh'
       - 'cli/tests/exec-gates.sh'
+      - 'cli/tests/login-accounts-gates.sh'
       - 'cli/tests/sync-gates.sh'
       - 'cli/tests/fleet-cert-gates.sh'
       - 'cli/tests/forward-refusal-gates.sh'
@@ -540,6 +541,12 @@ jobs:
             # 34: AQ1-AQ4 (a refusal asks nothing; --request asks, names the
             # request, waits; deny and a bare approve end the wait).
             [cli/tests/exec-gates.sh]=32
+            # 11: N1 (default account, an account not lent, an option-shaped
+            # name), N2 (grants names the set), R1 (default, nobody refused
+            # by the grant, root refused by the machine), R2 (nobody runs as
+            # nobody, one login line), R3 (read socket serves devices, no
+            # other op). The runner has root or passwordless sudo.
+            [cli/tests/login-accounts-gates.sh]=11
             [cli/tests/sync-gates.sh]=18
             # 26 gate slots: 23 (FORGET-REFUSED, from #385, is the 23rd) plus one
             # `exercised` verdict per impostor variant (I1-I3). This was 24 while gateRECON existed, but RECON read
@@ -652,6 +659,7 @@ jobs:
             core-a)
               SHARD_GATES=(
                 cli/tests/exec-gates.sh
+                cli/tests/login-accounts-gates.sh
                 cli/tests/sync-gates.sh
                 cli/tests/fleet-cert-gates.sh
                 cli/tests/pty-revoke-gates.sh
