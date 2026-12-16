@@ -677,16 +677,13 @@ fn pair_and_transfer_smoke() {
 }
 
 /// #161: a REVOKED device's FIRST gated operation is denied, not a later one.
-/// Pair A and B (so B holds A's device record), durably revoke A on B, then A
+/// Make A a device of B's mesh (so B holds A's record), freeze A on B, then A
 /// sends a one-shot code transfer: the receiver's gate must resolve A's
 /// identity via the possession ceremony and deny before any bytes land.
 #[test]
 fn revoked_device_first_transfer_is_denied() {
-    // No live pairing ceremony here (it was the flaky part on cold runners):
-    // B's record for A is constructed directly from A's device cert. The
-    // remaining flow is the same code-transfer path pair_and_transfer_smoke
-    // uses, which is verified on all three platforms, so no macOS skip is
-    // needed.
+    // B's record for A is made the product's way (B invites, A joins), then A
+    // is frozen on B and sends by code.
     let h = Harness::new();
     let bin = h.filament_bin().to_path_buf();
     let server = h.server_url();
@@ -700,30 +697,9 @@ fn revoked_device_first_transfer_is_denied() {
         ("TUNLION_L3_USERSPACE", "1"),
     ];
 
-    // 1. B holds A's device record (cert + secret). Construct it directly from
-    // A's own device cert rather than running a live pairing ceremony: the
-    // ceremony's code mint is slow on cold CI runners (it timed out on macOS
-    // and ubuntu within 60s), and the pairing itself is not what this test
-    // asserts. What matters is that B can resolve A's cert from the store.
-    let a_cert_path = h.a_dir.join("identity").join("device-cert.json");
-    let a_cert_raw = std::fs::read_to_string(&a_cert_path).expect("a device cert");
-    let a_cert_val: Value =
-        serde_json::from_str(&a_cert_raw).expect("parse a device cert");
-    let a_cert = &a_cert_val["cert"];
-    assert!(
-        a_cert["devicePub"].as_str().is_some(),
-        "A's device cert has a devicePub"
-    );
-    let a_record = serde_json::json!([{
-        "name": "test-a",
-        "secret": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
-        "deviceCert": a_cert,
-    }]);
-    std::fs::write(
-        h.b_dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string_pretty(&a_record).unwrap(),
-    )
-    .expect("write b devices.json");
+    // 1. B holds A's device record: A is a device of B's mesh, made so the way
+    // a person does it (B invites, A joins). No cert file is read or written.
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &[], false);
 
     // 2. Durable revoke: A is no longer recognized on B.
     access_freeze(&bin, &h.b_dir, &h.a_dir);
@@ -820,7 +796,7 @@ fn access_cli_queued(bin: &Path, config_dir: &Path, args: &[&str]) {
     access_cli_ok(bin, config_dir, args, None, &[17]);
 }
 
-fn access_cli_ok(bin: &Path, config_dir: &Path, args: &[&str], stdin: Option<&[u8]>, codes: &[i32]) {
+fn access_cli_ok(bin: &Path, config_dir: &Path, args: &[&str], stdin: Option<&[u8]>, codes: &[i32]) -> (i32, String) {
     let mut c = Command::new(bin);
     c.env("TUNLION_CONFIG_DIR", config_dir)
         .args(args)
@@ -841,6 +817,7 @@ fn access_cli_ok(bin: &Path, config_dir: &Path, args: &[&str], stdin: Option<&[u
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// An access store on `config_dir` (once). Its phrase sits beside the config
@@ -869,19 +846,54 @@ fn access_confirm(bin: &Path, config_dir: &Path, phrase: &Path) {
     );
 }
 
-/// Enrol `subject_dir`'s device in `config_dir`'s mesh and grant it `verbs` on
-/// `config_dir`'s device, with owner proof.
-fn access_allow(bin: &Path, config_dir: &Path, subject_dir: &Path, verbs: &[&str]) {
-    let phrase = access_root(bin, config_dir);
+/// Make `subject_dir` a device of `config_dir`'s mesh the way a person does:
+/// the owner's device mints an invitation (`add --for device`), the other
+/// device, with nothing of its own yet, claims it (`join`), and the owner then
+/// grants `verbs` on its own device. The product has no verb that enrols a key
+/// that never joined, so this is the only path a fixture may take.
+///
+/// `subject_dir` is emptied first (it joins as a new device: its key changes;
+/// no daemon may be running on it). The owner's daemon runs for the claim: the
+/// caller's when `owner_running`, else one started here and stopped after.
+fn access_allow(bin: &Path, server: &str, config_dir: &Path, subject_dir: &Path, verbs: &[&str], owner_running: bool) {
     let me = device_key_hex(config_dir);
+    let invite = PathBuf::from(format!("{}.invite.txt", config_dir.display()));
+    let _ = std::fs::remove_file(&invite);
+    access_cli(
+        bin,
+        config_dir,
+        &["--server", server, "add", "--for", "device", "--out", invite.to_str().unwrap(), "--yes"],
+        None,
+    );
+    // The owner's daemon receives the claim: the caller's, if one is running.
+    let mut own_daemon = (!owner_running).then(|| spawn_daemon_inner(bin, server, "test-b", config_dir).0);
+    if own_daemon.is_some() {
+        std::thread::sleep(Duration::from_secs(6));
+    }
+    let _ = std::fs::remove_dir_all(subject_dir);
+    std::fs::create_dir_all(subject_dir).expect("recreate the joiner dir");
+    let mut join = Command::new(bin);
+    join.env("TUNLION_CONFIG_DIR", subject_dir)
+        .env("TUNLION_NAME", "test-a")
+        .args(["--server", server, "join", "--invite-file"])
+        .arg(&invite)
+        .arg("--yes");
+    let joined = spawn_captured(join).expect("join spawn").wait_until(Duration::from_secs(90));
+    if let Some(d) = own_daemon.as_mut() {
+        let _ = d.kill();
+        let _ = d.wait();
+    }
+    assert!(
+        joined.stdout.contains("joined as") || joined.stderr.contains("joined as"),
+        "the device did not join the owner's mesh: {} {}",
+        joined.stdout,
+        joined.stderr
+    );
     let subject = device_key_hex(subject_dir);
-    // Queued for owner proof (no prompt here).
-    access_cli_queued(bin, config_dir, &["enrol", &subject, "--json"]);
     // A grant on this device is this device's own to sign.
     for verb in verbs {
         access_cli(bin, config_dir, &["grant", &subject, verb, "--on", &me, "--json"], None);
     }
-    access_confirm(bin, config_dir, &phrase);
 }
 
 /// Freeze `subject_dir`'s device on `config_dir`, with owner proof.
@@ -1075,7 +1087,7 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
     // B's access store enrols A; its posture grants files to every member,
     // so the control below is allowed by the engine, and the freeze is what
     // the revoked case changes.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &[]);
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &[], false);
 
     // 2. B's DAEMON is the receiver: it is the only path that surfaces
     // xfer_deny_reason.
@@ -1525,7 +1537,7 @@ fn pty_one_shot_exec_smoke() {
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("pair-create exit: {}", create_out.status);
     // test-b serves test-a a shell only on an owner grant in its access store.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"], false);
 
     #[cfg(target_os = "macos")]
     {
@@ -1707,67 +1719,18 @@ fn shell_daemon_live_pairing_no_restart() {
         "shell daemon B exited on empty devices (bail bug)"
     );
 
-    // NOW pair A and B while the daemons are already running. This writes
-    // devices.json AFTER the daemon started — the live-pairing scan must
-    // pick it up without a restart.
-    let pair_word = format!("livescan-pair-p{:x}", std::process::id());
-    let mut create = Command::new(&bin)
-        .env("TUNLION_DIRECT", &direct_flag)
-        .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
-        .env("TUNLION_L3_USERSPACE", "1")
-        .env("TUNLION_NAME", "test-a")
-        .env("TUNLION_CONFIG_DIR", &h.a_dir)
-        .args(["--server", &server, "add", "--word", &pair_word])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("pair create");
-
-    let stderr = create.stderr.take().unwrap();
-    let pair_word_lower = pair_word.to_lowercase();
-    let (code_tx, code_rx) = std::sync::mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines() {
-            let line = line.unwrap_or_default();
-            eprintln!("[livescan-pair-create] {line}");
-            if line.to_lowercase().contains(&pair_word_lower) {
-                if let Some(code) = line
-                    .split_whitespace()
-                    .find(|w| {
-                        w.to_lowercase().contains(&pair_word_lower)
-                            && w.split('-').count() >= 4
-                    })
-                {
-                    let _ = code_tx.send(code.to_string());
-                }
-            }
-        }
-    });
-
-    let pair_code = code_rx.recv_timeout(Duration::from_secs(60))
-        .expect("live-pairing create did not mint a code within 60s");
-    eprintln!("live-pairing code: {pair_code}");
-
-    let mut claim = Command::new(&bin)
-        .env("TUNLION_DIRECT", &direct_flag)
-        .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
-        .env("TUNLION_L3_USERSPACE", "1")
-        .env("TUNLION_NAME", "test-b")
-        .env("TUNLION_CONFIG_DIR", &h.b_dir)
-        .args(["--server", &server, "join", &pair_code])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("pair claim");
-    let claim_out = claim.wait_with_output().expect("pair claim result");
-    eprintln!("pair-claim stdout: {}", String::from_utf8_lossy(&claim_out.stdout));
-    eprintln!("pair-claim stderr: {}", String::from_utf8_lossy(&claim_out.stderr));
-
-    let create_out = create.wait_with_output().expect("pair create result");
-    eprintln!("pair-create exit: {}", create_out.status);
+    // NOW make A a device of B's mesh while B's daemon is already running: the
+    // claim reaches it live, and the new device must be served WITHOUT a
+    // restart of B. (A joins as a new device, so its own daemon starts after.)
+    if let Some(mut c) = h.daemon_a.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
     // test-b serves test-a a shell only on an owner grant in its access store.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"], true);
+    let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
+    h.daemon_a = Some(child_a);
+    h.daemon_a_log = log_a;
 
     // Assertion 2: WITHOUT restarting daemons on Linux/Windows, the
     // live-pairing scan (devices_load every 2s) must discover the newly
@@ -1911,7 +1874,7 @@ fn warm_all_makes_first_contact_warm() {
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("pair-create exit: {}", create_out.status);
     // test-b serves test-a a shell only on an owner grant in its access store.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"], false);
 
     // Phase 2: Restart daemons so they come up with each other as known devices.
     // Stock config: no tun-addr, no warm-peers, no TUNLION_AUTO_WARM override.
@@ -2169,7 +2132,7 @@ fn warm_one_shot_pty_reuse() {
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("warm-pair-create exit: {}", create_out.status);
     // test-b serves test-a a shell only on an owner grant in its access store.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"], false);
 
     // Enable daemon A to proactively warm-hold test-b: write warm-peers
     // config so the daemon's warm_hold_tick establishes ONE link.
@@ -2524,7 +2487,7 @@ fn warm_one_shot_pty_instant_eof() {
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("warm-eof-pair-create exit: {}", create_out.status);
     // test-b serves test-a a shell only on an owner grant in its access store.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"], false);
 
     // Enable warm-hold and restart daemons.
     let set = Command::new(&bin)
