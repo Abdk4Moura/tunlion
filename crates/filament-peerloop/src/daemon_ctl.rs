@@ -1167,7 +1167,7 @@ mod route_label_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod liveness_tests {
     use super::*;
 
