@@ -488,7 +488,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         deviceKey = r.deviceKey, newName = r.newName, grant = r.grant, verb = r.verb)
 
     /** The phone's offset from UTC: a fact the core cannot read, used to word dates. */
-    private fun utcOffsetMinutes(): Int = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
+    private fun utcOffsetMinutes(): Int = java.time.ZoneId.systemDefault().rules.getOffset(java.time.Instant.now()).totalSeconds / 60
 
     override suspend fun ownerActionBegin(request: CoreOwnerActionRequest): CoreOwnerActionResult<CoreOwnerActionScreen> =
         withContext(Dispatchers.IO) {
