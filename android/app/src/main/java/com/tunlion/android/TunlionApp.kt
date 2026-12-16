@@ -424,7 +424,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 requestNotifications()
                                 perform({ core.receiveCode(code) }) { navigate(Screen.FILES) }
                             })
-                        Screen.SETUP -> SetupIntro(busy, setupName, { setupName = it }, onCreate = {
+                        Screen.SETUP -> {
+                            LaunchedEffect(Unit) { if (setupName.isBlank()) setupName = core.suggestDeviceName() }
+                            SetupIntro(busy, setupName, { setupName = it }, onCreate = {
                             if (!busy) scope.launch {
                                 busy = true
                                 try {
@@ -436,6 +438,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 } finally { busy = false }
                             }
                         }, onHaveCode = { navigate(Screen.PAIR) })
+                        }
                         Screen.RECOVERY -> {
                             val phrase = recoveryWords
                             if (phrase == null) {

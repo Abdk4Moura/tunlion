@@ -8,6 +8,8 @@ interface TunlionCore {
     fun status(): CoreStatus
     suspend fun refresh(): CoreStatus
     suspend fun prepareIdentity(): String
+    /** A servable name for this phone to start from, from the core. The person may edit it. */
+    suspend fun suggestDeviceName(): String = ""
     /** Save the identity; [name] is the name the person gave this phone, which the core checks and records. */
     suspend fun confirmIdentity(phrase: String, name: String): CoreResult
     fun discardIdentity()

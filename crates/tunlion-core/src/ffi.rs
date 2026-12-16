@@ -427,6 +427,11 @@ impl CoreSession {
         self.inner.device_name()
     }
 
+    /// A servable name to start from, derived from the platform's word for this device. Editable.
+    pub fn suggest_device_name(&self, hint: String) -> String {
+        self.inner.suggest_device_name(hint)
+    }
+
     pub fn set_device_name(&self, name: String) -> Result<(), CoreError> {
         self.inner.set_device_name(name)
     }

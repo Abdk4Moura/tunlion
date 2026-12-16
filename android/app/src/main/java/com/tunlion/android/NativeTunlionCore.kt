@@ -1,6 +1,7 @@
 package com.tunlion.android
 
 import android.content.Context
+import android.os.Build
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -125,6 +126,9 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             CoreResult.Success
         }
     }
+
+    /** The platform's word for this phone is only the hint; the core makes it a servable name. */
+    override suspend fun suggestDeviceName(): String = withContext(Dispatchers.IO) { session.suggestDeviceName(Build.MODEL) }
 
     override fun discardIdentity() { pending?.close(); pending = null }
 
