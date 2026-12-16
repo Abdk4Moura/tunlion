@@ -484,12 +484,6 @@ pub async fn expose_cmd(
     } else {
         crate::bail_usage!("{}", refusal_text(port, &target, &reachers));
     };
-    if peers.iter().any(|x| is_keyword(x, PEER_MINE)) && own_keys(&reachers).is_empty() {
-        crate::bail_usage!(
-            "Nothing was published: this device knows no other device of yours yet, so `mine` names no one. \
-             Name each device that may reach it with --peer, by its name or its device key."
-        );
-    }
     ui::say(&format!("  Publishing {target} as port {port}, reachable by {}.", reach_text(&Some(peers.clone()))));
     let peers = Some(peers);
 

@@ -78,8 +78,8 @@ PY
 
 start_backend
 own_identity "$DA" alpha
-at "$DA" setup --posture files --phrase-out "$WORK/phrase" --yes --json >"$WORK/setup.log" 2>&1 \
-  || fixture_die "setup: alpha setup: $(tail -3 "$WORK/setup.log" | tr '\n' ' ')"
+# setup wrote the phrase beside the config dir; the gate reads it from there.
+cp "$DA.rec.txt" "$WORK/phrase" || fixture_die "setup: alpha wrote no recovery phrase"
 env TUNLION_CONFIG_DIR="$DA" TUNLION_LOG=debug "$BIN" --server "$SERVER" up --dir "$WORK/Adrop" >"$WORK/alpha-up.log" 2>&1 &
 FIX_PIDS+=($!)
 sleep 2

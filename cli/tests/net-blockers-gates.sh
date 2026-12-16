@@ -127,7 +127,7 @@ enroll_delegate bravo --allow transfer,mount
 for p in 39557 39777 39998; do
   # Saved even with no daemon to bind it yet (expose then exits nonzero, by
   # design); the store's setup reads the saved binding.
-  env TUNLION_CONFIG_DIR="$BDIR" "$BIN" expose "$p" --peer all >/dev/null 2>&1
+  env TUNLION_CONFIG_DIR="$BDIR" "$BIN" expose "$p" --peer mine >/dev/null 2>&1
   grep -q "\"port\": *$p\b\|\"port\":$p\b" "$BDIR/expose.json" 2>/dev/null \
     || fixture_die "setup: bravo did not save the share of $p"
 done
@@ -163,7 +163,7 @@ bravo_up_detached() {
 # ----------------------------------------------------------------- S1 / S2
 say "S1/S2: status reports the exposed ports the daemon actually bound"
 bravo_up_detached
-env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39555 --peer all >"$WORK/expose.out" 2>&1
+env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39555 --peer mine >"$WORK/expose.out" 2>&1
 sed 's/^/   /' "$WORK/expose.out"
 live=$(bound_of 39555)
 env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" down -y >/dev/null 2>&1
@@ -283,7 +283,7 @@ else
 fi
 
 say "P6/P7: an EXPOSED port, nothing listening and then something (L2 off: only the overlay carries it)"
-env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39557 --peer all >"$WORK/expose-p6.out" 2>&1
+env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39557 --peer mine >"$WORK/expose-p6.out" 2>&1
 sed 's/^/   /' "$WORK/expose-p6.out"
 sleep 3
 r=$(socks bravo 39557); echo "## P6 bravo:39557 (exposed, nothing listening) -> $r"

@@ -123,6 +123,22 @@ start_acceptor() { # [log file name, default up.log]
     "$BIN" up --dir "$drop" --server "$SERVER" >"$WORK/${1:-up.log}" 2>&1 &
   pids+=($!)
   sleep 3
+  start_initiator
+}
+
+# boxa is a member of boxb's mesh, not a paired peer: it reaches boxb over the
+# link its own daemon holds, so its daemon runs (once) wherever it execs.
+start_initiator() {
+  env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" status --json >/dev/null 2>&1 && return 0
+  local drop="$WORK/Adrop"; mkdir -p "$drop"
+  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa \
+    "$BIN" up --dir "$drop" --server "$SERVER" >"$WORK/upA.log" 2>&1 &
+  pids+=($!)
+  local _
+  for _ in $(seq 1 40); do
+    grep -qE "warm-hold: (established connection to|skip) 'boxb'" "$WORK/upA.log" && return 0
+    sleep 0.5
+  done
 }
 
 # ===================================================================== GATE A ==
@@ -648,9 +664,7 @@ A_DROP="$WORK/Adrop"; mkdir -p "$A_DROP"
 # The standby link is the daemon's job; make that default explicit instead of
 # relying on the runner's persisted settings.
 env TUNLION_CONFIG_DIR="$DA" "$BIN" set auto-warm on >"$WORK/W-set.log" 2>&1 || true
-env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa \
-  "$BIN" up --dir "$A_DROP" --server "$SERVER" >"$WORK/upA.log" 2>&1 &
-pids+=($!)
+start_initiator
 # Wait for the control socket to answer, then for warm-hold to actually hold
 # the link (auto-warm is on by default; the debug line names the peer).
 warm_ready=0

@@ -112,24 +112,18 @@ say "C1: own + loadable -> fresh CLI"
 DJ="$WORK/cli-fresh"
 mkdir -p "$DJ"
 timeout -k 5 15 env TUNLION_CONFIG_DIR="$DJ" "$BIN" set name cli-fresh > /dev/null 2>&1 || true
-: > "$WORK/c1-add.log"
-env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c1-add.log" 2>&1 &
-ADD_PID=$!
-CODE_C1="$(wait_for_code "$WORK/c1-add.log" "$ADD_PID" || true)"
-if [ -z "$CODE_C1" ]; then
-  bad "C1: add did not emit a code"
-  kill "$ADD_PID" 2>/dev/null || true
+if ! own_device_by_code "$DA" "$DJ" c1; then
+  A_RC=1; J_RC=1
+  tail -5 "$WORK/c1.owner.log" "$WORK/c1.join.log" 2>/dev/null
 else
-  timeout -k 5 30 env TUNLION_CONFIG_DIR="$DJ" "$BIN" --server "$SERVER" join "$CODE_C1" > "$WORK/c1-join.log" 2>&1
-  J_RC=$?
-  wait "$ADD_PID"; A_RC=$?
-  T_INV="$(device_tier "$DA" "cli-fresh")"
-  T_JOIN="$(device_tier "$DJ" "owner-host")"
-  if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ]; then
-    ok "C1: FLEET on both sides (inviter=cli-fresh:FLEET, joiner=owner-host:FLEET)"
-  else
-    bad "C1: expected FLEET on both sides (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN)"
-  fi
+  A_RC=0; J_RC=0
+fi
+T_INV="$(device_tier "$DA" "cli-fresh")"
+T_JOIN="$(device_tier "$DJ" "owner-host")"
+if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ]; then
+  ok "C1: FLEET on both sides (inviter=cli-fresh:FLEET, joiner=owner-host:FLEET)"
+else
+  bad "C1: expected FLEET on both sides (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN)"
 fi
 
 # --- C2: own + loadable -> already set up CLI (different owner) ---
@@ -246,31 +240,20 @@ DO="$WORK/owner-registry-only"
 DJ2="$WORK/cli-mesh-joiner"
 mkdir -p "$DO" "$DJ2"
 timeout -k 5 30 env TUNLION_CONFIG_DIR="$DO" "$BIN" setup --posture files --primary-device --name owner-mesh --phrase-out "$DO.recovery.txt" --yes > /dev/null 2>&1
+mkdir -p "$DO/identity"
 cp "$DJ/identity/device-cert.json" "$DO/identity/device-cert.json"
 timeout -k 5 15 env TUNLION_CONFIG_DIR="$DJ2" "$BIN" set name cli-mesh-joiner > /dev/null 2>&1 || true
-: > "$WORK/c6-add.log"
 T_C6_START=$(date +%s%3N)
-env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c6-add.log" 2>&1 &
-ADD_PID=$!
-CODE_C6="$(wait_for_code "$WORK/c6-add.log" "$ADD_PID" || true)"
-T_C6_CODE=$(date +%s%3N)
-if [ -z "$CODE_C6" ]; then
-  bad "C6: add --for device with owner-device registry key did not emit a code: $(cat "$WORK/c6-add.log" 2>/dev/null)"
-  kill "$ADD_PID" 2>/dev/null || true
+if own_device_by_code "$DO" "$DJ2" c6; then A_RC=0; J_RC=0; else A_RC=1; J_RC=1; tail -5 "$WORK/c6.owner.log" "$WORK/c6.join.log" 2>/dev/null; fi
+T_C6_DONE=$(date +%s%3N)
+T_INV="$(device_tier "$DO" "cli-mesh-joiner")"
+T_JOIN="$(device_tier "$DJ2" "owner-mesh")"
+ID_FILES="$(ls -1 "$DO/identity" 2>/dev/null | tr '\n' ' ')"
+if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ] \
+   && [ -f "$DO/access/owner-device.pkcs8" ] && [ "$ID_FILES" = "device-cert.json " ]; then
+  ok "C6: FLEET on both sides with owner-Mac fixture (total=$((T_C6_DONE - T_C6_START))ms inv=$T_INV join=$T_JOIN)"
 else
-  timeout -k 5 30 env TUNLION_CONFIG_DIR="$DJ2" "$BIN" --server "$SERVER" join "$CODE_C6" > "$WORK/c6-join.log" 2>&1
-  J_RC=$?
-  wait "$ADD_PID"; A_RC=$?
-  T_C6_DONE=$(date +%s%3N)
-  T_INV="$(device_tier "$DO" "cli-mesh-joiner")"
-  T_JOIN="$(device_tier "$DJ2" "owner-mesh")"
-  ID_FILES="$(ls -1 "$DO/identity" 2>/dev/null | tr '\n' ' ')"
-  if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ] \
-     && [ -f "$DO/access/owner-device.pkcs8" ] && [ "$ID_FILES" = "device-cert.json " ]; then
-    ok "C6: FLEET on both sides with owner-Mac fixture (code=$((T_C6_CODE - T_C6_START))ms total=$((T_C6_DONE - T_C6_START))ms inv=$T_INV join=$T_JOIN)"
-  else
-    bad "C6: expected FLEET on both sides and identity/=[device-cert.json] (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN id_files='$ID_FILES')"
-  fi
+  bad "C6: expected FLEET on both sides and identity/=[device-cert.json] (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN id_files='$ID_FILES')"
 fi
 
 # --- C7: dovm-shaped fixture (existing overlay.ed25519 + stale device-cert.json from old owner, no reset) -> new owner ---
@@ -280,41 +263,24 @@ DOVM="$WORK/dovm-stale"
 mkdir -p "$DOLD" "$DOVM"
 timeout -k 5 30 env TUNLION_CONFIG_DIR="$DOLD" "$BIN" setup --posture files --primary-device --name old-owner --phrase-out "$DOLD.recovery.txt" --yes > /dev/null 2>&1
 timeout -k 5 15 env TUNLION_CONFIG_DIR="$DOVM" "$BIN" set name dovm-stale > /dev/null 2>&1 || true
-: > "$WORK/c7-old-add.log"
-env TUNLION_CONFIG_DIR="$DOLD" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c7-old-add.log" 2>&1 &
-OLD_ADD_PID=$!
-CODE_C7_OLD="$(wait_for_code "$WORK/c7-old-add.log" "$OLD_ADD_PID" || true)"
-if [ -z "$CODE_C7_OLD" ]; then
-  bad "C7: old owner setup did not emit a code"
-  kill "$OLD_ADD_PID" 2>/dev/null || true
+if ! own_device_by_code "$DOLD" "$DOVM" c7old; then
+  bad "C7: the old owner did not make dovm-stale its device"
+  tail -5 "$WORK/c7old.owner.log" "$WORK/c7old.join.log" 2>/dev/null
 else
-  timeout -k 5 30 env TUNLION_CONFIG_DIR="$DOVM" "$BIN" --server "$SERVER" join "$CODE_C7_OLD" > "$WORK/c7-old-join.log" 2>&1 || true
-  wait "$OLD_ADD_PID" || true
   KEY_SHA_BEFORE="$(sha256sum "$DOVM/overlay.ed25519" | awk '{print $1}')"
   OLD_CERT_SHA="$(sha256sum "$DOVM/identity/device-cert.json" | awk '{print $1}')"
-  : > "$WORK/c7-add.log"
-  env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for device --via code --json > "$WORK/c7-add.log" 2>&1 &
-  ADD_PID=$!
-  CODE_C7="$(wait_for_code "$WORK/c7-add.log" "$ADD_PID" || true)"
-  if [ -z "$CODE_C7" ]; then
-    bad "C7: new owner add did not emit a code"
-    kill "$ADD_PID" 2>/dev/null || true
+  if own_device_by_code "$DO" "$DOVM" c7; then A_RC=0; J_RC=0; else A_RC=1; J_RC=1; tail -5 "$WORK/c7.owner.log" "$WORK/c7.join.log" 2>/dev/null; fi
+  KEY_SHA_AFTER="$(sha256sum "$DOVM/overlay.ed25519" | awk '{print $1}')"
+  NEW_CERT_SHA="$(sha256sum "$DOVM/identity/device-cert.json" | awk '{print $1}')"
+  T_INV="$(device_tier "$DO" "dovm-stale")"
+  T_JOIN="$(device_tier "$DOVM" "owner-mesh")"
+  if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] \
+     && [ "$KEY_SHA_BEFORE" = "$KEY_SHA_AFTER" ] \
+     && [ "$OLD_CERT_SHA" != "$NEW_CERT_SHA" ] \
+     && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ]; then
+    ok "C7: dovm-shaped stale cert re-enrolled keeping overlay.ed25519 (inv=$T_INV join=$T_JOIN)"
   else
-    timeout -k 5 30 env TUNLION_CONFIG_DIR="$DOVM" "$BIN" --server "$SERVER" join "$CODE_C7" > "$WORK/c7-join.log" 2>&1
-    J_RC=$?
-    wait "$ADD_PID"; A_RC=$?
-    KEY_SHA_AFTER="$(sha256sum "$DOVM/overlay.ed25519" | awk '{print $1}')"
-    NEW_CERT_SHA="$(sha256sum "$DOVM/identity/device-cert.json" | awk '{print $1}')"
-    T_INV="$(device_tier "$DO" "dovm-stale")"
-    T_JOIN="$(device_tier "$DOVM" "owner-mesh")"
-    if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] \
-       && [ "$KEY_SHA_BEFORE" = "$KEY_SHA_AFTER" ] \
-       && [ "$OLD_CERT_SHA" != "$NEW_CERT_SHA" ] \
-       && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ]; then
-      ok "C7: dovm-shaped stale cert re-enrolled keeping overlay.ed25519 (inv=$T_INV join=$T_JOIN)"
-    else
-      bad "C7: expected FLEET on both sides with unchanged overlay.ed25519 and refreshed cert (A_RC=$A_RC J_RC=$J_RC key_same=$([ "$KEY_SHA_BEFORE" = "$KEY_SHA_AFTER" ] && echo yes || echo no) cert_changed=$([ "$OLD_CERT_SHA" != "$NEW_CERT_SHA" ] && echo yes || echo no) inv=$T_INV join=$T_JOIN)"
-    fi
+    bad "C7: expected FLEET on both sides with unchanged overlay.ed25519 and refreshed cert (A_RC=$A_RC J_RC=$J_RC key_same=$([ "$KEY_SHA_BEFORE" = "$KEY_SHA_AFTER" ] && echo yes || echo no) cert_changed=$([ "$OLD_CERT_SHA" != "$NEW_CERT_SHA" ] && echo yes || echo no) inv=$T_INV join=$T_JOIN)"
   fi
 fi
 

@@ -7,14 +7,16 @@
 #                                            (the link and its identity, not authority)
 #   access_root  DIR                         an access store on DIR (phrase in DIR.phrase.txt,
 #                                            outside the config dir, as setup requires)
-#   access_allow DIR SUBJECT_DIR VERB...     enrol SUBJECT (owner proof) and grant it VERBs on DIR (DIR signs)
-#                                            (ACCESS_UNTIL=<unix secs> ends the enrolment and grants)
+#   access_allow DIR SUBJECT_DIR VERB...     make SUBJECT one of DIR's devices (the pair ceremony, once) and grant it
+#                                            VERBs on DIR (DIR signs); ACCESS_UNTIL=<unix secs> ends the grants
 #   access_freeze DIR SUBJECT_DIR            freeze SUBJECT with owner proof
 #   access_never DIR VERB                    switch VERB off on DIR (its own never switch)
 #   access_key   DIR                         the device key of DIR (hex)
 #
 # Every call talks to $BIN with --server "$SERVER"; HOME stays the gate's.
 # Sourced by gates; nothing here starts a daemon.
+
+source "$(dirname "${BASH_SOURCE[0]}")/ceremony.sh"
 
 access_key() {
   python3 -c "import sys;print(open(sys.argv[1],'rb').read()[-32:].hex())" "$1/overlay.ed25519"
@@ -73,16 +75,28 @@ access_confirm() {
     || { echo "access fixture: confirm failed"; cat "$1/confirm.json"; return 1; }
 }
 
+# $1 owner dir, $2 device dir. The device becomes one of the owner's devices
+# the way a person makes it one: the owner runs `add --for device`, the device
+# runs `join <code>` (lib/ceremony.sh). A device that holds a mesh of its own is
+# not joined by anyone: it is reset first, as its person would.
+access_make_device() {
+  local d=$1 s=$2
+  if [ -d "$s/access" ] || [ -f "$s/identity/device-cert.json" ]; then
+    env TUNLION_CONFIG_DIR="$s" "$BIN" reset --yes >/dev/null 2>&1 || { echo "access fixture: reset $s failed"; return 1; }
+  fi
+  own_device_by_code "$d" "$s" "member-$(basename "$s")" \
+    || { echo "access fixture: $s did not become a device of $d"; tail -5 "$WORK/member-$(basename "$s").owner.log" "$WORK/member-$(basename "$s").join.log" 2>/dev/null; return 1; }
+}
+
 access_allow() {
   local d=$1 s=$2; shift 2
   local me subj
   access_root "$d" || return 1
-  me=$(access_key "$d"); subj=$(access_key "$s")
-  if ! grep -qx "$subj" "$d/enrolled.txt" 2>/dev/null; then
-    access_owner_cmd env TUNLION_CONFIG_DIR="$d" "$BIN" enrol "$subj" ${ACCESS_UNTIL:+--until "$ACCESS_UNTIL"} --json \
-      || { echo "access fixture: enrol failed"; return 1; }
-    echo "$subj" >>"$d/enrolled.txt"
+  if ! grep -qx "$s" "$d/enrolled.txt" 2>/dev/null; then
+    access_make_device "$d" "$s" || return 1
+    echo "$s" >>"$d/enrolled.txt"
   fi
+  me=$(access_key "$d"); subj=$(access_key "$s")
   for v in "$@"; do
     case "$v" in transfer) v=files ;; mount) v=folders ;; esac
     env TUNLION_CONFIG_DIR="$d" "$BIN" grant "$subj" "$v" --on "$me" \

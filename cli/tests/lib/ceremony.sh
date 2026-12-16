@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Sourced by lib/fixture.sh and lib/access.sh.
+# --- The pair ceremony, the way two people do it ---
+# The owner (a person at a terminal) runs `add --for device --via code`; the
+# device runs `join <code>`; each answers its own prompt. Both are run on a
+# pseudo terminal, so the owner's "Add it?" is the person's yes and signs the
+# Enrol, and the device's own question is answered no. The one way a gate makes
+# a device of the owner's: no `enrol` verb, no second fixture.
+#   own_device_by_code OWNER_CONFIG_DIR JOINER_CONFIG_DIR TAG
+# Logs are $WORK/TAG.owner.log and $WORK/TAG.join.log; returns 0 when the owner
+# said the device is one of its own. Needs $BIN, $SERVER and $WORK.
+_ceremony_wait() {  # $1 file, $2 regex, $3 seconds
+  local _
+  for _ in $(seq 1 $(( $3 * 2 ))); do grep -qE "$2" "$1" 2>/dev/null && return 0; sleep 0.5; done
+  return 1
+}
+own_device_by_code() {
+  local od=$1 jd=$2 tag=$3 ofd jfd code="" ocmd jcmd p; local -a cpids=()
+  rm -f "$WORK/$tag.oin" "$WORK/$tag.jin"
+  mkfifo "$WORK/$tag.oin" "$WORK/$tag.jin"
+  exec {ofd}<>"$WORK/$tag.oin" {jfd}<>"$WORK/$tag.jin"
+  : >"$WORK/$tag.owner.log"; : >"$WORK/$tag.join.log"
+  ocmd=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$od" NO_COLOR=1 "$BIN" --server "$SERVER" add --for device --via code)
+  script -qec "$ocmd" /dev/null <&"$ofd" >"$WORK/$tag.owner.log" 2>&1 &
+  cpids+=($!)
+  if _ceremony_wait "$WORK/$tag.owner.log" "press Enter for a generated pair" 30; then
+    printf '\r' >&"$ofd"
+    _ceremony_wait "$WORK/$tag.owner.log" "tunlion.net/j#[a-z0-9-]+" 30 \
+      && code=$(grep -oE "tunlion.net/j#[a-z0-9-]+" "$WORK/$tag.owner.log" | head -1 | sed 's/.*#//')
+  fi
+  local rc=1
+  if [ -n "$code" ]; then
+    OWN_CODE=$code
+    jcmd=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$jd" NO_COLOR=1 "$BIN" --server "$SERVER" join "$code")
+    script -qec "$jcmd" /dev/null <&"$jfd" >"$WORK/$tag.join.log" 2>&1 &
+    cpids+=($!)
+    _ceremony_wait "$WORK/$tag.owner.log" "Add it\\? \\[y/N\\]" 60 && printf 'y\r' >&"$ofd"
+    _ceremony_wait "$WORK/$tag.join.log" "reachable when this window is closed" 60 && printf 'n\r' >&"$jfd"
+    _ceremony_wait "$WORK/$tag.owner.log" "is one of your devices" 60 && rc=0
+  fi
+  exec {ofd}>&- {jfd}>&-
+  for p in "${cpids[@]}"; do timeout 10 tail --pid="$p" -f /dev/null 2>/dev/null; kill "$p" 2>/dev/null; done
+  return $rc
+}

@@ -346,3 +346,6 @@ sys.exit(0 if (s.get('configured') and s.get('role')=='joined-device'
     bad "enrolment: owner still sees '$name' as uncertified"
   fi
 }
+
+# shellcheck source=cli/tests/lib/ceremony.sh
+source "$(dirname "${BASH_SOURCE[0]}")/ceremony.sh"
