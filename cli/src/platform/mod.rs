@@ -279,7 +279,7 @@ impl Paths {
         #[cfg(unix)]
         {
             let argv = match shell_user {
-                Some(user) => vec!["runuser".into(), "-l".into(), user.into()],
+                Some(user) => vec!["runuser".into(), "-l".into(), "--".into(), user.into()],
                 None => parts,
             };
             (argv, true)
@@ -1446,6 +1446,31 @@ pub fn win_pty_smoke(mode: &str) -> anyhow::Result<()> {
     #[cfg(not(windows))]
     {
         anyhow::bail!("__win-pty-smoke {mode}: the Windows PTY relay exists only on Windows")
+    }
+}
+
+/// The account this process runs as (its effective uid's login name) and
+/// whether it is root. Off Unix, the user name the environment gives, never
+/// root.
+pub(crate) fn daemon_account() -> (String, bool) {
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        let uid = unsafe { libc::geteuid() };
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        // SAFETY: getpwuid_r writes only into `pwd` and `buf`, both owned here.
+        let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+        let name = (rc == 0 && !result.is_null() && !pwd.pw_name.is_null())
+            .then(|| unsafe { CStr::from_ptr(pwd.pw_name) }.to_str().ok().map(str::to_string))
+            .flatten()
+            .unwrap_or_else(|| uid.to_string());
+        (name, process_is_root())
+    }
+    #[cfg(not(unix))]
+    {
+        (std::env::var("USERNAME").unwrap_or_else(|_| "user".into()), false)
     }
 }
 

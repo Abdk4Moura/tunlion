@@ -467,17 +467,19 @@ pub async fn open_pty(
         &pid,
         v,
         &crate::shell::admit::ShellAdmissionConfig { serving: l2_enabled },
-        || backend.user_drop_available(shell_user),
+        shell_user,
+        |eff| backend.user_drop_available(eff),
     )
     .await;
-    let (t, sid, dev, device_pub, plan) = match admission {
+    let (login, t, sid, dev, device_pub, plan) = match admission {
         crate::shell::admit::ShellAdmission::Admitted {
+            login,
             transport,
             sid,
             device,
             device_pub,
             plan,
-        } => (transport, sid, device, device_pub, plan),
+        } => (login, transport, sid, device, device_pub, plan),
         crate::shell::admit::ShellAdmission::Ignored => return,
         crate::shell::admit::ShellAdmission::Denied(d) => {
             let known = |p: &[u8; 32]| ports.store.devices_find_by_device_pub(p).is_some();
@@ -686,7 +688,7 @@ pub async fn open_pty(
     // The argv is resolved by the host's shell policy (its shell program and
     // user-drop decision), then the ONE shared attachment seam acks, reserves
     // and spawns. The library keeps the framing and session identity.
-    let shell_argv = backend.shell_argv(shell_user);
+    let shell_argv = backend.shell_argv(&login.drop_to());
     let shell_host = ShellHost::new(&shell_argv);
     let argv = if pty_cmd.is_empty() {
         shell_host.interactive_args()

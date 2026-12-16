@@ -218,6 +218,7 @@ async fn open_pty_stream(
     term: &str,
     cmd: &str,
     ask: Option<crate::consent::Ask>,
+    account: Option<&str>,
 ) -> std::result::Result<(u32, mpsc::Receiver<PipeItem>), PtyOpenError> {
     let sid = mux.alloc_sid();
     let Some(rx) = mux.register(sid).await else {
@@ -231,6 +232,9 @@ async fn open_pty_stream(
     }
     if let Some(ask) = ask {
         ctl["ask"] = ask.to_json();
+    }
+    if let Some(account) = account {
+        ctl["as"] = json!(account);
     }
     if mux.transport().send_control(&ctl).await.is_err() {
         mux.drop_stream(sid).await;
@@ -278,9 +282,10 @@ pub async fn open_pty_stream_verified(
     term: &str,
     cmd: &str,
     ask: Option<crate::consent::Ask>,
+    account: Option<&str>,
     verify: std::time::Duration,
 ) -> WarmPtyVerdict {
-    let (sid, mut rx) = match open_pty_stream(mux, session, cols, rows, term, cmd, ask).await {
+    let (sid, mut rx) = match open_pty_stream(mux, session, cols, rows, term, cmd, ask, account).await {
         Ok(v) => v,
         // A local sid refusal is bookkeeping on this end: fall back without
         // touching the link (it may carry live shells). A send failure means

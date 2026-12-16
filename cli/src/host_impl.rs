@@ -174,6 +174,9 @@ impl HostServices for CliHost {
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
         crate::is_self_uid(my_uid, peer_uid)
     }
+    fn daemon_account(&self) -> (String, bool) {
+        crate::platform::daemon_account()
+    }
     fn rejoin_unwarned(&self) -> Duration {
         crate::rejoin_unwarned()
     }

@@ -143,6 +143,9 @@ pub enum Code {
     /// The acceptor is configured to drop shells to another account
     /// (`--shell-user`) and cannot do so (it is not running as root).
     UserDropUnavailable,
+    /// The account asked for is not one this device lends, or not one the
+    /// owner's grant covers: the reason says which lock refused.
+    Account,
     /// The acceptor does not know this device at all: it claimed a pairing
     /// the acceptor no longer holds (forgotten there) or never held. Decided
     /// before any capability question, so it is never reported as a missing
@@ -264,6 +267,7 @@ impl Code {
             Code::CertRevoked => "cert-revoked",
             Code::Ceiling => "ceiling",
             Code::UserDropUnavailable => "user-drop-unavailable",
+            Code::Account => "account",
             Code::Unrecognized => "not-recognized",
             Code::Expired => "expired",
             Code::MembershipEnded => "membership-ended",
@@ -281,6 +285,7 @@ impl Code {
             "cert-revoked" => Code::CertRevoked,
             "ceiling" => Code::Ceiling,
             "user-drop-unavailable" => Code::UserDropUnavailable,
+            "account" => Code::Account,
             "not-recognized" => Code::Unrecognized,
             "expired" => Code::Expired,
             "membership-ended" => Code::MembershipEnded,
@@ -405,6 +410,8 @@ impl Refusal {
             Code::CertRevoked => "device revoked".to_string(),
             Code::Ceiling => CEILING_REASON.to_string(),
             Code::UserDropUnavailable => USER_DROP_REASON.to_string(),
+            // Worded by `Refusal::account`.
+            Code::Account => "that account is not available here".to_string(),
             Code::Unrecognized => UNRECOGNIZED_REASON.to_string(),
             // Without the time; `Refusal::expired` names it.
             Code::Expired => format!(
@@ -422,6 +429,15 @@ impl Refusal {
             reinvite: None,
             request: None,
         }
+    }
+
+    /// The refusal for an account the machine does not lend or the owner's grant
+    /// does not cover: it says which lock refused. `device` is this machine's
+    /// name for itself in the sentence.
+    pub fn account(refused: &crate::login_account::Refused, device: &str, as_name: Option<String>) -> Refusal {
+        let mut r = Refusal::new(Code::Account, as_name);
+        r.reason = crate::login_account::refusal_text(refused, device);
+        r
     }
 
     /// The refusal for a device whose invitation ended at `at`.
@@ -632,7 +648,7 @@ pub fn from_frame(v: &Value, reason_key: &str) -> (Option<Code>, Option<String>)
 mod tests {
     use super::*;
 
-    const ALL: [Code; 12] = [
+    const ALL: [Code; 13] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -640,6 +656,7 @@ mod tests {
         Code::CertRevoked,
         Code::Ceiling,
         Code::UserDropUnavailable,
+        Code::Account,
         Code::Unrecognized,
         Code::Expired,
         Code::MembershipEnded,
@@ -659,7 +676,9 @@ mod tests {
     /// plumbing carries only the string still gets the right remedy.
     #[test]
     fn canonical_reasons_map_back_to_their_code() {
-        for c in ALL {
+        // `Account`'s reason is a sentence about the lock that refused: the
+        // frame's code carries it, there is no fixed string to map back.
+        for c in ALL.into_iter().filter(|c| *c != Code::Account) {
             for n in [None, Some("p1-b".to_string())] {
                 let r = Refusal::new(c, n.clone());
                 assert_eq!(code_from_reason(&r.reason), Some(c), "{c:?} {:?}", r.reason);
@@ -668,6 +687,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_account_refusal_names_its_lock_on_the_wire() {
+        use crate::login_account::Refused;
+        let r = Refusal::account(
+            &Refused::NotLent { account: "root".into(), lent: vec!["builder".into()] },
+            "build-1",
+            Some("laptop".into()),
+        );
+        assert_eq!(r.reason, "build-1 does not lend root: it lends only builder");
+        let f = r.close_frame(7);
+        assert_eq!(f["code"], "account");
+        assert_eq!(from_frame(&f, "err"), (Some(Code::Account), Some("laptop".into())));
+        assert_eq!(f["err"], "build-1 does not lend root: it lends only builder");
     }
 
     #[test]

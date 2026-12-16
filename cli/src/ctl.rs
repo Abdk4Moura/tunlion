@@ -151,7 +151,7 @@ mod imp {
         peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
     ) -> std::result::Result<UnixStream, Option<String>> {
         let ask = crate::access_ask::pty_ask().map(|ask| ask.to_json());
-        client().try_pty_reason(peer, session, cols, rows, term, cmd, keep, ask).await
+        client().try_pty_reason(peer, session, cols, rows, term, cmd, keep, ask, crate::login_target::requested().as_deref()).await
     }
 
     pub async fn warm_pty_end_reason(session: &str) -> Option<super::WarmPtyEnd> {
@@ -382,7 +382,8 @@ mod imp {
                         let cmd = v["cmd"].as_str().unwrap_or("").to_string();
                         let ask = filament_peerloop::consent::Ask::from_json(&v["ask"]);
                         let keep = v["keep"].as_bool().unwrap_or(false);
-                        ReqKind::Pty { peer, session, cols, rows, term, cmd, ask, keep }
+                        let account = v["as"].as_str().filter(|a| tunlion_objects::account_name_ok(a)).map(str::to_string);
+                        ReqKind::Pty { peer, session, cols, rows, term, cmd, ask, keep, account }
                     }
                     Some("resize") => {
                         let Some(session) = v["session"].as_str().map(str::to_string) else { return };
@@ -426,7 +427,8 @@ mod imp {
                         }
                         let tty = v["tty"].as_bool().unwrap_or(false);
                         let ask = filament_peerloop::consent::Ask::from_json(&v["ask"]);
-                        ReqKind::Exec { peer, argv, cwd, env, tty, ask }
+                        let account = v["as"].as_str().filter(|a| tunlion_objects::account_name_ok(a)).map(str::to_string);
+                        ReqKind::Exec { peer, argv, cwd, env, tty, ask, account }
                     }
                     Some("send-link") => {
                         // Bounded like exec: a local 0600 socket, but a list

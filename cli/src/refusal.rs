@@ -348,6 +348,8 @@ pub(crate) fn remedy_for(
             ),
             None,
         ),
+        // The reason names the lock that refused; no command here changes it.
+        Code::Account => (String::new(), None),
         Code::UserDropUnavailable => (
             format!(
                 "'{peer}' is set to run shells as a separate account (--shell-user), which needs it to run as root. On '{peer}', restart `tunlion up` as root, or drop --shell-user."
@@ -541,6 +543,10 @@ pub(crate) fn explain_with(
     if code == Code::Lockdown {
         return lockdown_text(peer);
     }
+    // One sentence: the lock that refused, from the acceptor's own words.
+    if code == Code::Account {
+        return format!("'{peer}' refused {verb}: {reason}");
+    }
     // An older peer's "serving is off" carried its own (wrong) command, which
     // would sit above the right one; say the cause in this build's words.
     let reason = match code {
@@ -574,7 +580,7 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 12] = [
+    const ALL: [Code; 13] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -582,6 +588,7 @@ mod tests {
         Code::CertRevoked,
         Code::Ceiling,
         Code::UserDropUnavailable,
+        Code::Account,
         Code::Unrecognized,
         Code::Expired,
         Code::MembershipEnded,

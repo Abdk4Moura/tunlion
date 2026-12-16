@@ -152,10 +152,10 @@ async fn pty_open_in_our_half_is_accepted_as_before() {
     let open = |sid: u32| json!({ "type": "pty-open", "sid": sid, "cols": 80, "rows": 24 });
     let before = counted();
     // No grant on this link: both halves reach the gate and are denied there.
-    let v = admit_pty_open(&mut c, PID, &open(ours(9)), &cfg, || false).await;
+    let v = admit_pty_open(&mut c, PID, &open(ours(9)), &cfg, &None, |_| false).await;
     assert!(matches!(v, ShellAdmission::Denied(_)), "our half reaches the gate");
     assert!(counted() > before);
-    let v = admit_pty_open(&mut c, PID, &open(theirs(9)), &cfg, || false).await;
+    let v = admit_pty_open(&mut c, PID, &open(theirs(9)), &cfg, &None, |_| false).await;
     assert!(matches!(v, ShellAdmission::Denied(_)));
 }
 
@@ -170,7 +170,7 @@ async fn exec_open_in_our_half_is_accepted_as_before() {
     };
     let before = counted();
     for (sid, err_sid) in [(ours(3), theirs(4)), (theirs(3), ours(4)), (theirs(3), theirs(4))] {
-        let v = admit_exec_open(&mut c, PID, &open(sid, err_sid), &cfg).await;
+        let v = admit_exec_open(&mut c, PID, &open(sid, err_sid), &cfg, &None).await;
         assert!(matches!(v, ShellAdmission::Denied(_)), "sid {sid:#x} err_sid {err_sid:#x}");
     }
     assert!(counted() >= before + 2, "both our-half sids are counted");

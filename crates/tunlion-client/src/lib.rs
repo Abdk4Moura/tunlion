@@ -280,6 +280,7 @@ mod imp {
             &self,
             peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
             ask: Option<Value>,
+            account: Option<&str>,
         ) -> std::result::Result<UnixStream, Option<String>> {
             if reuse_disabled() {
                 return Err(None);
@@ -295,6 +296,9 @@ mod imp {
             }
             if let Some(ask) = ask {
                 req["ask"] = ask;
+            }
+            if let Some(account) = account {
+                req["as"] = json!(account);
             }
             let mut line = serde_json::to_vec(&req).map_err(|_| None)?;
             line.push(b'\n');

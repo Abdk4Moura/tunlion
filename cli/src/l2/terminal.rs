@@ -645,6 +645,9 @@ async fn pty_attach_once(
             if let Some(ask) = crate::access_ask::pty_ask().filter(|_| !resume) {
                 ctl["ask"] = ask.to_json();
             }
+            if let Some(account) = crate::login_target::requested() {
+                ctl["as"] = json!(account);
+            }
             ctl
         })
         .await?;

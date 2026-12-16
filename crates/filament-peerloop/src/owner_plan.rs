@@ -212,8 +212,41 @@ pub fn use_verb(s: &str) -> Option<tunlion_objects::Verb> {
 /// The grant an owner signs: the ONE place its fields are put together, for
 /// the terminal and the phone. `intro` is a pairing the grantee rests on, for
 /// a grantee that is no member (the terminal attaches it). Pure.
-pub fn grant_object(from: Grantee, verb: GrantVerb, target: Target, until: Option<u64>, intro: Option<tunlion_objects::Hash>) -> Grant {
-    Grant { accounts: None, intro, from, verb, target, until }
+pub fn grant_object(
+    from: Grantee,
+    verb: GrantVerb,
+    target: Target,
+    until: Option<u64>,
+    intro: Option<tunlion_objects::Hash>,
+    accounts: Option<tunlion_objects::Accounts>,
+) -> Grant {
+    Grant { accounts, intro, from, verb, target, until }
+}
+
+/// The accounts a shell grant names, from how the owner spells them:
+/// `*` (any lent account but root, for the owner's own devices only) or
+/// account names separated by commas (root only ever by name). Pure.
+pub fn parse_accounts(spec: &str) -> Result<tunlion_objects::Accounts, String> {
+    let spec = spec.trim();
+    if spec == "*" {
+        return Ok(tunlion_objects::Accounts::Any);
+    }
+    let names: Vec<&str> = spec.split(',').map(str::trim).collect();
+    if let Some(bad) = names.iter().find(|n| !tunlion_objects::account_name_ok(n)) {
+        return Err(format!("'{bad}' is not a possible account name; name accounts as builder,root or * for any account but root"));
+    }
+    tunlion_objects::Accounts::named(names).ok_or_else(|| "name at least one account".to_string())
+}
+
+/// Why a grant to a shell on accounts is refused before it is signed: a
+/// wildcard is only for the owner's own devices (`owner_device`: the grantee
+/// is one), and only a shell names accounts. Pure.
+pub fn accounts_refusal(verb: &GrantVerb, accounts: &tunlion_objects::Accounts, owner_device: bool) -> Option<String> {
+    if *verb != GrantVerb::Use(tunlion_objects::Verb::Shell) {
+        return Some("only a shell grant names accounts".into());
+    }
+    (matches!(accounts, tunlion_objects::Accounts::Any) && !owner_device)
+        .then(|| "a wildcard account is only for your own devices; name the accounts for anyone else".into())
 }
 
 /// Why a grant from `from` on `target` is refused without an intro: a device

@@ -110,9 +110,18 @@ pub(crate) fn grant_text(g: &Grant) -> String {
         "from {} may {} on {} {}",
         grantee_text(&g.from),
         verb_text(&g.verb),
-        target_text(&g.target),
+        format!("{}{}", target_text(&g.target), filament_peerloop::owner_words::accounts_words(&g.accounts)),
         until_text(g.until)
     ))
+}
+
+/// `--on builder,root@device`: the accounts before the last `@`, the target
+/// after it. No `@` names no accounts (the device's default account). Pure.
+fn split_on(on: Option<&str>) -> (Option<&str>, Option<&str>) {
+    match on.and_then(|o| o.rsplit_once('@')) {
+        Some((accounts, target)) => (Some(accounts), Some(target)),
+        None => (None, on),
+    }
 }
 
 /// What a shell grant on this device prints when it is an owner device.
@@ -154,6 +163,13 @@ pub(crate) fn owner_shell_warning(
     // group name plus a long petname can still reach the 120-character display
     // bound, which cuts the tail.
     Some(crate::access_target::shown(&format!("{who} may open a shell on {on} as {account}.")))
+}
+
+/// Is `d` one of the owner's own devices, as the engine sees it now?
+fn owner_enrolled_here(ps: &PersistentAccessStore, me: &DeviceKey, d: &DeviceKey) -> bool {
+    let now = now_utc_secs();
+    let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    b.engine(now).owner_enrolled(&device_id(d))
 }
 
 /// Whether the grant target covers an owner device, as the engine sees it now.
@@ -198,12 +214,33 @@ pub(crate) async fn grant_cmd(
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    let (accounts_spec, on_target) = split_on(on.as_deref());
+    let from_g = parse_grantee(&from, ps.store())?;
+    let accounts = match accounts_spec {
+        None => None,
+        Some(spec) => {
+            let accounts = match filament_peerloop::owner_plan::parse_accounts(spec) {
+                Ok(a) => a,
+                Err(e) => bail_usage!("{e}"),
+            };
+            let owner_device = match &from_g {
+                Grantee::Device(d) => owner_enrolled_here(&ps, &me, d),
+                Grantee::All => true,
+                _ => false,
+            };
+            if let Some(why) = filament_peerloop::owner_plan::accounts_refusal(&verb, &accounts, owner_device) {
+                bail_usage!("{why}");
+            }
+            Some(accounts)
+        }
+    };
     let mut grant = filament_peerloop::owner_plan::grant_object(
-        parse_grantee(&from, ps.store())?,
+        from_g,
         verb,
-        parse_target(on.as_deref(), me, ps.store())?,
+        parse_target(on_target, me, ps.store())?,
         until,
         None,
+        accounts,
     );
     if matches!(grant.verb, GrantVerb::Route(_)) && !matches!(grant.target, Target::Device(_)) {
         bail_usage!("a route grant is on one device (the router): --on <device>");

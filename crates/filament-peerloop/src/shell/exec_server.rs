@@ -914,16 +914,18 @@ pub async fn handle_exec_open(
         pid,
         v,
         &ShellAdmissionConfig { serving },
+        shell_user,
     )
     .await;
-    let (t, sid, device, device_pub, req) = match admission {
+    let (login, t, sid, device, device_pub, req) = match admission {
         ShellAdmission::Admitted {
+            login,
             transport,
             sid,
             device,
             device_pub,
             plan,
-        } => (transport, sid, device, device_pub, plan),
+        } => (login, transport, sid, device, device_pub, plan),
         ShellAdmission::Ignored => return false,
         ShellAdmission::Denied(d) => {
             let reason = d.reason.clone();
@@ -1036,7 +1038,7 @@ pub async fn handle_exec_open(
         stdin_rx,
         exec_ctl,
         authz,
-        shell_user.clone(),
+        login.drop_to(),
         process,
         host,
         log,

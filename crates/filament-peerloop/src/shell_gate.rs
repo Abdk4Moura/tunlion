@@ -19,6 +19,8 @@ pub struct ShellGate {
     /// The device key the link authenticated.
     pub device_pub: Option<[u8; 32]>,
     pub verdict: Verdict,
+    /// What the owner's grants say about the accounts this peer may log in as.
+    pub cover: tunlion_access::ShellCover,
     /// True when the peer presented a non-self certificate whose `user_pub`
     /// does not match this device's current registry owner authority.
     pub stale_cert: bool,
@@ -67,7 +69,12 @@ pub fn shell_gate(conn: &Conn, pid: &str) -> ShellGate {
         device_pub,
         &access_gate::use_ask(Verb::Shell),
     );
-    ShellGate { device, device_pub, verdict, stale_cert }
+    let cover = if verdict.allowed {
+        access_gate::shell_cover_for(conn.host.as_ref(), conn.access_cache(), device_pub)
+    } else {
+        tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false }
+    };
+    ShellGate { device, device_pub, verdict, cover, stale_cert }
 }
 
 /// The authenticated scope of one terminal: the device key its link
@@ -295,6 +302,41 @@ mod tests {
     /// its key name, from the one naming path (`Conn::link_peer_name`). Without
     /// one, `ask_subject` found no subject and an ask by such a member (an
     /// `exec --request` from a device the owner made) was never filed.
+    /// The account a shell opens as is the machine's lend set intersected with
+    /// what the owner's live grants cover, decided from the real gate: a grant
+    /// that names none covers the default account only, a wildcard never root.
+    #[tokio::test]
+    async fn the_gate_carries_the_owners_account_say_into_the_login_decision() {
+        use crate::shell::admit::login_for;
+        use tunlion_objects::Accounts;
+        let root_daemon = ("root".to_string(), true);
+        let lent = Some("builder,alice,root".to_string());
+        // A plain shell grant: the default account only (builder, never root).
+        let rig = Rig::new();
+        rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let g = announced_gate(&rig, rig.peer).await;
+        assert_eq!(login_for(&root_daemon, None, &g, &lent, "build-1").unwrap().account, "builder");
+        assert!(login_for(&root_daemon, Some("alice"), &g, &lent, "build-1").is_err(), "alice is not covered");
+        // Any: any lent account, root excluded, for an owner's own device.
+        let rig = Rig::new();
+        rig.mesh.grant_as(rig.peer, tunlion_objects::Verb::Shell, Some(Accounts::Any));
+        let g = announced_gate(&rig, rig.peer).await;
+        assert!(g.cover.owner_device, "the rig's peer is one of the owner's devices");
+        assert_eq!(login_for(&root_daemon, Some("alice"), &g, &lent, "build-1").unwrap().account, "alice");
+        assert!(matches!(
+            login_for(&root_daemon, Some("root"), &g, &lent, "build-1").unwrap_err().reason.as_str(),
+            r if r.contains("your grant does not cover root")
+        ));
+        // Named, root by name.
+        let rig = Rig::new();
+        rig.mesh.grant_as(rig.peer, tunlion_objects::Verb::Shell, Accounts::named(["root"]));
+        let g = announced_gate(&rig, rig.peer).await;
+        assert_eq!(login_for(&root_daemon, Some("root"), &g, &lent, "build-1").unwrap().account, "root");
+        // The machine's lock: not lent is refused whatever the grant says.
+        let r = login_for(&root_daemon, Some("bob"), &g, &lent, "build-1").unwrap_err();
+        assert_eq!(r.reason, "build-1 does not lend bob: it lends only builder, alice, root");
+    }
+
     #[tokio::test]
     async fn a_member_known_only_by_its_key_may_ask() {
         let rig = Rig::new();
@@ -491,7 +533,7 @@ mod missing_grant_tests {
 
     fn gate(reason: Reason, stale_cert: bool) -> ShellGate {
         ShellGate {
-            device: Some("build-2".into()),
+            cover: tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false },            device: Some("build-2".into()),
             device_pub: Some([1; 32]),
             verdict: Verdict { allowed: false, reason, until: None, ended: None },
             stale_cert,

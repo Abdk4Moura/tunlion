@@ -39,7 +39,7 @@ pub enum ReqKind {
     /// `keep`: the client NAMED this session (`TUNLION_SHELL_SESSION`) so a
     /// later run can pick it up. When such a client goes away the bridge
     /// DETACHES the remote session instead of ending it (#927).
-    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String, ask: Option<crate::consent::Ask>, keep: bool },
+    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String, ask: Option<crate::consent::Ask>, keep: bool, account: Option<String> },
     /// Relay a window-size change to an already-open warm PTY (by `session`).
     Resize { session: String, cols: u16, rows: u16 },
     /// Why a finished warm PTY bridge ended, if the peer sent a scoped close.
@@ -66,6 +66,8 @@ pub enum ReqKind {
         /// The asker chose to ask for access if it is refused (`--request`,
         /// the ask line). Carried on the `exec-open` as `ask`.
         ask: Option<crate::consent::Ask>,
+        /// The account asked for (`account@device`); the acceptor decides.
+        account: Option<String>,
     },
     /// Carry a one-shot `send` over the daemon's existing direct link to `peer`
     /// (see `l2::warm_send`). `ids` are the transfer ids the client will offer;

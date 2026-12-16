@@ -966,11 +966,12 @@ pub async fn handle_warm_pty(
         cmd,
         ask,
         keep,
+        account,
     } = &req.kind
     else {
         return;
     };
-    let (peer, session, cols, rows, term, cmd, ask, keep) = (
+    let (peer, session, cols, rows, term, cmd, ask, keep, account) = (
         peer.clone(),
         session.clone(),
         *cols,
@@ -979,6 +980,7 @@ pub async fn handle_warm_pty(
         cmd.clone(),
         *ask,
         *keep,
+        account.clone(),
     );
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         log_warm_miss(conn, &peer);
@@ -1001,7 +1003,7 @@ pub async fn handle_warm_pty(
     // blocks the event loop (F8).
     tokio::spawn(async move {
         let verdict =
-            crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, ask, verify)
+            crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, ask, account.as_deref(), verify)
                 .await;
         if !warm_pty_keeps_link(&verdict) {
             let _ = tx.send(filament_transport::net::Ev::DropLink(pid.clone()));

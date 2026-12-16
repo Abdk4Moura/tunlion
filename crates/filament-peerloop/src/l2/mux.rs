@@ -1810,6 +1810,7 @@ mod tests {
                 "xterm",
                 "",
                 None,
+                None,
                 Duration::from_millis(50),
             )
             .await;
@@ -1864,7 +1865,7 @@ mod tests {
                     m.on_close(L2_SID_BASE, Some(reason)).await;
                 });
                 crate::l2::open_pty_stream_verified(
-                    &mux, "s", 80, 24, "xterm", "", None, Duration::from_secs(5),
+                    &mux, "s", 80, 24, "xterm", "", None, None, Duration::from_secs(5),
                 )
                 .await
             }
@@ -1910,7 +1911,7 @@ mod tests {
         #[cfg(unix)]
         {
             let verdict = crate::l2::open_pty_stream_verified(
-                &mux, "s", 80, 24, "xterm", "", None, Duration::from_millis(50),
+                &mux, "s", 80, 24, "xterm", "", None, None, Duration::from_millis(50),
             )
             .await;
             assert!(matches!(verdict, crate::l2::WarmPtyVerdict::LinkDead));

@@ -726,6 +726,20 @@ fn is_add_kind(who: &str) -> bool {
     matches!(who.trim().to_ascii_lowercase().as_str(), "" | "device" | "person" | "runner")
 }
 
+/// `account@device` on a verb that opens a shell: the account is kept for the
+/// request, the device goes on to name resolution.
+fn account_split(arg: Option<String>) -> Result<Option<String>> {
+    let Some(arg) = arg else { return Ok(None) };
+    match crate::login_target::split(&arg) {
+        Ok((Some(account), device)) => {
+            crate::login_target::set_requested(account);
+            Ok(Some(device.to_string()))
+        }
+        Ok((None, _)) => Ok(Some(arg)),
+        Err(e) => crate::bail_usage!("{e}"),
+    }
+}
+
 /// Apply both rules to a parsed command, once, before it runs: names the
 /// person gives a device are normalized, and names that select an existing
 /// device are resolved to the stored spelling.
@@ -742,9 +756,11 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
         v.map(|d| resolve_arg_in(&d, &known())).transpose()
     };
     Ok(match cmd {
-        Cmd::Shell { peer, ssh, request, for_, args } => Cmd::Shell { peer: opt(peer, &mut known)?, ssh, request, for_, args },
+        Cmd::Shell { peer, ssh, request, for_, args } => {
+            Cmd::Shell { peer: opt(account_split(peer)?, &mut known)?, ssh, request, for_, args }
+        }
         Cmd::Exec { peer, shell, tty, cwd, env, request, for_, argv } => {
-            Cmd::Exec { peer: opt(peer, &mut known)?, shell, tty, cwd, env, request, for_, argv }
+            Cmd::Exec { peer: opt(account_split(peer)?, &mut known)?, shell, tty, cwd, env, request, for_, argv }
         }
         Cmd::Reach { dev, until_direct, timeout, json, socks } => {
             // `reach dev:port` is refused by the verb itself with a pointer to

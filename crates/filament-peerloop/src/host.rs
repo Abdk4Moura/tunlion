@@ -409,6 +409,12 @@ pub trait HostServices: Send + Sync + 'static {
     /// asks once an overlay is up, and an empty label is a true "no name"
     /// rather than an invented one.
     #[cfg(feature = "mesh")]
+    /// The account this daemon runs as and whether it is root (the only kind
+    /// that can switch accounts). A host that cannot tell reports a plain,
+    /// non-root `daemon`.
+    fn daemon_account(&self) -> (String, bool) {
+        ("daemon".to_string(), false)
+    }
     fn hostname(&self) -> String {
         String::new()
     }

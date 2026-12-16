@@ -164,6 +164,17 @@ pub fn devices_in(o: &Object) -> Vec<DeviceKey> {
     out
 }
 
+/// The accounts a shell grant covers, as the words that follow its target
+/// (`" as builder, root"`; nothing when it names none, which is the device's
+/// default account). Pure.
+pub fn accounts_words(a: &Option<tunlion_objects::Accounts>) -> String {
+    match a {
+        None => String::new(),
+        Some(tunlion_objects::Accounts::Any) => " as any account but root".to_string(),
+        Some(tunlion_objects::Accounts::Named(v)) => format!(" as {}", v.join(", ")),
+    }
+}
+
 pub fn verb_words(v: &Verb) -> &'static str {
     match v {
         Verb::Files => "send files to",
@@ -228,7 +239,7 @@ pub fn sentence(o: &Object, names: &Names, now: u64, tz: &FixedOffset) -> String
         }
         Object::Grant(g) => {
             let what = match &g.verb {
-                GrantVerb::Use(v) => format!("{} {}", verb_words(v), target(&g.target)),
+                GrantVerb::Use(v) => format!("{} {}{}", verb_words(v), target(&g.target), accounts_words(&g.accounts)),
                 GrantVerb::Connect => format!("connect to {}", target(&g.target)),
                 GrantVerb::Route(p) => format!("route {}/{} through {}", p.addr(), p.len(), target(&g.target)),
             };

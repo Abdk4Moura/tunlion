@@ -408,6 +408,9 @@ async fn exec_once(
         if let Some(ask) = opts.ask {
             f["ask"] = ask.to_json();
         }
+        if let Some(account) = crate::login_target::requested() {
+            f["as"] = json!(account);
+        }
         f
     };
     t.send_control(&frame).await?;

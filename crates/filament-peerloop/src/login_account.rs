@@ -36,6 +36,14 @@ pub struct Login {
     pub switch: bool,
 }
 
+impl Login {
+    /// The account to switch to, or `None` when the daemon already runs as it:
+    /// what the spawn path calls its user drop.
+    pub fn drop_to(&self) -> Option<String> {
+        self.switch.then(|| self.account.clone())
+    }
+}
+
 /// Which lock refused, in words that name it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -47,6 +55,26 @@ pub enum Refused {
     NotCovered { account: String, covered: Vec<String> },
     /// Nothing is lent that can be the default.
     NothingLent,
+}
+
+/// The sentence for a refusal, naming the lock that refused. `device` is the
+/// machine's own name. Pure.
+pub fn refusal_text(r: &Refused, device: &str) -> String {
+    let list = |v: &[String]| match v {
+        [] => "no account".to_string(),
+        [one] => one.clone(),
+        _ => v.join(", "),
+    };
+    match r {
+        Refused::NotAName => "that is not a possible account name".to_string(),
+        Refused::NotLent { account, lent } => {
+            format!("{device} does not lend {account}: it lends only {}", list(lent))
+        }
+        Refused::NotCovered { account, covered } => {
+            format!("your grant does not cover {account}: it covers {}", list(covered))
+        }
+        Refused::NothingLent => format!("{device} lends no account"),
+    }
 }
 
 /// The accounts the machine lends: the setting's names that this daemon can

@@ -176,6 +176,9 @@ mod imp {
         if let Some(ask) = opts.ask {
             req["ask"] = ask.to_json();
         }
+        if let Some(account) = crate::login_target::requested() {
+            req["as"] = json!(account);
+        }
         if let Some(cwd) = &opts.cwd {
             req["cwd"] = json!(cwd.to_string_lossy());
         }

@@ -890,6 +890,47 @@ pub fn decide_for(
     decide_or_busy(host, cache, peer, ask, true).unwrap_or(Verdict::refused(Reason::NoChain))
 }
 
+/// What the owner's grants say about the accounts `peer` may log in as for a
+/// shell here (see `tunlion_access::Engine::shell_cover`), read from the same
+/// snapshot a decision is. An unreadable store or no store covers nothing: the
+/// default account only, and the shell gate has already decided whether there
+/// is a shell at all.
+pub fn shell_cover_for(host: &dyn HostServices, cache: &SharedAccessStore, peer: Option<DeviceKey>) -> tunlion_access::ShellCover {
+    let none = tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false };
+    let (Some(peer), Some(self_key)) = (peer, host.device_pubkey_bytes()) else { return none };
+    let dir = host.config_dir();
+    if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
+        return none;
+    }
+    let now = host.now_secs();
+    match cache.decision_snapshot(&dir) {
+        Some(snap) => shell_cover_in_at(&snap.store, &snap.local, &self_key, &peer, now),
+        None => cache
+            .with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
+                Ok(shell_cover_in_at(ps.store(), ps.local_state(), &self_key, &peer, now))
+            })
+            .unwrap_or(none),
+    }
+}
+
+/// [`shell_cover_for`] over a held store. Pure.
+pub fn shell_cover_in_at(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> tunlion_access::ShellCover {
+    let none = tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false };
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return none };
+    let me = access_store::device_id(self_key);
+    let mut b = access_store::bridge_store(
+        store,
+        Some(self_key),
+        local,
+        BTreeMap::from([(me.clone(), Ports::Any)]),
+        BTreeMap::from([(me.clone(), Interfaces { addrs: Vec::new(), subnets: Vec::new() })]),
+        overlay_prefixes(),
+        now,
+    );
+    apply_lockdown(&mut b.local, &me);
+    b.engine(now).shell_cover(&me, &access_store::device_id(peer))
+}
+
 /// A RECHECK of something already admitted, against the published
 /// snapshot: a cut is seen by the rechecks after the lane publishes it.
 /// Every answer, a refusal included, is `decide_for`'s.
@@ -1385,7 +1426,12 @@ pub(crate) mod test_store {
 
         /// An owner-signed grant on this device to `subject` for `verb`.
         pub(crate) fn grant(&self, subject: DeviceKey, verb: tunlion_objects::Verb) -> tunlion_objects::Hash {
-            self.owner(Object::Grant(Grant { accounts: None,
+            self.grant_as(subject, verb, None)
+        }
+
+        /// A shell grant that names accounts.
+        pub(crate) fn grant_as(&self, subject: DeviceKey, verb: tunlion_objects::Verb, accounts: Option<tunlion_objects::Accounts>) -> tunlion_objects::Hash {
+            self.owner(Object::Grant(Grant { accounts,
                 intro: None,
                 from: Grantee::Device(subject),
                 verb: GrantVerb::Use(verb),

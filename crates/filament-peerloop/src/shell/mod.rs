@@ -99,8 +99,8 @@ impl ShellHost {
         // operator asked for <user>. Keep the whole drop prefix instead.
         if self.is_user_drop() {
             let mut args = self.argv.clone();
-            args.push("-c".into());
-            args.push(cmd.to_string());
+            let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+            args.splice(at..at, ["-c".to_string(), cmd.to_string()]);
             return args;
         }
         let mut args = vec![self.argv[0].clone()];
@@ -161,11 +161,14 @@ mod tests {
     // `runuser -c <cmd>` runs the command as root.
     #[test]
     fn shell_host_exec_keeps_the_shell_user_drop() {
-        let sh = ShellHost::new(&["runuser".into(), "-l".into(), "nobody".into()]);
+        // The account follows `--`: whatever it is, runuser reads it as a name,
+        // never as an option. The command goes before `--` (after it, it
+        // would be a second positional).
+        let sh = ShellHost::new(&["runuser".into(), "-l".into(), "--".into(), "nobody".into()]);
         assert_eq!(
             sh.exec_cmd_args("id -un"),
-            vec!["runuser", "-l", "nobody", "-c", "id -un"]
+            vec!["runuser", "-l", "-c", "id -un", "--", "nobody"]
         );
-        assert_eq!(sh.interactive_args(), vec!["runuser", "-l", "nobody"]);
+        assert_eq!(sh.interactive_args(), vec!["runuser", "-l", "--", "nobody"]);
     }
 }

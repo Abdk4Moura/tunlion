@@ -355,7 +355,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
             let mut members: std::collections::BTreeSet<DeviceKey> =
                 filament_peerloop::access_store::member_keys(ps.store(), Some(&me), ps.local_state(), now).into_iter().collect();
             members.insert(me);
-            let grant = grant_object(Grantee::Device(from), verb, Target::Device(device), req.until, None);
+            let grant = grant_object(Grantee::Device(from), verb, Target::Device(device), req.until, None, None);
             let dir_owned = dir.to_path_buf();
             let who = move |d: &DeviceKey| owner_key::device_label(&dir_owned, d);
             if let Some(why) = grant_refusal(&members, &grant.from, &grant.target, &who) {
