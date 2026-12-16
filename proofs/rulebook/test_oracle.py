@@ -176,5 +176,30 @@ class LoginAccounts(unittest.TestCase):
         self.assertEqual(self.ask([["builder"]], True, "-p")[0], "not-a-name")
 
 
+class EveryActionIsDrivable(unittest.TestCase):
+    """The real drivers take the arguments the journeys give them. A fixed
+    journey that the real mesh cannot even start (`do_legacy_join(label)` for
+    an action `{"d": "b"}`) is a harness defect, found only in CI otherwise."""
+
+    def test_each_journey_step_binds_to_its_real_driver(self):
+        import inspect
+        from proofs.rulebook import journeys, real
+        steps = []
+        for name, spec in {**journeys.JOURNEYS, **journeys.FLEET_JOURNEYS}.items():
+            actions = spec[-1] if isinstance(spec, tuple) else spec
+            steps += [(name, a) for a in actions]
+        bad = []
+        for name, (act, args) in steps:
+            fn = getattr(real.LocalMesh, "do_" + act, None)
+            if fn is None:
+                bad.append(f"{name}: no do_{act}")
+                continue
+            try:
+                inspect.signature(fn).bind(None, {}, **args)
+            except TypeError as e:
+                bad.append(f"{name}: do_{act}{args}: {e}")
+        self.assertEqual(sorted(set(bad)), [])
+
+
 if __name__ == "__main__":
     unittest.main()

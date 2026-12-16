@@ -350,14 +350,14 @@ class LocalMesh:
     def do_owned_join(self, st, d):
         self._key_join(st, d, ["--own-devices", "--name", m.host_name(d)])
 
-    def do_legacy_join(self, st, label):
+    def do_legacy_join(self, st, d):
         """The legacy invitation file, by the PREVIOUS build's own flow: the
         owner mints it (`add --for device --out FILE`), the joiner claims it
         (`join FILE`). The record it leaves is the one the owner's fleet has."""
-        owner, j = self.owner_of(st), self.devs[label]
+        owner, j = self.owner_of(st), self.devs[d]
         assert owner.version == m.PREVIOUS and j.version == m.PREVIOUS, "the invitation file is the previous build's flow"
-        self.run(j, ["set", "name", m.host_name(label)])
-        f = os.path.join(self.root, f"{label}-invite.txt")
+        self.run(j, ["set", "name", m.host_name(d)])
+        f = os.path.join(self.root, f"{d}-invite.txt")
         rc, out = self.run(owner, ["add", "--for", "device", "--out", f, "--yes"], timeout=60)
         assert rc == 0 and os.path.exists(f), "add --for device --out failed: " + out[-400:]
         rc, out = self.run(j, ["join", f, "--yes"], timeout=120, daemon=True)
