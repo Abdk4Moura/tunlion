@@ -266,7 +266,10 @@ def expect(s: State) -> dict:
             if a == b:
                 continue
             k = f"{a}>{b}"
-            reach = a in on and b in on and not separated(s, a, b)
+            # A device that joined with a group key is a member, nothing more:
+            # no L3 reach, no name, until a grant gives it some (F54: the
+            # product's answer, found by the group_join journey).
+            reach = a in on and b in on and not separated(s, a, b) and GROUP not in (s.d(a).hist, s.d(b).hist)
             l3[k] = reach
             dns[k] = reach
             links[k] = "up" if reach else "down"
@@ -274,7 +277,9 @@ def expect(s: State) -> dict:
             sends[k] = _why(s, a, b, need_grant=False)
     # A name is one device's: a reset device's earlier self is still a member
     # (offline) under the name, so its replacement is listed `name-<key>` by the others.
-    names = {a: {b: s.d(b).name + (NAME_SUFFIX if s.d(b).ghost and b != a else "") for b in members} for a in on}
+    # A group-key member's name is whatever it calls itself, no owner signed one.
+    named = [b for b in members if s.d(b).hist != GROUP]
+    names = {a: {b: s.d(b).name + (NAME_SUFFIX if s.d(b).ghost and b != a else "") for b in named} for a in on}
     return {
         "members": members,
         "l3": l3, "dns": dns, "links": links,

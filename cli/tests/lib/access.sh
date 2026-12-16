@@ -24,7 +24,7 @@ access_key() {
 access_identity() {
   [ -f "$1/overlay.ed25519" ] && [ -f "$1/identity/device-cert.json" ] && return 0
   mkdir -p "$1"
-  env TUNLION_CONFIG_DIR="$1" "$BIN" setup --posture files --primary-device --name "$2" --phrase-out "$1/rec.txt" --yes >/dev/null 2>&1 \
+  env TUNLION_CONFIG_DIR="$1" "$BIN" setup --posture files --primary-device --name "$2" --phrase-out "$1.rec.txt" --yes >/dev/null 2>&1 \
     || { echo "access fixture: init $2 failed"; return 1; }
 }
 

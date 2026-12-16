@@ -54,9 +54,36 @@ EXEC_REASONS = [
     ("exec", {"a": "a", "b": "b"}),
 ]
 
+# A device that joined with a group join key is a member through the key, not
+# one of the owner's devices; it still reaches the others and they reach it.
+# (F54: no fixed journey ran group_join; the DNS agent's a<>c divergence after
+# setup a, group_join c came from the random sequences.)
+GROUP_JOIN = [
+    ("setup", {"d": "a"}),
+    ("group_join", {"d": "c"}),
+    ("ping_ip", {"a": "a", "b": "c"}),
+    ("ping_ip", {"a": "c", "b": "a"}),
+    ("ping_name", {"a": "a", "b": "c"}),
+    ("ping_name", {"a": "c", "b": "a"}),
+]
+
+# A restart of a device is not a change of mesh: the device is the same member
+# under the same name and still reaches, and is reached by, the others.
+RESTART = [
+    ("setup", {"d": "a"}),
+    ("owned_join", {"d": "b"}),
+    ("restart", {"d": "b"}),
+    ("ping_ip", {"a": "a", "b": "b"}),
+    ("ping_name", {"a": "b", "b": "a"}),
+    ("restart", {"d": "a"}),
+    ("ping_ip", {"a": "b", "b": "a"}),
+]
+
 JOURNEYS = {
     "code_join_then_owner_add": (["a", "b", "c"], CODE_JOIN_THEN_OWNER_ADD),
     "signed_names": (["a", "b", "c"], SIGNED_NAMES),
     "reset_legacy": (["a", "b"], RESET_LEGACY),
     "exec_reasons": (["a", "b"], EXEC_REASONS),
+    "group_join": (["a", "c"], GROUP_JOIN),
+    "restart": (["a", "b"], RESTART),
 }
