@@ -84,6 +84,7 @@ pub const PROVEN_CHALLENGE_DEADLINE: Duration = Duration::from_secs(3);
 // (`use super::*`). Everything that was public here is re-exported below at
 // the same path; what was private is `pub(super)`, the same reach as before
 // (this module and its submodules).
+mod announce_gate;
 mod binding;
 mod code_stream;
 mod completion;
