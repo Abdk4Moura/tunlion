@@ -574,30 +574,28 @@ pub async fn spawn_pty_session(
                     // the terminal, then close with a reason so the initiator
                     // surfaces a nonzero exit rather than a clean one (#223).
                     // A lapsed deadline ends it too; unresolvable is no opinion.
-                    let lapsed =
-                        matches!(crate::identity_state::peer_liveness_alive(idev.as_ref()), Some(false));
-                    let cut = crate::identity_state::live_session_cut(idev.as_ref());
                     let grant_gone = terminal_scope.as_ref().is_some_and(|scope| {
                         scope.withdrawn(&crate::host_impl::CliHost)
                     });
                     let store_cut = idev.as_ref().is_some_and(|dk| {
                         access_cut.as_ref().is_some_and(|store| store.is_peer_cut(dk))
                     });
-                    if cut.is_some() || lapsed || grant_gone || store_cut {
-                        let reason = match cut {
-                            Some(c) => c.reason_for(idev.as_ref()),
-                            None if store_cut => crate::capability::REVOKED_REASON.to_string(),
-                            None if grant_gone => terminal_scope
-                                .as_ref()
-                                .map(|scope| scope.withdrawn_reason(&crate::host_impl::CliHost))
-                                .unwrap_or_else(|| crate::capability::REVOKED_REASON.to_string()),
-                            None => crate::capability::REVOKED_REASON.to_string(),
-                        };
-                        if matches!(cut, Some(crate::identity_state::LiveCut::Expired(_))) {
+                    // The engine's half: a cut in the access store, or a withdrawn grant.
+                    let withdrawn = if store_cut {
+                        Some(crate::capability::REVOKED_REASON.to_string())
+                    } else if grant_gone {
+                        terminal_scope.as_ref().map(|scope| scope.withdrawn_reason(&crate::host_impl::CliHost))
+                    } else {
+                        None
+                    };
+                    if let Some(end) = filament_peerloop::liveness::session_end(&crate::host_impl::CliHost, idev.as_ref(), withdrawn) {
+                        let cut = end.cut.as_ref().map(|c| c.cause);
+                        let reason = end.reason;
+                        if cut == Some(filament_peerloop::host::LiveCutCause::Expired) {
                             crate::ui::critical("pty: peer access expired, closing the live session");
                         } else if reason.starts_with("access ended at") {
                             crate::ui::critical("pty: the owner's grant for this peer ended, closing the live session");
-                        } else if matches!(cut, Some(crate::identity_state::LiveCut::Forgotten)) {
+                        } else if cut == Some(filament_peerloop::host::LiveCutCause::Forgotten) {
                             crate::ui::critical("pty: peer forgotten, closing the live session");
                         } else if cut.is_none() && store_cut {
                             crate::ui::critical("pty: peer frozen or removed in the access store, closing the live session");

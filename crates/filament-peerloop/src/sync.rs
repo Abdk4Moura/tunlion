@@ -336,15 +336,16 @@ impl SyncRecheck {
         if !self.tick.due() {
             return None;
         }
-        if let Some(cut) = self.host.live_session_cut(self.device_pub.as_ref()) {
-            return Some(cut.reason);
-        }
         // Lockdown ends a live sync too, even one that asked only "files".
-        if crate::access_gate::lockdown_refuses(Some(tunlion_access::Verb::Folders)) {
+        let lockdown = crate::access_gate::lockdown_refuses(Some(tunlion_access::Verb::Folders)).then(|| {
             let v = crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown);
-            return Some(crate::refusal::Refusal::from_verdict(v, self.access.what, None).reason);
-        }
-        self.access.withdrawn_off_thread(self.host.clone(), self.device_pub).await
+            crate::refusal::Refusal::from_verdict(v, self.access.what, None).reason
+        });
+        let withdrawn = match lockdown {
+            Some(r) => Some(r),
+            None => self.access.withdrawn_off_thread(self.host.clone(), self.device_pub).await,
+        };
+        crate::liveness::session_end(self.host.as_ref(), self.device_pub.as_ref(), withdrawn).map(|e| e.reason)
     }
 }
 

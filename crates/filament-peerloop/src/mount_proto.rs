@@ -1049,30 +1049,22 @@ fn spawn_mount_server_root(
                 // Two questions on one tick: the session cut first (its
                 // reason wins), then the engine for the admitted ask.
                 let ended = if recheck.due() {
-                    match host.live_session_cut(idev.as_ref()) {
-                        Some(cut) => {
-                            log.critical(&format!(
-                                "mount: peer {}, closing the live session (sid {sid})",
-                                match cut.cause {
-                                    LiveCutCause::Revoked => "revoked",
-                                    LiveCutCause::Expired => "access expired",
-                                    LiveCutCause::Forgotten => "not recognized",
-                                }
-                            ));
-                            Some(cut.reason)
-                        }
-                        None => {
-                            let withdrawn = match access.as_ref() {
-                                Some(a) => a.withdrawn_off_thread(host.clone(), idev).await,
-                                None => None,
-                            };
-                            withdrawn.inspect(|_| {
-                                log.critical(&format!(
-                                    "mount: the peer's access to this folder was withdrawn, closing the live session (sid {sid})"
-                                ));
-                            })
-                        }
-                    }
+                    let withdrawn = match access.as_ref() {
+                        Some(a) => a.withdrawn_off_thread(host.clone(), idev).await,
+                        None => None,
+                    };
+                    crate::liveness::session_end(host.as_ref(), idev.as_ref(), withdrawn).map(|end| {
+                        log.critical(&format!(
+                            "mount: peer {}, closing the live session (sid {sid})",
+                            match end.cut.as_ref().map(|c| c.cause) {
+                                Some(LiveCutCause::Revoked) => "revoked",
+                                Some(LiveCutCause::Expired) => "access expired",
+                                Some(LiveCutCause::Forgotten) => "not recognized",
+                                None => "access ended",
+                            }
+                        ));
+                        end.reason
+                    })
                 } else {
                     None
                 };

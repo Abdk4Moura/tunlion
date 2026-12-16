@@ -1268,38 +1268,21 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
                 // an invitation was live is cut when it ends, exactly as a
                 // revocation cuts it (it used to check revocation only, so a
                 // stream opened before expiry ran on indefinitely).
-                if let Some(cut) = mux.host.live_session_cut(idev.as_ref()) {
-                    match cut.cause {
-                        LiveCutCause::Revoked => {
-                            hooks::critical("l2: peer revoked, closing the live stream")
-                        }
-                        LiveCutCause::Expired => {
-                            hooks::critical("l2: peer access expired, closing the live stream")
-                        }
-                        LiveCutCause::Forgotten => {
-                            hooks::critical("l2: peer forgotten, closing the live stream")
-                        }
-                    }
-                    revoked_reason = Some(cut.reason);
-                    if let Some(r) = reader.take() { r.abort(); }
-                    writer.abort();
-                    read_result = None;
-                    break;
-                }
-                // Same tick, second question (#244 shape): the certificate and
-                // the invitation are intact, but the GRANT this stream rides may
-                // be gone. An ssh session over the tunnel is admitted as a
-                // shell-class stream; `tunlion revoke <device> shell` must end
-                // it, the same way the pty and exec loops recheck their
-                // TerminalSessionScope. The session check keeps its reason
-                // precedence: forget/revoke/expiry above.
+                // The record's half (revoked, expired, forgotten, lapsed) and
+                // the engine's half (an ssh session rides a shell-class grant
+                // `tunlion revoke <device> shell` ends), one composed answer.
                 let withdrawn = match recheck.as_ref() {
                     Some(r) => r.withdrawn_off_thread(mux.host.clone(), idev).await,
                     None => None,
                 };
-                if let Some(reason) = withdrawn {
-                    hooks::critical("l2: the peer's access for this stream was withdrawn, closing it");
-                    revoked_reason = Some(reason);
+                if let Some(end) = crate::liveness::session_end(mux.host.as_ref(), idev.as_ref(), withdrawn) {
+                    match end.cut.as_ref().map(|c| c.cause) {
+                        Some(LiveCutCause::Revoked) => hooks::critical("l2: peer revoked, closing the live stream"),
+                        Some(LiveCutCause::Expired) => hooks::critical("l2: peer access expired, closing the live stream"),
+                        Some(LiveCutCause::Forgotten) => hooks::critical("l2: peer forgotten, closing the live stream"),
+                        None => hooks::critical("l2: the peer's access for this stream ended, closing it"),
+                    }
+                    revoked_reason = Some(end.reason);
                     if let Some(r) = reader.take() { r.abort(); }
                     writer.abort();
                     read_result = None;

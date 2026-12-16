@@ -59,3 +59,5 @@ mod one_engine_copy;
 mod one_ceiling_reader;
 #[path = "cli_integration/one_lockdown_predicate.rs"]
 mod one_lockdown_predicate;
+#[path = "cli_integration/one_session_end.rs"]
+mod one_session_end;
