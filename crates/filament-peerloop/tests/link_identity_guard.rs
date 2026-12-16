@@ -52,3 +52,27 @@ fn no_file_outside_the_identity_machine_reads_the_raw_link_key() {
         bad.join("\n")
     );
 }
+
+/// The binding is compared in one place (`Link::is_proven`, `proved_key`, the
+/// gate's own rule); no other file asks "is this link's identity proven" by
+/// reading `identity_binding` itself.
+#[test]
+fn no_file_outside_the_identity_machine_compares_the_link_binding() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    let mut bad = Vec::new();
+    for f in files {
+        let rel = f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        if OWNERS.contains(&rel.as_str()) || rel.contains("/tests/") || rel.ends_with("tests.rs") {
+            continue;
+        }
+        for (i, line) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {
+            let reads = line.contains(".identity_binding") && !line.contains(".identity_binding =");
+            if reads || line.contains("gate_binding(") {
+                bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "ask Link::is_proven / proved_key, not the binding:\n{}", bad.join("\n"));
+}

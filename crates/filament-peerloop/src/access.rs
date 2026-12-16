@@ -493,14 +493,14 @@ pub struct ProvenPeer([u8; 32], Option<[u8; 32]>);
 impl ProvenPeer {
     pub fn from_conn(conn: &crate::conn::Conn, pid: &str) -> Result<Self, AccessError> {
         let link = conn.link(pid).ok_or(AccessError::WrongPeer)?;
-        if !link.trusted || link.identity_binding != filament_cap::capability::BindingStrength::Proven {
+        if !link.trusted || !link.is_proven() {
             return Err(AccessError::InvalidProof);
         }
         // This adapter does not replace the authoritative signed delegated ceiling.
         if matches!(link.principal_kind, filament_cap::capability::PrincipalKind::Delegated { .. }) {
             return Err(AccessError::Unsupported);
         }
-        link.claimed_key().map(|key| Self(key, None)).ok_or(AccessError::InvalidProof)
+        link.proved_key().map(|key| Self(key, None)).ok_or(AccessError::InvalidProof)
     }
     pub fn public_key(self) -> [u8; 32] { self.0 }
     #[cfg(feature = "dispatch")]

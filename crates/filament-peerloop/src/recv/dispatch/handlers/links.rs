@@ -279,7 +279,7 @@ impl RecvLoop<'_> {
             .map(|l| {
                 (
                     l.claimed_key().is_some(),
-                    l.identity_binding == cap::BindingStrength::Proven,
+                    l.is_proven(),
                 )
             })
             .unwrap_or((false, false));

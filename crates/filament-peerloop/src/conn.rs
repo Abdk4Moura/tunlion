@@ -573,6 +573,20 @@ impl Link {
         self.identity_device_pub
     }
 
+    /// Was this link's identity proven by possession of the key on this link?
+    /// The one place that compares the binding.
+    pub fn is_proven(&self) -> bool {
+        self.identity_binding == BindingStrength::Proven
+    }
+
+    /// The device key this link PROVED by possession, or `None` while the
+    /// proof is absent, inferred, or lost. Not a decision about the device
+    /// (that is `access_gate::peer_device_key`): the key a challenge, a cert
+    /// renewal or a remember may be bound to.
+    pub fn proved_key(&self) -> Option<[u8; 32]> {
+        self.is_proven().then_some(self.identity_device_pub).flatten()
+    }
+
     /// The name to SHOW for this peer. A known device proves into its local
     /// petname (`verified_name`); show that, so one device reads consistently as
     /// (e.g.) `dvps` everywhere instead of flipping between the petname and the

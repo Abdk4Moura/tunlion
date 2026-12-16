@@ -68,13 +68,12 @@ pub(crate) enum SweepArm {
 pub fn sweep_arm(
     device_pub: [u8; 32],
     generation: u32,
-    live: Option<(cap::BindingStrength, Option<[u8; 32]>, u32)>,
+    live: Option<(bool, Option<[u8; 32]>, u32)>,
     now: Instant,
     deadline: Instant,
 ) -> SweepArm {
-    use cap::BindingStrength;
     match live {
-        Some((BindingStrength::Proven, Some(pub_), link_gen))
+        Some((true, Some(pub_), link_gen))
             if pub_ == device_pub && link_gen == generation =>
         {
             SweepArm::Fire
@@ -161,7 +160,7 @@ pub async fn park_on_deny(
 ) -> bool {
     let (binding_proven, device_pub, generation) = match conn.link(pid) {
         Some(l) => (
-            l.identity_binding == cap::BindingStrength::Proven,
+            l.is_proven(),
             l.claimed_key(),
             l.generation,
         ),

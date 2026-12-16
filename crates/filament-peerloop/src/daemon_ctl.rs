@@ -387,7 +387,7 @@ pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
     // The key this link proved: a challenge must name it, so a sibling cannot
     // relay another device's challenge for the owner to sign, and a result
     // must name it with lockdown off, or it is no success.
-    let proven = conn.link(&pid).and_then(|l| l.claimed_key());
+    let proven = conn.link(&pid).and_then(|l| l.proved_key());
     let answer = lr::expect(&pid, answer_kind, &id);
     if t.send_control(&frame).await.is_err() {
         lr::give_up(&pid, answer_kind, &id);

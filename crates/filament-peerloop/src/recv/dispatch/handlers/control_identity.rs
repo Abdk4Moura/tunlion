@@ -415,9 +415,7 @@ impl RecvLoop<'_> {
         // OWNER SIDE. Only a requester proven on this link: the
         // certificate is re-signed for the key the link proved.
         if let Some(link) = conn.link(&pid) {
-            let proven = (crate::identity::gate_binding(link) == cap::BindingStrength::Proven)
-                .then_some(link.claimed_key())
-                .flatten();
+            let proven = crate::identity::gate_proved_key(link);
             match proven {
                 None => {
                     log.debug("  cert renewal refused: requester is not identity-proven on this link");

@@ -137,8 +137,7 @@ impl RecvLoop<'_> {
                 .map(|l| {
                     (
                         l.claimed_key().is_some(),
-                        l.identity_binding
-                            == filament_cap::capability::BindingStrength::Proven,
+                        l.is_proven(),
                     )
                 })
                 .unwrap_or((false, false));
