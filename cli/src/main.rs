@@ -203,7 +203,7 @@ mod fleet_support;
 mod revocation_live;
 /// Used invitations, kept on disk apart from any device record.
 mod invite_burn;
-pub(crate) use fleet_support::{apply_reconfigure, fleet_identity_pending, fleet_indexed_name, fleet_route_ok, fleet_shaped_link, fleet_share_root, sweep_completed_streams, sweep_lapsed};
+pub(crate) use fleet_support::{apply_reconfigure, fleet_identity_pending, fleet_indexed_name, fleet_route_ok, fleet_shaped_link, fleet_share_root, sweep_lapsed};
 /// Identity creation, joining and the state behind them.
 mod identity_flow;
 pub(crate) use identity_flow::{join_cmd, local_device_cert, open_enrollment};
@@ -283,7 +283,7 @@ use recv_files::unique_path;
 #[cfg(test)]
 use recv_files::full_hash;
 use recv_files::{
-    IncomingFile, finalize_incoming, safe_create_part, safe_resume_part,
+    IncomingFile, safe_create_part, safe_resume_part,
     verify_incoming,
 };
 /// Connection state lifted out of this file (slice 1a of the decomposition):

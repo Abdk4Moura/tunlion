@@ -53,3 +53,5 @@ mod up_already_running_tests;
 mod warm_one_shot_tests;
 #[path = "cli_integration/warm_pty_tests.rs"]
 mod warm_pty_tests;
+#[path = "cli_integration/one_engine_copy.rs"]
+mod one_engine_copy;

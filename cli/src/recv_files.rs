@@ -8,11 +8,11 @@
 //! `crate::recv_files::…` call site keeps resolving, and keeps only what is
 //! genuinely the CLI's:
 //!
-//!   * `finalize_incoming` — UI, settings, transfer history and the daemon log;
-//!   * the inbox helpers — they read the machine's config and filesystem layout;
-//!   * `storage_refusal` — a rendered sentence to the peer and the user;
-//!   * `delivery_ack` — per-session state riding the wire vocabulary;
-//!   * `expire_partials_and_say` / `partial_status_lines` — terminal output.
+//!   * the inbox helpers (`inbox_problem`, `inbox_to_check`, `daemon_inbox_marker`):
+//!     they read the machine's config, the pidfile and the filesystem layout.
+//!
+//! The engine's refusal sentences and partial table are re-exported, not
+//! copied (`tests/cli_integration/one_engine_copy.rs`).
 //!
 //! Nothing here re-implements a moved mechanism: the library owns the single
 //! implementation and the CLI calls it.
@@ -38,99 +38,9 @@ pub(crate) use filament_peerloop::recv::{
 // `mount-server` feature owns; the CLI always enables it on its
 // filament-peerloop dependency (cli/Cargo.toml), so this is unconditional.
 pub(crate) use filament_peerloop::recv::{safe_create_part, safe_resume_part};
-
-/// Transfer id -> the final name a finished file was stored under, read once
-/// by the delivery-ack that follows.
-static STORED: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
-    std::sync::Mutex::new(None);
-
-fn note_stored(id: &str, name: &str) {
-    if let Ok(mut m) = STORED.lock() {
-        m.get_or_insert_with(Default::default).insert(id.to_string(), name.to_string());
-    }
-}
-
-/// The delivery-ack for transfer `id`, carrying the name it was stored under
-/// when this side knows it. `stored` is additive: an older sender ignores it.
-pub(crate) fn delivery_ack(id: &str, sid: u32) -> serde_json::Value {
-    let mut m = protocol::delivery_ack_msg(id, sid);
-    let stored = STORED.lock().ok().and_then(|mut s| s.as_mut()?.remove(id));
-    if let Some(name) = stored {
-        m["stored"] = serde_json::json!(name);
-    }
-    m
-}
-
-/// A refusal's stable wire token and the sentence both ends show, for a file
-/// this receiver cannot store. `need`/`free` are bytes, named when known so
-/// "out of disk space" says by how much.
-pub(crate) fn storage_refusal(
-    kind: Option<crate::platform::StorageFailure>,
-    name: &str,
-    detail: &str,
-    need: Option<u64>,
-    free: Option<u64>,
-) -> (&'static str, String) {
-    use crate::platform::StorageFailure as F;
-    match kind {
-        Some(F::NoSpace) => (
-            "no_space",
-            match (need, free) {
-                (Some(n), Some(f)) => format!(
-                    "receiver is out of disk space for {name} (needs {}, has {})",
-                    human(n),
-                    human(f)
-                ),
-                _ => format!("receiver is out of disk space for {name} ({detail})"),
-            },
-        ),
-        Some(F::NameTooLong) => (
-            "name_too_long",
-            format!("receiver's filesystem refuses the name {name} ({detail})"),
-        ),
-        Some(F::ReadOnly) => (
-            "read_only",
-            format!("receiver's download folder is read-only, cannot save {name} ({detail})"),
-        ),
-        Some(F::Permission) => (
-            "permission",
-            format!("receiver has no permission to write {name} in its download folder ({detail})"),
-        ),
-        None => ("io", format!("receiver could not save {name}: {detail}")),
-    }
-}
-
-/// The inbox a daemon serves can be deleted while it runs; every file sent
-/// after that was refused "receiver could not save notes.txt: No such file or
-/// directory (os error 2)". Recreate it (owner-only, as it was made at start)
-/// before a file is accepted. `Ok(true)` when it had to be recreated.
-pub(crate) fn ensure_inbox(dir: &Path) -> std::io::Result<bool> {
-    if dir.is_dir() {
-        return Ok(false);
-    }
-    crate::platform::create_private_dir_all(dir)?;
-    // Something other than a directory (a file) can sit at the path; creating
-    // "succeeds" around it without making a directory.
-    if !dir.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "something that is not a directory is in its place",
-        ));
-    }
-    Ok(true)
-}
-
-/// The typed refusal for an inbox that is missing and cannot be recreated
-/// (its parent is read-only, a file sits where it should be).
-pub(crate) fn inbox_refusal(dir: &Path, name: &str, e: &std::io::Error) -> (&'static str, String) {
-    (
-        "inbox_missing",
-        format!(
-            "receiver's inbox {} is missing and could not be recreated, so it cannot save {name} ({e})",
-            dir.display()
-        ),
-    )
-}
+// The engine's refusal sentences and partial table: the daemon runs these; `status`
+// and the tests read the same ones.
+pub(crate) use filament_peerloop::recv::files::{inbox_refusal, partial_status_lines, storage_refusal};
 
 /// Free space under which `inbox_problem` calls the inbox's disk full.
 const INBOX_FULL_BELOW: u64 = 1024 * 1024;
@@ -176,121 +86,6 @@ pub(crate) fn inbox_to_check(daemon_running: bool) -> PathBuf {
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| crate::drop_dir(None))
-}
-
-/// Expire old partials at receiver start and say what went.
-pub(crate) fn expire_partials_and_say(dir: &Path) {
-    for p in expire_partials(dir, std::time::SystemTime::now()) {
-        crate::render::recv_partial_expired(&p.name, &human(p.bytes), p.age_secs / 86_400);
-    }
-}
-
-/// `status`'s human lines for the partials (none when there are none).
-pub(crate) fn partial_status_lines(dir: &Path) -> Vec<String> {
-    let parts = resumable_partials(dir, std::time::SystemTime::now());
-    if parts.is_empty() {
-        return Vec::new();
-    }
-    let mut lines = vec![format!(
-        "  interrupted transfers in {} (resume by sending again; removed after {} days):",
-        dir.display(),
-        PARTIAL_TTL_SECS / 86_400
-    )];
-    for p in parts {
-        lines.push(format!(
-            "    {}  {} so far, {} old",
-            p.name,
-            human(p.bytes),
-            age_words(p.age_secs)
-        ));
-    }
-    lines
-}
-
-/// Finalize a fully-received incoming file: sync, rename `.part` → final,
-/// clean up the meta sidecar, and (in daemon mode) append to the upload log.
-/// Returns true if the file was placed. Takes `IncomingFile` by value and drops it.
-pub(crate) async fn finalize_incoming(
-    inc: IncomingFile,
-    dir: &Path,
-    rename_to: Option<&str>,
-    daemon: bool,
-    from_name: &str,
-    report: &RecvReport,
-) -> Result<bool> {
-    // Sync then drop file handle before rename (file is closed for the rename on Linux).
-    let f = inc.file.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = f.sync_all();
-    })
-    .await;
-    // The partial was assembled owner-only; the delivered file gets the mode
-    // an ordinary create would have given it, set through the handle (never a
-    // path someone could swap for a symlink) before it is renamed into place.
-    if !inc.part_path.as_os_str().is_empty() {
-        let _ = filament_peerloop::recv::publish_received_file(&inc.file);
-    }
-    drop(inc.file);
-    let final_path = unique_path(dir, rename_to.unwrap_or(&inc.name));
-    if let Err(e) = tokio::fs::rename(&inc.part_path, &final_path).await {
-        crate::render::recv_duplicate_discarded(&inc.name, &e);
-        return Ok(false);
-    }
-    let _ = tokio::fs::remove_file(dir.join(format!("{}.part.meta", inc.name))).await;
-    let recvd = inc.received.load(Ordering::Relaxed);
-    let ok = recvd == inc.size;
-    inc.bar.done(recvd);
-    let shown = final_path.display().to_string();
-    crate::render::recv_finalized(&shown, ok);
-    if ok {
-        let lname = final_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let is_archive =
-            lname.ends_with(".tar") || lname.ends_with(".tar.gz") || lname.ends_with(".tgz");
-        let peer = (!from_name.is_empty()).then_some(from_name);
-        if is_archive && settings::get_bool("auto-extract", peer) {
-            match settings::extract_archive(&final_path, dir) {
-                Ok(n) => crate::render::recv_extracted(n, dir),
-                Err(e) => crate::render::recv_extract_skipped(&e),
-            }
-        }
-    }
-    // The receiver's half of the structured history (both modes), and the
-    // stored name its delivery-ack reports back to the sender.
-    let stored_name = final_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    note_stored(&inc.id, &stored_name);
-    if !daemon && ok {
-        report.note_stored(&inc.name, recvd, inc.full.as_deref(), &stored_name);
-    }
-    crate::transfer_history::append(&[crate::transfer_history::Record {
-        time: crate::transfer_history::now_secs(),
-        direction: "in",
-        peer: (!from_name.is_empty()).then(|| from_name.to_string()),
-        file: inc.name.clone(),
-        stored: Some(shown.clone()),
-        bytes: recvd,
-        sha256: inc.full.clone(),
-        ok,
-    }]);
-    if daemon {
-        use std::io::Write as _;
-        if let Ok(mut f) = crate::platform::open_private_log(&up_log(), false) {
-            let _ = writeln!(
-                f,
-                "{}  {}  {}  from {}",
-                chrono_now(),
-                inc.name,
-                human(recvd),
-                from_name
-            );
-        }
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -342,15 +137,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let inbox = base.join("Tunlion");
         assert!(super::inbox_problem(&inbox).unwrap().contains("is missing"));
-        assert!(super::ensure_inbox(&inbox).unwrap(), "recreated");
+        assert!(filament_peerloop::recv::files::ensure_inbox(&crate::host_impl::CliHost, &inbox).unwrap(), "recreated");
         assert!(inbox.is_dir());
         assert_eq!(super::inbox_problem(&inbox), None);
-        assert!(!super::ensure_inbox(&inbox).unwrap(), "already there: nothing to do");
+        assert!(!filament_peerloop::recv::files::ensure_inbox(&crate::host_impl::CliHost, &inbox).unwrap(), "already there: nothing to do");
         // A file where the inbox should be cannot be turned into one.
         let blocked = base.join("blocked");
         std::fs::write(&blocked, b"x").unwrap();
         assert!(super::inbox_problem(&blocked).unwrap().contains("not a directory"));
-        let e = super::ensure_inbox(&blocked).unwrap_err();
+        let e = filament_peerloop::recv::files::ensure_inbox(&crate::host_impl::CliHost, &blocked).unwrap_err();
         let (token, msg) = super::inbox_refusal(&blocked, "notes.txt", &e);
         assert_eq!(token, "inbox_missing");
         assert!(msg.contains(&blocked.display().to_string()) && msg.contains("notes.txt"), "{msg}");
@@ -423,7 +218,7 @@ mod tests {
             )
             .unwrap();
 
-        super::expire_partials_and_say(&d);
+        filament_peerloop::recv::files::expire_partials_and_say(&d, &crate::host_impl::CliLog);
 
         assert!(!old.exists(), "the expired .part is removed");
         assert!(
