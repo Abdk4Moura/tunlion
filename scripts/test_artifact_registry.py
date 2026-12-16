@@ -258,6 +258,59 @@ class RegistryValidationTests(unittest.TestCase):
         )
         self.assertTrue(any("declared caller does not reference" in error for error in errors))
 
+    def test_a_quoted_string_spanning_lines_before_the_reference_is_read(self):
+        # The shape of cli/tests/lib/fixture.sh:310: a double-quoted python -c
+        # body over several lines, then the `source` of the support file.
+        (self.root / "gate.sh").write_text(
+            "#!/bin/sh\nif printf '%s' \"$x\" | python3 -c \"\nimport sys\nprint(1)\n\"; then :; fi\n"
+            "source ./consumer.sh\n"
+        )
+        errors = registry_module.validate(
+            self.registry(
+                [
+                    {
+                        "path": "gate.sh",
+                        "disposition": "required",
+                        "entrypoint": "sh gate.sh",
+                        "matrix": [{"platform": "linux", "topology": "unit"}],
+                    },
+                    {
+                        "path": "consumer.sh",
+                        "disposition": "support",
+                        "invoked_by": ["gate.sh"],
+                    },
+                ]
+            ),
+            self.root,
+            {"gate.sh", "consumer.sh"},
+            self.today,
+        )
+        self.assertEqual([], errors)
+
+    def test_a_caller_that_cannot_be_tokenised_is_an_error_not_a_crash(self):
+        (self.root / "gate.sh").write_text("#!/bin/sh\necho 'unterminated\nconsumer.sh\n")
+        errors = registry_module.validate(
+            self.registry(
+                [
+                    {
+                        "path": "gate.sh",
+                        "disposition": "required",
+                        "entrypoint": "sh gate.sh",
+                        "matrix": [{"platform": "linux", "topology": "unit"}],
+                    },
+                    {
+                        "path": "consumer.sh",
+                        "disposition": "support",
+                        "invoked_by": ["gate.sh"],
+                    },
+                ]
+            ),
+            self.root,
+            {"gate.sh", "consumer.sh"},
+            self.today,
+        )
+        self.assertTrue(any("cannot be tokenised" in error for error in errors), errors)
+
     def test_verdict_debt_names_a_real_test(self):
         source = self.root / "tests.rs"
         source.write_text("#[test]\nfn real() {}\nfn missing() {}\n")
