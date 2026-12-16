@@ -171,7 +171,8 @@ impl ServiceHost {
             ServiceHost::Launchd => {
                 // The plist file is named after LAUNCHD_LABEL.
                 let plist = std::path::Path::new("/Library/LaunchDaemons/autumated.tunlion.plist");
-                std::fs::write(plist, launchd_plist(LAUNCHD_LABEL, exe, argv))?;
+                let log = daemon_log_for_service()?;
+                std::fs::write(plist, launchd_plist(LAUNCHD_LABEL, exe, argv, &log))?;
                 launchctl_bootstrap("system", plist)
             }
             ServiceHost::Systemd => Err(anyhow::anyhow!(
@@ -452,9 +453,12 @@ pub(crate) fn xml_escape(s: &str) -> String {
     out
 }
 
-/// A launchd plist that runs `exe` with `argv`, one `<string>` per element.
+/// A launchd plist that runs `exe` with `argv`, one `<string>` per element,
+/// and sends the daemon's stdout and stderr to `log`: a launchd job with no
+/// output path writes to /dev/null, so the daemon's own log went nowhere.
+/// `log` is where `tunlion logs` and `tunlion doctor` look.
 #[allow(dead_code)] // macOS only
-pub(crate) fn launchd_plist(label: &str, exe: &Path, argv: &[String]) -> String {
+pub(crate) fn launchd_plist(label: &str, exe: &Path, argv: &[String], log: &Path) -> String {
     let mut args = format!("    <string>{}</string>\n", xml_escape(&exe.display().to_string()));
     for a in argv {
         args.push_str(&format!("    <string>{}</string>\n", xml_escape(a)));
@@ -470,10 +474,13 @@ pub(crate) fn launchd_plist(label: &str, exe: &Path, argv: &[String]) -> String 
 {args}  </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
 </dict>
 </plist>
 "#,
-        xml_escape(label)
+        xml_escape(label),
+        log = xml_escape(&log.display().to_string())
     )
 }
 
@@ -815,13 +822,26 @@ fn launchctl_bootstrap(domain: &str, plist: &Path) -> Result<()> {
     })
 }
 
+/// The file the service's daemon writes its log to, made ready: the one
+/// `tunlion logs` follows and `tunlion doctor` names (`daemon.log` in the
+/// config directory). Its directory exists before the job starts.
+#[cfg(target_os = "macos")]
+fn daemon_log_for_service() -> Result<PathBuf> {
+    let log = crate::platform::Paths::config_path("daemon.log");
+    if let Some(dir) = log.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(log)
+}
+
 #[cfg(target_os = "macos")]
 fn install_launch_agent(exe: &Path, argv: &[String]) -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let dir = PathBuf::from(&home).join("Library/LaunchAgents");
     std::fs::create_dir_all(&dir)?;
     let plist = dir.join(format!("{LAUNCHD_LABEL}.plist"));
-    std::fs::write(&plist, launchd_plist(LAUNCHD_LABEL, exe, argv))?;
+    let log = daemon_log_for_service()?;
+    std::fs::write(&plist, launchd_plist(LAUNCHD_LABEL, exe, argv, &log))?;
     launchctl_bootstrap(&format!("gui/{}", unsafe { libc::getuid() }), &plist)
 }
 
@@ -839,7 +859,7 @@ mod service_argv_encoding {
     #[test]
     fn plist_has_one_string_element_per_argument() {
         let a = argv(&["up", "--name-as=a,b", "--dir=/Users/k/A&B <x>", "--userspace"]);
-        let p = launchd_plist("autumated.tunlion", Path::new("/opt/tun lion/tunlion"), &a);
+        let p = launchd_plist("autumated.tunlion", Path::new("/opt/tun lion/tunlion"), &a, Path::new("/Users/k/.config/tunlion/daemon.log"));
         let start = p.find("<array>").expect("array");
         let end = p.find("</array>").expect("array end");
         let body = &p[start + "<array>".len()..end];
@@ -865,6 +885,22 @@ mod service_argv_encoding {
             .collect::<String>();
         assert!(stripped.trim().is_empty(), "raw text inside <array>: {stripped:?}");
         assert!(p.contains("<key>Label</key><string>autumated.tunlion</string>"));
+    }
+
+    /// A launchd job with no output path writes its stdout and stderr to
+    /// /dev/null: the Mac daemon's log went nowhere. The plist names the
+    /// daemon log for both streams.
+    #[test]
+    fn plist_sends_the_daemons_output_to_its_log() {
+        let a = argv(&["up"]);
+        let log = Path::new("/Users/k/Library/Application Support/tunlion/daemon.log");
+        let p = launchd_plist("autumated.tunlion", Path::new("/opt/tunlion"), &a, log);
+        for key in ["StandardOutPath", "StandardErrorPath"] {
+            assert!(
+                p.contains(&format!("<key>{key}</key><string>{}</string>", log.display())),
+                "{key} missing in:\n{p}"
+            );
+        }
     }
 
     #[test]

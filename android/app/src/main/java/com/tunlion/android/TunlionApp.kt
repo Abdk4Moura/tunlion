@@ -77,6 +77,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var showActions by rememberSaveable { mutableStateOf(false) }
     // A join that finished with no question: the joined state, then Home.
     var joinedDone by rememberSaveable { mutableStateOf(false) }
+    var setupName by rememberSaveable { mutableStateOf("") }
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
     var inviteLength by rememberSaveable { mutableStateOf<Long?>(null) }
     // This phone's security chip as an owner key: the core's word (a live owner credential in this
@@ -423,7 +424,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 requestNotifications()
                                 perform({ core.receiveCode(code) }) { navigate(Screen.FILES) }
                             })
-                        Screen.SETUP -> SetupIntro(busy, onCreate = {
+                        Screen.SETUP -> {
+                            LaunchedEffect(Unit) { if (setupName.isBlank()) setupName = core.suggestDeviceName() }
+                            SetupIntro(busy, setupName, { setupName = it }, onCreate = {
                             if (!busy) scope.launch {
                                 busy = true
                                 try {
@@ -435,13 +438,14 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 } finally { busy = false }
                             }
                         }, onHaveCode = { navigate(Screen.PAIR) })
+                        }
                         Screen.RECOVERY -> {
                             val phrase = recoveryWords
                             if (phrase == null) {
                                 SecondaryText("Setup was interrupted. No identity has been saved.")
                                 PrimaryButton("Start again", onClick = { navigate(Screen.SETUP) })
                             } else RecoveryScreen(phrase, busy) {
-                                perform({ core.confirmIdentity(phrase) }) { navigate(Screen.HOME) }
+                                perform({ core.confirmIdentity(phrase, setupName) }) { navigate(Screen.HOME) }
                             }
                         }
                         Screen.WHOSE -> WhoseScreen(
@@ -460,6 +464,12 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             var pendingRemoval by remember { mutableStateOf<CoreRemovalMode?>(null) }
                             var ownerAction by remember { mutableStateOf<CoreOwnerActionRequest?>(null) }
                             var asking by remember { mutableStateOf<CoreOwnerActionKind?>(null) }
+                            var grants by remember { mutableStateOf<List<CoreOwnerGrant>>(emptyList()) }
+                            var offered by remember { mutableStateOf<Set<CoreOwnerActionKind>>(emptySet()) }
+                            LaunchedEffect(device?.id, ownerKey, ownerAction) {
+                                offered = device?.deviceKey?.takeIf { ownerKey == CoreOwnerKeyState.READY }?.let { core.ownerActionsFor(it) } ?: emptySet()
+                                grants = if (ownerKey == CoreOwnerKeyState.READY) core.ownerGrants() else emptyList()
+                            }
                             if (device != null) asking?.let { kind ->
                                 OwnerActionAsk(core, kind, device, status.devices,
                                     onRequest = { asking = null; ownerAction = it }, onDismiss = { asking = null })
@@ -480,11 +490,14 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     onCutOff = { pendingRemoval = CoreRemovalMode.CUT_OFF },
                                     onDismiss = { capabilityOutcome = null })
                             }
-                            if (device != null) DeviceHeader(device)
+                            if (device != null) DeviceHeader(device,
+                                onRename = if (CoreOwnerActionKind.RENAME in offered) ({ asking = CoreOwnerActionKind.RENAME }) else null)
                             if (device == null) SecondaryText("This device is no longer in the current core snapshot. Return to Devices and refresh.")
                             else DeviceDetails(core, device, busy,
                                 onSend = { navigate(Screen.SEND) },
                                 ownerActions = if (ownerKey == CoreOwnerKeyState.READY) device.deviceKey else null,
+                                grants = grants,
+                                offered = offered,
                                 onOwnerAction = { kind ->
                                     device.deviceKey?.let {
                                         when (kind) {
@@ -703,6 +716,8 @@ private fun DeviceDetails(
     busy: Boolean,
     onSend: () -> Unit,
     ownerActions: String?,
+    offered: Set<CoreOwnerActionKind>,
+    grants: List<CoreOwnerGrant>,
     onOwnerAction: (CoreOwnerActionKind) -> Unit,
     onRequestForget: () -> Unit,
     onRequestCutOff: () -> Unit,
@@ -802,23 +817,26 @@ private fun DeviceDetails(
             }
         }
     }
-    SecondaryText("Cutting a device off keeps its record on this phone and marks it revoked; the device is refused when it next checks in. Forget removes the record and writes a key block that refuses the old device key. Neither contacts the device, so nothing here claims a remote change or an ended session.")
-    SecondaryText("Pending deliveries, offline peers and active sessions cannot be resolved from this snapshot. A removal is not acknowledged by the device, and an existing session is not shown as ended.")
+    if (ownerActions == null) {
+        SecondaryText("Cutting a device off keeps its record on this phone and marks it revoked; the device is refused when it next checks in. Forget removes the record and writes a key block that refuses the old device key. Neither contacts the device, so nothing here claims a remote change or an ended session.")
+        SecondaryText("Pending deliveries, offline peers and active sessions cannot be resolved from this snapshot. A removal is not acknowledged by the device, and an existing session is not shown as ended.")
     }
     }
     }
+    }
+    // The owner's one Access section: who may use what, from the core's grants.
+    if (ownerActions != null) AccessFold(device, grants, busy, onOwnerAction)
+    // The two destructive actions, and nothing else, as in the design.
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
     if (ownerActions != null) {
-        SecondaryButton("Remove from my mesh…", enabled = !busy, destructive = true, modifier = Modifier.testTag("owner-remove")) { onOwnerAction(CoreOwnerActionKind.REMOVE) }
-        SecondaryButton("Freeze…", enabled = !busy, destructive = true, modifier = Modifier.testTag("owner-freeze")) { onOwnerAction(CoreOwnerActionKind.FREEZE) }
-        SecondaryButton("Unfreeze…", enabled = !busy, modifier = Modifier.testTag("owner-unfreeze")) { onOwnerAction(CoreOwnerActionKind.UNFREEZE) }
-        SecondaryButton("Rename…", enabled = !busy, modifier = Modifier.testTag("owner-rename")) { onOwnerAction(CoreOwnerActionKind.RENAME) }
-        SecondaryButton("Revoke a grant…", enabled = !busy, modifier = Modifier.testTag("owner-revoke")) { onOwnerAction(CoreOwnerActionKind.REVOKE) }
-        SecondaryButton("Never allow…", enabled = !busy, modifier = Modifier.testTag("owner-never")) { onOwnerAction(CoreOwnerActionKind.NEVER) }
-        SecondaryButton("Let another device use this one…", enabled = !busy, modifier = Modifier.testTag("owner-grant")) { onOwnerAction(CoreOwnerActionKind.GRANT) }
+        // Freeze, or Unfreeze when the core says it is cut: never both.
+        if (CoreOwnerActionKind.UNFREEZE in offered) SecondaryButton("Unfreeze this device…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-unfreeze")) { onOwnerAction(CoreOwnerActionKind.UNFREEZE) }
+        if (CoreOwnerActionKind.FREEZE in offered) SecondaryButton("Freeze this device…", enabled = !busy, destructive = true, modifier = Modifier.fillMaxWidth().testTag("owner-freeze")) { onOwnerAction(CoreOwnerActionKind.FREEZE) }
+        if (CoreOwnerActionKind.REMOVE in offered) SecondaryButton("Remove from my mesh…", enabled = !busy, destructive = true, quiet = true, modifier = Modifier.fillMaxWidth().testTag("owner-remove")) { onOwnerAction(CoreOwnerActionKind.REMOVE) }
+    } else {
+        SecondaryButton("Cut this device off…", enabled = !busy, destructive = true) { onRequestCutOff() }
+        SecondaryButton("Forget this device…", enabled = !busy, destructive = true) { onRequestForget() }
     }
-    SecondaryButton("Cut this device off…", enabled = !busy, destructive = true) { onRequestCutOff() }
-    SecondaryButton("Forget this device…", enabled = !busy, destructive = true) { onRequestForget() }
     }
     pendingRevoke?.let { kind ->
         TlConfirmDialog("Revoke ${actionShortLabel(kind)}?",
@@ -1068,3 +1086,30 @@ private fun SendFab(expanded: Boolean, modifier: Modifier = Modifier, onClick: (
 
 
 
+
+/** The owner's Access fold: the core's grant sentences for this device and the three ways to change them. */
+@Composable
+private fun AccessFold(device: CoreDevice, grants: List<CoreOwnerGrant>, busy: Boolean, onOwnerAction: (CoreOwnerActionKind) -> Unit) {
+    val tl = LocalTl.current
+    val here = grants.filter { it.counts && it.targetKey != null && it.targetKey == device.deviceKey }
+    var open by rememberSaveable(device.name) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().panel().testTag("owner-access")) {
+        Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 16.dp, vertical = 14.dp)
+            .semantics { stateDescription = if (open) "shown" else "hidden" }, verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Access", style = TlType.body.copy(fontWeight = FontWeight.Medium), color = tl.ink)
+                Text(if (here.size == 1) "1 grant on ${device.name}" else "${here.size} grants on ${device.name}", style = TlType.small, color = tl.sub)
+            }
+            val turn by animateFloatAsState(if (open) 180f else 0f, spring(stiffness = Spring.StiffnessMediumLow), label = "access")
+            Icon(Icons.Outlined.ExpandMore, null, tint = tl.sub, modifier = Modifier.graphicsLayer { rotationZ = turn })
+        }
+        AnimatedVisibility(open, enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                here.forEach { Text(it.sentence, style = TlType.body, color = tl.ink) }
+                SecondaryButton("Let another device use ${device.name}…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-grant")) { onOwnerAction(CoreOwnerActionKind.GRANT) }
+                if (here.isNotEmpty()) SecondaryButton("Revoke a grant…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-revoke")) { onOwnerAction(CoreOwnerActionKind.REVOKE) }
+                SecondaryButton("Never allow a verb on ${device.name}…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-never")) { onOwnerAction(CoreOwnerActionKind.NEVER) }
+            }
+        }
+    }
+}

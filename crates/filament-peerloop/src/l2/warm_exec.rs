@@ -64,7 +64,6 @@ pub async fn handle_warm_exec(
     conn: &Conn,
     muxes: &mut MuxMap,
     tx: &mpsc::UnboundedSender<filament_transport::net::Ev>,
-    _probes: &crate::daemon_ctl::LivenessProbes,
     req: control::Req,
 ) {
     let control::ReqKind::Exec {
@@ -91,8 +90,11 @@ pub async fn handle_warm_exec(
         }
         return;
     };
-    conn.log.debug(&format!(
-        "warm-exec: riding the daemon's link to '{peer}' (pid={pid})"
+    // Placement is said at info: which link carried this request, so a
+    // request that dies can be matched to the link it died on.
+    conn.log.say(&format!(
+        "warm-exec: '{peer}' placed on {}",
+        conn.links.get(&pid).map_or_else(|| format!("pid={pid}"), |l| conn.link_facts(&pid, l))
     ));
     let mux = muxes
         .entry(pid.clone())

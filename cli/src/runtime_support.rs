@@ -252,6 +252,43 @@ pub(crate) fn resolve_for_kind(
     }
 }
 
+/// What stops a launchd job for good: `bootout` unloads it, so `KeepAlive`
+/// has nothing left to restart. `kill` (what `down` used) only ended the
+/// process, and launchd started the next one at once: `down` said "stopped"
+/// while a daemon was already running again. Pure.
+pub(crate) fn launchd_bootout_args(target: &str) -> [String; 2] {
+    ["bootout".to_string(), target.to_string()]
+}
+
+/// The line `down` adds once it unloaded a launchd service, so the owner
+/// knows the service is off and how it comes back. Pure.
+pub(crate) fn launchd_unloaded_note(target: &str) -> String {
+    format!("; its launchd service {target} was unloaded (launchd would have restarted it), `tunlion up --install` loads it again")
+}
+
+/// Unload the launchd service whose running job is `pid`. `Ok(Some(target))`
+/// when it was one and is now unloaded, `Ok(None)` when `pid` is not a
+/// launchd job (always off macOS), `Err` when it is one and could not be
+/// unloaded (a system daemon needs root): the daemon is then still running
+/// and still restarted by launchd, which the caller must say.
+pub(crate) fn stop_launchd_service(pid: u32) -> Result<Option<String>, String> {
+    let Some(target) = crate::platform::launchd_target_running(pid) else {
+        return Ok(None);
+    };
+    let args = launchd_bootout_args(&target);
+    match crate::platform::command("launchctl").args(&args).output() {
+        Ok(out) if out.status.success() => Ok(Some(target)),
+        Ok(out) => Err(format!(
+            "pid {pid} is the launchd service {target}, which restarts it whenever it stops, and `launchctl {}` failed ({}): {}. Stop it with `sudo launchctl {}`",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim(),
+            args.join(" "),
+        )),
+        Err(e) => Err(format!("pid {pid} is the launchd service {target}, which restarts it whenever it stops, and launchctl could not run: {e}")),
+    }
+}
+
 pub(crate) fn stop_managed_service(pid: u32) -> bool {
     // Only stop through the manager when THIS daemon is actually the managed
     // unit's process, AND the right manager. `systemctl stop tunlion` stops
@@ -406,4 +443,21 @@ pub(crate) fn unmount_fuse(local: &str) -> std::io::Result<()> {
 #[cfg(all(target_os = "windows", feature = "mount-windows"))]
 pub(crate) fn unmount_fuse(_local: &str) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod launchd_stop_tests {
+    use super::*;
+
+    #[test]
+    fn down_unloads_a_launchd_service_instead_of_killing_its_process() {
+        assert_eq!(
+            launchd_bootout_args("gui/501/autumated.tunlion"),
+            ["bootout".to_string(), "gui/501/autumated.tunlion".to_string()]
+        );
+        let note = launchd_unloaded_note("gui/501/autumated.tunlion");
+        assert!(note.contains("gui/501/autumated.tunlion") && note.contains("tunlion up --install"), "{note}");
+        // Not a launchd job (and always so off macOS): nothing is unloaded.
+        assert_eq!(stop_launchd_service(u32::MAX), Ok(None));
+    }
 }

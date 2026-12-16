@@ -14,14 +14,18 @@ pub(super) struct PrimaryDatagrams {
 }
 
 impl PrimaryDatagrams {
-    pub(super) fn spawn(conn: quinn::Connection) -> Self {
+    pub(super) fn spawn(conn: quinn::Connection, progress: crate::heartbeat::LoopProgress) -> Self {
         let (ip_tx, ip) = mpsc::channel(256);
         let (ack_tx, acks) = mpsc::channel(8);
         let task = tokio::spawn(async move {
             while let Ok(packet) = conn.read_datagram().await {
                 match Frame::decode(&packet) {
                     Some(Frame::Probe(nonce)) => {
-                        let _ = write_heartbeat(&conn, Frame::Ack(nonce));
+                        // An ack says the daemon behind this transport is
+                        // making progress; a wedged loop stays silent.
+                        if progress.answers() {
+                            let _ = write_heartbeat(&conn, Frame::Ack(nonce));
+                        }
                     }
                     Some(Frame::Ack(nonce)) => {
                         let _ = ack_tx.try_send(HeartbeatAck {

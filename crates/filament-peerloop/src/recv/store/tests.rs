@@ -1291,6 +1291,16 @@ mod sibling_mesh_standing {
     }
 
     #[test]
+    fn a_removed_sibling_leaves_the_list_the_moment_the_store_says_so() {
+        let j = joined("listed");
+        assert_eq!(names(&j.store), vec!["sib"]);
+        remove_sibling(&j);
+        // No sweep ran: the listing is a function of the store.
+        assert!(names(&j.store).is_empty(), "a removed sibling is still listed: {:?}", names(&j.store));
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
+    #[test]
     fn a_removed_sibling_stays_revoked_after_its_record_is_swept() {
         let j = joined("removed-swept");
         remove_sibling(&j);

@@ -123,9 +123,8 @@ impl FleetService {
         } else {
             id.announce_with_routes(seq, cb, self.routes.clone())
         };
-        let cert = local_device_cert(&self.store, &self.overlay, &self.display_name)
-            .ok_or_else(|| anyhow!("this device holds no certificate to present"))?;
-        Ok(filament_fleet::build_hello(&announce, &cert, name))
+        let cert = local_device_cert(&self.store, &self.overlay, &self.display_name);
+        Ok(filament_fleet::build_hello(&announce, cert.as_ref(), name))
     }
 }
 

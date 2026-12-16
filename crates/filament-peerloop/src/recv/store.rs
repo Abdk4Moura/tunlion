@@ -809,10 +809,11 @@ impl DeviceStore {
                 std::fs::read_to_string(&path)
             }
         };
-        raw
+        let records = raw
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.listed(records)
     }
 
     /// `(name, secret)` pairs for records that have a pair secret. A record
@@ -943,20 +944,54 @@ impl DeviceStore {
     /// and the sweep all read it, by the key a hello proved. `Outside` when
     /// this device holds no access store (no opinion, so no admission).
     pub fn mesh_standing(&self, key: &[u8; 32]) -> crate::access_store::Standing {
-        use crate::access_store::{standing_of, PersistentAccessStore, Standing};
         crate::test_hooks::trace_store_read("mesh_standing");
-        if !PersistentAccessStore::exists(&self.root) {
-            return Standing::Outside;
+        match self.mesh_reader() {
+            Some(read) => read(key),
+            None => crate::access_store::Standing::Outside,
         }
-        let Ok(ps) = PersistentAccessStore::open(&self.root) else {
-            return Standing::Outside;
-        };
+    }
+
+    /// The access store opened once, as a function of a key: for the readers
+    /// that ask about several devices. `None` when this device holds none.
+    fn mesh_reader(&self) -> Option<impl Fn(&[u8; 32]) -> crate::access_store::Standing> {
+        use crate::access_store::{standing_of, PersistentAccessStore};
+        if !PersistentAccessStore::exists(&self.root) {
+            return None;
+        }
+        let ps = PersistentAccessStore::open(&self.root).ok()?;
         let me: Option<[u8; 32]> = self
             .local_device_cert_record()
             .as_ref()
             .and_then(|record| DeviceCert::from_json(&record["cert"]))
             .map(|cert| cert.device_pub);
-        standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now_secs())
+        Some(move |key: &[u8; 32]| standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now_secs()))
+    }
+
+    /// The records a reader sees: a sibling's record is in the list only while
+    /// the access store holds its key in the mesh, the moment the store says
+    /// (no sweep). Without a store nothing is hidden: no opinion.
+    fn listed(&self, records: Vec<Value>) -> Vec<Value> {
+        if crate::owner_authority::owner_pub(&self.root).is_some() {
+            return records;
+        }
+        let Some(owner) = self.owner_pub_for_resources(None) else { return records };
+        let is_sibling = |r: &Value| {
+            r["secret"].as_str().is_none_or(str::is_empty)
+                && r["certRevoked"].as_bool() != Some(true)
+                && DeviceCert::from_json(&r["deviceCert"]).is_some_and(|c| c.user_pub == owner)
+        };
+        if !records.iter().any(is_sibling) {
+            return records;
+        }
+        let Some(standing) = self.mesh_reader() else { return records };
+        records
+            .into_iter()
+            .filter(|r| {
+                !is_sibling(r)
+                    || DeviceCert::from_json(&r["deviceCert"])
+                        .is_none_or(|c| standing(&c.device_pub) == crate::access_store::Standing::InMesh)
+            })
+            .collect()
     }
 
     /// Fleet auto-mesh revocation, as seen from a JOINED device: a sibling is

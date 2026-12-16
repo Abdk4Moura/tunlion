@@ -3152,16 +3152,28 @@ fn poll_until<T>(deadline: std::time::Instant, mut try_once: impl FnMut() -> io:
         };
     }
     #[allow(unreachable_code)]
+    poll_with(deadline, std::time::Instant::now, std::thread::sleep, try_once)
+}
+
+/// The polling loop behind [`poll_until`], with its clock and its sleep
+/// passed in so a test can run it on a clock it controls.
+#[cfg_attr(feature = "sim", allow(dead_code))]
+fn poll_with<T>(
+    deadline: std::time::Instant,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut sleep: impl FnMut(std::time::Duration),
+    mut try_once: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<T> {
     let mut nap = std::time::Duration::from_millis(2);
     loop {
         if let Some(v) = try_once()? {
             return Ok(v);
         }
-        let now = std::time::Instant::now();
+        let now = now();
         if now >= deadline {
             return Err(busy_error());
         }
-        std::thread::sleep(nap.min(deadline - now));
+        sleep(nap.min(deadline - now));
         nap = (nap * 2).min(std::time::Duration::from_millis(25));
     }
 }
@@ -3334,7 +3346,7 @@ pub fn check_peer_admitted(
                 .collect();
         let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
         let held = held_hashes_from_store(ps.store());
-        cache.set_mesh_members(Some(mesh_members(ps.store(), self_key, ps.local_state(), now)));
+        cache.publish_mesh(ps.store(), self_key, ps.local_state(), now);
         let admitted = !cuts.contains(peer);
         Ok((CutSnapshot::Active(cuts), privs, held, ps.revision(), admitted))
     }) {
@@ -3461,6 +3473,10 @@ pub struct SharedAccessStore {
     /// [`mesh_members`], published off the event loop with the cut snapshot;
     /// `None` until published, and whenever the store is inactive or unread.
     mesh_members: Arc<RwLock<Option<BTreeSet<DeviceKey>>>>,
+    /// The owner's devices among them ([`owner_enrolled_devices`]): the
+    /// members a certificate-free hello may be admitted as one of the owner's
+    /// own. Published and cleared together with `mesh_members`.
+    owner_devices: Arc<RwLock<Option<BTreeSet<DeviceKey>>>>,
     /// The latest decision snapshot, published under the store lock after
     /// a reload or write changed the revision. Readers take this briefly
     /// and never touch disk or lock files.
@@ -3490,6 +3506,28 @@ impl SharedAccessStore {
     /// Publish [`mesh_members`]; computed where the cut snapshot is.
     pub fn set_mesh_members(&self, members: Option<BTreeSet<DeviceKey>>) {
         *self.mesh_members.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = members;
+    }
+
+    /// Publish the store's verdicts for the current revision: the members and,
+    /// among them, the owner's own devices. One call, so the two never differ.
+    pub fn publish_mesh(&self, store: &Store, me: Option<&DeviceKey>, local: &LocalState, now: u64) {
+        self.set_mesh_members(Some(mesh_members(store, me, local, now)));
+        let owners: BTreeSet<DeviceKey> =
+            owner_enrolled_devices(store, me, local, now).into_iter().collect();
+        *self.owner_devices.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(owners);
+    }
+
+    /// Lock-free read: does the last published snapshot count `peer` one of
+    /// the owner's own devices (enrolled with owner proof, uncut), this device
+    /// being a member? A key-joined member of the mesh is not. Unknown is no.
+    pub fn owner_device_now(&self, peer: &DeviceKey) -> bool {
+        self.mesh_vouches_now(peer)
+            && self
+                .owner_devices
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|m| m.contains(peer))
     }
 
     /// Lock-free read of the latest published cut set (never hits disk or waits on store locks).
@@ -3552,6 +3590,7 @@ impl SharedAccessStore {
     pub fn set_cut_snapshot(&self, snap: CutSnapshot) {
         if !matches!(snap, CutSnapshot::Active(_)) {
             self.set_mesh_members(None);
+            *self.owner_devices.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             let mut pguard = self
                 .privileged
                 .write()
@@ -3650,7 +3689,7 @@ impl SharedAccessStore {
                     .collect();
             let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
             let held = held_hashes_from_store(ps.store());
-            self.set_mesh_members(Some(mesh_members(ps.store(), self_key, ps.local_state(), now)));
+            self.publish_mesh(ps.store(), self_key, ps.local_state(), now);
             Ok((CutSnapshot::Active(cuts), privs, held, ps.revision()))
         }) {
             Ok((snap, privs, held, rev)) => {
@@ -7646,6 +7685,94 @@ mod tests {
         assert!(!store.sibling_admissible(&stranger), "a roster listing admits nobody");
     }
 
+    /// ONE answer to "is this key one of the owner's devices": the published
+    /// snapshot of the store, read by the fleet-hello admission. A device that
+    /// joined through the store holds no certificate, and an enrolled device's
+    /// certificate may name a key this device never held: neither changes it.
+    #[test]
+    fn the_snapshot_counts_an_enrolled_device_one_of_the_owners_and_nobody_else() {
+        let dir = TempDir::new("owner-device-now");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let (_, gone) = gen_ed25519();
+        let (_, stranger) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: mac, until: None, name: Some("mac".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: gone, until: None, name: Some("gone".into()) }),
+            sign_phrase(&phrase, Object::Remove { device: gone }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        drop(ps);
+        let cache = SharedAccessStore::default();
+        assert!(!cache.owner_device_now(&mac), "nothing is published yet: unknown is no");
+        cache.refresh_cut_snapshot(&dir.0, Some(&me), 100);
+        assert!(cache.owner_device_now(&mac), "an enrolled device is one of the owner's");
+        assert!(!cache.owner_device_now(&gone), "a removed device is not");
+        assert!(!cache.owner_device_now(&stranger), "a stranger is not");
+    }
+
+    /// The hello admission, end to end over a real store: a device that holds
+    /// no certificate (it joined through the store) is admitted as the owner's
+    /// device by the key its hello proves, and a key the store does not count
+    /// is not, certificate or none. The wiring `control_fleet` runs.
+    #[cfg(feature = "fleet")]
+    #[test]
+    fn a_certless_hello_from_an_enrolled_device_is_admitted_by_the_store_alone() {
+        let ident = || {
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+            filament_overlay::Identity::from_pkcs8(pkcs8.as_ref()).unwrap()
+        };
+        let (mac, stranger) = (ident(), ident());
+        let dir = TempDir::new("hello-admission");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: mac.public_key_bytes(), until: None, name: Some("mac".into()) }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        drop(ps);
+        let cache = SharedAccessStore::default();
+        cache.refresh_cut_snapshot(&dir.0, Some(&me), 100);
+        let cb = b"this-link".to_vec();
+        let hello = |id: &filament_overlay::Identity| filament_fleet::build_hello(&id.announce(1, &cb), None, "peer");
+        let (from_mac, from_stranger) = (hello(&mac), hello(&stranger));
+        let bindings = [cb.clone()];
+
+        let owned = crate::recv::fleet::hello_store_owned(&from_mac, &bindings, &cache);
+        assert!(owned, "the owner's enrolled device is counted by the store");
+        // This device has no owner key and no certificate of its own (owner None).
+        let verified = crate::recv::fleet::check_hello(&from_mac, &cb, None, owned, 100).unwrap();
+        assert_eq!(verified.device_pub, mac.public_key_bytes());
+
+        let not_owned = crate::recv::fleet::hello_store_owned(&from_stranger, &bindings, &cache);
+        assert!(!not_owned, "a key the store does not count is not the owner's");
+        assert!(crate::recv::fleet::check_hello(&from_stranger, &cb, None, not_owned, 100).is_err());
+        assert!(crate::recv::fleet::check_hello(&from_stranger, &cb, Some([9; 32]), not_owned, 100).is_err());
+        // A hello replayed onto another link proves nothing, enrolled or not.
+        assert!(!crate::recv::fleet::hello_store_owned(&from_mac, &[b"another-link".to_vec()], &cache));
+    }
+
     /// What a member tells a cut device: the signed Remove or Freeze naming it
     /// (alone or in a batch) and nothing about any other device.
     #[test]
@@ -9639,28 +9766,76 @@ mod tests {
         assert_eq!(ps.store().len(), 23);
     }
 
-    /// A lock held elsewhere makes a bounded wait give up as busy, within its
-    /// bound, and keeps what is cached; once the lock is free the same call
-    /// reads the store. An unbounded wait is untouched (it is not run here: it
-    /// would wait for the lock).
+    /// A lock held elsewhere makes a bounded wait give up as busy and keeps
+    /// what is cached; once the lock is free the same call reads the store.
+    /// Nothing here reads the wall clock: that the wait is bounded is
+    /// `a_bounded_wait_polls_until_its_deadline_then_gives_up`. An unbounded
+    /// wait is untouched (it is not run here: it would wait for the lock).
     #[test]
     fn a_held_lock_makes_a_bounded_wait_busy_and_keeps_the_cache() {
         let dir = TempDir::new("busy-lock");
         let cache = SharedAccessStore::new();
         cache.with_store(&dir.0, |_| Ok(())).expect("an empty store opens");
         let held = AccessLock::acquire(&dir.0.join(ACCESS_DIR).join(LOCK_FILE)).expect("held elsewhere");
-        let at = std::time::Instant::now();
         let r = cache.with_store_within(&dir.0, std::time::Duration::from_millis(200), |_| Ok(()));
-        let took = at.elapsed();
         let e = r.expect_err("busy while the lock is held");
         assert!(is_busy(&e), "{e:#}");
-        assert!(took >= std::time::Duration::from_millis(200) && took < std::time::Duration::from_secs(2), "{took:?}");
         assert!(cache.inner.lock().unwrap().is_some(), "a busy store keeps what is cached");
         // The deadline ends with the call: a later unbounded lock on this
         // thread waits as before (here it is free).
         drop(held);
         assert!(LOCK_DEADLINE.with(|d| d.get()).is_none());
         cache.with_store_within(&dir.0, std::time::Duration::from_millis(200), |_| Ok(())).expect("free again");
+    }
+
+    /// The bound itself, on a clock the test moves: a lock that stays held is
+    /// retried with growing naps until the deadline, then given up as busy,
+    /// and never slept past the deadline; one freed meanwhile is taken.
+    #[test]
+    fn a_bounded_wait_polls_until_its_deadline_then_gives_up() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let start = std::time::Instant::now();
+        let deadline = start + Duration::from_millis(200);
+
+        let clock = Cell::new(start);
+        let naps = std::cell::RefCell::new(Vec::new());
+        let tries = Cell::new(0u32);
+        let r: io::Result<()> = poll_with(
+            deadline,
+            || clock.get(),
+            |d| {
+                naps.borrow_mut().push(d);
+                clock.set(clock.get() + d);
+            },
+            || {
+                tries.set(tries.get() + 1);
+                Ok(None)
+            },
+        );
+        let e = r.expect_err("held for the whole wait");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(clock.get(), deadline, "it waited out the bound, no more");
+        let naps = naps.into_inner();
+        assert_eq!(naps[..4], [2, 4, 8, 16].map(Duration::from_millis), "naps grow");
+        assert!(naps.iter().all(|n| *n <= Duration::from_millis(25)), "{naps:?}");
+        assert_eq!(tries.get() as usize, naps.len() + 1, "one try per nap, and one at the deadline");
+
+        // Freed after two naps: taken then, not at the deadline.
+        let clock = Cell::new(start);
+        let tries = Cell::new(0u32);
+        let got = poll_with(
+            deadline,
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+            || {
+                tries.set(tries.get() + 1);
+                Ok((tries.get() == 3).then_some(7))
+            },
+        )
+        .expect("free in time");
+        assert_eq!(got, 7);
+        assert!(clock.get() < deadline);
     }
 
     /// The cache's own lock counts too: a thread holding it (waiting on the

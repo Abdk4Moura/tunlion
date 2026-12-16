@@ -113,14 +113,13 @@ impl Core {
 const LIVE_SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// The devices the running engine holds a present link to, by authenticated
-/// device key (hex) and by verified name: the engine's passive snapshot
+/// device key (hex): the engine's passive snapshot
 /// (`ListWarm`), the one `tunlion devices` reads for "online". It probes no
 /// peer and sends nothing. Empty when no engine runs or it does not answer
 /// within [`LIVE_SNAPSHOT_WAIT`]: unknown, never offline.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct LiveLinks {
     pub keys: std::collections::BTreeSet<String>,
-    pub names: std::collections::BTreeSet<String>,
     /// The name each linked device says of itself or proved (display only),
     /// by device key: what the CLI list reads from the same snapshot.
     pub said: std::collections::HashMap<[u8; 32], String>,
@@ -172,18 +171,12 @@ fn list_warm_through(
 /// The engine's `ListWarm` reply as the keys and names it lists. Pure.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn live_links_from_reply(line: &str) -> LiveLinks {
-    let mut out = LiveLinks::default();
-    let Ok(v) = serde_json::from_str::<Value>(line) else { return out };
-    if v.get("ok").and_then(Value::as_bool) != Some(true) {
-        return out;
-    }
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return LiveLinks::default() };
+    // The one reader of the reply (`WarmView`): a link is a device's by its
+    // key, never by a name.
+    let view = filament_peerloop::warm_view::WarmView::parse(&v);
+    let mut out = LiveLinks { keys: view.keys().map(hex::encode).collect(), said: Default::default() };
     for link in v.get("links").and_then(Value::as_array).into_iter().flatten() {
-        if let Some(k) = link.get("key").and_then(Value::as_str) {
-            out.keys.insert(k.to_ascii_lowercase());
-        }
-        if let Some(n) = link.get("name").and_then(Value::as_str) {
-            out.names.insert(n.to_string());
-        }
         // The same name the CLI list shows for a join-key member: the name the
         // link proved unless it is only the key's name, else what it said.
         let named = link.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && !filament_peerloop::device_ref::DeviceRef::is_key_name(n));
@@ -264,12 +257,12 @@ mod tests {
     }
 
     #[test]
-    fn a_link_snapshot_reads_keys_and_names_and_nothing_else() {
-        let line = r#"{"ok":true,"links":[{"name":"dovm","warm":true,"key":"AB12"},{"name":"nas","warm":true,"key":null}]}"#;
-        let live = live_links_from_reply(line);
-        assert!(live.keys.contains("ab12"));
-        assert!(live.names.contains("dovm") && live.names.contains("nas"));
-        assert_eq!(live.keys.len(), 1);
+    fn a_link_snapshot_reads_keys_and_nothing_else() {
+        let key = hex::encode([0xab; 32]);
+        let line = format!(r#"{{"ok":true,"links":[{{"name":"dovm","warm":true,"key":"{}"}},{{"name":"nas","warm":true,"key":null}}]}}"#, key.to_uppercase());
+        let live = live_links_from_reply(&line);
+        assert!(live.keys.contains(&key));
+        assert_eq!(live.keys.len(), 1, "a link with no key is no device's");
         // The said-name map: the proved name unless it is a key name, else what
         // the device said, keyed by the full device key.
         let k = |b: u8| hex::encode([b; 32]);

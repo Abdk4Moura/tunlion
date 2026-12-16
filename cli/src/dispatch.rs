@@ -91,10 +91,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) mod devices_view;
 mod gating;
 pub(crate) mod read_verbs;
-pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in, silent_names};
+pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in};
 #[cfg(test)]
 pub(crate) use devices_view::devices_json_rows_from;
-use devices_view::answering_links;
 pub(crate) use gating::json_supported;
 use gating::state_check_exempt;
 
@@ -1643,7 +1642,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         // --json (device_view::presence): the daemon lists
                         // an Up link to the device right now. Seen recently
                         // is shown as lastSeen, never as online.
-                        let warm = answering_links(ctl::try_list_warm().await).await;
+                        let warm = ctl::try_list_warm().await;
                         let pending = ctl::try_list_pending().await;
                         let now = identity::now_secs();
                         // One name column for the whole screen: the device

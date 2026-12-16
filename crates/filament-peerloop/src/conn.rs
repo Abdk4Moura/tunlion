@@ -982,6 +982,7 @@ pub struct Conn {
     pub to_filter: Option<String>,
     pub links: SimHashMap<String, Link>,
     heartbeat: crate::link_manager::liveness::Registry,
+    pass_gap: heartbeat::PassGap,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1410,18 +1411,6 @@ pub fn warm_link_for_in(
     })
 }
 
-/// Does link `pid` reach `peer`, by the one rule placement uses
-/// ([`warm_link_for_in`]): its proven name, an exact authenticated LAN
-/// reservation, or the key name of the key it authenticated. A reach probe is
-/// answered on the link it was placed on, so the pong is matched with this and
-/// not with a second spelling of the link's name.
-pub fn link_reaches(conn: &Conn, pid: &str, peer: &str) -> bool {
-    let devices = conn.store_devices();
-    with_link_observations(conn, &devices, &|name: &str| conn.store_record_revoked(name), |links| {
-        links.iter().any(|l| l.pid == pid && crate::link_manager::reaches_peer(l, peer))
-    })
-}
-
 /// Does any live link reach `peer` (its proven name, or an exact
 /// authenticated LAN reservation), whichever process of that device holds
 /// it? Dedup only (`Conn::has_link_to`): "a link to this device exists, do
@@ -1542,6 +1531,7 @@ impl Conn {
             to_filter,
             links: SimHashMap::default(),
             heartbeat: crate::link_manager::liveness::Registry::default(),
+            pass_gap: heartbeat::PassGap::default(),
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,
@@ -1577,7 +1567,7 @@ impl Conn {
                 flap_params: stall::direct_flap_params(),
                 flap_committed: SimHashSet::default(),
                 departed: SimHashSet::default(),
-                proven_uids: SimHashMap::default(),
+                name_devices: SimHashMap::default(),
             },
             direct_ok: direct_permitted(relay_only, direct_ok),
             local_port: None,
@@ -2415,7 +2405,7 @@ impl Conn {
             return;
         }
         // The link's queued events are discarded with its stream.
-        let (old, _events) = self.unlink(pid);
+        let (old, _events) = self.unlink(pid, &format!("{reason:?}"));
         if let Some(old) = old {
             close_dropped_link(old);
         }
@@ -2454,7 +2444,7 @@ impl Conn {
     /// transport to carry it, in which case this is a plain `drop_link`).
     #[track_caller]
     pub fn drop_link_after_refusal(&mut self, pid: &str, mut frame: Value) -> bool {
-        let (old, events) = self.unlink(pid);
+        let (old, events) = self.unlink(pid, "refused: the link was told it is revoked");
         let Some(mut old) = old else {
             return false;
         };
@@ -2534,8 +2524,33 @@ impl Conn {
     /// queued on it.
     #[track_caller]
     #[track_caller]
-    fn unlink(&mut self, pid: &str) -> (Option<Link>, Option<LinkEvents>) {
-        self.unlink_inner(pid, true)
+    fn unlink(&mut self, pid: &str, why: &str) -> (Option<Link>, Option<LinkEvents>) {
+        self.unlink_inner(pid, true, why)
+    }
+
+    /// What the daemon says of a link, in one place: who it is (the name it
+    /// was filed under, the name it proved, the key it authenticated), what
+    /// it rides, and which generation. The identity part of every link line.
+    pub(crate) fn link_facts(&self, pid: &str, link: &Link) -> String {
+        let key = crate::access_gate::peer_device_key(link)
+            .map(|k| crate::device_ref::DeviceRef::for_key(&k, None).key_name);
+        format!(
+            "pid={pid} name={:?} verified={:?} key={} route={} direct={} gen={} age={}s",
+            link.name,
+            link.verified_name,
+            key.as_deref().unwrap_or("none"),
+            link.direct_route,
+            link.direct,
+            link.generation,
+            link.established_at.map_or(0, |t| t.elapsed().as_secs()),
+        )
+    }
+
+    /// A link was filed. Said once, at info, by every path that files one.
+    pub(crate) fn note_link_open(&self, pid: &str, how: &str) {
+        if let Some(link) = self.links.get(pid) {
+            self.log.say(&format!("link opened ({how}): {}", self.link_facts(pid, link)));
+        }
     }
 
     /// `cancel_builds=false` is the install path: the completing build is
@@ -2546,6 +2561,7 @@ impl Conn {
         &mut self,
         pid: &str,
         cancel_builds: bool,
+        why: &str,
     ) -> (Option<Link>, Option<LinkEvents>) {
         // #892: every link leaves through here, so this is where a direct
         // path's end is counted (early loss, proof, or nothing).
@@ -2612,6 +2628,11 @@ impl Conn {
             self.retire_direct_ownership(pid, attempt);
         }
         let old = self.links.remove(pid);
+        if let Some(l) = old.as_ref() {
+            // Every link leaves through here, so this is the one place a
+            // close says why.
+            self.log.say(&format!("link closed ({why}): {}", self.link_facts(pid, l)));
+        }
         if old.is_some() {
             // Its lockdown waiters wake now, and what it said of its lockdown
             // goes with it.

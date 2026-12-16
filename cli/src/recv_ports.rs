@@ -58,7 +58,6 @@ pub struct CliRecv {
     pub fleet: FleetService,
     pub pty_sessions: std::sync::Arc<l2::PtySessions>,
     pub warm_ptys: crate::WarmPtys,
-    pub liveness: crate::LivenessProbes,
     pub pending_bootstrap: crate::platform::PendingBootstraps,
     pub daemon_mounts: crate::DaemonMounts,
     pub last_mount_check: Instant,
@@ -105,7 +104,6 @@ impl Default for CliRecv {
             log,
             pty_sessions: l2::PtySessions::new(),
             warm_ptys: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            liveness: crate::LivenessProbes::new(),
             pending_bootstrap: Default::default(),
             daemon_mounts: crate::DaemonMounts {
                 entries: HashMap::new(),
@@ -648,7 +646,7 @@ impl RecvDaemon for CliRecv {
         tx: &mpsc::UnboundedSender<Ev>,
         req: Req,
     ) {
-        crate::daemon_ctl::handle_warm_req(conn, muxes, &self.warm_ptys, &self.liveness, tx, req)
+        crate::daemon_ctl::handle_warm_req(conn, muxes, &self.warm_ptys, tx, req)
             .await
     }
     async fn list_warm(&mut self, req: Req, conn_for_list: &Conn) {
@@ -752,23 +750,6 @@ impl RecvDaemon for CliRecv {
     }
     async fn start_overlay_servers(&mut self, _host: &dyn HostServices) -> Vec<String> {
         Vec::new()
-    }
-    async fn reach_ping(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        if let Some(t) = conn.transport_of(pid) {
-            let _ = t
-                .send_control(&filament_peerloop::daemon_ctl::liveness_pong(v))
-                .await;
-        }
-    }
-    async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        // A pong may only wake the probe for a peer that link actually
-        // reaches, by the one rule that placed the probe on it
-        // (`link_reaches`): never a display or roster name.
-        let answered = self.liveness.answered(&|peer: &str| filament_peerloop::conn::link_reaches(conn, pid, peer), pid, v);
-        self.log.debug(&format!(
-            "reach-pong receive pid={pid} matched={answered} outstanding={}",
-            self.liveness.outstanding(),
-        ));
     }
     fn peer_present(&self, alive: bool, direct: bool, heard_ms: Option<u64>, idle_ms: u64) -> bool {
         crate::link_manager::peer_present(alive, direct, heard_ms, idle_ms)

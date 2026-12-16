@@ -1959,6 +1959,7 @@ impl Conn {
                 host: self.host.clone(),
             },
         );
+        self.note_link_open(pid, "the daemon's warm link filed");
         true
     }
 
@@ -2393,6 +2394,7 @@ impl Conn {
                     host: self.host.clone(),
                 },
             );
+            self.note_link_open(pid, "mesh link reused");
         }
         if lan_pair_name.is_some() {
             // Resolve now, not at the later ready event: a delegated (invited)

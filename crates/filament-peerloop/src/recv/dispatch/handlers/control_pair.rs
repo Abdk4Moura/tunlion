@@ -206,13 +206,6 @@ impl RecvLoop<'_> {
                     return Ok(Step::NextPass);
                 }
             }
-            // #892: the MAC just checked covers the uid this peer ANNOUNCED
-            // (it is bound to the proof, not proven to be the install id):
-            // only a holder of `n`'s pair secret could have produced a proof
-            // over it. A later dial that carries only that uid (a fleet dial)
-            // honours `n`'s flap cooldown. Binding it to a cert-verified
-            // identity instead is #900.
-            conn.note_proven_uid(&peer_uid, n);
             // Local discovery (spec section 8): ChannelReady sends the lan
             // hello only to a link already proven, which a WebRTC link is
             // not yet; it is proven here. Our own pair-proof went out at

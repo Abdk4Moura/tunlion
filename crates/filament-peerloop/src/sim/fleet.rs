@@ -54,6 +54,11 @@ fn ed25519_pkcs8_v2(seed: &[u8; 32]) -> Result<Vec<u8>> {
 /// One member device of the sim fleet.
 pub struct SimFleetMember {
     overlay: filament_overlay::Identity,
+    /// The overlay key's PKCS8 document, so a host can hand out its own
+    /// `Identity` (the type is not `Clone`).
+    pkcs8: Vec<u8>,
+    /// The owner signed a certificate for this device.
+    certified: bool,
     /// This device's own certificate record. A renewal replaces it.
     cert: Mutex<DeviceCert>,
     /// The certificate is in its last third: the daemon asks for a renewal
@@ -65,6 +70,11 @@ pub struct SimFleetMember {
 impl SimFleetMember {
     pub fn device_pub(&self) -> [u8; 32] {
         self.overlay.pubkey()
+    }
+
+    /// This device's overlay identity, rebuilt from its key.
+    pub fn overlay_identity(&self) -> filament_overlay::Identity {
+        filament_overlay::Identity::from_pkcs8(&self.pkcs8).expect("sim overlay key")
     }
 
     pub fn cert(&self) -> DeviceCert {
@@ -90,8 +100,11 @@ impl SimFleetMember {
     /// `cb`, plus our cert. The caller takes `seq` from the node's store.
     #[cfg(feature = "fleet")]
     pub fn make_hello(&self, seq: u64, cb: &[u8], name: &str) -> Result<Value> {
+        if !self.certified {
+            anyhow::bail!("this device holds no certificate the owner signed");
+        }
         let announce = self.overlay.announce(seq, cb);
-        Ok(filament_fleet::build_hello(&announce, &self.cert(), name))
+        Ok(filament_fleet::build_hello(&announce, Some(&self.cert()), name))
     }
 
     #[cfg(not(feature = "fleet"))]
@@ -113,7 +126,7 @@ pub struct SimFleet {
 impl SimFleet {
     /// A fleet whose members are `names`, every key derived from `seed`.
     pub fn new(seed: u64, names: &[String]) -> Result<Arc<Self>> {
-        Self::with_roles(seed, names, None, &[])
+        Self::with_roles(seed, names, None, &[], &[])
     }
 
     /// As [`SimFleet::new`], with `primary` holding the owner signing key and
@@ -123,6 +136,7 @@ impl SimFleet {
         names: &[String],
         primary: Option<&str>,
         due: &[String],
+        uncertified: &[String],
     ) -> Result<Arc<Self>> {
         let owner = Ed25519KeyPair::from_seed_unchecked(&seed_bytes(seed, "owner"))
             .map_err(|_| anyhow!("bad owner seed"))?;
@@ -136,6 +150,11 @@ impl SimFleet {
                 name.clone(),
                 Arc::new(SimFleetMember {
                     overlay,
+                    pkcs8,
+                    // A device that joined by a code or a key was never given
+                    // a certificate by the owner: it has none to put in a
+                    // hello, so its hello never arrives.
+                    certified: !uncertified.contains(name),
                     cert: Mutex::new(cert),
                     renewal_due: AtomicBool::new(due.contains(name)),
                 }),
@@ -184,6 +203,11 @@ impl SimFleet {
 
     pub fn member(&self, name: &str) -> Option<Arc<SimFleetMember>> {
         self.members.get(name).cloned()
+    }
+
+    /// The member whose device key is `device_pub`.
+    pub fn name_of(&self, device_pub: &[u8; 32]) -> Option<String> {
+        self.members.iter().find(|(_, m)| &m.device_pub() == device_pub).map(|(n, _)| n.clone())
     }
 }
 
