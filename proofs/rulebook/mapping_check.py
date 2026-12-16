@@ -142,6 +142,28 @@ def _production(src: str, path: str) -> str:
         i = k
 
 
+_FN = re.compile(r"\bfn\s+(\w+)")
+
+
+def enclosing_fn(src: str, pos: int):
+    """The name of the last `fn` declared before `pos` (a hit sits in the
+    function whose signature is the nearest one above it; a nested fn inside
+    the body is not told apart, which only matters to a rule that allows its
+    outer function by name)."""
+    last = None
+    for m in _FN.finditer(src, 0, pos):
+        last = m.group(1)
+    return last
+
+
+def _fn_allowed(rule, rel: str, src: str, pos: int) -> bool:
+    """An `allow` entry `path::name` allows the hits inside that function of
+    that file only: a second rule added to the same file elsewhere is still
+    reported."""
+    fns = {a.split("::", 1)[1] for a in rule.get("allow", []) if a.startswith(rel + "::")}
+    return bool(fns) and enclosing_fn(src, pos) in fns
+
+
 def scan():
     """[(decision, surface, why, [(file, line)], allowed_hits)]"""
     m = load()
@@ -153,7 +175,7 @@ def scan():
             for p, rel in _files(rule["surface"]):
                 src = _production(p.read_text(errors="replace"), rel)
                 for mt in rx.finditer(src):
-                    if rel in rule.get("allow", []):
+                    if rel in rule.get("allow", []) or _fn_allowed(rule, rel, src, mt.start()):
                         allowed += 1
                     else:
                         hits.append((rel, src.count("\n", 0, mt.start()) + 1))
