@@ -167,6 +167,18 @@ impl RecvLoop<'_> {
                             continue;
                         }
                         outcome => {
+                            // The announce takes effect: only now is its
+                            // sequence spent (a refused or superseded check
+                            // left it fresh for the next genuine announce).
+                            if let Some(l3) = l3.as_ref() {
+                                if !l3.accept_seq(&ann.pubkey, ann.seq).await {
+                                    log.debug(&format!(
+                                        "  l3-announce from {pid} ignored: stale sequence {}",
+                                        ann.seq
+                                    ));
+                                    continue;
+                                }
+                            }
                             let v4 = ann.addr_v4();
                             if !crate::recv::fleet::route_ok(conn, &pid, ann.relay_datagrams) {
                                 log.debug(&format!(

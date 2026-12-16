@@ -288,6 +288,8 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn remove_by_pid(&self, pid: &str);
     /// Accept `seq` from `pubkey` if it is strictly fresh.
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool;
+    /// Whether `seq` from `pubkey` would be accepted, without recording it.
+    async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool;
     /// Attach a verified peer to the overlay.
     async fn add_peer(
         &self,

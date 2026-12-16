@@ -364,6 +364,12 @@ pub(crate) fn device_entries(
                 record: record["name"].as_str().map(str::to_string),
                 link_said: None,
                 membership: Membership::Owned,
+                removed: opened.as_ref().zip(me.as_ref()).is_some_and(|(ps, me)| {
+                    matches!(
+                        filament_peerloop::access_store::standing_of(ps.store(), Some(me), ps.local_state(), &key, now),
+                        filament_peerloop::access_store::Standing::Removed
+                    )
+                }),
             });
         }
     }
@@ -379,6 +385,7 @@ pub(crate) fn device_entries(
             record: None,
             link_said: link_said.get(key).cloned(),
             membership: if keyjoined.contains(key) { Membership::KeyJoined } else { Membership::Owned },
+            removed: false,
         });
     }
     let shown = display_names(&facts, &given.values().cloned().collect::<Vec<_>>());
