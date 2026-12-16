@@ -84,12 +84,15 @@ async fn shell_bootstrap(
     // ssh data link is a SEPARATE netcat span instrumented in its own right.
     diag.up("tunnel", "datachannel-or-direct");
     let link_fps = guard.proof_fps(&t).await;
-    t.send_control(&json!({
+    let mut frame = json!({
         "type": "shell-bootstrap",
         "v": 1,
         "ssh_port": ssh_port
-    }))
-    .await?;
+    });
+    if let Some(account) = crate::login_target::requested() {
+        frame["as"] = json!(account);
+    }
+    t.send_control(&frame).await?;
 
     // Await the verdict (bounded, a daemon without TUNLION_L2 / without the cap
     // must not hang us forever). Capture it, then ALWAYS tear this link down
@@ -238,7 +241,7 @@ async fn bootstrap_key(
 ) -> Result<BootstrapInfo> {
     #[cfg(unix)]
     if !relay {
-        if let Some(answer) = crate::ctl::try_bootstrap(peer, ssh_port)
+        if let Some(answer) = crate::ctl::try_bootstrap(peer, ssh_port, crate::login_target::requested().as_deref())
             .await
             .and_then(|v| warm_bootstrap_answer(peer, &v))
         {
@@ -251,6 +254,15 @@ async fn bootstrap_key(
         }
     }
     shell_bootstrap(server, peer, relay, ssh_port).await
+}
+
+/// The key the bootstrap cache keeps a peer's answer under: the peer, or
+/// `account@peer` when an account was asked for. Pure.
+pub(crate) fn login_cache_key(peer: &str, account: Option<&str>) -> String {
+    match account {
+        Some(a) => format!("{a}@{peer}"),
+        None => peer.to_string(),
+    }
 }
 
 /// The login account for the ssh destination: TUNLION_SSH_USER wins, else the
@@ -583,8 +595,11 @@ pub(crate) async fn ensure_peer_bootstrap_port(
     let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
     let host = ssh_host_alias(peer);
 
+    // What the acceptor reports is per account asked for: `root@dev` must
+    // never reuse what `dev` answered for its default account.
+    let cache_key = login_cache_key(peer, crate::login_target::requested().as_deref());
     let cached = if crate::sshkeys::host_pinned(&host) {
-        crate::sshkeys::bootstrap_cache_get(peer)
+        crate::sshkeys::bootstrap_cache_get(&cache_key)
     } else {
         None
     };
@@ -595,7 +610,7 @@ pub(crate) async fn ensure_peer_bootstrap_port(
             let info = bootstrap_key(server, peer, relay, rport).await?;
             ensure_sshd(peer, rport, info.sshd).await?;
             crate::sshkeys::pin_host_keys(&host, &info.hostkeys)?;
-            crate::sshkeys::bootstrap_cache_put(peer, info.user.as_deref());
+            crate::sshkeys::bootstrap_cache_put(&cache_key, info.user.as_deref());
             (resolve_login(info.user), false)
         }
     };
@@ -618,11 +633,12 @@ pub(crate) async fn rebootstrap_peer(server: &str, peer: &str, relay: bool) -> R
         .and_then(|s| s.parse().ok())
         .unwrap_or(22);
 
-    crate::sshkeys::bootstrap_cache_clear(peer);
+    let cache_key = login_cache_key(peer, crate::login_target::requested().as_deref());
+    crate::sshkeys::bootstrap_cache_clear(&cache_key);
     let info = shell_bootstrap(server, peer, relay, rport).await?;
     ensure_sshd(peer, rport, info.sshd).await?;
     crate::sshkeys::pin_host_keys(&host, &info.hostkeys)?;
-    crate::sshkeys::bootstrap_cache_put(peer, info.user.as_deref());
+    crate::sshkeys::bootstrap_cache_put(&cache_key, info.user.as_deref());
 
     Ok(PeerSshInfo {
         login: resolve_login(info.user),
@@ -885,6 +901,13 @@ mod ssh_host_alias_tests {
 
 #[cfg(test)]
 mod warm_bootstrap_answer_tests {
+    #[test]
+    fn what_a_device_answers_for_one_account_is_never_reused_for_another() {
+        assert_eq!(super::login_cache_key("boxb", None), "boxb");
+        assert_ne!(super::login_cache_key("boxb", Some("root")), super::login_cache_key("boxb", None));
+        assert_ne!(super::login_cache_key("boxb", Some("root")), super::login_cache_key("boxb", Some("builder")));
+    }
+
     use super::*;
     use serde_json::json;
 

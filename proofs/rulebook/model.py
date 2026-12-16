@@ -235,6 +235,40 @@ def enabled(s: State):
     return out
 
 
+# ------------------------------------------------------- login accounts
+def login_account(daemon, daemon_is_root, lent, covers, owner_device, requested=None):
+    """Which local account a shell opens as, and if not, which lock refused.
+
+    Lock 1 is the machine's lend set (only a root daemon can switch; a daemon
+    that is not root lends only itself; root is lent only by name). Lock 2 is
+    the owner's grants: `covers` is one entry per live matching shell grant,
+    each None (names none: the default account only), "*" (any lent account
+    but root, for an owner's own device) or a list of names. Returns
+    ("ok", account) or ("not-lent" | "not-covered" | "not-a-name", account).
+    Mirrors crates/filament-peerloop/src/login_account.rs::resolve."""
+    machine = [daemon] if (not daemon_is_root or not lent) else list(lent)
+    if daemon_is_root:
+        default = next((a for a in machine if a != "root"), machine[0])
+    else:
+        default = daemon
+    account = default if requested is None else requested
+    if not account or account.startswith("-") or any(c in account for c in "/ \t\n\0"):
+        return ("not-a-name", account)
+    if account not in machine:
+        return ("not-lent", account)
+
+    def covered(c):
+        if c is None:
+            return account == default
+        if c == "*":
+            return owner_device and account != "root"
+        return account in c
+
+    if not (any(covered(c) for c in covers) if covers else covered(None)):
+        return ("not-covered", account)
+    return ("ok", account)
+
+
 # Canonical outcome strings for `exec`, `send` and every probe. A consumer
 # maps its own refusal type onto exactly these (production `Refusal::Code`:
 # NotGranted -> "not-granted", Revoked/CertRevoked -> "revoked", an unknown or

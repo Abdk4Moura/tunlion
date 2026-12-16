@@ -384,12 +384,15 @@ mod imp {
         /// daemon / no warm link / deny / timeout / protocol error) so the caller
         /// falls back to the cold `shell_bootstrap`. The reply is deferred on the
         /// daemon side (it awaits the peer), so we bound our own wait too.
-        pub async fn try_bootstrap(&self, peer: &str, ssh_port: u16) -> Option<Value> {
+        pub async fn try_bootstrap(&self, peer: &str, ssh_port: u16, account: Option<&str>) -> Option<Value> {
             if reuse_disabled() {
                 return None;
             }
             let mut s = UnixStream::connect(self.path()).await.ok()?;
-            let req = json!({ "op": "bootstrap", "peer": peer, "ssh_port": ssh_port });
+            let mut req = json!({ "op": "bootstrap", "peer": peer, "ssh_port": ssh_port });
+            if let Some(account) = account {
+                req["as"] = json!(account);
+            }
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
             s.write_all(&line).await.ok()?;

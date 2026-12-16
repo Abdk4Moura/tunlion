@@ -82,6 +82,19 @@ pub fn control_socket_path(preferred: &Path, config_dir: &Path) -> PathBuf {
     }
 }
 
+/// The system service's runtime directory (systemd `RuntimeDirectory=tunlion`)
+/// and the read socket in it: the one place another local account looks.
+pub const SYSTEM_READ_SOCKET: &str = "/run/tunlion/read.sock";
+
+/// Where the read-only socket is bound: in the service's runtime directory
+/// when systemd gave it one, else beside the control socket. Pure.
+pub fn read_socket_path(control: &Path, runtime_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    match runtime_dir {
+        Some(d) if !d.is_empty() => Path::new(d).join("read.sock"),
+        _ => control.with_file_name("read.sock"),
+    }
+}
+
 /// Bind and serve this build's control socket, forwarding each parsed request
 /// to `tx` and firing `ready` once accepting.
 ///
@@ -94,6 +107,13 @@ pub(crate) async fn serve_control(
     tx: tokio::sync::mpsc::UnboundedSender<filament_peerloop::control::Req>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<()> {
+    // The read-only socket beside it. A daemon that cannot bind it still
+    // serves its control socket; it says so and the other accounts get no read.
+    tokio::spawn(async {
+        if let Err(e) = crate::ctl::serve_read_at(crate::ctl::read_sock_path(), None).await {
+            crate::ui::trace(&format!("tunlion: {e}"));
+        }
+    });
     crate::ctl::serve_at(crate::ctl::control_sock_path(), tx, ready).await
 }
 #[cfg(not(unix))]

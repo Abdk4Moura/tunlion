@@ -562,7 +562,66 @@ pub(crate) fn polkit_resolved_rule(user: &str) -> String {
     )
 }
 
-pub(crate) fn systemd_system_unit(user: &str, home: &str, exec_start: &str) -> String {
+/// How the system service runs, from who installs it and the accounts it lends
+/// (the `shell-user` list).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Posture {
+    /// As that account, with CAP_NET_ADMIN and nothing else: it lends only
+    /// itself, so nothing needs to be switched to.
+    Account(String),
+    /// As plain root: it lends several accounts (or root), and only root can
+    /// switch to another account. No capability list: a bounding set on root
+    /// contains nothing and blocks the switch.
+    Root,
+}
+
+/// The posture for `installer` lending `lend` (empty = the installer alone).
+/// One account that is not root: the daemon runs as it. Anything else: root.
+/// Pure.
+pub(crate) fn service_posture(installer: &str, lend: &[String]) -> Posture {
+    let own = [installer.to_string()];
+    match if lend.is_empty() { &own[..] } else { lend } {
+        [one] if one != "root" => Posture::Account(one.clone()),
+        _ => Posture::Root,
+    }
+}
+
+/// The sentence the install says about how the service runs. Pure.
+pub(crate) fn posture_words(p: &Posture, lend: &[String]) -> String {
+    match p {
+        Posture::Account(a) => format!("The service runs as {a} and lends only {a}."),
+        Posture::Root => format!(
+            "The service runs as root because it lends {}: only root can switch to another account.",
+            if lend.is_empty() { "root".to_string() } else { lend.join(", ") }
+        ),
+    }
+}
+
+/// The accounts named by `--shell-user` in a daemon's argument list (a comma
+/// list), in the order given. Pure.
+pub(crate) fn lend_from_argv(argv: &[String]) -> Vec<String> {
+    let mut it = argv.iter();
+    let mut value: Option<&str> = None;
+    while let Some(a) = it.next() {
+        if a == "--shell-user" {
+            value = it.next().map(String::as_str);
+        } else if let Some(v) = a.strip_prefix("--shell-user=") {
+            value = Some(v);
+        }
+    }
+    value
+        .map(|v| v.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn systemd_system_unit(posture: &Posture, home: &str, exec_start: &str) -> String {
+    let (user_line, caps) = match posture {
+        Posture::Account(user) => (
+            format!("User={user}\n"),
+            "AmbientCapabilities=CAP_NET_ADMIN\nCapabilityBoundingSet=CAP_NET_ADMIN\n",
+        ),
+        Posture::Root => (String::new(), ""),
+    };
     format!(
         "[Unit]\n\
          Description=Tunlion drop target (trusted devices only)\n\
@@ -570,12 +629,13 @@ pub(crate) fn systemd_system_unit(user: &str, home: &str, exec_start: &str) -> S
          Wants=network-online.target\n\n\
          [Service]\n\
          Type=notify\n\
-         User={user}\n\
+         {user_line}\
          Environment=HOME={home}\n\
          Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
          ExecStart={exec_start}\n\
-         AmbientCapabilities=CAP_NET_ADMIN\n\
-         CapabilityBoundingSet=CAP_NET_ADMIN\n\
+         RuntimeDirectory=tunlion\n\
+         RuntimeDirectoryMode=0755\n\
+         {caps}\
          Restart=always\n\
          RestartSec=2\n\
          WatchdogSec=45\n\
@@ -863,7 +923,7 @@ mod service_argv_encoding {
     #[test]
     fn systemd_units_keep_sessions_across_restarts() {
         let user = systemd_user_unit(Path::new("/usr/local/bin/tunlion"), &argv(&["up"]));
-        let system = systemd_system_unit("u", "/home/u", "/usr/local/bin/tunlion up");
+        let system = systemd_system_unit(&Posture::Account("u".into()), "/home/u", "/usr/local/bin/tunlion up");
         for unit in [&user, &system] {
             let service = unit
                 .split("[Service]\n")
@@ -879,6 +939,40 @@ mod service_argv_encoding {
         assert!(system.contains("\nUser=u\n") && system.contains("\nExecStart=/usr/local/bin/tunlion up\n"));
         assert!(system.contains("\n\n[Install]\nWantedBy=multi-user.target\n"), "{system}");
         assert!(user.contains("\n\n[Install]\nWantedBy=default.target\n"), "{user}");
+    }
+
+    /// One lent account: the service runs as it, with CAP_NET_ADMIN only.
+    /// Several (or root): plain root, with no capability lines at all, because
+    /// a bounding set on root contains nothing and blocks switching accounts.
+    #[test]
+    fn the_service_runs_as_the_one_account_it_lends_or_as_plain_root() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(service_posture("builder", &[]), Posture::Account("builder".into()));
+        assert_eq!(service_posture("builder", &names(&["builder"])), Posture::Account("builder".into()));
+        assert_eq!(service_posture("root", &[]), Posture::Root);
+        assert_eq!(service_posture("builder", &names(&["builder", "root"])), Posture::Root);
+        assert_eq!(service_posture("root", &names(&["builder", "alice"])), Posture::Root);
+        let own = systemd_system_unit(&Posture::Account("builder".into()), "/home/builder", "x up");
+        assert!(own.contains("\nUser=builder\n") && own.contains("\nAmbientCapabilities=CAP_NET_ADMIN\nCapabilityBoundingSet=CAP_NET_ADMIN\n"));
+        let root = systemd_system_unit(&Posture::Root, "/root", "x up");
+        assert!(!root.contains("User=") && !root.contains("Capability"), "plain root:\n{root}");
+        // The read socket's directory exists for either posture.
+        assert!(own.contains("\nRuntimeDirectory=tunlion\nRuntimeDirectoryMode=0755\n") && root.contains("\nRuntimeDirectory=tunlion\n"));
+        // Never root with a bounding set.
+        for p in [Posture::Root, Posture::Account("builder".into())] {
+            let u = systemd_system_unit(&p, "/h", "x up");
+            assert!(!(u.contains("User=root") && u.contains("CapabilityBoundingSet")), "{u}");
+        }
+        let words = posture_words(&Posture::Root, &names(&["builder", "root"]));
+        assert!(words.contains("runs as root") && words.contains("builder, root"), "{words}");
+    }
+
+    #[test]
+    fn the_lend_list_is_read_from_the_daemons_arguments() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(lend_from_argv(&a(&["up", "--shell-user", "builder, root"])), a(&["builder", "root"]));
+        assert_eq!(lend_from_argv(&a(&["up", "--shell-user=alice"])), a(&["alice"]));
+        assert!(lend_from_argv(&a(&["up", "--shell"])).is_empty());
     }
 
     #[test]

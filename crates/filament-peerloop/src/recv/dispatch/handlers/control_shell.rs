@@ -231,6 +231,7 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref mut st,
             ref tx,
+            run: RunArgs { ref shell_user, .. },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -299,7 +300,19 @@ impl RecvLoop<'_> {
         // written: tunlion never edits authorized_keys or the sshd config.
         // The initiator's ssh authenticates with the user's own keys.
         let hostkeys = host.ssh_host_pubkeys();
-        let login = host.serving_user().unwrap_or_else(|| "root".into());
+        // The account ssh logs in as is the one resolver's answer, the same
+        // as for a shell or exec: refused with the lock named, never guessed.
+        let who = host.hostname();
+        let login = match crate::shell::admit::login_for(&host.daemon_account(), v["as"].as_str(), &gate, shell_user, &who) {
+            Ok(l) => l.account,
+            Err(refusal) => {
+                log.say(&format!("l2: shell bootstrap refused: {device}: {}", refusal.reason));
+                let mut f = json!({ "type": "shell-bootstrap-deny", "reason": refusal.reason });
+                refusal.annotate(&mut f);
+                let _ = t.send_control(&f).await;
+                return Ok(Step::NextPass);
+            }
+        };
         let ssh_port = v["ssh_port"]
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())

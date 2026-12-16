@@ -86,7 +86,7 @@ pub enum ReqKind {
     /// than answering inline. `ssh_port` is the port `tunlion ssh` will dial
     /// on the peer's loopback, so the peer can report whether an sshd is
     /// actually listening there (else ssh would fail blindly).
-    Bootstrap { peer: String, ssh_port: u16 },
+    Bootstrap { peer: String, ssh_port: u16, account: Option<String> },
     /// Report the daemon's live link to `peer` for `tunlion ping`: route,
     /// remote address, RTT, verified name. Answered INLINE (synchronous): all
     /// the facts are local to the daemon (quinn's RTT/addr, the link table), so

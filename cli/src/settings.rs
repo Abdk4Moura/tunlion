@@ -253,7 +253,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: None,
             daemon: true,
-            help: "Drop the ssh/web-shell PTY to this non-root account (runuser)",
+            help: "Accounts this machine lends to shells and exec, comma separated (default: the daemon's own account); only a root daemon can switch accounts",
         },
         Setting {
             key: "tun-addr",
@@ -791,6 +791,7 @@ fn canonicalize(s: &Setting, raw: &str) -> Result<String> {
             }
             Ok(raw.to_string()) // store as given (keep ~ portable)
         }
+        Kind::Str if s.key == "shell-user" => validate_lend(raw),
         Kind::Str => {
             check_text(s.key, raw)?;
             Ok(raw.to_string())
@@ -812,6 +813,23 @@ fn canonicalize(s: &Setting, raw: &str) -> Result<String> {
             Ok(raw.to_string())
         }
     }
+}
+
+/// The accounts a machine lends (`shell-user`), canonical: each a possible
+/// account name, no repeats, joined by commas. Empty clears it (the daemon's
+/// own account). A name that an option parser or a path could read is refused
+/// here, not only at the door. Pure.
+pub(crate) fn validate_lend(raw: &str) -> Result<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        if !tunlion_objects::account_name_ok(item) {
+            bail!("'{item}' is not a possible account name; shell-user takes account names like builder,root");
+        }
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    Ok(out.join(","))
 }
 
 /// `auto`, or a list of known transports that keeps `direct` and `relay`
@@ -2088,6 +2106,20 @@ mod tests {
             assert_eq!(peer[0]["value"], "never");
             assert_eq!(peer[0]["origin"], "peer:studio");
         });
+    }
+}
+
+#[cfg(test)]
+mod lend_tests {
+    use super::validate_lend;
+
+    #[test]
+    fn shell_user_is_a_list_of_account_names() {
+        assert_eq!(validate_lend("builder, root,builder").unwrap(), "builder,root");
+        assert_eq!(validate_lend("").unwrap(), "");
+        assert!(validate_lend("-p").is_err(), "an option is not a name");
+        assert!(validate_lend("a/b").is_err());
+        assert!(validate_lend("builder,--help").is_err());
     }
 }
 

@@ -30,7 +30,7 @@ pub use control::{
     SOCKET_PATH_MAX, control_socket_path, current_username, prepare_socket_dir,
     sweep_stale_temp_files, warm_daemon_missing,
 };
-pub(crate) use control::{control_sock_path_if_served, serve_control};
+pub(crate) use control::{control_sock_path_if_served, read_socket_path, serve_control, SYSTEM_READ_SOCKET};
 pub use locks::{
     DevicesFileLock, InstanceLock, LockHolder, create_private_dir_all,
     instance_lock_holder,
@@ -50,7 +50,7 @@ pub use service::{ANDROID_NO_INSTALL, ServiceHost};
 #[cfg(target_os = "windows")]
 pub use service::add_firewall_rule;
 pub(crate) use service::{
-    SYSTEMD_UNIT, systemd_exec_start, systemd_system_unit, polkit_resolved_rule, POLKIT_RESOLVED_RULE_PATH, windows_command_line,
+    SYSTEMD_UNIT, systemd_exec_start, systemd_system_unit, Posture, lend_from_argv, posture_words, service_posture, polkit_resolved_rule, POLKIT_RESOLVED_RULE_PATH, windows_command_line,
 };
 #[cfg(target_os = "macos")]
 use self::service::LAUNCHD_LABEL;

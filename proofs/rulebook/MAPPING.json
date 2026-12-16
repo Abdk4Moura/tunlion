@@ -336,6 +336,31 @@
           "why": "a second place that builds the refusal of a cut device without the notice (store_done keeps the unrecognized-device refusal, which is not a cut)"
         }
       ]
+    },
+    "login_account": {
+      "says": "Which local account a shell, exec, ssh or web shell opens as: the machine's lend set (its shell-user list; only a root daemon switches; root only by name) intersected with what the owner's live shell grants cover (a wildcard never matches root and is for the owner's own devices); the refusal names the lock that said no.",
+      "model": [
+        "login_account"
+      ],
+      "code": [
+        "crates/filament-peerloop/src/login_account.rs::resolve"
+      ],
+      "guard": "crates/filament-peerloop/src/login_account.rs::a_wildcard_is_for_the_owners_own_devices_and_never_matches_root",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "runuser",
+          "allow": [
+            "cli/src/platform/mod.rs",
+            "cli/src/platform/pty.rs",
+            "cli/src/platform/service.rs",
+            "cli/src/cli_def.rs",
+            "cli/src/platform/process.rs",
+            "cli/src/shell_support.rs"
+          ],
+          "why": "a user drop built outside the one resolver's answer (review each site: is the account the resolver's?)"
+        }
+      ]
     }
   },
   "observations": {

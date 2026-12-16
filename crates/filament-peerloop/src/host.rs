@@ -408,15 +408,14 @@ pub trait HostServices: Send + Sync + 'static {
     /// A host with no mesh endpoint may leave the empty default: the loop only
     /// asks once an overlay is up, and an empty label is a true "no name"
     /// rather than an invented one.
-    #[cfg(feature = "mesh")]
+    fn hostname(&self) -> String {
+        String::new()
+    }
     /// The account this daemon runs as and whether it is root (the only kind
     /// that can switch accounts). A host that cannot tell reports a plain,
     /// non-root `daemon`.
     fn daemon_account(&self) -> (String, bool) {
         ("daemon".to_string(), false)
-    }
-    fn hostname(&self) -> String {
-        String::new()
     }
     /// Load, and on first use create, this machine's overlay identity key.
     ///
