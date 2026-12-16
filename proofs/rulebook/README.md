@@ -72,15 +72,19 @@ lists the devices that run the PREVIOUS build (`--previous-tunlion BIN` or
 `RULEBOOK_PREVIOUS_BIN`: the last release or the parent commit, built or
 downloaded in CI) until an `upgrade` step. Histories are made by the flow that
 makes them, never by writing files: `legacy_join` is the previous build's
-invitation file (`add --for device --out F`, `join F`), `reset_device` then a
+invitation file (`add --for device --out F`, `join F`; the device is NOT a member
+and not one of the owner's devices, keeps only its transfer grant, and the owner
+is offered exactly `remove`), `reset_device` then a
 join again leaves the abandoned key's record, `upgrade` stops a daemon and
 starts it on the build under test over the same config directory.
 
 Invariants added to the observation (keys a consumer omits are not compared):
 
-    listing  {"a>b": true}   a's own `devices` lists b          (== b is a member)
+    listing  {"a>b": true}   a's own `devices` lists b as owner's device or key member (== b is a member)
+    owner_actions {"b": ["remove"]}  what the owner is offered for a non-member record
     notice   {"a>b": false}  a's daemon met b as "a device of another owner"
-    ignored  {"a>b": false}  a's daemon ignored b's l3-announce as "not a member"
+    ignored  {"a>b": false}  a's daemon ignored b's l3-announce as "not a member" (read from the last
+                              poll's log window: before the enrolment lands, ignoring is right)
     views    {"a>b": {"devices": bool, "reach": bool, "exec": bool}}
                               three views of one link; they must agree
 

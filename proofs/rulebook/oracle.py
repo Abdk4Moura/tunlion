@@ -73,6 +73,9 @@ def compare(state: m.State, observed: dict) -> list:
         for k, real in (observed.get(key) or {}).items():
             if real not in m.OUTCOMES:
                 bad.append({"what": f"{key} {k} unnamed outcome", "model": list(m.OUTCOMES), "real": real})
+    for dev, acts in (observed.get("owner_actions") or {}).items():
+        if dev in want["owner_actions"] and sorted(acts) != sorted(want["owner_actions"][dev]):
+            bad.append({"what": f"owner_actions {dev}", "model": want["owner_actions"][dev], "real": acts})
     bad += views_disagree(observed.get("views") or {})
     for b in bad:
         b.setdefault("decision", decision_of(b["what"]))

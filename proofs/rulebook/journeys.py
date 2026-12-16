@@ -97,7 +97,7 @@ JOURNEYS = {
 # are made by the flows that make them, never by writing files:
 #   1  legacy_join   the previous build's invitation file (`add --for device
 #                    --out`, `join FILE`): a delegated record (caps [transfer],
-#                    an expiry), a member the owner's mesh counts
+#                    an expiry), NOT a member and not one of the owner's devices
 #   2  reset_device, then a join again: the owner still lists the abandoned key
 #   3  upgrade       one device on the previous build while the others moved
 # Reach by IP and name is observed for every pair after every step; after each
@@ -121,16 +121,15 @@ FLEET_UPGRADE = [
     ("code_join", {"d": "c"}),
     ("reset_device", {"d": "c"}),
     ("code_join", {"d": "c"}),
-    ("grant", {"a": "a", "b": "b"}),
+    ("grant", {"a": "a", "b": "c"}),
     *_probes(["a", "b", "c"]),
     ("upgrade", {"d": "a"}),       # the owner first: the others still on the previous build
     *_probes(["a", "b", "c"]),
     ("upgrade", {"d": "b"}),
     *_probes(["a", "b", "c"]),
     ("upgrade", {"d": "c"}),
-    ("rename", {"d": "b"}),        # an owner action on the delegated device: it must fully apply
-    *_probes(["a", "b", "c"]),
-    ("remove", {"d": "b"}),        # and the removal of it too
+    *_probes(["a", "b", "c"]),     # the delegated b is no member: its listing, admission and exec say so, as before the upgrade
+    ("remove", {"d": "b"}),        # the one owner action the core offers for it
     *_probes(["a", "c"]),
 ]
 

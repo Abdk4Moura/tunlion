@@ -430,6 +430,7 @@
   "observations": {
     "members": "membership",
     "listing": "membership",
+    "owner_actions": "membership",
     "notice": "membership",
     "ignored": "membership",
     "views": "link_online",

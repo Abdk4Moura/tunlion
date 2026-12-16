@@ -33,21 +33,40 @@ class FleetHistories(unittest.TestCase):
         head_owner = m.apply(self.fleet(["b"]), "setup", {"d": "a"})
         self.assertNotIn(("legacy_join", {"d": "b"}), m.enabled(head_owner), "the owner's build makes the file")
 
-    def test_a_delegated_device_is_a_member_to_every_purpose(self):
-        s = m.apply(m.apply(self.fleet(["a", "b"]), "setup", {"d": "a"}), "legacy_join", {"d": "b"})
-        want = m.expect(s)
-        self.assertEqual(want["members"], ["a", "b"])
-        self.assertTrue(want["listing"]["a>b"])
-        self.assertTrue(want["l3"]["a>b"])
-        self.assertFalse(want["notice"]["a>b"], "a member is never another owner's device")
-        self.assertFalse(want["ignored"]["a>b"], "a member's l3-announce is never ignored")
-        self.assertEqual(want["exec"]["a>b"], "not-granted")
+    def delegated(self):
+        return m.apply(m.apply(self.fleet(["a", "b"]), "setup", {"d": "a"}), "legacy_join", {"d": "b"})
+
+    def test_a_delegated_device_is_no_member_and_keeps_only_its_own_grant(self):
+        want = m.expect(self.delegated())
+        self.assertEqual(want["members"], ["a"], "not a member, not one of the owner's devices")
+        self.assertFalse(want["listing"]["a>b"])
+        self.assertFalse(want["l3"]["a>b"], "no overlay route for a non-member")
+        self.assertEqual(want["send"]["a>b"], "ok", "its transfer grant still works")
+        self.assertEqual(want["exec"]["a>b"], "not-granted", "transfer only: no exec, refused with its reason")
+        self.assertEqual(want["exec"]["b>a"], "not-granted")
+
+    def test_the_owner_is_offered_what_the_core_offers_and_no_more(self):
+        s = self.delegated()
+        self.assertEqual(m.expect(s)["owner_actions"], {"b": ["remove"]})
+        self.assertIn(("remove", {"d": "b"}), m.enabled(s))
+        for action in ("rename", "owner_add"):
+            if action in m.RULES:
+                with self.assertRaises(m.Refused):
+                    m.apply(s, action, {"d": "b"})
+        with self.assertRaises(m.Refused):
+            m.apply(s, "grant", {"a": "a", "b": "b"})
+        self.assertEqual(m.expect(m.apply(s, "remove", {"d": "b"}))["exec"]["a>b"], "revoked")
+
+    def test_the_oracle_flags_an_owner_action_the_core_does_not_offer(self):
+        bad = oracle.compare(self.delegated(), {"owner_actions": {"b": ["remove", "rename"]}})
+        self.assertEqual([b["what"] for b in bad], ["owner_actions b"])
 
     def test_an_upgrade_changes_the_build_and_nothing_else(self):
         s = m.apply(m.apply(self.fleet(["a", "b"]), "setup", {"d": "a"}), "legacy_join", {"d": "b"})
         t = m.apply(s, "upgrade", {"d": "b"})
         self.assertEqual(t.d("b").version, m.HEAD)
         self.assertEqual(m.expect(t), m.expect(s), "what every consumer must observe does not depend on the build")
+        self.assertEqual(m.expect(t)["members"], ["a"], "a delegated device is still no member after the upgrade")
         with self.assertRaises(m.Refused):
             m.apply(t, "upgrade", {"d": "b"})
 

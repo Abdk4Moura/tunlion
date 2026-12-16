@@ -71,6 +71,7 @@ class LocalMesh:
         self.backend = None
         self.last = {}          # probe results of the latest action
         self.log_from = {}      # byte offset in each daemon log where the latest step began
+        self.iter_prev, self.iter_cur = {}, {}   # the same for the previous and the current poll
         self.state = None
 
     # ----------------------------------------------------------------- plumbing
@@ -229,6 +230,7 @@ class LocalMesh:
     def apply(self, name, args, before):
         self.last = {}
         self._mark_logs()
+        self.iter_prev, self.iter_cur = {}, {}
         getattr(self, "do_" + name)(before, **args)
 
     def do_setup(self, st, d):
@@ -587,6 +589,7 @@ class LocalMesh:
         # Poll until the settled claims stop changing or the bound ends: an
         # observation after the bound is what the invariant is about.
         while True:
+            self._mark_iter()
             # The probe's own service: `expose --peer mine` is a snapshot (F30
             # OPEN), so the oracle re-grants it to the members it lists now.
             self._expose_to_peers(up)
@@ -594,7 +597,11 @@ class LocalMesh:
             for v in up:
                 rows = self._rows(self.devs[v])
                 seen = {}
-                listed[v] = {key_label[r.get("address")] for r in rows if r.get("address") in key_label}
+                # Listed as one of the owner's devices or a key member: the tiers
+                # the member answer reads (a legacy delegated record is a row of
+                # another tier and is not that).
+                listed[v] = {key_label[r.get("address")] for r in rows
+                             if r.get("address") in key_label and r.get("tier") in ("FLEET", "KEY")}
                 for r in rows:
                     lab = key_label.get(r.get("address"))
                     if lab and r.get("tier") in ("FLEET", "KEY"):
@@ -634,12 +641,25 @@ class LocalMesh:
         obs.update({k: v for k, v in self.last.items()})
         return obs
 
+    def _mark_iter(self):
+        """A poll of the observation begins: what a daemon logged before the
+        PREVIOUS poll is history (a joiner is not a member until the owner's
+        enrolment reaches the daemon, and ignoring its announce until then is
+        right), so a verdict is read from the last poll's window on."""
+        self.iter_prev = dict(self.iter_cur)
+        for label, d in self.devs.items():
+            try:
+                self.iter_cur[label] = os.path.getsize(os.path.join(d.dir, "daemon.log"))
+            except OSError:
+                self.iter_cur[label] = 0
+
     def _log_lines(self, label):
-        """What this device's daemon logged since the step began."""
+        """What this device's daemon logged since the previous poll began (the
+        step's own start on the first poll)."""
         d = self.devs[label]
         try:
             with open(os.path.join(d.dir, "daemon.log"), errors="replace") as f:
-                f.seek(self.log_from.get(label, 0))
+                f.seek(self.iter_prev.get(label, self.log_from.get(label, 0)))
                 return f.read().splitlines()
         except OSError:
             return []
