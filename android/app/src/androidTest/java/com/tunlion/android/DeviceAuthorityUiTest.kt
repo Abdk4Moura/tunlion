@@ -322,7 +322,7 @@ class DeviceAuthorityUiTest {
                 CoreAction(CoreActionKind.FOLDER, CoreAccessState.PENDING, "Waiting for a core fact"),
             ))
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
-        compose.onNodeWithText("cut off").assertExists()
+        compose.onNodeWithText("frozen").assertExists()
         compose.onNodeWithText("Stored laptop").performClick()
         compose.onNodeWithText("Details").performScrollTo().performClick()
         compose.onNodeWithText("A stored relationship or recorded grant is not proof that an action currently works. This snapshot does not probe the remote device.").performScrollTo().assertExists()
@@ -449,7 +449,7 @@ private abstract class FakeCore : TunlionCore {
     override suspend fun refresh() = status()
     protected fun unsupported(): Nothing = error("This UI test must not call a core operation")
     override suspend fun prepareIdentity(): String = unsupported()
-    override suspend fun confirmIdentity(phrase: String): CoreResult = unsupported()
+    override suspend fun confirmIdentity(phrase: String, name: String): CoreResult = unsupported()
     override fun discardIdentity() = Unit
     override suspend fun start(): CoreResult = unsupported()
     override suspend fun stop(): CoreResult = unsupported()

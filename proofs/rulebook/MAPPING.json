@@ -274,7 +274,7 @@
         "cli/src/owner_ceremony.rs::begin",
         "cli/src/owner_ceremony.rs::sign_blocking"
       ],
-      "guard": "cli/src/owner_ceremony.rs::no_command_signs_an_owner_object_outside_the_ceremony",
+      "guard": "crates/filament-peerloop/tests/owner_actions_guard.rs::the_terminal_signs_and_queues_through_the_ceremony",
       "second_sources": [
         {
           "surface": "crates",
@@ -548,6 +548,17 @@
           "why": "a verb deciding by itself how to reach a member (review each site: does it open through member_stream?)"
         }
       ]
+    },
+    "owner_actions": {
+      "says": "Which owner actions apply to a device (rename, freeze, unfreeze, remove) is decided once, from the device's standing; the terminal, the core and the app refuse and offer by it.",
+      "model": null,
+      "model_gap": "a presentation and refusal rule over the model's standing; the model's cut states are its observables",
+      "code": [
+        "crates/filament-peerloop/src/owner_actions.rs::refusal",
+        "crates/filament-peerloop/src/owner_actions.rs::applicable"
+      ],
+      "guard": "crates/filament-peerloop/tests/owner_actions_guard.rs::the_owner_actions_rule_has_one_owner",
+      "second_sources": []
     }
   },
   "observations": {

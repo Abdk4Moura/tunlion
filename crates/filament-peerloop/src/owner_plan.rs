@@ -305,6 +305,8 @@ pub struct GrantView {
     pub sentence: String,
     pub grantee: String,
     pub target: String,
+    /// The target device's key (64 hex) when the grant is on one device.
+    pub target_key: Option<String>,
     /// `files`, `folders`, `shell`, `connect` or `route:<cidr>`.
     pub verb: String,
     /// Its own end in Unix seconds; none: until revoked.
@@ -343,6 +345,10 @@ pub fn grant_view(
         sentence: crate::owner_words::sentence(&Object::Grant(r.grant.clone()), names, now, tz),
         grantee: crate::owner_words::grantee_words(&r.grant.from, names),
         target: crate::owner_words::target_words(&r.grant.target, names),
+        target_key: match &r.grant.target {
+            Target::Device(k) | Target::Service(k, _) => Some(hex::encode(k)),
+            _ => None,
+        },
         verb: crate::owner_words::grant_verb_name(&r.grant.verb),
         until: r.grant.until,
         state: grant_state(r),

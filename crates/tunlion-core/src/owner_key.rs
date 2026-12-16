@@ -197,10 +197,16 @@ fn sign_error(e: OwnerSignError) -> CoreError {
     }
 }
 
+/// A test signs as any chip key, not only the one that counts here.
+#[cfg(test)]
+pub(crate) fn chip_sign_as(public: &[u8; 33], object: Object, signer: &dyn OwnerSigner, prompt: OwnerPrompt) -> Result<Signed, CoreError> {
+    chip_sign(public, object, signer, prompt)
+}
+
 /// `object` signed by the chip key `public` through `signer`, verified with
 /// the fleet's verifier before it is returned: nothing weaker than what every
 /// device accepts can leave here.
-pub(crate) fn chip_sign(
+fn chip_sign(
     public: &[u8; 33],
     object: Object,
     signer: &dyn OwnerSigner,
@@ -748,9 +754,22 @@ pub(crate) fn sign_owner_action(
     signer: &dyn OwnerSigner,
     label: &dyn Fn(&DeviceKey) -> Option<String>,
 ) -> Result<Signed, CoreError> {
-    let public = ready_key(dir)?;
     let prompt = prompt_for(&object, label)
         .ok_or_else(|| CoreError::Refused("this phone does not sign that kind of owner action".into()))?;
+    sign_owner_object(dir, object, signer, prompt)
+}
+
+/// The one door an owner object is signed through on this phone: the chip key
+/// must count now, then the person's prompt, then the signature verified with
+/// the fleet's verifier. Every owner signing, whoever builds the prompt, ends
+/// here.
+pub(crate) fn sign_owner_object(
+    dir: &Path,
+    object: Object,
+    signer: &dyn OwnerSigner,
+    prompt: OwnerPrompt,
+) -> Result<Signed, CoreError> {
+    let public = ready_key(dir)?;
     chip_sign(&public, object, signer, prompt)
 }
 
@@ -1489,6 +1508,56 @@ mod tests {
         assert!(begin(dir.path(), 0, &bad).is_err(), "no usable name is refused before any screen");
     }
 
+    /// A rename is read only for a device the owner enrolled (or removed or
+    /// froze). A legacy delegated device is none of those, so a signed rename
+    /// would never show: the screen refuses it, with the reason, before any touch.
+    #[test]
+    fn a_rename_is_refused_for_a_device_the_list_cannot_name() {
+        use crate::owner_action::{begin, OwnerActionKind, OwnerActionRequest};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, _me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let delegated: DeviceKey = [5; 32];
+        let req = OwnerActionRequest { kind: OwnerActionKind::Rename, device_key: hex::encode(delegated), new_name: Some("peer-one".into()), grant: None, verb: None, grantee_key: None, until: None };
+        match begin(dir.path(), 0, &req) {
+            Err(CoreError::Usage(m)) => assert!(m.contains("not one of your devices"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let laptop: DeviceKey = [2; 32];
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let ok = OwnerActionRequest { device_key: hex::encode(laptop), ..req };
+        assert!(begin(dir.path(), 0, &ok).is_ok());
+    }
+
+    /// One rule says which owner actions a device offers: the page shows that
+    /// set and `begin` refuses everything outside it.
+    #[test]
+    fn the_owner_actions_a_device_offers_are_one_rule_begin_refuses_by() {
+        use crate::owner_action::{answer, applicable, begin, OwnerActionKind as K, OwnerActionRequest};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let (laptop, delegated): (DeviceKey, DeviceKey) = ([2; 32], [5; 32]);
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let key = hex::encode(laptop);
+        assert_eq!(applicable(dir.path(), &key).unwrap(), vec![K::Rename, K::Freeze, K::Remove]);
+        // A delegated record the list cannot name offers no rename; it can still be frozen or removed.
+        assert_eq!(applicable(dir.path(), &hex::encode(delegated)).unwrap(), vec![K::Freeze, K::Remove]);
+        assert!(applicable(dir.path(), &hex::encode(me)).unwrap().is_empty(), "nothing to itself");
+        let ask = |kind, k: &str| OwnerActionRequest { kind, device_key: k.into(), new_name: Some("x".into()), grant: None, verb: None, grantee_key: None, until: None };
+        for (kind, k) in [(K::Rename, hex::encode(delegated)), (K::Unfreeze, key.clone())] {
+            assert!(begin(dir.path(), 0, &ask(kind, &k)).is_err(), "{kind:?} is outside the set");
+        }
+        // After a freeze the set flips: unfreeze in, freeze out; freezing twice is refused.
+        let freeze = ask(K::Freeze, &key);
+        answer(dir.path(), 0, &freeze, &[], true, &chip).unwrap();
+        assert_eq!(applicable(dir.path(), &key).unwrap(), vec![K::Unfreeze, K::Remove]); // a frozen device is no longer in the enrolled set, so the list could not show a new name
+        assert!(begin(dir.path(), 0, &freeze).is_err());
+        assert!(begin(dir.path(), 0, &ask(K::Unfreeze, &key)).is_ok());
+    }
+
     /// A client with no terminal runs the owner's remove in two calls: the
     /// screen, then the answer. One touch signs it; a "no" signs nothing; the
     /// device ends Removed.
@@ -1576,6 +1645,9 @@ mod tests {
         ps.insert_signed(&Signed::sign(Object::Grant(grant), pk, |m| sk.sign(m).to_vec())).unwrap();
         let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs());
         let name = filament_peerloop::access_store::hash_id(&rows[0].name);
+        // The list says which device a grant is on, by key, so a client picks a device's grants without matching words.
+        let listed = crate::owner_action::grants(dir.path(), 0).unwrap();
+        assert_eq!(listed[0].target_key.as_deref(), Some(hex::encode(me).as_str()));
         // The list a client offers a revoke from: the same grant, with its id.
         let listed = crate::owner_action::grants(dir.path(), 0).unwrap();
         assert_eq!(listed.len(), 1);

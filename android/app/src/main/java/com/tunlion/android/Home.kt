@@ -17,6 +17,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -134,7 +135,7 @@ internal fun DeviceCard(device: CoreDevice, index: Int = 0, onClick: () -> Unit)
 internal fun deviceNote(device: CoreDevice): String? {
     val send = device.actions.firstOrNull { it.kind == CoreActionKind.SEND }?.state
     return when {
-        device.revoked -> "cut off"
+        device.revoked -> "frozen"
         device.expiry != null -> device.expiry
         !device.canSendFiles && send != null -> device.actions.first { it.kind == CoreActionKind.SEND }.reason.takeIf { send == CoreAccessState.BLOCKED }
         else -> null
@@ -271,14 +272,18 @@ internal fun relationshipWord(relationship: CoreRelationship): String? = when (r
 
 /** The device page's header: the Home row grown into the page title. */
 @Composable
-internal fun DeviceHeader(device: CoreDevice) {
+internal fun DeviceHeader(device: CoreDevice, onRename: (() -> Unit)? = null) {
     val tl = LocalTl.current
     Row(Modifier.fillMaxWidth().sharedDevice(device.id).padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s16)) {
         DeviceGlyph(device, size = 56.dp)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(device.name, style = TlType.display, color = tl.ink,
-                modifier = Modifier.semantics { heading() })
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s8)) {
+                Text(device.name, style = TlType.display, color = tl.ink, modifier = Modifier.weight(1f, fill = false).semantics { heading() })
+                // Owner phone only: Rename sits with the name; the core draws the screen.
+                if (onRename != null) Icon(Icons.Outlined.Edit, "Rename", tint = tl.sub,
+                    modifier = Modifier.size(40.dp).clip(Radii.control).clickable(role = Role.Button, onClick = onRename).padding(10.dp).testTag("owner-rename"))
+            }
             Text(listOfNotNull(
                 linkText(device.link),
                 relationshipWord(device.relationship),

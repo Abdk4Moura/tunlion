@@ -165,6 +165,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+tempfile = "3"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 # The moved tests: a fake signaling websocket (ring) and capability-store JSON
 # fixtures keyed by hex device keys.

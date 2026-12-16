@@ -123,6 +123,12 @@ impl CoreSession {
         crate::owner_key::enrol(self.inner.config_dir(), &public_key, &words, signer.as_ref())
     }
 
+    /// The owner actions that apply to a device, by its key: the set a page
+    /// shows, from the same rule `owner_action_begin` refuses by.
+    pub fn owner_actions_for(&self, device_key: String) -> Result<Vec<crate::OwnerActionKind>, CoreError> {
+        crate::owner_action::applicable(self.inner.config_dir(), &device_key)
+    }
+
     /// The screen for an owner action started on this phone (remove, rename,
     /// unfreeze): its title, lines, items with their defaults and the one
     /// question, every sentence built by the core. Signs nothing.
@@ -425,6 +431,11 @@ impl CoreSession {
 
     pub fn device_name(&self) -> Option<String> {
         self.inner.device_name()
+    }
+
+    /// A servable name to start from, derived from the platform's word for this device. Editable.
+    pub fn suggest_device_name(&self, hint: String) -> String {
+        self.inner.suggest_device_name(hint)
     }
 
     pub fn set_device_name(&self, name: String) -> Result<(), CoreError> {
