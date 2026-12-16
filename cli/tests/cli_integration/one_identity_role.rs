@@ -17,7 +17,7 @@ fn only_identity_role_decides_and_spells_the_role() {
     let mut hits = Vec::new();
     for rel in ["dispatch.rs", "status_cmd.rs", "doctor.rs", "identity_flow.rs", "first_screen.rs"] {
         let text = std::fs::read_to_string(root.join(rel)).unwrap();
-        let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (n, line) in code.lines().enumerate() {
             let l = line.trim_start();
             if l.starts_with("//") {
