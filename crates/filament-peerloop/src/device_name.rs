@@ -14,6 +14,8 @@ use crate::access_store::{device_id, servable_name};
 
 type DeviceKey = [u8; 32];
 
+use std::collections::HashMap;
+
 /// The longest a DNS label may be.
 const MAX_LABEL: usize = 63;
 
@@ -74,6 +76,100 @@ pub fn own_name(configured: Option<&str>, host: &str, key: Option<&DeviceKey>) -
     }
 }
 
+/// The comparison key for the forgiving name match: the label with its dashes
+/// dropped, so `home-box`, `homebox` and `HomeBox` share one. Pure.
+pub fn match_key(name: &str) -> String {
+    label(name).unwrap_or_default().replace('-', "")
+}
+
+/// A name a join-key member says of itself, as it may be shown: the label
+/// rule, and never a run of 20 or more hex characters (which reads as a key).
+/// Pure.
+pub fn usable_said(said: &str) -> Option<String> {
+    let label = label(said)?;
+    let mut run = 0usize;
+    for b in label.bytes() {
+        run = if b.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run >= crate::petname::KEY_NAME_HEX {
+            return None;
+        }
+    }
+    Some(label)
+}
+
+/// The labels for members known by a said name, in order: the name each says
+/// it has (a claim about itself, display only), with its short key added
+/// where that name is one of `taken` (this owner's own device names) or
+/// another says the same name; "key 55f0 0019" when it says no usable name.
+/// Never a key name. Pure.
+pub fn key_member_labels(said: &[(DeviceKey, Option<String>)], taken: &[String]) -> Vec<String> {
+    let names: Vec<Option<String>> = said.iter().map(|(_, s)| s.as_deref().and_then(usable_said)).collect();
+    said.iter()
+        .zip(&names)
+        .map(|((key, _), name)| match name {
+            None => crate::device_ref::short_key(key),
+            Some(n) => {
+                let mk = match_key(n);
+                let clash = taken.iter().any(|t| match_key(t) == mk)
+                    || names.iter().flatten().filter(|o| match_key(o) == mk).count() > 1;
+                if clash { format!("{n} ({})", crate::device_ref::short_key(key)) } else { n.clone() }
+            }
+        })
+        .collect()
+}
+
+/// How a device is a member, for the one display rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Membership {
+    /// One of the owner's devices, or a paired record's device: a name it says
+    /// of itself is never shown for it.
+    Owned,
+    /// A member through a join key: no owner object names it, so the name its
+    /// link says (display only) stands in.
+    KeyJoined,
+}
+
+/// What is known about one device's name.
+#[derive(Clone, Debug)]
+pub struct NameFacts {
+    pub key: DeviceKey,
+    /// The name the owner signed for it (`Rename`, else its `Enrol`'s).
+    pub signed: Option<String>,
+    /// The name of its pairing record here.
+    pub record: Option<String>,
+    /// The name its live link says of itself.
+    pub link_said: Option<String>,
+    pub membership: Membership,
+}
+
+/// The first step of the one rule, for a device that has a record: the
+/// owner's signed name when there is one, else the record's. Pure.
+pub fn signed_over_record<'a>(record: &'a str, signed: Option<&'a str>) -> &'a str {
+    signed.unwrap_or(record)
+}
+
+/// THE rule for the name a device is shown under: the owner's signed name, else
+/// its pairing record's name, else (join-key members only) the name its link
+/// says, else its short key. Every surface (the CLI list, the core's list, `id`)
+/// takes its names from here and assembles none itself. All at once, so two
+/// devices saying one name are both labelled with their keys, and a said name
+/// that clashes with one of `taken` is too. Pure.
+pub fn display_names(devices: &[NameFacts], taken: &[String]) -> HashMap<DeviceKey, String> {
+    let mut out: HashMap<DeviceKey, String> = HashMap::new();
+    let mut said: Vec<(DeviceKey, Option<String>)> = Vec::new();
+    for d in devices {
+        if let Some(n) = d.record.as_deref().map(|r| signed_over_record(r, d.signed.as_deref())).or(d.signed.as_deref()) {
+            out.insert(d.key, n.to_string());
+        } else {
+            let link = (d.membership == Membership::KeyJoined).then(|| d.link_said.clone()).flatten();
+            said.push((d.key, link));
+        }
+    }
+    let labels = key_member_labels(&said, taken);
+    out.extend(said.into_iter().map(|(k, _)| k).zip(labels));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +212,43 @@ mod tests {
         assert!(a.starts_with("device-") && b.starts_with("device-"), "{a} {b}");
         assert_ne!(a, b, "two phones are not both called device");
         assert_eq!(own_name(None, "", None), "device");
+    }
+
+    fn facts(key: u8, signed: Option<&str>, record: Option<&str>, said: Option<&str>, m: Membership) -> NameFacts {
+        NameFacts {
+            key: [key; 32],
+            signed: signed.map(Into::into),
+            record: record.map(Into::into),
+            link_said: said.map(Into::into),
+            membership: m,
+        }
+    }
+
+    #[test]
+    fn one_rule_names_a_device_signed_then_record_then_said_then_key() {
+        use Membership::*;
+        let d = [
+            facts(1, Some("pixel"), Some("old-pixel"), Some("lies"), Owned),
+            facts(2, None, Some("laptop"), Some("lies"), Owned),
+            facts(3, None, None, Some("runner"), KeyJoined),
+            facts(4, None, None, Some("runner"), Owned),
+            facts(5, None, None, None, KeyJoined),
+        ];
+        let got = display_names(&d, &[]);
+        assert_eq!(got[&[1; 32]], "pixel", "the signed name wins over the record");
+        assert_eq!(got[&[2; 32]], "laptop", "the record, never what the link says");
+        assert_eq!(got[&[3; 32]], "runner", "a join-key member goes by what its link says");
+        assert_eq!(got[&[4; 32]], "key 0404 0404", "an owned device never does");
+        assert_eq!(got[&[5; 32]], "key 0505 0505");
+    }
+
+    #[test]
+    fn a_said_name_that_clashes_is_told_apart_by_key() {
+        use Membership::*;
+        let d = [facts(3, None, None, Some("runner"), KeyJoined), facts(6, None, None, Some("Runner"), KeyJoined)];
+        let got = display_names(&d, &[]);
+        assert_eq!(got[&[3; 32]], "runner (key 0303 0303)");
+        let one = display_names(&d[..1], &["Runner".to_string()]);
+        assert_eq!(one[&[3; 32]], "runner (key 0303 0303)", "clashes with an owned name");
     }
 }

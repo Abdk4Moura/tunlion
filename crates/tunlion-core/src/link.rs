@@ -64,7 +64,7 @@ impl Core {
     /// by that name is stored here. A corrupt store is an error.
     pub fn device_facts(&self, name: &str) -> Result<Option<DeviceFacts>, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let Some(entry) = crate::devices::device_entries(&self.dir, &store)?.into_iter().find(|e| {
+        let Some(entry) = crate::devices::device_entries(&self.dir, &store, &self.live_links().said)?.into_iter().find(|e| {
             e.record["name"].as_str() == Some(name) || e.record["recordName"].as_str() == Some(name)
         }) else {
             return Ok(None);
@@ -121,6 +121,9 @@ const LIVE_SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_millis
 pub(crate) struct LiveLinks {
     pub keys: std::collections::BTreeSet<String>,
     pub names: std::collections::BTreeSet<String>,
+    /// The name each linked device says of itself or proved (display only),
+    /// by device key: what the CLI list reads from the same snapshot.
+    pub said: std::collections::HashMap<[u8; 32], String>,
 }
 
 impl Core {
@@ -180,6 +183,15 @@ pub(crate) fn live_links_from_reply(line: &str) -> LiveLinks {
         }
         if let Some(n) = link.get("name").and_then(Value::as_str) {
             out.names.insert(n.to_string());
+        }
+        // The same name the CLI list shows for a join-key member: the name the
+        // link proved unless it is only the key's name, else what it said.
+        let named = link.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && !filament_peerloop::device_ref::DeviceRef::is_key_name(n));
+        let said = named.or_else(|| link.get("said").and_then(Value::as_str));
+        if let (Some(k), Some(n)) = (link.get("key").and_then(Value::as_str), said) {
+            if let Some(key) = hex::decode(k).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+                out.said.insert(key, n.to_string());
+            }
         }
     }
     out
@@ -258,6 +270,18 @@ mod tests {
         assert!(live.keys.contains("ab12"));
         assert!(live.names.contains("dovm") && live.names.contains("nas"));
         assert_eq!(live.keys.len(), 1);
+        // The said-name map: the proved name unless it is a key name, else what
+        // the device said, keyed by the full device key.
+        let k = |b: u8| hex::encode([b; 32]);
+        let line = json!({"ok": true, "links": [
+            {"name": "runner", "key": k(1)},
+            {"name": "0101010101010101010101", "said": "ci-7", "key": k(2)},
+            {"name": "", "key": k(3)},
+        ]}).to_string();
+        let said = live_links_from_reply(&line).said;
+        assert_eq!(said.get(&[1u8; 32]).map(String::as_str), Some("runner"));
+        assert_eq!(said.get(&[2u8; 32]).map(String::as_str), Some("ci-7"));
+        assert_eq!(said.get(&[3u8; 32]), None);
         assert_eq!(live_links_from_reply(r#"{"ok":false,"error":"x"}"#), LiveLinks::default());
         assert_eq!(live_links_from_reply("not json"), LiveLinks::default());
     }

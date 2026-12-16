@@ -172,7 +172,7 @@ impl Core {
         let records = store.devices_snapshot().map_err(crate::store_err)?;
         // The one resolver: a name the list shows (the owner's signed name),
         // or the name the record carries.
-        let shown = crate::devices::device_entries(&self.dir, &store)?;
+        let shown = crate::devices::device_entries(&self.dir, &store, &self.live_links().said)?;
         let entry = shown.iter().find(|e| {
             e.record["name"].as_str() == Some(name) || e.record["recordName"].as_str() == Some(name)
         });

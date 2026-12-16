@@ -148,7 +148,7 @@ pub fn render_devices_for(
         for (i, kn) in unnamed.iter().enumerate() {
             lines.insert(
                 at + i,
-                ui::paint(Tone::Dim, &format!("    unnamed: tunlion devices rename {kn} <name>")),
+                ui::paint(Tone::Dim, &format!("    unnamed, to name it: tunlion devices rename {kn} home-box")),
             );
         }
     }
@@ -367,7 +367,7 @@ mod tests {
             last_seen: None,
         };
         let s = render_devices(&[row("pixel", Some([2; 32])), row("key 1b1b 1b1b", Some(key))], 0);
-        assert!(s.contains(&format!("tunlion devices rename {key_name} <name>")), "{s}");
+        assert!(s.contains(&format!("tunlion devices rename {key_name} ")), "{s}");
         let named = render_devices(&[row("pixel", Some([2; 32]))], 0);
         assert!(!named.contains("rename"), "a named device needs no hint: {named}");
     }

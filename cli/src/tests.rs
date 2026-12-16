@@ -5197,6 +5197,9 @@ fn every_reenrolment_command_runs_in_a_script_as_printed() {
 /// that actually restores it.
 #[test]
 fn a_barred_device_is_named_for_why_and_live_devices_are_not_barred() {
+    // Reads the config dir: its own scratch dir (red on 0da0a781 in isolation:
+    // the test took no config lock).
+    let _cfg = scratch_config_dir("barred-device");
     let now = 1_000_000;
     let store = vec![
         json!({ "name": "rev", "certRevoked": true }),

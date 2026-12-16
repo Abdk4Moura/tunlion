@@ -257,11 +257,11 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
         if !record_keys.contains(k) {
             continue;
         }
-        if let Some(g) = given.get(k) {
-            if row["name"].as_str() != Some(g.as_str()) {
-                row["recordName"] = row["name"].clone();
-                row["name"] = json!(g);
-            }
+        let record = row["name"].as_str().unwrap_or_default().to_string();
+        let shown = filament_peerloop::device_name::signed_over_record(&record, given.get(k).map(String::as_str)).to_string();
+        if shown != record {
+            row["recordName"] = row["name"].clone();
+            row["name"] = json!(shown);
         }
     }
     let known = crate::device_names::known_devices();
@@ -392,16 +392,17 @@ pub(crate) fn labels_for(
     by_link: &std::collections::HashMap<DeviceKey, Option<String>>,
     taken: &[String],
 ) -> std::collections::HashMap<DeviceKey, String> {
-    let mut out: std::collections::HashMap<DeviceKey, String> =
-        devices.iter().filter_map(|d| given.get(d).map(|n| (*d, n.clone()))).collect();
-    let said: Vec<(DeviceKey, Option<String>)> = devices
+    let facts: Vec<filament_peerloop::device_name::NameFacts> = devices
         .iter()
-        .filter(|d| !given.contains_key(*d))
-        .map(|d| (*d, by_link.get(d).cloned().flatten()))
+        .map(|d| filament_peerloop::device_name::NameFacts {
+            key: *d,
+            signed: given.get(d).cloned(),
+            record: None,
+            link_said: by_link.get(d).cloned().flatten(),
+            membership: filament_peerloop::device_name::Membership::KeyJoined,
+        })
         .collect();
-    let labels = key_member_labels(&said, taken);
-    out.extend(said.into_iter().map(|(d, _)| d).zip(labels));
-    out
+    filament_peerloop::device_name::display_names(&facts, taken)
 }
 
 /// The rows for devices that are members of this mesh through a join key and
@@ -459,42 +460,7 @@ pub(crate) use filament_peerloop::device_ref::{short_key, DeviceRef};
 
 /// One device as every surface names it, resolved through `DeviceRef`.
 
-/// The name a key member says it has, as it may be shown: the label rule
-/// for typed names (letters, digits and dashes), and never a run of 20 or
-/// more hex characters (which reads as a key). Pure.
-fn usable_said(said: &str) -> Option<String> {
-    let label = filament_peerloop::device_name::label(said)?;
-    let mut run = 0usize;
-    for b in label.bytes() {
-        run = if b.is_ascii_hexdigit() { run + 1 } else { 0 };
-        if run >= filament_peerloop::petname::KEY_NAME_HEX {
-            return None;
-        }
-    }
-    Some(label)
-}
-
-/// The labels for key members, in order: the name each says it has (a
-/// claim about itself, display only), with its short key added where that
-/// name is one of `taken` (this owner's own device names) or another key
-/// member says the same name; "key 55f0 0019" when it says no usable name.
-/// Never a key name. Pure.
-pub(crate) fn key_member_labels(said: &[(DeviceKey, Option<String>)], taken: &[String]) -> Vec<String> {
-    use crate::device_names::match_key;
-    let names: Vec<Option<String>> = said.iter().map(|(_, s)| s.as_deref().and_then(usable_said)).collect();
-    said.iter()
-        .zip(&names)
-        .map(|((key, _), name)| match name {
-            None => short_key(key),
-            Some(n) => {
-                let mk = match_key(n);
-                let clash = taken.iter().any(|t| match_key(t) == mk)
-                    || names.iter().flatten().filter(|o| match_key(o) == mk).count() > 1;
-                if clash { format!("{n} ({})", short_key(key)) } else { n.clone() }
-            }
-        })
-        .collect()
-}
+pub(crate) use filament_peerloop::device_name::key_member_labels;
 
 /// The `--json` rows for members through a join key that have no record
 /// here, for the human `devices` block. Temporary ones are counted there,

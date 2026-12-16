@@ -24,7 +24,7 @@ use anyhow::Result;
 /// The comparison key for the forgiving lookup: the label with its dashes
 /// dropped, so `home-box`, `homebox`, `HomeBox` and `home box` share one key. Pure.
 pub(crate) fn match_key(name: &str) -> String {
-    filament_peerloop::device_name::label(name).unwrap_or_default().replace('-', "")
+    filament_peerloop::device_name::match_key(name)
 }
 
 /// What a typed device name resolves to among the known names.
@@ -437,10 +437,11 @@ pub(crate) fn known_devices() -> Vec<Known> {
 /// name, and requests still go under the record's name (`addr`). Pure.
 pub(crate) fn with_given_names(mut known: Vec<Known>, given: &std::collections::HashMap<[u8; 32], String>) -> Vec<Known> {
     for k in &mut known {
-        let Some(g) = k.key.and_then(|key| given.get(&key)) else { continue };
-        if *g != k.name {
+        let signed = k.key.and_then(|key| given.get(&key)).map(String::as_str);
+        let shown = filament_peerloop::device_name::signed_over_record(&k.name, signed).to_string();
+        if shown != k.name {
             k.addr.get_or_insert_with(|| k.name.clone());
-            k.name = g.clone();
+            k.name = shown;
         }
     }
     known
@@ -459,10 +460,10 @@ pub(crate) fn given_over_record_names(
             .as_str()
             .and_then(|h| hex::decode(h).ok())
             .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
-        if let Some(g) = key.and_then(|k| given.get(&k)) {
-            if g != name {
-                out.insert(name.to_string(), g.clone());
-            }
+        let signed = key.and_then(|k| given.get(&k)).map(String::as_str);
+        let shown = filament_peerloop::device_name::signed_over_record(name, signed);
+        if shown != name {
+            out.insert(name.to_string(), shown.to_string());
         }
     }
     out
