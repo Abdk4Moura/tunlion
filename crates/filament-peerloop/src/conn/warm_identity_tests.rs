@@ -10828,6 +10828,24 @@ async fn a_key_joined_members_link_has_its_proved_key_as_identity() {
     assert!(l.identity_user_pub.is_none() && l.identity_cert_expires.is_none());
 }
 
+/// A link whose first message is a verified announce has that key as its
+/// proved key at once (the admission asks only the proved key), and a key the
+/// link already proved is never replaced by an announce.
+#[tokio::test]
+async fn a_verified_announce_is_the_links_proved_key_when_it_has_none() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let mut link = direct_link("sid-an", "an", "announcer", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    conn.links.insert("sid-an".into(), link);
+    assert_eq!(conn.authenticated_device_key("sid-an"), None);
+    conn.prove_key_from_announce("sid-an", [0x51; 32]);
+    assert_eq!(conn.authenticated_device_key("sid-an"), Some([0x51; 32]));
+    conn.prove_key_from_announce("sid-an", [0x52; 32]);
+    assert_eq!(conn.authenticated_device_key("sid-an"), Some([0x51; 32]), "a proved key is kept");
+}
+
 /// A `Conn` whose log is recorded, to read back what the daemon says of its
 /// links.
 async fn logged_conn() -> (Conn, Arc<crate::host::VecLog>, tokio::net::TcpStream) {

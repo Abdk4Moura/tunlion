@@ -1367,6 +1367,17 @@ impl Conn {
         }
     }
 
+    /// A verified `l3-announce` proves possession of its key on this link's
+    /// channel: when the link has proved no key yet, that is its key. A key the
+    /// link already proved is never replaced.
+    pub fn prove_key_from_announce(&mut self, pid: &str, key: [u8; 32]) {
+        if let Some(l) = self.links.get_mut(pid) {
+            if l.identity_device_pub.is_none() {
+                l.bind_mesh_member_key(key);
+            }
+        }
+    }
+
     /// A peer's `caps` arrived on `pid`: note whether the far end said it is
     /// the device's daemon (`"daemon": true`). Sticky: a pid is one process,
     /// so a later `caps` without it (an older build) does not unsay it.

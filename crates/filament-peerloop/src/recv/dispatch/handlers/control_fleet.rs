@@ -1129,6 +1129,15 @@ impl RecvLoop<'_> {
                                 // the check back, for the same transport
                                 // generation and sequence (store_done.rs).
                                 let advertised = ann.verify_routes(&cb);
+                                // The verified announce is a possession proof of
+                                // its key on this channel (the overlay key IS the
+                                // device key), and it is the first control message
+                                // of a link, ahead of the hello: the identity
+                                // machine takes the key as proved NOW, so the
+                                // admission below asks the one question it always
+                                // asks (`authenticated_device_key`) and a member
+                                // is not refused for the moment the hello takes.
+                                conn.prove_key_from_announce(&pid, ann.pubkey);
                                 let idev = conn.authenticated_device_key(&pid);
                                 let Some(link) = conn.link(&pid) else {
                                     return Ok(Step::NextPass);
