@@ -105,6 +105,7 @@ pub mod mount_proto;
 pub mod mesh;
 pub mod owner_authority;
 pub mod owner_plan;
+pub mod pair_host;
 pub mod owner_words;
 pub mod petname;
 pub mod present;
