@@ -178,8 +178,11 @@ as_node bravo timeout 90 "$BIN" --server "$SERVER" send "$WORK/d3.bin" --to alph
   >"$WORK/d3.out" 2>"$WORK/d3.err" </dev/null
 rc=$?
 echo "## rc=$rc"
-if [ "$rc" = 7 ] && [ ! -f "$WORK/Adrop/d3.bin" ]; then
-  ok "D3: with no link to the target the send still fails with exit 7"
+# Exit 6 is Unreachable (cli/src/exit_codes.rs): "member, the daemon holds no link".
+# The 7 this asserted before predates that table; the assertion keeps its strength
+# (refused, and nothing landed).
+if [ "$rc" = 6 ] && [ ! -f "$WORK/Adrop/d3.bin" ]; then
+  ok "D3: with no link to the target the send still fails with exit 6 (unreachable)"
 else
   echo "-- d3.err --"; tail -10 "$WORK/d3.err"
   bad "D3: send to an unlinked sibling with the server down (rc=$rc)"
