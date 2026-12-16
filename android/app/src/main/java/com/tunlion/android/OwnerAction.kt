@@ -16,7 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /** The core's owner actions. The screen, its question and the result lines are the core's words. */
-enum class CoreOwnerActionKind { REMOVE, UNFREEZE, RENAME, FREEZE, REVOKE, NEVER }
+enum class CoreOwnerActionKind { REMOVE, UNFREEZE, RENAME, FREEZE, REVOKE, NEVER, GRANT }
 
 data class CoreOwnerActionRequest(
     val kind: CoreOwnerActionKind,
@@ -24,6 +24,8 @@ data class CoreOwnerActionRequest(
     val newName: String? = null,
     val grant: String? = null,
     val verb: String? = null,
+    val granteeKey: String? = null,
+    val until: Long? = null,
 )
 
 data class CoreOwnerActionItem(val id: String, val text: String, val keepable: Boolean, val keep: Boolean, val whyNot: String?)
@@ -106,6 +108,60 @@ internal fun OwnerActionSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+/** The verbs the core accepts for a never and a grant; the core refuses anything else with its own reason. */
+private val NEVER_VERBS = listOf("files", "folders", "shell")
+private val GRANT_VERBS = listOf("files", "folders", "shell", "connect")
+
+/**
+ * Collects the input an owner action needs (a new name, a verb, who the grant is from)
+ * and hands back a request. It asks nothing of the core and words no consequence:
+ * the core draws the screen that follows.
+ */
+@Composable
+internal fun OwnerActionAsk(
+    kind: CoreOwnerActionKind, device: CoreDevice, others: List<CoreDevice>,
+    onRequest: (CoreOwnerActionRequest) -> Unit, onDismiss: () -> Unit,
+) {
+    val key = device.deviceKey ?: return
+    val tl = LocalTl.current
+    var name by remember { mutableStateOf(device.name) }
+    var from by remember { mutableStateOf<CoreDevice?>(null) }
+    Dialog(onDismissRequest = onDismiss) {
+        Column(Modifier.fillMaxWidth().panel().padding(20.dp).verticalScroll(rememberScrollState()).testTag("owner-action-ask"),
+            verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
+            when (kind) {
+                CoreOwnerActionKind.RENAME -> {
+                    TlField(name, { name = it }, "Name")
+                    PrimaryButton("Continue", false, modifier = Modifier.fillMaxWidth()) {
+                        onRequest(CoreOwnerActionRequest(kind, key, newName = name.trim()))
+                    }
+                }
+                CoreOwnerActionKind.NEVER -> NEVER_VERBS.forEach { verb ->
+                    SecondaryButton(verb, modifier = Modifier.fillMaxWidth().testTag("never-$verb")) {
+                        onRequest(CoreOwnerActionRequest(kind, key, verb = verb))
+                    }
+                }
+                CoreOwnerActionKind.GRANT -> {
+                    Text(device.name, style = TlType.heading, color = tl.ink)
+                    others.filter { it.deviceKey != null && it.deviceKey != key }.forEach { other ->
+                        SecondaryButton(other.name, modifier = Modifier.fillMaxWidth().testTag("grant-from-${other.name}")) { from = other }
+                    }
+                    from?.let { f ->
+                        Text(f.name, style = TlType.body, color = tl.ink)
+                        GRANT_VERBS.forEach { verb ->
+                            SecondaryButton(verb, modifier = Modifier.fillMaxWidth().testTag("grant-$verb")) {
+                                onRequest(CoreOwnerActionRequest(kind, key, verb = verb, granteeKey = f.deviceKey))
+                            }
+                        }
+                    }
+                }
+                else -> onDismiss()
+            }
+            SecondaryButton("Cancel", modifier = Modifier.fillMaxWidth()) { onDismiss() }
         }
     }
 }

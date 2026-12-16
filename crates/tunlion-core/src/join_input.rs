@@ -48,25 +48,6 @@ pub struct JoinTextView {
     pub problem: bool,
 }
 
-fn is_pairing_code(code: &str) -> bool {
-    let parts: Vec<&str> = code.split('-').collect();
-    !code.starts_with('-')
-        && parts.len() >= 3
-        && parts.last().is_some_and(|last| last.len() == 4 && last.chars().all(|c| c.is_ascii_digit()))
-        && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-}
-
-fn is_file_code(code: &str) -> bool {
-    let parts: Vec<&str> = code.split('-').collect();
-    parts.len() == 3
-        && !parts[0].is_empty()
-        && !parts[1].is_empty()
-        && parts[0].chars().all(|c| c.is_ascii_lowercase())
-        && parts[1].chars().all(|c| c.is_ascii_lowercase())
-        && (2..=3).contains(&parts[2].len())
-        && parts[2].chars().all(|c| c.is_ascii_digit())
-}
-
 fn partial_hint(code: &str) -> &'static str {
     let parts: Vec<&str> = code.split('-').collect();
     let last = parts.last().copied().unwrap_or("");
@@ -130,10 +111,13 @@ pub fn classify_join_text(raw: String) -> JoinTextView {
     }
     let normalized = norm_code(&code);
     let normalized = normalized.trim_matches('-');
-    if is_pairing_code(normalized) {
+    if filament_pair::is_pairing_code(normalized) {
         return view(JoinTextKind::PairingCode, &code, false, None);
     }
-    if is_file_code(normalized) {
+    // The shared shape takes any number of two digits or more; a number longer
+    // than a code's is a mistake to steer, not a code to try.
+    let last_digits = normalized.rsplit('-').next().map_or(0, str::len);
+    if filament_pair::is_code_shape(normalized) && last_digits <= 4 {
         return view(JoinTextKind::FileCode, &code, false, None);
     }
     let hint = if code.len() > MAX_CODE { TOO_LONG } else { partial_hint(&code) };
