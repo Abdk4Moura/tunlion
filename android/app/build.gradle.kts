@@ -27,6 +27,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        manifestPlaceholders["appLabel"] = "Tunlion"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -35,6 +36,13 @@ android {
         val sha = providers.exec { commandLine("git", "rev-parse", "--short=9", "HEAD"); isIgnoreExitValue = true }
             .standardOutput.asText.map { it.trim().ifEmpty { "unknown" } }.getOrElse("unknown")
         resValue("string", "build_sha", sha)
+    }
+    // A build that sits beside the real app: its own id and name, so it shares no data, mesh or keys.
+    buildTypes.create("ownerproof") {
+        initWith(buildTypes.getByName("debug"))
+        applicationIdSuffix = ".ownerproof"
+        manifestPlaceholders["appLabel"] = "Tunlion proof"
+        matchingFallbacks += "debug"
     }
     buildTypes.getByName("release") { resValue("string", "build_sha", "release") }
 
