@@ -33,9 +33,9 @@ const STORE_FILES: [&str; 4] =
 const RECORD_FILES: [&str; 10] = {
     let a = filament_peerloop::owner_authority::AUTHORITY_FILES;
     [
-        "devices.json",
+        filament_peerloop::recv::store::DEVICES_FILE,
         "identity/device-cert.json",
-        "overlay.ed25519",
+        filament_peerloop::recv::store::OVERLAY_KEY_FILE,
         a[0],
         a[1],
         a[2],
