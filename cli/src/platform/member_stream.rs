@@ -13,8 +13,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use serde_json::Value;
 use std::sync::Arc;
+use tokio::sync::mpsc;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex};
+#[cfg(unix)]
+use tokio::sync::Mutex;
 
 use crate::net::Transport;
 
@@ -42,10 +45,12 @@ pub(crate) enum Opened {
 /// The socket's write half as the verb's [`Transport`]: a frame is bytes on the
 /// stream. Control frames have no place here (the daemon owns the link); the
 /// verb ends the stream by closing, which a `l2-close` stands for.
+#[cfg(unix)]
 struct SocketTransport {
     wr: Mutex<tokio::net::unix::OwnedWriteHalf>,
 }
 
+#[cfg(unix)]
 #[async_trait]
 impl Transport for SocketTransport {
     async fn send_control(&self, msg: &Value) -> Result<()> {
@@ -73,6 +78,12 @@ impl Transport for SocketTransport {
 /// Open one stream to `peer` with `open` (the open frame, no `sid`). `after`
 /// sees the ack and may return a frame to send now it is in (mount's
 /// `mount-cap-ack`).
+#[cfg(not(unix))]
+pub(crate) async fn open(_peer: &str, _open: &Value, _after: impl FnOnce(&Value) -> Option<Value>) -> Opened {
+    Opened::NoPath("no daemon answers here".into())
+}
+
+#[cfg(unix)]
 pub(crate) async fn open(peer: &str, open: &Value, after: impl FnOnce(&Value) -> Option<Value>) -> Opened {
     use tunlion_client::StreamOpen;
     match crate::ctl::try_stream(peer, open).await {

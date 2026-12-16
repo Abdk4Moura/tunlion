@@ -225,8 +225,6 @@ pub(crate) use runtime_support::unmount_fuse;
 /// this module keeps the allowlist file loader).
 mod l2_policy;
 mod login_target;
-#[cfg(unix)]
-mod member_stream;
 /// Owner-only files, pidfile and small parsers.
 mod file_io;
 pub(crate) use file_io::{parse_invitation, parse_mint_ttl, pidfile, read_owner_only_fd, write_owner_only_fd, write_owner_only_file, write_pidfile};

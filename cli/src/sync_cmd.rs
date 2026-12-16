@@ -443,10 +443,7 @@ async fn sync_inner(
     };
     // A member is reached over the link its own daemon holds, by the one member
     // stream every stream verb uses (`member_stream`); only a pairing is dialled.
-    #[cfg(unix)]
     let member = crate::device_names::is_key_member_only(peer);
-    #[cfg(not(unix))]
-    let member = false;
     let (t, mut rx, mux, sid, mut pipe): (
         Arc<dyn Transport>,
         Option<mpsc::UnboundedReceiver<Ev>>,
@@ -455,12 +452,11 @@ async fn sync_inner(
         mpsc::Receiver<Option<Bytes>>,
     );
     if member {
-        #[cfg(unix)]
         {
             let mut frame = json!({ "type": "sync-open" });
             sync_open(&mut frame);
-            match crate::member_stream::open(peer, &frame, |_| None).await {
-                crate::member_stream::Opened::Stream(ms) => {
+            match crate::platform::member_stream::open(peer, &frame, |_| None).await {
+                crate::platform::member_stream::Opened::Stream(ms) => {
                     rep.dest = ms.ack["dest"].as_str().map(str::to_string);
                     mux = l2::Mux::new(ms.t.clone(), crate::host_impl::cli_host());
                     t = ms.t;
@@ -468,7 +464,7 @@ async fn sync_inner(
                     pipe = ms.pipe;
                     rx = None;
                 }
-                crate::member_stream::Opened::Refused(reason) => {
+                crate::platform::member_stream::Opened::Refused(reason) => {
                     return Err(fail(
                         4,
                         "denied",
@@ -478,13 +474,11 @@ async fn sync_inner(
                         },
                     ));
                 }
-                crate::member_stream::Opened::NoPath(why) => {
+                crate::platform::member_stream::Opened::NoPath(why) => {
                     return Err(fail(6, "unreachable", l2::key_member_unreachable(peer, &[], &l2::member_cause(&why))));
                 }
             }
         }
-        #[cfg(not(unix))]
-        unreachable!("a member is reached over a unix socket");
     } else {
         let (ct, crx, guard, _diag) = match tokio::time::timeout(
             Duration::from_secs(45),

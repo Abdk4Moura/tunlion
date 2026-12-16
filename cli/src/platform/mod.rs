@@ -1,6 +1,7 @@
 pub mod fs_at;
 pub mod pty;
 pub mod win_pty;
+pub(crate) mod member_stream;
 pub(crate) mod recv_signals;
 #[cfg(feature = "forward-server")]
 pub(crate) mod panel_term;

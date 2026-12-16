@@ -25,8 +25,9 @@ fn store() -> filament_peerloop::recv::store::DeviceStore {
     crate::devices_store::store()
 }
 
+/// This device's key if it has one: a read of the roster never makes it.
 fn self_pub() -> Option<[u8; 32]> {
-    crate::overlay::overlay_pubkey_bytes().ok()
+    crate::overlay::existing_pubkey_bytes()
 }
 
 pub fn owner_snapshot(owner_pub: &[u8; 32]) -> Vec<RosterDevice> {

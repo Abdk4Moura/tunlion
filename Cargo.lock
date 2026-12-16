@@ -4512,6 +4512,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "filament-id",
+ "ring",
  "serde_json",
  "tunlion-overlay",
 ]

@@ -103,7 +103,7 @@ pub(crate) fn key_members_here() -> Vec<filament_peerloop::authkey_access::KeyMe
         return Vec::new();
     }
     let Ok(ps) = PersistentAccessStore::open(&dir) else { return Vec::new() };
-    let me = crate::overlay::overlay_pubkey_bytes().ok();
+    let me = crate::overlay::existing_pubkey_bytes();
     let mut members = filament_peerloop::authkey_access::key_members(
         ps.store(),
         me.as_ref(),
@@ -121,7 +121,8 @@ pub(crate) fn key_members_here() -> Vec<filament_peerloop::authkey_access::KeyMe
 pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
     use filament_peerloop::access_store::{is_owner_enrolled, owner_enrolled_devices, PersistentAccessStore};
     let now = crate::identity::now_secs();
-    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return Vec::new() };
+    // A look never makes this device's key: no key, no owner devices to list.
+    let Some(me) = crate::overlay::existing_pubkey_bytes() else { return Vec::new() };
     let read = |ps: &PersistentAccessStore| {
         if !is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), &me, now) {
             return Vec::new();
@@ -147,7 +148,7 @@ pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
 pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::Standing {
     use filament_peerloop::access_store::{standing_of, PersistentAccessStore, Standing};
     let now = crate::identity::now_secs();
-    let me = crate::overlay::overlay_pubkey_bytes().ok();
+    let me = crate::overlay::existing_pubkey_bytes();
     let read = |ps: &PersistentAccessStore| standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now);
     if let Some(got) = crate::listing_snapshot::with_active_access(read) {
         return got.unwrap_or(Standing::Outside);
@@ -255,7 +256,7 @@ pub(crate) fn named_standing_refusal(name: &str) -> Option<String> {
 pub(crate) fn given_names_here() -> std::collections::HashMap<[u8; 32], String> {
     use filament_peerloop::access_store::{owner_given_names, PersistentAccessStore};
     let now = crate::identity::now_secs();
-    let me = crate::overlay::overlay_pubkey_bytes().ok();
+    let me = crate::overlay::existing_pubkey_bytes();
     let read = |ps: &PersistentAccessStore| -> std::collections::HashMap<[u8; 32], String> {
         owner_given_names(ps.store(), me.as_ref(), ps.local_state(), now).into_iter().collect()
     };
@@ -419,9 +420,9 @@ pub(crate) fn known_devices() -> Vec<Known> {
         .collect();
     let known = known_from(&records, &paired, &crate::roster::roster_device_names(), &member_keys_here());
     let given = given_names_here();
-    let known = match crate::overlay::overlay_pubkey_bytes() {
-        Ok(me) => with_this_device(known, me, given.get(&me).cloned().unwrap_or_else(crate::display_name)),
-        Err(_) => known,
+    let known = match crate::overlay::existing_pubkey_bytes() {
+        Some(me) => with_this_device(known, me, given.get(&me).cloned().unwrap_or_else(crate::display_name)),
+        None => known,
     };
     with_given_names(known, &given)
 }

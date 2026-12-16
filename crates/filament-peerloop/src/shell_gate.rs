@@ -342,7 +342,7 @@ mod tests {
         let rig = Rig::new();
         let g = announced_gate(&rig, rig.peer).await;
         let r = g.refusal();
-        assert_eq!(r.as_name.as_deref(), Some(crate::petname::key_name(&rig.peer).as_str()));
+        assert_eq!(r.as_name.as_deref(), Some(crate::device_ref::DeviceRef::for_key(&rig.peer, None).key_name.as_str()));
         assert!(crate::shell::off::ask_subject(&r).is_some(), "an ask by a key-named member has a subject: {r:?}");
     }
 

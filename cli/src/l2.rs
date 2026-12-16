@@ -2486,7 +2486,6 @@ pub async fn mount_cmd(
 ) -> Result<crate::mount_proto::MountClient> {
     // A member is reached over the link its own daemon holds, by the one
     // member stream every stream verb uses; only a pairing is dialled.
-    #[cfg(unix)]
     if crate::device_names::is_key_member_only(peer) {
         return mount_member(peer, root).await;
     }
@@ -2501,16 +2500,15 @@ pub async fn mount_cmd(
 
 /// `mount_cmd` for a member: the open, the ack with the server's caps and the
 /// stream all come from the daemon's link (`member_stream`).
-#[cfg(unix)]
 async fn mount_member(peer: &str, root: &str) -> Result<crate::mount_proto::MountClient> {
-    use crate::member_stream::Opened;
+    use crate::platform::member_stream::Opened;
     let encoded = crate::mount_proto::path_encode(std::path::Path::new(root));
     let open = json!({ "type": "mount-open", "root": encoded });
     let after = |ack: &serde_json::Value| {
         let caps = crate::mount_proto::parse_mount_caps(ack.get("caps").cloned().unwrap_or(serde_json::Value::Null)).ok()?;
         Some(json!({ "type": "mount-cap-ack", "binary_frames": caps.protocol_version >= 2 }))
     };
-    match crate::member_stream::open(peer, &open, after).await {
+    match crate::platform::member_stream::open(peer, &open, after).await {
         Opened::Stream(s) => {
             let caps = crate::mount_proto::parse_mount_caps(s.ack.get("caps").cloned().unwrap_or(serde_json::Value::Null))?;
             Ok(crate::mount_proto::MountClient::from_mux_v2(s.t, s.sid, s.pipe, caps))
