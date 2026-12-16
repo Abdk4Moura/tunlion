@@ -1078,10 +1078,10 @@ mod tests {
         names.sort();
         assert_eq!(list.len(), 2, "this device is not its own row: {names:?}");
         assert!(names.contains(&"dovm"), "{names:?}");
-        // The owner signed it no name: it is shown as the CLI list shows it (one
-        // rule, `device_name::display_names`), never its 20-hex key name.
-        let unnamed = filament_peerloop::device_ref::short_key(&build1);
-        assert!(names.contains(&unnamed.as_str()), "{names:?}");
+        // Every member here carries a signed name (build1's is the rename above),
+        // so the list shows exactly those: the key name is shown only for a
+        // member the owner signed no name (one rule, `device_name::display_names`).
+        assert_eq!(names, vec!["dovm", "peer-one"], "{names:?}");
         assert!(list.iter().all(|d| d.relationship == DeviceRelationship::Fleet), "{list:?}");
         assert!(list.iter().all(|d| d.device_key.is_some()));
         let policy = core.device_policy("dovm").unwrap();

@@ -1560,7 +1560,8 @@ mod tests {
         // After a freeze the set flips: unfreeze in, freeze out; freezing twice is refused.
         let freeze = ask(K::Freeze, &key);
         answer(dir.path(), 0, &freeze, &[], true, &chip).unwrap();
-        assert_eq!(applicable(dir.path(), &key).unwrap(), vec![K::Unfreeze, K::Remove]); // a frozen device is no longer in the enrolled set, so the list could not show a new name
+        // A frozen member keeps its name in the list (one display rule), so the owner may still rename it: rename is how an unnamed device gets its name.
+        assert_eq!(applicable(dir.path(), &key).unwrap(), vec![K::Rename, K::Unfreeze, K::Remove]);
         assert!(begin(dir.path(), 0, &freeze).is_err());
         assert!(begin(dir.path(), 0, &ask(K::Unfreeze, &key)).is_ok());
     }

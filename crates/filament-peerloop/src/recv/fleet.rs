@@ -15,9 +15,31 @@ pub fn route_ok(conn: &Conn, pid: &str, peer_relay_datagrams: bool) -> bool {
 /// store)? The fleet rendezvous secret is no pairing: a link bound to it is a
 /// fleet link, whose standing is the access store's.
 pub fn pair_link(conn: &Conn, pid: &str, rv: Option<&str>) -> bool {
-    conn.link(pid)
-        .and_then(|l| l.expected_secret.as_ref())
-        .is_some_and(|(_, secret)| rv != Some(secret.as_str()))
+    pair_secret(conn.link(pid).and_then(|l| l.expected_secret.as_ref()), rv)
+}
+
+/// The pure rule behind [`pair_link`]: a bound secret is a pairing unless it
+/// is the fleet rendezvous secret.
+pub fn pair_secret(expected: Option<&(String, String)>, rv: Option<&str>) -> bool {
+    expected.is_some_and(|(_, secret)| rv != Some(secret.as_str()))
+}
+
+#[cfg(test)]
+mod pair_secret_tests {
+    use super::pair_secret;
+
+    /// A link bound to the fleet rendezvous secret is a fleet link: its
+    /// standing is the access store's, so its announce is never waved through
+    /// as pair-authenticated (group-key members got overlay routes that way).
+    #[test]
+    fn the_fleet_rendezvous_secret_is_no_pairing() {
+        let fleet = ("fleet: unverified".to_string(), "rv-secret".to_string());
+        let pair = ("laptop".to_string(), "pair-secret".to_string());
+        assert!(!pair_secret(Some(&fleet), Some("rv-secret")), "bound to the fleet rendezvous secret");
+        assert!(pair_secret(Some(&pair), Some("rv-secret")), "bound to a pairing");
+        assert!(pair_secret(Some(&pair), None), "no fleet rendezvous here");
+        assert!(!pair_secret(None, Some("rv-secret")), "bound to nothing");
+    }
 }
 
 /// Is this link one that must prove itself with a `fleet-hello`?

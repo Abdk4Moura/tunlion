@@ -173,7 +173,7 @@
       ]
     },
     "dialable_peer": {
-      "says": "Can this link reach that device: a roster member is dialable, matched by the placement predicate, whatever its spelling.",
+      "says": "Can this link reach that device: a roster member is dialable, matched by the placement predicate, whatever its spelling. The overlay route is admitted by access_gate::peer_overlay_in, this device kind x the announcing peer kind (OwnerEnrolled = enrolled with owner proof; KeyJoined = redeemed a group join key; Outsider = anything else, a grant-only person included): self OwnerEnrolled: peer OwnerEnrolled -> Route, peer KeyJoined -> MemberNoRoute, peer Outsider -> NotMember; self KeyJoined: peer OwnerEnrolled or KeyJoined -> MemberNoRoute, peer Outsider -> NotMember; self Outsider, cut, frozen or removed: NotMember. Follows F54 (a group-key member is a member, nothing more: no L3 reach).",
       "model": [
         "_probe"
       ],
