@@ -19,7 +19,6 @@ fn park_budget_bounds() {
 /// generation check) without noticing.
 #[test]
 fn sweep_arms_cover_fire_and_each_stale_way() {
-    use cap::BindingStrength as B;
     let now = Instant::now();
     let past = now + Duration::from_secs(3);
     let deadline = now + Duration::from_secs(2);
@@ -27,16 +26,16 @@ fn sweep_arms_cover_fire_and_each_stale_way() {
     let key_b = [0x22u8; 32];
     // Same link generation, same key, Proven -> release.
     assert!(matches!(
-        sweep_arm(key_a, 7, Some((B::Proven, Some(key_a), 7)), now, deadline),
+        sweep_arm(key_a, 7, Some((true, Some(key_a), 7)), now, deadline),
         SweepArm::Fire
     ));
     // Not proven yet, deadline ahead -> keep waiting.
     assert!(matches!(
-        sweep_arm(key_a, 7, Some((B::Inferred, Some(key_a), 7)), now, deadline),
+        sweep_arm(key_a, 7, Some((false, Some(key_a), 7)), now, deadline),
         SweepArm::Keep
     ));
     assert!(matches!(
-        sweep_arm(key_a, 7, Some((B::None, None, 7)), now, deadline),
+        sweep_arm(key_a, 7, Some((false, None, 7)), now, deadline),
         SweepArm::Keep
     ));
     // Deadline passed -> expire (denied at the bound).
@@ -44,7 +43,7 @@ fn sweep_arms_cover_fire_and_each_stale_way() {
         sweep_arm(
             key_a,
             7,
-            Some((B::Inferred, Some(key_a), 7)),
+            Some((false, Some(key_a), 7)),
             past,
             deadline
         ),
@@ -52,14 +51,14 @@ fn sweep_arms_cover_fire_and_each_stale_way() {
     ));
     // A different key on the link -> the peer re-keyed.
     assert!(matches!(
-        sweep_arm(key_a, 7, Some((B::Proven, Some(key_b), 7)), now, deadline),
+        sweep_arm(key_a, 7, Some((true, Some(key_b), 7)), now, deadline),
         SweepArm::IdentityChanged
     ));
     // Same key, NEWER generation -> replaced. This is the case a
     // pid+key-only hold got wrong: it would have fired into a transport
     // that never carried the challenge, or closed a stranger's sid.
     assert!(matches!(
-        sweep_arm(key_a, 7, Some((B::Proven, Some(key_a), 8)), now, deadline),
+        sweep_arm(key_a, 7, Some((true, Some(key_a), 8)), now, deadline),
         SweepArm::Replaced
     ));
     // No link -> dropped.

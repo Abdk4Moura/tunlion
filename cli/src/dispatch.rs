@@ -1065,6 +1065,8 @@ pub(crate) async fn async_main() -> Result<()> {
                                 }
                             } else if let Some(view) = crate::status_cmd::id_key_member_view(
                                 crate::auth_keys::self_membership().as_ref(),
+                                crate::auth_keys::store_owner_key().as_ref(),
+                                crate::overlay::existing_pubkey_bytes().as_ref(),
                                 &crate::display_name(),
                                 ui_caps.json,
                             ) {

@@ -52,7 +52,7 @@ use tun::{KernelTun, NetstackListener, NetstackStream, NetstackTun, TunDevice};
 /// How the overlay's packet endpoint is provided.
 pub use crate::mesh::L3Mode;
 /// The pure mesh naming rules, re-exported for callers of this module.
-pub use crate::mesh::{sanitize_host, short_host_label};
+pub use crate::mesh::sanitize_host;
 
 /// Host facts the L3 data plane needs but does not own.
 ///
@@ -1499,7 +1499,7 @@ async fn open_kernel(
 /// Turn the OS hostname (when the host has one) into the short mesh label.
 /// Pure: the host supplies the name, this crate never reads the machine itself.
 pub fn hostname_from(os_hostname: Option<&str>) -> String {
-    short_host_label(os_hostname.unwrap_or_default())
+    crate::device_name::host_name(os_hostname.unwrap_or_default())
 }
 
 /// Standalone point-to-point serve_tun (no signaling): open `dev` with `tun_addr`
@@ -2114,7 +2114,7 @@ mod tests {
 
     #[test]
     fn hostname_is_the_short_os_label() {
-        use super::short_host_label as l;
+        use crate::device_name::host_name as l;
         assert_eq!(l("laptop"), "laptop");
         assert_eq!(l("Robin-MacBook-Pro.local"), "robin-macbook-pro");
         assert_eq!(l("box123.example.net"), "box123");

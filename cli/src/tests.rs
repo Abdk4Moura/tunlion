@@ -4375,7 +4375,7 @@ fn tour_screen_never_mints_an_identity() {
 
 #[test]
 fn the_default_device_name_is_the_short_hostname() {
-    use crate::short_host_label as l;
+    use filament_peerloop::device_name::host_name as l;
     assert_eq!(l("laptop"), "laptop");
     assert_eq!(l("Robin-MacBook-Pro.local"), "robin-macbook-pro");
     assert_eq!(l("box123.example.net"), "box123");
@@ -4394,6 +4394,9 @@ fn the_default_device_name_is_the_short_hostname() {
 
 #[test]
 fn the_default_device_name_comes_from_the_os_not_a_constant() {
+    // Reads the overlay key from the config dir: its own scratch dir (this test
+    // was red on its own before the names work: it took no config lock).
+    let _cfg = scratch_config_dir("default-device-name");
     // The old unix path read /etc/hostname, which macOS does not have, so every
     // Mac was called "cli". The OS call must return the real name.
     let os = crate::platform::os_hostname();
@@ -5194,6 +5197,9 @@ fn every_reenrolment_command_runs_in_a_script_as_printed() {
 /// that actually restores it.
 #[test]
 fn a_barred_device_is_named_for_why_and_live_devices_are_not_barred() {
+    // Reads the config dir: its own scratch dir (red on 0da0a781 in isolation:
+    // the test took no config lock).
+    let _cfg = scratch_config_dir("barred-device");
     let now = 1_000_000;
     let store = vec![
         json!({ "name": "rev", "certRevoked": true }),

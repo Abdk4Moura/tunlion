@@ -439,15 +439,15 @@
         },
         {
           "surface": "cli",
-          "pattern": "fn (short_host_label|sanitize_host|dns_label|user_label|normalize_new_name|sanitize_device_name)\\b",
+          "pattern": "fn (short_host_label|dns_label|user_label)\\b",
           "allow": [],
-          "why": "a copy of the label rules: one sanitizer should serve the typed name, the host name and the DNS label"
+          "why": "a copy of the one label rule (device_name::label): the name a person typed, the host name and the agreement name must not each carry their own"
         },
         {
           "surface": "crates",
-          "pattern": "fn (short_host_label|sanitize_host|dns_label|user_label|normalize_new_name|sanitize_device_name)\\b",
+          "pattern": "fn (short_host_label|dns_label|user_label)\\b",
           "allow": [],
-          "why": "a copy of the label rules: one sanitizer should serve the typed name, the host name and the DNS label"
+          "why": "a copy of the one label rule (device_name::label): the name a person typed, the host name and the agreement name must not each carry their own"
         },
         {
           "surface": "cli",
@@ -456,12 +456,24 @@
           "why": "a second name resolver (grants, freeze, remove) beside device_names::resolve: `HomeBox` resolves in exec and not in freeze"
         },
         {
+          "surface": "cli",
+          "pattern": "find\\(\\|\\(_, name\\)\\| name == n\\)",
+          "allow": [],
+          "why": "an exact-only name match beside device_names::resolve (the one name rule): `HomeBox` must mean the same device for exec and for freeze"
+        },
+        {
           "surface": "crates",
           "pattern": "\\.identity_device_pub\\b",
           "allow": [
-            "crates/filament-peerloop/src/access_gate.rs"
+            "crates/filament-peerloop/src/access_gate.rs",
+            "crates/filament-peerloop/src/conn.rs",
+            "crates/filament-peerloop/src/identity.rs",
+            "crates/filament-peerloop/src/recv/identity.rs",
+            "crates/filament-peerloop/src/conn/direct.rs",
+            "crates/filament-peerloop/src/conn/stall.rs",
+            "crates/filament-peerloop/src/conn/builds.rs"
           ],
-          "why": "a read of the raw link identity key instead of access_gate::peer_device_key (which falls back to the announced overlay key): review each site, sweep or decision?"
+          "why": "a read of the raw link identity key outside the identity machine: a decision asks access_gate::peer_device_key, a sweep link_named_keys, a binding-checking caller Link::claimed_key(); guard: tests/link_identity_guard.rs"
         }
       ]
     },

@@ -30,7 +30,7 @@ impl Core {
         let local=key.public_key_bytes().map_err(super::id_err)?;
         let binding=filament_peerloop::send::ceremony::TemporaryBinding::new(local,&spec,lifetime,claim_expires_at)?;
         let settings=super::host::CoreSettings::load(&self.dir).map_err(super::io_err)?;
-        let label=settings.get("name").filter(|s|!s.trim().is_empty()).unwrap_or_else(||"device".into());
+        let label=super::Core::own_device_name(&self.dir);
         Ok(AccessOfferDraft{binding,spec,lifetime,claim_expires_at,label})
     }
 

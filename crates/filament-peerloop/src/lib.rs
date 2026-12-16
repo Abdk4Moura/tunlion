@@ -72,6 +72,7 @@ pub mod control;
 pub mod daemon_ctl;
 pub mod link_end;
 pub mod warm_view;
+pub mod device_name;
 pub mod device_ref;
 pub mod driver;
 pub mod download_output;

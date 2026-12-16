@@ -1125,6 +1125,22 @@ pub fn given_names(
     out
 }
 
+/// The names a NEW name must not repeat: [`owner_given_names`] of the devices
+/// that are not Removed. A removed key keeps its name for display (a verb
+/// naming it says why it is out) but releases it: a new `Enrol` or `Rename` may
+/// take the name, so a re-joined device under its old name is not renamed
+/// `name-1bec`. A frozen device keeps its name taken. Pure over the store.
+pub fn owner_taken_names(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> BTreeMap<DeviceKey, String> {
+    let mut names = owner_given_names(store, local_device, local_state, clock_now);
+    names.retain(|d, _| !matches!(standing_of(store, local_device, local_state, d, clock_now), Standing::Removed));
+    names
+}
+
 /// The name to put in `device`'s `Enrol` or `Rename`: `want`, unless another
 /// device already holds it, then `want` with the first four hex digits of
 /// `device`'s key, so one name never means two devices. `taken` is every name
@@ -7833,6 +7849,42 @@ mod tests {
         let names = owner_given_names(ps.store(), Some(&me), ps.local_state(), 100);
         assert_eq!(names.get(&a).map(String::as_str), Some("a"), "frozen keeps its name");
         assert_eq!(names.get(&b).map(String::as_str), Some("b"), "removed keeps its name");
+    }
+
+    /// A removed key releases its name for a NEW name (it keeps it for display
+    /// and for a verb that says why it is out); a frozen one keeps it taken.
+    #[test]
+    fn a_removed_device_releases_its_name_for_a_new_one() {
+        let dir = TempDir::new("released-names");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let (_, fresh) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: Some("pixel".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: b, until: None, name: Some("laptop".into()) }),
+            sign_phrase(&phrase, Object::Freeze { device: a }),
+            sign_phrase(&phrase, Object::Remove { device: b }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let taken = owner_taken_names(ps.store(), Some(&me), ps.local_state(), 100);
+        assert_eq!(taken.get(&a).map(String::as_str), Some("pixel"), "a frozen device keeps its name taken");
+        assert!(!taken.contains_key(&b), "a removed one releases it");
+        assert_eq!(unique_device_name(&taken, &fresh, "laptop"), "laptop", "a new device may take it, unsuffixed");
+        assert_ne!(unique_device_name(&taken, &fresh, "pixel"), "pixel", "a frozen device's name is still taken");
+        // Display still knows it.
+        let all = owner_given_names(ps.store(), Some(&me), ps.local_state(), 100);
+        assert_eq!(all.get(&b).map(String::as_str), Some("laptop"));
     }
 
     /// ONE notion of "one of ours": a device the engine counts (an owner's

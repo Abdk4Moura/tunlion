@@ -517,6 +517,12 @@ pub struct Link {
     /// a pid is one signaling session, so one process.
     pub peer_daemon: bool,
     /// Identity cert device_pub (set when identity-expose is verified).
+    /// Only the identity machine (conn, identity, access_gate) reads this
+    /// field; everyone else asks [`crate::access_gate::peer_device_key`] (a
+    /// decision), [`crate::access_gate::link_named_keys`] (a teardown sweep) or
+    /// [`Link::claimed_key`] (the key the identity machine holds, proven or
+    /// not, for the caller that checks the binding itself). A guard test keeps
+    /// it so.
     pub identity_device_pub: Option<[u8; 32]>,
     /// The device key this link proved by a verified overlay announce: the
     /// announce is signed by the overlay key (which is the device key) over
@@ -558,6 +564,43 @@ pub struct Link {
 }
 
 impl Link {
+    /// The device key the identity machine holds for this link, whether or not
+    /// it is proven on this link. NOT an authenticated key: a decision asks
+    /// `access_gate::peer_device_key`, a teardown sweep `link_named_keys`. Use
+    /// this only where the caller checks the binding (`identity_binding`,
+    /// `gate_binding`) itself, and say so at the call.
+    pub fn claimed_key(&self) -> Option<[u8; 32]> {
+        self.identity_device_pub
+    }
+
+    /// The key this link names for a TEARDOWN SWEEP (a cut, a revocation, a
+    /// lapsed access, a superseded link): any claim, proven or not, because a
+    /// link that names a revoked key must close whatever its proof state. A
+    /// decision never reads this (`access_gate::peer_device_key`).
+    pub fn swept_key(&self) -> Option<[u8; 32]> {
+        self.identity_device_pub
+    }
+
+    /// The key of a link a verified fleet hello admitted (no possession proof
+    /// is recorded for it: the hello's certificate check is the proof).
+    pub fn fleet_admitted_key(&self) -> Option<[u8; 32]> {
+        self.fleet_admitted().then_some(self.identity_device_pub).flatten()
+    }
+
+    /// Was this link's identity proven by possession of the key on this link?
+    /// The one place that compares the binding.
+    pub fn is_proven(&self) -> bool {
+        self.identity_binding == BindingStrength::Proven
+    }
+
+    /// The device key this link PROVED by possession, or `None` while the
+    /// proof is absent, inferred, or lost. Not a decision about the device
+    /// (that is `access_gate::peer_device_key`): the key a challenge, a cert
+    /// renewal or a remember may be bound to.
+    pub fn proved_key(&self) -> Option<[u8; 32]> {
+        self.is_proven().then_some(self.identity_device_pub).flatten()
+    }
+
     /// The name to SHOW for this peer. A known device proves into its local
     /// petname (`verified_name`); show that, so one device reads consistently as
     /// (e.g.) `dvps` everywhere instead of flipping between the petname and the

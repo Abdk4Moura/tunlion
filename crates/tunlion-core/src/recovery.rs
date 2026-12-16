@@ -110,11 +110,7 @@ impl Core {
         if let Err(p) = check_recovery_phrase(&normalized) {
             return Err(CoreError::Usage(problem_message(p.into())));
         }
-        let device_name = CoreSettings::load(&self.dir)
-            .ok()
-            .and_then(|s| s.get("name"))
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string());
+        let device_name = Core::own_device_name(&self.dir);
         let root = crate::owner_key::recover_registry_with_phrase(&self.dir, &normalized)?;
         let fingerprint = hex::encode(&root[..4]);
         Ok(RestoreReceipt { fingerprint, device_name })

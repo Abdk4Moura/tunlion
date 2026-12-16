@@ -146,7 +146,7 @@ pub fn facts_for<'a>(conn: &'a Conn, pid: &str) -> LinkFacts<'a> {
         // Includes an authenticated LAN device reservation, but never a LAN
         // fleet reservation's shared rendezvous secret.
         secret: link.and_then(|l| l.device_secret()),
-        device_pub: link.and_then(|l| l.identity_device_pub),
+        device_pub: link.and_then(|l| l.swept_key()),
     }
 }
 

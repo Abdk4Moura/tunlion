@@ -157,7 +157,7 @@ pub fn access_inputs() -> HostAccess {
 /// This machine's short hostname (MagicDNS, the `init` name suggestion, the
 /// forward-to-self check). Asks the OS through the CLI's platform adapter.
 pub fn hostname() -> String {
-    filament_peerloop::mesh::short_host_label(&crate::platform::os_hostname().unwrap_or_default())
+    filament_peerloop::device_name::host_name(&crate::platform::os_hostname().unwrap_or_default())
 }
 
 #[cfg(test)]

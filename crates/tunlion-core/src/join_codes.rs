@@ -511,11 +511,7 @@ const REDEEM_UNKNOWN: &str = "unknown redeem id";
 
 impl Core {
     fn owner_display_name(&self) -> String {
-        CoreSettings::load(&self.dir)
-            .ok()
-            .and_then(|s| s.get("name"))
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string())
+        Core::own_device_name(&self.dir)
     }
 
     /// A code nothing can claim is not offered: start this device's receiver
@@ -1059,10 +1055,7 @@ async fn run_redeem(
     };
     let display_name = match display_name_over {
         Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-        _ => settings
-            .get("name")
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string()),
+        _ => crate::Core::own_device_name(&dir),
     };
     let normalized = filament_pair::norm_code(code);
     let (my_nameplate, my_words) = filament_pair::split_code(&normalized);

@@ -64,7 +64,7 @@ impl Core {
     /// by that name is stored here. A corrupt store is an error.
     pub fn device_facts(&self, name: &str) -> Result<Option<DeviceFacts>, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let Some(entry) = crate::devices::device_entries(&self.dir, &store)?.into_iter().find(|e| {
+        let Some(entry) = crate::devices::device_entries(&self.dir, &store, &self.live_links().said)?.into_iter().find(|e| {
             e.record["name"].as_str() == Some(name) || e.record["recordName"].as_str() == Some(name)
         }) else {
             return Ok(None);
@@ -120,6 +120,9 @@ const LIVE_SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_millis
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct LiveLinks {
     pub keys: std::collections::BTreeSet<String>,
+    /// The name each linked device says of itself or proved (display only),
+    /// by device key: what the CLI list reads from the same snapshot.
+    pub said: std::collections::HashMap<[u8; 32], String>,
 }
 
 impl Core {
@@ -172,7 +175,18 @@ pub(crate) fn live_links_from_reply(line: &str) -> LiveLinks {
     // The one reader of the reply (`WarmView`): a link is a device's by its
     // key, never by a name.
     let view = filament_peerloop::warm_view::WarmView::parse(&v);
-    LiveLinks { keys: view.keys().map(hex::encode).collect() }
+    let mut said = std::collections::HashMap::new();
+    for key in view.keys() {
+        // The same name the CLI list shows for a join-key member: the name the
+        // link proved unless it is only the key's name, else what it said.
+        if let Some((name, told)) = view.names_of(key) {
+            let named = Some(name).filter(|n| !n.is_empty() && !filament_peerloop::device_ref::DeviceRef::is_key_name(n));
+            if let Some(n) = named.or(told) {
+                said.insert(*key, n.to_string());
+            }
+        }
+    }
+    LiveLinks { keys: view.keys().map(hex::encode).collect(), said }
 }
 
 /// Hand the engine loop on `tx` one `Ping` for `name` and read its one-line
@@ -248,6 +262,18 @@ mod tests {
         let live = live_links_from_reply(&line);
         assert!(live.keys.contains(&key));
         assert_eq!(live.keys.len(), 1, "a link with no key is no device's");
+        // The said-name map: the proved name unless it is a key name, else what
+        // the device said, keyed by the full device key.
+        let k = |b: u8| hex::encode([b; 32]);
+        let line = json!({"ok": true, "links": [
+            {"name": "runner", "key": k(1)},
+            {"name": "0101010101010101010101", "said": "ci-7", "key": k(2)},
+            {"name": "", "key": k(3)},
+        ]}).to_string();
+        let said = live_links_from_reply(&line).said;
+        assert_eq!(said.get(&[1u8; 32]).map(String::as_str), Some("runner"));
+        assert_eq!(said.get(&[2u8; 32]).map(String::as_str), Some("ci-7"));
+        assert_eq!(said.get(&[3u8; 32]), None);
         assert_eq!(live_links_from_reply(r#"{"ok":false,"error":"x"}"#), LiveLinks::default());
         assert_eq!(live_links_from_reply("not json"), LiveLinks::default());
     }

@@ -262,7 +262,7 @@ impl RecvLoop<'_> {
                             // certificate named.
                             let bound = if let Some(l) = conn.link_mut(&pid).filter(|l| {
                                 l.generation == generation
-                                    && l.identity_device_pub == Some(device_pub)
+                                    && l.proved_key() == Some(device_pub)
                                     && l.verified_name.is_none()
                             }) {
                                 l.verified_name = Some(stored.clone());
@@ -300,7 +300,7 @@ impl RecvLoop<'_> {
                     // still carries the key the certificate was signed for.
                     let asked = conn
                         .link(&pid)
-                        .is_some_and(|l| l.identity_device_pub == Some(device_pub));
+                        .is_some_and(|l| l.proved_key() == Some(device_pub));
                     match (outcome, asked) {
                         (_, false) => log.debug(
                             "  cert renewal not answered: the requester's link is gone or changed",
@@ -363,7 +363,7 @@ impl RecvLoop<'_> {
                         let held: Vec<(String, Option<[u8; 32]>, bool)> = conn
                             .links
                             .iter()
-                            .map(|(sid, l)| (sid.clone(), l.identity_device_pub, l.peer_daemon))
+                            .map(|(sid, l)| (sid.clone(), l.swept_key(), l.peer_daemon))
                             .collect();
                         for old in crate::recv::identity::superseded_daemon_links(&held, &pid, &cert.device_pub) {
                             log.debug(&format!(
@@ -760,7 +760,7 @@ impl RecvLoop<'_> {
                             let mut unrouted: Vec<String> = Vec::new();
                             let held_pairs = &facts.paired;
                             for (pid, l) in &conn.links {
-                                if l.identity_device_pub.is_some_and(|p| sweep.revoked(&p).is_none()) {
+                                if l.swept_key().is_some_and(|p| sweep.revoked(&p).is_none()) {
                                     uncovered = true;
                                     continue;
                                 }
@@ -768,12 +768,12 @@ impl RecvLoop<'_> {
                                     // LAN device reservations are bindings too; a LAN
                                     // fleet reservation exposes no device secret.
                                     secret: l.device_secret(),
-                                    device_pub: l.identity_device_pub,
+                                    device_pub: l.swept_key(),
                                 };
                                 // Is this peer's key on the forget block? Read once:
                                 // `forget` writes it before it drops the record.
                                 let key_forgotten = l
-                                    .identity_device_pub
+                                    .swept_key()
                                     .as_ref()
                                     .is_some_and(|p| sweep.key_listed(p) == Some(true));
                                 // Fleet auto-mesh: a sibling link is closed, not merely
@@ -783,7 +783,7 @@ impl RecvLoop<'_> {
                                 // certificate, so nothing is left to carry.
                                 let sibling_cut = crate::recv::revocation::sibling_link_must_close(
                                     l.is_sibling_link(),
-                                    l.identity_device_pub.as_ref(),
+                                    l.swept_key().as_ref(),
                                     l.identity_cert_expires,
                                     identity::now_secs(),
                                     &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
@@ -793,13 +793,13 @@ impl RecvLoop<'_> {
                                         !held.is_empty()
                                             && held == secret
                                             && sweep.cert_for.get(name).cloned().flatten().is_some_and(|cert| {
-                                                Some(cert.device_pub) == l.identity_device_pub
+                                                Some(cert.device_pub) == l.swept_key()
                                             })
                                     })
                                 });
                                 let revoked_identity_cut =
                                     crate::recv::revocation::revoked_identity_must_close(
-                                        l.identity_device_pub.as_ref(),
+                                        l.swept_key().as_ref(),
                                         held_pair_for_device,
                                         &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
                                     );
@@ -822,7 +822,7 @@ impl RecvLoop<'_> {
                                     }
                                     doomed.push((pid.clone(), l.shown().to_string()));
                                 } else if crate::recv::revocation::route_must_withdraw(
-                                    l.identity_device_pub.as_ref(),
+                                    l.swept_key().as_ref(),
                                     &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
                                 ) {
                                     unrouted.push(pid.clone());
@@ -847,7 +847,7 @@ impl RecvLoop<'_> {
                             // is not delivery: the close would discard it).
                             for (pid, label) in &doomed {
                                 let f = if cut_as_revoked.contains(pid) {
-                                    let key = conn.link(pid).and_then(|l| l.identity_device_pub);
+                                    let key = conn.link(pid).and_then(|l| l.swept_key());
                                     crate::access_store::cert_revoked_frame(access_cache, key.as_ref())
                                 } else {
                                     let refusal = crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None);
@@ -893,7 +893,7 @@ impl RecvLoop<'_> {
                                 .values()
                                 .filter(|l| {
                                     crate::recv::revocation::route_must_withdraw(
-                                        l.identity_device_pub.as_ref(),
+                                        l.swept_key().as_ref(),
                                         &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
                                     )
                                 })
@@ -924,7 +924,7 @@ impl RecvLoop<'_> {
                                 // A key the read did not cover is checked on the
                                 // next scan (2 s), as a link that came up after an
                                 // inline read was.
-                                let d = l.identity_device_pub?;
+                                let d = l.swept_key()?;
                                 facts
                                     .access
                                     .get(&d)

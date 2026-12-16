@@ -79,7 +79,7 @@ pub(crate) fn owned_expiry(raw: Option<&str>, now: u64) -> Result<u64> {
 /// owner signs the key: a usable label that no device of the mesh holds now.
 /// Pure over the names `taken`.
 pub(crate) fn owned_key_name(input: &str, taken: &[String]) -> Result<String> {
-    let Some(label) = crate::device_names::user_label(input) else {
+    let Some(label) = filament_peerloop::device_name::label(input) else {
         bail_usage!("--name '{input}' has no letters or digits to name a device with; use letters, digits and dashes, e.g. build-2");
     };
     if filament_peerloop::device_ref::DeviceRef::is_key_name(&label) {
@@ -544,6 +544,20 @@ pub(crate) fn self_membership() -> Option<(filament_peerloop::authkey_access::Se
         Some((m, hash_id(ps.store().root())[..16].to_string()))
     };
     // A listing (`devices`) reads the store it already opened.
+    if let Some(listed) = crate::listing_snapshot::with_active_access(of) {
+        return listed.flatten();
+    }
+    of(&PersistentAccessStore::open(&config_dir).ok()?)
+}
+
+/// The owner key of the mesh this device holds the access store of: the
+/// store's root. `None` with no store.
+pub(crate) fn store_owner_key() -> Option<[u8; 32]> {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::exists(&config_dir) {
+        return None;
+    }
+    let of = |ps: &PersistentAccessStore| Some(*ps.store().root());
     if let Some(listed) = crate::listing_snapshot::with_active_access(of) {
         return listed.flatten();
     }

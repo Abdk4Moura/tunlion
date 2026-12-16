@@ -261,7 +261,7 @@ impl RecvLoop<'_> {
         let Some(link) = self.conn.link(&pid) else {
             return;
         };
-        let Some(sender) = link.identity_device_pub.or_else(|| self.gossip_peer_key(&pid)) else {
+        let Some(sender) = self.gossip_peer_key(&pid) else {
             return;
         };
         // The fleet key the link proved the sender's certificate under; only

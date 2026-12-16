@@ -813,54 +813,20 @@ pub(crate) fn display_name() -> String {
 /// find out). A configured name, else the host's, with the key's suffix when
 /// the mesh could not serve the bare one.
 pub(crate) fn display_name_of(key: Option<&[u8; 32]>) -> String {
-    if let Ok(n) = std::env::var("TUNLION_NAME") {
-        return n;
-    }
-    if let Some(n) = config_get("name") {
-        return n;
-    }
-    default_display_name_of(key)
+    let configured = std::env::var("TUNLION_NAME").ok().or_else(|| config_get("name"));
+    own_name(configured.as_deref(), key)
 }
 
 /// The computed display name when nothing is configured: the short hostname
 /// (`laptop`, not `robin@laptop.home.lan`). Kept separate so the settings
 /// readout can show the true default.
 pub(crate) fn default_display_name() -> String {
-    default_display_name_of(crate::overlay::overlay_pubkey_bytes().ok().as_ref())
+    own_name(None, crate::overlay::overlay_pubkey_bytes().ok().as_ref())
 }
 
-fn default_display_name_of(key: Option<&[u8; 32]>) -> String {
-    let label = short_host_label(&crate::platform::os_hostname().unwrap_or_default());
-    // A host name the mesh cannot serve (`localhost`, `b`) takes the key suffix.
-    match key {
-        Some(k) => filament_peerloop::access_store::servable_name(&label, k),
-        None => label,
-    }
-}
-
-/// `Robin-MacBook.local` -> `robin-macbook`. The first DNS label, lowercased,
-/// with anything outside [a-z0-9-] turned into `-`, so the name works as a
-/// DNS label (`<name>.<mesh name>`) and reads the same on every peer. Falls back to
-/// "device" when nothing usable is left.
-pub(crate) fn short_host_label(host: &str) -> String {
-    let first = host.trim().split('.').next().unwrap_or("");
-    let mapped: String = first
-        .chars()
-        .map(|c| {
-            let c = c.to_ascii_lowercase();
-            if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }
-        })
-        .collect();
-    let mut label = String::new();
-    for c in mapped.chars() {
-        if c == '-' && (label.is_empty() || label.ends_with('-')) {
-            continue;
-        }
-        label.push(c);
-    }
-    let label: String = label.trim_end_matches('-').chars().take(63).collect();
-    let label = label.trim_end_matches('-').to_string();
-    if label.is_empty() { "device".to_string() } else { label }
+/// This device's name from the one maker, with this machine's host name.
+fn own_name(configured: Option<&str>, key: Option<&[u8; 32]>) -> String {
+    filament_peerloop::device_name::own_name(configured, &crate::platform::os_hostname().unwrap_or_default(), key)
 }
 
 /// Byte counts and rates for all transfer output, in binary units: the divisor

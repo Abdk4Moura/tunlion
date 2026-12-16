@@ -451,7 +451,7 @@ pub(crate) async fn join_cmd(
         bail!("this invitation has expired");
     }
     let owner_name = to.or_else(|| Some(inv.owner_name.clone()));
-    let proposed_name = name.unwrap_or_else(l3::hostname);
+    let proposed_name = name.unwrap_or_else(crate::display_name);
     if caps.interactive {
         // Default to the existing hostname; --name is an optional override,
         // not a required onboarding question.
