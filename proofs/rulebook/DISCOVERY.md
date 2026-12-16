@@ -44,6 +44,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | member_stream | mapped | 0 | 2 | yes | 0 |
 | owner_actions | mapped | 0 | 2 | yes | 0 |
 | engine_copy | mapped | 0 | 2 | yes | 0 |
+| capability_ceiling | mapped | 0 | 2 | yes | 0 |
 
 ## OPEN violations: 130
 
@@ -101,7 +102,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-fleet/src/lib.rs:149`
   - `crates/filament-id/src/lib.rs:244`
   - `crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs:268`
-  - `crates/filament-peerloop/src/recv/store/records.rs:240`
+  - `crates/filament-peerloop/src/recv/store/records.rs:247`
   - `crates/filament-peerloop/src/removal.rs:185`
 - **membership**: core's own relationship of a device (Fleet), decided from the certificate and the record: 1 site(s)
   - `crates/tunlion-core/src/devices.rs:10`
@@ -109,12 +110,12 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/recv/identity.rs:581`
   - `crates/filament-peerloop/src/recv/ports.rs:215`
   - `crates/filament-peerloop/src/recv/ports.rs:661`
-  - `crates/filament-peerloop/src/recv/store/records.rs:205`
-  - `crates/filament-peerloop/src/recv/store/records.rs:234`
-  - `crates/filament-peerloop/src/recv/store/records.rs:248`
+  - `crates/filament-peerloop/src/recv/store/records.rs:212`
+  - `crates/filament-peerloop/src/recv/store/records.rs:241`
+  - `crates/filament-peerloop/src/recv/store/records.rs:255`
   - `crates/filament-peerloop/src/removal.rs:223`
   - `crates/filament-peerloop/src/sim/world.rs:724`
-  - `crates/tunlion-core/src/host.rs:633`
+  - `crates/tunlion-core/src/host.rs:609`
 - **owner_ceremony**: a record-based way to cut or forget a device beside the owner's signed remove/freeze: 4 site(s)
   - `crates/tunlion-core/src/ffi.rs:245`
   - `crates/tunlion-core/src/ffi.rs:251`
@@ -130,11 +131,11 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/recv/ports.rs:667`
   - `crates/filament-peerloop/src/sim/fleet.rs:200`
   - `crates/filament-peerloop/src/sim/world.rs:736`
-  - `crates/tunlion-core/src/host.rs:302`
-  - `crates/tunlion-core/src/host.rs:639`
+  - `crates/tunlion-core/src/host.rs:278`
+  - `crates/tunlion-core/src/host.rs:615`
 - **device_ref**: core's own fallback name "device": a device name made without the display-name chain (env, config, host label, key suffix): 5 site(s)
   - `crates/tunlion-core/src/join_codes.rs:518`
-  - `crates/tunlion-core/src/join_codes.rs:1065`
+  - `crates/tunlion-core/src/join_codes.rs:1062`
   - `crates/tunlion-core/src/lib.rs:1288`
   - `crates/tunlion-core/src/lib.rs:1360`
   - `crates/tunlion-core/src/recovery.rs:117`
@@ -186,3 +187,5 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 - target_name / crates: the engine matching a name against the pairing list itself (the three sites that remain read a pairing's SECRET by name through HostServices::devices_load; a member has none): 0 sites
 - member_stream / cli: a verb deciding by itself how to reach a member (review each site: does it open through member_stream?): 0 sites
 - engine_copy / cli: a hand-written HMAC pad (the one is tunlion_lan::wire::hmac_sha256): 0 sites
+- capability_ceiling / cli: a second reader of the ceiling list: 0 sites
+- capability_ceiling / crates: a second reader of the ceiling list: 0 sites

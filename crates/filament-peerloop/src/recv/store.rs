@@ -64,7 +64,7 @@ pub use invitations::{
 pub use revocations::{KEY_REVOCATIONS_FILE, KEY_REVOCATIONS_LOCK_FILE, RevocationStore};
 pub use transfers::{MAX_TRANSFERS_RECORDS, TRANSFERS_FILE, TransferStore};
 pub use records::{
-    effective_principal_deadline, ephemeral_record_ended, free_device_name,
+    ceiling_covers, delegated_ceiling, effective_principal_deadline, ephemeral_record_ended, free_device_name,
     insert_new_peer_record, place_joined_owner, principal_from_records, record_is_ephemeral,
     record_is_revoked, refuse_unowned_rewrite, reinvite_from_record, sanitize_device_name,
     sibling_record_ended, sweep_lapsed, sweep_stale_provisional,

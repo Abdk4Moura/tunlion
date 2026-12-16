@@ -1833,7 +1833,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // acceptor's l2-close is only sent when the acceptor is ON). Say so
             // before opening anything, matching the #206 mount pre-check.
             if let Some(caps) = principal_ceiling_for(&peer) {
-                if !caps.iter().any(|c| c == "shell") {
+                if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
                     bail!("{}", crate::identity_state::ceiling_refusal_here("shell", &peer, "shell", &caps));
                 }
             }
@@ -1912,7 +1912,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // so a device whose invitation ceiling excludes shell can never
             // serve one. Say so before opening anything, like #219 did.
             if let Some(caps) = principal_ceiling_for(&peer) {
-                if !caps.iter().any(|c| c == "shell") {
+                if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "shell") {
                     bail!("{}", crate::identity_state::ceiling_refusal_here("exec", &peer, "shell", &caps));
                 }
             }

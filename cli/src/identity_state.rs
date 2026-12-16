@@ -258,20 +258,7 @@ pub(crate) fn principal_ceiling_for(name: &str) -> Option<Vec<String>> {
     let record = arr
         .iter()
         .find(|d| d["name"].as_str() == Some(name))?;
-    if record["principalKind"].as_str() != Some("delegated") {
-        return None;
-    }
-    Some(
-        record["principalCeiling"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
-    )
+    filament_peerloop::recv::store::delegated_ceiling(record)
 }
 
 
@@ -299,13 +286,7 @@ impl DelegatedAccess {
 /// enrolled without an end). A delegated record with no readable certificate
 /// has already ended: fail closed.
 pub(crate) fn delegated_access_from_record(record: &Value) -> Option<DelegatedAccess> {
-    if record["principalKind"].as_str() != Some("delegated") {
-        return None;
-    }
-    let ceiling: Vec<String> = record["principalCeiling"]
-        .as_array()
-        .map(|items| items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
+    let ceiling: Vec<String> = filament_peerloop::recv::store::delegated_ceiling(record)?;
     let cert_expires = identity::DeviceCert::from_json(&record["deviceCert"])
         .map(|c| c.expires)
         .unwrap_or(0);

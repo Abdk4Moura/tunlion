@@ -95,22 +95,12 @@ impl Beacon {
     }
 }
 
+/// HMAC-SHA256, the one in the tree: `ring`'s (the hand-written copies in the
+/// CLI, the transport and the peer loop are gone; a guard fails on a new one).
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        k[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    inner.update(k.map(|b| b ^ 0x36));
-    inner.update(msg);
-    let inner = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(k.map(|b| b ^ 0x5c));
-    outer.update(inner);
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
     let mut out = [0u8; 32];
-    out.copy_from_slice(&outer.finalize());
+    out.copy_from_slice(ring::hmac::sign(&k, msg).as_ref());
     out
 }
 

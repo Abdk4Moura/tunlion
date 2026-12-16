@@ -576,6 +576,31 @@
           "why": "a hand-written HMAC pad (the one is tunlion_lan::wire::hmac_sha256)"
         }
       ]
+    },
+    "capability_ceiling": {
+      "says": "What a delegated device may do at most: ONE reader of the record's principalCeiling and ONE containment test, for the daemon, the CLI pre-checks, the core and the app.",
+      "model_gap": "the model's grants are not the invitation ceiling",
+      "code": [
+        "crates/filament-peerloop/src/recv/store/records.rs::delegated_ceiling",
+        "crates/filament-peerloop/src/recv/store/records.rs::ceiling_covers"
+      ],
+      "guard": "cli/tests/cli_integration/one_ceiling_reader.rs::only_the_records_module_reads_the_ceiling_array",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "\\[\"principalCeiling\"\\]\\s*\\.as_array\\(\\)",
+          "allow": [],
+          "why": "a second reader of the ceiling list"
+        },
+        {
+          "surface": "crates",
+          "pattern": "\\[\"principalCeiling\"\\]\\s*\\.as_array\\(\\)",
+          "allow": [
+            "crates/filament-peerloop/src/recv/store/records.rs"
+          ],
+          "why": "a second reader of the ceiling list"
+        }
+      ]
     }
   },
   "observations": {

@@ -455,8 +455,9 @@ fn project_with(
     let expired = expires_at.is_some_and(|at| at <= now);
     let delegated = record["principalKind"].as_str() == Some("delegated");
     let ceiling = delegated_ceiling(record);
-    let ceiling_covers =
-        |capability: &str| ceiling.iter().any(|entry| entry.eq_ignore_ascii_case(capability));
+    let ceiling_covers = |capability: &str| {
+        filament_peerloop::recv::store::ceiling_covers(Some(ceiling.as_slice()), capability)
+    };
     let denied = |capability: &str| {
         record["deniedCaps"].as_array().is_some_and(|entries| {
             entries
@@ -718,18 +719,7 @@ fn enrollment_state(record: &Value, relationship: DeviceRelationship) -> Enrollm
 /// other record shape. A delegated record with no readable ceiling is empty,
 /// which fails closed for every capability.
 pub(crate) fn delegated_ceiling(record: &Value) -> Vec<String> {
-    if record["principalKind"].as_str() != Some("delegated") {
-        return Vec::new();
-    }
-    record["principalCeiling"]
-        .as_array()
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| entry.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    filament_peerloop::recv::store::delegated_ceiling(record).unwrap_or_default()
 }
 
 /// The record's stored caps at `now`: the `caps` list (a v1 record with no

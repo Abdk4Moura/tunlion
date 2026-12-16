@@ -636,10 +636,7 @@ impl Core {
                 let device_pub = record_pub(r)?.to_string();
                 Some(JoinedDevice {
                     name: r["name"].as_str()?.to_string(),
-                    capabilities: r["principalCeiling"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
-                        .unwrap_or_default(),
+                    capabilities: filament_peerloop::recv::store::delegated_ceiling(r).unwrap_or_default(),
                     access_ends: r["principalExpires"].as_u64().filter(|e| *e > 0),
                     owner_proof: owner_proof(&self.dir, t.kind, &device_pub),
                     device_pub,

@@ -55,3 +55,5 @@ mod warm_one_shot_tests;
 mod warm_pty_tests;
 #[path = "cli_integration/one_engine_copy.rs"]
 mod one_engine_copy;
+#[path = "cli_integration/one_ceiling_reader.rs"]
+mod one_ceiling_reader;

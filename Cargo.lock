@@ -4522,6 +4522,7 @@ name = "tunlion-lan"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "ring",
  "serde_json",
  "sha2 0.11.0",
 ]
