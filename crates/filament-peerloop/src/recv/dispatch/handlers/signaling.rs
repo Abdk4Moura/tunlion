@@ -1357,7 +1357,7 @@ impl RecvLoop<'_> {
                     }
                     if let Some(dk) = conn.link(&from).and_then(|l| l.identity_device_pub) {
                         if super::control_links::check_peer_cut(access_cache, &dk) {
-                            super::control_links::drop_cut_link_on_bind(conn, &from, log.as_ref());
+                            super::control_links::drop_cut_link_on_bind(conn, &from, access_cache, log.as_ref());
                             return Ok(Step::NextPass);
                         }
                     }

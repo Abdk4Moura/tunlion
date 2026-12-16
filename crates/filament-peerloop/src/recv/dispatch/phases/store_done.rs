@@ -377,6 +377,7 @@ impl RecvLoop<'_> {
                             crate::recv::dispatch::drop_cut_hold(&st.pending_proven, &st.ready_withheld, &pid);
                             let _ = retire_cut_devices(
                                 &[cert.device_pub],
+                                access_cache,
                                 conn,
                                 mesh_backoff,
                                 ports,
@@ -864,14 +865,15 @@ impl RecvLoop<'_> {
                             // out, on a task, never in this loop (a write returning Ok
                             // is not delivery: the close would discard it).
                             for (pid, label) in &doomed {
-                                let code = if cut_as_revoked.contains(pid) {
-                                    crate::refusal::Code::CertRevoked
+                                let f = if cut_as_revoked.contains(pid) {
+                                    let key = conn.link(pid).and_then(|l| l.identity_device_pub);
+                                    crate::access_store::cert_revoked_frame(access_cache, key.as_ref())
                                 } else {
-                                    crate::refusal::Code::Unrecognized
+                                    let refusal = crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None);
+                                    let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+                                    refusal.annotate(&mut f);
+                                    f
                                 };
-                                let refusal = crate::refusal::Refusal::new(code, None);
-                                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                                refusal.annotate(&mut f);
                                 conn.drop_link_after_refusal(pid, f);
                                 l2_muxes.remove(pid);
                                 fleet_pending.remove(pid);
@@ -1022,6 +1024,7 @@ impl RecvLoop<'_> {
                     if !newly_cut_devices.is_empty() {
                         retire_cut_devices(
                             &newly_cut_devices,
+                            access_cache,
                             conn,
                             mesh_backoff,
                             ports,
@@ -1132,6 +1135,7 @@ impl RecvLoop<'_> {
                     } else {
                         retire_cut_devices(
                             &newly_cut_devices,
+                            access_cache,
                             conn,
                             mesh_backoff,
                             ports,
@@ -1229,6 +1233,7 @@ impl RecvLoop<'_> {
                     if !newly_cut_devices.is_empty() {
                         retire_cut_devices(
                             &newly_cut_devices,
+                            access_cache,
                             conn,
                             mesh_backoff,
                             ports,
@@ -1266,6 +1271,7 @@ impl RecvLoop<'_> {
                     if !newly_cut_devices.is_empty() {
                         retire_cut_devices(
                             &newly_cut_devices,
+                            access_cache,
                             conn,
                             mesh_backoff,
                             ports,
@@ -1579,6 +1585,7 @@ pub(in crate::recv::dispatch) fn cut_links<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn retire_cut_devices(
     cut_keys: &[[u8; 32]],
+    access: &crate::access_store::SharedAccessStore,
     conn: &mut Conn,
     mesh_backoff: &mut HashMap<String, (Instant, u32)>,
     #[cfg_attr(not(feature = "pty-server"), allow(unused_variables))] ports: &RecvPorts,
@@ -1597,10 +1604,8 @@ async fn retire_cut_devices(
     let mut doomed: Vec<(String, String, Value)> = Vec::new();
     for pid in cut_links(conn.links.iter(), cut_keys) {
         let Some(l) = conn.links.get(&pid) else { continue };
-        let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-        let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-        refusal.annotate(&mut f);
-        doomed.push((pid.clone(), l.shown().to_string(), f));
+        let key = crate::access_gate::link_named_keys(l).find(|k| cut_keys.contains(k));
+        doomed.push((pid.clone(), l.shown().to_string(), crate::access_store::cert_revoked_frame(access, key.as_ref())));
     }
     #[cfg(feature = "pty-server")]
     end_device_sessions(ports, cut_keys.iter(), log, "frozen or removed in access store").await;

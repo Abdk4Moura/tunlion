@@ -419,12 +419,7 @@ impl RecvLoop<'_> {
                     // admission, so nothing records or announces the device.
                     Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub) => {
                         fleet_unlisted_hellos.remove(&pid);
-                        let refusal = crate::refusal::Refusal::new(
-                            crate::refusal::Code::CertRevoked,
-                            None,
-                        );
-                        let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                        refusal.annotate(&mut f);
+                        let f = crate::access_store::cert_revoked_frame(access_cache, Some(&ok.device_pub));
                         conn.drop_link_after_refusal(&pid, f);
                         fleet_pending.remove(&pid);
                         fleet_verified.remove(&pid);
@@ -866,7 +861,7 @@ impl RecvLoop<'_> {
                             .map(|c| c.device_pub)
                             .is_some_and(|k| access_cache.is_peer_cut(&k));
                         if cut_claimant {
-                            super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                            super::control_links::drop_cut_link_on_bind(conn, &pid, access_cache, log.as_ref());
                         } else {
                             // Drop first: its close releases a sync task parked in a write.
                             conn.retire_link(&pid, crate::conn::DropReason::Refused);

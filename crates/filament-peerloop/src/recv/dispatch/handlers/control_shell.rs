@@ -432,6 +432,13 @@ impl RecvLoop<'_> {
         v: Value,
         event_source: Option<net::SourceId>,
     ) -> Result<Step> {
+        // The refusal carries the signed objects that cut this device, when the
+        // peer holds them: record them as gossip from that peer (the same
+        // verified insert), so this device knows its own standing and not only
+        // that a link closed.
+        if let Some(notice) = v.get("notice").filter(|n| n.is_object()) {
+            self.on_object_gossip(pid.clone(), notice.clone());
+        }
         let RecvLoop {
             ref log,
             ref mut conn,

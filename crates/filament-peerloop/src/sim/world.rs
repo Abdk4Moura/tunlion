@@ -91,6 +91,8 @@ pub struct SimOutcome {
     pub list_warm_results: Vec<CapStatusResult>,
     /// `(node, at_ms, holds the owner's rename)` for each `store_probes` entry.
     pub store_probe_results: Vec<(String, u64, bool)>,
+    /// `(node, at_ms, node holds a removal naming itself)` for each `removal_probes` entry.
+    pub removal_probe_results: Vec<(String, u64, bool)>,
     pub telemetry: sim_rt::SimTelemetry,
     pub assertions: AssertionReport,
     pub state_edges: BTreeSet<StateEdge>,
@@ -146,6 +148,12 @@ pub struct SimConfig {
     /// With `fleet`: `(node, at_ms)`: does `node`'s access store hold the
     /// owner's rename yet? Answered in `SimOutcome::store_probe_results`.
     pub store_probes: Vec<(String, u64)>,
+    /// With `fleet`: `(signer, victim, at_ms)`: the owner signs a removal of
+    /// `victim` into `signer`'s access store and `signer`'s daemon is told.
+    pub owner_removes: Vec<(String, String, u64)>,
+    /// With `fleet`: `(node, at_ms)`: does `node`'s access store hold a
+    /// removal naming `node`? Answered in `SimOutcome::removal_probe_results`.
+    pub removal_probes: Vec<(String, u64)>,
     /// Keep peer transports half-open (`is_alive() == true`) on peer restart.
     pub half_open_on_restart: bool,
 }
@@ -1131,6 +1139,29 @@ impl NodeState {
         true
     }
 
+    /// The owner signs the removal of `victim` into `node`'s store, as a CLI
+    /// on that device would. False when the store cannot be written.
+    fn sign_owner_removal(&self, node: &str, victim: &str) -> bool {
+        let Some(fleet) = self.fleet.as_ref() else { return false };
+        let Some(dir) = self.access_dir(node) else { return false };
+        let Some(m) = fleet.member(victim) else { return false };
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::from_entropy(&[7u8; 16]);
+        let sk = phrase.signing_key();
+        let Ok(mut ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
+        let o = tunlion_objects::Object::Remove { device: m.device_pub() };
+        ps.insert_signed(&tunlion_objects::Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec())).is_ok()
+    }
+
+    /// Does `node`'s store hold a removal naming `node` itself?
+    fn holds_removal_of_itself(&self, node: &str) -> bool {
+        let Some(fleet) = self.fleet.as_ref() else { return false };
+        let Some(me) = fleet.member(node).map(|m| m.device_pub()) else { return false };
+        let Some(dir) = self.access_dir(node) else { return false };
+        let Ok(ps) = crate::access_store::PersistentAccessStore::open(&dir) else { return false };
+        let held = ps.store().of_kind(tunlion_objects::Kind::Remove).any(|(_, s)| matches!(&s.object, tunlion_objects::Object::Remove { device } if *device == me));
+        held
+    }
+
     /// Does `node`'s store hold a rename the owner signed?
     fn holds_owner_rename(&self, node: &str) -> bool {
         let Some(dir) = self.access_dir(node) else { return false };
@@ -1316,6 +1347,7 @@ struct WorldTracker {
     exec_results: Vec<CapStatusResult>,
     list_warm_results: Vec<CapStatusResult>,
     store_probe_results: Vec<(String, u64, bool)>,
+    removal_probe_results: Vec<(String, u64, bool)>,
     next_pid: u32,
 }
 
@@ -1716,6 +1748,8 @@ impl SimWorld {
                 QueryListWarm(String),
                 OwnerSigns(String),
                 StoreProbe(String),
+                OwnerRemoves(String, String),
+                RemovalProbe(String),
                 InjectInlineStall(u64),
                 OneShotDial(String),
                 Send(SimSend),
@@ -1743,6 +1777,12 @@ impl SimWorld {
             }
             for (name, at_ms) in &config.store_probes {
                 timeline.push((*at_ms, Action::StoreProbe(name.clone())));
+            }
+            for (signer, victim, at_ms) in &config.owner_removes {
+                timeline.push((*at_ms, Action::OwnerRemoves(signer.clone(), victim.clone())));
+            }
+            for (name, at_ms) in &config.removal_probes {
+                timeline.push((*at_ms, Action::RemovalProbe(name.clone())));
             }
             if let Some((at_ms, stall_ms)) = config.inline_stall_injection {
                 timeline.push((at_ms, Action::InjectInlineStall(stall_ms)));
@@ -1828,6 +1868,22 @@ impl SimWorld {
                             }
                         }
                         cursor_ms = clock::now_ms();
+                    }
+                    Action::OwnerRemoves(signer, victim) => {
+                        let slot = {
+                            let r = running.lock().unwrap_or_else(|e| e.into_inner());
+                            r.iter().find(|n| n.spec.name == signer).map(|n| n.ctl_slot.clone())
+                        };
+                        if node_state.sign_owner_removal(&signer, &victim) {
+                            if let Some(slot) = slot {
+                                let _ = send_ctl_req(&signer, &slot, ReqKind::AccessSync).await;
+                            }
+                        }
+                        cursor_ms = clock::now_ms();
+                    }
+                    Action::RemovalProbe(name) => {
+                        let held = node_state.holds_removal_of_itself(&name);
+                        tracker.lock().unwrap_or_else(|e| e.into_inner()).removal_probe_results.push((name, at_ms, held));
                     }
                     Action::StoreProbe(name) => {
                         let held = node_state.holds_owner_rename(&name);
@@ -1972,6 +2028,7 @@ impl SimWorld {
                 exec_results: final_tracker.exec_results,
                 list_warm_results: final_tracker.list_warm_results,
                 store_probe_results: final_tracker.store_probe_results,
+                removal_probe_results: final_tracker.removal_probe_results,
                 telemetry,
                 assertions,
                 state_edges,

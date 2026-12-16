@@ -316,6 +316,26 @@
           "why": "a gossip hello is queued only by link_sync (the definition lives in control_links.rs)"
         }
       ]
+    },
+    "cut_notice": {
+      "says": "A device the owner cut is told, as signed state, before it is refused: every member that refuses a cut device sends it the signed objects that cut it (Remove/Freeze), at the cut and at every later refusal, so it learns its own standing and stops serving the mesh's names.",
+      "model_gap": "The model has no per-device knowledge of its own removal; its removed device answers nothing (dns false). The sim test checks the device holds its removal online at the cut and after being offline.",
+      "code": [
+        "crates/filament-peerloop/src/access_store.rs::cert_revoked_frame",
+        "crates/filament-peerloop/src/access_store.rs::cut_objects_for"
+      ],
+      "guard": "crates/filament-peerloop/tests/dst_sim.rs::test_a_removed_device_learns_its_removal_online_and_after_being_offline",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "\"type\": \"link-revoked\"",
+          "allow": [
+            "crates/filament-peerloop/src/access_store.rs",
+            "crates/filament-peerloop/src/recv/dispatch/phases/store_done.rs"
+          ],
+          "why": "a second place that builds the refusal of a cut device without the notice (store_done keeps the unrecognized-device refusal, which is not a cut)"
+        }
+      ]
     }
   },
   "observations": {

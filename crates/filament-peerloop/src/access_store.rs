@@ -64,9 +64,10 @@ pub const GOSSIP_WANT_TYPE: &str = "obj-gossip-want";
 pub const GOSSIP_OBJS_TYPE: &str = "obj-gossip-objs";
 
 /// One debug line for a gossip message sent (`dir` "send") or received
-/// ("recv") on link `pid`, with the wall-clock millisecond: what a slow
-/// propagation needs to explain itself (who said what to whom, and when).
-/// `None` for any other control message. Pure but for the clock.
+/// ("recv") on link `pid`, with the millisecond of the transport clock (since the
+/// process started in the product, simulated time in a simulation, so a run replays; the log line carries the date):
+/// what a slow propagation needs to explain itself (who said what to whom,
+/// and when). `None` for any other control message. Pure but for the clock.
 pub fn gossip_trace_line(dir: &str, pid: &str, v: &Value) -> Option<String> {
     let kind = v["type"].as_str()?.strip_prefix("obj-gossip-")?;
     let n = match kind {
@@ -74,7 +75,7 @@ pub fn gossip_trace_line(dir: &str, pid: &str, v: &Value) -> Option<String> {
         "want" | "hashes" => v["hashes"].as_array().map(|a| a.len()).unwrap_or(0),
         _ => 0,
     };
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let ms = filament_transport::clock::now_ms();
     Some(format!("gossip trace {dir} {kind} n={n} link={pid} ms={ms}"))
 }
 
@@ -3257,6 +3258,51 @@ pub fn check_peer_admitted(
     }
 }
 
+/// The signed objects that cut `device`, encoded for a gossip `objs` message:
+/// each `Remove` or `Freeze` naming it (alone or inside a batch), and the
+/// `Unfreeze` of any of those freezes. What a member tells a cut device before
+/// it refuses it, so the device learns its own standing from signed state
+/// rather than from a closed link. Pure over the store.
+pub fn cut_objects_for(store: &Store, device: &DeviceKey) -> Vec<Vec<u8>> {
+    let names = |o: &Object| match o {
+        Object::Remove { device: d } | Object::Freeze { device: d } => d == device,
+        _ => false,
+    };
+    let mut hashes: Vec<Hash> = Vec::new();
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for (h, s) in store.iter() {
+        let hit = names(&s.object)
+            || matches!(&s.object, Object::Batch { items } if items.iter().any(|i| names(&i.object)));
+        if hit {
+            hashes.push(*h);
+            out.push(s.encode());
+        }
+    }
+    for (_, s) in store.iter() {
+        if matches!(&s.object, Object::Unfreeze { freeze } if hashes.contains(freeze)) {
+            out.push(s.encode());
+        }
+    }
+    out.truncate(MAX_GOSSIP_OBJECTS_PER_MSG);
+    out
+}
+
+/// The `link-revoked` refusal a member sends a device it cut: the reason, and
+/// (when `device` is known and the store holds objects that cut it) the signed
+/// cut objects as a gossip message under `notice`, so the device records them
+/// before the link closes. ONE function for every site that refuses a cut
+/// device, whether it was cut just now or reconnects later. Reads the
+/// published decision snapshot: no lock, no disk.
+pub fn cert_revoked_frame(access: &SharedAccessStore, device: Option<&DeviceKey>) -> Value {
+    let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+    let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+    refusal.annotate(&mut f);
+    if let Some(notice) = device.and_then(|d| access.cut_notice(d)) {
+        f["notice"] = notice;
+    }
+    f
+}
+
 /// Non-blocking snapshot of cut device keys published for event-loop reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CutSnapshot {
@@ -3391,6 +3437,18 @@ impl SharedAccessStore {
             return None;
         }
         Some(first.clone())
+    }
+
+    /// The signed cut objects for `device` as a gossip `objs` message, from the
+    /// latest published decision snapshot. None: no snapshot yet, or the store
+    /// holds nothing that cuts it.
+    pub fn cut_notice(&self, device: &DeviceKey) -> Option<Value> {
+        let snap = match self.decision.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }?;
+        let objects = cut_objects_for(&snap.store, device);
+        (!objects.is_empty()).then(|| GossipMsg::Objects { root: *snap.store.root(), objects }.to_json())
     }
 
     pub fn cut_snapshot(&self) -> CutSnapshot {
@@ -7351,6 +7409,37 @@ mod tests {
         assert_eq!(at(&ps, &a), Standing::Frozen);
         ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: b })).unwrap();
         assert_eq!(at(&ps, &b), Standing::Removed);
+    }
+
+    /// What a member tells a cut device: the signed Remove or Freeze naming it
+    /// (alone or in a batch) and nothing about any other device.
+    #[test]
+    fn the_cut_notice_holds_the_objects_that_cut_that_device_only() {
+        let dir = TempDir::new("cut-notice");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: b, until: None, name: None }),
+            sign_phrase(&phrase, Object::Freeze { device: a }),
+            sign_phrase(&phrase, Object::Remove { device: b }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let decode = |v: Vec<Vec<u8>>| v.iter().map(|b| Signed::decode(b).unwrap().object).collect::<Vec<_>>();
+        assert_eq!(decode(cut_objects_for(ps.store(), &a)), vec![Object::Freeze { device: a }]);
+        assert_eq!(decode(cut_objects_for(ps.store(), &b)), vec![Object::Remove { device: b }]);
+        assert!(cut_objects_for(ps.store(), &me).is_empty(), "a device in good standing is told nothing");
     }
 
     /// A removed or frozen device keeps the name the owner gave it: the name
