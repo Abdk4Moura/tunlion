@@ -198,6 +198,22 @@ pub fn removal_objects(device: DeviceKey, items: &[PlanItem], keeps: &[bool]) ->
     objects
 }
 
+/// The device the owner already gave exactly this name, when a joining device
+/// proposes it: the one the owner is asked whether the newcomer replaces. The
+/// match is the signed name, byte for byte; a name is not an identity, so the
+/// code never infers "same device" from a similar name or a stripped suffix,
+/// and the owner decides. The joining key itself is no rival. Pure.
+pub fn same_name_member(proposed: &str, joining: &DeviceKey, given: &[(DeviceKey, String)]) -> Option<(DeviceKey, String)> {
+    given.iter().find(|(k, n)| n == proposed && k != joining).cloned()
+}
+
+/// What the owner signs when the answer is "this replaces the old one": the
+/// old key's removal, then the newcomer's enrolment under the name, one batch,
+/// one confirmation. Pure.
+pub fn replace_objects(old: DeviceKey, new: DeviceKey, name: &str) -> Vec<Object> {
+    vec![Object::Remove { device: old }, Object::Enrol { device: new, until: None, name: Some(name.to_string()) }]
+}
+
 /// The one verb a `never` names: `files`, `folders` or `shell`. Pure.
 pub fn use_verb(s: &str) -> Option<tunlion_objects::Verb> {
     use tunlion_objects::Verb;
@@ -380,6 +396,38 @@ pub fn revoke_refusal(r: &GrantRow) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    fn key(b: u8) -> DeviceKey {
+        [b; 32]
+    }
+
+    /// A joining device that proposes a name the owner already gave is the
+    /// case the owner is asked about: the match is EXACT (a name is not an
+    /// identity, so `pixel-6a-915b` never matches `pixel-6a`), and the key
+    /// the owner already enrolled is not a rival of itself.
+    #[test]
+    fn a_proposed_name_equal_to_a_given_name_names_the_device_it_would_replace() {
+        let given = vec![(key(1), "pixel-6a".to_string()), (key(2), "laptop".to_string())];
+        assert_eq!(same_name_member("pixel-6a", &key(9), &given), Some((key(1), "pixel-6a".to_string())));
+        assert_eq!(same_name_member("pixel-6a-915b", &key(9), &given), None);
+        assert_eq!(same_name_member("Pixel-6a", &key(9), &given), None);
+        assert_eq!(same_name_member("pixel-6a", &key(1), &given), None, "the same key is no rival");
+    }
+
+    /// Approving a replacement signs one Remove for the old key and the Enrol
+    /// for the new one, in that order, as one batch the owner confirms once.
+    #[test]
+    fn a_replacement_is_one_batch_of_a_remove_then_an_enrol() {
+        let objs = replace_objects(key(1), key(9), "pixel-6a");
+        assert_eq!(
+            objs,
+            vec![
+                Object::Remove { device: key(1) },
+                Object::Enrol { device: key(9), until: None, name: Some("pixel-6a".to_string()) }
+            ]
+        );
+        assert!(objs.iter().all(|o| tunlion_owner_proof::batch::batchable(o.kind()).is_ok()));
+    }
+
     use super::*;
     use tunlion_objects::{Credential, CredKind, Grant, GrantVerb, Grantee, PublicKey, Target, Verb};
 

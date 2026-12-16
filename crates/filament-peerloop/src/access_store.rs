@@ -7835,6 +7835,40 @@ mod tests {
         assert_eq!(names.get(&b).map(String::as_str), Some("b"), "removed keeps its name");
     }
 
+    /// Re-joining under the same name: the owner's replacement (the old key's
+    /// removal, then the newcomer's enrolment, from `owner_plan::replace_objects`)
+    /// leaves exactly one member answering to the name, and the old key out.
+    #[test]
+    fn a_replacement_leaves_one_member_under_the_name_and_the_old_key_out() {
+        let dir = TempDir::new("replace-same-name");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, old) = gen_ed25519();
+        let (_, new) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: old, until: None, name: Some("pixel-6a".into()) }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let given: Vec<_> = owner_given_names(ps.store(), Some(&me), ps.local_state(), 100).into_iter().collect();
+        assert_eq!(crate::owner_plan::same_name_member("pixel-6a", &new, &given).map(|(k, _)| k), Some(old));
+        for o in crate::owner_plan::replace_objects(old, new, "pixel-6a") {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        assert!(matches!(standing_of(ps.store(), Some(&me), ps.local_state(), &old, 100), Standing::Removed));
+        assert!(matches!(standing_of(ps.store(), Some(&me), ps.local_state(), &new, 100), Standing::InMesh));
+        let names = owner_given_names(ps.store(), Some(&me), ps.local_state(), 100);
+        assert_eq!(names.get(&new).map(String::as_str), Some("pixel-6a"));
+    }
+
     /// ONE notion of "one of ours": a device the engine counts (an owner's
     /// device or a key member) is a member for the overlay as for a shell,
     /// whatever its fleet certificate did; a stranger is not. The device here
