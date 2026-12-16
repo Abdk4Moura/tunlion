@@ -1540,6 +1540,24 @@
       ],
       "activation": "manual",
       "invoked_by": []
+    },
+    {
+      "path": "cli/tests/lib/ceremony.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/lib/access.sh"
+      ]
+    },
+    {
+      "path": "cli/tests/login-accounts-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/login-accounts-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
     }
   ],
   "verdict_debt": [
