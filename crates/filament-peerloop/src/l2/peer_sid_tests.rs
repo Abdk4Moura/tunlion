@@ -212,7 +212,7 @@ async fn forward_open_in_our_half_is_parked_as_before() {
     let t = Recording::new();
     let (mut c, _far, _dir) = conn(t.clone()).await;
     let mut muxes = MuxMap::new();
-    let allow = |_: &str, _: &str, _: u16| true;
+    let allow = |_: Option<&[u8; 32]>, _: &str, _: u16| true;
     let cfg = ForwardConfig { l2_enabled: true, target_allowed: &allow };
     let open = |sid: u32| json!({ "type": "l2-open", "sid": sid, "host": "127.0.0.1", "rport": 9 });
     // No grant: denied by the gate, and eligible for a re-drive either way.

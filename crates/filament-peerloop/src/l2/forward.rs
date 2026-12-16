@@ -37,7 +37,7 @@ pub struct ForwardConfig<'a> {
     /// Will this node accept inbound stream opens at all (`l2_enabled`)?
     pub l2_enabled: bool,
     /// The caller's per-device `l2-allow.json` answer for this target.
-    pub target_allowed: &'a (dyn Fn(&str, &str, u16) -> bool + Send + Sync),
+    pub target_allowed: &'a (dyn Fn(Option<&[u8; 32]>, &str, u16) -> bool + Send + Sync),
 }
 
 /// One admission decision.
@@ -223,7 +223,7 @@ pub async fn admit_forward_open(
     }
 
     // Opt-in gateway: a non-loopback target is allowed only when the operator's
-    // l2-allow.json lists it for this device (or "*"). Loopback ignores this
+    // l2-allow.json lists it for this device's key (or "*"). Loopback ignores this
     // (the mux's check), but the caller's answer is computed for every admitted
     // open just as before.
     let allow_nonloopback = {
@@ -235,11 +235,8 @@ pub async fn admit_forward_open(
             .or_else(|| v["port"].as_u64())
             .and_then(|p| u16::try_from(p).ok())
             .unwrap_or(0);
-        let name = conn
-            .link(pid)
-            .and_then(|l| l.verified_name.clone())
-            .unwrap_or_default();
-        (cfg.target_allowed)(&name, target_host, port)
+        // Decided by the proven key, never by a name.
+        (cfg.target_allowed)(conn.authenticated_device_key(pid).as_ref(), target_host, port)
     };
     let mux = muxes
         .entry(pid.to_owned())

@@ -362,7 +362,7 @@ pub trait RecvServers: Send + Sync {
         parked: &mut Vec<crate::recv::dispatch::ParkedOpen>,
     );
     /// May a peer forward to this local target? (address/SSRF policy)
-    fn forward_target_allowed(&self, name: &str, host: &str, port: u16) -> bool;
+    fn forward_target_allowed(&self, key: Option<&[u8; 32]>, host: &str, port: u16) -> bool;
     /// Route `exec-alive`/`exec-signal` to the exec session on this link.
     async fn exec_control(
         &mut self,
@@ -813,7 +813,7 @@ pub mod test_support {
             _: &mut Vec<ParkedOpen>,
         ) {
         }
-        fn forward_target_allowed(&self, _: &str, _: &str, _: u16) -> bool {
+        fn forward_target_allowed(&self, _: Option<&[u8; 32]>, _: &str, _: u16) -> bool {
             false
         }
         async fn exec_control(

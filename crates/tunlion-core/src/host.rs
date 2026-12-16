@@ -808,7 +808,7 @@ impl RecvServers for CoreServers {
     ) {
         refuse_control(conn, pid, v, "ssh-sign-request").await;
     }
-    fn forward_target_allowed(&self, _name: &str, _host: &str, _port: u16) -> bool {
+    fn forward_target_allowed(&self, _key: Option<&[u8; 32]>, _host: &str, _port: u16) -> bool {
         false
     }
     async fn exec_control(

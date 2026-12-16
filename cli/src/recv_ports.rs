@@ -583,8 +583,8 @@ impl RecvServers for CliRecv {
         }
     }
 
-    fn forward_target_allowed(&self, name: &str, host: &str, port: u16) -> bool {
-        crate::l2_policy::l2_target_allowed(name, host, port)
+    fn forward_target_allowed(&self, key: Option<&[u8; 32]>, host: &str, port: u16) -> bool {
+        crate::l2_policy::l2_target_allowed(key, host, port)
     }
 
     async fn exec_control(
