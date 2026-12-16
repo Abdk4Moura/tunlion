@@ -75,24 +75,7 @@ pub(super) fn dtls_channel_binding(fp_a: &str, fp_b: &str, nonce: &[u8]) -> Vec<
 }
 
 pub(super) fn hmac_sha256(key: &[u8], msg: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        let mut h = Sha256::new();
-        h.update(key);
-        k[..32].copy_from_slice(&h.finalize());
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
-    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
-    inner.update(msg);
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(inner.finalize());
-    hex::encode(outer.finalize())
+    hex::encode(tunlion_lan::wire::hmac_sha256(key, msg))
 }
 
 /// Compare two MAC strings in constant time. Equal length is public (a MAC is

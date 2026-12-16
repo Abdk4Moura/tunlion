@@ -104,27 +104,14 @@ pub(crate) use filament_peerloop::l2::MuxMap;
 // so every caller and test here keeps its path.
 #[allow(unused_imports)]
 pub(crate) use filament_peerloop::l2::{open_stream, open_stream_verified_reason, WarmOpen};
+#[cfg(test)]
+pub(crate) use filament_peerloop::l2::warm::open_stream_verified;
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub(crate) use filament_peerloop::l2::{
     open_pty_stream_verified, serve_opened_stream, serve_verified_stream, warm_verify_window,
     WarmPtyVerdict,
 };
-
-/// Test-only flattening of the verified open (zombie tests pin this shape).
-#[cfg(all(unix, test))]
-pub(crate) async fn open_stream_verified(
-    mux: &Arc<Mux>,
-    rport: u16,
-    verify: std::time::Duration,
-) -> Result<(u32, PipeItem, mpsc::Receiver<PipeItem>)> {
-    match open_stream_verified_reason(mux, rport, verify).await {
-        WarmOpen::Opened(sid, first, rx) => Ok((sid, first, rx)),
-        WarmOpen::Refused(reason) => Err(anyhow!("warm stream refused: {reason}")),
-        WarmOpen::Unavailable(why) => Err(anyhow!("warm stream unavailable: {why}")),
-        WarmOpen::Dead(e) => Err(e),
-    }
-}
 
 // ------------------------------------------------------------ INITIATOR side --
 

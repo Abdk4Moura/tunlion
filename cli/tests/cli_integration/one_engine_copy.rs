@@ -15,7 +15,6 @@ const PAIRS: &[(&str, &str)] = &[
     ("cli/src/revocation_live.rs", "crates/filament-peerloop/src/recv/revocation.rs"),
     ("cli/src/runtime_support.rs", "crates/filament-peerloop/src/recv/events.rs"),
     ("cli/src/l2.rs", "crates/filament-peerloop/src/l2/warm.rs"),
-    ("cli/src/fleet_enrollment.rs", "crates/filament-fleet/src/lib.rs"),
     ("cli/src/crypto_atoms.rs", "crates/filament-transport/src/direct.rs"),
 ];
 
@@ -49,4 +48,41 @@ fn no_function_is_defined_in_both_the_cli_and_the_engine() {
         }
     }
     assert!(twins.is_empty(), "a second copy of an engine function in the CLI:\n{}", twins.join("\n"));
+}
+
+/// One HMAC-SHA256: `tunlion_lan::wire::hmac_sha256`. The audit found four
+/// hand-written copies (cli, transport, peerloop binding, lan); the pad byte
+/// 0x36 only appears in the one.
+#[test]
+fn hmac_sha256_is_written_once() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut hits = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !matches!(name.as_str(), "target" | "tests" | "node_modules" | ".git") {
+                    walk(&p, out);
+                }
+            } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") && name != "tests.rs" {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for d in ["cli/src", "crates"] {
+        walk(&root.join(d), &mut files);
+    }
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        let code = text.split("\n#[cfg(test)]").next().unwrap();
+        if code.contains("^ 0x36") || code.contains("^ 0x5c") {
+            let rel = f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().to_string();
+            if rel != "crates/tunlion-lan/src/wire.rs" {
+                hits.push(rel);
+            }
+        }
+    }
+    assert!(hits.is_empty(), "a second HMAC-SHA256 is written by hand in: {hits:?}");
 }

@@ -559,6 +559,23 @@
       ],
       "guard": "crates/filament-peerloop/tests/owner_actions_guard.rs::the_owner_actions_rule_has_one_owner",
       "second_sources": []
+    },
+    "engine_copy": {
+      "says": "The daemon engine (peerloop) owns receive refusals, the mount store, the link-cut rule, next_ev, the warm open and HMAC-SHA256: the CLI re-exports them and keeps no second copy.",
+      "model_gap": "a code-structure rule, not mesh state",
+      "code": [
+        "crates/filament-peerloop/src/mount/store.rs::load_mounts",
+        "crates/tunlion-lan/src/wire.rs::hmac_sha256"
+      ],
+      "guard": "cli/tests/cli_integration/one_engine_copy.rs::no_function_is_defined_in_both_the_cli_and_the_engine",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "\\^ 0x36",
+          "allow": [],
+          "why": "a hand-written HMAC pad (the one is tunlion_lan::wire::hmac_sha256)"
+        }
+      ]
     }
   },
   "observations": {

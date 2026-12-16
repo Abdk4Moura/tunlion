@@ -124,7 +124,8 @@ async fn verify_first_frame(
 /// first inbound frame lands. `Err` on a zombie link (see `verify_first_frame`).
 /// Production goes through `open_stream_verified_reason` (the daemon must tell a
 /// refusal from a zombie); this flattening of it is what the zombie tests pin.
-#[cfg(all(unix, test))]
+#[cfg(unix)]
+#[doc(hidden)]
 pub async fn open_stream_verified(
     mux: &Arc<Mux>,
     rport: u16,
