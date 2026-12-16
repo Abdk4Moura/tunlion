@@ -465,7 +465,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             var ownerAction by remember { mutableStateOf<CoreOwnerActionRequest?>(null) }
                             var asking by remember { mutableStateOf<CoreOwnerActionKind?>(null) }
                             var grants by remember { mutableStateOf<List<CoreOwnerGrant>>(emptyList()) }
+                            var offered by remember { mutableStateOf<Set<CoreOwnerActionKind>>(emptySet()) }
                             LaunchedEffect(device?.id, ownerKey, ownerAction) {
+                                offered = device?.deviceKey?.takeIf { ownerKey == CoreOwnerKeyState.READY }?.let { core.ownerActionsFor(it) } ?: emptySet()
                                 grants = if (ownerKey == CoreOwnerKeyState.READY) core.ownerGrants() else emptyList()
                             }
                             if (device != null) asking?.let { kind ->
@@ -489,12 +491,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     onDismiss = { capabilityOutcome = null })
                             }
                             if (device != null) DeviceHeader(device,
-                                onRename = if (ownerKey == CoreOwnerKeyState.READY && device.deviceKey != null) ({ asking = CoreOwnerActionKind.RENAME }) else null)
+                                onRename = if (CoreOwnerActionKind.RENAME in offered) ({ asking = CoreOwnerActionKind.RENAME }) else null)
                             if (device == null) SecondaryText("This device is no longer in the current core snapshot. Return to Devices and refresh.")
                             else DeviceDetails(core, device, busy,
                                 onSend = { navigate(Screen.SEND) },
                                 ownerActions = if (ownerKey == CoreOwnerKeyState.READY) device.deviceKey else null,
                                 grants = grants,
+                                offered = offered,
                                 onOwnerAction = { kind ->
                                     device.deviceKey?.let {
                                         when (kind) {
@@ -713,6 +716,7 @@ private fun DeviceDetails(
     busy: Boolean,
     onSend: () -> Unit,
     ownerActions: String?,
+    offered: Set<CoreOwnerActionKind>,
     grants: List<CoreOwnerGrant>,
     onOwnerAction: (CoreOwnerActionKind) -> Unit,
     onRequestForget: () -> Unit,
@@ -826,9 +830,9 @@ private fun DeviceDetails(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
     if (ownerActions != null) {
         // Freeze, or Unfreeze when the core says it is cut: never both.
-        if (device.revoked) SecondaryButton("Unfreeze this device…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-unfreeze")) { onOwnerAction(CoreOwnerActionKind.UNFREEZE) }
-        else SecondaryButton("Freeze this device…", enabled = !busy, destructive = true, modifier = Modifier.fillMaxWidth().testTag("owner-freeze")) { onOwnerAction(CoreOwnerActionKind.FREEZE) }
-        SecondaryButton("Remove from my mesh…", enabled = !busy, destructive = true, quiet = true, modifier = Modifier.fillMaxWidth().testTag("owner-remove")) { onOwnerAction(CoreOwnerActionKind.REMOVE) }
+        if (CoreOwnerActionKind.UNFREEZE in offered) SecondaryButton("Unfreeze this device…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-unfreeze")) { onOwnerAction(CoreOwnerActionKind.UNFREEZE) }
+        if (CoreOwnerActionKind.FREEZE in offered) SecondaryButton("Freeze this device…", enabled = !busy, destructive = true, modifier = Modifier.fillMaxWidth().testTag("owner-freeze")) { onOwnerAction(CoreOwnerActionKind.FREEZE) }
+        if (CoreOwnerActionKind.REMOVE in offered) SecondaryButton("Remove from my mesh…", enabled = !busy, destructive = true, quiet = true, modifier = Modifier.fillMaxWidth().testTag("owner-remove")) { onOwnerAction(CoreOwnerActionKind.REMOVE) }
     } else {
         SecondaryButton("Cut this device off…", enabled = !busy, destructive = true) { onRequestCutOff() }
         SecondaryButton("Forget this device…", enabled = !busy, destructive = true) { onRequestForget() }

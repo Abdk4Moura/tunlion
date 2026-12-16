@@ -165,6 +165,49 @@ fn parse_key(hex_key: &str) -> Result<DeviceKey, CoreError> {
         .ok_or_else(|| CoreError::Usage("the device key must be 64 hex characters".into()))
 }
 
+/// Why `kind` does not apply to `device`, or none when it does. The one rule
+/// for which owner actions a device offers: `begin` refuses by it and a client
+/// shows exactly [`applicable`]. A rename is offered only where the list can
+/// show the name it signs (a device the owner enrolled, or already named).
+fn inapplicable(
+    ps: &filament_peerloop::access_store::PersistentAccessStore,
+    me: &DeviceKey,
+    device: &DeviceKey,
+    shown: &str,
+    kind: OwnerActionKind,
+    now: u64,
+) -> Option<String> {
+    let frozen = !filament_peerloop::access_store::freezes_of(ps.store(), device).is_empty();
+    match kind {
+        OwnerActionKind::Rename => {
+            let named = filament_peerloop::access_store::owner_given_names(ps.store(), Some(me), ps.local_state(), now);
+            let enrolled = filament_peerloop::access_store::owner_enrolled_devices(ps.store(), Some(me), ps.local_state(), now);
+            (!named.contains_key(device) && !enrolled.contains(device))
+                .then(|| format!("{shown} is not one of your devices, so it cannot be renamed from here"))
+        }
+        OwnerActionKind::Freeze => frozen.then(|| format!("{shown} is already frozen")),
+        OwnerActionKind::Unfreeze => (!frozen).then(|| format!("{shown} is not frozen")),
+        _ => None,
+    }
+}
+
+/// The owner actions that apply to the device with `device_key`, in the order a
+/// page lists them. Empty for this phone itself.
+pub(crate) fn applicable(dir: &Path, device_key: &str) -> Result<Vec<OwnerActionKind>, CoreError> {
+    let me = owner_key::self_device_key(dir).ok_or_else(|| CoreError::Identity("this phone has no device key yet".into()))?;
+    let ps = owner_key::open_rooted_store(dir)?
+        .ok_or_else(|| CoreError::Refused("this phone is not one of your devices yet".into()))?;
+    let device = parse_key(device_key)?;
+    if device == me {
+        return Ok(Vec::new());
+    }
+    let now = now_utc_secs();
+    Ok([OwnerActionKind::Rename, OwnerActionKind::Freeze, OwnerActionKind::Unfreeze, OwnerActionKind::Remove]
+        .into_iter()
+        .filter(|k| inapplicable(&ps, &me, &device, "", *k, now).is_none())
+        .collect())
+}
+
 fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result<Plan, CoreError> {
     let me = owner_key::self_device_key(dir).ok_or_else(|| CoreError::Identity("this phone has no device key yet".into()))?;
     let ps = owner_key::open_rooted_store(dir)?
@@ -202,6 +245,9 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
     }
     let name = owner_key::record_name(dir, &device).unwrap_or_else(|| "a device".into());
     let shown = format!("{name} ({})", &device_id(&device)[..8]);
+    if let Some(why) = inapplicable(&ps, &me, &device, &shown, req.kind, now) {
+        return Err(CoreError::Usage(why));
+    }
     match req.kind {
         OwnerActionKind::Revoke => unreachable!("a revoke is planned above"),
         OwnerActionKind::Remove => {
@@ -248,9 +294,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
                 .into_iter()
                 .map(|(h, _)| Object::Unfreeze { freeze: h })
                 .collect();
-            if frozen.is_empty() {
-                return Err(CoreError::Refused(format!("{name} is not frozen")));
-            }
+            debug_assert!(!frozen.is_empty(), "the rule refused an unfreeze of a device that is not frozen");
             let screen = OwnerActionScreen {
                 title: format!("Unfreeze {shown}"),
                 lines: vec![
@@ -271,13 +315,6 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
         }
         OwnerActionKind::Rename => {
             let want = req.new_name.clone().unwrap_or_default();
-            // A name is read only for a device the owner enrolled (or removed or froze);
-            // a rename signed for any other would never show, so none is offered.
-            let named = filament_peerloop::access_store::owner_given_names(ps.store(), Some(&me), ps.local_state(), now);
-            let enrolled = filament_peerloop::access_store::owner_enrolled_devices(ps.store(), Some(&me), ps.local_state(), now);
-            if !named.contains_key(&device) && !enrolled.contains(&device) {
-                return Err(CoreError::Usage(format!("{shown} is not one of your devices, so it cannot be renamed from here")));
-            }
             let taken: std::collections::BTreeMap<[u8; 32], String> =
                 filament_peerloop::access_store::owner_given_names(ps.store(), Some(&me), ps.local_state(), now)
                     .into_iter()

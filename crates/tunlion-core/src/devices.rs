@@ -225,7 +225,7 @@ impl Core {
     pub fn devices(&self) -> Result<Vec<DeviceAccess>, CoreError> {
         let store = DeviceStore::open(&self.dir);
         let entries = device_entries(&self.dir, &store)?;
-        let (granted, enrolled) = engine_access(&self.dir);
+        let (granted, enrolled, cut) = engine_access(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         let now = filament_id::now_secs();
         let profile = ProfileFacts::reduced();
@@ -235,7 +235,7 @@ impl Core {
         entries
             .iter()
             .map(|entry| {
-                project_with(&entry.record, &store, owner, &granted, &enrolled, now, &profile, entry.member_key)
+                project_with(&entry.record, &store, owner, &granted, &enrolled, &cut, now, &profile, entry.member_key)
                     .map(access_from_policy)
                     .map(|mut access| {
                         if is_live(&access, &live) {
@@ -259,7 +259,7 @@ impl Core {
             .find(|entry| entry.record["name"].as_str() == Some(name))
             .or_else(|| entries.iter().find(|entry| entry.record["recordName"].as_str() == Some(name)))
             .ok_or_else(|| CoreError::Usage(format!("no known device named '{name}'")))?;
-        let (granted, enrolled) = engine_access(&self.dir);
+        let (granted, enrolled, cut) = engine_access(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         project_with(
             &entry.record,
@@ -267,6 +267,7 @@ impl Core {
             owner,
             &granted,
             &enrolled,
+            &cut,
             filament_id::now_secs(),
             &ProfileFacts::reduced(),
             entry.member_key,
@@ -389,6 +390,7 @@ fn project(record: &Value, store: &DeviceStore, now: u64) -> Result<DeviceAccess
         owner,
         &|_: &[u8; 32], _: &str| false,
         &|_: &[u8; 32]| false,
+        &|_: &[u8; 32]| false,
         now,
         &ProfileFacts::reduced(),
         None,
@@ -402,6 +404,8 @@ fn project_with(
     owner: Option<[u8; 32]>,
     granted: &dyn Fn(&[u8; 32], &str) -> bool,
     enrolled: &dyn Fn(&[u8; 32]) -> bool,
+    // The access engine cuts this device now (frozen, or cut for good): the list says so.
+    cut: &dyn Fn(&[u8; 32]) -> bool,
     now: u64,
     profile: &ProfileFacts,
     member_key: Option<[u8; 32]>,
@@ -416,8 +420,9 @@ fn project_with(
     let key_blocked = key
         .as_ref()
         .is_some_and(|key| store.device_cert_revoked(key));
-    let revoked = record_revoked || key_blocked;
-    let revoked_source = if key_blocked { PolicySource::KeyBlock } else { PolicySource::Record };
+    let engine_cut = key.as_ref().is_some_and(|key| cut(key));
+    let revoked = record_revoked || key_blocked || engine_cut;
+    let revoked_source = if key_blocked || engine_cut { PolicySource::KeyBlock } else { PolicySource::Record };
     let temporary = record["ephemeral"].as_bool() == Some(true)
         || record["invitedAs"].as_str() == Some("runner");
     let relationship = if temporary {
@@ -737,7 +742,7 @@ pub(crate) fn delegated_ceiling(record: &Value) -> Vec<String> {
 /// No store, no device key, or an unreadable store: nothing is held.
 fn engine_access(
     dir: &std::path::Path,
-) -> (impl Fn(&[u8; 32], &str) -> bool, impl Fn(&[u8; 32]) -> bool) {
+) -> (impl Fn(&[u8; 32], &str) -> bool, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> bool) {
     use filament_peerloop::access_store::PersistentAccessStore;
     use std::sync::Arc;
     let opened = Arc::new(
@@ -752,6 +757,8 @@ fn engine_access(
         .as_ref()
         .and_then(|_| crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path()))
         .and_then(|k| k.public_key_bytes().ok());
+    let opened_for_cut = Arc::clone(&opened);
+    let self_for_cut = self_key;
     let opened_for_grants = Arc::clone(&opened);
     let grants = move |subject: &[u8; 32], capability: &str| {
         let (Some(ps), Some(me), Some(verb)) = (
@@ -783,7 +790,18 @@ fn engine_access(
             filament_id::now_secs(),
         )
     };
-    (grants, enrolled)
+    let cut = move |subject: &[u8; 32]| {
+        let (Some(ps), Some(me)) = (opened_for_cut.as_ref().as_ref(), self_for_cut.as_ref()) else {
+            return false;
+        };
+        let clock = filament_id::now_secs();
+        let now = filament_peerloop::access_store::effective_now(clock, ps.store(), Some(me), ps.local_state());
+        let bridge = ps.bridge(Some(me), Default::default(), Default::default(), Vec::new(), clock);
+        let engine = bridge.engine(now);
+        let id = filament_peerloop::access_store::device_id(subject);
+        engine.is_frozen(&id) || engine.is_cut_final(&id)
+    };
+    (grants, enrolled, cut)
 }
 
 
@@ -858,7 +876,7 @@ mod tests {
         };
         // The access engine allows this key a shell here.
         let granted = |k: &[u8; 32], c: &str| *k == [7u8; 32] && c == "shell";
-        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, 10, &profile, None).unwrap();
+        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| false, 10, &profile, None).unwrap();
         let terminal = &policy.actions[2];
         assert_eq!(terminal.action, ActionKind::Terminal);
         assert_eq!(terminal.state, AccessState::Pending);
@@ -885,6 +903,7 @@ mod tests {
             &store,
             None,
             &|_: &[u8; 32], _: &str| false,
+            &|_: &[u8; 32]| false,
             &|_: &[u8; 32]| false,
             10,
             &ProfileFacts::reduced(),
@@ -1009,5 +1028,50 @@ mod tests {
             Err(CoreError::Usage(m)) => assert!(m.contains("owner") && m.contains("dovm"), "{m}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// An owner's Freeze cuts a device in the access engine; the list says
+    /// "revoked" for it whatever kind of row it is (here a legacy pairing
+    /// record no Enrol names), so no client shows a cut device as fine.
+    #[test]
+    fn a_frozen_device_is_listed_as_revoked_even_when_only_a_pairing_record_holds_it() {
+        use tunlion_objects::{CredKind, Credential, Object, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        let dir = tempfile::tempdir().unwrap();
+        let me = filament_peerloop::recv::store::OverlayKey::new(
+            dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE),
+        )
+        .public_key_bytes()
+        .unwrap();
+        let legacy = [0xb1u8; 32];
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+        let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(dir.path()).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        let cred = Credential { kind: CredKind::Phrase, key: pk.clone(), label: "phrase".into(), held_on: None };
+        for o in [
+            Object::Genesis { cred },
+            Object::Mesh { window: 7 * 24 * 3600, until: None },
+            Object::Enrol { device: me, until: None, name: Some("pixel".into()) },
+        ] {
+            ps.insert_signed(&by_owner(o)).unwrap();
+        }
+        ps.record_heard(filament_peerloop::access_store::now_utc_secs()).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        let cert = DeviceCert { device_pub: legacy, user_pub: [1; 32], expires: u64::MAX / 2, issued: 1, sig: [0; 64] };
+        std::fs::write(
+            dir.path().join(filament_peerloop::recv::store::DEVICES_FILE),
+            json!([{"name": "build-1", "deviceCert": cert.to_json()}]).to_string(),
+        )
+        .unwrap();
+        let core = Core::open(dir.path()).unwrap();
+        assert!(!core.devices().unwrap()[0].revoked, "not frozen yet");
+        ps.insert_signed(&by_owner(Object::Freeze { device: legacy })).unwrap();
+        drop(ps);
+        let list = core.devices().unwrap();
+        assert!(list[0].revoked, "the engine cut it, the list says so: {:?}", list[0]);
+        assert!(core.device_policy("build-1").unwrap().revoked);
     }
 }

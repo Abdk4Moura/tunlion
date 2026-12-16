@@ -92,6 +92,10 @@ class DemoCore : TunlionCore {
     // real Keystore key and checks its attestation; the core adds nothing.
     // The demo phone is an owner phone, so the device page shows the owner's actions.
     override suspend fun ownerKey(): CoreOwnerKeyState = CoreOwnerKeyState.READY
+    override suspend fun ownerActionsFor(deviceKey: String): Set<CoreOwnerActionKind> =
+        if (devices.any { it.deviceKey == deviceKey && it.revoked }) setOf(CoreOwnerActionKind.UNFREEZE, CoreOwnerActionKind.REMOVE)
+        else setOf(CoreOwnerActionKind.RENAME, CoreOwnerActionKind.FREEZE, CoreOwnerActionKind.REMOVE)
+
     override suspend fun ownerGrants(): List<CoreOwnerGrant> = listOf(
         CoreOwnerGrant("a1", "Let laptop open a shell on nas, until revoked", keyOf("nas"), true),
         CoreOwnerGrant("a2", "Let build-01 send files to nas, until Fri 15 Jan", keyOf("nas"), true))

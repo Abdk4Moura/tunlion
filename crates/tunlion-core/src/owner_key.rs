@@ -1511,6 +1511,34 @@ mod tests {
         assert!(begin(dir.path(), 0, &ok).is_ok());
     }
 
+    /// One rule says which owner actions a device offers: the page shows that
+    /// set and `begin` refuses everything outside it.
+    #[test]
+    fn the_owner_actions_a_device_offers_are_one_rule_begin_refuses_by() {
+        use crate::owner_action::{answer, applicable, begin, OwnerActionKind as K, OwnerActionRequest};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let (laptop, delegated): (DeviceKey, DeviceKey) = ([2; 32], [5; 32]);
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let key = hex::encode(laptop);
+        assert_eq!(applicable(dir.path(), &key).unwrap(), vec![K::Rename, K::Freeze, K::Remove]);
+        // A delegated record the list cannot name offers no rename; it can still be frozen or removed.
+        assert_eq!(applicable(dir.path(), &hex::encode(delegated)).unwrap(), vec![K::Freeze, K::Remove]);
+        assert!(applicable(dir.path(), &hex::encode(me)).unwrap().is_empty(), "nothing to itself");
+        let ask = |kind, k: &str| OwnerActionRequest { kind, device_key: k.into(), new_name: Some("x".into()), grant: None, verb: None, grantee_key: None, until: None };
+        for (kind, k) in [(K::Rename, hex::encode(delegated)), (K::Unfreeze, key.clone())] {
+            assert!(begin(dir.path(), 0, &ask(kind, &k)).is_err(), "{kind:?} is outside the set");
+        }
+        // After a freeze the set flips: unfreeze in, freeze out; freezing twice is refused.
+        let freeze = ask(K::Freeze, &key);
+        answer(dir.path(), 0, &freeze, &[], true, &chip).unwrap();
+        assert_eq!(applicable(dir.path(), &key).unwrap(), vec![K::Unfreeze, K::Remove]); // a frozen device is no longer in the enrolled set, so the list could not show a new name
+        assert!(begin(dir.path(), 0, &freeze).is_err());
+        assert!(begin(dir.path(), 0, &ask(K::Unfreeze, &key)).is_ok());
+    }
+
     /// A client with no terminal runs the owner's remove in two calls: the
     /// screen, then the answer. One touch signs it; a "no" signs nothing; the
     /// device ends Removed.

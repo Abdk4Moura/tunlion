@@ -482,6 +482,21 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         catch (error: CoreException) { coreFailure(error).message }
     }
 
+    override suspend fun ownerActionsFor(deviceKey: String): Set<CoreOwnerActionKind> = withContext(Dispatchers.IO) {
+        try {
+            session.ownerActionsFor(deviceKey).mapNotNull {
+                when (it) {
+                    uniffi.tunlion_core.OwnerActionKind.REMOVE -> CoreOwnerActionKind.REMOVE
+                    uniffi.tunlion_core.OwnerActionKind.UNFREEZE -> CoreOwnerActionKind.UNFREEZE
+                    uniffi.tunlion_core.OwnerActionKind.RENAME -> CoreOwnerActionKind.RENAME
+                    uniffi.tunlion_core.OwnerActionKind.FREEZE -> CoreOwnerActionKind.FREEZE
+                    else -> null
+                }
+            }.toSet()
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: CoreException) { emptySet() }
+    }
+
     private fun nativeRequest(r: CoreOwnerActionRequest) = uniffi.tunlion_core.OwnerActionRequest(
         kind = when (r.kind) {
             CoreOwnerActionKind.REMOVE -> uniffi.tunlion_core.OwnerActionKind.REMOVE
