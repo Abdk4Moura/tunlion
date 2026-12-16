@@ -46,50 +46,6 @@ pub(crate) fn offline_window(establish: Duration, env: Option<&str>) -> Option<D
     Some(Duration::from_secs(secs).min(establish))
 }
 
-/// Who may run this send's code ceremony. Decided per PAKE message.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PakePartner {
-    /// From the peer already running our ceremony: feed it.
-    Ours,
-    /// The first peer to open OUR ceremony: it becomes the partner.
-    Latch,
-    /// Anyone else: ignore it entirely. It may not feed, latch or abort.
-    NotOurs,
-}
-
-/// Concurrent `send --code` on one device share the sender's auto room (the
-/// server moves a claimer into its creator's CURRENT room), so a receiver that
-/// claimed another code meets this sender as well and runs its ceremony here.
-/// The sender used to latch whoever spoke first and abort the whole transfer on
-/// that peer's (necessarily) failed confirmation: code 2's sender refused its
-/// own, never-claimed code, and code 1's sender could lock onto code 2's
-/// receiver. A message is ours when it names our nameplate (`np`), or, from a
-/// build that names none, once our code has actually been claimed. Only a
-/// `pake-msg` opens a ceremony; a confirm cannot come first. Pure.
-pub(crate) fn pake_partner(
-    latched: Option<&str>,
-    from: &str,
-    is_msg: bool,
-    addressed: Option<bool>,
-    code_claimed: bool,
-) -> PakePartner {
-    match latched {
-        Some(p) if p == from => PakePartner::Ours,
-        Some(_) => PakePartner::NotOurs,
-        None => {
-            let ours = match addressed {
-                Some(mine) => mine,
-                None => code_claimed,
-            };
-            if ours && is_msg {
-                PakePartner::Latch
-            } else {
-                PakePartner::NotOurs
-            }
-        }
-    }
-}
-
 /// What the code ceremony's budget running out means.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PakeExpiry {
@@ -179,31 +135,9 @@ mod stall_watch_tests {
 #[cfg(test)]
 mod code_window_tests {
     use super::{
-        code_establish_window, code_expiry_secs, code_expiry_words, pake_expiry, pake_partner,
-        PakeExpiry, PakePartner,
+        code_establish_window, code_expiry_secs, code_expiry_words, pake_expiry, PakeExpiry,
     };
     use std::time::Duration;
-
-    #[test]
-    fn another_codes_receiver_never_runs_this_ceremony() {
-        // Run B: code 2's sender, never claimed, met code 1's receiver in the
-        // shared room. Tagged with code 1's nameplate: not ours.
-        assert_eq!(pake_partner(None, "r1", true, Some(false), false), PakePartner::NotOurs);
-        // Even after our code is claimed, a message for another nameplate is
-        // not ours (Run A: code 1's sender latched code 2's receiver).
-        assert_eq!(pake_partner(None, "r2", true, Some(false), true), PakePartner::NotOurs);
-        // Our claimer's tagged message opens the ceremony.
-        assert_eq!(pake_partner(None, "r1", true, Some(true), true), PakePartner::Latch);
-        assert_eq!(pake_partner(None, "r1", true, Some(true), false), PakePartner::Latch);
-        // An untagged build counts only once our code was claimed.
-        assert_eq!(pake_partner(None, "r1", true, None, false), PakePartner::NotOurs);
-        assert_eq!(pake_partner(None, "r1", true, None, true), PakePartner::Latch);
-        // A confirm cannot open a ceremony.
-        assert_eq!(pake_partner(None, "r1", false, Some(true), true), PakePartner::NotOurs);
-        // Once latched: only that peer, and nobody else, even with our tag.
-        assert_eq!(pake_partner(Some("r1"), "r1", false, Some(true), true), PakePartner::Ours);
-        assert_eq!(pake_partner(Some("r1"), "r2", true, Some(true), true), PakePartner::NotOurs);
-    }
 
     #[test]
     fn older_version_only_when_nobody_ran_a_ceremony() {

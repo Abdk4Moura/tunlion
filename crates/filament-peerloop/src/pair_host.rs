@@ -96,6 +96,41 @@ pub fn seal_enrol_grant(
     }))
 }
 
+/// The joiner's side of the grant: store the mesh it carries, which already
+/// holds the owner-signed `Enrol` for this device, so the device is a member
+/// the moment this returns. Verified against the mesh root the grant names and
+/// refused unless the bundle enrols THIS device. One place for every joiner.
+/// Returns whether the grant carried a mesh at all.
+pub fn store_granted_mesh(
+    config_dir: &Path,
+    our_key: &[u8; 32],
+    grant: &Value,
+    now: u64,
+) -> anyhow::Result<bool> {
+    let (Some(root_hex), Some(frames)) = (grant["root"].as_str(), grant["mesh_frames"].as_array()) else {
+        return Ok(false);
+    };
+    let root: [u8; 32] = hex::decode(root_hex)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| anyhow::anyhow!("the enrolment carried an invalid mesh root"))?;
+    let mut raw = Vec::with_capacity(frames.len());
+    for f in frames {
+        let s = f.as_str().ok_or_else(|| anyhow::anyhow!("the enrolment carried a malformed frame"))?;
+        raw.push(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(s)
+                .map_err(|_| anyhow::anyhow!("the enrolment carried an invalid frame"))?,
+        );
+    }
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+    crate::access_store::replace_from_join_bundle(config_dir, our_key, root, &raw, now, &verifier)
+        .map(|_| true)
+}
+
 /// What the owner device does with a certless device's offer of its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnrolOfferDecision {
@@ -367,5 +402,27 @@ mod tests {
         seal_enrol_grant(&mut ps, &inputs(dir.path(), &k, None), &door).unwrap();
         assert!(door.calls.borrow().is_empty());
         assert_eq!(ps.store().iter().count(), before);
+    }
+
+    /// The grant already carries the owner-signed Enrol; the joiner that opens
+    /// it stands as a member the moment it is stored, before any gossip.
+    #[test]
+    fn a_joiner_that_stores_the_grant_is_a_member_at_once() {
+        let (dir, mut ps, door) = rooted();
+        let sk = door.phrase.signing_key();
+        let pk = sk.public_key();
+        ps.insert_signed(&tunlion_objects::Signed::sign(Object::Mesh { window: 86_400, until: None }, pk, |m| sk.sign(m).to_vec())).unwrap();
+        let k = [9u8; 32];
+        let joiner = [7u8; 32];
+        let enrol = Object::Enrol { device: joiner, until: None, name: Some("peer".into()) };
+        let payload = seal_enrol_grant(&mut ps, &inputs(dir.path(), &k, Some(enrol)), &door).unwrap();
+        let grant = open_grant(&k, &payload);
+
+        let joiner_dir = tempfile::tempdir().unwrap();
+        let stored = store_granted_mesh(joiner_dir.path(), &joiner, &grant, 1_000).unwrap();
+        assert!(stored, "the grant carried a mesh");
+        let after = PersistentAccessStore::open(joiner_dir.path()).unwrap();
+        let standing = crate::access_store::standing_of(after.store(), Some(&joiner), after.local_state(), &joiner, 1_000);
+        assert_eq!(standing, crate::access_store::Standing::InMesh);
     }
 }

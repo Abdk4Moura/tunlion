@@ -927,38 +927,12 @@ fn redeem_persist_grant(
             "this device already holds a certificate; refusing to overwrite it".into(),
         ));
     }
-    if let Some(arr) = grant.get("mesh_frames").and_then(|v| v.as_array()) {
-        use base64::Engine as _;
-        let root_hex = grant["root"]
-            .as_str()
-            .ok_or_else(|| CoreError::Refused("the enrolment carried no mesh root".into()))?;
-        let root_bytes: [u8; 32] = hex::decode(root_hex)
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| CoreError::Refused("the enrolment carried an invalid mesh root".into()))?;
-        let expected_root: tunlion_objects::Hash = root_bytes;
-        let mut frames = Vec::with_capacity(arr.len());
-        for item in arr {
-            let s = item
-                .as_str()
-                .ok_or_else(|| CoreError::Refused("the enrolment carried a malformed frame".into()))?;
-            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(s)
-                .map_err(|_| CoreError::Refused("the enrolment carried an invalid frame".into()))?;
-            frames.push(bytes);
-        }
-        let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-        filament_peerloop::access_store::replace_from_join_bundle(
-            dir,
-            &our_pub,
-            expected_root,
-            &frames,
-            filament_id::now_secs(),
-            &verifier,
-        )
-        .map_err(|e| CoreError::Refused(format!("the enrolment bundle did not verify: {e:#}")))?;
-    } else {
-        return Err(CoreError::Refused("the enrolment carried no certificate".into()));
+    // The mesh the grant carries already holds this device's owner-signed
+    // Enrol: stored here, the device is a member before its link comes up.
+    match filament_peerloop::pair_host::store_granted_mesh(dir, &our_pub, grant, filament_id::now_secs()) {
+        Ok(true) => {}
+        Ok(false) => return Err(CoreError::Refused("the enrolment carried no certificate".into())),
+        Err(e) => return Err(CoreError::Refused(format!("the enrolment bundle did not verify: {e:#}"))),
     }
     if let Some(cert_val) = grant.get("device_cert").filter(|v| !v.is_null()) {
         if let Some(cert) = DeviceCert::from_json(cert_val) {
