@@ -11,6 +11,37 @@ pub fn route_ok(conn: &Conn, pid: &str, peer_relay_datagrams: bool) -> bool {
     conn.link(pid).map(|l| l.direct).unwrap_or(false) || peer_relay_datagrams
 }
 
+/// Does this link carry a pair secret of its own (a pairing held in the device
+/// store)? The fleet rendezvous secret is no pairing: a link bound to it is a
+/// fleet link, whose standing is the access store's.
+pub fn pair_link(conn: &Conn, pid: &str, rv: Option<&str>) -> bool {
+    pair_secret(conn.link(pid).and_then(|l| l.expected_secret.as_ref()), rv)
+}
+
+/// The pure rule behind [`pair_link`]: a bound secret is a pairing unless it
+/// is the fleet rendezvous secret.
+pub fn pair_secret(expected: Option<&(String, String)>, rv: Option<&str>) -> bool {
+    expected.is_some_and(|(_, secret)| rv != Some(secret.as_str()))
+}
+
+#[cfg(test)]
+mod pair_secret_tests {
+    use super::pair_secret;
+
+    /// A link bound to the fleet rendezvous secret is a fleet link: its
+    /// standing is the access store's, so its announce is never waved through
+    /// as pair-authenticated (group-key members got overlay routes that way).
+    #[test]
+    fn the_fleet_rendezvous_secret_is_no_pairing() {
+        let fleet = ("fleet: unverified".to_string(), "rv-secret".to_string());
+        let pair = ("laptop".to_string(), "pair-secret".to_string());
+        assert!(!pair_secret(Some(&fleet), Some("rv-secret")), "bound to the fleet rendezvous secret");
+        assert!(pair_secret(Some(&pair), Some("rv-secret")), "bound to a pairing");
+        assert!(pair_secret(Some(&pair), None), "no fleet rendezvous here");
+        assert!(!pair_secret(None, Some("rv-secret")), "bound to nothing");
+    }
+}
+
 /// Is this link one that must prove itself with a `fleet-hello`?
 pub fn shaped_link(conn: &Conn, pid: &str, rv: Option<&str>) -> bool {
     conn.link(pid)
@@ -22,6 +53,35 @@ pub fn shaped_link(conn: &Conn, pid: &str, rv: Option<&str>) -> bool {
                 }
         })
         .unwrap_or(false)
+}
+
+/// Does the access store count the key this hello proves on one of these
+/// bindings one of the owner's own devices? The ONE membership question a
+/// hello is admitted by, read from the snapshot published off the loop. The
+/// certificate (the issuer's, or none) does not enter it.
+#[cfg(feature = "fleet")]
+pub fn hello_store_owned(v: &serde_json::Value, bindings: &[Vec<u8>], cache: &crate::access_store::SharedAccessStore) -> bool {
+    bindings
+        .iter()
+        .any(|cb| filament_fleet::proved_key(v, cb).is_ok_and(|key| cache.owner_device_now(&key)))
+}
+
+/// The verdict on a hello for one binding: a key the store counts as the
+/// owner's is proved by possession alone; any other key must carry a
+/// certificate that chains to this device's own owner key.
+#[cfg(feature = "fleet")]
+pub fn check_hello(
+    v: &serde_json::Value,
+    cb: &[u8],
+    owner: Option<[u8; 32]>,
+    store_owned: bool,
+    now: u64,
+) -> anyhow::Result<filament_fleet::Verified> {
+    match owner {
+        _ if store_owned => filament_fleet::store_member_hello(v, cb),
+        Some(owner) => filament_fleet::verify_hello(v, cb, &owner, now),
+        None => Err(anyhow::anyhow!("no owner key")),
+    }
 }
 
 /// What a `fleet-hello` that does not verify for this owner does to its link.
@@ -104,6 +164,20 @@ pub fn identity_pending(conn: &Conn, pid: &str, pending: bool, verified: bool) -
         .unwrap_or(true)
 }
 
+/// The dispatch asks the store, and only through the one pair of functions:
+/// a hello is never judged by the issuer of its certificate on this device.
+#[cfg(all(test, feature = "fleet"))]
+mod admission_wiring_tests {
+    #[test]
+    fn the_hello_handler_admits_through_the_store_question_only() {
+        let src = include_str!("dispatch/handlers/control_fleet.rs");
+        assert!(src.contains("crate::recv::fleet::hello_store_owned("), "the handler asks the store");
+        assert!(src.contains("crate::recv::fleet::check_hello("), "the verdict is the one function's");
+        assert!(!src.contains(concat!("fleet::verify", "_hello(")), "a certificate issuer decides admission beside the store");
+        assert!(!src.contains("store_member_hello("), "the handler builds its own store verdict");
+    }
+}
+
 #[cfg(test)]
 mod rejected_hello_tests {
     use super::*;
@@ -154,7 +228,7 @@ mod rejected_hello_tests {
         }
         // Its one effect: the proved key on the link, for the cut sweep.
         assert_eq!(arm.matches("conn.").count(), 1, "one link effect only: {arm}");
-        assert!(arm.contains("conn.note_announced_key(&pid, proved)"), "{arm}");
+        assert!(arm.contains("conn.bind_mesh_member(&pid, proved)"), "{arm}");
         // The vouching is read from the published snapshot, never the store.
         let decide = &src[src.find("let vouched_key").expect("the vouching")..];
         let decide = &decide[..decide.find("let mesh_vouched").expect("its end")];

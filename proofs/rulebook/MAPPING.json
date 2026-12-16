@@ -31,9 +31,9 @@
         },
         {
           "surface": "crates",
-          "pattern": "fn (member_keys|mesh_members|classify_peer_scope|key_members|key_member_in|peer_is_member_in|peer_is_member|mesh_vouches_now|owner_enrolled_devices|is_owner_enrolled|mesh_standing)\\b",
+          "pattern": "fn (member_keys|mesh_members|classify_peer_scope|key_members|key_member_in|peer_overlay_in|peer_overlay|mesh_vouches_now|owner_enrolled_devices|is_owner_enrolled|mesh_standing)\\b",
           "allow": [],
-          "why": "a separate expression of 'counts as a member': each is a function over the engine, none is standing_of (KeepForMesh reads mesh_vouches_now, the announce reads peer_is_member_in)"
+          "why": "a separate expression of 'counts as a member': each is a function over the engine, none is standing_of (KeepForMesh reads mesh_vouches_now, the announce reads peer_overlay_in)"
         },
         {
           "surface": "crates",
@@ -68,16 +68,17 @@
       ]
     },
     "link_online": {
-      "says": "Online is the link verdict (an answering Up link) and nothing else; lastSeen is display history.",
+      "says": "The link verdict for a device: ONE answer. Up means the peer's daemon answered a heartbeat within the window (a transport acks only while its own receive loop makes passes), Suspect/Down from silence. devices (text and JSON), reach, exec/send placement, the summary line and status all read it and nothing else; no consumer probes a peer on its own. lastSeen is display history.",
       "model": [
         "online_member",
         "separated"
       ],
       "code": [
         "cli/src/device_view.rs::presence",
-        "crates/filament-proto/src/link_liveness.rs::advance"
+        "crates/filament-proto/src/link_liveness.rs::advance",
+        "crates/filament-peerloop/src/conn/heartbeat.rs::link_liveness"
       ],
-      "guard": "cli/src/device_view.rs::a_fresh_stamp_never_makes_a_device_online",
+      "guard": "cli/src/dispatch/devices_view.rs::no_consumer_probes_a_peer_on_its_own",
       "second_sources": [
         {
           "surface": "frontend",
@@ -96,17 +97,93 @@
           "pattern": "(last_seen|lastSeen)[^\\n]{0,60}(SystemTime|now_secs|Instant)",
           "allow": [],
           "why": "online decided from a stamp"
+        },
+        {
+          "surface": "cli",
+          "pattern": "\\[\"warm\"\\]|get\\(\"links\"\\)|\\[\"links\"\\]\\.as_array",
+          "allow": [
+            "cli/src/ping.rs"
+          ],
+          "allow_note": "ping.rs writes the reply of one `reach`; nothing reads list-warm outside WarmView",
+          "why": "a second reader of the published link list (every consumer asks filament_peerloop::warm_view::WarmView)"
+        },
+        {
+          "surface": "crates",
+          "pattern": "\\[\"warm\"\\]|get\\(\"links\"\\)|\\[\"links\"\\]\\.as_array",
+          "allow": [
+            "crates/filament-peerloop/src/warm_view.rs",
+            "crates/tunlion-client/src/lib.rs"
+          ],
+          "allow_note": "warm_view.rs is the reader; tunlion-client builds a request",
+          "why": "a second reader of the published link list (every consumer asks filament_peerloop::warm_view::WarmView)"
+        },
+        {
+          "surface": "desktop",
+          "pattern": "get\\(\"online\"\\)[^\\n]{0,80}unwrap_or\\(false\\)",
+          "allow": [],
+          "why": "an unknown online value collapsed to offline"
+        },
+        {
+          "surface": "cli",
+          "pattern": "\\.is_dead\\(\\)|\\.is_alive\\(\\)|\\bpeer_present\\(|\\.heard_ms\\(\\)",
+          "allow": [
+            "cli/src/l2.rs",
+            "cli/src/l2/proxy.rs",
+            "cli/src/l2/terminal.rs",
+            "cli/src/exec_send.rs",
+            "cli/src/send_warm.rs",
+            "cli/src/send_cmd.rs"
+          ],
+          "allow_note": "the CLI's OWN link (its dial, its mux, its terminal): a process-local transport, not a published fact about a device",
+          "why": "a transport read where the registry's verdict is the answer"
+        },
+        {
+          "surface": "crates",
+          "pattern": "\\.is_dead\\(\\)|\\.is_alive\\(\\)|\\bpeer_present\\(|\\.heard_ms\\(\\)",
+          "allow": [
+            "crates/filament-peerloop/src/access_session.rs",
+            "crates/filament-peerloop/src/conn/builds.rs",
+            "crates/filament-peerloop/src/conn/digest.rs",
+            "crates/filament-peerloop/src/conn/direct.rs",
+            "crates/filament-peerloop/src/conn/heartbeat.rs",
+            "crates/filament-peerloop/src/conn/promote.rs",
+            "crates/filament-peerloop/src/conn/source_routing.rs",
+            "crates/filament-peerloop/src/conn/stall.rs",
+            "crates/filament-peerloop/src/daemon_ctl.rs",
+            "crates/filament-peerloop/src/handoff.rs",
+            "crates/filament-peerloop/src/l2/mux.rs",
+            "crates/filament-peerloop/src/l2/warm.rs",
+            "crates/filament-peerloop/src/l2/warm_exec.rs",
+            "crates/filament-peerloop/src/l2/warm_send.rs",
+            "crates/filament-peerloop/src/link_manager.rs",
+            "crates/filament-peerloop/src/link_manager/liveness/registry.rs",
+            "crates/filament-peerloop/src/recv/dispatch.rs",
+            "crates/filament-peerloop/src/recv/dispatch/handlers/control_links.rs",
+            "crates/filament-peerloop/src/recv/dispatch/handlers/links.rs",
+            "crates/filament-peerloop/src/recv/dispatch/handlers/signaling.rs",
+            "crates/filament-peerloop/src/shell/exec_server.rs",
+            "crates/filament-transport/src/direct.rs",
+            "crates/filament-transport/src/net.rs",
+            "crates/filament-peerloop/src/conn.rs::proof_in_flight",
+            "crates/filament-peerloop/src/conn.rs::has_live_transport",
+            "crates/filament-peerloop/src/conn.rs::rearm_channel_ready",
+            "crates/filament-peerloop/src/conn.rs::apply_signal",
+            "crates/filament-peerloop/src/conn.rs::roster_push_changes_nothing"
+          ],
+          "allow_note": "teardown and repair mechanics (stall ladder, promotion, mux/exec/send watchers, the l3 pump, handoff) and the transport's own crate: each reacts to a transport ENDING, none says whether a device is online. Reviewed 2026-12-16; a new file here is a new decision conn.rs is allowed PER FUNCTION (path::fn): the lifecycle questions about a transport the link owns (proof_in_flight, has_live_transport, rearm_channel_ready, apply_signal, roster_push_changes_nothing); a transport read in any other function of conn.rs is reported.",
+          "why": "a transport read where the registry's verdict is the answer"
         }
       ]
     },
     "dialable_peer": {
-      "says": "Can this link reach that device: a roster member is dialable, matched by the placement predicate, whatever its spelling.",
+      "says": "Can this link reach that device: a roster member is dialable, matched by the placement predicate, whatever its spelling. The overlay route is admitted by access_gate::peer_overlay_in, this device kind x the announcing peer kind (OwnerEnrolled = enrolled with owner proof; KeyJoined = redeemed a group join key; Outsider = anything else, a grant-only person included): self OwnerEnrolled: peer OwnerEnrolled -> Route, peer KeyJoined -> MemberNoRoute, peer Outsider -> NotMember; self KeyJoined: peer OwnerEnrolled or KeyJoined -> MemberNoRoute, peer Outsider -> NotMember; self Outsider, cut, frozen or removed: NotMember. Follows F54 (a group-key member is a member, nothing more: no L3 reach).",
       "model": [
         "_probe"
       ],
       "code": [
         "cli/src/l2/proxy.rs::access_member_for",
-        "crates/filament-peerloop/src/conn.rs::link_reaches"
+        "crates/filament-peerloop/src/conn.rs::link_reaches_in",
+        "crates/filament-peerloop/src/access_gate.rs::peer_overlay_in"
       ],
       "guard": "crates/filament-peerloop/src/conn/warm_identity_tests.rs::a_pong_on_the_link_that_placed_a_probe_wakes_it_whatever_the_spelling",
       "second_sources": []
@@ -237,6 +314,8 @@
         "r_code_join",
         "r_group_join",
         "r_owned_join",
+        "r_legacy_join",
+        "r_upgrade",
         "r_owner_add",
         "r_rename",
         "r_remove",
@@ -271,7 +350,7 @@
         "cli/src/owner_ceremony.rs::begin",
         "cli/src/owner_ceremony.rs::sign_blocking"
       ],
-      "guard": "cli/src/owner_ceremony.rs::no_command_signs_an_owner_object_outside_the_ceremony",
+      "guard": "crates/filament-peerloop/tests/owner_actions_guard.rs::the_terminal_signs_and_queues_through_the_ceremony",
       "second_sources": [
         {
           "surface": "crates",
@@ -376,6 +455,12 @@
         },
         {
           "surface": "cli",
+          "pattern": "fn resolve_device_(in|as)\\b",
+          "allow": [],
+          "why": "a second name resolver (grants, freeze, remove) beside device_names::resolve: `HomeBox` resolves in exec and not in freeze"
+        },
+        {
+          "surface": "cli",
           "pattern": "find\\(\\|\\(_, name\\)\\| name == n\\)",
           "allow": [],
           "why": "an exact-only name match beside device_names::resolve (the one name rule): `HomeBox` must mean the same device for exec and for freeze"
@@ -404,7 +489,24 @@
         "crates/filament-peerloop/src/recv/store.rs"
       ],
       "guard": "crates/filament-peerloop/tests/state_store_guard.rs",
-      "second_sources": []
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "PersistentAccessStore::open(_with_verifier)?\\(",
+          "allow": [
+            "cli/src/access_book.rs",
+            "cli/src/listing_snapshot.rs",
+            "cli/src/auth_keys.rs",
+            "cli/src/owner_proof.rs",
+            "cli/src/pair_cmd.rs",
+            "cli/src/grant_cmd.rs",
+            "cli/src/lockdown_off.rs",
+            "cli/src/phone_ask.rs"
+          ],
+          "allow_note": "the files that WRITE the store or run one membership check at `up`; every verb-path reader (device_names, device_view, refusal, membership, l2/proxy, l3) asks crate::access_book, which opens the store once and again only when its files change",
+          "why": "a verb-path reader that opens the access store itself: each open reads the whole object log and verifies every signature, 22 to 32 times in one `exec dev -- true` (about a second); ask crate::access_book::read instead"
+        }
+      ]
     },
     "access_decision": {
       "says": "Access decisions have one evaluator over an immutable snapshot.",
@@ -551,10 +653,26 @@
           "why": "a verb deciding by itself how to reach a member (review each site: does it open through member_stream?)"
         }
       ]
+    },
+    "owner_actions": {
+      "says": "Which owner actions apply to a device (rename, freeze, unfreeze, remove) is decided once, from the device's standing; the terminal, the core and the app refuse and offer by it.",
+      "model": null,
+      "model_gap": "a presentation and refusal rule over the model's standing; the model's cut states are its observables",
+      "code": [
+        "crates/filament-peerloop/src/owner_actions.rs::refusal",
+        "crates/filament-peerloop/src/owner_actions.rs::applicable"
+      ],
+      "guard": "crates/filament-peerloop/tests/owner_actions_guard.rs::the_owner_actions_rule_has_one_owner",
+      "second_sources": []
     }
   },
   "observations": {
     "members": "membership",
+    "listing": "membership",
+    "owner_actions": "membership",
+    "notice": "membership",
+    "ignored": "membership",
+    "views": "link_online",
     "l3": "dialable_peer",
     "dns": "dialable_peer",
     "links": "link_online",

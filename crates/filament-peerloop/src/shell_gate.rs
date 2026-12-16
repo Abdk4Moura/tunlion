@@ -504,8 +504,16 @@ mod tests {
         });
         let held = hold_lock(&rig);
         assert_eq!(scope.withdrawn_off_thread(host.clone()).await, None, "busy: no answer");
-        let n = ticks.load(Ordering::Relaxed);
-        assert!(n >= 20, "the runtime kept running through the wait ({n} ticks)");
+        // The wait itself exists only in a real build: a simulation build
+        // (`access_store::poll_until`) makes one lock attempt and answers busy
+        // at once, so there is no wait for the runtime to be held across.
+        #[cfg(not(feature = "sim"))]
+        {
+            let n = ticks.load(Ordering::Relaxed);
+            assert!(n >= 20, "the runtime kept running through the wait ({n} ticks)");
+        }
+        #[cfg(feature = "sim")]
+        let _ = &ticks;
         drop(held);
         rig.mesh.owner(Object::Revoke { grant });
         assert!(scope.withdrawn_off_thread(host.clone()).await.is_some_and(|why| why.contains("not granted")));

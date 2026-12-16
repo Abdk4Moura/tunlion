@@ -434,6 +434,16 @@ impl RecvLoop<'_> {
                             log.debug(&format!(
                                 "  l3-announce replay for {pid} refused: cut in access store"
                             ));
+                        } else if !crate::recv::fleet::pair_link(&conn, &pid, ports.identity.fleet_rv().as_deref())
+                            && access_cache.overlay_admission_now(&pending.pubkey)
+                                != crate::access_gate::OverlayAdmission::Route
+                        {
+                            // The same admission as the live announce
+                            // (`announce_store_check`): a route is for an
+                            // owner's device, or a link with a pair secret.
+                            log.debug(&format!(
+                                "  l3-announce replay for {pid} gets no overlay route: not one of the owner's devices"
+                            ));
                         } else if l3.accept_seq(&pending.pubkey, pending.seq).await {
                             let l3_name = crate::mesh::l3_peer_name(
                                 conn.link(&pid).and_then(|l| l.verified_name.as_deref()),

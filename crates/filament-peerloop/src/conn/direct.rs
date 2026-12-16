@@ -1317,6 +1317,11 @@ impl Conn {
                 // The hint to the peer goes out from the relay-committed
                 // branch below, which every dial of a committed sid takes.
                 self.commit_flap_cooldown(pid, until);
+                if intent == DirectIntent::Fleet {
+                    if let Some(up) = self.resil.upgrade_probe.get_mut(pid) {
+                        up.fleet_dial = Some((name.to_string(), secret.to_string()));
+                    }
+                }
             }
         }
         if !probe && self.resil.relay_committed.contains(pid) {
@@ -1959,6 +1964,7 @@ impl Conn {
                 host: self.host.clone(),
             },
         );
+        self.note_link_open(pid, "the daemon's warm link filed");
         true
     }
 
@@ -2393,6 +2399,7 @@ impl Conn {
                     host: self.host.clone(),
                 },
             );
+            self.note_link_open(pid, "mesh link reused");
         }
         if lan_pair_name.is_some() {
             // Resolve now, not at the later ready event: a delegated (invited)

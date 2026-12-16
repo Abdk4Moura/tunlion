@@ -793,44 +793,61 @@ pub fn route_via_in(
     engine.route_prefix_allowed(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
 }
 
-/// Does the engine count `peer` a member of this mesh: one of the owner's
-/// devices, or a member admitted by a join key? The one answer to "is this
-/// peer one of ours", for the overlay as for a shell or a file. Pure over a
-/// store snapshot.
-pub fn peer_is_member_in(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> bool {
+/// What the overlay gives a peer that announces itself: the one answer to "is
+/// this peer one of ours, and of which kind".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayAdmission {
+    /// Not a member of this mesh (or this device is itself cut): no route.
+    NotMember,
+    /// A member that joined with a group key and nothing more: it is one of
+    /// the mesh, its announce is no refusal, but it gets no overlay route (a
+    /// temporary runner must not reach the owner's devices by address).
+    MemberNoRoute,
+    /// One of the owner's devices: an overlay route.
+    Route,
+}
+
+/// [`OverlayAdmission`] of `peer`, by the engine's kind of membership. Pure
+/// over a store snapshot.
+pub fn peer_overlay_in(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> OverlayAdmission {
     // A device the owner removed or froze is itself outside the mesh: it has
     // no members to route to, whoever it still holds a link to.
     if matches!(
         access_store::standing_of(store, Some(self_key), local, self_key, clock_now),
         access_store::Standing::Removed | access_store::Standing::Frozen
     ) {
-        return false;
+        return OverlayAdmission::NotMember;
     }
-    !matches!(
-        access_store::classify_peer_scope(store, Some(self_key), local, peer, clock_now),
-        access_store::GossipPeerScope::Outsider(_)
-    )
+    use access_store::GossipPeerScope::{OwnerEnrolled, Outsider};
+    let scope = |who: &DeviceKey| access_store::classify_peer_scope(store, Some(self_key), local, who, clock_now);
+    match (scope(peer), scope(self_key)) {
+        (Outsider(_), _) => OverlayAdmission::NotMember,
+        // A route needs an owner's device on BOTH ends: a device that is
+        // itself only key-joined holds none, whoever it is linked to.
+        (OwnerEnrolled, OwnerEnrolled) => OverlayAdmission::Route,
+        _ => OverlayAdmission::MemberNoRoute,
+    }
 }
 
-/// [`peer_is_member_in`] against the store this device holds. No store, no
+/// [`peer_overlay_in`] against the store this device holds. No store, no
 /// device key or an unreadable store: not a member. `Err(StoreBusy)` when the
 /// store was not free: that is no answer.
-pub fn peer_is_member(host: &dyn HostServices, cache: &SharedAccessStore, peer: Option<DeviceKey>) -> std::result::Result<bool, StoreBusy> {
-    let (Some(peer), Some(self_key)) = (peer, host.device_pubkey_bytes()) else { return Ok(false) };
+pub fn peer_overlay(host: &dyn HostServices, cache: &SharedAccessStore, peer: Option<DeviceKey>) -> std::result::Result<OverlayAdmission, StoreBusy> {
+    let (Some(peer), Some(self_key)) = (peer, host.device_pubkey_bytes()) else { return Ok(OverlayAdmission::NotMember) };
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
-        return Ok(false);
+        return Ok(OverlayAdmission::NotMember);
     }
     let now = host.now_secs();
     if let Some(snap) = cache.decision_snapshot(&dir) {
-        return Ok(peer_is_member_in(&snap.store, &snap.local, &self_key, &peer, now));
+        return Ok(peer_overlay_in(&snap.store, &snap.local, &self_key, &peer, now));
     }
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
-        Ok(peer_is_member_in(ps.store(), ps.local_state(), &self_key, &peer, now))
+        Ok(peer_overlay_in(ps.store(), ps.local_state(), &self_key, &peer, now))
     }) {
         Ok(m) => Ok(m),
         Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
-        Err(_) => Ok(false),
+        Err(_) => Ok(OverlayAdmission::NotMember),
     }
 }
 

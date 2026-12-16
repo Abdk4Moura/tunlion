@@ -42,12 +42,25 @@ def settled(want: dict, l3: dict, names: dict) -> bool:
     return names_settled(want, names) and all(l3[k] == want["l3"][k] for k in l3 if k in want["l3"])
 
 
+def views_disagree(views: dict) -> list:
+    """No stale up, no stale down: for one ordered pair, what `devices` says
+    (is it online), what `reach` says (is there a link) and what a real exec
+    finds (is the device reached) are three views of one link, so they agree
+    whatever the model says. `views` is {"a>b": {"devices": bool, "reach": bool,
+    "exec": bool}}; a view a consumer cannot take is left out."""
+    bad = []
+    for k, v in sorted(views.items()):
+        if len(set(v.values())) > 1:
+            bad.append({"what": f"views {k}", "model": "devices, reach and exec agree", "real": v})
+    return bad
+
+
 def compare(state: m.State, observed: dict) -> list:
     want = m.expect(state)
     bad = []
     if "members" in observed and sorted(observed["members"]) != sorted(want["members"]):
         bad.append({"what": "members", "model": want["members"], "real": observed["members"]})
-    for key in ("l3", "dns", "links", "exec", "send", "reset_empty", "looks_empty"):
+    for key in ("l3", "dns", "links", "exec", "send", "reset_empty", "looks_empty", "listing", "notice", "ignored"):
         for k, real in (observed.get(key) or {}).items():
             if k in want[key] and want[key][k] != real:
                 bad.append({"what": f"{key} {k}", "model": want[key][k], "real": real})
@@ -60,17 +73,21 @@ def compare(state: m.State, observed: dict) -> list:
         for k, real in (observed.get(key) or {}).items():
             if real not in m.OUTCOMES:
                 bad.append({"what": f"{key} {k} unnamed outcome", "model": list(m.OUTCOMES), "real": real})
+    for dev, acts in (observed.get("owner_actions") or {}).items():
+        if dev in want["owner_actions"] and sorted(acts) != sorted(want["owner_actions"][dev]):
+            bad.append({"what": f"owner_actions {dev}", "model": want["owner_actions"][dev], "real": acts})
+    bad += views_disagree(observed.get("views") or {})
     for b in bad:
         b.setdefault("decision", decision_of(b["what"]))
     return bad
 
 
-def run_sequence(backend, labels, actions):
+def run_sequence(backend, labels, actions, previous=()):
     """Drive `backend` (apply(name, args), observe()) through `actions`, checking
     after every step. Returns None when it all agrees, else
     {"step": i, "action": ..., "divergences": [...]}."""
-    s = m.initial(labels)
-    backend.start(labels)
+    s = m.initial(labels, previous)
+    backend.start(labels, previous)
     try:
         for i, (name, args) in enumerate(actions):
             try:
@@ -92,14 +109,14 @@ def run_sequence(backend, labels, actions):
     return None
 
 
-def shrink(make_backend, labels, actions):
+def shrink(make_backend, labels, actions, previous=()):
     """The minimal still-failing, still-valid subsequence (chunk removal)."""
     def fails(seq):
-        r = run_sequence(make_backend(), labels, seq)
+        r = run_sequence(make_backend(), labels, seq, previous)
         return bool(r and "divergences" in r)
 
     def valid(seq):
-        s = m.initial(labels)
+        s = m.initial(labels, previous)
         for name, args in seq:
             try:
                 s = m.apply(s, name, args)

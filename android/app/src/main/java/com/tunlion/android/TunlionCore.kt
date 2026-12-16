@@ -8,7 +8,10 @@ interface TunlionCore {
     fun status(): CoreStatus
     suspend fun refresh(): CoreStatus
     suspend fun prepareIdentity(): String
-    suspend fun confirmIdentity(phrase: String): CoreResult
+    /** A servable name for this phone to start from, from the core. The person may edit it. */
+    suspend fun suggestDeviceName(): String = ""
+    /** Save the identity; [name] is the name the person gave this phone, which the core checks and records. */
+    suspend fun confirmIdentity(phrase: String, name: String): CoreResult
     fun discardIdentity()
     suspend fun start(): CoreResult
     suspend fun stop(): CoreResult
@@ -106,6 +109,8 @@ interface TunlionCore {
     /** The core's screen for an owner action (remove, rename, freeze...). Signs nothing. */
     suspend fun ownerActionBegin(request: CoreOwnerActionRequest): CoreOwnerActionResult<CoreOwnerActionScreen> =
         CoreOwnerActionResult.Failed("this build can't do owner actions")
+    /** The owner actions the core offers for a device, by its key: the page shows exactly these. */
+    suspend fun ownerActionsFor(deviceKey: String): Set<CoreOwnerActionKind> = emptySet()
     /** The grants the core lists, for a revoke to pick from. */
     suspend fun ownerGrants(): List<CoreOwnerGrant> = emptyList()
     /** The one answer: consent and the kept items. The chip key signs once. Returns the core's result lines. */

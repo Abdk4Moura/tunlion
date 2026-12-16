@@ -604,12 +604,7 @@ impl RecvLoop<'_> {
                     now,
                 );
                 let held = crate::access_store::held_hashes_from_store(ps.store());
-                cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                    ps.store(),
-                    self_key.as_ref(),
-                    ps.local_state(),
-                    now,
-                )));
+                cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
                 let msgs = if selected.is_empty() {
                     Vec::new()
                 } else {
@@ -1234,6 +1229,33 @@ impl RecvLoop<'_> {
                     }
                 }
             }
+        }
+        #[cfg(feature = "mesh")]
+        self.l3_rejudge().await;
+    }
+
+    /// An announce seen from a device that was no member then is judged again
+    /// when the store counts its sender one of the owner's devices now (a
+    /// device that just joined announces once, as the link comes up, before
+    /// its membership reaches this device). One judgement per announce: the
+    /// state decides, nothing is retried. Lock-free reads only.
+    #[cfg(feature = "mesh")]
+    async fn l3_rejudge(&mut self) {
+        let due: Vec<(String, Announce)> = self
+            .mesh
+            .l3_seen
+            .iter()
+            .filter(|(pid, ann)| {
+                !self.mesh.l3_verified.contains_key(*pid)
+                    && self.mesh.l3_rejudged.get(*pid) != Some(&ann.seq)
+                    && self.reads.access_cache.overlay_admission_now(&ann.pubkey)
+                        == crate::access_gate::OverlayAdmission::Route
+            })
+            .map(|(p, a)| (p.clone(), a.clone()))
+            .collect();
+        for (pid, ann) in due {
+            self.mesh.l3_rejudged.insert(pid.clone(), ann.seq);
+            let _ = self.on_l3_announce(pid, ann.to_json()).await;
         }
     }
 

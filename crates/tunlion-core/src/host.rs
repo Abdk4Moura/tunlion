@@ -13,7 +13,6 @@ use async_trait::async_trait;
 use filament_id::{now_secs, DeviceCert};
 use filament_peerloop::conn::Conn;
 use filament_peerloop::control::Req;
-use filament_peerloop::daemon_ctl::LivenessProbes;
 use filament_peerloop::host::{
     DelegatedAccess, HostServices, LiveCut, LiveCutCause, LogSink, PersistedPrincipal,
 };
@@ -323,7 +322,7 @@ impl HostServices for CoreHost {
     }
 
     fn device_record_revoked(&self, name: &str) -> bool {
-        self.store.device_record_revoked(name)
+        self.store.device_record_revoked(name, filament_peerloop::access_store::now_utc_secs())
     }
 
     fn revoked_record_names(&self, _devices: &[(String, String)]) -> std::collections::HashSet<String> {
@@ -378,7 +377,7 @@ impl HostServices for CoreHost {
 
     fn cert_revoked_for(&self, device_pub: Option<&[u8; 32]>) -> bool {
         device_pub
-            .map(|p| self.store.device_cert_revoked(p))
+            .map(|p| self.store.device_cert_revoked(p, filament_peerloop::access_store::now_utc_secs()))
             .unwrap_or(false)
     }
 
@@ -446,7 +445,7 @@ impl HostServices for CoreHost {
                 reason: filament_peerloop::refusal::UNRECOGNIZED_REASON.to_string(),
             });
         }
-        if self.store.device_cert_revoked(idev) {
+        if self.store.device_cert_revoked(idev, filament_peerloop::access_store::now_utc_secs()) {
             return Some(LiveCut {
                 cause: LiveCutCause::Revoked,
                 expires_at: None,
@@ -634,8 +633,8 @@ impl RecvIdentity for CoreIdentity {
     fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
         self.identity.device_cert_revoked(device_pub)
     }
-    fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
-        self.identity.store().sibling_admissible(device_pub)
+    fn sibling_admissible(&self, device_pub: &[u8; 32], now: u64) -> bool {
+        self.identity.store().sibling_admissible(device_pub, now)
     }
     fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {
         self.identity.owner_pub_for_resources()
@@ -838,9 +837,6 @@ pub struct CoreDaemon {
     root: PathBuf,
     store: DeviceStore,
     overlay: OverlayKey,
-    /// This invocation's reach probes: a `Ping` registers one, the peer's
-    /// `reach-pong` wakes it.
-    liveness: LivenessProbes,
 }
 
 impl CoreDaemon {
@@ -849,7 +845,6 @@ impl CoreDaemon {
             root,
             store,
             overlay,
-            liveness: LivenessProbes::new(),
         }
     }
 
@@ -876,7 +871,7 @@ impl RecvDaemon for CoreDaemon {
         #[cfg(unix)]
         {
             if matches!(req.kind, filament_peerloop::control::ReqKind::Ping { .. }) {
-                filament_peerloop::daemon_ctl::handle_warm_ping(conn, &self.liveness, req).await;
+                filament_peerloop::daemon_ctl::handle_warm_ping(conn, req).await;
                 return;
             }
         }
@@ -915,25 +910,6 @@ impl RecvDaemon for CoreDaemon {
         req: filament_peerloop::control::Req,
     ) {
         Self::reject(req, "warm bootstrap");
-    }
-    async fn reach_ping(&mut self, conn: &Conn, pid: &str, _v: &Value) {
-        conn.log.say(&format!(
-            "core: reach is not served in this profile (peer {pid})"
-        ));
-    }
-    async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        // Only a link that reaches the probed peer, by the rule that placed the
-        // probe, may wake it (see the CLI's `reach_pong`).
-        self.liveness.answered(&|peer: &str| filament_peerloop::conn::link_reaches(conn, pid, peer), pid, v);
-    }
-    fn peer_present(
-        &self,
-        _alive: bool,
-        _direct: bool,
-        _heard_ms: Option<u64>,
-        _idle_ms: u64,
-    ) -> bool {
-        false
     }
     async fn complete_warm_bootstrap(&mut self, _conn: &Conn, _pid: &str, _reply: &Value) {}
     fn reap_warm_bootstraps(&mut self) {}

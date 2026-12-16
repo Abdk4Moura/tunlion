@@ -13,7 +13,22 @@ A device's HISTORY is how it got where it is:
              the name the owner signed
   primary    holds an owner key (the first device after setup, or any owned
              device after `owner add`)
+  delegated  joined by the legacy signed invitation file (`filament-invite:v2:`,
+             `tunlion join <file>`), a flow only the PREVIOUS build has: a
+             delegated pairing record (caps [transfer], an expiry). It is NOT a
+             member and not one of the owner's devices: it keeps only its own
+             grant (transfer), so a send works and an exec is refused as
+             not-granted. The owner is offered exactly what the core's one rule
+             offers for such a record (`owner_actions_for`: remove, plus
+             unfreeze when frozen); rename and the rest are refused with a
+             reason. It is a starting state: only a device on the previous
+             build can reach it.
   revoked    removed by the owner
+
+A device also has a build: `head` (the build under test) or `previous` (the
+last release, or the parent commit). A fleet mid-upgrade has both; the rules
+below do not depend on the build, which is the point: a member is a member to
+every purpose whichever build answers.
 
 Membership is ONE notion: a device is a member iff its history is code, group,
 ownedkey or primary. Every purpose (L3 route, name, exec, send) asks it.
@@ -24,7 +39,9 @@ from dataclasses import dataclass, field, replace
 from itertools import product
 
 FRESH, CODE, GROUP, OWNEDKEY, PRIMARY, REVOKED = "fresh", "code", "group", "ownedkey", "primary", "revoked"
+DELEGATED = "delegated"
 MEMBER = {CODE, GROUP, OWNEDKEY, PRIMARY}
+HEAD, PREVIOUS = "head", "previous"
 OWNER_DEVICE = {CODE, OWNEDKEY, PRIMARY}
 
 
@@ -58,8 +75,10 @@ class State:
         return [l for l, _ in self.devs]
 
 
-def initial(labels) -> State:
-    return State(devs=tuple((l, Dev()) for l in sorted(labels)))
+def initial(labels, previous=()) -> State:
+    """A mesh with nothing in it. `previous` lists the devices running the
+    previous build (the starting state of an upgrade journey)."""
+    return State(devs=tuple((l, Dev(version=PREVIOUS if l in previous else HEAD)) for l in sorted(labels)))
 
 
 def is_member(s: State, l) -> bool:
@@ -121,6 +140,24 @@ def r_owned_join(s, d):
     return s.with_dev(d, replace(s.d(d), hist=OWNEDKEY, name=host_name(d)))
 
 
+def r_legacy_join(s, d):
+    """The legacy invitation file: the owner's previous build makes it
+    (`add --for device --via file`), the joiner's previous build claims it
+    (`join <file>`). The new build has no such flow."""
+    p = _joinable(s, d, "legacy")
+    _need(s.d(d).version == PREVIOUS, f"{d} is not on the previous build, which alone joins by invitation file")
+    _need([x for x in p if s.d(x).version == PREVIOUS], "no previous-build owner-key device to make the invitation")
+    return s.with_dev(d, replace(s.d(d), hist=DELEGATED, name=host_name(d)))
+
+
+def r_upgrade(s, d):
+    """The device's daemon is stopped and started again on the build under
+    test, in place: same config directory, same key, same records."""
+    _need(s.d(d).version == PREVIOUS, f"{d} is not on the previous build")
+    _need(s.d(d).online, f"{d} is offline")
+    return s.with_dev(d, replace(s.d(d), version=HEAD))
+
+
 def r_owner_add(s, d):
     _need(s.d(d).hist in (CODE, OWNEDKEY), f"{d} is not one of the owner's devices without an owner key")
     _need(s.d(d).online, f"{d} is offline")
@@ -128,14 +165,14 @@ def r_owner_add(s, d):
 
 
 def r_rename(s, d):
-    _need(is_member(s, d), f"{d} is not a member")
+    _need(is_member(s, d), f"{d} is not one of the owner's devices" if s.d(d).hist == DELEGATED else f"{d} is not a member")
     _need(primaries_online(s), "no owner-key device is online to sign it")
     n = s.d(d).renames + 1
     return s.with_dev(d, replace(s.d(d), name=f"{host_name(d)}-r{n}", renames=n, ghost=False))
 
 
 def r_remove(s, d):
-    _need(is_member(s, d), f"{d} is not a member")
+    _need(is_member(s, d) or s.d(d).hist == DELEGATED, f"{d} is not a member")
     others = [x for x in s.labels if x != d and s.d(x).hist == PRIMARY and s.d(x).online]
     _need(others, "removing needs another online owner-key device")
     g = frozenset(x for x in s.grants if d not in x)
@@ -199,6 +236,8 @@ RULES = {
     "code_join": (("d",), r_code_join),
     "group_join": (("d",), r_group_join),
     "owned_join": (("d",), r_owned_join),
+    "legacy_join": (("d",), r_legacy_join),
+    "upgrade": (("d",), r_upgrade),
     "owner_add": (("d",), r_owner_add),
     "rename": (("d",), r_rename),
     "remove": (("d",), r_remove),
@@ -314,8 +353,26 @@ def expect(s: State) -> dict:
     # A group-key member's name is whatever it calls itself, no owner signed one.
     named = [b for b in members if s.d(b).hist != GROUP]
     names = {a: {b: s.d(b).name + (NAME_SUFFIX if s.d(b).ghost and b != a else "") for b in named} for a in on}
+    # ONE membership: every purpose asks the engine and gets the answer the
+    # others get. A member is listed by every member's `devices`, is never met
+    # with "a device of another owner" and never has its l3-announce ignored as
+    # "not a member". (Two answers in one daemon is the fleet bug of F-fleet.)
+    listing, notice, ignored = {}, {}, {}
+    for a in on:
+        for b in ls:
+            if a == b:
+                continue
+            listing[f"{a}>{b}"] = b in members
+            if b in on:
+                notice[f"{a}>{b}"] = False
+                ignored[f"{a}>{b}"] = False
+    # What the owner is offered for a device the mesh does not count: only what
+    # the core's one rule offers for a legacy record (remove; unfreeze when frozen).
+    owner_actions = {b: ["remove"] for b in ls if s.d(b).hist == DELEGATED}
     return {
         "members": members,
+        "owner_actions": owner_actions,
+        "listing": listing, "notice": notice, "ignored": ignored,
         "l3": l3, "dns": dns, "links": links,
         "names": names,
         "exec": execs, "send": sends,
@@ -329,14 +386,15 @@ def _why(s, a, b, need_grant):
     """The outcome of an action from a to b, with the real reason."""
     if s.d(a).hist == REVOKED or s.d(b).hist == REVOKED:
         return "revoked"
-    if not is_member(s, a) or not is_member(s, b):
+    held = lambda x: is_member(s, x) or s.d(x).hist == DELEGATED   # a delegated device holds its own grant
+    if not held(a) or not held(b):
         return "not-member"
     if not s.d(a).online:
         return "offline"
     if not s.d(b).online or separated(s, a, b):
         return "offline"
-    if need_grant and (a, b) not in s.grants:
-        return "not-granted"
+    if need_grant and (DELEGATED in (s.d(a).hist, s.d(b).hist) or (a, b) not in s.grants):
+        return "not-granted"      # a delegated device holds transfer only: no exec either way
     return "ok"
 
 

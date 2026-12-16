@@ -278,7 +278,12 @@ impl RecvLoop<'_> {
         // snapshot published off the loop: never the store or its file lock
         // here. A hello of this owner never reaches this; an unverifiable
         // certificate is not "another owner" and is handled as before.
-        let vouched_key: Option<[u8; 32]> = if sibling_link && cross_owner {
+        // The access store's answer for the key this hello proves on THIS
+        // link: one of the owner's own devices. It decides admission whoever
+        // issued (or never issued) a certificate; a device that joined through
+        // the store has none, and is no stranger to its own mesh for that.
+        let store_owned = sibling_link && crate::recv::fleet::hello_store_owned(&v, &hello_cbs, access_cache);
+        let vouched_key: Option<[u8; 32]> = if sibling_link && cross_owner && !store_owned {
             owner.as_ref().and_then(|mine| {
                 let now_s = identity::now_secs();
                 hello_cbs
@@ -291,14 +296,15 @@ impl RecvLoop<'_> {
         };
         let mesh_vouched = vouched_key.is_some();
         match (cb, owner) {
-            (Some(cb), Some(owner)) => {
+            (Some(cb), owner) if store_owned || owner.is_some() => {
                 let now_s = identity::now_secs();
-                let mut verdict = fleet::verify_hello(&v, &cb, &owner, now_s);
+                let check = |cb: &[u8]| crate::recv::fleet::check_hello(&v, cb, owner, store_owned, now_s);
+                let mut verdict = check(&cb);
                 for (i, alt) in hello_cbs.iter().enumerate().skip(1) {
                     if verdict.is_ok() {
                         break;
                     }
-                    verdict = fleet::verify_hello(&v, alt, &owner, now_s);
+                    verdict = check(alt);
                     if verdict.is_ok() {
                         log.debug(&format!(
                             "fleet-hello from {pid} verified with retired nonce #{i}"
@@ -349,7 +355,7 @@ impl RecvLoop<'_> {
                     Ok(ok)
                         if sibling_link
                             && !ports.identity.device_cert_revoked(&ok.device_pub)
-                            && !ports.identity.sibling_admissible(&ok.device_pub) =>
+                            && !ports.identity.sibling_admissible(&ok.device_pub, host.now_secs()) =>
                     {
                         // Certificate fine, the access store does not
                         // hold the key as a member yet: not admitted.
@@ -791,7 +797,7 @@ impl RecvLoop<'_> {
                         // link (no fleet standing), so the cut and lapse
                         // sweeps end the link when its membership ends.
                         if let Some(proved) = vouched_key {
-                            conn.note_announced_key(&pid, proved);
+                            conn.bind_mesh_member(&pid, proved);
                             log.say_folded(&format!(
                                 "a device of another owner ({}) is connected through your mesh: it stays connected as a member of the mesh, not as one of your devices",
                                 &hex::encode(proved)[..16]
@@ -1127,7 +1133,7 @@ impl RecvLoop<'_> {
                                 let Some(link) = conn.link(&pid) else {
                                     return Ok(Step::NextPass);
                                 };
-                                let paired = link.expected_secret.is_some();
+                                let paired = crate::recv::fleet::pair_link(&conn, &pid, ports.identity.fleet_rv().as_deref());
                                 let transport_id = link.transport_id;
                                 let store = ports.store.clone();
                                 let identity = ports.identity.clone();
@@ -1278,20 +1284,27 @@ pub(in crate::recv::dispatch) struct AnnounceCheck<'a> {
 #[cfg(feature = "mesh")]
 pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) -> L3AnnounceOutcome {
     let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, paired, advertised } = check;
-    // ONE notion of "one of ours": a device the access engine counts a member
-    // (an owner's device, or a key member) may have an overlay route; a link
-    // that proves nothing else (no pair secret) and is no member buys none.
-    // The fleet certificate is not a second source: a device whose
-    // fleet-hello never verified is still a member if the registry says so.
+    // ONE notion of "one of ours", of its kind: an owner's device may have an
+    // overlay route; a member that joined with a group key is a member (no
+    // refusal) and has none; a link that proves nothing else (no pair secret)
+    // and is no member buys none. The fleet certificate is not a second
+    // source: a device whose fleet-hello never verified is still a member if
+    // the registry says so.
     if !paired {
-        match crate::access_gate::peer_is_member(host.as_ref(), access_cache, idev) {
+        use crate::access_gate::OverlayAdmission;
+        match crate::access_gate::peer_overlay(host.as_ref(), access_cache, idev) {
             Err(crate::access_gate::StoreBusy) => return L3AnnounceOutcome::Busy,
-            Ok(false) => {
+            Ok(OverlayAdmission::NotMember) => {
                 return L3AnnounceOutcome::RefuseNotMember {
                     message: format!("l3-announce from {who} ignored: this device is not a member of the mesh, so it has no overlay route"),
                 };
             }
-            Ok(true) => {}
+            Ok(OverlayAdmission::MemberNoRoute) => {
+                return L3AnnounceOutcome::MemberNoRoute {
+                    message: format!("l3-announce from {who}: a member that joined with a group key has no overlay route"),
+                };
+            }
+            Ok(OverlayAdmission::Route) => {}
         }
     }
     // Pinned-certificate and provisional-identity steps exist only for a

@@ -104,6 +104,8 @@ pub struct OwnerGrant {
     pub sentence: String,
     pub grantee: String,
     pub target: String,
+    /// The target device's key (64 hex) when the grant is on one device: how a client picks the grants of a device.
+    pub target_key: Option<String>,
     /// `files`, `folders`, `shell`, `connect` or `route:<cidr>`.
     pub verb: String,
     /// Its own end in Unix seconds; none: until revoked.
@@ -135,6 +137,7 @@ pub(crate) fn grants(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<OwnerGra
                 sentence: v.sentence,
                 grantee: v.grantee,
                 target: v.target,
+                target_key: v.target_key,
                 verb: v.verb,
                 until: v.until,
                 state: v.state.to_string(),
@@ -160,6 +163,37 @@ fn parse_key(hex_key: &str) -> Result<DeviceKey, CoreError> {
         .ok()
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| CoreError::Usage("the device key must be 64 hex characters".into()))
+}
+
+fn verb_of(kind: OwnerActionKind) -> Option<filament_peerloop::owner_actions::OwnerVerb> {
+    use filament_peerloop::owner_actions::OwnerVerb as V;
+    match kind {
+        OwnerActionKind::Rename => Some(V::Rename),
+        OwnerActionKind::Freeze => Some(V::Freeze),
+        OwnerActionKind::Unfreeze => Some(V::Unfreeze),
+        OwnerActionKind::Remove => Some(V::Remove),
+        _ => None,
+    }
+}
+
+/// The owner actions that apply to the device with `device_key`, in the order a
+/// page lists them: the shared rule (`filament_peerloop::owner_actions`), which
+/// `begin` refuses by too. Empty for this phone itself.
+pub(crate) fn applicable(dir: &Path, device_key: &str) -> Result<Vec<OwnerActionKind>, CoreError> {
+    use filament_peerloop::owner_actions::OwnerVerb as V;
+    let me = owner_key::self_device_key(dir).ok_or_else(|| CoreError::Identity("this phone has no device key yet".into()))?;
+    let ps = owner_key::open_rooted_store(dir)?
+        .ok_or_else(|| CoreError::Refused("this phone is not one of your devices yet".into()))?;
+    let device = parse_key(device_key)?;
+    Ok(filament_peerloop::owner_actions::applicable(&ps, &me, &device, now_utc_secs())
+        .into_iter()
+        .map(|v| match v {
+            V::Rename => OwnerActionKind::Rename,
+            V::Freeze => OwnerActionKind::Freeze,
+            V::Unfreeze => OwnerActionKind::Unfreeze,
+            V::Remove => OwnerActionKind::Remove,
+        })
+        .collect())
 }
 
 fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result<Plan, CoreError> {
@@ -199,6 +233,9 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
     }
     let name = owner_key::record_name(dir, &device).unwrap_or_else(|| "a device".into());
     let shown = format!("{name} ({})", &device_id(&device)[..8]);
+    if let Some(why) = verb_of(req.kind).and_then(|v| filament_peerloop::owner_actions::refusal_in(&ps, &me, &device, v, &shown, now)) {
+        return Err(CoreError::Usage(why));
+    }
     match req.kind {
         OwnerActionKind::Revoke => unreachable!("a revoke is planned above"),
         OwnerActionKind::Remove => {
@@ -245,9 +282,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
                 .into_iter()
                 .map(|(h, _)| Object::Unfreeze { freeze: h })
                 .collect();
-            if frozen.is_empty() {
-                return Err(CoreError::Refused(format!("{name} is not frozen")));
-            }
+            debug_assert!(!frozen.is_empty(), "the shared rule offers an unfreeze only for a frozen device");
             let screen = OwnerActionScreen {
                 title: format!("Unfreeze {shown}"),
                 lines: vec![

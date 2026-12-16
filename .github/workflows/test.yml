@@ -1401,11 +1401,25 @@ jobs:
         shell: bash
         run: cargo test --profile ci-test --locked --test pty_flows -- --ignored --nocapture --test-threads=1
 
+  # The deploy gate: the rule book on a real mesh (the fixed journeys, including the
+  # fleet-shaped ones that start from the previous build, random sequences) and in the
+  # simulator, with the gate report. A red here is a red run. A pull request runs
+  # the same jobs at a smaller sequence budget; a push to main and a manual run
+  # run the full one.
+  mesh-matrix:
+    needs: changes
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
+    uses: ./.github/workflows/mesh-matrix.yml
+    with:
+      shards: ${{ github.event_name == 'pull_request' && '2' || '5' }}
+      seqs_per_shard: ${{ github.event_name == 'pull_request' && '10' || '20' }}
+      sim_seqs: ${{ github.event_name == 'pull_request' && '2000' || '10000' }}
+
   # Fail fast on a red push, and re-run what that cancelled once a re-run
   # passes (fail-fast.yml says why this removes nothing a merge needs). The
   # only job here with actions: write; it runs no pull request code.
   fail-fast:
-    needs: [test, test-crates-peerloop, test-crates-rest, test-l3, test-windows-cli, test-windows-crates, cross-build, pty-flows]
+    needs: [test, test-crates-peerloop, test-crates-rest, test-l3, test-windows-cli, test-windows-crates, cross-build, pty-flows, mesh-matrix]
     if: ${{ always() && github.event_name == 'pull_request' }}
     permissions:
       actions: write

@@ -231,20 +231,17 @@ pub(crate) fn vouch_decision(a: Option<&VouchSide>, b: Option<&VouchSide>) -> Vo
 /// known here.
 fn vouch_side(name: &str) -> Option<VouchSide> {
     let key = crate::device_cert_for(name).map(|c| c.device_pub)?;
-    let dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes().ok();
-    let enrolled = filament_peerloop::access_store::PersistentAccessStore::open(&dir)
-        .ok()
-        .filter(|_| filament_peerloop::access_store::PersistentAccessStore::exists(&dir))
-        .is_some_and(|ps| {
-            filament_peerloop::access_store::is_owner_enrolled(
-                ps.store(),
-                me.as_ref(),
-                ps.local_state(),
-                &key,
-                crate::capability::now_secs(),
-            )
-        });
+    let enrolled = crate::access_book::read_active(|ps| {
+        filament_peerloop::access_store::is_owner_enrolled(
+            ps.store(),
+            me.as_ref(),
+            ps.local_state(),
+            &key,
+            crate::capability::now_secs(),
+        )
+    })
+    .unwrap_or(false);
     Some(VouchSide { name: name.to_string(), enrolled })
 }
 
