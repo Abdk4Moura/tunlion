@@ -476,6 +476,37 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         catch (error: CoreException) { coreFailure(error).message }
     }
 
+    private fun nativeRequest(r: CoreOwnerActionRequest) = uniffi.tunlion_core.OwnerActionRequest(
+        kind = when (r.kind) {
+            CoreOwnerActionKind.REMOVE -> uniffi.tunlion_core.OwnerActionKind.REMOVE
+            CoreOwnerActionKind.UNFREEZE -> uniffi.tunlion_core.OwnerActionKind.UNFREEZE
+            CoreOwnerActionKind.RENAME -> uniffi.tunlion_core.OwnerActionKind.RENAME
+            CoreOwnerActionKind.FREEZE -> uniffi.tunlion_core.OwnerActionKind.FREEZE
+            CoreOwnerActionKind.REVOKE -> uniffi.tunlion_core.OwnerActionKind.REVOKE
+            CoreOwnerActionKind.NEVER -> uniffi.tunlion_core.OwnerActionKind.NEVER
+        },
+        deviceKey = r.deviceKey, newName = r.newName, grant = r.grant, verb = r.verb)
+
+    /** The phone's offset from UTC: a fact the core cannot read, used to word dates. */
+    private fun utcOffsetMinutes(): Int = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
+
+    override suspend fun ownerActionBegin(request: CoreOwnerActionRequest): CoreOwnerActionResult<CoreOwnerActionScreen> =
+        withContext(Dispatchers.IO) {
+            try {
+                val s = session.ownerActionBegin(nativeRequest(request), utcOffsetMinutes())
+                CoreOwnerActionResult.Ok(CoreOwnerActionScreen(s.title, s.lines,
+                    s.items.map { CoreOwnerActionItem(it.id, it.text, it.keepable, it.keep, it.whyNot) }, s.question, s.defaultYes))
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: CoreException) { CoreOwnerActionResult.Failed(coreFailure(error).message) }
+        }
+
+    override suspend fun ownerActionAnswer(request: CoreOwnerActionRequest, keep: List<String>, consent: Boolean): CoreOwnerActionResult<List<String>> =
+        withContext(Dispatchers.IO) {
+            try { CoreOwnerActionResult.Ok(session.ownerActionAnswer(nativeRequest(request), keep, consent, utcOffsetMinutes()).lines) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: CoreException) { CoreOwnerActionResult.Failed(coreFailure(error).message) }
+        }
+
     private fun mapFailureKind(kind: uniffi.tunlion_core.CoreErrorKind?): CoreErrorKind = when (kind) {
         uniffi.tunlion_core.CoreErrorKind.USAGE -> CoreErrorKind.INVALID_INPUT
         uniffi.tunlion_core.CoreErrorKind.UNREACHABLE -> CoreErrorKind.UNREACHABLE
@@ -665,6 +696,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             // W7 words, never an ISO timestamp: the row reads "access ends Wed 13 Jan 2027 08:50".
             expiry = access.expiresAt?.let { "access ends " + whenWords(it.toLong()) },
             revoked = access.revoked,
+            deviceKey = access.deviceKey,
             actions = actions,
         )
     }
