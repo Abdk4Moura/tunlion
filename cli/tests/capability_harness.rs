@@ -1803,6 +1803,7 @@ fn shell_daemon_live_pairing_no_restart() {
     h.daemon_b = Some(child_b);
     h.daemon_a_log = log_a;
     h.daemon_b_log = log_b;
+    // allowance: time (the daemons must SURVIVE a startup with nothing paired; the span they survive is the subject)
     std::thread::sleep(Duration::from_secs(4));
 
     // Assertion 1: both daemons survived the empty-devices startup.
@@ -2057,6 +2058,7 @@ fn warm_all_makes_first_contact_warm() {
 
     // Assertion 5: WARM HOLDS ACROSS IDLE (repeat after 20s)
     eprintln!("warm_all: waiting 20s then re-pinging...");
+    // allowance: time (warm must HOLD across 20s of idle; the idle span is the subject)
     std::thread::sleep(Duration::from_secs(20));
     let mut ping_proc2 = Command::new(&bin)
         .env("TUNLION_DIRECT", &direct_flag)
@@ -2845,6 +2847,7 @@ fn expired_invitation_refused_as_expired() {
     );
 
     // Let the 2s TTL lapse, then claim from a clean joiner.
+    // allowance: time (the 2s invitation TTL must lapse; the lapse is the subject)
     std::thread::sleep(Duration::from_secs(4));
     let clean = clean_joiner_dir(&h, "c");
     let join = Command::new(&bin)

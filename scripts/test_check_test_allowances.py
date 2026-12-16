@@ -102,4 +102,10 @@ check_existing("a sleep in a comment is not a finding",
 check_existing("a marker on a closed issue fails",
                "// allowance: #999 old\nstd::thread::sleep(Duration::from_secs(1));\n", True, 1)
 
+check_existing("a time-is-the-subject marker exempts a sleep",
+               "// allowance: time (the 2s TTL must lapse)\nstd::thread::sleep(Duration::from_secs(4));\n", False, 0)
+check("a time-marked added sleep passes",
+      diff_of("cli/tests/x.rs", ["// allowance: time (an idle hold)", "std::thread::sleep(Duration::from_secs(20));"]),
+      False)
+
 print("test_check_test_allowances: all fixtures pass")
