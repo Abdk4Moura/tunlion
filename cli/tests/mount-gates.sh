@@ -89,6 +89,10 @@ start_boxb() {
 }
 BPID=""
 start_boxb
+# boxa is one of boxb's devices: it reaches boxb over the link its own daemon holds.
+access_daemon_up "$DA" boxa "$WORK/upA.log" || { echo "setup: boxa daemon failed"; exit 2; }
+pids+=("$ACCESS_DAEMON_PID")
+access_link_up "$DA" "$DB" || echo "## boxa holds no link to boxb"
 
 A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_L2=1 TUNLION_NAME=boxa)
 
