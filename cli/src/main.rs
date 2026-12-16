@@ -1716,9 +1716,17 @@ fn down_cmd() -> Result<()> {
             // when no manager owns the daemon (a foreground `up`, or a
             // non-service-managed box).
             let mut note_override: Option<&str> = None;
+            let mut launchd_note: Option<String> = None;
             match platform::ask_daemon_to_stop(pid) {
                 Ok(platform::StopAsk::UseSignals) => {
-                    if !stop_managed_service(pid) {
+                    // A launchd job is restarted by `KeepAlive` when its process
+                    // ends, so it is unloaded, not killed.
+                    match runtime_support::stop_launchd_service(pid) {
+                        Ok(Some(target)) => launchd_note = Some(runtime_support::launchd_unloaded_note(&target)),
+                        Err(why) => bail!("could not stop the daemon: {why}. The pidfile is kept."),
+                        Ok(None) => {}
+                    }
+                    if launchd_note.is_none() && !stop_managed_service(pid) {
                         let status = crate::platform::command("kill").arg(pid.to_string()).status()?;
                         // A failed kill leaves the daemon running. Saying
                         // "stopped" and deleting the pidfile would hide it from
@@ -1799,9 +1807,10 @@ fn down_cmd() -> Result<()> {
                 }
             };
             ui::say(&format!(
-                "  {} stopped (pid {pid}){}{extra}",
+                "  {} stopped (pid {pid}){}{extra}{}",
                 ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-                note_override.unwrap_or_else(|| how.note())
+                note_override.unwrap_or_else(|| how.note()),
+                launchd_note.unwrap_or_default()
             ));
             Ok(())
         }
