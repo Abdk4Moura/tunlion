@@ -114,6 +114,10 @@ impl MeshTunnel for SimMesh {
             }
         }
     }
+    async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool {
+        let g = self.last_seq.lock().unwrap_or_else(|e| e.into_inner());
+        !matches!(g.get(pubkey), Some(&last) if seq <= last)
+    }
     async fn add_peer(
         &self,
         pid: &str,

@@ -1086,7 +1086,7 @@ impl NodeState {
             }
             for name in &self.removed {
                 if let Some(m) = fleet.member(name) {
-                    owner(Object::Enrol { device: m.device_pub(), until: None, name: None })?;
+                    owner(Object::Enrol { device: m.device_pub(), until: None, name: Some(name.to_string()) })?;
                     owner(Object::Remove { device: m.device_pub() })?;
                 }
             }

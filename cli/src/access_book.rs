@@ -55,21 +55,11 @@ impl Stamp {
                 .map(|f| {
                     std::fs::metadata(dir.join(f))
                         .ok()
-                        .map(|m| (m.len(), m.modified().ok(), inode(&m)))
+                        .map(|m| (m.len(), m.modified().ok(), crate::platform::file_inode(&m)))
                 })
                 .collect(),
         )
     }
-}
-
-#[cfg(unix)]
-fn inode(m: &std::fs::Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::ino(m)
-}
-
-#[cfg(not(unix))]
-fn inode(_: &std::fs::Metadata) -> u64 {
-    0
 }
 
 struct Held {
