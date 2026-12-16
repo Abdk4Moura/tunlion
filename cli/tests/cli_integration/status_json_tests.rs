@@ -31,6 +31,9 @@ fn status_json_is_one_line() {
     assert_eq!(v["health"], "not_running");
 }
 
+/// The supervisor protocol is a unix datagram socket (`sdnotify` is a no-op
+/// off unix), so there is no supervisor to play on Windows.
+#[cfg(unix)]
 #[test]
 fn supervised_up_without_ready_pipe_reaches_serving() {
     let dir = std::env::temp_dir().join(format!("tunlion-supervised-up-{}", std::process::id()));
