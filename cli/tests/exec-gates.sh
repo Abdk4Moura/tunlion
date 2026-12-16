@@ -131,11 +131,7 @@ start_acceptor() { # [log file name, default up.log]
 start_initiator() {
   access_daemon_up "$DA" boxa "$WORK/upA.log" || return 1
   [ -n "${ACCESS_DAEMON_PID:-}" ] && pids+=("$ACCESS_DAEMON_PID")
-  local _
-  for _ in $(seq 1 40); do
-    grep -qE "warm-hold: (established connection to|skip) 'boxb'" "$WORK/upA.log" && return 0
-    sleep 0.5
-  done
+  access_link_up "$DA" "$DB"
 }
 
 # ===================================================================== GATE A ==

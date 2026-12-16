@@ -10,9 +10,8 @@
 # Logs are $WORK/TAG.owner.log and $WORK/TAG.join.log; returns 0 when the owner
 # said the device is one of its own. Needs $BIN, $SERVER and $WORK.
 _ceremony_wait() {  # $1 file, $2 regex, $3 seconds
-  local _
-  for _ in $(seq 1 $(( $3 * 2 ))); do grep -qE "$2" "$1" 2>/dev/null && return 0; sleep 0.5; done
-  return 1
+  # Returns when the line is in the file: tail -F blocks on the file's own writes.
+  grep -qE "$2" < <(timeout "$3" tail -n +1 -F "$1" 2>/dev/null)
 }
 own_device_by_code() {
   local od=$1 jd=$2 tag=$3 ofd jfd code="" ocmd jcmd p; local -a cpids=()

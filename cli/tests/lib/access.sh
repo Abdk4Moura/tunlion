@@ -115,16 +115,12 @@ access_allow() {
 # starts that daemon here, once. Waits until it answers; the pid is in
 # ACCESS_DAEMON_PID for the gate's own cleanup.
 access_daemon_up() {
-  local d=$1 name=$2 log=$3 drop _
-  if env TUNLION_CONFIG_DIR="$d" "$BIN" --server "$SERVER" status --json 2>/dev/null | grep -q '"responding": *true\|"responding":true'; then return 0; fi
+  local d=$1 name=$2 log=$3 drop
   drop="$d.drop"; mkdir -p "$drop"
-  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$d" TUNLION_NAME="$name" "$BIN" up --dir "$drop" --server "$SERVER" >"$log" 2>&1 &
-  ACCESS_DAEMON_PID=$!
-  for _ in $(seq 1 60); do
-    env TUNLION_CONFIG_DIR="$d" "$BIN" --server "$SERVER" status --json 2>/dev/null | grep -q '"responding": *true\|"responding":true' && return 0
-    sleep 0.5
-  done
-  echo "access fixture: the daemon of $name never answered"; tail -5 "$log"; return 1
+  # `up --detach` returns when the daemon is running (or says one already is).
+  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$d" TUNLION_NAME="$name" "$BIN" up --detach --dir "$drop" --server "$SERVER" >"$log" 2>&1 \
+    || { echo "access fixture: the daemon of $name did not start"; tail -5 "$log"; return 1; }
+  ACCESS_DAEMON_PID=$(env TUNLION_CONFIG_DIR="$d" "$BIN" --server "$SERVER" status --json 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('pid') or '')")
 }
 
 access_freeze() {
@@ -146,17 +142,9 @@ access_pending_arm() {
   ACCESS_PENDING=$((ACCESS_PENDING + 1))
 }
 
-# $1 dir, $2 peer dir. Wait until $1's daemon holds a live link to the device
-# at $2 (its `devices` row for that key says online), up to 45 s.
+# $1 dir, $2 peer dir. Block until $1's daemon holds a direct link to the
+# device at $2: `reach --until-direct` returns on that event.
 access_link_up() {
-  local d=$1 peer=$2 key _
-  key=$(access_key "$peer")
-  for _ in $(seq 1 90); do
-    env TUNLION_CONFIG_DIR="$d" "$BIN" devices --json 2>/dev/null | python3 -c "
-import json,sys
-rows=json.load(sys.stdin).get('data',{}).get('devices',[])
-sys.exit(0 if any(r.get('key')==sys.argv[1] and r.get('online') for r in rows) else 1)" "$key" && return 0
-    sleep 0.5
-  done
-  return 1
+  local d=$1 peer=$2
+  env TUNLION_CONFIG_DIR="$d" "$BIN" reach "$(access_key "$peer")" --until-direct --timeout 45 >/dev/null 2>&1
 }

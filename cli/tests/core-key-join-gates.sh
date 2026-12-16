@@ -198,7 +198,7 @@ OWN11=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$DA" NO_C
 script -qec "$OWN11" /dev/null <&7 >"$WORK/k11owner.log" 2>&1 &
 FIX_PIDS+=($!)
 waitfor() {  # $1 = file, $2 = regex, $3 = seconds
-  for _ in $(seq 1 $(( $3 * 2 ))); do grep -qE "$2" "$1" 2>/dev/null && return 0; sleep 0.5; done; return 1
+  grep -qE "$2" < <(timeout "$3" tail -n +1 -F "$1" 2>/dev/null)
 }
 CODE11=""
 if waitfor "$WORK/k11owner.log" "press Enter for a generated pair" 30; then

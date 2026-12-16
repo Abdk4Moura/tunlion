@@ -27,10 +27,6 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
-# shellcheck source=cli/tests/lib/backend.sh
-source "$HERE/lib/backend.sh"
-# shellcheck source=cli/tests/lib/access.sh
-source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 PORT=8195
 SERVER="http://127.0.0.1:$PORT"
@@ -38,30 +34,18 @@ PYV="${TUNLION_TEST_VENV:-python3}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/wt-login-accounts.XXXXXX")"
 chmod 755 "$WORK"
 ME="$(id -un)"
+DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB"
 
 PASS=0; FAIL=0
 say() { printf '\n\033[1m== login accounts gate %s ==\033[0m\n' "$*"; }
 ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }
 
-pids=()
-cleanup() {
-  backend_stop "${BACKEND_PID:-}"
-  for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null; done
-}
-trap cleanup EXIT
+# shellcheck source=cli/tests/lib/fixture.sh
+. "$HERE/lib/fixture.sh"
+trap fixture_cleanup EXIT
+start_backend
 
-for pid in $(ss -tlnp 2>/dev/null | grep ":$PORT " | grep -oP 'pid=\K[0-9]+' | sort -u); do kill "$pid" 2>/dev/null; done
-sleep 1
-backend_start "$CLI_DIR/../backend" "$PYV" "$WORK/backend.log" \
-  PORT=$PORT FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 \
-  FIL_CLAIM_LIMIT=1000000 FIL_PING_TIMEOUT=120 FIL_PING_INTERVAL=25
-pids+=("$BACKEND_PID")
-for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
-curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
-[ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build --release)"; exit 2; }
-
-DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB"
 access_pair "$DA" boxa "$DB" boxb || { echo "setup: pairing boxa and boxb failed"; exit 2; }
 access_root "$DB" || { echo "setup: access store on boxb failed"; exit 2; }
 access_allow "$DB" "$DA" shell >"$WORK/grant.log" 2>&1 || { echo "setup: the shell grant failed"; cat "$WORK/grant.log"; exit 2; }
@@ -70,7 +54,7 @@ A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa)
 # The initiator's daemon holds the link a member reaches boxb over.
 start_initiator() {
   access_daemon_up "$DA" boxa "$WORK/upA.log" || return 1
-  [ -n "${ACCESS_DAEMON_PID:-}" ] && pids+=("$ACCESS_DAEMON_PID")
+  [ -n "${ACCESS_DAEMON_PID:-}" ] && FIX_PIDS+=("$ACCESS_DAEMON_PID")
   return 0
 }
 run_exec() { # account-at-device, then the command; sets OUT RC and leaves stderr in $WORK/x.err
@@ -81,9 +65,9 @@ run_exec() { # account-at-device, then the command; sets OUT RC and leaves stder
 # ===================================================================== GATE N ==
 say N
 env TUNLION_L2=1 TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb \
-  "$BIN" up --dir "$WORK/Bdrop" --server "$SERVER" >"$WORK/upB.log" 2>&1 &
-BPID=$!; pids+=("$BPID")
-sleep 3
+  "$BIN" up --detach --dir "$WORK/Bdrop" --server "$SERVER" >"$WORK/upB.log" 2>&1 || { echo "setup: boxb's daemon did not start"; exit 2; }
+BPID=$(env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" status --json | python3 -c "import json,sys; print(json.load(sys.stdin)['pid'])")
+FIX_PIDS+=("$BPID")
 start_initiator || { echo "setup: boxa's daemon did not start"; exit 2; }
 access_link_up "$DA" "$DB" || echo "## the link to boxb is not up yet"
 
@@ -104,7 +88,7 @@ env TUNLION_CONFIG_DIR="$DB" "$BIN" grant "$KEYA" shell --on "$ME@$KEYB" --json 
 access_confirm "$DB"
 GRANTS=$(env TUNLION_CONFIG_DIR="$DB" "$BIN" grants 2>&1)
 if grep -q "as $ME" <<<"$GRANTS"; then ok "N2: grants names the accounts the grant covers"; else bad "N2: grants does not show the account set"; echo "$GRANTS" | head; fi
-kill "$BPID" 2>/dev/null
+env TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >/dev/null 2>&1
 
 # ===================================================================== GATE R ==
 say R
@@ -123,12 +107,11 @@ else
     rm -f "$DR/up.pid" "$DR"/*.sock "$DR/exec.groups"
     "${AS_ROOT[@]}" env HOME="$RHOME" XDG_CONFIG_HOME="$RHOME/.config" TUNLION_L2=1 RUNTIME_DIRECTORY="$RRT" \
       TUNLION_CONFIG_DIR="$DR" TUNLION_NAME=boxb \
-      "$BIN" up --dir "$RDROP" --server "$SERVER" --shell-user "$ME,nobody" >"$WORK/upR.log" 2>&1 &
-    sleep 5
+      "$BIN" up --detach --dir "$RDROP" --server "$SERVER" --shell-user "$ME,nobody" >"$WORK/upR.log" 2>&1
   }
   stop_root_acceptor() {
-    for p in $(pgrep -f -- "--dir $RDROP" 2>/dev/null); do "${AS_ROOT[@]}" kill "$p" 2>/dev/null; done
-    sleep 1
+    "${AS_ROOT[@]}" env HOME="$RHOME" XDG_CONFIG_HOME="$RHOME/.config" RUNTIME_DIRECTORY="$RRT" \
+      TUNLION_CONFIG_DIR="$DR" "$BIN" down --yes >/dev/null 2>&1
   }
   # A plain grant: the default account only.
   start_root_acceptor

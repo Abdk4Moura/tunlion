@@ -263,7 +263,7 @@ say E2
 # boxc is one of boxb's devices too: its own daemon holds the link it uses.
 access_daemon_up "$DC" boxc "$WORK/upC.log" || echo "## boxc daemon did not come up"
 pids+=("$ACCESS_DAEMON_PID")
-for _ in $(seq 1 60); do grep -qE "warm-hold: (established connection to|skip) 'boxb'" "$WORK/upC.log" 2>/dev/null && break; sleep 0.5; done
+access_link_up "$DC" "$DB" || echo "## boxc holds no link to boxb"
 OUTE2P=$(timeout 30 env TUNLION_CONFIG_DIR="$DC" TUNLION_NAME=boxc "$BIN" --server "$SERVER" shell boxb -- 'echo BEFORE-GRANT' 2>"$WORK/E2p.err" </dev/null)
 rcE2P=$?
 access_allow "$DB" "$DC" shell >"$WORK/grant2.log" 2>&1; rcG2=$?
