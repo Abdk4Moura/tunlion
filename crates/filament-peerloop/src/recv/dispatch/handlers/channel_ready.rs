@@ -394,56 +394,30 @@ impl RecvLoop<'_> {
                         // channel binding and possession; none of those
                         // stop a genuine announce being replayed onto
                         // the SAME channel later.
-                        if fleet_bind::is_own_device(&pending.pubkey, host.overlay_pubkey().ok()) {
-                            // Our own overlay key, from a peer: never a
-                            // route to install.
-                            log.debug(&format!(
-                                "  l3-announce from {pid} ignored: {}",
-                                fleet_bind::OWN_DEVICE_KEY
-                            ));
-                            fleet_step(
-                                log.as_ref(),
-                                daemon,
-                                fleet_trace.as_deref(),
-                                &conn,
-                                &pid,
-                                "ignored",
-                                concat!("announce-", "own-device-key"),
-                                "none",
-                                "none",
-                            );
-                        } else if !crate::recv::fleet::route_ok(
-                            &conn,
-                            &pid,
-                            pending.relay_datagrams,
-                        ) {
-                            log.debug(&format!(
-                                "  l3-announce from {pid} ignored: relayed link and peer does not advertise relay datagrams"
-                            ));
-                        } else if overlay_key_refused(
-                            &ports,
-                            host.as_ref(),
-                            &pending.pubkey,
-                        ) {
-                            // The overlay key IS the device key: a
-                            // revoked or forgotten device gets no route.
-                            log.debug(&format!(
-                                "  l3-announce from {pid} ignored: its key is revoked here"
-                            ));
-                        } else if super::control_links::check_peer_cut(access_cache, &pending.pubkey) {
-                            log.debug(&format!(
-                                "  l3-announce replay for {pid} refused: cut in access store"
-                            ));
-                        } else if !crate::recv::fleet::pair_link(&conn, &pid, ports.identity.fleet_rv().as_deref())
-                            && access_cache.overlay_admission_now(&pending.pubkey)
-                                != crate::access_gate::OverlayAdmission::Route
-                        {
+                        let facts = super::super::announce_gate::AnnounceFacts {
+                            seq: pending.seq,
+                            own_device_key: fleet_bind::is_own_device(&pending.pubkey, host.overlay_pubkey().ok()),
+                            key_refused: overlay_key_refused(&ports, host.as_ref(), &pending.pubkey),
+                            cut_in_store: super::control_links::check_peer_cut(access_cache, &pending.pubkey),
+                            route_carries_datagrams: crate::recv::fleet::route_ok(&conn, &pid, pending.relay_datagrams),
                             // The same admission as the live announce
                             // (`announce_store_check`): a route is for an
                             // owner's device, or a link with a pair secret.
-                            log.debug(&format!(
-                                "  l3-announce replay for {pid} gets no overlay route: not one of the owner's devices"
-                            ));
+                            no_route_for_sender: !crate::recv::fleet::pair_link(&conn, &pid, ports.identity.fleet_rv().as_deref())
+                                && access_cache.overlay_admission_now(&pending.pubkey)
+                                    != crate::access_gate::OverlayAdmission::Route,
+                            seq_fresh: true,
+                        };
+                        if let super::super::announce_gate::AnnounceVerdict::Refuse(why) =
+                            super::super::announce_gate::judge_announce(&facts)
+                        {
+                            // Our own overlay key, from a peer: never a route
+                            // to install. A revoked or forgotten device gets
+                            // none either (the overlay key IS the device key).
+                            log.debug(&why.log_text(&pid));
+                            if let Some(step) = why.fleet_step() {
+                                fleet_step(log.as_ref(), daemon, fleet_trace.as_deref(), &conn, &pid, "ignored", step, "none", "none");
+                            }
                         } else if l3.accept_seq(&pending.pubkey, pending.seq).await {
                             let l3_name = crate::mesh::l3_peer_name(
                                 conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
@@ -468,10 +442,7 @@ impl RecvLoop<'_> {
                                 });
                             }
                         } else {
-                            log.debug(&format!(
-                                "  l3-announce from {pid} ignored: stale sequence {}",
-                                pending.seq
-                            ));
+                            log.debug(&super::super::announce_gate::AnnounceRefusal::StaleSequence(pending.seq).log_text(&pid));
                         }
                     }
                 }

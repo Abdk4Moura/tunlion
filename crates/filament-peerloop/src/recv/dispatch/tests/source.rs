@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 /// so a scan over it cannot match its own needles, test names or messages.
 const PRODUCTION: &[(&str, &str)] = &[
     ("dispatch.rs", include_str!("../../dispatch.rs")),
+    ("dispatch/announce_gate.rs", include_str!("../announce_gate.rs")),
     ("dispatch/binding.rs", include_str!("../binding.rs")),
     ("dispatch/code_stream.rs", include_str!("../code_stream.rs")),
     ("dispatch/completion.rs", include_str!("../completion.rs")),

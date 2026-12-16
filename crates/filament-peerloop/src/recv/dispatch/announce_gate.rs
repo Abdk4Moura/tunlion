@@ -1,4 +1,3 @@
-#![allow(dead_code)] // wired by the handlers once fresh-mesh pushes its announce change
 //! The one decision about a VERIFIED `l3-announce`: take it or refuse it, and
 //! in the words the log says it in.
 //!
@@ -30,6 +29,9 @@ pub(in crate::recv::dispatch) struct AnnounceFacts {
     pub cut_in_store: bool,
     /// The link is direct, or the peer advertises relay datagrams (`route_ok`).
     pub route_carries_datagrams: bool,
+    /// The sender is no owner's device and the link carries no pair secret, so
+    /// the store gives it no overlay route (`overlay_admission_now`).
+    pub no_route_for_sender: bool,
     /// The sequence is newer than the last one installed for the key.
     pub seq_fresh: bool,
 }
@@ -40,6 +42,7 @@ pub(in crate::recv::dispatch) enum AnnounceRefusal {
     KeyRevoked,
     CutInStore,
     RelayedWithoutDatagrams,
+    NoOverlayRoute,
     StaleSequence(u64),
 }
 
@@ -62,6 +65,8 @@ pub(in crate::recv::dispatch) fn judge_announce(f: &AnnounceFacts) -> AnnounceVe
         CutInStore
     } else if !f.route_carries_datagrams {
         RelayedWithoutDatagrams
+    } else if f.no_route_for_sender {
+        NoOverlayRoute
     } else if !f.seq_fresh {
         StaleSequence(f.seq)
     } else {
@@ -77,9 +82,21 @@ impl AnnounceRefusal {
             Self::OwnDeviceKey => crate::recv::fleet_bind::OWN_DEVICE_KEY.to_string(),
             Self::KeyRevoked | Self::CutInStore => "its key is revoked here".to_string(),
             Self::RelayedWithoutDatagrams => "relayed link and peer does not advertise relay datagrams".to_string(),
+            Self::NoOverlayRoute => "gets no overlay route: not one of the owner's devices".to_string(),
             Self::StaleSequence(seq) => format!("stale sequence {seq}"),
         };
         format!("  l3-announce from {pid} ignored: {why}")
+    }
+
+    /// The line for a route withheld where it would install (`who` is the
+    /// peer's name): the same reason, said at the install.
+    pub(in crate::recv::dispatch) fn withheld_text(&self, who: &str) -> String {
+        match self {
+            Self::RelayedWithoutDatagrams => {
+                format!("  L3 route for {who} withheld: relayed link and peer does not advertise relay datagrams")
+            }
+            other => other.log_text(who),
+        }
     }
 
     /// The fleet trace step the own-key refusal files, when it files one.
@@ -99,6 +116,7 @@ mod tests {
             key_refused: false,
             cut_in_store: false,
             route_carries_datagrams: true,
+            no_route_for_sender: false,
             seq_fresh: true,
         }
     }
@@ -117,6 +135,7 @@ mod tests {
         assert_eq!(one(AnnounceFacts { key_refused: true, ..clean() }), r(KeyRevoked));
         assert_eq!(one(AnnounceFacts { cut_in_store: true, ..clean() }), r(CutInStore));
         assert_eq!(one(AnnounceFacts { route_carries_datagrams: false, ..clean() }), r(RelayedWithoutDatagrams));
+        assert_eq!(one(AnnounceFacts { no_route_for_sender: true, ..clean() }), r(NoOverlayRoute));
         assert_eq!(one(AnnounceFacts { seq_fresh: false, ..clean() }), r(StaleSequence(7)));
     }
 
@@ -124,7 +143,7 @@ mod tests {
     /// relay, and only then the sequence. A stale sequence is the last thing
     /// said, so a refused announce is never reported as a replay.
     #[test]
-    fn the_order_is_own_key_revoked_cut_relay_then_sequence() {
+    fn the_order_is_own_key_revoked_cut_relay_admission_then_sequence() {
         use AnnounceRefusal::*;
         let mut f = AnnounceFacts {
             seq: 1,
@@ -132,6 +151,7 @@ mod tests {
             key_refused: true,
             cut_in_store: true,
             route_carries_datagrams: false,
+            no_route_for_sender: true,
             seq_fresh: false,
         };
         let mut said = Vec::new();
@@ -143,10 +163,11 @@ mod tests {
                 KeyRevoked => f.key_refused = false,
                 CutInStore => f.cut_in_store = false,
                 RelayedWithoutDatagrams => f.route_carries_datagrams = true,
+                NoOverlayRoute => f.no_route_for_sender = false,
                 StaleSequence(_) => f.seq_fresh = true,
             }
         }
-        assert_eq!(said, [OwnDeviceKey, KeyRevoked, CutInStore, RelayedWithoutDatagrams, StaleSequence(1)]);
+        assert_eq!(said, [OwnDeviceKey, KeyRevoked, CutInStore, RelayedWithoutDatagrams, NoOverlayRoute, StaleSequence(1)]);
     }
 
     /// The words are fixed here: a cut key and a revoked one read the same, and
@@ -161,5 +182,42 @@ mod tests {
         assert!(OwnDeviceKey.log_text("p1").starts_with("  l3-announce from p1 ignored: "));
         assert_eq!(OwnDeviceKey.fleet_step(), Some("announce-own-device-key"));
         assert_eq!(StaleSequence(1).fleet_step(), None);
+    }
+
+    /// The announce's refusal texts are composed here and nowhere else: a
+    /// handler that spells one out again is a second place the same refusal
+    /// can drift (a cut key logged as "revoked" in one and "replay refused" in
+    /// the other was the reason this file exists).
+    #[test]
+    fn the_refusal_texts_are_composed_in_one_file() {
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recv/dispatch");
+        let mut files = Vec::new();
+        for sub in ["handlers", "phases"] {
+            for e in std::fs::read_dir(here.join(sub)).unwrap() {
+                let p = e.unwrap().path();
+                if p.extension().is_some_and(|x| x == "rs") {
+                    files.push(p);
+                }
+            }
+        }
+        let banned = [
+            concat!("ignored: stale ", "sequence"),
+            concat!("its key is ", "revoked here"),
+            concat!("does not advertise ", "relay datagrams"),
+            concat!("refused: cut in ", "access store"),
+            concat!("gets no overlay route: not one of ", "the owner's devices"),
+        ];
+        let mut found = Vec::new();
+        for f in files {
+            let src = std::fs::read_to_string(&f).unwrap();
+            // Test modules may quote a text to assert it.
+            let code = src.split("#[cfg(test)]").next().unwrap();
+            for b in banned {
+                if code.contains(b) {
+                    found.push(format!("{}: `{b}`", f.file_name().unwrap().to_string_lossy()));
+                }
+            }
+        }
+        assert!(found.is_empty(), "announce refusal texts composed outside announce_gate.rs: {found:?}");
     }
 }
