@@ -10812,3 +10812,23 @@ async fn a_code_session_link_is_judged_up_then_down_like_any_held_link() {
     conn.observe_heartbeats();
     assert_eq!(conn.link_liveness("sid-temp"), crate::link_manager::liveness::Liveness::Down, "a dead temporary link still reads as carrying");
 }
+
+
+/// The confirmed ceremony binds as the link's code session on either
+/// transport: a direct QUIC link has no DTLS fingerprints, and still reads Up.
+#[tokio::test]
+async fn the_ceremony_binds_a_direct_link_and_it_is_judged_up() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let mut link = direct_link("sid-temp", "temp", "temp", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    conn.links.insert("sid-temp".into(), link);
+    assert!(conn.bind_ceremony_session("sid-temp", "ceremony").await, "a direct link has no fingerprints to wait for");
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(matches!(
+        conn.link_liveness("sid-temp"),
+        crate::link_manager::liveness::Liveness::Up { .. }
+    ), "a direct temporary link stayed {:?}", conn.link_liveness("sid-temp"));
+}

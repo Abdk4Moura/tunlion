@@ -2266,19 +2266,8 @@ async fn pair_with_purpose(
                 // The confirmed ceremony IS this link's authentication (there
                 // is no device identity to prove): bind it as the code session
                 // so the one liveness registry judges the link like any held link.
-                if conn.code_session.is_none() {
-                    if let Some(secret) = cer.secret() {
-                        let fps = match conn.link(pid) {
-                            Some(l) => match &l.peer {
-                                Some(p) => p.fingerprints().await,
-                                None => None,
-                            },
-                            None => None,
-                        };
-                        if let Some((mine, theirs)) = fps {
-                            conn.bind_code_session(pid, (&mine, &theirs), secret);
-                        }
-                    }
+                if let Some(secret) = cer.secret() {
+                    conn.bind_ceremony_session(pid, secret).await;
                 }
                 conn.observe_heartbeats();
                 if session.progress(&cer, &conn, pid).await? {

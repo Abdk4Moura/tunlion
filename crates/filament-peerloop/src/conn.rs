@@ -1838,6 +1838,31 @@ impl Conn {
         self.code_session = Some(CodeSession::new(sid, fingerprints, secret, promote_attempt));
     }
 
+    /// Bind the confirmed ceremony as the code session of the link held under
+    /// `pid`, whichever transport it is on: a WebRTC link by the DTLS
+    /// fingerprints its confirmation bound, a direct QUIC link by the attempt
+    /// and secret (`CodeTransport::Direct` judges those; it has no
+    /// fingerprints, so none are recorded). Once; `false` while the link or
+    /// its fingerprints are not there yet.
+    pub async fn bind_ceremony_session(&mut self, pid: &str, secret: &str) -> bool {
+        if self.code_session.is_some() {
+            return true;
+        }
+        let fps = match self.links.get(pid) {
+            None => return false,
+            Some(l) if l.direct => (String::new(), String::new()),
+            Some(l) => match &l.peer {
+                Some(p) => match p.fingerprints().await {
+                    Some(fps) => fps,
+                    None => return false,
+                },
+                None => return false,
+            },
+        };
+        self.bind_code_session(pid, (&fps.0, &fps.1), secret);
+        true
+    }
+
     /// Code authority for `pid` on its CURRENT link (`code_authority_check`):
     /// the exact sid the ceremony confirmed, on a WebRTC link whose DTLS
     /// fingerprints are the confirmed pair or the direct link that ceremony's
