@@ -427,12 +427,7 @@ impl RecvLoop<'_> {
                         now,
                     );
                     let held = crate::access_store::held_hashes_from_store(ps.store());
-                    cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                        ps.store(),
-                        self_key.as_ref(),
-                        ps.local_state(),
-                        now,
-                    )));
+                    cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
                     cache.set_snapshots_for_rev(
                         crate::access_store::CutSnapshot::Active(
                             cuts.iter().copied().collect(),
@@ -614,12 +609,7 @@ impl RecvLoop<'_> {
                         cuts.iter().copied().collect(),
                     ));
                     // The member just admitted is vouched for at once.
-                    cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                        ps.store(),
-                        Some(&self_key),
-                        ps.local_state(),
-                        now,
-                    )));
+                    cache.publish_mesh(ps.store(), Some(&self_key), ps.local_state(), now);
                     newly_cut_devices = cuts;
                     let live: Vec<(String, [u8; 32])> = connected
                         .into_iter()
@@ -732,12 +722,7 @@ impl RecvLoop<'_> {
                     cuts.iter().copied().collect(),
                 ));
                 // The departed device is no longer vouched for.
-                cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                    ps.store(),
-                    Some(&self_key),
-                    ps.local_state(),
-                    now,
-                )));
+                cache.publish_mesh(ps.store(), Some(&self_key), ps.local_state(), now);
                 newly_cut_devices = cuts;
                 let live: Vec<(String, [u8; 32])> = connected
                     .into_iter()

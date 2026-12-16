@@ -57,3 +57,36 @@ fn code_joined_members_get_overlay_routes_over_the_relay() {
     assert_eq!(by["b"], vec!["a", "c"]);
     assert_eq!(by["c"], vec!["a", "b"]);
 }
+
+/// Admission is the store's answer, whenever it arrives. `a` holds the owner
+/// key; `b` is enrolled everywhere; `c` joined by a code (no certificate the
+/// owner signed) and is not in `a`'s store until the owner enrols it at 12 s,
+/// after `c` announced as its link came up; `d` was enrolled and then removed.
+/// `a` routes `b` from the start, `c` only once its membership arrives (the
+/// announce seen before it is judged again), and never `d`.
+#[test]
+fn an_announce_before_membership_is_judged_again_and_a_removed_device_never_routes() {
+    let nodes = ["a", "b", "c", "d"];
+    let cfg = SimConfig {
+        seed: 11,
+        duration_ms: 40_000,
+        nodes: nodes.iter().map(|n| node(n)).collect(),
+        reach: true,
+        fleet: true,
+        l3: true,
+        identity_proofs: true,
+        fleet_primary: Some("a".to_string()),
+        uncertified: vec!["b".into(), "c".into(), "d".into()],
+        enrolled: Some(vec!["a".into(), "b".into()]),
+        removed: vec!["d".into()],
+        owner_enrols: vec![("a".into(), "c".into(), 12_000)],
+        l3_queries: vec![("a".into(), 10_000), ("a".into(), 35_000)],
+        ..Default::default()
+    };
+    let out = SimWorld::run(cfg);
+    let at = |ms: u64| -> Vec<String> {
+        out.l3_routes.iter().find(|r| r.node == "a" && r.at_ms == ms).map(|r| r.peers.clone()).expect("a's routes were recorded")
+    };
+    assert_eq!(at(10_000), vec!["b"], "before c's membership: b routed, c not (not a member yet), d never");
+    assert_eq!(at(35_000), vec!["b", "c"], "after c is enrolled its earlier announce is judged again; d is still refused");
+}

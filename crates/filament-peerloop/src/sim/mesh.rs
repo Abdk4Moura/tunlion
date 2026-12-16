@@ -152,5 +152,5 @@ impl MeshTunnel for SimMesh {
         false
     }
     // The sim overlay has no data plane, so no verified peer: nothing to feed.
-    fn note_link_verdicts(&self, _up: Vec<String>) {}
+    fn note_link_verdicts(&self, _verdicts: Vec<(String, crate::link_manager::liveness::Liveness)>) {}
 }

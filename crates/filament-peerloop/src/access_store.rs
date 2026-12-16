@@ -3534,8 +3534,10 @@ impl SharedAccessStore {
                 .is_some_and(|m| m.contains(peer))
     }
 
-    /// Publish [`mesh_members`]; computed where the cut snapshot is.
-    pub fn set_mesh_members(&self, members: Option<BTreeSet<DeviceKey>>) {
+    /// Publish [`mesh_members`] alone. Private: the members and the owner's
+    /// devices are published together by [`Self::publish_mesh`], never one
+    /// without the other.
+    fn set_mesh_members(&self, members: Option<BTreeSet<DeviceKey>>) {
         *self.mesh_members.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = members;
     }
 
