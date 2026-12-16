@@ -550,6 +550,20 @@ pub(crate) fn self_membership() -> Option<(filament_peerloop::authkey_access::Se
     of(&PersistentAccessStore::open(&config_dir).ok()?)
 }
 
+/// The owner key of the mesh this device holds the access store of: the
+/// store's root. `None` with no store.
+pub(crate) fn store_owner_key() -> Option<[u8; 32]> {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::exists(&config_dir) {
+        return None;
+    }
+    let of = |ps: &PersistentAccessStore| Some(*ps.store().root());
+    if let Some(listed) = crate::listing_snapshot::with_active_access(of) {
+        return listed.flatten();
+    }
+    of(&PersistentAccessStore::open(&config_dir).ok()?)
+}
+
 /// `up` was given a key it could not use where it would have mattered: said,
 /// and a nonzero exit, rather than serving as if the key had done something.
 /// (A key for the mesh this device is already in is just not needed.)
