@@ -215,10 +215,10 @@ impl Conn {
         matches!(self.link_liveness(pid), Liveness::Up { .. })
     }
 
-    /// The links at the Up verdict now (for the planes that carry traffic
-    /// over a link and have no registry of their own).
-    pub fn up_links(&self) -> Vec<String> {
-        self.links.keys().filter(|pid| self.link_answers(pid)).cloned().collect()
+    /// Every link's verdict now (for the planes that carry traffic over a
+    /// link and have no registry of their own).
+    pub fn link_verdicts(&self) -> Vec<(String, Liveness)> {
+        self.links.keys().map(|pid| (pid.clone(), self.link_liveness(pid))).collect()
     }
 
     /// Has the link's transport itself ended (closed, or latched dead)? True

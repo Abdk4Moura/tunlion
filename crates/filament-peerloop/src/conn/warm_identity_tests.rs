@@ -11004,5 +11004,5 @@ async fn the_daemons_loop_pass_stamps_every_links_transport() {
     assert!(pass.contains("self.conn.observe_heartbeats()"), "the loop's pass no longer stamps its transports");
     // And the overlay plane is told which links are Up on that same pass: it
     // keeps no liveness of its own.
-    assert!(pass.contains("note_link_verdicts(self.conn.up_links())"), "the loop no longer tells the overlay which links are Up");
+    assert!(pass.contains("note_link_verdicts(self.conn.link_verdicts())"), "the loop no longer tells the overlay which links are Up");
 }

@@ -142,7 +142,6 @@
           "pattern": "\\.is_dead\\(\\)|\\.is_alive\\(\\)|\\bpeer_present\\(|\\.heard_ms\\(\\)",
           "allow": [
             "crates/filament-peerloop/src/access_session.rs",
-            "crates/filament-peerloop/src/conn.rs",
             "crates/filament-peerloop/src/conn/builds.rs",
             "crates/filament-peerloop/src/conn/digest.rs",
             "crates/filament-peerloop/src/conn/direct.rs",
@@ -156,7 +155,6 @@
             "crates/filament-peerloop/src/l2/warm.rs",
             "crates/filament-peerloop/src/l2/warm_exec.rs",
             "crates/filament-peerloop/src/l2/warm_send.rs",
-            "crates/filament-peerloop/src/l3/mod.rs",
             "crates/filament-peerloop/src/link_manager.rs",
             "crates/filament-peerloop/src/link_manager/liveness/registry.rs",
             "crates/filament-peerloop/src/recv/dispatch.rs",
@@ -165,9 +163,14 @@
             "crates/filament-peerloop/src/recv/dispatch/handlers/signaling.rs",
             "crates/filament-peerloop/src/shell/exec_server.rs",
             "crates/filament-transport/src/direct.rs",
-            "crates/filament-transport/src/net.rs"
+            "crates/filament-transport/src/net.rs",
+            "crates/filament-peerloop/src/conn.rs::proof_in_flight",
+            "crates/filament-peerloop/src/conn.rs::has_live_transport",
+            "crates/filament-peerloop/src/conn.rs::rearm_channel_ready",
+            "crates/filament-peerloop/src/conn.rs::apply_signal",
+            "crates/filament-peerloop/src/conn.rs::roster_push_changes_nothing"
           ],
-          "allow_note": "teardown and repair mechanics (stall ladder, promotion, mux/exec/send watchers, the l3 pump, handoff) and the transport's own crate: each reacts to a transport ENDING, none says whether a device is online. Reviewed 2026-12-16; a new file here is a new decision",
+          "allow_note": "teardown and repair mechanics (stall ladder, promotion, mux/exec/send watchers, the l3 pump, handoff) and the transport's own crate: each reacts to a transport ENDING, none says whether a device is online. Reviewed 2026-12-16; a new file here is a new decision conn.rs is allowed PER FUNCTION (path::fn): the lifecycle questions about a transport the link owns (proof_in_flight, has_live_transport, rearm_channel_ready, apply_signal, roster_push_changes_nothing); a transport read in any other function of conn.rs is reported.",
           "why": "a transport read where the registry's verdict is the answer"
         }
       ]
