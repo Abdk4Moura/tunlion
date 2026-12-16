@@ -601,6 +601,24 @@
           "why": "a second reader of the ceiling list"
         }
       ]
+    },
+    "device_may": {
+      "says": "May this device do a capability here: the record's facts (revoked, expired, denied, ceiling) and the engine's verdict composed ONCE, for the phone's device list (and the host's recheck).",
+      "model_gap": "the record half (invitation ceiling, principal deadline) is outside the mesh model",
+      "code": [
+        "crates/filament-peerloop/src/device_verdict.rs::decide"
+      ],
+      "guard": "crates/filament-peerloop/src/device_verdict.rs::a_delegated_device_the_engine_froze_is_not_admitted_by_its_ceiling",
+      "second_sources": [
+        {
+          "surface": "crates",
+          "pattern": "AccessState::Pending,\\s*PolicySource::EnrollmentCeiling",
+          "allow": [
+            "crates/tunlion-core/src/devices.rs"
+          ],
+          "why": "an action state decided from the ceiling by hand"
+        }
+      ]
     }
   },
   "observations": {
