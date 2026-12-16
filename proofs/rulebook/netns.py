@@ -143,6 +143,10 @@ class NetnsMesh(LocalMesh):
                     for n in (m.host_name(peer.label), f"{m.host_name(peer.label)}.{label}"):
                         r = subprocess.run(self.prefix(d) + ["python3", "-c", ASK, n, RESPONDER], capture_output=True, text=True)
                         f.write(f"$ ask responder for {n} (want {peer.addr}) rc {r.returncode}: {r.stdout.strip()} {r.stderr.strip()[-200:]}\n")
+                for peer in self.devs.values():
+                    if peer is not d and d.phrase is not None:
+                        rc, o = self.run(d, ["exec", m.host_name(peer.label), "--", "hostname"], timeout=45)
+                        f.write(f"$ exec {m.host_name(peer.label)} -- hostname (rc {rc})\n{o}\n")
                 for root, _, files in os.walk(d.dir):
                     for n in files:
                         if n.endswith(".log"):
