@@ -540,6 +540,15 @@ pub fn lockdown() -> bool {
     })
 }
 
+/// Whether lockdown refuses `verb` now: every verb but files, and a port
+/// (`None`). The one rule for "lockdown refuses this"; the engine applies the
+/// same rule through `apply_lockdown`, and the places that cannot ask the
+/// engine (a live sync, a request being filed, temporary access before a
+/// store exists) ask here. A guard fails on a hand-written check.
+pub fn lockdown_refuses(verb: Option<tunlion_access::Verb>) -> bool {
+    lockdown() && verb != Some(tunlion_access::Verb::Files)
+}
+
 /// Moves whenever this device's lockdown changes.
 pub fn lockdown_generation() -> u64 {
     with_lock(|l| {

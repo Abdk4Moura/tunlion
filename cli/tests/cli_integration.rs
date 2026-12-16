@@ -57,3 +57,5 @@ mod warm_pty_tests;
 mod one_engine_copy;
 #[path = "cli_integration/one_ceiling_reader.rs"]
 mod one_ceiling_reader;
+#[path = "cli_integration/one_lockdown_predicate.rs"]
+mod one_lockdown_predicate;

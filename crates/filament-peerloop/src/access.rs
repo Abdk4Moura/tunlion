@@ -402,7 +402,7 @@ fn agreement_veto_inner(
     // Lockdown refuses temporary access too, with or without a store: every
     // verb but files, and a port (`None`). The revoke watch re-asks, so
     // turning it on ends a live temporary session.
-    if crate::access_gate::lockdown() && verb != Some(Verb::Files) {
+    if crate::access_gate::lockdown_refuses(verb) {
         return Ok(Some(Reason::Lockdown));
     }
     let dir = host.config_dir();

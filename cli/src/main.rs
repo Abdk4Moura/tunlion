@@ -1405,6 +1405,16 @@ pub(crate) fn withdraw_requests_for(peer: &str) {
 }
 
 
+/// The engine's verb for a requestable capability word.
+fn request_verb(cap: &str) -> Option<tunlion_access::Verb> {
+    match cap {
+        "transfer" => Some(tunlion_access::Verb::Files),
+        "mount" => Some(tunlion_access::Verb::Folders),
+        "shell" => Some(tunlion_access::Verb::Shell),
+        _ => None,
+    }
+}
+
 /// Enqueue a consent request for a denied action from an identified peer.
 /// No-op if the peer is unidentified, the cap is not requestable, or a
 /// duplicate (same peer+cap) is already pending (dedup).
@@ -1421,7 +1431,7 @@ fn enqueue_if_requestable(dev_petname: &str, device: [u8; 32], cap: &str) {
     }
     // Lockdown files no request for what it refuses (requests spec 2.6: no
     // card, no request); files are not refused by it.
-    if cap != "transfer" && filament_peerloop::access_gate::lockdown() {
+    if filament_peerloop::access_gate::lockdown_refuses(request_verb(cap)) {
         return;
     }
     // A revoked, forgotten or expired device's refusals are final: no grant

@@ -340,7 +340,7 @@ impl SyncRecheck {
             return Some(cut.reason);
         }
         // Lockdown ends a live sync too, even one that asked only "files".
-        if crate::access_gate::lockdown() {
+        if crate::access_gate::lockdown_refuses(Some(tunlion_access::Verb::Folders)) {
             let v = crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown);
             return Some(crate::refusal::Refusal::from_verdict(v, self.access.what, None).reason);
         }
@@ -478,7 +478,7 @@ pub async fn admit_sync_open(
     let what = if delete { "folders" } else { "files" };
     // Lockdown refuses every folder sync, with or without delete: a sync is
     // not a file someone sends and this device accepts.
-    let verdict = if crate::access_gate::lockdown() {
+    let verdict = if crate::access_gate::lockdown_refuses(Some(tunlion_access::Verb::Folders)) {
         crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown)
     } else {
         crate::access_gate::decide_link(conn, pid, &ask)

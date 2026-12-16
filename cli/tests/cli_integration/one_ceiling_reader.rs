@@ -34,7 +34,7 @@ fn only_the_records_module_reads_the_ceiling_array() {
     for f in files {
         let rel = f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().to_string();
         let text = std::fs::read_to_string(&f).unwrap_or_default();
-        let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (n, _) in code.match_indices("[\"principalCeiling\"]") {
             let after = &code[n + 20..code.len().min(n + 60)];
             let read = after.trim_start().starts_with(".as_array()");
@@ -59,7 +59,6 @@ fn only_the_records_module_tests_ceiling_containment() {
     let deciders = [
         "cli/src/dispatch.rs",
         "cli/src/mount_cmd.rs",
-        "cli/src/pair_cmd.rs",
         "cli/src/identity_state.rs",
         "crates/tunlion-core/src/devices.rs",
         "crates/filament-peerloop/src/shell/off.rs",
@@ -68,7 +67,7 @@ fn only_the_records_module_tests_ceiling_containment() {
     for rel in deciders {
         let f = root.join(rel);
         let text = std::fs::read_to_string(&f).unwrap_or_default();
-        let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (i, line) in code.lines().enumerate() {
             let l = line.trim();
             if l.starts_with("//") || rel == owner {
@@ -81,4 +80,14 @@ fn only_the_records_module_tests_ceiling_containment() {
         }
     }
     assert!(hits.is_empty(), "a hand-written ceiling containment; call ceiling_covers:\n{}", hits.join("\n"));
+}
+
+/// `pair_cmd::grant_vs_ceiling` asks the same containment (its other list, the
+/// device's granted caps, is a different question, so the file is not scanned).
+#[test]
+fn grant_vs_ceiling_asks_ceiling_covers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let text = std::fs::read_to_string(root.join("cli/src/pair_cmd.rs")).unwrap();
+    let body = text.split("fn grant_vs_ceiling").nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(body.contains("ceiling_covers("), "grant_vs_ceiling tests containment by hand");
 }

@@ -22,7 +22,7 @@ const PAIRS: &[(&str, &str)] = &[
 fn fns(rel: &str) -> BTreeSet<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let text = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
-    let code = text.split("\n#[cfg(test)]").next().unwrap();
+    let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
     let mut out = BTreeSet::new();
     for line in code.lines() {
         let l = line.trim_start();
@@ -76,7 +76,7 @@ fn hmac_sha256_is_written_once() {
     }
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap_or_default();
-        let code = text.split("\n#[cfg(test)]").next().unwrap();
+        let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         if code.contains("^ 0x36") || code.contains("^ 0x5c") {
             let rel = f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().to_string();
             if rel != "crates/tunlion-lan/src/wire.rs" {
