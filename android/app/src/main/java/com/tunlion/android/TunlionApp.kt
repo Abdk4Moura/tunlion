@@ -828,7 +828,7 @@ private fun DeviceDetails(
         // Freeze, or Unfreeze when the core says it is cut: never both.
         if (device.revoked) SecondaryButton("Unfreeze this device…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-unfreeze")) { onOwnerAction(CoreOwnerActionKind.UNFREEZE) }
         else SecondaryButton("Freeze this device…", enabled = !busy, destructive = true, modifier = Modifier.fillMaxWidth().testTag("owner-freeze")) { onOwnerAction(CoreOwnerActionKind.FREEZE) }
-        SecondaryButton("Remove from my mesh…", enabled = !busy, destructive = true, modifier = Modifier.fillMaxWidth().testTag("owner-remove")) { onOwnerAction(CoreOwnerActionKind.REMOVE) }
+        SecondaryButton("Remove from my mesh…", enabled = !busy, destructive = true, quiet = true, modifier = Modifier.fillMaxWidth().testTag("owner-remove")) { onOwnerAction(CoreOwnerActionKind.REMOVE) }
     } else {
         SecondaryButton("Cut this device off…", enabled = !busy, destructive = true) { onRequestCutOff() }
         SecondaryButton("Forget this device…", enabled = !busy, destructive = true) { onRequestForget() }

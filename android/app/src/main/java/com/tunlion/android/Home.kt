@@ -135,7 +135,7 @@ internal fun DeviceCard(device: CoreDevice, index: Int = 0, onClick: () -> Unit)
 internal fun deviceNote(device: CoreDevice): String? {
     val send = device.actions.firstOrNull { it.kind == CoreActionKind.SEND }?.state
     return when {
-        device.revoked -> "cut off"
+        device.revoked -> "frozen"
         device.expiry != null -> device.expiry
         !device.canSendFiles && send != null -> device.actions.first { it.kind == CoreActionKind.SEND }.reason.takeIf { send == CoreAccessState.BLOCKED }
         else -> null
