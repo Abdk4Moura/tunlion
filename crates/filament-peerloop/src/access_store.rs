@@ -1007,6 +1007,24 @@ pub fn standing_of(
     }
 }
 
+/// When an owner device's `Enrol` ends, as the engine counts it: `Some(at)` for
+/// a device with a bounded enrolment (`at` at or before now means it has lapsed),
+/// `None` for one enrolled with no end and for a device with no enrolment at all.
+/// A certificate's lapse is not an access fact for an owner device; this is.
+pub fn owner_enrol_end(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    peer: &DeviceKey,
+    clock_now: u64,
+) -> Option<u64> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let end = engine.owner_enrolled_until(&device_id(peer));
+    (end != 0 && end != tunlion_access::FOREVER).then(|| end.max(0) as u64)
+}
+
 /// Every device enrolled with owner proof, live and not cut, in `store`, in
 /// key order: the owner's devices as the signed objects say, whichever
 /// device signed the `Enrol` (an approval on the phone, `enrol` on the Mac).

@@ -409,6 +409,25 @@ pub(crate) fn key_named(
         })
 }
 
+/// When the engine ends an owner device's `Enrol` here: the active listing
+/// snapshot's store, else the one on disk; `None` when it has no end, no
+/// enrolment, or this device holds no access store. The same reader the core's
+/// device list uses (`access_store::owner_enrol_end`).
+pub(crate) fn owner_enrol_end_here(peer: &[u8; 32]) -> Option<u64> {
+    use filament_peerloop::access_store::{owner_enrol_end, PersistentAccessStore};
+    let now = crate::identity::now_secs();
+    let me = crate::overlay::existing_pubkey_bytes();
+    let read = |ps: &PersistentAccessStore| owner_enrol_end(ps.store(), me.as_ref(), ps.local_state(), peer, now);
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.flatten();
+    }
+    let dir = crate::platform::Paths::config_dir();
+    if !PersistentAccessStore::exists(&dir) {
+        return None;
+    }
+    PersistentAccessStore::open(&dir).ok().and_then(|ps| read(&ps))
+}
+
 /// Every device this machine knows: each stored record (with or without a
 /// pair secret) and each device
 /// that is a member of this mesh through a join key.

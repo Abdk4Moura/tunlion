@@ -5,7 +5,7 @@ use filament_cap::capability::{CAP_MOUNT, CAP_SHELL, CAP_TRANSFER};
 use filament_id::DeviceCert;
 use filament_peerloop::access_gate::Verdict;
 use filament_peerloop::device_verdict::{decide, By, RecordFacts, Why};
-use filament_peerloop::recv::store::{effective_principal_deadline, DeviceStore};
+use filament_peerloop::recv::store::DeviceStore;
 use filament_peerloop::refusal::Refusal;
 use serde_json::Value;
 
@@ -226,7 +226,7 @@ impl Core {
     pub fn devices(&self) -> Result<Vec<DeviceAccess>, CoreError> {
         let store = DeviceStore::open(&self.dir);
         let entries = device_entries(&self.dir, &store)?;
-        let (granted, enrolled, cut) = engine_access(&self.dir);
+        let (granted, enrolled, cut, enrol_end) = engine_access(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         let now = filament_id::now_secs();
         let profile = ProfileFacts::reduced();
@@ -236,7 +236,7 @@ impl Core {
         entries
             .iter()
             .map(|entry| {
-                project_with(&entry.record, &store, owner, &granted, &enrolled, &cut, now, &profile, entry.member_key)
+                project_with(&entry.record, &store, owner, &granted, &enrolled, &cut, &enrol_end, now, &profile, entry.member_key)
                     .map(access_from_policy)
                     .map(|mut access| {
                         if is_live(&access, &live) {
@@ -260,7 +260,7 @@ impl Core {
             .find(|entry| entry.record["name"].as_str() == Some(name))
             .or_else(|| entries.iter().find(|entry| entry.record["recordName"].as_str() == Some(name)))
             .ok_or_else(|| CoreError::Usage(format!("no known device named '{name}'")))?;
-        let (granted, enrolled, cut) = engine_access(&self.dir);
+        let (granted, enrolled, cut, enrol_end) = engine_access(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         project_with(
             &entry.record,
@@ -269,6 +269,7 @@ impl Core {
             &granted,
             &enrolled,
             &cut,
+            &enrol_end,
             filament_id::now_secs(),
             &ProfileFacts::reduced(),
             entry.member_key,
@@ -392,6 +393,7 @@ fn project(record: &Value, store: &DeviceStore, now: u64) -> Result<DeviceAccess
         &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
         &|_: &[u8; 32]| false,
         &|_: &[u8; 32]| false,
+        &|_: &[u8; 32]| None,
         now,
         &ProfileFacts::reduced(),
         None,
@@ -407,6 +409,8 @@ fn project_with(
     enrolled: &dyn Fn(&[u8; 32]) -> bool,
     // The access engine cuts this device now (frozen, or cut for good): the list says so.
     cut: &dyn Fn(&[u8; 32]) -> bool,
+    // When the engine ends this owner device's Enrol (None: no end, or none).
+    enrol_end: &dyn Fn(&[u8; 32]) -> Option<u64>,
     now: u64,
     profile: &ProfileFacts,
     member_key: Option<[u8; 32]>,
@@ -423,7 +427,8 @@ fn project_with(
     let engine_cut = key.as_ref().is_some_and(|key| cut(key));
     // The record's facts, read once (`device_verdict`), and composed with the
     // engine's verdict for each action by the one `decide`.
-    let facts = RecordFacts::from_record(record, cert.as_ref().map(|c| c.expires), key_blocked, engine_cut, now);
+    let enrol_until = key.as_ref().and_then(|k| enrol_end(k));
+    let facts = RecordFacts::from_record(record, cert.as_ref().map(|c| c.expires), key_blocked, engine_cut, enrol_until, now);
     let revoked = facts.revoked || facts.engine_cut;
     let revoked_source = if key_blocked || engine_cut { PolicySource::KeyBlock } else { PolicySource::Record };
     let temporary = record["ephemeral"].as_bool() == Some(true)
@@ -445,18 +450,6 @@ fn project_with(
     } else {
         DeviceRelationship::Unknown
     };
-    let expires_at = cert
-        .as_ref()
-        .map(|cert| {
-            effective_principal_deadline(
-                cert.expires,
-                record["principalExpires"].as_u64(),
-                record["lastSeen"].as_u64(),
-                record["principalMaxOffline"].as_u64(),
-            )
-            .0
-        })
-        .or_else(|| record["principalExpires"].as_u64());
     // What the access engine says about this device's key for `cap` here.
     let engine_says = |capability: &str| match key.as_ref() {
         Some(k) => granted(k, capability),
@@ -535,6 +528,17 @@ fn project_with(
             "Remote receiver authorization and reachability are not observed",
         )
     };
+    // When access actually ends: the earlier of the device's own end (its
+    // principal deadline, or its Enrol's) and the end of the grant the engine
+    // allows each action by.
+    let grant_ends = [CAP_SHELL, CAP_MOUNT]
+        .into_iter()
+        .filter_map(|c| {
+            let v = engine_says(c);
+            (decide(&facts, &v, c) == Ok(By::Grant)).then_some(v.until).flatten()
+        })
+        .min();
+    let expires_at = [facts.ends_at, grant_ends].into_iter().flatten().min();
     let receive = gated(ActionKind::ReceiveInbox, CAP_TRANSFER, "Transfer", "files");
     let terminal = if !profile.serves_terminal {
         action(
@@ -645,7 +649,7 @@ pub(crate) fn delegated_ceiling(record: &Value) -> Vec<String> {
 /// No store, no device key, or an unreadable store: nothing is held.
 fn engine_access(
     dir: &std::path::Path,
-) -> (impl Fn(&[u8; 32], &str) -> Verdict, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> bool) {
+) -> (impl Fn(&[u8; 32], &str) -> Verdict, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> Option<u64>) {
     use filament_peerloop::access_store::PersistentAccessStore;
     use std::sync::Arc;
     let opened = Arc::new(
@@ -661,6 +665,7 @@ fn engine_access(
         .and_then(|_| crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path()))
         .and_then(|k| k.public_key_bytes().ok());
     let opened_for_cut = Arc::clone(&opened);
+    let opened_for_end = Arc::clone(&opened);
     let self_for_cut = self_key;
     let opened_for_grants = Arc::clone(&opened);
     let grants = move |subject: &[u8; 32], capability: &str| -> Verdict {
@@ -703,7 +708,13 @@ fn engine_access(
         let id = filament_peerloop::access_store::device_id(subject);
         engine.is_frozen(&id) || engine.is_cut_final(&id)
     };
-    (grants, enrolled, cut)
+    let enrol_end = move |subject: &[u8; 32]| {
+        let (Some(ps), Some(me)) = (opened_for_end.as_ref().as_ref(), self_key.as_ref()) else {
+            return None;
+        };
+        filament_peerloop::access_store::owner_enrol_end(ps.store(), Some(me), ps.local_state(), subject, filament_id::now_secs())
+    };
+    (grants, enrolled, cut, enrol_end)
 }
 
 
@@ -772,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_personal_device_keeps_relationship_but_not_access() {
+    fn a_lapsed_certificate_blocks_an_invited_device_but_never_an_owner_device() {
         let root = tempfile::tempdir().unwrap();
         let store = DeviceStore::open(root.path());
         crate::owner_key::bootstrap_registry(root.path()).unwrap();
@@ -781,11 +792,17 @@ mod tests {
         let record = json!({"name":"old-laptop", "deviceCert":cert.to_json()});
         let device = project(&record, &store, 3).unwrap();
         assert_eq!(device.relationship, DeviceRelationship::Fleet);
-        assert_eq!(device.actions[1].state, AccessState::Blocked);
+        // An owner device is not expired by a certificate lapse (its Enrol decides,
+        // and owner devices may hold no certificate): the receive question stays
+        // the receiver's gate's.
+        assert_eq!(device.actions[1].state, AccessState::Unknown);
+        assert!(device.expires_at.is_none());
         // Personal and external invitations both have delegated bounds; those
         // bounds are not a relationship classification.
         let personal = json!({"name":"personal", "deviceCert":cert.to_json(), "principalKind":"delegated", "secret":"pair"});
         assert_eq!(project(&personal, &store, 3).unwrap().relationship, DeviceRelationship::Fleet);
+        // ...while an invited (delegated) device does expire with its certificate.
+        assert_eq!(project(&personal, &store, 3).unwrap().actions[1].state, AccessState::Blocked);
         let external = json!({"name":"external", "deviceCert":cert.to_json(), "principalKind":"delegated", "invitedAs":"person", "secret":"pair"});
         assert_eq!(project(&external, &store, 3).unwrap().relationship, DeviceRelationship::Paired);
     }
@@ -811,7 +828,7 @@ mod tests {
                 Verdict::refused(tunlion_access::Reason::NoGrant)
             }
         };
-        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| false, 10, &profile, None).unwrap();
+        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| false, &|_: &[u8; 32]| None, 10, &profile, None).unwrap();
         let terminal = &policy.actions[2];
         assert_eq!(terminal.action, ActionKind::Terminal);
         assert_eq!(terminal.state, AccessState::Pending);
@@ -840,6 +857,7 @@ mod tests {
             &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
             &|_: &[u8; 32]| false,
             &|_: &[u8; 32]| false,
+            &|_: &[u8; 32]| None,
             10,
             &ProfileFacts::reduced(),
             None,
@@ -882,6 +900,7 @@ mod tests {
                 &move |_: &[u8; 32], _: &str| Verdict::refused(reason),
                 &|_: &[u8; 32]| false,
                 &|_: &[u8; 32]| false,
+                &|_: &[u8; 32]| None,
                 10,
                 &serving,
                 Some([7u8; 32]),

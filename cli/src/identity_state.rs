@@ -384,9 +384,18 @@ pub(crate) fn live_session_cut(idev: Option<&[u8; 32]>) -> Option<LiveCut> {
         return Some(LiveCut::Revoked);
     }
     match delegated_access_for(idev) {
-        Some(a) if a.expired(crate::identity::now_secs()) => Some(LiveCut::Expired(a.deadline)),
-        _ => None,
+        Some(a) if a.expired(crate::identity::now_secs()) => return Some(LiveCut::Expired(a.deadline)),
+        Some(_) => return None,
+        None => {}
     }
+    // An owner device ends when its Enrol's end passes, as the engine counts it
+    // (never because a certificate lapsed): the same rule the device list shows.
+    enrol_lapsed(crate::device_names::owner_enrol_end_here(idev), crate::identity::now_secs())
+}
+
+/// The cut for an owner device whose `Enrol` ended at `end` (None: it has no end).
+fn enrol_lapsed(end: Option<u64>, now: u64) -> Option<LiveCut> {
+    end.filter(|at| *at <= now).map(LiveCut::Expired)
 }
 
 /// Liveness re-check for live sessions: recompose the delegated deadline
@@ -454,6 +463,15 @@ pub(crate) fn mark_lapsed_now(device_pub: &[u8; 32]) -> Option<String> {
 }
 #[cfg(test)]
 mod tests {
+    /// An owner device is cut when its Enrol's end passed, and not before, and
+    /// never for want of an end.
+    #[test]
+    fn an_owner_device_is_cut_when_its_enrol_ended() {
+        assert!(matches!(super::enrol_lapsed(Some(50), 100), Some(super::LiveCut::Expired(50))));
+        assert!(super::enrol_lapsed(Some(500), 100).is_none());
+        assert!(super::enrol_lapsed(None, 100).is_none());
+    }
+
     use crate::{cert_revoked_for, sanitize_device_name};
 
     #[test]
