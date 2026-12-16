@@ -353,9 +353,10 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<Box<dyn MeshListener>, String>;
     /// Is `addr` a verified overlay peer?
     async fn is_verified_peer(&self, addr: IpAddr) -> bool;
-    /// The links at the registry's Up verdict now, said by the receive loop
-    /// every pass: a verified peer is a route AND an Up link.
-    fn note_link_verdicts(&self, up: Vec<String>);
+    /// Every link's registry verdict now, said by the receive loop every
+    /// pass: a verified peer is a route AND an Up link, and a route is kept
+    /// until its link is Down.
+    fn note_link_verdicts(&self, verdicts: Vec<(String, filament_proto::link_liveness::Liveness)>);
 }
 
 #[cfg(test)]

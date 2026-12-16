@@ -120,7 +120,6 @@
             "crates/filament-peerloop/src/l2/warm.rs",
             "crates/filament-peerloop/src/l2/warm_exec.rs",
             "crates/filament-peerloop/src/l2/warm_send.rs",
-            "crates/filament-peerloop/src/l3/mod.rs",
             "crates/filament-peerloop/src/link_manager.rs",
             "crates/filament-peerloop/src/link_manager/liveness/registry.rs",
             "crates/filament-peerloop/src/recv/dispatch.rs",

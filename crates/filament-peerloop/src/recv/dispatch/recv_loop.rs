@@ -375,7 +375,7 @@ impl RecvLoop<'_> {
         // warm-hold scan.
         let intents = self.conn.observe_heartbeats();
         if let Some(l3) = self.mesh.l3.as_ref() {
-            l3.note_link_verdicts(self.conn.up_links());
+            l3.note_link_verdicts(self.conn.link_verdicts());
         }
         for intent in &intents {
             if self.conn.heartbeat_redial_is_current(intent) {
