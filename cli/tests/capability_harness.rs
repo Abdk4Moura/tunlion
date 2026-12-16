@@ -354,7 +354,8 @@ impl Harness {
         let bin = binary();
         for (dir, name) in [(&a_dir, "test-a"), (&b_dir, "test-b")] {
             std::fs::create_dir_all(dir).expect("create peer dir");
-            let rec = dir.join(format!("{name}-recovery.txt"));
+            // Outside the config dir: `setup` refuses a phrase file inside it.
+            let rec = PathBuf::from(format!("{}.phrase.txt", dir.display()));
             let out = Command::new(&bin)
                 .env("TUNLION_CONFIG_DIR", dir)
                 .arg("setup")
@@ -362,6 +363,9 @@ impl Harness {
                 .arg(name)
                 .arg("--posture")
                 .arg("files")
+                // The way the product makes an owner now: a rank-1 owner key
+                // held on this device, so it can make others its own.
+                .arg("--primary-device")
                 .arg("--phrase-out")
                 .arg(&rec)
                 .arg("--yes")
@@ -2731,6 +2735,43 @@ fn add_for_default_is_transfer_only_and_mount_needs_an_opt_in() {
     );
 }
 
+/// A device that joins by invitation proposes the name it was given
+/// (`TUNLION_NAME`, `set name`), not the host's name.
+#[test]
+fn join_by_invitation_proposes_the_configured_name_not_the_host_name() {
+    let mut h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    // The owner's daemon receives the joiner's request.
+    h.pair_daemons();
+
+    let invite_file = h.work_dir.join("inv-named.txt");
+    let mint = Command::new(&bin)
+        .env("TUNLION_CONFIG_DIR", &h.a_dir)
+        .args(["--server", &server, "add", "--for", "device", "--out"])
+        .arg(&invite_file)
+        .arg("--yes")
+        .output()
+        .expect("mint invitation");
+    assert!(mint.status.success(), "mint failed: {}", String::from_utf8_lossy(&mint.stderr));
+
+    let clean = clean_joiner_dir(&h, "named");
+    let mut join = Command::new(&bin);
+    join.env("TUNLION_CONFIG_DIR", &clean)
+        .env("TUNLION_NAME", "named-joiner")
+        .args(["--server", &server, "join", "--invite-file"])
+        .arg(&invite_file)
+        .arg("--yes");
+    let joined = spawn_captured(join).expect("join spawn").wait_until(Duration::from_secs(90));
+    let said = format!("{}\n{}", joined.stdout, joined.stderr);
+    // The name the joiner presents (and the owner is told) is the configured
+    // one; the host's name is only the default.
+    assert!(
+        said.contains("joined as 'named-joiner'"),
+        "the join names the joiner by its configured name, not the host's: {said}"
+    );
+}
+
 /// An expired bounded invitation is refused AS expired. The joiner names the
 /// expiry; it does not fail to parse and it does not time out.
 #[test]
@@ -2934,6 +2975,7 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
     let grant = |verb: tunlion_objects::Verb, signer: [u8; 32]| {
         sign(
             Object::Grant(Grant {
+                accounts: None,
                 intro: Some(ph),
                 from: Grantee::Device(peer),
                 verb: GrantVerb::Use(verb),
@@ -2972,6 +3014,7 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
     // A grant on something other than this device.
     let elsewhere = sign(
         Object::Grant(Grant {
+            accounts: None,
             intro: Some(ph),
             from: Grantee::Device(peer),
             verb: GrantVerb::Use(tunlion_objects::Verb::Files),
