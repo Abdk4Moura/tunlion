@@ -192,6 +192,10 @@ pub struct UpgradeProbe {
     /// is released only once the switch is announced on that proof; if the
     /// direct dies first, these fields restore the relay link as it was.
     pub retiring: Option<RetiringLink>,
+    /// What a probe dials with when the link carries no pair binding: the
+    /// fleet name and rendezvous secret of the fleet dial this commitment
+    /// came from. Never written onto the link (that would read as a pairing).
+    pub fleet_dial: Option<(String, String)>,
 }
 
 /// The relay link as it was before the direct adoption, kept so the switch
@@ -224,6 +228,7 @@ impl UpgradeProbe {
             deferred: false,
             joined: false,
             retiring: None,
+            fleet_dial: None,
         }
     }
 }
@@ -1037,7 +1042,11 @@ impl Conn {
                 }
             }
             // Fire a probe: dial direct ALONGSIDE the relay link.
-            let known = self.links.get(&pid).and_then(|l| l.expected_secret.clone());
+            let known = self
+                .links
+                .get(&pid)
+                .and_then(|l| l.expected_secret.clone())
+                .or_else(|| self.resil.upgrade_probe.get(&pid).and_then(|u| u.fleet_dial.clone()));
             let Some((name, secret)) = known else {
                 // No stored secret to authenticate a direct dial, can't probe;
                 // disarm so we don't spin.
