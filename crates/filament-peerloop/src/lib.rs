@@ -104,6 +104,7 @@ pub mod mount_proto;
 #[cfg(feature = "mesh")]
 pub mod mesh;
 pub mod owner_authority;
+pub mod owner_actions;
 pub mod owner_plan;
 pub mod pair_host;
 pub mod owner_words;

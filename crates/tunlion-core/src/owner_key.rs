@@ -197,10 +197,16 @@ fn sign_error(e: OwnerSignError) -> CoreError {
     }
 }
 
+/// A test signs as any chip key, not only the one that counts here.
+#[cfg(test)]
+pub(crate) fn chip_sign_as(public: &[u8; 33], object: Object, signer: &dyn OwnerSigner, prompt: OwnerPrompt) -> Result<Signed, CoreError> {
+    chip_sign(public, object, signer, prompt)
+}
+
 /// `object` signed by the chip key `public` through `signer`, verified with
 /// the fleet's verifier before it is returned: nothing weaker than what every
 /// device accepts can leave here.
-pub(crate) fn chip_sign(
+fn chip_sign(
     public: &[u8; 33],
     object: Object,
     signer: &dyn OwnerSigner,
@@ -748,9 +754,22 @@ pub(crate) fn sign_owner_action(
     signer: &dyn OwnerSigner,
     label: &dyn Fn(&DeviceKey) -> Option<String>,
 ) -> Result<Signed, CoreError> {
-    let public = ready_key(dir)?;
     let prompt = prompt_for(&object, label)
         .ok_or_else(|| CoreError::Refused("this phone does not sign that kind of owner action".into()))?;
+    sign_owner_object(dir, object, signer, prompt)
+}
+
+/// The one door an owner object is signed through on this phone: the chip key
+/// must count now, then the person's prompt, then the signature verified with
+/// the fleet's verifier. Every owner signing, whoever builds the prompt, ends
+/// here.
+pub(crate) fn sign_owner_object(
+    dir: &Path,
+    object: Object,
+    signer: &dyn OwnerSigner,
+    prompt: OwnerPrompt,
+) -> Result<Signed, CoreError> {
+    let public = ready_key(dir)?;
     chip_sign(&public, object, signer, prompt)
 }
 

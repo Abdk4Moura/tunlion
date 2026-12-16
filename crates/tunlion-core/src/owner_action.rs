@@ -165,46 +165,34 @@ fn parse_key(hex_key: &str) -> Result<DeviceKey, CoreError> {
         .ok_or_else(|| CoreError::Usage("the device key must be 64 hex characters".into()))
 }
 
-/// Why `kind` does not apply to `device`, or none when it does. The one rule
-/// for which owner actions a device offers: `begin` refuses by it and a client
-/// shows exactly [`applicable`]. A rename is offered only where the list can
-/// show the name it signs (a device the owner enrolled, or already named).
-fn inapplicable(
-    ps: &filament_peerloop::access_store::PersistentAccessStore,
-    me: &DeviceKey,
-    device: &DeviceKey,
-    shown: &str,
-    kind: OwnerActionKind,
-    now: u64,
-) -> Option<String> {
-    let frozen = !filament_peerloop::access_store::freezes_of(ps.store(), device).is_empty();
+fn verb_of(kind: OwnerActionKind) -> Option<filament_peerloop::owner_actions::OwnerVerb> {
+    use filament_peerloop::owner_actions::OwnerVerb as V;
     match kind {
-        OwnerActionKind::Rename => {
-            let named = filament_peerloop::access_store::owner_given_names(ps.store(), Some(me), ps.local_state(), now);
-            let enrolled = filament_peerloop::access_store::owner_enrolled_devices(ps.store(), Some(me), ps.local_state(), now);
-            (!named.contains_key(device) && !enrolled.contains(device))
-                .then(|| format!("{shown} is not one of your devices, so it cannot be renamed from here"))
-        }
-        OwnerActionKind::Freeze => frozen.then(|| format!("{shown} is already frozen")),
-        OwnerActionKind::Unfreeze => (!frozen).then(|| format!("{shown} is not frozen")),
+        OwnerActionKind::Rename => Some(V::Rename),
+        OwnerActionKind::Freeze => Some(V::Freeze),
+        OwnerActionKind::Unfreeze => Some(V::Unfreeze),
+        OwnerActionKind::Remove => Some(V::Remove),
         _ => None,
     }
 }
 
 /// The owner actions that apply to the device with `device_key`, in the order a
-/// page lists them. Empty for this phone itself.
+/// page lists them: the shared rule (`filament_peerloop::owner_actions`), which
+/// `begin` refuses by too. Empty for this phone itself.
 pub(crate) fn applicable(dir: &Path, device_key: &str) -> Result<Vec<OwnerActionKind>, CoreError> {
+    use filament_peerloop::owner_actions::OwnerVerb as V;
     let me = owner_key::self_device_key(dir).ok_or_else(|| CoreError::Identity("this phone has no device key yet".into()))?;
     let ps = owner_key::open_rooted_store(dir)?
         .ok_or_else(|| CoreError::Refused("this phone is not one of your devices yet".into()))?;
     let device = parse_key(device_key)?;
-    if device == me {
-        return Ok(Vec::new());
-    }
-    let now = now_utc_secs();
-    Ok([OwnerActionKind::Rename, OwnerActionKind::Freeze, OwnerActionKind::Unfreeze, OwnerActionKind::Remove]
+    Ok(filament_peerloop::owner_actions::applicable(&ps, &me, &device, now_utc_secs())
         .into_iter()
-        .filter(|k| inapplicable(&ps, &me, &device, "", *k, now).is_none())
+        .map(|v| match v {
+            V::Rename => OwnerActionKind::Rename,
+            V::Freeze => OwnerActionKind::Freeze,
+            V::Unfreeze => OwnerActionKind::Unfreeze,
+            V::Remove => OwnerActionKind::Remove,
+        })
         .collect())
 }
 
@@ -245,7 +233,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
     }
     let name = owner_key::record_name(dir, &device).unwrap_or_else(|| "a device".into());
     let shown = format!("{name} ({})", &device_id(&device)[..8]);
-    if let Some(why) = inapplicable(&ps, &me, &device, &shown, req.kind, now) {
+    if let Some(why) = verb_of(req.kind).and_then(|v| filament_peerloop::owner_actions::refusal_in(&ps, &me, &device, v, &shown, now)) {
         return Err(CoreError::Usage(why));
     }
     match req.kind {
@@ -294,7 +282,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
                 .into_iter()
                 .map(|(h, _)| Object::Unfreeze { freeze: h })
                 .collect();
-            debug_assert!(!frozen.is_empty(), "the rule refused an unfreeze of a device that is not frozen");
+            debug_assert!(!frozen.is_empty(), "the shared rule offers an unfreeze only for a frozen device");
             let screen = OwnerActionScreen {
                 title: format!("Unfreeze {shown}"),
                 lines: vec![
