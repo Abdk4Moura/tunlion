@@ -101,7 +101,7 @@ fill_up() { dd if=/dev/zero of="$1/.fill" bs=4k >/dev/null 2>&1; dd if=/dev/zero
 # ===================================================================== GATE R ==
 say "R: five concurrent up --detach"
 DR="$WORK/cfg-race"; mkdir -p "$DR"
-env TUNLION_CONFIG_DIR="$DR" "$BIN" setup --posture files --primary-device --name racer --phrase-out "$DR/rec.txt" --yes >/dev/null 2>&1 \
+env TUNLION_CONFIG_DIR="$DR" "$BIN" setup --posture files --primary-device --name racer --phrase-out "$DR.rec.txt" --yes >/dev/null 2>&1 \
   || { echo "init failed"; exit 2; }
 for i in 1 2 3 4 5; do
   ( env TUNLION_CONFIG_DIR="$DR" timeout 60 "$BIN" --server "$SERVER" up --detach --dir "$WORK/race-drop" \
@@ -313,7 +313,7 @@ TUNLION_CONFIG_DIR="$DX" timeout 15 "$BIN" down -y >/dev/null 2>&1
 # ============================================= transfer fixture (D, W, N) ======
 # Owner A runs a daemon; B joins A's fleet and receives into a tiny disk.
 DA="$WORK/cfg-A"; DB="$WORK/cfg-B"; mkdir -p "$DA" "$DB"
-env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA/rec.txt" --yes >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA.rec.txt" --yes >/dev/null 2>&1
 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" up --dir "$WORK/A-drop" >"$WORK/A-up.log" 2>&1 &
 ADAEMON=$!; pids+=($ADAEMON)
 sleep 3

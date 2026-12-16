@@ -142,7 +142,7 @@ start_backend() {
 
 init_owner() {
   mkdir -p "$1"
-  env TUNLION_CONFIG_DIR="$1" "$BIN" setup --posture files --primary-device --name alpha --phrase-out "$1/rec.txt" --yes >/dev/null 2>&1 \
+  env TUNLION_CONFIG_DIR="$1" "$BIN" setup --posture files --primary-device --name alpha --phrase-out "$1.rec.txt" --yes >/dev/null 2>&1 \
     || { echo "init failed"; exit 2; }
 }
 

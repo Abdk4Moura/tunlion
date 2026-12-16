@@ -41,8 +41,7 @@ trap fixture_cleanup EXIT
 
 start_backend
 init_owner "$DA"
-env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" setup --posture files --phrase-out "$WORK/phrase" --yes --json \
-  >"$WORK/setup.log" 2>&1 || { echo "owner setup failed"; cat "$WORK/setup.log"; exit 2; }
+cp "$DA.rec.txt" "$WORK/phrase"   # the phrase `init_owner`'s setup wrote outside the config dir
 start_acceptor "$DA"
 
 # The key, written to a file only; never echoed by this script.
