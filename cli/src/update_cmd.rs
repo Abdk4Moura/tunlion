@@ -305,6 +305,18 @@ pub(crate) enum Supervisor {
     None,
 }
 
+impl Supervisor {
+    /// The word `status --json` carries: "systemd", "systemd-user", "launchd" or null.
+    pub(crate) fn word(&self) -> Option<&'static str> {
+        match self {
+            Supervisor::SystemdSystem => Some("systemd"),
+            Supervisor::SystemdUser => Some("systemd-user"),
+            Supervisor::Launchd(_) => Some("launchd"),
+            Supervisor::None => None,
+        }
+    }
+}
+
 /// The daemon that was running the binary `update` just replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OldDaemon {

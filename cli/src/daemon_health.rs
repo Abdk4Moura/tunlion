@@ -184,6 +184,12 @@ pub(crate) struct DaemonHealth {
 }
 
 impl DaemonHealth {
+    /// What supervises this daemon (systemd, launchd, or nothing): read where
+    /// the pid is, so restart advice and `status` ask the same snapshot.
+    pub(crate) fn supervisor(&self) -> crate::update_cmd::Supervisor {
+        self.pid.map(crate::update_cmd::supervisor_of).unwrap_or(crate::update_cmd::Supervisor::None)
+    }
+
     pub(crate) fn is_serving(&self) -> bool {
         self.state == HealthState::Serving
     }

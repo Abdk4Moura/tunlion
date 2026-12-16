@@ -383,7 +383,7 @@ pub(crate) async fn async_main() -> Result<()> {
             1 => "1 device".to_string(),
             n => format!("{n} devices"),
         };
-        let header = if daemon_alive().is_some() {
+        let header = if crate::daemon_health::check().await.is_serving() {
             format!("TUNLION  /  {devices}  /  ready")
         } else {
             format!("TUNLION  /  {devices}")

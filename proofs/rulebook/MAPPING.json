@@ -486,6 +486,24 @@
           "why": "a second reader or spelling of the device's role (identity_flow:422 reads the key to sign, not to name a role: review)"
         }
       ]
+    },
+    "daemon_state": {
+      "says": "Is the daemon up, and what supervises it: ONE snapshot (pid + control socket + loop progress + supervisor) that status, doctor, the first screen, the tour and the tray read.",
+      "model_gap": "daemon liveness is a process fact, not mesh state",
+      "code": [
+        "cli/src/daemon_health.rs::check"
+      ],
+      "guard": "cli/src/dispatch/read_verbs.rs::the_first_screen_and_tour_ask_the_one_daemon_state",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "daemon_alive\\(\\)\\.is_some\\(\\)",
+          "allow": [
+            "cli/src/doctor.rs"
+          ],
+          "why": "'up' decided from a bare pid (review: asking the live daemon for its own data is fine)"
+        }
+      ]
     }
   },
   "observations": {

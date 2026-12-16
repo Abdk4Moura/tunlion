@@ -42,12 +42,17 @@ pub(crate) async fn tour_cmd() -> Result<()> {
         ui::paint_when(color, ui::Tone::Dim, "/ one thread across every device"),
     ));
     ui::say("");
-    match daemon_alive() {
-        Some(pid) => ui::say(&format!(
+    let health = crate::daemon_health::check().await;
+    match (health.serving_pid(), health.pid) {
+        (Some(pid), _) => ui::say(&format!(
             "  {} daemon up (pid {pid})",
             ui::paint_when(color, ui::Tone::Ok, ui::glyph_ok())
         )),
-        None => ui::say(&format!(
+        (None, Some(pid)) => ui::say(&format!(
+            "  {} daemon running but not serving (pid {pid}); `tunlion status` says why",
+            ui::paint_when(color, ui::Tone::Warn, "!")
+        )),
+        (None, None) => ui::say(&format!(
             "  {} daemon not running",
             ui::paint_when(color, ui::Tone::Dim, "·")
         )),
@@ -310,6 +315,8 @@ pub(crate) async fn status_json() -> (Value, i32) {
                 "stall_reason": h.stall_reason,
                 "error": departed_error(status_error(code, pid, starting), crate::auth_keys::departed_at()),
                 "running": pid.is_some(),
+                // What restarts it when it exits (null: nothing does).
+                "supervisor": h.supervisor().word(),
                 "pid": pid,
                 // A daemon holds this config's election and is not serving
                 // yet: it is starting (or, with no pidfile, stopping). The

@@ -251,4 +251,21 @@ mod tests {
         assert!(!production.contains("devices_load().len()"), "the first screen counts the pairing list itself");
         assert!(production.contains("read_verbs::device_count()"));
     }
+
+    /// "The daemon is up" is one answer: `daemon_health::check` (pid + control
+    /// socket + loop progress), which `status`, `doctor` and the tray read. The
+    /// first screen and the tour said "up" and "ready" for any live pid, so a
+    /// stalled daemon read "ready" there and "not responding" in `status`.
+    #[test]
+    fn the_first_screen_and_tour_ask_the_one_daemon_state() {
+        for (what, src, start) in [
+            ("first screen", include_str!("../dispatch.rs"), "let header = "),
+            ("tour", include_str!("../status_cmd.rs"), "async fn tour_cmd"),
+        ] {
+            let body = src.split(start).nth(1).unwrap_or_else(|| panic!("{what}: {start} not found"));
+            let body: String = body.lines().take(40).collect::<Vec<_>>().join("\n");
+            assert!(!body.contains("daemon_alive()"), "{what} reads a bare pid as 'up'");
+            assert!(body.contains("daemon_health::check().await"), "{what} does not ask daemon_health::check");
+        }
+    }
 }

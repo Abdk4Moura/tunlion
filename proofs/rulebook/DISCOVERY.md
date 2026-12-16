@@ -45,8 +45,9 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | version_order | mapped | 0 | 1 | yes | 0 |
 | restart_advice | mapped | 0 | 1 | yes | 0 |
 | device_role | mapped | 0 | 1 | yes | 7 |
+| daemon_state | mapped | 0 | 1 | yes | 2 |
 
-## OPEN violations: 14
+## OPEN violations: 16
 
 ### cli (owner: fresh-mesh)
 
@@ -61,7 +62,10 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `cli/src/lockdown_off.rs:401`
   - `cli/src/mount_cmd.rs:183`
   - `cli/src/own_device.rs:145`
-  - `cli/src/status_cmd.rs:104`
+  - `cli/src/status_cmd.rs:109`
+- **daemon_state**: 'up' decided from a bare pid (review: asking the live daemon for its own data is fine): 2 site(s)
+  - `cli/src/ping.rs:446`
+  - `cli/src/shell_support.rs:27`
 
 ### crates (owner: fresh-mesh)
 
