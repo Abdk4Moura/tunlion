@@ -4588,6 +4588,7 @@ dependencies = [
  "sha2 0.11.0",
  "smoltcp",
  "subtle",
+ "tempfile",
  "tokio",
  "tunlion-access",
  "tunlion-fleet",

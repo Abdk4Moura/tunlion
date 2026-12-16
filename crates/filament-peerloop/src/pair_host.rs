@@ -1,6 +1,100 @@
 //! The host half of `add --for device --via code`, shared by the terminal and
-//! the core. This file holds the rules that half runs on; the CLI and the core
-//! both call them, neither keeps a copy. Pure: no terminal, no store, no socket.
+//! the core. This file holds the rules and the one grant builder that half runs
+//! on; the CLI and the core both call them, neither keeps a copy.
+
+use std::path::Path;
+
+use anyhow::Context as _;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use tunlion_objects::Object;
+
+use crate::access_store::PersistentAccessStore;
+
+/// Signs and records the one `Enrol` a yes buys. The person's consent has
+/// already been given on the screen that asked; an implementation proves the
+/// owner (a terminal's owner-device key or passkey, a phone's chip key),
+/// inserts what it signed into `ps` and persists whatever counter it moved.
+/// It asks nothing: a second question here would be a second consent.
+pub trait EnrolSigner {
+    fn sign_and_record(&self, ps: &mut PersistentAccessStore, enrol: Object) -> anyhow::Result<()>;
+}
+
+/// What the grant is made of. Everything a terminal or a phone resolves
+/// differently comes in as a value, so the builder reads no global.
+pub struct GrantInputs<'a> {
+    /// The config directory the owner's stores live in.
+    pub config_dir: &'a Path,
+    /// The ceremony key the grant is sealed under.
+    pub k: &'a [u8],
+    /// The device being enrolled.
+    pub device: [u8; 32],
+    /// How long its certificate lasts; none: the shared default.
+    pub cert_ttl: Option<u64>,
+    /// The `Enrol` to sign for it, named; none: a device a person already
+    /// enrolled, which is delivered the mesh and a certificate and nothing new
+    /// is signed.
+    pub enrol: Option<Object>,
+    /// The owner device's display name, shown to the joining device.
+    pub owner_name: &'a str,
+    /// This device's own certificate, when it holds one that is not self-made.
+    pub own_cert: Option<filament_id::DeviceCert>,
+    /// This device's key, to certify itself under the owner key when it holds no cert.
+    pub self_device: Option<[u8; 32]>,
+    /// The fleet rendezvous secret, created if missing.
+    pub fleet_rv: Option<String>,
+    pub now: u64,
+}
+
+/// Sign the `Enrol` (through `signer`, the one signing door), then seal the
+/// grant that gives the device the mesh and its certificate. The only place an
+/// owner enrolment is signed for a joining device.
+pub fn seal_enrol_grant(
+    ps: &mut PersistentAccessStore,
+    input: &GrantInputs<'_>,
+    signer: &dyn EnrolSigner,
+) -> anyhow::Result<Value> {
+    if let Some(enrol) = &input.enrol {
+        signer.sign_and_record(ps, enrol.clone())?;
+    }
+    let mesh_frames: Vec<String> = ps
+        .store()
+        .iter()
+        .map(|(_, s)| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.encode()))
+        .collect();
+    let mut grant = json!({
+        "type": "enrol-grant",
+        "owner_name": input.owner_name,
+        "mesh_frames": mesh_frames,
+        "root": hex::encode(ps.store().root()),
+    });
+    if let Ok(owner_kp) = crate::owner_authority::load_owner_device_signer(input.config_dir) {
+        let ttl = input.cert_ttl.unwrap_or(filament_id::CERT_TTL_SECS);
+        let device_cert = filament_id::DeviceCert::certify_with(&owner_kp, input.device, input.now, ttl)
+            .map_err(|e| anyhow::anyhow!("certify enrolled device: {e}"))?;
+        grant["device_cert"] = device_cert.to_json();
+        if let Some(owner_cert) = &input.own_cert {
+            grant["owner_cert"] = owner_cert.to_json();
+        } else if let Some(self_dev) = input.self_device {
+            if let Ok(owner_cert) = filament_id::DeviceCert::certify_with(&owner_kp, self_dev, input.now, ttl) {
+                grant["owner_cert"] = owner_cert.to_json();
+            }
+        }
+    }
+    if let Some(rv) = &input.fleet_rv {
+        grant["fleet_rv"] = json!(rv);
+    }
+    let sk = filament_id::sealing_key_from_k(input.k);
+    let (nonce, sealed) = filament_id::seal_plaintext(&sk, grant.to_string().as_bytes())
+        .map_err(|e| anyhow::anyhow!("seal enrol grant: {e}"))
+        .context("seal the grant")?;
+    Ok(json!({
+        "type": "enrol-grant",
+        "v": 1,
+        "nonce": hex::encode(nonce),
+        "sealed": hex::encode(sealed),
+    }))
+}
 
 /// What the owner device does with a certless device's offer of its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,4 +287,85 @@ mod tests {
         assert!(all.contains("owner key"), "{all}");
     }
 
+
+    struct Door {
+        calls: std::cell::RefCell<Vec<Object>>,
+        phrase: tunlion_owner_proof::phrase::RecoveryPhrase,
+    }
+    impl EnrolSigner for Door {
+        fn sign_and_record(&self, ps: &mut PersistentAccessStore, enrol: Object) -> anyhow::Result<()> {
+            let sk = self.phrase.signing_key();
+            let pk = sk.public_key();
+            ps.insert_signed(&tunlion_objects::Signed::sign(enrol.clone(), pk, |m| sk.sign(m).to_vec()))?;
+            self.calls.borrow_mut().push(enrol);
+            Ok(())
+        }
+    }
+
+    fn rooted() -> (tempfile::TempDir, PersistentAccessStore, Door) {
+        let dir = tempfile::tempdir().unwrap();
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        let cred = tunlion_objects::Credential {
+            kind: tunlion_objects::CredKind::Phrase,
+            key: pk.clone(),
+            label: "phrase".into(),
+            held_on: None,
+        };
+        ps.insert_signed(&tunlion_objects::Signed::sign(Object::Genesis { cred }, pk, |m| sk.sign(m).to_vec())).unwrap();
+        (dir, ps, Door { calls: Default::default(), phrase })
+    }
+
+    fn inputs<'a>(dir: &'a Path, k: &'a [u8], enrol: Option<Object>) -> GrantInputs<'a> {
+        GrantInputs {
+            config_dir: dir,
+            k,
+            device: [7; 32],
+            cert_ttl: None,
+            enrol,
+            owner_name: "owner-box",
+            own_cert: None,
+            self_device: None,
+            fleet_rv: None,
+            now: 1_000,
+        }
+    }
+
+    fn open_grant(k: &[u8], payload: &Value) -> Value {
+        let nonce: [u8; 12] = hex::decode(payload["nonce"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let sealed = hex::decode(payload["sealed"].as_str().unwrap()).unwrap();
+        let plain = filament_id::open_sealed(&filament_id::sealing_key_from_k(k), &nonce, &sealed).unwrap();
+        serde_json::from_slice(&plain).unwrap()
+    }
+
+    /// The one door: the Enrol is signed exactly once, through the signer, and
+    /// the grant that carries the mesh already holds it.
+    #[test]
+    fn the_enrol_is_signed_once_through_the_signer_and_sealed_into_the_grant() {
+        let (dir, mut ps, door) = rooted();
+        let k = [9u8; 32];
+        let enrol = Object::Enrol { device: [7; 32], until: None, name: Some("peer".into()) };
+        let payload = seal_enrol_grant(&mut ps, &inputs(dir.path(), &k, Some(enrol.clone())), &door).unwrap();
+        assert_eq!(door.calls.borrow().as_slice(), &[enrol]);
+        let grant = open_grant(&k, &payload);
+        assert_eq!(grant["owner_name"], "owner-box");
+        let frames = grant["mesh_frames"].as_array().unwrap();
+        assert!(frames.len() >= 2, "the mesh (genesis and the new Enrol) travels with the grant");
+        assert_eq!(grant["root"].as_str().unwrap(), hex::encode(ps.store().root()));
+    }
+
+    /// A device a person already enrolled is delivered the mesh and nothing new
+    /// is signed.
+    #[test]
+    fn an_already_enrolled_device_is_delivered_without_a_new_signature() {
+        let (dir, mut ps, door) = rooted();
+        let k = [9u8; 32];
+        let before = ps.store().iter().count();
+        seal_enrol_grant(&mut ps, &inputs(dir.path(), &k, None), &door).unwrap();
+        assert!(door.calls.borrow().is_empty());
+        assert_eq!(ps.store().iter().count(), before);
+    }
 }

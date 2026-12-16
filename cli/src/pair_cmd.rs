@@ -686,12 +686,10 @@ fn seal_mesh_enrol_grant(
     // are delivered and nothing new is signed.
     sign: bool,
 ) -> anyhow::Result<Value> {
-    use base64::Engine as _;
     let config_dir = crate::settings::config_dir();
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
     let mut ps = crate::owner_proof::open_initialized_store(&config_dir, verifier.clone())?;
     let until = enrol_ttl.map(|ttl| filament_peerloop::access_store::now_utc_secs().saturating_add(ttl));
-    let enrol = crate::device_names::enrol_named(dpub, until, name.unwrap_or_default());
     let mut auth = crate::cli_def::OwnerAuthArgs::default();
     if matches!(
         filament_peerloop::owner_authority::owner_authority(&config_dir),
@@ -699,50 +697,52 @@ fn seal_mesh_enrol_grant(
     ) {
         auth.owner_device = true;
     }
-    if sign {
-    let (signed, counter_update) =
-        crate::owner_ceremony::sign_blocking(&config_dir, &ps, enrol.clone(), &auth, crate::owner_ceremony::Proof { confirmed: already_confirmed, owner_key: true, touchid: true }, &verifier)?;
-    crate::owner_proof::persist_counter_update(&config_dir, counter_update)?;
-    ps.insert_signed(&signed)?;
+    let signer = TerminalEnrolSigner { config_dir: &config_dir, auth, confirmed: already_confirmed, verifier };
+    filament_peerloop::pair_host::seal_enrol_grant(
+        &mut ps,
+        &filament_peerloop::pair_host::GrantInputs {
+            config_dir: &config_dir,
+            k,
+            device: dpub,
+            cert_ttl: enrol_ttl,
+            enrol: sign.then(|| crate::device_names::enrol_named(dpub, until, name.unwrap_or_default())),
+            owner_name: &display_name(),
+            own_cert: local_device_cert().filter(|c| !c.is_self_cert()),
+            self_device: crate::overlay::overlay_pubkey_bytes().ok(),
+            fleet_rv: crate::devices_store::store().fleet_rv_load_or_create().ok(),
+            now: identity::now_secs(),
+        },
+        &signer,
+    )
+}
+
+/// The terminal's way to prove the owner for the one enrolment: the ceremony's
+/// own signer (owner-device key, Touch ID or passkey), then the counter it moved.
+struct TerminalEnrolSigner<'a> {
+    config_dir: &'a std::path::Path,
+    auth: crate::cli_def::OwnerAuthArgs,
+    confirmed: bool,
+    verifier: tunlion_owner_proof::OwnerVerifier,
+}
+
+impl filament_peerloop::pair_host::EnrolSigner for TerminalEnrolSigner<'_> {
+    fn sign_and_record(
+        &self,
+        ps: &mut filament_peerloop::access_store::PersistentAccessStore,
+        enrol: tunlion_objects::Object,
+    ) -> anyhow::Result<()> {
+        let (signed, counter_update) = crate::owner_ceremony::sign_blocking(
+            self.config_dir,
+            ps,
+            enrol,
+            &self.auth,
+            crate::owner_ceremony::Proof { confirmed: self.confirmed, owner_key: true, touchid: true },
+            &self.verifier,
+        )?;
+        crate::owner_proof::persist_counter_update(self.config_dir, counter_update)?;
+        ps.insert_signed(&signed)?;
+        Ok(())
     }
-    let mesh_frames: Vec<String> = ps
-        .store()
-        .iter()
-        .map(|(_, s)| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.encode()))
-        .collect();
-    let root = hex::encode(ps.store().root());
-    let mut grant = json!({
-        "type": "enrol-grant",
-        "owner_name": display_name(),
-        "mesh_frames": mesh_frames,
-        "root": root,
-    });
-    if let Ok(owner_kp) = filament_peerloop::owner_authority::load_owner_device_signer(&config_dir) {
-        let now = identity::now_secs();
-        let ttl = enrol_ttl.unwrap_or(identity::CERT_TTL_SECS);
-        let device_cert = identity::DeviceCert::certify_with(&owner_kp, dpub, now, ttl)
-            .map_err(|e| anyhow::anyhow!("certify enrolled device: {e}"))?;
-        grant["device_cert"] = device_cert.to_json();
-        if let Some(owner_cert) = local_device_cert().filter(|c| !c.is_self_cert()) {
-            grant["owner_cert"] = owner_cert.to_json();
-        } else if let Ok(self_dev) = crate::overlay::overlay_pubkey_bytes() {
-            if let Ok(owner_cert) = identity::DeviceCert::certify_with(&owner_kp, self_dev, now, ttl) {
-                grant["owner_cert"] = owner_cert.to_json();
-            }
-        }
-    }
-    if let Ok(fleet_rv) = crate::devices_store::store().fleet_rv_load_or_create() {
-        grant["fleet_rv"] = json!(fleet_rv);
-    }
-    let sk = identity::sealing_key_from_k(k);
-    let (gn, gs) = identity::seal_plaintext(&sk, grant.to_string().as_bytes())
-        .map_err(|e| anyhow::anyhow!("seal enrol grant: {e}"))?;
-    Ok(json!({
-        "type": "enrol-grant",
-        "v": 1,
-        "nonce": hex::encode(gn),
-        "sealed": hex::encode(gs),
-    }))
 }
 
 fn owner_authority_here() -> bool {
