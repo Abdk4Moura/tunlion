@@ -710,16 +710,7 @@ pub(crate) use cli_def::EXAMPLES;
 /// (`adj-animal-NNNN`, 4-digit) now share this shape, the pairing-vs-transfer
 /// HINT is by trailing-number WIDTH (see `looks_like_pake_code`), not segment
 /// count. This is the claimable-code structural test (used by the `up` prompt).
-fn regex_lite_code(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('-').collect();
-    parts.len() == 3
-        && parts[0].chars().all(|c| c.is_ascii_lowercase())
-        && parts[1].chars().all(|c| c.is_ascii_lowercase())
-        && !parts[0].is_empty()
-        && !parts[1].is_empty()
-        && parts[2].len() >= 2
-        && parts[2].chars().all(|c| c.is_ascii_digit())
-}
+use filament_pair::is_code_shape as regex_lite_code;
 
 /// The trailing numeric group's width (digit count), or 0 if the last segment
 /// isn't all digits. The pairing-vs-transfer hint keys off this: minted pairing
@@ -1896,16 +1887,7 @@ fn invite_path_for(named: Option<&str>, kind: &str) -> std::path::PathBuf {
 /// name only arrived through --for and became wrong the moment it went
 /// positional: `add my-laptop-2` was answered with "run tunlion join
 /// my-laptop-2".
-fn token_is_pairing_code(token: &str) -> bool {
-    let segs: Vec<&str> = token.split('-').collect();
-    !token.starts_with('-')
-        && segs.len() >= 3
-        && segs
-            .last()
-            .map(|t| t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()))
-            .unwrap_or(false)
-        && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-}
+use filament_pair::is_pairing_code as token_is_pairing_code;
 
 
 

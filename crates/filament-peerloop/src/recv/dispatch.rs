@@ -1796,16 +1796,7 @@ pub fn command_arg(value: &str) -> String {
     }
 }
 
-fn regex_lite_code(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('-').collect();
-    parts.len() == 3
-        && parts[0].chars().all(|c| c.is_ascii_lowercase())
-        && parts[1].chars().all(|c| c.is_ascii_lowercase())
-        && !parts[0].is_empty()
-        && !parts[1].is_empty()
-        && parts[2].len() >= 2
-        && parts[2].chars().all(|c| c.is_ascii_digit())
-}
+use filament_pair::is_code_shape as regex_lite_code;
 /// Publish `starting` before the packet endpoint is created, and return the
 /// state dispatch keeps while `l3_start` runs. Split out so the ordering is
 /// testable without a TUN: the callback runs exactly once, before the caller

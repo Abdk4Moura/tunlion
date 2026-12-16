@@ -106,26 +106,33 @@
       "model": null,
       "model_gap": "the model starts from a joining device, not from raw input text",
       "code": [
-        "cli/src/identity_flow.rs::classify_join_input"
+        "cli/src/identity_flow.rs::classify_join_input",
+        "crates/filament-pair/src/lib.rs::is_pairing_code",
+        "crates/filament-pair/src/lib.rs::is_code_shape"
       ],
-      "guard": null,
+      "guard": "crates/filament-pair/src/lib.rs::the_code_shapes_are_one_classifier",
       "second_sources": [
         {
           "surface": "android",
           "pattern": "fun (isPairingCode|looksLikeTransferCode|classifyJoin)",
           "allow": [],
-          "why": "Kotlin copy of the classifier (F33)"
+          "why": "Kotlin copy of the classifier (F33): it must call a core function, not keep its own"
         },
         {
           "surface": "cli",
-          "pattern": "fn (token_is_pairing_code|regex_lite_code)",
-          "allow": [
-            "cli/src/identity_flow.rs"
-          ],
+          "pattern": "fn (token_is_pairing_code|regex_lite_code|is_code_shape|is_pairing_code)",
+          "allow": [],
           "why": "a second copy in the CLI (F33)"
+        },
+        {
+          "surface": "crates",
+          "pattern": "fn (token_is_pairing_code|regex_lite_code|is_code_shape|is_pairing_code)",
+          "allow": [
+            "crates/filament-pair/src/lib.rs"
+          ],
+          "why": "a second copy in the crates (F33): the daemon had one"
         }
-      ],
-      "guard_gap": "OPEN (F33): the guard 'only one classifier exists' can be written once the Kotlin copy and the CLI's own copies call the core function"
+      ]
     },
     "cert_stored": {
       "says": "The certificate was stored: the joiner acks after a durable store or sends a nack with the reason; the owner prints it.",
