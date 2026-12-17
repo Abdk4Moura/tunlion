@@ -496,7 +496,7 @@ mod access_sync_waiter_tests {
     /// offline timed out).
     #[tokio::test]
     async fn a_dialing_link_ends_its_wait() {
-        let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (sock, _peer) = crate::control::ControlStream::pair().await.unwrap();
         let a = [1u8; 32];
         let pending = [("pa".to_string(), a)].into_iter().collect();
         let mut w = AccessSyncWaiter {
