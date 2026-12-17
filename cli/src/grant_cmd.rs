@@ -603,6 +603,42 @@ mod tests {
         assert_eq!(v["signed_by_this_device"], true);
     }
 
+    /// `grants --json` carries a grant's facts (its id, verb, grantee, target
+    /// and end) beside its sentence, from the one builder of both, so the
+    /// desktop's End now, Extend and Undo never read them back from words.
+    #[test]
+    fn grants_json_carries_the_facts_the_sentence_is_made_of() {
+        let _cfg = crate::tests::scratch_config_dir("grants_json_carries_the_facts");
+        let (me, sam) = ([1u8; 32], [2u8; 32]);
+        let mut r = row(Target::Device(me), PublicKey::ed25519(me));
+        r.grant.from = Grantee::Device(sam);
+        r.grant.verb = GrantVerb::Use(Verb::Shell);
+        r.grant.until = Some(1_796_398_200);
+        let v = row_json(&r, &me);
+        assert_eq!(v["id"], hash_id(&r.name));
+        assert_eq!(v["id"], v["name"], "the id is the name revoke takes");
+        assert_eq!(v["verb"], "shell");
+        assert_eq!(v["grantee"]["kind"], "device");
+        assert_eq!(v["grantee"]["key"], hex::encode(sam));
+        assert_eq!(v["target"]["kind"], "device");
+        assert_eq!(v["target"]["key"], hex::encode(me));
+        assert_eq!(v["target"]["this_device"], true);
+        assert_eq!(v["ends_at"], "2026-12-04T15:30:00Z");
+        assert_eq!(v["until"], 1_796_398_200u64);
+        // The sentence is made of exactly these names.
+        let (who, on) = (v["grantee"]["name"].as_str().unwrap(), v["target"]["name"].as_str().unwrap());
+        assert!(v["summary"].as_str().unwrap().starts_with(&format!("from {who} may open a shell on {on} ")), "{v}");
+        // A group grantee names no key; a grant on another device is not this device's.
+        r.grant.from = Grantee::Group("laptops".into());
+        r.grant.target = Target::Device(sam);
+        r.grant.until = None;
+        let v = row_json(&r, &me);
+        assert_eq!((v["grantee"]["kind"].as_str(), v["grantee"]["name"].as_str()), (Some("group"), Some("laptops")));
+        assert_eq!(v["grantee"]["key"], Value::Null);
+        assert_eq!(v["target"]["this_device"], false);
+        assert_eq!(v["ends_at"], Value::Null, "no end: null, never absent");
+    }
+
     /// The observed bug: revoking an already revoked grant was accepted and
     /// signed a second, redundant revoke. It must refuse in prose, before any
     /// signing, and name the grant without naming a key.
