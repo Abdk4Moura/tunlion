@@ -45,11 +45,11 @@ pub(crate) fn with_reinvite_for(mut r: Refusal, idev: Option<&[u8; 32]>) -> Refu
 pub(crate) use filament_peerloop::consent::word;
 
 /// The device that joined this mesh with a join key and is named `peer`
-/// here (its key name, as `devices` lists it), if `peer` is one.
+/// here, if `peer` is one: the one resolver turns the name into a key, and
+/// the key finds the member.
 fn key_member(peer: &str) -> Option<filament_peerloop::authkey_access::KeyMember> {
-    crate::device_names::key_members_here()
-        .into_iter()
-        .find(|m| filament_peerloop::device_ref::DeviceRef::matches_key(peer, &m.device))
+    let key = crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), peer)?;
+    crate::device_names::key_members_here().into_iter().find(|m| m.device == key)
 }
 
 /// What a remedy needs to know about `peer` beyond its name, as data: the
