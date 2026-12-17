@@ -22,7 +22,9 @@
 # So this gate holds an exec and a forward stream open ACROSS the end and then
 # asserts, against one running owner daemon and one running guest daemon:
 #
-#   X0  premise: the owner records the invitation end (devices --json)
+#   X0  premise: the owner records the guest's end (devices --json: the end of
+#       the guest's shell grant, on its row by device key; the guest's window
+#       is the owner's grants, so there is no invitation record to end)
 #   PA  POSITIVE exec runs before the end
 #   PB  POSITIVE send is delivered before the end
 #   PC  POSITIVE forward --stdio streams before the end
@@ -120,20 +122,22 @@ start_spoke "$DG" "$GUEST"
 sleep 3
 
 # ==================================================================== GATE X0 ==
-say "X0: the owner records when the guest's invitation ends"
+say "X0: the owner records when the guest's access ends"
+# The guest's window is the owner's grants (ACCESS_UNTIL above), not an
+# invitation: the owner's device list holds its end as the shell grant's end
+# on the guest's row, found by the guest's device key (a name is a label).
 END=$("${O_ENV[@]}" "$BIN" devices --json 2>/dev/null | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
-for r in d['data']['devices']:
-    if r['name']==sys.argv[1]:
-        print(r.get('invitationEnds') or ''); break
-" "$GUEST" 2>/dev/null)
+r=[x for x in d['data']['devices'] if x.get('key')==sys.argv[1]]
+print((r[0].get('capEnds') or {}).get('shell') or '' if len(r)==1 else '')
+" "$(access_key "$DG")" 2>/dev/null)
 echo "## minted at $T_MINT, invitation ends at '${END}', now $(now)"
 if [ -n "$END" ] && [ "$END" -ge "$T_MINT" ] && [ "$END" -le $((T_MINT + EXP + 5)) ]; then
-  ok "gateX0: the owner holds the guest's invitation end ($END, ${EXP}s after the mint)"
+  ok "gateX0: the owner holds the guest's end ($END, ${EXP}s after the mint)"
 else
   "${O_ENV[@]}" "$BIN" devices --json 2>&1 | head -40
-  fixture_die "gateX0: the owner does not record the invitation end, so nothing below can be timed"
+  fixture_die "gateX0: the owner does not record the guest's end, so nothing below can be timed"
 fi
 
 # ==================================================================== GATE PA ==
