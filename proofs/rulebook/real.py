@@ -543,9 +543,15 @@ class LocalMesh:
         return d.addr
 
     def _name_seen(self, viewer, label):
+        """The name `viewer` addresses `label` by on the command line: its
+        listed name, or, for a member through a join key, its key name (the
+        list shows such a device by the name its link says, display only;
+        it is addressed by key name, devices_view::key_member_rows)."""
         a = self._addr(label)
         for r in self._rows(viewer if not isinstance(viewer, str) else self.devs[viewer]):
             if a and r.get("address") == a:
+                if (r.get("membership") or {}).get("by") == "key" and r.get("keyName"):
+                    return r.get("keyName")
                 return r.get("name")
         # a device known only from the owner's roster lists no address
         for r in self._rows(viewer if not isinstance(viewer, str) else self.devs[viewer]):

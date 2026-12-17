@@ -169,7 +169,10 @@ def r_owner_add(s, d):
 
 
 def r_rename(s, d):
-    _need(is_member(s, d), f"{d} is not one of the owner's devices" if s.d(d).hist == DELEGATED else f"{d} is not a member")
+    # The product's one rule (owner_actions::refusal): a rename signs a name for
+    # one of the owner's devices; a member through a group key is not one, so
+    # it "cannot be renamed from here".
+    _need(s.d(d).hist in OWNER_DEVICE, f"{d} is not one of the owner's devices")
     _need(primaries_online(s), "no owner-key device is online to sign it")
     n = s.d(d).renames + 1
     return s.with_dev(d, replace(s.d(d), name=f"{host_name(d)}-r{n}", renames=n, ghost=False))
