@@ -1095,7 +1095,7 @@ impl RecvLoop<'_> {
                             conn.direct_pending.contains_key(&from),
                             data["ch"].as_str(),
                             Some(fleet_ch.as_str()),
-                            crate::recv::fleet::shaped_link(&conn, &from, Some(rv.as_str())),
+                            crate::recv::fleet::shaped_link(&conn, &from, &host.pairings()),
                             fleet_pending.contains(&from),
                             conn.my_id.as_str(),
                             from.as_str(),

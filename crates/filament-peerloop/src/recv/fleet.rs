@@ -35,19 +35,34 @@ mod secret_is_pairing_tests {
         assert!(!secret_is_pairing(&pairings, Some("anything-else")), "a secret no pairing holds");
         assert!(!secret_is_pairing(&pairings, None), "no secret");
     }
+
+    /// A link needs the fleet hello unless it is trusted or its secret is a
+    /// pairing's: any other bound secret leaves it a fleet link (fail closed).
+    #[test]
+    fn a_link_is_fleet_shaped_unless_a_pairing_holds_its_secret() {
+        use super::link_is_shaped;
+        let pairings = [Pairing::bind([1; 32], "pair-secret".into(), "laptop".into())];
+        assert!(!link_is_shaped(false, Some("pair-secret"), &pairings), "a pairing's link");
+        assert!(link_is_shaped(false, Some("rv-secret"), &pairings), "the rendezvous secret");
+        assert!(link_is_shaped(false, Some("some-other-secret"), &pairings), "a secret no pairing holds");
+        assert!(link_is_shaped(false, None, &pairings), "no secret");
+        assert!(!link_is_shaped(true, None, &pairings), "a trusted link");
+    }
 }
 
-/// Is this link one that must prove itself with a `fleet-hello`?
-pub fn shaped_link(conn: &Conn, pid: &str, rv: Option<&str>) -> bool {
+/// Is this link one that must prove itself with a `fleet-hello`? Every link
+/// that is not trusted and whose bound secret is not a pairing's (`pairings`:
+/// the store's snapshot, `HostServices::pairings`): a link with no secret, one
+/// on the fleet rendezvous secret, and one on any secret no pairing holds.
+pub fn shaped_link(conn: &Conn, pid: &str, pairings: &[crate::recv::store::Pairing]) -> bool {
     conn.link(pid)
-        .map(|l| {
-            !l.trusted
-                && match &l.expected_secret {
-                    None => true,
-                    Some((_, secret)) => rv == Some(secret.as_str()),
-                }
-        })
+        .map(|l| link_is_shaped(l.trusted, l.expected_secret.as_ref().map(|(_, s)| s.as_str()), pairings))
         .unwrap_or(false)
+}
+
+/// The rule behind [`shaped_link`]. Pure.
+pub fn link_is_shaped(trusted: bool, bound_secret: Option<&str>, pairings: &[crate::recv::store::Pairing]) -> bool {
+    !trusted && !secret_is_pairing(pairings, bound_secret)
 }
 
 /// Does the access store count the key this hello proves on one of these
