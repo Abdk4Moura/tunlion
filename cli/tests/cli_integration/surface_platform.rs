@@ -19,7 +19,6 @@
 //! `platform/` is exempt. That is what it is for.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 /// Platform-conditional blocks allowed per file, relative to `cli/src/`.
 /// LOWER THESE. Raising one needs a comment saying why, and "it was easier
@@ -133,30 +132,25 @@ fn count(src: &str) -> usize {
     n
 }
 
-fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, usize>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk(&path, root, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-            if rel.starts_with("platform/") {
-                continue; // the designated home
-            }
-            let n = count(&tunlion_source_scan::read_to_string(&path).unwrap_or_default());
-            if n > 0 {
-                out.insert(rel, n);
-            }
+/// Platform-conditional blocks per file, keyed by the path under `cli/src/`.
+fn found() -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for (rel, src) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+        let rel = rel.strip_prefix("cli/src/").unwrap_or(&rel).to_string();
+        if rel.starts_with("platform/") {
+            continue; // the designated home
+        }
+        let n = count(&src);
+        if n > 0 {
+            out.insert(rel, n);
         }
     }
+    out
 }
 
 #[test]
 fn platform_conditionals_outside_the_adapter_do_not_grow() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut found = BTreeMap::new();
-    walk(&root, &root, &mut found);
+    let found = found();
     let budget = budget();
 
     let mut over = Vec::new();

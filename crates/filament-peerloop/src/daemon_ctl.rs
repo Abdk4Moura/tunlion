@@ -95,7 +95,6 @@ pub fn is_relay_route(route: &str) -> bool {
 ///
 /// `probes` is the calling invocation's registry; the pong is routed back to it
 /// by the same receive loop, never through process-wide state.
-#[cfg(unix)]
 pub async fn handle_warm_ping(conn: &Conn, req: control::Req) {
     let control::ReqKind::Ping { peer } = &req.kind else {
         return;
@@ -150,7 +149,6 @@ pub async fn handle_warm_ping(conn: &Conn, req: control::Req) {
 /// Ask the owner's own device `peer` for a lockdown-off challenge, or send it
 /// the owner's approval, and answer with its reply. Only over a link to a
 /// proven same-owner sibling; the reply is awaited off the event loop.
-#[cfg(unix)]
 pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
     use crate::lockdown_remote as lr;
     let control::ReqKind::RemoteLockdown { peer, approval } = &req.kind else {
@@ -274,7 +272,6 @@ pub fn route_label(direct: bool, direct_route: &str, ice: Option<String>) -> Str
 /// Reading a link's selected ICE pair is local state, not a peer round trip,
 /// but it is bounded, not instant, so the routes are read and the reply sent
 /// from a task: the event loop only takes the snapshot.
-#[cfg(unix)]
 pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
     let mut held: Vec<(Value, RouteFacts)> = Vec::new();
     for (pid, link) in conn.links.iter() {
@@ -396,12 +393,10 @@ pub fn said_name(verified: Option<&str>, info: &Value, name: &str) -> Value {
 /// deadline) and complete it from the `shell-bootstrap-ack`/`-deny` control arms,
 /// or reap it on timeout. A `Vec` per pid handles concurrent ssh to one peer (the
 /// ack is identical, so every waiter gets the same answer).
-#[cfg(unix)]
-pub type PendingBootstraps = HashMap<String, Vec<(tokio::net::UnixStream, filament_transport::clock::Instant)>>;
+pub type PendingBootstraps = HashMap<String, Vec<(control::ControlStream, filament_transport::clock::Instant)>>;
 
 /// DEBUG: dump every link's warm-reuse eligibility so a miss-despite-a-live-link
 /// is diagnosable (visible at `-v` / TUNLION_LOG=debug only).
-#[cfg(unix)]
 pub fn log_warm_miss(conn: &Conn, peer: &str) {
     for (p, l) in conn.links.iter() {
         conn.log.debug(&format!(
@@ -424,7 +419,6 @@ pub fn log_warm_miss(conn: &Conn, peer: &str) {
 /// the last cold-establish left). Sends `shell-bootstrap` and STASHES the reply
 /// socket; the ack/deny handler completes it. A miss falls the client back to the
 /// cold `shell_bootstrap`.
-#[cfg(unix)]
 pub async fn handle_warm_bootstrap(
     conn: &Conn,
     pending: &mut PendingBootstraps,
@@ -457,7 +451,6 @@ pub async fn handle_warm_bootstrap(
 /// Complete every stashed `Bootstrap` waiter for `pid` with `reply`. Called from
 /// the `shell-bootstrap-ack`/`-deny` arms; a no-op if none are pending (e.g. the
 /// peer re-acked, or the waiter was already reaped).
-#[cfg(unix)]
 pub async fn complete_warm_bootstrap(pending: &mut PendingBootstraps, pid: &str, reply: &Value) {
     if let Some(waiters) = pending.remove(pid) {
         for (mut sock, _) in waiters {
@@ -468,7 +461,6 @@ pub async fn complete_warm_bootstrap(pending: &mut PendingBootstraps, pid: &str,
 
 /// Drop expired bootstrap waiters (peer never answered): closing the socket gives
 /// the client an EOF, which it reads as a miss and falls back to the cold path.
-#[cfg(unix)]
 pub fn reap_warm_bootstraps(pending: &mut PendingBootstraps) {
     if pending.is_empty() {
         return;
@@ -539,21 +531,7 @@ pub fn take_warm_pty_end(session: &str) -> Option<crate::refusal::Refused> {
         .remove(session)
 }
 
-/// Dispatch one warm-reuse control request to the right handler. Warm reuse is
-/// unix-only (the control socket is a unix-domain socket); on non-unix `control::Req`
-/// is uninhabited so this is never reached - it only keeps the event loop portable.
-#[cfg(not(unix))]
-pub async fn handle_warm_req(
-    _conn: &Conn,
-    _l2_muxes: &mut crate::l2::MuxMap,
-    _warm_ptys: &WarmPtys,
-    _tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>,
-    req: control::Req,
-) {
-    match req {}
-}
-
-#[cfg(unix)]
+/// Dispatch one warm-reuse control request to the right handler.
 pub async fn handle_warm_req(
     conn: &Conn,
     l2_muxes: &mut crate::l2::MuxMap,
@@ -636,7 +614,6 @@ pub async fn handle_warm_req(
 
 /// DEBUG: every link that names `peer`, and which one the warm path chose, so
 /// a slow warm open on a peer with more than one link is diagnosable.
-#[cfg(unix)]
 fn log_warm_pick(conn: &Conn, peer: &str, chosen: &str) {
     for (p, l) in conn.links.iter() {
         if !l
@@ -658,7 +635,6 @@ fn log_warm_pick(conn: &Conn, peer: &str, chosen: &str) {
 
 /// Warm-reuse: open a raw L2 stream to `peer:rport` over its existing link and
 /// bridge it to the client's unix socket (netcat/ssh/forward fast path).
-#[cfg(unix)]
 pub async fn handle_warm_open(
     conn: &Conn,
     l2_muxes: &mut crate::l2::MuxMap,
@@ -740,7 +716,6 @@ pub async fn handle_warm_open(
 /// A stream to `peer` over its held link, for every verb that reaches a member
 /// (see [`control::ReqKind::Stream`]). The daemon opens and waits; the client
 /// only ever sees the answer, then the bytes.
-#[cfg(unix)]
 pub async fn handle_warm_stream(
     conn: &Conn,
     l2_muxes: &mut crate::l2::MuxMap,
@@ -795,8 +770,7 @@ pub async fn handle_warm_stream(
 /// One JSON line off a client socket, read a byte at a time so the stream bytes
 /// that follow are never consumed. None when the client closed, sent no JSON
 /// object, or ran past a small bound.
-#[cfg(unix)]
-async fn read_one_line(sock: &mut tokio::net::UnixStream) -> Option<Value> {
+async fn read_one_line(sock: &mut control::ControlStream) -> Option<Value> {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
@@ -824,7 +798,6 @@ pub(crate) fn warm_open_keeps_link(v: &crate::l2::WarmOpen) -> bool {
 }
 
 /// [`warm_open_keeps_link`] for the warm PTY open.
-#[cfg(unix)]
 pub(crate) fn warm_pty_keeps_link(v: &crate::l2::WarmPtyVerdict) -> bool {
     !matches!(v, crate::l2::WarmPtyVerdict::LinkDead)
 }
@@ -832,7 +805,6 @@ pub(crate) fn warm_pty_keeps_link(v: &crate::l2::WarmPtyVerdict) -> bool {
 /// Warm-reuse: open a PTY on `peer` over its existing link and bridge it to the
 /// client's stdio socket (the `tunlion shell` fast path). Records the session->sid
 /// so a later `pty-resize` can find it; the entry is dropped when the bridge ends.
-#[cfg(unix)]
 pub async fn handle_warm_pty(
     conn: &Conn,
     l2_muxes: &mut crate::l2::MuxMap,
@@ -920,7 +892,7 @@ pub async fn handle_warm_pty(
                 let sock = req.accept().await;
                 // #927: a second handle on the client's socket, only to ask
                 // whether the client hung up (see `peer_hung_up`).
-                let probe = hangup_probe_fd(&sock);
+                let probe = sock.hangup_probe();
                 // Keep a handle so the peer's scoped close reason can be read
                 // after the bridge ends. The bridge records it in the mux but
                 // never consumed it on this path, which made a one-shot PTY
@@ -981,7 +953,7 @@ pub async fn handle_warm_pty(
                 if !hung_up
                     && end.ended_here
                     && ended.transport().is_alive()
-                    && probe.as_ref().is_some_and(peer_hung_up)
+                    && probe.as_ref().is_some_and(|p| p.peer_hung_up())
                 {
                     hung_up = true;
                     if !keep {
@@ -1045,53 +1017,21 @@ pub async fn handle_warm_pty(
 
 /// How long the warm bridge waits for the acceptor to close a hung-up client's
 /// stream before releasing its own half.
-#[cfg(unix)]
 const WARM_HANGUP_CONFIRM: Duration = Duration::from_secs(3);
 
 /// How often the warm bridge asks whether its client hung up. A hangup is
 /// noticed within this, so a closed terminal ends its remote shell promptly.
-#[cfg(unix)]
 const WARM_HANGUP_POLL: Duration = Duration::from_millis(500);
 
-/// A second descriptor for the client's socket, used only to poll it (never to
-/// read or write). `None` (descriptor exhaustion) leaves the old behaviour.
-#[cfg(unix)]
-pub fn hangup_probe_fd(sock: &tokio::net::UnixStream) -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::AsFd;
-    sock.as_fd().try_clone_to_owned().ok()
-}
-
-/// Did the process on the far end of this unix stream socket go away?
-///
-/// A full close (the process exited or was killed, so the kernel closed its
-/// descriptor) shuts BOTH directions, which `poll` reports as `POLLHUP`. A
-/// half-close is NOT a hangup: a scripted one-shot shuts its write half at
-/// stdin EOF and keeps reading the command's output, and that leaves our send
-/// side open. Asking only about writability keeps the two apart on Linux and
-/// on the BSDs (where a read-side EOF alone would also raise `POLLHUP`).
-#[cfg(unix)]
-pub fn peer_hung_up(fd: &impl std::os::fd::AsRawFd) -> bool {
-    let mut p = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: one valid pollfd, zero timeout, the descriptor is owned by the
-    // caller for the duration of the call.
-    let r = unsafe { libc::poll(&mut p, 1, 0) };
-    r > 0 && (p.revents & (libc::POLLHUP | libc::POLLERR)) != 0
-}
-
 /// Resolves once the warm bridge's client hung up; never without a probe.
-#[cfg(unix)]
-async fn client_hung_up(fd: Option<&std::os::fd::OwnedFd>) {
-    let Some(fd) = fd else {
+async fn client_hung_up(probe: Option<&tunlion_client::HangupProbe>) {
+    let Some(probe) = probe else {
         return std::future::pending().await;
     };
     let mut tick = tokio::time::interval(WARM_HANGUP_POLL);
     loop {
         tick.tick().await;
-        if peer_hung_up(fd) {
+        if probe.peer_hung_up() {
             return;
         }
     }
@@ -1099,7 +1039,6 @@ async fn client_hung_up(fd: Option<&std::os::fd::OwnedFd>) {
 
 /// End a hung-up warm client's remote session: `pty-close` by its client id,
 /// which the acceptor resolves only within this link's own PTY bindings.
-#[cfg(unix)]
 async fn send_pty_hangup(mux: &crate::l2::Mux, session: &str, log: &std::sync::Arc<dyn crate::host::LogSink>, peer: &str) {
     log.debug(&format!(
         "tunlion: warm pty client for '{peer}' hung up; ending the remote session"
@@ -1111,7 +1050,6 @@ async fn send_pty_hangup(mux: &crate::l2::Mux, session: &str, log: &std::sync::A
 }
 
 /// Warm-reuse: relay a window-size change to an already-open warm PTY (by session).
-#[cfg(unix)]
 pub async fn handle_warm_resize(
     l2_muxes: &crate::l2::MuxMap,
     warm_ptys: &WarmPtys,
@@ -1144,7 +1082,6 @@ pub async fn handle_warm_resize(
 /// Consuming the entry keeps the map bounded; a clean end answers `ok` alone.
 /// Warm reuse and its `control::Req` are unix-only, so this handler must be
 /// too: the non-unix `Req` has no `kind` field.
-#[cfg(unix)]
 pub async fn handle_warm_pty_reason(req: control::Req) {
     let control::ReqKind::WarmPtyReason { session } = &req.kind else {
         return;
@@ -1199,24 +1136,8 @@ mod route_label_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod liveness_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_closed_client_is_a_hangup_and_a_half_close_is_not() {
-        use super::{hangup_probe_fd, peer_hung_up};
-        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
-        let probe = hangup_probe_fd(&ours).expect("dup");
-        assert!(!peer_hung_up(&probe), "a live client is not a hangup");
-        let theirs = theirs.into_std().unwrap();
-        theirs.shutdown(std::net::Shutdown::Write).unwrap();
-        assert!(!peer_hung_up(&probe), "a half-close is stdin EOF, not a hangup");
-        drop(theirs);
-        assert!(peer_hung_up(&probe), "a closed client is a hangup");
-        drop(ours);
-    }
-
     use super::*;
 
     /// A stream the peer closed on a live link is the shell exiting; a stream

@@ -8,7 +8,6 @@
 //! Production code has no bare `create_dir_all` except in the files below, each
 //! of which makes a directory that is NOT state under the config dir.
 
-use std::path::{Path, PathBuf};
 
 /// File (relative to the repository root) -> why a bare `create_dir_all` there
 /// is not a state directory.
@@ -35,33 +34,16 @@ const NOT_STATE: &[(&str, &str)] = &[
     ("cli/src/platform/service.rs", "the OS user-service directories (systemd units, LaunchAgents), not tunlion state"),
 ];
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            if p.file_name().is_some_and(|n| n == "tests" || n == "target") {
-                continue;
-            }
-            walk(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") {
-            let n = p.file_name().unwrap().to_string_lossy();
-            if !n.ends_with("_tests.rs") && n != "tests.rs" {
-                out.push(p);
-            }
-        }
-    }
-}
-
 /// Production lines with a bare `create_dir_all(`, per file, `file:line`.
-fn bare_sites(root: &Path) -> Vec<(String, usize)> {
-    let mut files = Vec::new();
-    walk(&root.join("cli/src"), &mut files);
-    walk(&root.join("crates"), &mut files);
+/// Test files (`tests/` directories, `tests.rs`, `*_tests.rs`) are not state.
+fn bare_sites() -> Vec<(String, usize)> {
     let mut found = Vec::new();
-    for f in files {
-        let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-        let text = tunlion_source_scan::production_keeping_lines(&tunlion_source_scan::read_to_string(&f).unwrap_or_default());
+    for (rel, raw) in tunlion_source_scan::workspace_sources(&["cli/src", "crates"]) {
+        let (dirs, file) = rel.rsplit_once('/').unwrap_or(("", &rel));
+        if dirs.split('/').any(|d| d == "tests") || file == "tests.rs" || file.ends_with("_tests.rs") {
+            continue;
+        }
+        let text = tunlion_source_scan::production_keeping_lines(&raw);
         for (i, line) in text.lines().enumerate() {
             let t = line.trim_start();
             if t.starts_with("//") || t.contains("fn create_private_dir_all") {
@@ -77,9 +59,8 @@ fn bare_sites(root: &Path) -> Vec<(String, usize)> {
 
 #[test]
 fn state_directories_are_made_only_by_the_private_creator() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let allowed: Vec<&str> = NOT_STATE.iter().map(|(f, _)| *f).collect();
-    let bad: Vec<String> = bare_sites(root)
+    let bad: Vec<String> = bare_sites()
         .into_iter()
         .filter(|(f, _)| !allowed.contains(&f.as_str()))
         .map(|(f, l)| format!("{f}:{l}"))

@@ -30,29 +30,17 @@ fn production_text(path: &std::path::Path) -> String {
 }
 
 fn count_in_sources(needles: &[&str]) -> Vec<(String, usize)> {
-    // Cargo runs a crate's tests from the crate's own directory: `src` is
-    // this crate's sources and nothing outside it (no path that could make
-    // the crate read the rest of the repository, scripts/ci_impact.py).
-    let root = std::path::PathBuf::from("src");
-    assert!(root.join("access_store.rs").is_file(), "run from the crate directory (cargo test does)");
+    // This crate's own sources, named under its `src/`.
     let mut out = Vec::new();
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("src dir") {
-            let path = entry.expect("entry").path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let rel = path.strip_prefix(&root).expect("under src").to_string_lossy().replace('\\', "/");
-            if path.extension().is_none_or(|e| e != "rs") || rel.contains("tests") || rel.ends_with("_tests.rs") {
-                continue;
-            }
-            let text = production_text(&path);
-            let n: usize = needles.iter().map(|needle| text.matches(needle).count()).sum();
-            if n > 0 {
-                out.push((rel, n));
-            }
+    for (rel, path) in tunlion_source_scan::workspace_files(&["crates/filament-peerloop/src"]) {
+        let rel = rel.strip_prefix("crates/filament-peerloop/src/").unwrap_or(&rel).to_string();
+        if rel.contains("tests") || rel.ends_with("_tests.rs") {
+            continue;
+        }
+        let text = production_text(&path);
+        let n: usize = needles.iter().map(|needle| text.matches(needle).count()).sum();
+        if n > 0 {
+            out.push((rel, n));
         }
     }
     out.sort();

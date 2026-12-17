@@ -941,20 +941,6 @@ async fn a_peer_without_the_exchange_is_refused_with_the_sentence() {
 /// workspace may reference either primitive.
 #[test]
 fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
-    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !matches!(name, "target" | ".git" | "node_modules") {
-                    walk(&path, out);
-                }
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
     // One line, comment stripped: a trailing `// gate` must not count.
     fn strip_comment(line: &str) -> &str {
         match line.find(" //") {
@@ -995,32 +981,21 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
             .collect();
         (!name.is_empty()).then_some(name)
     }
-    // Relative to the crate root (cargo runs tests there): spelling the
-    // manifest dir out would mark this crate "open" to the CI shard picker.
-    let transport_src =
-        std::fs::canonicalize("src").unwrap_or_else(|_| std::path::PathBuf::from("src"));
-    let mut files = Vec::new();
-    walk(&transport_src, &mut files);
-    assert!(
-        !files.is_empty(),
-        "discovery found no transport sources under {}",
-        transport_src.display()
-    );
+    // This crate's own sources, through the scan helper (a literal scope is
+    // an input to the CI shard picker, not an open read of the repository).
+    let files = tunlion_source_scan::workspace_sources(&["crates/filament-transport/src"]);
+    assert!(!files.is_empty(), "discovery found no transport sources under crates/filament-transport/src");
     let mut writes: Vec<String> = Vec::new();
     // Every `write_raw` call site, pinned by file and enclosing function.
     // A new writer needs an explicit edit here, checked like the code.
     let mut sites: Vec<(String, String)> = Vec::new();
-    for path in &files {
-        let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if base == "tests.rs" || path.components().any(|c| c.as_os_str() == "tests") {
+    for (rel, text) in &files {
+        // Named under this crate's `src/`.
+        let rel = rel.strip_prefix("crates/filament-transport/src/").unwrap_or(rel).to_string();
+        let base = rel.rsplit('/').next().unwrap_or(&rel);
+        if base == "tests.rs" || rel.split('/').any(|c| c == "tests") {
             continue;
         }
-        let rel = path
-            .strip_prefix(&transport_src)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
         let mut enclosing = String::new();
         for raw_line in tunlion_source_scan::production(&text).lines() {
             let line = strip_comment(raw_line.trim());
@@ -1036,8 +1011,7 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
             if line.contains("write_raw(") && !line.starts_with("async fn write_raw(") {
                 assert!(
                     gate_wraps(line),
-                    "{}: raw write outside a write gate: {line}",
-                    path.display()
+                    "{rel}: raw write outside a write gate: {line}"
                 );
                 sites.push((rel.clone(), enclosing.clone()));
             }
@@ -1073,19 +1047,15 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
     // No other crate references either primitive (comment lines excluded; the
     // terminal `ui::write_raw` and secret-write's own helper are different
     // functions and do not match these needles).
-    let root = std::fs::canonicalize("../..").unwrap_or_else(|_| std::path::PathBuf::from("../.."));
-    let mut all = Vec::new();
-    walk(&root, &mut all);
-    for path in &all {
-        if path.starts_with(&transport_src) {
+    // Every directory of the repository that holds Rust.
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["cli", "crates", "desktop", "lab", "pake", "spike"]) {
+        if rel.starts_with("crates/filament-transport/src/") {
             continue;
         }
-        let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
         for line in text.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
             assert!(
                 !line.contains("write_data_channel(") && !line.contains("write_raw(&"),
-                "{}: transport channel primitive referenced outside filament-transport: {line}",
-                path.display()
+                "{rel}: transport channel primitive referenced outside filament-transport: {line}"
             );
         }
     }

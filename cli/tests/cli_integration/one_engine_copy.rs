@@ -54,14 +54,13 @@ fn no_function_is_defined_in_both_the_cli_and_the_engine() {
 /// 0x36 only appears in the one.
 #[test]
 fn hmac_sha256_is_written_once() {
-    let root = tunlion_source_scan::workspace_root();
     let mut hits = Vec::new();
     let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["cli/src", "crates"]).into_iter().filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs")).map(|(_, p)| p).collect();
     for f in files {
         let text = tunlion_source_scan::read_to_string(&f).unwrap_or_default();
         let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         if code.contains("^ 0x36") || code.contains("^ 0x5c") {
-            let rel = f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().to_string();
+            let rel = tunlion_source_scan::workspace_rel(&f);
             if rel != "crates/tunlion-lan/src/wire.rs" {
                 hits.push(rel);
             }

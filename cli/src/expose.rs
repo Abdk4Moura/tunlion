@@ -692,7 +692,6 @@ async fn print_list() -> Result<()> {
 
 /// Push the change to the running daemon; fall back to a clear "next up" note.
 async fn notify_daemon() {
-    #[cfg(unix)]
     {
         match crate::ctl::try_reload_expose().await {
             Some(v) if v["live"].as_bool() == Some(true) => {

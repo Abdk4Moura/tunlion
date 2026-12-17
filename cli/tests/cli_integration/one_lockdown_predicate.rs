@@ -11,7 +11,6 @@
 
 #[test]
 fn nobody_but_the_engine_decides_what_lockdown_refuses() {
-    let root = tunlion_source_scan::workspace_root();
     let allow = [
         "crates/filament-peerloop/src/access_gate.rs",
         "crates/filament-peerloop/src/lockdown_remote.rs",
@@ -21,7 +20,7 @@ fn nobody_but_the_engine_decides_what_lockdown_refuses() {
     let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["cli/src", "crates"]).into_iter().filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs")).map(|(_, p)| p).collect();
     let mut hits = Vec::new();
     for f in files {
-        let rel = f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().to_string();
+        let rel = tunlion_source_scan::workspace_rel(&f);
         if allow.contains(&rel.as_str()) {
             continue;
         }

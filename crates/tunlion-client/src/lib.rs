@@ -1,7 +1,7 @@
 //! tunlion-client: the client side of the local control socket.
 //!
-//! A running `tunlion up` daemon serves a unix-domain socket (0600, under the
-//! user's config dir). Sibling processes ask it for things over that socket:
+//! A running `tunlion up` daemon serves a local control channel that only its
+//! own user can reach (see [`transport`]). Sibling processes ask it for things over that socket:
 //! open a stream over a warm link, ping a peer, reconfigure a setting, list
 //! pending requests, and so on. This crate holds those client calls. It never
 //! hosts an engine: the daemon owns the mesh, and every call here is one
@@ -20,8 +20,9 @@
 //! [`Client::resolving`] takes a function that is called at each connect, so
 //! the path is resolved exactly when it was before this crate existed.
 //!
-//! PLATFORM: the control socket is unix-only. On other platforms every call
-//! answers as "no daemon" (the same values the CLI's stubs returned).
+//! PLATFORM: the channel is a unix-domain socket on unix and a named pipe on
+//! Windows, behind one type ([`ControlStream`], module [`transport`]); every
+//! call here is the same on both.
 
 use std::path::PathBuf;
 
@@ -133,34 +134,34 @@ impl Client {
     }
 }
 
-#[cfg(unix)]
+pub mod transport;
+pub use transport::{Access, ControlListener, ControlStream, HangupProbe, Peer};
+
 pub use imp::{read_line, try_list_warm_at, try_open_at};
 
 /// How [`Client::try_stream`] ended.
-#[cfg(unix)]
 pub enum StreamOpen {
     /// The peer acked; the socket now carries the stream.
-    Opened(tokio::net::UnixStream, serde_json::Value),
+    Opened(ControlStream, serde_json::Value),
     /// The peer refused, with its reason.
     Refused(PeerRefusal),
     /// No daemon, or it holds no usable link to the peer; the text says which.
     NoPath(String),
 }
 
-// --------------------------------------------------------------- unix impl ----
-#[cfg(unix)]
+// -------------------------------------------------------------------- impl ----
 mod imp {
     use super::{reuse_disabled, Client, DaemonNo, PeerRefusal, StreamOpen};
     use anyhow::{anyhow, Result};
     use serde_json::{json, Value};
     use std::path::Path;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixStream;
+    use crate::ControlStream;
 
     /// Read a single newline-terminated line, byte at a time, so we never consume
     /// the raw stream bytes that follow the JSON line. Lines are tiny, so cheap.
     /// The daemon's server (in the CLI) reads requests with this too.
-    pub async fn read_line(s: &mut UnixStream, max: usize) -> Result<String> {
+    pub async fn read_line(s: &mut ControlStream, max: usize) -> Result<String> {
         let mut buf = Vec::with_capacity(64);
         let mut byte = [0u8; 1];
         loop {
@@ -205,8 +206,8 @@ mod imp {
 
     /// `try_open` against an explicit socket path (the live path comes from
     /// `control_sock_path()`; tests pass a hermetic path with no global env).
-    pub async fn try_open_at(path: &Path, peer: &str, rport: u16) -> Option<UnixStream> {
-        let mut s = UnixStream::connect(path).await.ok()?;
+    pub async fn try_open_at(path: &Path, peer: &str, rport: u16) -> Option<ControlStream> {
+        let mut s = ControlStream::connect(path).await.ok()?;
         let req = json!({ "op": "open", "peer": peer, "rport": rport });
         let mut line = serde_json::to_vec(&req).ok()?;
         line.push(b'\n');
@@ -223,7 +224,7 @@ mod imp {
 
     /// `try_list_warm` against an explicit socket path for hermetic tests.
     pub async fn try_list_warm_at(path: &Path) -> Option<Value> {
-        let mut s = UnixStream::connect(path).await.ok()?;
+        let mut s = ControlStream::connect(path).await.ok()?;
         let mut line = serde_json::to_vec(&json!({ "op": "list-warm" })).ok()?;
         line.push(b'\n');
         s.write_all(&line).await.ok()?;
@@ -255,7 +256,7 @@ mod imp {
             if reuse_disabled() {
                 return false;
             }
-            UnixStream::connect(self.path()).await.is_ok()
+            ControlStream::connect(&self.path()).await.is_ok()
         }
 
         /// Try to DIAL `peer`'s OVERLAY address:`port` through the daemon's L3 plane
@@ -264,7 +265,7 @@ mod imp {
         /// daemon resolves `peer` to its verified overlay address itself (never client-
         /// asserted). Returns the bridged socket, or `None` if there is no daemon / the
         /// peer is unknown / L3 is down, so the caller can report a clean failure.
-        pub async fn try_dial(&self, peer: &str, port: u16) -> Option<UnixStream> {
+        pub async fn try_dial(&self, peer: &str, port: u16) -> Option<ControlStream> {
             self.try_dial_reason(peer, port).await.ok()
         }
 
@@ -276,11 +277,11 @@ mod imp {
             &self,
             peer: &str,
             port: u16,
-        ) -> std::result::Result<UnixStream, Option<DaemonNo>> {
+        ) -> std::result::Result<ControlStream, Option<DaemonNo>> {
             if reuse_disabled() {
                 return Err(None);
             }
-            let mut s = UnixStream::connect(self.path()).await.map_err(|_| None)?;
+            let mut s = ControlStream::connect(&self.path()).await.map_err(|_| None)?;
             let req = json!({ "op": "dial", "peer": peer, "port": port });
             let mut line = serde_json::to_vec(&req).map_err(|_| None)?;
             line.push(b'\n');
@@ -298,7 +299,7 @@ mod imp {
         /// link. Returns the connected socket (positioned for raw bytes) on success,
         /// or `None` if there is no daemon, no warm link, or any protocol error, so
         /// the caller falls back to a fresh establish. Never errors: a miss is `None`.
-        pub async fn try_open(&self, peer: &str, rport: u16) -> Option<UnixStream> {
+        pub async fn try_open(&self, peer: &str, rport: u16) -> Option<ControlStream> {
             if reuse_disabled() {
                 return None;
             }
@@ -312,11 +313,11 @@ mod imp {
             &self,
             peer: &str,
             rport: u16,
-        ) -> std::result::Result<UnixStream, Option<DaemonNo>> {
+        ) -> std::result::Result<ControlStream, Option<DaemonNo>> {
             if reuse_disabled() {
                 return Err(None);
             }
-            let mut s = UnixStream::connect(self.path()).await.map_err(|_| None)?;
+            let mut s = ControlStream::connect(&self.path()).await.map_err(|_| None)?;
             let req = json!({ "op": "open", "peer": peer, "rport": rport });
             let mut line = serde_json::to_vec(&req).map_err(|_| None)?;
             line.push(b'\n');
@@ -360,11 +361,11 @@ mod imp {
             peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
             ask: Option<Value>,
             account: Option<&str>,
-        ) -> std::result::Result<UnixStream, Option<DaemonNo>> {
+        ) -> std::result::Result<ControlStream, Option<DaemonNo>> {
             if reuse_disabled() {
                 return Err(None);
             }
-            let mut s = UnixStream::connect(self.path()).await.map_err(|_| None)?;
+            let mut s = ControlStream::connect(&self.path()).await.map_err(|_| None)?;
             let mut req = json!({ "op": "pty", "peer": peer, "session": session, "cols": cols, "rows": rows, "term": term });
             // #927: a named session outlives its client; the bridge detaches it.
             if keep {
@@ -391,11 +392,11 @@ mod imp {
             Err(Some(DaemonNo::from_reply(&v)))
         }
 
-        pub async fn try_pty(&self, peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str) -> Option<UnixStream> {
+        pub async fn try_pty(&self, peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str) -> Option<ControlStream> {
             if reuse_disabled() {
                 return None;
             }
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let mut req = json!({ "op": "pty", "peer": peer, "session": session, "cols": cols, "rows": rows, "term": term });
             if !cmd.is_empty() {
                 req["cmd"] = json!(cmd);
@@ -428,7 +429,7 @@ mod imp {
             if reuse_disabled() {
                 return None;
             }
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let mut line = serde_json::to_vec(&json!({ "op": "warm-pty-reason", "session": session })).ok()?;
             line.push(b'\n');
             s.write_all(&line).await.ok()?;
@@ -447,7 +448,7 @@ mod imp {
             if reuse_disabled() {
                 return;
             }
-            let Ok(mut s) = UnixStream::connect(self.path()).await else { return };
+            let Ok(mut s) = ControlStream::connect(&self.path()).await else { return };
             let req = json!({ "op": "resize", "session": session, "cols": cols, "rows": rows });
             if let Ok(mut line) = serde_json::to_vec(&req) {
                 line.push(b'\n');
@@ -468,7 +469,7 @@ mod imp {
             if reuse_disabled() {
                 return StreamOpen::NoPath("the daemon is not used (TUNLION_NO_REUSE)".into());
             }
-            let Ok(mut s) = UnixStream::connect(self.path()).await else {
+            let Ok(mut s) = ControlStream::connect(&self.path()).await else {
                 return StreamOpen::NoPath("no daemon answers here".into());
             };
             let req = json!({ "op": "stream", "peer": peer, "open": open });
@@ -507,7 +508,7 @@ mod imp {
             if reuse_disabled() {
                 return None;
             }
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let mut req = json!({ "op": "bootstrap", "peer": peer, "ssh_port": ssh_port });
             if let Some(account) = account {
                 req["as"] = json!(account);
@@ -537,7 +538,7 @@ mod imp {
         /// daemon's reply as it stands (`ok`, the peer's `refused`, or `err`), or
         /// `None` when the daemon did not answer.
         pub async fn try_remote_lockdown(&self, peer: &str, approval: Option<&Value>) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "remote-lockdown", "peer": peer, "approval": approval });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -554,7 +555,7 @@ mod imp {
             if reuse_disabled() {
                 return None;
             }
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "ping", "peer": peer });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -575,7 +576,7 @@ mod imp {
         /// reply")` when the daemon itself did not answer. Bounded like try_ping.
         pub async fn try_ping_verdict(&self, peer: &str) -> Result<Value, String> {
             let no_reply = || "no reply".to_string();
-            let mut s = UnixStream::connect(self.path()).await.map_err(|_| no_reply())?;
+            let mut s = ControlStream::connect(&self.path()).await.map_err(|_| no_reply())?;
             let req = json!({ "op": "ping", "peer": peer });
             let mut line = serde_json::to_vec(&req).map_err(|_| no_reply())?;
             line.push(b'\n');
@@ -607,7 +608,7 @@ mod imp {
         /// [`try_reconfigure_to`] with the owner's approval for turning lockdown
         /// off.
         pub async fn try_reconfigure_with(&self, key: &str, value: Option<&str>, approval: Option<&Value>) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "reconfigure", "key": key, "value": value, "approval": approval });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -634,7 +635,7 @@ mod imp {
         /// listeners (used by `tunlion expose`/`unexpose`). Returns the daemon reply
         /// (`{"ok":true,"live":<bool>,"count":<n>}`) or `None` if no daemon answered.
         pub async fn try_reload_expose(&self) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "reload-expose" });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -653,7 +654,7 @@ mod imp {
         /// "reason":...}`) or `None` when no daemon answered, so the caller falls
         /// back to the daemon's state file rather than inventing "ready".
         pub async fn try_l3_state(&self) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let mut line = serde_json::to_vec(&json!({ "op": "l3-state" })).ok()?;
             line.push(b'\n');
             s.write_all(&line).await.ok()?;
@@ -670,7 +671,7 @@ mod imp {
         /// ReqKind::Wake). Fire-and-forget in spirit: a short timeout, and `None`
         /// when no daemon answered, which only means the next tick does the work.
         pub async fn try_wake(&self) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let mut line = serde_json::to_vec(&json!({ "op": "wake" })).ok()?;
             line.push(b'\n');
             s.write_all(&line).await.ok()?;
@@ -692,7 +693,7 @@ mod imp {
         /// leaving (ReqKind::Depart). Replies `{"ok":true,"told":<n>}`; `None`
         /// when no daemon answered.
         pub async fn try_depart(&self) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let mut line = serde_json::to_vec(&json!({ "op": "depart" })).ok()?;
             line.push(b'\n');
             s.write_all(&line).await.ok()?;
@@ -705,7 +706,7 @@ mod imp {
         }
 
         pub async fn try_revocation_sync(&self) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let mut line = serde_json::to_vec(&json!({ "op": "revocation-sync" })).ok()?;
             line.push(b'\n');
             s.write_all(&line).await.ok()?;
@@ -719,7 +720,7 @@ mod imp {
 
         #[allow(dead_code)]
         pub async fn try_access_sync(&self) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let mut line = serde_json::to_vec(&json!({ "op": "access-sync" })).ok()?;
             line.push(b'\n');
             s.write_all(&line).await.ok()?;
@@ -739,7 +740,7 @@ mod imp {
         /// so, `{"ok":true,"reloading":false,...}` when it is NOT under a supervisor
         /// (exiting would leave it down, so it declines), or `None` if no daemon answered.
         pub async fn try_reload(&self) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "reload" });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -758,7 +759,7 @@ mod imp {
         /// daemon's reply (`{"ok":true}`) or `None` if no daemon answered, so the
         /// caller can fall back to a direct sshfs spawn.
         pub async fn try_mount(&self, peer: &str, remote: &str, local: &str, read_only: bool, auto_restore: bool, port: u16) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "mount", "peer": peer, "remote": remote, "local": local, "read_only": read_only, "auto_restore": auto_restore, "port": port });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -775,7 +776,7 @@ mod imp {
         /// Ask the daemon to unmount a tunlion mount point. Returns the daemon's
         /// reply (`{"ok":true}`) or `None` if no daemon answered.
         pub async fn try_unmount(&self, target: &str) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "unmount", "target": target });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -792,7 +793,7 @@ mod imp {
         /// Ask the daemon to list all tracked mounts and their health. Returns the
         /// daemon's reply (`{"ok":true,"mounts":[...]}`) or `None` if no daemon.
         pub async fn try_list_mounts(&self) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "list-mounts" });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -809,7 +810,7 @@ mod imp {
         /// Ask the daemon to check health of a specific mount. Returns the daemon's
         /// reply (`{"ok":true,"status":"healthy"}`) or `None` if no daemon.
         pub async fn try_mount_health(&self, target: &str) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "mount-health", "target": target });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -829,7 +830,7 @@ mod imp {
         /// "up". `Some(false)` covers both a missing socket and a silent one.
         pub async fn daemon_responds(&self, wait: std::time::Duration) -> Option<bool> {
             let probe = async {
-                let mut s = UnixStream::connect(self.path()).await.ok()?;
+                let mut s = ControlStream::connect(&self.path()).await.ok()?;
                 let mut line = serde_json::to_vec(&json!({ "op": "cap-status" })).ok()?;
                 line.push(b'\n');
                 s.write_all(&line).await.ok()?;
@@ -846,7 +847,7 @@ mod imp {
         /// no daemon answered. A fresh process has zero counters; only the running
         /// daemon (`tunlion up`) accumulates them across live opens.
         pub async fn try_cap_status(&self) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "cap-status" });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -862,7 +863,7 @@ mod imp {
 
         /// Ask the daemon for the list of pending consent requests.
         pub async fn try_list_pending(&self) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "list-pending" });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -914,7 +915,7 @@ mod imp {
 
 
         async fn fleet_rendezvous_once(&self, name: &str) -> BrokerReply {
-            let Some(mut s) = UnixStream::connect(self.path()).await.ok() else {
+            let Some(mut s) = ControlStream::connect(&self.path()).await.ok() else {
                 return BrokerReply::NoDaemon;
             };
             let req = json!({ "op": "fleet-rendezvous", "name": name });
@@ -951,7 +952,7 @@ mod imp {
 
         /// Ask the daemon to approve a pending request by id.
         pub async fn try_approve_request(&self, id: u64, allow: &str, expires: Option<u64>) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = match expires {
                 Some(e) => json!({ "op": "approve-request", "id": id, "allow": allow, "expires": e }),
                 None => json!({ "op": "approve-request", "id": id, "allow": allow, "never": true }),
@@ -970,7 +971,7 @@ mod imp {
 
         /// Ask the daemon to deny a pending request by id.
         pub async fn try_deny_request(&self, id: u64) -> Option<Value> {
-            let mut s = UnixStream::connect(self.path()).await.ok()?;
+            let mut s = ControlStream::connect(&self.path()).await.ok()?;
             let req = json!({ "op": "deny-request", "id": id });
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
@@ -986,149 +987,8 @@ mod imp {
     }
 }
 
-// --------------------------------------------------------------- stub impl ----
-#[cfg(not(unix))]
-mod stub {
-    use super::{Client, PeerRefusal};
-    use serde_json::Value;
-
-    impl Client {
-        /// No control socket here, so no daemon can be asked to apply a
-        /// revocation now; `None` makes the command say it applies within a few
-        /// seconds (the daemon's own store scan) or at the next start.
-        pub async fn try_revocation_sync(&self) -> Option<Value> {
-            None
-        }
-
-        #[allow(dead_code)]
-        pub async fn try_access_sync(&self) -> Option<Value> {
-            None
-        }
-
-        /// No control socket here: the owner's offline budget removes the box.
-        pub async fn try_depart(&self) -> Option<Value> {
-            None
-        }
-
-        /// No control socket here, so no daemon can be asked to reload onto an
-        /// updated binary; `update` then prints how to restart it instead.
-        pub async fn try_reload(&self) -> Option<Value> {
-            None
-        }
-
-        /// No warm daemon bridge exists on this platform, so there is no recorded
-        /// close reason to ask for.
-        pub async fn warm_pty_end_reason(&self, _session: &str) -> Option<crate::WarmPtyEnd> {
-            None
-        }
-
-        /// No control socket on this platform, so there is never a warm daemon link
-        /// to ping. Callers (`ping`, `forward`) treat `None` as "no daemon" and fall
-        /// back to a fresh establish. Present so the `via_daemon`-gated call sites
-        /// (dead here, since `via_daemon` is always false on non-unix) still compile.
-        pub async fn try_ping(&self, _peer: &str) -> Option<Value> {
-            None
-        }
-
-        /// No control socket here: no daemon to reach another device through.
-        pub async fn try_remote_lockdown(&self, _peer: &str, _approval: Option<&serde_json::Value>) -> Option<Value> {
-            None
-        }
-
-        /// No control socket here: the daemon never answers.
-        pub async fn try_ping_verdict(&self, _peer: &str) -> Result<Value, String> {
-            Err("no reply".to_string())
-        }
-
-        /// No control socket here (#205), so there is no loop to wake; the
-        /// daemon's own tick picks up armed.json, exactly as before Wake existed.
-        pub async fn try_wake(&self) -> Option<Value> {
-            None
-        }
-
-        /// No control socket on this platform, so there is no daemon to query for
-        /// capability status. Callers treat `None` as "no daemon reply" and degrade
-        /// gracefully. Present so the unconditional call sites compile on non-unix.
-        pub async fn try_cap_status(&self) -> Option<Value> {
-            None
-        }
-
-        /// No control socket here, so there is no daemon consent queue to list.
-        /// Callers treat `None` as "no daemon reply" and degrade gracefully.
-        pub async fn try_list_pending(&self) -> Option<Value> {
-            None
-        }
-
-        /// There is no control socket on this platform, so there is never a daemon
-        /// to reach. Callers use this to decide whether a daemon-mediated path is
-        /// available at all, and here it never is.
-        pub async fn daemon_present(&self) -> bool {
-            false
-        }
-
-        /// No control socket here, so whether the daemon answers is unknown, which
-        /// is not the same as "it does not": `status` says nothing rather than guess.
-        pub async fn daemon_responds(&self, _wait: std::time::Duration) -> Option<bool> {
-            None
-        }
-
-        /// No control socket here, so a setting cannot be pushed into a running
-        /// daemon; the honest answer is "on the next start", which is what a
-        /// `live: false` reply says.
-        pub async fn try_reconfigure_to(&self, _key: &str, _value: Option<&str>) -> Option<Value> {
-            Some(serde_json::json!({ "ok": true, "live": false }))
-        }
-
-        pub async fn try_reconfigure_with(
-            &self,
-            _key: &str,
-            _value: Option<&str>,
-            _approval: Option<&serde_json::Value>,
-        ) -> Option<Value> {
-            None
-        }
-
-        /// No control socket here, so no daemon can broker a rendezvous. `None`
-        /// means the caller finds the peer itself, which is the pre-existing path.
-        pub async fn try_fleet_rendezvous(&self, _name: &str) -> Option<String> {
-            None
-        }
-
-        pub async fn try_list_warm(&self) -> Option<Value> {
-            None
-        }
-
-        /// No control socket here, so no daemon to probe a forward through.
-        pub async fn forward_probe(
-            &self,
-            _peer: &str,
-            _rport: u16,
-        ) -> Option<std::result::Result<(), PeerRefusal>> {
-            None
-        }
-
-        /// No control socket here, so there is no daemon consent queue to approve
-        /// against. Callers treat `None` as "no daemon reply" and degrade gracefully.
-        ///
-        /// The signature must track the `#[cfg(unix)]` one above, including the
-        /// bounded-grant arguments, or this target stops compiling the moment a
-        /// caller passes them. That is exactly how this drifted: the unix side
-        /// gained `allow` and `expires` and this stub did not, so linux was green
-        /// and windows failed to build.
-        pub async fn try_approve_request(&self, _id: u64, _allow: &str, _expires: Option<u64>) -> Option<Value> {
-            None
-        }
-
-        /// No control socket here, so there is no daemon consent queue to deny
-        /// against. Callers treat `None` as "no daemon reply" and degrade gracefully.
-        pub async fn try_deny_request(&self, _id: u64) -> Option<Value> {
-            None
-        }
-    }
-}
-
 // ------------------------------------------------------------------ tests ----
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1160,7 +1020,7 @@ mod tests {
 
     use serde_json::{json, Value};
     use tokio::io::AsyncWriteExt;
-    use tokio::net::UnixListener;
+    use crate::{Access, ControlListener};
 
     fn scratch_sock(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tlc-{tag}-{}", std::process::id()));
@@ -1172,9 +1032,9 @@ mod tests {
 
     /// Serve ONE connection: record the request line, answer `reply`.
     async fn one_shot(path: &std::path::Path, reply: &'static str) -> tokio::task::JoinHandle<String> {
-        let listener = UnixListener::bind(path).unwrap();
+        let mut listener = ControlListener::bind(path, Access::Owner).unwrap();
         tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
+            let mut s = listener.accept().await.unwrap();
             let line = read_line(&mut s, 1 << 20).await.unwrap();
             s.write_all(reply.as_bytes()).await.unwrap();
             s.flush().await.unwrap();

@@ -1021,6 +1021,15 @@ jobs:
           set -euo pipefail
           cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-peerloop/Cargo.toml 'shell::exec_server::tests::'
           cargo test --profile ci-test --locked --doc --manifest-path crates/filament-peerloop/Cargo.toml 'shell::exec_server::tests::'
+      # The control channel is a named pipe on Windows: its owner-only
+      # security descriptor (the boundary the unix socket's 0600 is), the
+      # half-close its framing carries, and the hangup probe run only here.
+      - name: Test the control transport (Windows named pipe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/tunlion-client/Cargo.toml
+          cargo test --profile ci-test --locked --doc --manifest-path crates/tunlion-client/Cargo.toml
       # Windows trusts SSL_CERT_FILE / SSL_CERT_DIR by ADDING them to the OS
       # store (Linux replaces the default locations), so the private-CA
       # signaling test has a Windows-only arm that runs nowhere else.

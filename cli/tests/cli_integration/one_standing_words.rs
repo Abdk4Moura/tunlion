@@ -9,12 +9,11 @@
 
 #[test]
 fn the_cut_standings_are_named_in_one_place() {
-    let root = tunlion_source_scan::workspace_root();
     let allow = ["crates/filament-peerloop/src/access_store.rs", "crates/filament-peerloop/src/owner_actions.rs"];
     let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["cli/src", "crates"]).into_iter().filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs")).map(|(_, p)| p).collect();
     let mut hits = Vec::new();
     for f in files {
-        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        let rel = tunlion_source_scan::workspace_rel(&f);
         if allow.contains(&rel.as_str()) {
             continue;
         }

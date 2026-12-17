@@ -594,7 +594,6 @@ async fn recv_run(
     // the daemon and `serve` was not spawned.
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<Req>();
     let mut ctl_ready: Option<tokio::sync::oneshot::Receiver<()>> = None;
-    #[cfg(unix)]
     {
         let elected = if daemon { ports.daemon.daemon_alive() } else { None };
         if daemon && elected != Some(ports.env.pid) {
@@ -639,8 +638,6 @@ async fn recv_run(
             }));
         }
     }
-    #[cfg(not(unix))]
-    let _ = &ctl_tx;
     match &code {
         Some(c) => {
             // Split the typed code into (nameplate, words); send ONLY the
@@ -1588,13 +1585,11 @@ async fn recv_run(
             keep_open,
             timeout,
             expect_sha256,
-            #[cfg(unix)]
             relay,
             remember,
             daemon,
             output,
             shell_user,
-            #[cfg(unix)]
             no_proxy_fallback,
             transport_context,
             report,

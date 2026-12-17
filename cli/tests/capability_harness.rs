@@ -1238,6 +1238,191 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
     // Otherwise: FAIL-CLOSED-LOUD, the correct behaviour, and the test passes.
 }
 
+/// A: a member of B's mesh holding `verbs` on B (the owner's ceremony, as
+/// `revoked_device_direct_blocked_gets_no_fallback_access` sets it up), both
+/// daemons up, and A's daemon holding its link to B. `before_b` runs on B's
+/// config dir before its access store is made and before its daemon starts. Both control channels are the
+/// platform's own transport (a named pipe on Windows), which is what the warm
+/// cells below cross.
+fn daemons_with_a_held_link(h: &mut Harness, env: &[(&str, &str)], word: &str, verbs: &[&str], before_b: impl FnOnce(&Path)) {
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    live_pair(&bin, &server, env, &h.a_dir, &h.b_dir, &format!("{word}-p{:x}", std::process::id()));
+    h.stop_daemons();
+    // Before the access store is made: it reads B's saved shares.
+    before_b(&h.b_dir);
+    access_allow(&bin, &server, &h.b_dir, &h.a_dir, verbs);
+    let (daemon_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
+    h.daemon_a = Some(daemon_a);
+    h.daemon_a_log = log_a;
+    let (daemon_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
+    h.daemon_b = Some(daemon_b);
+    h.daemon_b_log = log_b;
+    assert!(
+        wait_for_line(&h.daemon_a_log, "warm-hold: established connection to 'test-b'", Duration::from_secs(90))
+            || wait_for_line(&h.daemon_a_log, "warm-hold: skip 'test-b'", Duration::from_secs(0)),
+        "A's daemon held no link to 'test-b' within 90s"
+    );
+}
+
+fn warm_cell_env() -> Vec<(&'static str, String)> {
+    vec![
+        ("TUNLION_DIRECT", "0".to_string()),
+        ("TUNLION_DIRECT_LOOPBACK_ONLY", std::env::var("TUNLION_DIRECT_LOOPBACK_ONLY").unwrap_or_else(|_| "1".into())),
+        ("TUNLION_L3_USERSPACE", "1".to_string()),
+    ]
+}
+
+/// `tunlion exec` rides the local daemon's held link: the request crosses the
+/// control channel (a named pipe on Windows), the daemon places it on its link
+/// to B, and the command's output and exit status come back byte-exact over
+/// the exec framing. Proven by A's daemon naming the placement, not inferred
+/// from the command having worked (a cold establish would also work).
+#[test]
+fn warm_exec_rides_the_daemon_link_over_the_control_channel() {
+    let mut h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    let owned = warm_cell_env();
+    let env: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    daemons_with_a_held_link(&mut h, &env, "warm-exec", &["shell"], |_| {});
+
+    // The binary itself is the command: it exists on every platform, at an
+    // absolute path, and prints a known line.
+    let mut exec = Command::new(&bin);
+    exec.envs(env.iter().map(|(k, v)| (*k, *v)))
+        .env("TUNLION_CONFIG_DIR", &h.a_dir)
+        .args(["--server", &server, "exec", "test-b", "--"])
+        .arg(&bin)
+        .arg("--version")
+        .stdin(Stdio::null());
+    let out = run_captured(exec, Duration::from_secs(90));
+    let daemon_log = h.daemon_a_log.lock().unwrap().join("\n");
+    assert!(
+        matches!(out.outcome, ChildOutcome::ExitedSuccess(_)),
+        "exec over the warm link failed ({:?}):\nstdout:\n{}\nstderr:\n{}\nA daemon log:\n{daemon_log}",
+        out.outcome,
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("tunlion"), "the remote command's stdout did not come back: {:?}", out.stdout);
+    // A member is placed by its key name; the line names the link's device.
+    let placed = daemon_log.lines().any(|l| l.contains("warm-exec: '") && l.contains(" placed on ") && l.contains("name=\"test-b\""));
+    assert!(
+        placed,
+        "the exec did not cross A's control channel onto its held link (a cold path also works, so the output alone proves nothing):\nA daemon log:\n{daemon_log}"
+    );
+}
+
+/// `tunlion forward` rides the local daemon's held link: each accepted
+/// connection is a control-channel request (a named pipe on Windows) the
+/// daemon bridges to an L2 stream to B's localhost. B shares the port with its
+/// members (`expose --peer mine`). The target speaks first, as sshd does, and
+/// then echoes, so bytes are proven in both directions.
+#[test]
+fn warm_forward_rides_the_daemon_link_over_the_control_channel() {
+    use std::net::{TcpListener, TcpStream};
+    let mut h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    let owned = warm_cell_env();
+    let env: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // The service on B's localhost (one host, so B's localhost is this test's).
+    let target = TcpListener::bind("127.0.0.1:0").expect("bind the target");
+    let rport = target.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for conn in target.incoming() {
+            let Ok(mut c) = conn else { return };
+            std::thread::spawn(move || {
+                let _ = c.write_all(b"hello from b\n");
+                let mut buf = [0u8; 256];
+                while let Ok(n) = c.read(&mut buf) {
+                    if n == 0 || c.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let lport = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+
+    let share = |dir: &Path| {
+        let saved = Command::new(&bin)
+            .env("TUNLION_CONFIG_DIR", dir)
+            .args(["expose", &rport.to_string(), "--peer", "mine"])
+            .output()
+            .expect("expose");
+        // With no daemon up yet `expose` exits nonzero by design; the share
+        // is saved either way, and that is what the store's setup reads.
+        let json = std::fs::read_to_string(dir.join("expose.json")).unwrap_or_default();
+        assert!(
+            json.contains(&rport.to_string()),
+            "B did not save the share of {rport}: {}{}",
+            String::from_utf8_lossy(&saved.stdout),
+            String::from_utf8_lossy(&saved.stderr)
+        );
+        access_cli(&bin, dir, &["set", "explicit-only", "off"], None);
+    };
+    daemons_with_a_held_link(&mut h, &env, "warm-fwd", &[], share);
+
+    let mut fwd = Command::new(&bin);
+    fwd.envs(env.iter().map(|(k, v)| (*k, *v)))
+        .env("TUNLION_CONFIG_DIR", &h.a_dir)
+        .args(["--server", &server, "forward", &format!("test-b:{rport}"), "--lport", &lport.to_string()])
+        .stdin(Stdio::null());
+    let live = spawn_captured(fwd).expect("spawn forward");
+    // Listening is what it says before anything connects: the ready line.
+    let ready = format!("localhost:{lport}");
+    let listening = (|| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            let (o, e) = live.snapshot();
+            if o.contains(&ready) || e.contains(&ready) {
+                return true;
+            }
+            if live.wait_stdout(Duration::from_millis(200), |t| t.contains(&ready).then_some(())).is_some() {
+                return true;
+            }
+        }
+        false
+    })();
+    let (fo, fe) = live.snapshot();
+    assert!(listening, "the forward never said it listens on {lport}:\nstdout:\n{fo}\nstderr:\n{fe}");
+
+    let mut c = TcpStream::connect(("127.0.0.1", lport)).expect("connect to the forward");
+    c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut got = Vec::new();
+    let mut byte = [0u8; 1];
+    while !got.ends_with(b"\n") {
+        match c.read(&mut byte) {
+            Ok(1) => got.push(byte[0]),
+            _ => break,
+        }
+    }
+    c.write_all(b"ping through the pipe\n").unwrap();
+    let mut echo = vec![0u8; "ping through the pipe\n".len()];
+    let echoed = c.read_exact(&mut echo).is_ok();
+    drop(c);
+    let out = live.wait_until(Duration::from_millis(0));
+    let daemon_log = h.daemon_a_log.lock().unwrap().join("\n");
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        "hello from b\n",
+        "B's service did not reach the forwarded connection:\nforward stderr:\n{}\nA daemon log:\n{daemon_log}",
+        out.stderr
+    );
+    assert!(echoed && echo == b"ping through the pipe\n", "bytes did not come back through the forward: {:?}", String::from_utf8_lossy(&echo));
+    let placed = daemon_log
+        .lines()
+        .any(|l| l.contains("warm-open: '") && l.contains(&format!(" port {rport} placed on ")) && l.contains("name=\"test-b\""));
+    assert!(
+        placed,
+        "the forward did not cross A's control channel onto its held link:\nforward stderr:\n{}\nA daemon log:\n{daemon_log}",
+        out.stderr
+    );
+}
+
 /// The backend's `TEL {...}` events, parsed, in the order it printed them.
 fn backend_tel(h: &Harness) -> Vec<Value> {
     h.backend_log
@@ -3013,10 +3198,11 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
 /// line by line; on the banner line the test connects at once, and again to ask
 /// `status` over it.
 #[test]
-#[cfg(unix)]
 fn the_up_banner_means_the_control_socket_accepts() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixStream;
+    // The control channel's own transport: a unix socket, or the named pipe
+    // that up serves on Windows.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let h = Harness::new();
     let bin = h.filament_bin().to_path_buf();
     let server = h.server_url();
@@ -3052,7 +3238,7 @@ fn the_up_banner_means_the_control_socket_accepts() {
             eprintln!("[banner{round}] {line}");
             if line.contains("tunlion up,") {
                 seen_banner = true;
-                connected = Some(UnixStream::connect(&sock).map(|_| ()));
+                connected = Some(rt.block_on(tunlion_client::ControlStream::connect(&sock)).map(|_| ()));
                 break;
             }
             if std::time::Instant::now() > deadline {

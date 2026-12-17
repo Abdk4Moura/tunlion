@@ -8,7 +8,6 @@ use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-#[cfg(unix)]
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -20,9 +19,8 @@ use tokio::sync::mpsc;
 /// `spawn_stdin_reader`). `pending` preserves an input chunk pulled just as the
 /// warm socket died so the cold reattach re-sends it. Returns when the socket's
 /// remote half closes (warm session over: a drop OR a clean shell exit).
-#[cfg(unix)]
 async fn pump_warm_pty_stdio(
-    sock: tokio::net::UnixStream,
+    sock: tunlion_client::ControlStream,
     stdin_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     pending: &mut Option<Vec<u8>>,
     received: &mut u64,
@@ -64,9 +62,8 @@ async fn pump_warm_pty_stdio(
 /// Pump a one-shot warm pty: stream output to stdout until the command exits.
 /// No raw mode, no SIGWINCH, no interactive features. Forwards stdin to match
 /// cold path parity (supports `echo hi | tunlion shell peer -- cat`).
-#[cfg(unix)]
 async fn pump_warm_pty_one_shot(
-    sock: tokio::net::UnixStream,
+    sock: tunlion_client::ControlStream,
     stdin_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     pending: &mut Option<Vec<u8>>,
 ) -> Result<()> {
@@ -897,8 +894,7 @@ impl ReconnectWindow {
 /// stdio to it - raw mode + SIGWINCH forwarded as a `resize` op. Returns
 /// `Some(result)` once it has handled the session (stdio EOF = shell exit or a
 /// warm-link drop -> we exit), or `None` when there is no warm link, so the caller
-/// falls through to the cold resumable path. Unix-only (the control socket is unix).
-#[cfg(unix)]
+/// falls through to the cold resumable path.
 async fn try_warm_pty(
     peer: &str,
     session: &str,
@@ -938,22 +934,31 @@ async fn try_warm_pty(
             }
             cooked.store(false, Ordering::Release);
         }
-        // Forward SIGWINCH as a `resize` control op (a fresh short connection each time).
-        let session_owned = session.to_string();
-        let winch = tokio::spawn(async move {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sig = match signal(SignalKind::window_change()) {
-                Ok(s) => s,
-                Err(_) => return,
-            };
-            while sig.recv().await.is_some() {
-                if let Ok((c, r)) = crossterm::terminal::size() {
-                    crate::ctl::try_resize(&session_owned, c, r).await;
+        // Forward SIGWINCH as a `resize` control op (a fresh short connection
+        // each time). Windows has no SIGWINCH, and its cold path forwards no
+        // resize either.
+        #[cfg(unix)]
+        let winch = {
+            let session_owned = session.to_string();
+            Some(tokio::spawn(async move {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sig = match signal(SignalKind::window_change()) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                while sig.recv().await.is_some() {
+                    if let Ok((c, r)) = crossterm::terminal::size() {
+                        crate::ctl::try_resize(&session_owned, c, r).await;
+                    }
                 }
-            }
-        });
+            }))
+        };
+        #[cfg(not(unix))]
+        let winch: Option<tokio::task::JoinHandle<()>> = None;
         let r = pump_warm_pty_stdio(sock, stdin_rx.get(), pending, received).await;
-        winch.abort();
+        if let Some(w) = winch {
+            w.abort();
+        }
         let r = match r {
             Ok(()) => warm_end_from(crate::ctl::warm_pty_end_reason(session).await),
             Err(error) => Err(error),
@@ -1107,7 +1112,6 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
     // only what this terminal has not shown yet.
     let mut received: u64 = 0;
 
-    #[cfg(unix)]
     if !relay {
         match try_warm_pty(
             peer,

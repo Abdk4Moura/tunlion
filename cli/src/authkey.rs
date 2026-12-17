@@ -97,26 +97,14 @@ mod tests {
         // outside its test module. The needles are built so this file does
         // not match itself.
         let old = [concat!("TUNLION_", "AUTHKEY"), concat!("TUNLION_", "INVITE"), concat!("TUNLION_", "AUTH_KEY")];
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut scanned = 0usize;
         let mut hits = Vec::new();
-        for dir in [root.join("src"), root.join("../crates/filament-peerloop/src")] {
-            let mut stack = vec![dir];
-            while let Some(d) = stack.pop() {
-                for e in std::fs::read_dir(&d).unwrap() {
-                    let p = e.unwrap().path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.extension().is_some_and(|x| x == "rs") {
-                        let code = tunlion_source_scan::production(&tunlion_source_scan::read(&p));
-                        let code = code.as_str();
-                        scanned += 1;
-                        for n in old {
-                            if code.contains(n) {
-                                hits.push(format!("{} names {n}", p.display()));
-                            }
-                        }
-                    }
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src", "crates/filament-peerloop/src"]) {
+            let code = tunlion_source_scan::production(&text);
+            scanned += 1;
+            for n in old {
+                if code.contains(n) {
+                    hits.push(format!("{rel} names {n}"));
                 }
             }
         }
@@ -163,30 +151,25 @@ mod tests {
             }
             h
         };
-        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let dirs = [
-            "cli/src", "cli/tests", "cli/skills", "crates", "desktop", "android/app/src", "lab", "scripts",
-            ".github/workflows", "docs", "frontend/src", "frontend/public",
-        ];
         let exts = ["rs", "sh", "py", "md", "yml", "yaml", "slint", "kt", "ps1", "json", "html", "ts", "tsx"];
-        let skip = ["docs/archive", "target", "node_modules", "build", ".gradle"];
+        // The helper already leaves out target/, node_modules/ and .git/.
+        let skipped = |rel: &str| rel.starts_with("docs/archive/") || rel.split('/').any(|s| s == "build" || s == ".gradle");
+        let mut files = std::collections::BTreeMap::new();
+        for ext in exts {
+            for (rel, p) in tunlion_source_scan::workspace_files_with(
+                &[
+                    "cli/src", "cli/tests", "cli/skills", "crates", "desktop", "android/app/src", "lab", "scripts",
+                    ".github/workflows", "docs", "frontend/src", "frontend/public", "README.md",
+                ],
+                ext,
+            ) {
+                if !skipped(&rel) {
+                    files.insert(rel, p);
+                }
+            }
+        }
         let (mut scanned, mut hits) = (0usize, Vec::new());
-        let mut stack: Vec<std::path::PathBuf> = dirs.iter().map(|d| repo.join(d)).filter(|p| p.exists()).collect();
-        stack.push(repo.join("README.md"));
-        while let Some(p) = stack.pop() {
-            let rel = p.strip_prefix(&repo).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-            if p.is_dir() {
-                if skip.iter().any(|s| rel == *s || rel.ends_with(&format!("/{s}"))) {
-                    continue;
-                }
-                for e in std::fs::read_dir(&p).unwrap() {
-                    stack.push(e.unwrap().path());
-                }
-                continue;
-            }
-            if !p.extension().and_then(|x| x.to_str()).is_some_and(|x| exts.contains(&x)) {
-                continue;
-            }
+        for (rel, p) in files {
             let Ok(text) = tunlion_source_scan::read_to_string(&p) else { continue };
             scanned += 1;
             for (n, line) in text.lines().enumerate() {

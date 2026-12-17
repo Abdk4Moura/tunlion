@@ -46,21 +46,6 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        if path.is_dir() {
-            if !matches!(name.to_str(), Some("target" | "node_modules" | ".git")) {
-                rust_files(&path, out);
-            }
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
-}
-
 /// `src` with every comment replaced by spaces (newlines kept, so line numbers
 /// hold). String, raw-string and char literals are kept as they are: a `//` or
 /// `/*` inside a literal is code, and a needle inside a literal is exactly what
@@ -198,43 +183,34 @@ fn without_scanner(text: &str) -> &str {
     &text[..start]
 }
 
-fn sources() -> (PathBuf, Vec<PathBuf>) {
-    let root = repo_root();
-    let mut files = Vec::new();
-    rust_files(&root.join("cli/src"), &mut files);
-    rust_files(&root.join("cli/tests"), &mut files);
-    rust_files(&root.join("desktop"), &mut files);
-    files.push(root.join("cli/build.rs"));
-    if let Ok(crates) = std::fs::read_dir(root.join("crates")) {
-        for krate in crates.flatten() {
-            rust_files(&krate.path().join("src"), &mut files);
-            rust_files(&krate.path().join("tests"), &mut files);
-            files.push(krate.path().join("build.rs"));
-        }
-    }
-    (root, files)
+/// Every Rust root that builds code: the CLI's sources, tests and build
+/// script, the desktop app, and each crate's `src/`, `tests/` and `build.rs`.
+fn sources() -> Vec<(String, PathBuf)> {
+    tunlion_source_scan::workspace_files(&["cli/src", "cli/tests", "cli/build.rs", "desktop", "crates"])
+        .into_iter()
+        .filter(|(rel, _)| match rel.strip_prefix("crates/").map(|r| r.splitn(3, '/').collect::<Vec<_>>()) {
+            Some(parts) => matches!(parts.get(1), Some(&"src") | Some(&"tests")) || (parts.len() == 2 && parts[1] == "build.rs"),
+            None => true,
+        })
+        .collect()
 }
 
 #[test]
 fn no_code_path_writes_the_system_ssh_setup() {
-    let (root, files) = sources();
+    let files = sources();
     let this = Path::new(file!()).file_name().unwrap().to_string_lossy().to_string();
     let mut scanned = 0usize;
     let mut saw_allowed = false;
     let mut found = Vec::new();
-    for path in &files {
-        let rel = path
-            .strip_prefix(&root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (rel, path) in &files {
+        let rel = rel.as_str();
         let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
         let text = if rel == format!("cli/src/{this}") { without_scanner(&text).to_string() } else { text };
         scanned += 1;
         if ALLOWED.iter().any(|(f, l)| *f == rel && text.lines().any(|x| x.trim() == *l)) {
             saw_allowed = true;
         }
-        found.extend(violations(&rel, &text));
+        found.extend(violations(rel, &text));
     }
     // The instrument must be present: a scan that read nothing passes vacuously.
     assert!(scanned > 200, "the scan read only {scanned} sources; it is not looking where the code is");
@@ -289,17 +265,12 @@ fn the_scan_catches_a_planted_write() {
 
 #[test]
 fn the_scan_covers_every_rust_root() {
-    let (root, files) = sources();
+    let files = sources();
     for must in ["cli/src/sshkeys.rs", "cli/build.rs"] {
-        assert!(files.contains(&root.join(must)), "{must} is not scanned");
+        assert!(files.iter().any(|(rel, _)| rel == must), "{must} is not scanned");
     }
     for prefix in ["crates/filament-peerloop/src/", "crates/filament-peerloop/tests/", "desktop/"] {
-        let hit = files.iter().any(|f| {
-            f.strip_prefix(&root)
-                .map(|r| r.to_string_lossy().replace('\\', "/").starts_with(prefix))
-                .unwrap_or(false)
-        });
-        assert!(hit, "nothing under {prefix} is scanned");
+        assert!(files.iter().any(|(rel, _)| rel.starts_with(prefix)), "nothing under {prefix} is scanned");
     }
 }
 

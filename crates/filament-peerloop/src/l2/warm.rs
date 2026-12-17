@@ -21,7 +21,6 @@ use crate::l2::mux::{serve_stream, Mux, PipeItem};
 /// which the peer sends UNPROMPTED, so the wait overlaps work we needed anyway.
 /// Only a black-holed link burns the whole window. Override with
 /// TUNLION_WARM_VERIFY_MS.
-#[cfg(unix)]
 pub fn warm_verify_window() -> std::time::Duration {
     let ms = std::env::var("TUNLION_WARM_VERIFY_MS")
         .ok()
@@ -124,7 +123,6 @@ async fn verify_first_frame(
 /// first inbound frame lands. `Err` on a zombie link (see `verify_first_frame`).
 /// Production goes through `open_stream_verified_reason` (the daemon must tell a
 /// refusal from a zombie); this flattening of it is what the zombie tests pin.
-#[cfg(unix)]
 #[doc(hidden)]
 pub async fn open_stream_verified(
     mux: &Arc<Mux>,
@@ -228,7 +226,6 @@ pub async fn open_member_stream(mux: &Arc<Mux>, mut open: serde_json::Value, wai
 
 /// Bridge a verified warm stream to the client `sock`, replaying the already-read
 /// `first` frame so no peer bytes are lost.
-#[cfg(unix)]
 pub async fn serve_verified_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mux: Arc<Mux>,
     sid: u32,
@@ -241,7 +238,6 @@ pub async fn serve_verified_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 's
 
 /// [`serve_verified_stream`] that returns the trailing close instead of
 /// sending it (see [`crate::l2::mux::serve_stream_until_close`]).
-#[cfg(unix)]
 pub async fn serve_verified_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mux: Arc<Mux>,
     sid: u32,
@@ -311,7 +307,6 @@ enum PtyOpenError {
 ///   carries err, so this is a CLEAN session end with no output (fast
 ///   `true`), never a denial: the caller accepts and closes at once so
 ///   the client reads EOF as a clean exit, mirroring the cold path.
-#[cfg(unix)]
 pub enum WarmPtyVerdict {
     Opened(u32, PipeItem, mpsc::Receiver<PipeItem>),
     Refused(crate::refusal::Refused),
@@ -320,7 +315,6 @@ pub enum WarmPtyVerdict {
     Silent,
 }
 
-#[cfg(unix)]
 pub async fn open_pty_stream_verified(
     mux: &Arc<Mux>,
     session: &str,
@@ -376,9 +370,8 @@ pub async fn open_pty_stream_verified(
 }
 
 /// Bridge an already-opened L2 stream (`sid` + its inbound `rx`) to a local
-/// `stream` (the warm pty client's unix socket), running to completion (stream
+/// `stream` (the warm pty client's control stream), running to completion (stream
 /// EOF or peer FIN). The daemon's warm-pty path uses this after a verified open.
-#[cfg(unix)]
 pub async fn serve_opened_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mux: Arc<Mux>,
     sid: u32,
@@ -387,8 +380,3 @@ pub async fn serve_opened_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'sta
 ) {
     serve_stream(mux, sid, stream, rx, true, None, None, None).await;
 }
-
-// Keep the Duration import meaningful on non-unix builds, where the verify
-// window (and therefore the only public use) is cfg'd out.
-#[allow(dead_code)]
-fn _duration(_: Duration) {}
