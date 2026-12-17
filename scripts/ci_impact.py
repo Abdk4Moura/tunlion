@@ -51,7 +51,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # computed from that loop so the two can never disagree.
 FIXED_SHARDS: dict[str, list[str]] = {
     "peerloop": ["crates/filament-peerloop"],
-    "windows_crates": ["crates/filament-transfer", "crates/filament-peerloop", "crates/filament-signal"],
+    "windows_crates": ["crates/filament-transfer", "crates/filament-peerloop", "crates/filament-signal", "crates/tunlion-client"],
 }
 
 OPEN_PATTERNS = [
