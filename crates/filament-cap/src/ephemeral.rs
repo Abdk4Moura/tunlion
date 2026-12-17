@@ -637,14 +637,7 @@ impl Invitation {
         // agreed to. Refusing both halves here is what makes the scope real,
         // because a ceiling that can be minted unscoped is not a scope.
         let wants_route = caps.iter().any(|c| c == super::capability::CAP_ROUTE);
-        if wants_route && routes.is_empty() {
-            bail!(
-                "a 'route' invitation must name the prefixes it allows, e.g. --allow route:10.0.0.0/24"
-            );
-        }
-        if !routes.is_empty() && !wants_route {
-            bail!("route prefixes were given without the 'route' capability");
-        }
+        super::capability::check_route_scope(wants_route, !routes.is_empty())?;
         // Normalised so the signed bytes are canonical: 10.0.0.5/24 and
         // 10.0.0.0/24 must not be two different signed ceilings.
         let routes = routes

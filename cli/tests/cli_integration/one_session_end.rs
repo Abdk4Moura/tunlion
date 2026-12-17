@@ -54,3 +54,33 @@ fn serving_loops_ask_the_composed_session_end() {
     }
     assert!(hits.is_empty(), "ask liveness::session_end, not the half: {hits:#?}");
 }
+
+/// The log lines a live stream's end and an unproven lan hello say are spelled
+/// once, in `liveness.rs` (`stream_cut_line`, `lan_hello_ignored_line`): the
+/// mux and the dispatch store phase each typed the revoked line, and two
+/// handlers typed the hello line.
+#[test]
+fn the_stream_end_and_lan_hello_lines_are_spelled_in_liveness_only() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    walk(&root.join("crates"), &mut files);
+    let mut hits = Vec::new();
+    for f in files {
+        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        if rel == "crates/filament-peerloop/src/liveness.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&f).unwrap();
+        let body = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        for (i, l) in body.lines().enumerate() {
+            let t = l.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.contains("closing the live stream") || t.contains("ignored (identity not proven)") {
+                hits.push(format!("{rel}:{}: {}", i + 1, t.chars().take(90).collect::<String>()));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "say it through liveness::stream_cut_line / lan_hello_ignored_line: {hits:#?}");
+}

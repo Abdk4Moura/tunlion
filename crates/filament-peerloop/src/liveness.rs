@@ -105,6 +105,23 @@ impl SessionEnd {
 }
 
 /// The refusal code of a host cut's cause. One mapping, here.
+/// The log line for a live stream a cut ended. The revoked and expired lines
+/// are what the gate scripts read; any other end names its reason.
+pub fn stream_cut_line(cause: Option<crate::host::LiveCutCause>, reason: &str) -> String {
+    use crate::host::LiveCutCause as C;
+    match cause {
+        Some(C::Revoked) => "l2: peer revoked, closing the live stream".to_string(),
+        Some(C::Expired) => "l2: peer access expired, closing the live stream".to_string(),
+        Some(C::Forgotten) => "l2: peer forgotten, closing the live stream".to_string(),
+        None => format!("l2: access ended, closing the live stream ({reason})"),
+    }
+}
+
+/// The log line for a lan hello from a link whose identity is not proven.
+pub fn lan_hello_ignored_line(pid: &str) -> String {
+    format!("lan: hello from {pid} ignored (identity not proven)")
+}
+
 fn cut_code(cause: crate::host::LiveCutCause) -> crate::refusal::Code {
     use crate::host::LiveCutCause as C;
     use crate::refusal::Code;
@@ -194,6 +211,16 @@ impl RevokeRecheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gate scripts (l2-revoke, mount-revoke, invite-expiry) grep these.
+    #[test]
+    fn the_stream_end_lines_the_gates_read_are_unchanged() {
+        use crate::host::LiveCutCause as C;
+        assert_eq!(stream_cut_line(Some(C::Revoked), "x"), "l2: peer revoked, closing the live stream");
+        assert_eq!(stream_cut_line(Some(C::Expired), "x"), "l2: peer access expired, closing the live stream");
+        assert_eq!(stream_cut_line(None, "access ended at 5"), "l2: access ended, closing the live stream (access ended at 5)");
+        assert_eq!(lan_hello_ignored_line("p1"), "lan: hello from p1 ignored (identity not proven)");
+    }
     use crate::host::{HostServices, LiveCutCause};
 
     /// A host whose verdict is fixed; the only state under test is the interval.

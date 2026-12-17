@@ -421,7 +421,7 @@ pub async fn admit_sync_open(
     let request = v["root"].as_str().unwrap_or("");
     #[cfg(windows)]
     let (root, pin) = {
-        let outside = || "remote dir is outside this device's drop directory".to_string();
+        let outside = filament_transfer::path_bounds::outside_drop_dir;
         let rel = match windows_root_rel(drop_dir, request) {
             Some(rel) => rel,
             None => return SyncAdmission::Refused(SyncRefusal::new(sid, outside(), t)),
