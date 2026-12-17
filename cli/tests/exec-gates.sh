@@ -607,6 +607,10 @@ if [ "$PLATFORM" = "unix" ] && [ "$(uname -s)" = "Linux" ]; then
     DPID=$(cat "$DB/up.pid" 2>/dev/null)
     GROUPS_BEFORE=$(wc -l <"$DB/exec.groups" 2>/dev/null || echo 0)
     kill -9 "$DPID" 2>/dev/null
+    # The daemon is this shell's child (start_acceptor): reap it, or it stays a
+    # zombie that kill -0 still finds, and the restart below meets "a daemon
+    # is running but is not responding" instead of the leftovers it must end.
+    wait "$DPID" 2>/dev/null
     t0=$(date +%s)
     gone_within 5 '^/bin/sleep 3017$'; goneQ1=$?
     gone_within 5 "^/bin/sh -c /bin/sleep 3018 & /bin/sleep 3019; wait\$"; goneLeader=$?
