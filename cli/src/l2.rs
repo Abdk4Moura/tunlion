@@ -2563,8 +2563,12 @@ pub async fn forward_cmd(
         !crate::ui::enabled(crate::ui::Level::Info),
         panel_term::foreground(2),
     );
-    let view = ForwardView::new(lport, peer, rport, mode);
-    let ready = crate::forward_view::ready_sentence(lport, peer, rport, crate::forward_view::this_machine());
+    // Requests go by the address `peer` (a key name once the record holds
+    // the device's key); what the forward SAYS names the device by its name,
+    // through the one display edge.
+    let shown = crate::device_names::address_shown(peer);
+    let view = ForwardView::new(lport, &shown, rport, mode);
+    let ready = crate::forward_view::ready_sentence(lport, &shown, rport, crate::forward_view::this_machine());
     // The panel's header line, printed once above it (and again after a resize
     // clears the screen). It names the address only: the panel carries state.
     let header = format!("tunlion: {ready}");
@@ -2584,7 +2588,7 @@ pub async fn forward_cmd(
     // WATCHES its liveness, and reconnects on loss, reporting into the view.
     // Published via a watch channel the accept loop reads. Not started on the warm
     // path (that would create the extra presence we are avoiding).
-    let (activity, mut denied_rx) = ForwardActivity::new(peer, rport, view.clone());
+    let (activity, mut denied_rx) = ForwardActivity::new(&shown, rport, view.clone());
     // Set once this process runs its own cold link (the warm-miss fallback), so
     // the daemon watcher stops reporting the daemon's link as the forward's.
     let cold_started = Arc::new(AtomicBool::new(false));
