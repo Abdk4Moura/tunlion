@@ -27,7 +27,7 @@ export const versionStatus = (which) => (which === 'newer'
   ? 'the other side runs a newer tunlion; update this one'
   : 'the other side runs an older tunlion; update it')
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
-import { decideStallEscalation, decideStuckRecovery, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
+import { decideStallEscalation, decideStuckRecovery, hasRelayServer, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
@@ -693,9 +693,15 @@ export function useTunlion() {
             attempts: n,
             visible: document.visibilityState === 'visible',
             secondWindUsed: !!attemptsRef.current.get(id + ':sw'),
+            relayAvailable: hasRelayServer(cfgRef.current?.iceServers),
+            onRelay: !!relayOnly,
           })
-          if (d.action === 'retry') {
-            makeLinkRef.current?.({ id, name, uid })
+          if (d.action === 'retry' || d.action === 'retry-relay') {
+            // A link that never connected goes direct, then relay: a retry
+            // after the relay stays on it.
+            const toRelay = d.action === 'retry-relay' || !!relayOnly
+            if (toRelay) tel('stuck-relay', { peer: id.slice(-6), attempts: n })
+            makeLinkRef.current?.({ id, name, uid, relayOnly: toRelay })
             return
           }
           updatePeer(id, { status: 'failed' })
