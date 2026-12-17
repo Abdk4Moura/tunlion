@@ -2011,13 +2011,13 @@ fn lan_dial_plan(
             };
             let revoked_secrets = host.revoked_secrets();
             let remembered: Vec<String> = lan_store.load().into_keys().collect();
-            let siblings = store.sibling_dial_names(host.now_secs());
+            let siblings = store.sibling_dial_targets(host.now_secs());
             let targets = crate::lan_glue::dial_targets(
                 &devices,
                 &remembered,
                 &siblings,
                 fleet_rv.as_deref(),
-                &|n: &str| host.device_record_revoked(n),
+                &|k: &[u8; 32]| host.pairing_revoked(k),
                 only,
             )
             .into_iter()

@@ -1203,16 +1203,15 @@ impl DeviceStore {
     /// The same predicate the fleet-hello admission applies, read from the
     /// same store, so the dial plan and the admission cannot disagree about
     /// who is a sibling.
-    pub fn sibling_dial_names(&self, now: u64) -> Vec<String> {
+    pub fn sibling_dial_targets(&self, now: u64) -> Vec<(String, [u8; 32])> {
         self.devices_records()
             .iter()
             .filter(|d| d["secret"].as_str().is_none_or(str::is_empty) && !record_is_revoked(d))
             .filter_map(|d| {
                 let name = record_label(&d)?;
-                let pub_hex = d["deviceKey"].as_str()?;
-                let device_pub: [u8; 32] = hex::decode(pub_hex).ok()?.try_into().ok()?;
+                let device_pub = record_key(d)?;
                 (self.sibling_admissible(&device_pub, now) && !self.device_cert_revoked(&device_pub, now))
-                    .then(|| name.to_string())
+                    .then(|| (name.to_string(), device_pub))
             })
             .collect()
     }
@@ -1838,8 +1837,8 @@ mod port_impl {
         fn devices_overlay(&self, name: &str) -> (Option<String>, Option<String>) {
             self.devices_info(name).map(|(_, v6, v4)| (v6, v4)).unwrap_or((None, None))
         }
-        fn sibling_dial_names(&self, now: u64) -> Vec<String> {
-            DeviceStore::sibling_dial_names(self, now)
+        fn sibling_dial_targets(&self, now: u64) -> Vec<(String, [u8; 32])> {
+            DeviceStore::sibling_dial_targets(self, now)
         }
 
         fn devices_touch(

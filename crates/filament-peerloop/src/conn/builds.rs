@@ -1712,8 +1712,10 @@ impl Conn {
             .get(pid)
             .and_then(crate::access_gate::peer_device_key)
             .or_else(|| {
-                let name = self.authenticated_lan_peer(pid)?;
-                self.host.device_cert_for(&name).map(|c| c.device_pub)
+                // The record the authenticated reservation's secret holds.
+                self.authenticated_lan_peer(pid)?;
+                let secret = self.links.get(pid)?.pair_secret()?;
+                self.host.pairing_by_secret(secret).map(|p| p.key())
             })
     }
 

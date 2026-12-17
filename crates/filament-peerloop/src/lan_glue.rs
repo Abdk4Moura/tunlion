@@ -191,7 +191,7 @@ pub struct DialTarget {
 /// Who a local discovery round may dial, and with which secret (#932). Every
 /// paired device by its pair secret; and, while this device holds the fleet
 /// secret, every sibling we still hold a record for (`siblings`, see
-/// `RecvStore::sibling_dial_names`) AND whose addresses we hold (`remembered`, only
+/// `RecvStore::sibling_dial_targets`) AND whose addresses we hold (`remembered`, only
 /// ever learned from a link its fleet-hello proved, [`hello_identity`]). A
 /// sibling whose record was removed (cut) or revoked is not dialed: its
 /// remembered addresses outlive the record, and dialing it would only end in
@@ -201,9 +201,9 @@ pub struct DialTarget {
 pub fn dial_targets(
     devices: &[(String, String)],
     remembered: &[String],
-    siblings: &[String],
+    siblings: &[(String, [u8; 32])],
     fleet_rv: Option<&str>,
-    record_revoked: &dyn Fn(&str) -> bool,
+    key_revoked: &dyn Fn(&[u8; 32]) -> bool,
     only: Option<&str>,
 ) -> Vec<(String, String, bool)> {
     let wanted = |n: &str| only.is_none_or(|o| o.eq_ignore_ascii_case(n));
@@ -215,9 +215,11 @@ pub fn dial_targets(
     if let Some(rv) = fleet_rv {
         for name in remembered {
             let paired = devices.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
-            let held = siblings.iter().any(|n| n.eq_ignore_ascii_case(name));
-            if held && !paired && wanted(name) && !record_revoked(name) {
-                out.push((name.clone(), rv.to_string(), true));
+            let held = siblings.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+            if let Some((_, key)) = held {
+                if !paired && wanted(name) && !key_revoked(key) {
+                    out.push((name.clone(), rv.to_string(), true));
+                }
             }
         }
     }
@@ -552,8 +554,8 @@ mod tests {
         let devices = vec![("owner".to_string(), "pair-s".to_string())];
         let remembered = vec!["owner".to_string(), "sib".to_string(), "gone".to_string(), "cut".to_string()];
         // "cut" was removed from the store: its addresses outlive its record.
-        let siblings = vec!["sib".to_string(), "gone".to_string()];
-        let revoked = |n: &str| n == "gone";
+        let siblings = vec![("sib".to_string(), [1u8; 32]), ("gone".to_string(), [2u8; 32])];
+        let revoked = |k: &[u8; 32]| *k == [2u8; 32];
         assert_eq!(
             dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, None),
             vec![

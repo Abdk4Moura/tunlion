@@ -24,9 +24,9 @@ impl RecvLoop<'_> {
         // link; a paired device must still hold its record when the write runs.
         let who = conn
             .link(&pid)
-            .and_then(|l| crate::lan_glue::hello_identity(l).map(|n| (n.to_string(), !l.trusted)));
+            .and_then(|l| crate::lan_glue::hello_identity(l).map(|n| (n.to_string(), !l.trusted, l.identity_device_pub)));
         match (conn.lan.clone(), who) {
-            (Some(svc), Some((name, sibling))) => {
+            (Some(svc), Some((name, sibling, key))) => {
                 // Answer a sibling once per link: our own hello may have
                 // reached it before it had proven us, and been dropped.
                 if sibling && conn.lan_hello_answered.insert(pid.clone()) {
@@ -41,12 +41,11 @@ impl RecvLoop<'_> {
                 store_lane.write("lan-hello learn", move || {
                     // Rechecked when the write runs: a record revoked since
                     // the hello arrived is not stored to.
-                    let paired = !host.device_record_revoked(&name)
-                        && (sibling
-                            || host
-                                .known_by_secret()
-                                .iter()
-                                .any(|(n, _)| n.eq_ignore_ascii_case(&name)));
+                    // By the key the link holds: a record's label can change,
+                    // and a record whose key no link has proven is no pairing.
+                    let paired = key.is_some_and(|k| {
+                        !host.pairing_revoked(&k) && (sibling || host.pairing_for_key(&k).is_some())
+                    });
                     let learned = paired && svc.learn(&name, &v);
                     StoreDone::LanLearned { pid, name, paired, learned }
                 });

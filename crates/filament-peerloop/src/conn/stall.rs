@@ -1721,9 +1721,9 @@ fn release_retiring(retiring: RetiringLink) {
 impl Conn {
     /// The flap-memory key of the device behind `pid` (`link_manager::flap_keys`):
     /// the device key the link to `pid` resolved to; for a dial that has no
-    /// link yet, the key the record named `name` holds (its certificate's
-    /// device key). Never the name or the uid itself.
-    pub(super) fn flap_keys_for(&self, pid: &str, name: Option<&str>) -> Vec<String> {
+    /// link yet, the key of the pairing that holds pair secret `secret`.
+    /// Never the name or the uid itself.
+    pub(super) fn flap_keys_for(&self, pid: &str, secret: Option<&str>) -> Vec<String> {
         let link = self.links.get(pid);
         let device = link
             .and_then(|l| l.identity_device_pub.or(l.announced_device_pub))
@@ -1732,21 +1732,18 @@ impl Conn {
                 self.resil.name_devices.get(&shown.to_ascii_lowercase()).copied()
             })
             .or_else(|| {
-            let record = name
-                .map(str::to_string)
-                .or_else(|| link.and_then(|l| l.verified_name.clone()))
-                .or_else(|| link.and_then(|l| l.expected_secret.as_ref().map(|(n, _)| n.clone())))?;
-            self.host.device_cert_for(&record).map(|c| c.device_pub)
+            let secret = secret.or_else(|| link.and_then(|l| l.pair_secret()))?;
+            self.host.pairing_by_secret(secret).map(|p| p.key())
         });
         crate::link_manager::flap_keys(device.as_ref())
     }
 
     /// If the device behind `pid` is cooling down after direct flaps (under
     /// any of its keys), when its cooldown ends.
-    pub(super) fn direct_cooldown_for(&self, pid: &str, name: Option<&str>) -> Option<Instant> {
+    pub(super) fn direct_cooldown_for(&self, pid: &str, secret: Option<&str>) -> Option<Instant> {
         let now = filament_transport::clock::now_ms();
         let until = self
-            .flap_keys_for(pid, name)
+            .flap_keys_for(pid, secret)
             .iter()
             .filter_map(|k| self.resil.direct_flap.get(k))
             .filter(|st| crate::link_manager::prefers_webrtc(st, now))

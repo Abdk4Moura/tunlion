@@ -274,10 +274,11 @@ impl HostServices for TestHost {
             })
             .collect()
     }
-    fn device_record_revoked(&self, name: &str) -> bool {
-        self.revoked_records
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(name))
+    fn pairing_revoked(&self, key: &[u8; 32]) -> bool {
+        self.pairings()
+            .into_iter()
+            .find(|p| p.key() == *key)
+            .is_some_and(|p| self.revoked_records.iter().any(|n| n.eq_ignore_ascii_case(&p.label)))
     }
     fn cert_for_key(&self, key: &[u8; 32]) -> Option<filament_id::DeviceCert> {
         self.certs.iter().find(|(_, c)| c.device_pub == *key).map(|(_, c)| c.clone())
@@ -292,15 +293,6 @@ impl HostServices for TestHost {
             .filter(|(n, _)| self.revoked_records.iter().any(|r| r.eq_ignore_ascii_case(n)))
             .map(|(_, secret)| secret.clone())
             .collect()
-    }
-    fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
-        self.certs.iter().find(|(n, _)| n == name).map(|(_, c)| c.clone())
-    }
-    fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
-        self.principal_ceilings
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, caps)| caps.clone())
     }
     fn is_self_uid(&self, _my_uid: &str, _peer_uid: Option<&str>) -> bool {
         false
@@ -9148,7 +9140,7 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
     l.peer_daemon = true;
     conn.links.insert(pid.into(), l);
-    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("the device is not cooling down");
+    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("the device is not cooling down");
     conn.commit_flap_cooldown(pid, until);
 
     // Inside the cooldown: a network-change re-probe does not dial direct.
@@ -9241,7 +9233,7 @@ async fn upgrade_holds_relay_and_reoffer_until_direct_proves_up() {
     l.identity_binding = BindingStrength::Proven;
     l.trusted = false;
     conn.links.insert(pid.into(), l);
-    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("the device is not cooling down");
+    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("the device is not cooling down");
     conn.commit_flap_cooldown(pid, until);
     for st in conn.resil.direct_flap.values_mut() {
         st.cooled_until_ms = Some(filament_transport::clock::now_ms());
@@ -9464,7 +9456,7 @@ async fn no_prober_no_cooldown_commitment() {
     let (mut conn, _far, _rx) = flap_conn().await;
     conn.resil.warm_standby = false;
     two_early_deaths(&mut conn);
-    assert!(conn.direct_cooldown_for("sid-x", Some("mac")).is_some(), "the device should be cooling");
+    assert!(conn.direct_cooldown_for("sid-x", Some("s-mac")).is_some(), "the device should be cooling");
     conn.roster.insert("sid-x".into(), mac_entry("sid-x"));
     conn.start_direct("sid-x", "mac", "s-mac").await;
     assert!(conn.direct_pending.contains_key("sid-x"), "direct was withheld with no way back");
@@ -9519,7 +9511,7 @@ async fn a_link_rebuilt_during_the_cooldown_gets_its_prober_back() {
     assert!(!conn.resil.upgrade_probe.contains_key(pid), "precondition: the tick dropped the prober");
     // Re-dialled during the cooldown.
     conn.start_direct(pid, "mac", "s-mac").await;
-    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("still cooling");
+    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("still cooling");
     let next_at = conn.resil.upgrade_probe.get(pid).and_then(|u| u.next_at);
     assert!(
         next_at.is_some_and(|at| at + Duration::from_secs(1) >= until),
@@ -9568,7 +9560,7 @@ async fn a_responder_link_for_a_committed_pid_gets_its_prober() {
     // The responder link learns the device's name at pair-proof; until the
     // cooldown ends the prober still holds off, then it fires.
     conn.links.get_mut(pid).unwrap().verified_name = Some("mac".into());
-    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("still cooling");
+    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("still cooling");
     conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
     let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
     l.expected_secret = Some(("mac".into(), "s-mac".into()));

@@ -229,14 +229,6 @@ impl HostServices for CoreHost {
         now_secs()
     }
 
-    fn device_cert_for(&self, name: &str) -> Option<DeviceCert> {
-        self.store.device_cert_for(name)
-    }
-
-    fn device_proves_key(&self, name: &str) -> bool {
-        self.store.device_proves_key(name)
-    }
-
     fn cert_for_key(&self, key: &[u8; 32]) -> Option<DeviceCert> {
         self.store.cert_for_key(key)
     }
@@ -259,28 +251,6 @@ impl HostServices for CoreHost {
 
     fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
         self.store.revoked_keys()
-    }
-
-    fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
-        let record = self
-            .store
-            .devices_records()
-            .into_iter()
-            .find(|d| filament_peerloop::recv::store::record_label(&d) == Some(name))?;
-        if record["principalKind"].as_str() != Some("delegated") {
-            return None;
-        }
-        Some(
-            record["principalCeiling"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        )
     }
 
 
@@ -347,10 +317,6 @@ impl HostServices for CoreHost {
         {
             eprintln!("receive history could not be persisted: {error}");
         }
-    }
-
-    fn device_record_revoked(&self, name: &str) -> bool {
-        self.store.device_record_revoked(name, filament_peerloop::access_store::now_utc_secs())
     }
 
     fn revoked_secrets(&self) -> std::collections::HashSet<String> {

@@ -267,16 +267,6 @@ pub trait HostServices: Send + Sync + 'static {
     fn now_secs(&self) -> u64 {
         0
     }
-    /// The stored device certificate for `name`, valid or not. The peer loop
-    /// runs `verify` itself so the expiry rule stays in one place.
-    fn device_cert_for(&self, _name: &str) -> Option<DeviceCert> {
-        None
-    }
-    /// Whether the device recorded as `name` proves its key on every link,
-    /// so its record's certificate is never inferred for a link (a browser).
-    fn device_proves_key(&self, _name: &str) -> bool {
-        false
-    }
     /// The stored certificate of the pairing bound to `key`, valid or not.
     fn cert_for_key(&self, _key: &[u8; 32]) -> Option<DeviceCert> {
         None
@@ -309,11 +299,6 @@ pub trait HostServices: Send + Sync + 'static {
     /// a pairing, so a link on it has no key to infer.
     fn pairing_by_secret(&self, secret: &str) -> Option<Pairing> {
         self.pairings().into_iter().find(|p| p.secret == secret)
-    }
-    /// The persisted auth-key ceiling for `name`, when that record is a
-    /// delegated (joined) device.
-    fn principal_ceiling_for(&self, _name: &str) -> Option<Vec<String>> {
-        None
     }
     /// The persisted principal record for a device certificate.
     fn persisted_principal_for_cert(&self, _cert: &DeviceCert) -> PersistedPrincipal {
@@ -619,15 +604,6 @@ pub trait HostServices: Send + Sync + 'static {
     /// guest, so no guest deadline is being enforced.
     fn delegated_access_for(&self, _device_pub: &[u8; 32]) -> Option<DelegatedAccess> {
         None
-    }
-    /// Is this device's store record REVOKED (the durable `certRevoked` /
-    /// terminal `principalState` decision), even though the record may retain
-    /// its pair secret? `devices_load` deliberately keeps such rows so the
-    /// device can be displayed and re-enabled; every LAN name resolution and
-    /// baseline transfer consent must fail closed on them without waiting for
-    /// the next revocation sweep. An inert host records no revocations.
-    fn device_record_revoked(&self, _name: &str) -> bool {
-        false
     }
     /// The pair secrets of the revoked device records, for a read made once
     /// (`conn::StoreView`): a secret in it authorizes nothing.

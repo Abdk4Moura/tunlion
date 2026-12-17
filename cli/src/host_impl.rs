@@ -314,9 +314,6 @@ impl HostServices for CliHost {
             deadline: a.deadline,
         })
     }
-    fn device_record_revoked(&self, name: &str) -> bool {
-        crate::device_view::device_record_revoked(name)
-    }
     fn revoked_secrets(&self) -> std::collections::HashSet<String> {
         crate::devices_store::store().revoked_secrets()
     }
@@ -331,12 +328,6 @@ impl HostServices for CliHost {
     }
     fn now_secs(&self) -> u64 {
         crate::identity::now_secs()
-    }
-    fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
-        crate::device_cert_for(name)
-    }
-    fn device_proves_key(&self, name: &str) -> bool {
-        crate::devices_store::store().device_proves_key(name)
     }
     fn cert_for_key(&self, key: &[u8; 32]) -> Option<filament_id::DeviceCert> {
         crate::devices_store::store().cert_for_key(key)
@@ -355,9 +346,6 @@ impl HostServices for CliHost {
     }
     fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
         crate::devices_store::store().revoked_keys()
-    }
-    fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
-        crate::principal_ceiling_for(name)
     }
     fn persisted_principal_for_cert(&self, cert: &filament_id::DeviceCert) -> PersistedPrincipal {
         let (kind, not_after, max_offline, last_seen) = crate::persisted_principal_for_cert(cert);

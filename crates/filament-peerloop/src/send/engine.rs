@@ -1635,10 +1635,6 @@ mod key_gate_tests {
         fn channel_of(&self, secret: &str) -> String { crate::host::NoHost.channel_of(secret) }
         fn fleet_rv_present(&self) -> bool { false }
         fn config_dir(&self) -> PathBuf { PathBuf::new() }
-        fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
-            (name == "browser").then(|| self.cert.clone())
-        }
-        fn device_proves_key(&self, name: &str) -> bool { name == "browser" && self.proves_key }
         fn proves_key_for_secret(&self, secret: &str) -> bool { secret == "browser-secret" && self.proves_key }
         fn pairings(&self) -> Vec<crate::recv::store::Pairing> {
             vec![crate::recv::store::Pairing::bind(self.cert.device_pub, "browser-secret".into(), "browser".into())]

@@ -39,9 +39,9 @@ pub fn ceiling_excludes(ceiling: Option<&[String]>, capability: &str) -> bool {
 /// saw asks nobody had decided to send.
 pub fn serving_off_refusal(conn: &Conn, pid: &str, off: Code, open: Option<&Value>) -> Refusal {
     let who = conn.link_peer_name(pid);
-    let outside = who
-        .as_deref()
-        .and_then(|n| conn.host.principal_ceiling_for(n))
+    let outside = conn
+        .authenticated_device_key(pid)
+        .and_then(|k| conn.host.principal_ceiling_for_key(&k))
         .is_some_and(|c| ceiling_excludes(Some(c.as_slice()), CAP_SHELL));
     let code = if outside { Code::Ceiling } else { off };
     let mut r = Refusal::new(code, who);

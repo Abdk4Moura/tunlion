@@ -1429,7 +1429,6 @@ mod tests {
             fn config_dir(&self) -> std::path::PathBuf { self.access.clone() }
             fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.me) }
             fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
-            fn device_cert_for(&self, name: &str) -> Option<DeviceCert> { self.records.device_cert_for(name) }
         }
 
         /// One instance on its own store: the identity service, and the store

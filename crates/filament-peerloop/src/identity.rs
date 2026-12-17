@@ -387,12 +387,6 @@ mod proves_key_tests {
         fn fleet_rv_present(&self) -> bool { false }
         fn config_dir(&self) -> PathBuf { PathBuf::new() }
         fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
-        fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
-            (name == NAME).then(|| self.cert.clone())
-        }
-        fn device_proves_key(&self, name: &str) -> bool {
-            name == NAME && self.proves_key
-        }
         fn cert_for_key(&self, key: &[u8; 32]) -> Option<filament_id::DeviceCert> {
             (*key == self.cert.device_pub).then(|| self.cert.clone())
         }

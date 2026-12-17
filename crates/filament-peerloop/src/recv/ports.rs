@@ -267,9 +267,10 @@ pub trait RecvStore: Send + Sync {
     fn devices_overlay(&self, _name: &str) -> (Option<String>, Option<String>) {
         (None, None)
     }
-    /// The siblings local discovery may dial (`DeviceStore::sibling_dial_names`).
-    /// A store with no sibling records has none.
-    fn sibling_dial_names(&self, _now: u64) -> Vec<String> {
+    /// The siblings local discovery may dial, with their keys
+    /// (`DeviceStore::sibling_dial_targets`). A store with no sibling records
+    /// has none.
+    fn sibling_dial_targets(&self, _now: u64) -> Vec<(String, [u8; 32])> {
         Vec::new()
     }
     fn devices_touch(

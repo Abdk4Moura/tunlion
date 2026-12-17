@@ -126,7 +126,7 @@ pub(super) fn read(
         s.cert_for = paired
             .iter()
             .filter(|(_, held)| !held.is_empty())
-            .map(|(name, _)| (name.clone(), host.device_cert_for(name)))
+            .map(|(name, secret)| (name.clone(), host.pairing_by_secret(secret).and_then(|p| host.cert_for_key(&p.key()))))
             .collect();
     }
     let access = q

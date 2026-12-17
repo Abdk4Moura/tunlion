@@ -1311,7 +1311,7 @@ impl Conn {
         if matches!(intent, DirectIntent::Normal | DirectIntent::Fleet)
             && !self.resil.relay_committed.contains(pid)
         {
-            if let Some(until) = self.direct_cooldown_for(pid, Some(name)) {
+            if let Some(until) = self.direct_cooldown_for(pid, Some(secret)) {
                 // Returns false (no commitment, direct stays first) when this
                 // session cannot run the prober that is the only way back.
                 // The hint to the peer goes out from the relay-committed
@@ -1363,14 +1363,14 @@ impl Conn {
                 // daemon) goes straight to WebRTC instead of paying its direct
                 // budget on every re-dial.
                 if self.resil.flap_committed.contains(pid)
-                    && self.direct_cooldown_for(pid, Some(name)).is_some()
+                    && self.direct_cooldown_for(pid, Some(secret)).is_some()
                 {
                     self.send_cooldown_hint(pid).await;
                 }
                 // The link is rebuilt for a committed pid: give it its
                 // prober back (the tick dropped the entry with the old link),
                 // no earlier than a running flap cooldown's end.
-                let until = self.direct_cooldown_for(pid, Some(name));
+                let until = self.direct_cooldown_for(pid, Some(secret));
                 self.rearm_committed_prober(pid, until);
             }
             return;

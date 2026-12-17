@@ -391,10 +391,6 @@ impl HostServices for SimHost {
     }
 
 
-    fn device_record_revoked(&self, _name: &str) -> bool {
-        false
-    }
-
 
     fn sync_received_file(&self, file: &std::fs::File) -> std::io::Result<()> {
         self.disk.file_sync();
