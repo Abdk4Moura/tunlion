@@ -566,9 +566,9 @@ pub(crate) fn member_cause(daemon_said: &str) -> String {
     }
 }
 
-/// The refusal `peer` gave this device that the daemon holds: for a member,
-/// which has no cold path, the peer's last word once it cut this device (a
-/// revoke, a freeze, a removal). None when the daemon holds none for it.
+/// The refusal `peer` gave this device that the daemon holds: the peer's last
+/// word once it cut this device (a revoke, a freeze, a removal), which no cold
+/// attempt could hear again. None when the daemon holds none for it.
 pub(crate) async fn held_refusal(peer: &str) -> Option<filament_peerloop::refusal::Refused> {
     let warm = crate::ctl::try_list_warm().await;
     crate::daemon_health::refusal_from(warm.as_ref(), peer, crate::device_names::key_called(peer).as_ref())
@@ -2817,21 +2817,17 @@ pub async fn forward_cmd(
                     continue;
                 }
                 Err(_) => {
-                    // A member has no cold path, so the cold fallback below can
-                    // never hear the peer itself. A peer that cut this device
-                    // (revoke, freeze, removal) left its refusal, typed, with
-                    // the daemon: that is the answer, and policy ends the
-                    // forward exactly as a refused connection does.
-                    if !dials_cold(
-                        crate::device_names::pairing_of(peer).is_some(),
-                        crate::device_names::is_key_member_only(peer),
-                    ) {
-                        if let Some(refused) = held_refusal(peer).await.filter(|r| r.code.is_some()) {
-                            activity.view.conn_tried();
-                            activity.refused_once(&refused);
-                            drop(sock);
-                            continue;
-                        }
+                    // A peer that cut this device (revoke, freeze, removal) told
+                    // the daemon why, typed, as it dropped the link: that is its
+                    // answer, and policy ends the forward exactly as a refused
+                    // connection does. The cold fallback below cannot hear it
+                    // again: a device the owner made has no pairing to dial with,
+                    // and the peer refuses this device on any link.
+                    if let Some(refused) = held_refusal(peer).await.filter(|r| r.code.is_some()) {
+                        activity.view.conn_tried();
+                        activity.refused_once(&refused);
+                        drop(sock);
+                        continue;
                     }
                 }
             }
