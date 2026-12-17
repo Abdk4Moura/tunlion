@@ -478,34 +478,7 @@ pub struct RedeemStatus {
     pub failure_kind: Option<crate::CoreErrorKind>,
 }
 
-/// The joiner-side sentence when the inviter says the code is spent.
-pub const CODE_ALREADY_USED: &str = "This code was already used by another device.";
-
-/// The honest sentence for a server `pair-error` during redeem. Raw server
-/// reason tokens (`unknown`, `sender-gone`, ...) never reach the person.
-/// Already-used is claimed only when the server actually said taken/used;
-/// every other refusal says only what was observed (no waiting device, the
-/// other device gone, too many tries) and that nothing was joined.
-fn pair_error_sentence(why: &str, error: &str) -> String {
-    if error == "taken" || why.contains("used") || why.contains("taken") {
-        return CODE_ALREADY_USED.to_string();
-    }
-    match (why, error) {
-        ("sender-gone", _) => {
-            "That code is not waiting for anyone any more. Nothing was joined.".into()
-        }
-        ("unknown", _) => {
-            "That code does not match a waiting device. Check the words and number, then try again. Nothing was joined.".into()
-        }
-        (_, "slow-down") => {
-            "Too many tries just now. Wait a moment, then try again. Nothing was joined.".into()
-        }
-        (_, "update-required") => {
-            "This server needs a newer app for joining with a code. Nothing was joined.".into()
-        }
-        _ => "The code was not accepted. Nothing was joined.".into(),
-    }
-}
+pub use filament_pair::pair_words::CODE_ALREADY_USED;
 
 const REDEEM_UNKNOWN: &str = "unknown redeem id";
 
@@ -1357,7 +1330,7 @@ async fn run_redeem(
             Ev::PairError(v) => {
                 let why = v["why"].as_str().unwrap_or_default();
                 let error = v["error"].as_str().unwrap_or_default();
-                return Err(failed(pair_error_sentence(why, error)));
+                return Err(failed(filament_pair::pair_words::pair_error_sentence(error, why)));
             }
             Ev::PairCode(_) => {
                 return Err(failed("this server returned a legacy code; update the server or the other device to pair securely".into()));
@@ -1851,17 +1824,6 @@ mod tests {
             assert!(!label.is_empty());
         }
         assert_eq!(CODE_ALREADY_USED, "This code was already used by another device.");
-        // Server pair-error reasons become honest sentences; a raw server
-        // token (`unknown`, `sender-gone`, ...) never reaches the person,
-        // and already-used is claimed only when the server said taken/used.
-        for (why, error) in [("unknown", "invalid"), ("sender-gone", "invalid"), ("slow-down", "slow-down"), ("update-required", "update-required"), ("", "")] {
-            let s = pair_error_sentence(why, error);
-            assert!(!s.contains(why) || why.is_empty(), "raw why {why:?} leaked in {s:?}");
-            assert!(s.contains("Nothing was joined."), "honest closing in {s:?}");
-            assert!(!s.contains(CODE_ALREADY_USED), "already-used claimed without server saying so: {s:?}");
-        }
-        assert_eq!(pair_error_sentence("used", "taken"), CODE_ALREADY_USED);
-        assert_eq!(pair_error_sentence("", "taken"), CODE_ALREADY_USED);
     }
 
     #[test]

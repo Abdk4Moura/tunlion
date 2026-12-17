@@ -67,8 +67,9 @@ mod imp {
     /// cold path classifies through `link_died_error`: if THIS device's own
     /// access ended (an invitation expiring mid-exec), that is a refusal
     /// (exit 4 naming the expiry), not an unreachable peer (exit 6).
-    fn warm_link_died(peer: &str, ends_at: Option<u64>) -> anyhow::Error {
-        crate::identity_flow::link_died_error(peer, &format!("during exec ({})", filament_peerloop::link_end::WARM_LINK_DIED), ends_at)
+    fn warm_link_died(peer: &str, ends_at: Option<u64>, cause: Option<&str>) -> anyhow::Error {
+        let said = filament_peerloop::link_end::warm_link_died("during exec", cause);
+        crate::identity_flow::link_died_error(peer, &format!("during exec ({said})"), ends_at)
     }
 
     /// Does the RUNNING daemon understand the `exec` op? A stale daemon from
@@ -213,7 +214,7 @@ mod imp {
         .await
         {
             Ok(Ok(line)) => line,
-            Ok(Err(_)) => return WarmExec::Done(Err(warm_link_died(peer, None))),
+            Ok(Err(_)) => return WarmExec::Done(Err(warm_link_died(peer, None, None))),
             Err(_) => {
                 return WarmExec::Done(Err(anyhow::anyhow!(
                     "the local daemon did not answer the warm exec request in 15s"
@@ -266,7 +267,7 @@ mod imp {
         if err.starts_with("failed: ") {
             // Rejected after `exec-open` was sent: the link may have died with
             // the local access expiring. Same classification as the cold path.
-            return WarmExec::Done(Err(warm_link_died(peer, None)));
+            return WarmExec::Done(Err(warm_link_died(peer, None, None)));
         }
         WarmExec::Done(Err(anyhow::anyhow!("{msg}")))
     }
@@ -334,7 +335,7 @@ mod imp {
                         }
                     }
                     Some(_) => {}
-                    None => break Err(warm_link_died(peer, ends_at)),
+                    None => break Err(warm_link_died(peer, ends_at, None)),
                 },
                 chunk = stdin_rx.recv(), if !stdin_done => match chunk {
                     // A write that fails means the daemon stopped reading:
@@ -377,11 +378,10 @@ mod imp {
             bail!("{}", revoked_mid_session(peer, v));
         }
         if v["type"].as_str() == Some("warm-error") {
-            let msg = v["err"].as_str().unwrap_or("warm exec failed");
-            if filament_peerloop::link_end::is_warm_link_died(&msg) || msg.contains("control channel closed") {
-                return Err(warm_link_died(peer, ends_at));
+            if let Some(cause) = filament_peerloop::link_end::link_died_in(v) {
+                return Err(warm_link_died(peer, ends_at, cause));
             }
-            bail!("{msg}");
+            bail!("{}", v["err"].as_str().unwrap_or("warm exec failed"));
         }
         let err = v["err"].as_str().unwrap_or("closed");
         if let Some(code) = spawn_refusal_code(err) {
@@ -397,6 +397,38 @@ mod imp {
             return Err(crate::access_ask::refused_from_frame("exec", peer, v, "err"));
         }
         bail!("'{peer}' closed the exec stream: {err}")
+    }
+
+    #[cfg(test)]
+    mod link_end_tests {
+        use super::*;
+        use serde_json::json;
+
+        fn opts() -> ExecOpts {
+            ExecOpts { argv: vec!["true".into()], tty: false, cwd: None, env: vec![], ask: None }
+        }
+
+        /// The daemon's typed end reaches the CLI with its cause; the CLI does
+        /// not read sentences to learn that the link died.
+        #[test]
+        fn a_typed_link_end_keeps_the_daemons_cause() {
+            let _cfg = crate::tests::scratch_config_dir("a_typed_link_end_keeps_the_daemons_cause");
+            let frame = filament_peerloop::link_end::link_died_frame("during exec", Some("no answer from the peer for 12s"));
+            let e = close_result("box", &opts(), &frame, None).unwrap_err().to_string();
+            assert!(e.contains("no answer from the peer for 12s"), "the cause was dropped: {e}");
+            assert!(e.contains("'box'"), "{e}");
+        }
+
+        #[test]
+        fn the_same_words_without_the_typed_end_are_not_a_link_end() {
+            let _cfg = crate::tests::scratch_config_dir("the_same_words_without_the_typed_end");
+            let words = filament_peerloop::link_end::warm_link_died("during exec", None);
+            let frame = json!({ "type": "warm-error", "err": words });
+            let e = close_result("box", &opts(), &frame, None).unwrap_err().to_string();
+            assert_eq!(e, words, "an untyped warm-error is reported as the daemon said it");
+            let closed = json!({ "type": "warm-error", "err": "the warm exec control channel closed without an exit status" });
+            assert!(!close_result("box", &opts(), &closed, None).unwrap_err().to_string().contains("link to 'box' died"));
+        }
     }
 
     /// The proving retry, against a fake daemon.

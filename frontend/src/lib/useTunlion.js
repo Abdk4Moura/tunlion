@@ -35,6 +35,8 @@ import { pakePartnerFor, versionMismatchAction } from '../net/app/pakePartner.js
 import { TemporaryGuest, terminalMustClose, unhex as unhexBytes } from '../net/app/temporaryAccess.js'
 import { isSamePeerBack, PEER_LEFT_GRACE_MS, rememberClosedLink, closedLinks } from '../net/app/pairRejoin.js'
 // APPLICATION/state-reducer — pure peer/transfer list transforms (Phase 2).
+import pairWords from './pairWords.json'
+import { pairErrorSentenceIn } from './pairWords.js'
 import { addPeerToList, patchPeerInList, removePeerFromList, upsertTransferInList } from '../net/app/state.js'
 
 // Deterministic hue so a peer keeps the same color everywhere it appears.
@@ -1072,18 +1074,7 @@ export function useTunlion() {
         // Only translate CLAIM failures (we typed a code) into user-facing
         // status. A create-side collision ('taken') is handled by generateCode's
         // own retry and must not flash an error here.
-        if (error === 'invalid') {
-          if (why === 'bad-nameplate') {
-            setPairStatus('that code is not valid. Check it and re-enter it (a full code looks like brave-otter-ruby-3141)')
-          } else if (why === 'sender-gone') {
-            setPairStatus('the other device left before you paired. Ask them to create a fresh code, then try again')
-          } else {
-            // 'unknown': never existed / expired / already used.
-            setPairStatus('that code did not work. It may be mistyped, expired, or already used. Ask for a fresh code and try again.')
-          }
-        } else if (error === 'slow-down') {
-          setPairStatus('too many attempts. Wait a moment and try again')
-        }
+        if (error !== 'taken') setPairStatus(pairErrorSentenceIn(pairWords.words, error, why))
         setRoomCode(null)
         setRoomScope((s) => (s === 'code' ? prevScopeRef.current || 'auto' : s))
       })

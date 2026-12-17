@@ -55,7 +55,6 @@ const EXEC_TAIL_DRAIN: Duration = Duration::from_secs(3);
 /// `exec-alive-ack` (and output counts too), so a SIGKILLed peer is noticed
 /// here instead of on QUIC's much longer idle timeout. This is the same 12 s
 /// bound the cold initiator uses.
-const EXEC_PEER_SILENT: Duration = Duration::from_secs(12);
 
 /// Handle one `exec` control request. Resolves the warm link inline (cheap) and
 /// spawns the session: waiting for the peer's ack must never block the daemon's
@@ -100,6 +99,8 @@ pub async fn handle_warm_exec(
         .entry(pid.clone())
         .or_insert_with(|| Mux::new(t.clone(), conn.host.clone()))
         .clone();
+    let board = conn.verdict_board.clone();
+    board.note(&pid, conn.link_liveness(&pid));
     let tx = tx.clone();
     let log = conn.log.clone();
     tokio::spawn(async move {
@@ -107,7 +108,7 @@ pub async fn handle_warm_exec(
         // link (identity proven, heartbeat answering when chosen). The
         // exec-open itself is the operation's own confirmation, final
         // under the no-replay rule as before.
-        run_warm_exec(mux, t, pid, peer, argv, cwd, env, tty, ask, account, tx, log, req).await;
+        run_warm_exec(mux, t, board, pid, peer, argv, cwd, env, tty, ask, account, tx, log, req).await;
     });
 }
 
@@ -116,6 +117,7 @@ pub async fn handle_warm_exec(
 async fn run_warm_exec(
     mux: Arc<Mux>,
     t: Arc<dyn Transport>,
+    board: crate::conn::VerdictBoard,
     pid: String,
     peer: String,
     argv: Vec<String>,
@@ -322,7 +324,6 @@ async fn run_warm_exec(
     let mut client_gone = false;
     let mut out_open = true;
     let mut err_open = true;
-    let mut last_heard = tokio::time::Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     ticker.tick().await;
     // One output frame taken off a pipe and not yet handed to the client
@@ -359,7 +360,7 @@ async fn run_warm_exec(
                         }
                     }
                     if failed {
-                        terminal = Some(warm_error(&crate::link_end::warm_link_died("while sending stdin", None)));
+                        terminal = Some(crate::link_end::link_died_frame("while sending stdin", None));
                         break;
                     }
                 }
@@ -392,7 +393,6 @@ async fn run_warm_exec(
             },
             msg = ctl.recv() => match msg {
                 Some(v) if v["type"].as_str() == Some("exec-close") => {
-                    last_heard = tokio::time::Instant::now();
                     status = v["status"].as_i64().map(|s| s as i32);
                     want_out = v["out_bytes"].as_u64();
                     want_err = v["err_bytes"].as_u64();
@@ -401,7 +401,6 @@ async fn run_warm_exec(
                 Some(v) if v["type"].as_str() == Some("l2-close")
                     && v["sid"].as_u64() == Some(sid as u64) =>
                 {
-                    last_heard = tokio::time::Instant::now();
                     // The peer's own close, with its code/as/reinvite fields
                     // intact, so the CLI renders the same refusal the cold path
                     // would (a bare reason loses the expiry remedy).
@@ -409,25 +408,23 @@ async fn run_warm_exec(
                     break;
                 }
                 Some(v) if v["type"].as_str() == Some("link-revoked") => {
-                    last_heard = tokio::time::Instant::now();
                     terminal = Some(v);
                     break;
                 }
                 Some(_) => {
                     // `exec-alive-ack` (and any other answer) proves the peer
                     // is still there even when the command is quiet.
-                    last_heard = tokio::time::Instant::now();
                 }
                 None => {
-                    terminal = Some(warm_error(
-                        "the warm exec control channel closed without an exit status",
+                    terminal = Some(crate::link_end::link_died_frame(
+                        "before an exit status",
+                        Some("the control channel closed"),
                     ));
                     break;
                 }
             },
             item = out_pipe.recv(), if out_open && pending.is_none() => match item {
                 Some(Some(bytes)) => {
-                    last_heard = tokio::time::Instant::now();
                     out_count += bytes.len() as u64;
                     pending = Some(Out::Data(FRAME_STDOUT, bytes));
                     ledger.consumed(false);
@@ -469,7 +466,6 @@ async fn run_warm_exec(
             },
             item = err_pipe.recv(), if err_open && pending.is_none() => match item {
                 Some(Some(bytes)) => {
-                    last_heard = tokio::time::Instant::now();
                     err_count += bytes.len() as u64;
                     pending = Some(Out::Data(FRAME_STDERR, bytes));
                     ledger.consumed(true);
@@ -481,15 +477,8 @@ async fn run_warm_exec(
                 None => err_open = false,
             },
             _ = ticker.tick() => {
-                if t.is_dead() {
-                    terminal = Some(warm_error(&crate::link_end::warm_link_died("during exec", None)));
-                    break;
-                }
-                if last_heard.elapsed() >= EXEC_PEER_SILENT {
-                    terminal = Some(warm_error(&crate::link_end::warm_link_died(
-                        "during exec",
-                        Some(&format!("no answer from the peer for {}s", EXEC_PEER_SILENT.as_secs())),
-                    )));
+                if let Some(end) = link_ended_for_exec(&board, &pid, t.is_dead()) {
+                    terminal = Some(end.frame());
                     break;
                 }
             }
@@ -754,6 +743,19 @@ async fn stream_ended(mux: &Arc<Mux>, peer: &str, sid: u32) -> Value {
     }
 }
 
+/// Has the link this exec rides ended? The transport latched dead, or the
+/// one link verdict (the registry's, as the loop last published it) gave it
+/// up. No timer of this session's own: a silent peer is the verdict's to call.
+fn link_ended_for_exec(board: &crate::conn::VerdictBoard, pid: &str, transport_dead: bool) -> Option<crate::link_end::End> {
+    if transport_dead {
+        return Some(crate::link_end::End::link_died("during exec"));
+    }
+    board.lost(pid).then(|| crate::link_end::End::LinkDied {
+        when: "during exec".into(),
+        cause: Some("the link's liveness verdict is down".into()),
+    })
+}
+
 fn warm_error(why: &str) -> Value {
     json!({ "type": "warm-error", "err": why })
 }
@@ -765,6 +767,38 @@ fn is_warm_error(v: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An exec on a link the verdict gives up ends at the verdict, as a typed
+    /// link end with its cause, with no silence timer of the exec's own; Up,
+    /// Suspect and Proving keep it going.
+    #[test]
+    fn an_exec_ends_when_the_link_verdict_gives_the_link_up() {
+        use crate::link_end::End;
+        use filament_proto::link_liveness::Liveness;
+        let board = crate::conn::VerdictBoard::default();
+        for kept in [Liveness::Up { rtt_ms: 3 }, Liveness::Suspect, Liveness::Proving] {
+            board.note("p", kept);
+            assert_eq!(link_ended_for_exec(&board, "p", false), None, "{kept:?}");
+        }
+        board.publish(vec![("p".into(), Liveness::Down)]);
+        let end = link_ended_for_exec(&board, "p", false).expect("a Down link ends the exec");
+        assert!(matches!(&end, End::LinkDied { cause: Some(_), .. }), "{end:?}");
+        assert_eq!(crate::link_end::link_died_in(&end.frame()).map(|c| c.is_some()), Some(true));
+        board.note("p", Liveness::Up { rtt_ms: 3 });
+        assert_eq!(link_ended_for_exec(&board, "p", true), Some(End::link_died("during exec")), "a latched transport ends it too");
+    }
+
+    /// The exec keeps no liveness timer of its own beside the link verdict.
+    #[test]
+    fn the_exec_session_has_no_silence_timer_of_its_own() {
+        let (_, text) = tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src/l2"])
+            .into_iter()
+            .find(|(rel, _)| rel.ends_with("l2/warm_exec.rs"))
+            .expect("warm_exec.rs is scanned");
+        let prod = tunlion_source_scan::production(&text);
+        assert!(!prod.contains("EXEC_PEER_SILENT") && !prod.contains("last_heard"), "a second liveness verdict beside the link's");
+    }
+
 
     /// A fast command can drain stdout before the select ever polls the
     /// control channel. When the pipe then ends, a QUEUED `exec-close` must be

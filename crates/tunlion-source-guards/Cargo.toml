@@ -9,4 +9,5 @@ publish = false
 
 [dev-dependencies]
 tunlion-source-scan = { path = "../tunlion-source-scan" }
+filament-pair = { path = "../filament-pair" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
