@@ -5624,6 +5624,68 @@ async fn a_replaced_responder_keeps_the_binding_of_the_one_it_replaces() {
     assert_eq!(link.expected_secret.as_ref(), Some(&bound), "the replacing link lost the binding");
 }
 
+/// A real offerer (its own peer connection, real UDP on loopback) whose offer
+/// carries its gathered candidates, so the answer can connect to it.
+async fn live_offerer(conn: &Conn, pc: u32) -> (Arc<net::Peer>, mpsc::UnboundedReceiver<Ev>, Value) {
+    let (otx, orx) = mpsc::unbounded_channel();
+    let offerer = net::Peer::connect(
+        "sid-acceptor".to_string(),
+        "cli-l2-far".to_string(),
+        false,
+        Vec::new(),
+        false,
+        conn.sio.clone(),
+        otx,
+        pc,
+    )
+    .await
+    .expect("local offerer");
+    let mut done = offerer.raw_pc().gathering_complete_promise().await;
+    tokio::time::timeout(Duration::from_secs(20), done.recv()).await.expect("offerer gathered");
+    let ld = offerer.raw_pc().local_description().await.expect("offer");
+    let offer = json!({ "from": "sid-rebuilt-live", "data": { "type": "description", "uid": "cli-l2-far", "pc": pc, "description": ld } });
+    (offerer, orx, offer)
+}
+
+/// End to end over real loopback ICE and DTLS: a peer rebuilds its peer
+/// connection a few ms after its first offer. The responder built for the
+/// newer offer is the one that connects, and it holds the pair secret the
+/// dial for the known device bound, so the proof that follows can name the
+/// device. (The proof itself is the pair-proof ceremony, covered elsewhere.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_rebuilds_its_connection_connects_to_the_replacement_responder_bound() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rebuilt-live";
+    let (first_offerer, _first_rx, first) = live_offerer(&conn, 1).await;
+    conn.ensure_responder(pid, &first["data"]).await.expect("responder");
+    conn.apply_signal(pid, first["data"].clone()).await;
+    let bound = ("pwdev".to_string(), "secret-a".to_string());
+    conn.links.get_mut(pid).expect("first link").expected_secret = Some(bound.clone());
+    drop(first_offerer); // the peer rebuilt: its first connection never answers
+
+    let (second_offerer, mut second_rx, second) = live_offerer(&conn, 2).await;
+    conn.apply_signal(pid, second["data"].clone()).await;
+    let responder = conn.links[pid].peer.clone().expect("replacement responder");
+    assert_eq!(responder.remote_pc().await, Some(2));
+    let mut done = responder.raw_pc().gathering_complete_promise().await;
+    tokio::time::timeout(Duration::from_secs(20), done.recv()).await.expect("responder gathered");
+    let answer = responder.raw_pc().local_description().await.expect("answer");
+    second_offerer
+        .handle_signal(json!({ "type": "description", "uid": "zz-me", "pc": 7, "description": answer }))
+        .await
+        .expect("answer applies");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !(second_offerer.is_connected() && responder.is_connected()) {
+        let ev = tokio::time::timeout_at(deadline, second_rx.recv()).await.expect("never connected");
+        assert!(ev.is_some(), "the offerer's event stream ended before it connected");
+    }
+    assert_eq!(
+        conn.links[pid].expected_secret.as_ref(),
+        Some(&bound),
+        "the connected replacement does not hold the binding the dial gave its predecessor"
+    );
+}
+
 /// The DoS guard: a link that is SERVING bytes is never torn down for an
 /// offer that merely claims a new peer connection; it keeps the old
 /// renegotiation path and its transport.
