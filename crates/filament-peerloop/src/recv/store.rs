@@ -1559,7 +1559,18 @@ impl DeviceStore {
     /// `device` is what the owner-proof offer for your own devices reads.
     /// Bind the record an enrolling ceremony stored to the key it enrolled
     /// (`records::bind_enrolled_key`).
+    ///
+    /// A device enrolled again with its own key already held a record bound
+    /// to that key, so storing the ceremony's secret on it was the binding:
+    /// the key being a member, that write retired the pairing (one key, one
+    /// relationship), as binding a fresh record retires it. Nothing is left to
+    /// bind then, and that is the outcome, not a missing record.
     pub fn devices_bind_enrolled_key(&self, name: &str, secret: &str, key: &[u8; 32]) -> Result<()> {
+        let now = now_secs();
+        let held = self.devices_records().iter().any(|d| record_label(d) == Some(name));
+        if !held && self.this_device_is_member(now) && self.mesh_standing(key, now) == crate::access_store::Standing::InMesh {
+            return Ok(());
+        }
         self.with_devices_mut(|arr| records::bind_enrolled_key(arr, name, secret, key))
     }
 
