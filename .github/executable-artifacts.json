@@ -1540,6 +1540,14 @@
       ]
     },
     {
+      "path": "cli/tests/lib/records.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/lib/access.sh",
+        "cli/tests/lib/fixture.sh"
+      ]
+    },
+    {
       "path": "cli/tests/cross-owner-mesh-gates.sh",
       "disposition": "operational",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/cross-owner-mesh-gates.sh",
