@@ -40,6 +40,35 @@ class TerminalCommandEnds(unittest.TestCase):
 
 
 
+class Stop(unittest.TestCase):
+    """reset_legacy step 2 (root lane): a non-interactive `down` without --yes
+    refuses, so the stop fell through to a SIGKILL and returned while the
+    killed daemon still held up.lock; the `reset` after it refused."""
+
+    def mesh(self, rc, out):
+        mesh = LocalMesh.__new__(LocalMesh)
+        mesh.calls = []
+        mesh.run = lambda d, args, timeout=None: (mesh.calls.append(args), (rc, out))[1]
+        mesh.j = lambda d, args: {}
+        return mesh
+
+    def dev(self):
+        class Dev:
+            label, dir, proc = "b", "/nonexistent", object()
+        return Dev()
+
+    def test_a_stop_asks_down_with_yes(self):
+        mesh, d = self.mesh(0, "stopped (pid 7)"), self.dev()
+        mesh._kill(d)
+        self.assertEqual(mesh.calls, [["down", "--yes"]])
+        self.assertIsNone(d.proc)
+
+    def test_a_down_that_did_not_stop_the_daemon_is_the_oracles_failure(self):
+        mesh = self.mesh(2, "Error: refusing to shut down the daemon without --yes (non-interactive)")
+        with self.assertRaisesRegex(AssertionError, "down did not stop b"):
+            mesh._kill(self.dev())
+
+
 class Classify(unittest.TestCase):
     def test_a_primary_refusing_a_shell_it_did_not_grant_is_not_granted(self):
         # mesh-matrix fleet_mixed step 6, exec b>a: the model says not-granted

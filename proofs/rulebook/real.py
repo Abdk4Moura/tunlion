@@ -193,29 +193,26 @@ class LocalMesh:
                 pass
 
     def _kill(self, d):
-        """Stop the device's daemon: `down`, and by its pid when it did not go
-        (an oracle that leaks daemons starves the next run of ports)."""
-        pid = (self.j(d, ["status"]).get("daemon") or {}).get("pid")
-        if not pid:
-            # status may not name it (a joined or key member, a wedged
-            # control socket): the daemon's own up.pid in its config dir does.
+        """Stop the device's daemon: `down --yes`, which returns once the
+        process is gone (the CLI waits for the exit, and kills, itself).
+
+        Without --yes a non-interactive `down` refuses (exit 2), so this stop
+        used to fall through to a SIGKILL ten seconds later and return while
+        the killed daemon was still exiting with its config's up.lock held:
+        the `reset` right after it refused ("the tunlion daemon is running")
+        and left the whole config dir (reset_legacy step 2, the root lane).
+        A `down` that does not stop the daemon is this oracle's own failure,
+        so it is said as one; the daemon is killed by its pid first, so a
+        failed run does not leak it into the next."""
+        rc, out = self.run(d, ["down", "--yes"], timeout=30)
+        if rc != 0:
+            pid = (self.j(d, ["status"]).get("daemon") or {}).get("pid")
             try:
-                pid = int(open(os.path.join(d.dir, "up.pid")).read().split()[0])
-            except (OSError, ValueError, IndexError):
-                pid = None
-        self.run(d, ["down"], timeout=30)
-        if pid:
-            for _ in range(20):
-                try:
-                    os.kill(pid, 0)
-                except OSError:
-                    break
-                time.sleep(0.5)
-            else:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                pid = pid or int(open(os.path.join(d.dir, "up.pid")).read().split()[0])
+                os.kill(pid, signal.SIGKILL)
+            except (OSError, ValueError, IndexError, TypeError):
+                pass
+            raise AssertionError(f"down did not stop {d.label}'s daemon (rc {rc}): {out.strip()[-400:]}")
         d.proc = None
 
     def _up(self, d):
