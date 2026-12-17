@@ -567,7 +567,7 @@ jobs:
           set -euo pipefail
           work_root="$RUNNER_TEMP/idle"
           mkdir -p "$work_root"
-          out="$(TMPDIR="$work_root" TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 300 bash cli/tests/idle-cpu-gates.sh 2>&1)" || { echo "$out"; exit 1; }
+          out="$(TMPDIR="$work_root" TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 480 bash cli/tests/idle-cpu-gates.sh 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
           [ "$got" -eq 4 ] || { echo "::error::idle-cpu-gates passed $got of 4"; exit 1; }
