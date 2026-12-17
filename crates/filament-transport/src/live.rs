@@ -1,0 +1,69 @@
+//! A census of what ended links still hold, for tests.
+//!
+//! [`ice_agents`] counts the WebRTC peer connections still allocated. Each one
+//! owns an ICE agent, and through its DTLS transport the agent's selected pair
+//! and the UDP sockets of its candidates, so a peer connection that outlives
+//! its link keeps all of them. The count goes up when `Peer::connect` builds a
+//! peer connection and down when the peer connection is freed, not when it is
+//! closed: a closed peer connection that something still references is
+//! exactly the leak this exists to see.
+//!
+//! [`udp_sockets`] counts this process's open UDP sockets as the kernel sees
+//! them (Linux). webrtc-ice binds its sockets itself (one per interface and
+//! address family, one per STUN and TURN URL), so no counter in this crate
+//! could wrap those binds; the kernel's own table counts every socket,
+//! whoever bound it, from bind until its last descriptor closes.
+//!
+//! Built only for tests and the `test-hooks` feature. Elsewhere
+//! [`AgentToken`] is a zero-sized value and nothing is counted.
+
+#[cfg(any(test, feature = "test-hooks"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(any(test, feature = "test-hooks"))]
+static AGENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Held by a peer connection for its whole life (see [`ice_agents`]).
+pub(crate) struct AgentToken(());
+
+impl AgentToken {
+    pub(crate) fn new() -> Self {
+        #[cfg(any(test, feature = "test-hooks"))]
+        AGENTS.fetch_add(1, Ordering::SeqCst);
+        AgentToken(())
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for AgentToken {
+    fn drop(&mut self) {
+        AGENTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// WebRTC peer connections (each with its ICE agent) not yet freed.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn ice_agents() -> usize {
+    AGENTS.load(Ordering::SeqCst)
+}
+
+/// Open UDP sockets of this process: the descriptors in `/proc/self/fd`
+/// whose socket inode is in the kernel's UDP tables.
+#[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
+pub fn udp_sockets() -> usize {
+    let mut udp = std::collections::HashSet::new();
+    for table in ["/proc/self/net/udp", "/proc/self/net/udp6"] {
+        let Ok(text) = std::fs::read_to_string(table) else { continue };
+        // The tenth column is the socket's inode.
+        udp.extend(text.lines().skip(1).filter_map(|l| l.split_whitespace().nth(9)?.parse::<u64>().ok()));
+    }
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else { return 0 };
+    fds.flatten()
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter_map(|target| {
+            let target = target.to_string_lossy().into_owned();
+            target.strip_prefix("socket:[")?.strip_suffix(']')?.parse::<u64>().ok()
+        })
+        .filter(|inode| udp.contains(inode))
+        .count()
+}
