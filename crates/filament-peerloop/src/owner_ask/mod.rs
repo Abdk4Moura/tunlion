@@ -163,8 +163,8 @@ pub fn stale(at: u64, now: u64) -> bool {
 /// This device's own name for `key`, from its device records.
 pub fn record_name(dir: &Path, key: &DeviceKey) -> Option<String> {
     crate::recv::store::DeviceStore::open(dir).devices_snapshot().ok()?.iter().find_map(|r| {
-        let cert = filament_id::DeviceCert::from_json(&r["deviceCert"])?;
-        (cert.device_pub == *key).then(|| r["name"].as_str().map(crate::own_enrol::claimed_name))?
+        let cert = crate::recv::store::record_cert(&r)?;
+        (cert.device_pub == *key).then(|| crate::recv::store::record_label(&r).map(crate::own_enrol::claimed_name))?
     })
 }
 

@@ -554,3 +554,31 @@ pub fn sweep_stale_provisional(dir: &Path, now: u64) -> usize {
     removed
 }
 
+
+/// The device key a record is bound to, from the record's one stored key. The
+/// only reader of that field: every other module asks the store.
+pub fn record_key(record: &Value) -> Option<[u8; 32]> {
+    hex::decode(record["deviceKey"].as_str()?).ok()?.try_into().ok()
+}
+
+/// The same key as the hex the record stores it as.
+pub fn record_key_hex(record: &Value) -> Option<&str> {
+    record["deviceKey"].as_str()
+}
+
+/// The certificate a record holds for its device, if it holds one. For expiry,
+/// scope and standing; the key itself is [`record_key`].
+pub fn record_cert(record: &Value) -> Option<DeviceCert> {
+    DeviceCert::from_json(&record["deviceCert"])
+}
+
+/// The owner (user) key a record's certificate names, as hex.
+pub fn record_user_key_hex(record: &Value) -> Option<&str> {
+    record["deviceCert"]["userPub"].as_str()
+}
+
+/// The label shown for a record. Display only: nothing matches against it
+/// except the one resolver.
+pub fn record_label(record: &Value) -> Option<&str> {
+    record["name"].as_str()
+}

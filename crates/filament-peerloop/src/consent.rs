@@ -408,8 +408,8 @@ pub fn intro_hub_is_same_owner(records: &[serde_json::Value], hub: &str, owner: 
     let Some(owner) = owner else { return false };
     let want = hex::encode(owner);
     records.iter().any(|r| {
-        r["name"].as_str() == Some(hub)
-            && r["deviceCert"]["userPub"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(&want))
+        crate::recv::store::record_label(&r) == Some(hub)
+            && crate::recv::store::record_user_key_hex(r).is_some_and(|u| u.eq_ignore_ascii_case(&want))
             && !r["certRevoked"].as_bool().unwrap_or(false)
     })
 }

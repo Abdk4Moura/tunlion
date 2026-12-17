@@ -69,6 +69,7 @@ pub use records::{
     record_is_revoked, refuse_unowned_rewrite, reinvite_from_record, sanitize_device_name,
     sibling_record_ended, sweep_lapsed, sweep_stale_provisional,
     upsert_peer_record,
+    record_cert, record_key, record_key_hex, record_label, record_user_key_hex,
 };
 
 /// The device store's file name, relative to the root.

@@ -366,7 +366,7 @@ fn reuse_total(reuse: &Reuse) -> Option<u64> {
 }
 
 fn record_pub(record: &Value) -> Option<&str> {
-    record["deviceCert"]["devicePub"].as_str()
+    filament_peerloop::recv::store::record_key_hex(record)
 }
 
 fn device_pubs(store: &DeviceStore) -> BTreeSet<String> {
@@ -631,7 +631,7 @@ impl Core {
             .filter_map(|r| {
                 let device_pub = record_pub(r)?.to_string();
                 Some(JoinedDevice {
-                    name: r["name"].as_str()?.to_string(),
+                    name: filament_peerloop::recv::store::record_label(&r)?.to_string(),
                     capabilities: r["principalCeiling"]
                         .as_array()
                         .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
@@ -1660,7 +1660,7 @@ mod tests {
     fn a_joined_device_is_matched_by_the_claims_record() {
         let own = tracked(JoinCodeKind::OwnDevice, Some(1));
         let rec = |pub_: &str, expires: u64, invited: Option<&str>, ephemeral: bool| {
-            let mut r = json!({ "name": "laptop", "deviceCert": { "devicePub": pub_ }, "principalExpires": expires });
+            let mut r = json!({ "name": "laptop", "deviceKey": pub_, "deviceCert": { "devicePub": pub_ }, "principalExpires": expires });
             if let Some(k) = invited {
                 r["invitedAs"] = json!(k);
             }

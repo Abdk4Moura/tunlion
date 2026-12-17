@@ -169,8 +169,8 @@ pub(crate) fn external_notice_applies(
 /// Does `records` hold a device named `who` certified by `owner_pub`? Pure.
 pub(crate) fn names_own_device(records: &[Value], who: &str, owner_pub: &[u8; 32]) -> bool {
     records.iter().any(|r| {
-        r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(who))
-            && identity::DeviceCert::from_json(&r["deviceCert"]).is_some_and(|c| &c.user_pub == owner_pub)
+        filament_peerloop::recv::store::record_label(&r).is_some_and(|n| n.eq_ignore_ascii_case(who))
+            && filament_peerloop::recv::store::record_cert(&r).is_some_and(|c| &c.user_pub == owner_pub)
     })
 }
 

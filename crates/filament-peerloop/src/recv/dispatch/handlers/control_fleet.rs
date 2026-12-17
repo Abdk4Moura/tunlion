@@ -637,7 +637,7 @@ impl RecvLoop<'_> {
                                     .store
                                     .devices_records()
                                     .iter()
-                                    .any(|d| d["name"].as_str() == Some(shown.as_str()));
+                                    .any(|d| crate::recv::store::record_label(&d) == Some(shown.as_str()));
                                 fhello_outcome = format!(
                                     "outcome=admitted why=unindexed-no-cert name={:?}",
                                     shown

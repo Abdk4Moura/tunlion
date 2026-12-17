@@ -258,7 +258,7 @@ pub(crate) fn enrolled_unlisted(enrolled: &[[u8; 32]], records: &[serde_json::Va
         .iter()
         .filter(|d| {
             let hex = hex::encode(d);
-            !records.iter().any(|r| r["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
+            !records.iter().any(|r| filament_peerloop::recv::store::record_key_hex(r) == Some(hex.as_str()))
         })
         .copied()
         .collect()
@@ -275,7 +275,7 @@ pub(crate) fn known_from(
     let mut known: Vec<Known> = records
         .iter()
         .filter_map(|r| {
-            let name = r["name"].as_str()?.to_string();
+            let name = filament_peerloop::recv::store::record_label(&r)?.to_string();
             Some(Known { name, key: record_key(r), addr: None, is_self: false })
         })
         .collect();
@@ -376,7 +376,7 @@ pub(crate) fn known_devices() -> Vec<Known> {
     let paired: Vec<String> = records
         .iter()
         .filter(|d| d["secret"].as_str().is_some())
-        .filter_map(|d| d["name"].as_str().map(str::to_string))
+        .filter_map(|d| filament_peerloop::recv::store::record_label(&d).map(str::to_string))
         .collect();
     let known = known_from(&records, &paired, &member_keys_here());
     let given = given_names_here();
@@ -410,11 +410,8 @@ pub(crate) fn given_over_record_names(
 ) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
     for r in records {
-        let Some(name) = r["name"].as_str() else { continue };
-        let key = r["deviceCert"]["devicePub"]
-            .as_str()
-            .and_then(|h| hex::decode(h).ok())
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+        let Some(name) = filament_peerloop::recv::store::record_label(&r) else { continue };
+        let key = filament_peerloop::recv::store::record_key(r);
         let signed = key.and_then(|k| given.get(&k)).map(String::as_str);
         let shown = filament_peerloop::device_name::signed_over_record(name, signed);
         if shown != name {
@@ -574,10 +571,7 @@ pub(crate) fn address_shown(address: &str) -> String {
 /// is a device's own: its key is read from it, never looked up by its name
 /// (two devices can go by one name). Pure.
 pub(crate) fn record_key(r: &serde_json::Value) -> Option<[u8; 32]> {
-    r["deviceCert"]["devicePub"]
-        .as_str()
-        .and_then(|h| hex::decode(h).ok())
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+    filament_peerloop::recv::store::record_key(r)
 }
 
 /// Do two known devices with different keys go by `name`? (Two key members
@@ -1005,7 +999,7 @@ mod tests {
     }
 
     fn rec(name: &str, key: [u8; 32]) -> serde_json::Value {
-        serde_json::json!({ "name": name, "deviceCert": { "devicePub": hex::encode(key) } })
+        serde_json::json!({ "name": name, "deviceKey": hex::encode(key), "deviceCert": { "devicePub": hex::encode(key) } })
     }
 
     /// A key-joined device is known by its key name, or by the petname of a
@@ -1128,7 +1122,7 @@ mod tests {
     #[test]
     fn a_record_holds_its_own_key() {
         let key = [0x33; 32];
-        let r = serde_json::json!({"name": "b", "deviceCert": {"devicePub": hex::encode(key)}});
+        let r = serde_json::json!({"name": "b", "deviceKey": hex::encode(key), "deviceCert": {"devicePub": hex::encode(key)}});
         assert_eq!(record_key(&r), Some(key));
         assert_eq!(record_key(&serde_json::json!({"name": "b"})), None);
     }

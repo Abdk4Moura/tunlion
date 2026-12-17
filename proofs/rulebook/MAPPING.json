@@ -553,15 +553,27 @@
       ]
     },
     "pairing_binding": {
-      "says": "Which device key a pair secret belongs to, and when: bound once, by the store, never from a name; a pending record grants nothing and ends with its ceremony.",
+      "says": "Which device key a pair secret belongs to, and when: bound once, by the store, never from a name; a pending record grants nothing and ends with its ceremony. The key is one fact with one reader: only the store reads a record's key and certificate.",
       "model": null,
       "model_gap": "the model starts from joined devices, not from a pairing record's key",
       "code": [
         "crates/filament-peerloop/src/recv/store.rs::devices_set_remembered_cert",
         "crates/filament-peerloop/src/recv/store.rs::pairing_for_key",
-        "crates/filament-peerloop/src/recv/store.rs::pending_expired"
+        "crates/filament-peerloop/src/recv/store.rs::pending_expired",
+        "crates/filament-peerloop/src/recv/store/records.rs::record_key"
       ],
-      "guard": "crates/tunlion-source-guards/tests/pairing_binding_guard.rs"
+      "guard": "crates/tunlion-source-guards/tests/pairing_binding_guard.rs",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "\\[\"deviceKey\"\\]",
+          "allow": [
+            "crates/filament-peerloop/src/recv/store.rs",
+            "crates/filament-peerloop/src/recv/store/records.rs"
+          ],
+          "why": "a record's key read outside the store"
+        }
+      ]
     },
     "pairing_ceremony_lifetime": {
       "says": "How long one pairing ceremony lasts (a pair code and a pending record): one constant, PAIR_CEREMONY_SECS.",

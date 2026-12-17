@@ -192,7 +192,7 @@ impl Core {
         let name = record_name.as_str();
         let record = records
             .iter()
-            .find(|record| record["name"].as_str() == Some(name));
+            .find(|record| filament_peerloop::recv::store::record_label(&record) == Some(name));
         if record.is_none() && mode != RemovalMode::Restore {
             return Err(CoreError::Usage(format!("no known device named '{name}'")));
         }
@@ -203,7 +203,7 @@ impl Core {
         let owner = store.owner_pub_for_resources(None);
         let plan = match record {
             Some(record) => {
-                let cert = DeviceCert::from_json(&record["deviceCert"]);
+                let cert = filament_peerloop::recv::store::record_cert(&record);
                 plan_removal(record, cert.as_ref(), owner, shared_mode(mode), now)
             }
             // A restore after a forget has only the name left. This is the
@@ -252,7 +252,7 @@ impl Core {
         let records = store.devices_snapshot().map_err(crate::store_err)?;
         let record = records
             .iter()
-            .find(|record| record["name"].as_str() == Some(device))
+            .find(|record| filament_peerloop::recv::store::record_label(&record) == Some(device))
             .ok_or_else(|| CoreError::Usage(format!("no known device named '{device}'")))?;
         let now = now_secs();
         let delegated = record["principalKind"].as_str() == Some("delegated");
@@ -282,7 +282,7 @@ impl Core {
             });
         }
 
-        let subject = DeviceCert::from_json(&record["deviceCert"])
+        let subject = filament_peerloop::recv::store::record_cert(&record)
             .map(|cert| cert.device_pub)
             .ok_or_else(|| CoreError::Usage(format!("'{device}' has no device key to grant to")))?;
         let verb = filament_peerloop::access_gate::verb_of_request(capability)

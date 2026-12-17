@@ -620,7 +620,7 @@ fn note_presence(peer_name: &str, t: &Arc<dyn Transport>) {
     let Some(name) = crate::devices_store::store()
         .devices_records()
         .iter()
-        .filter_map(|r| r["name"].as_str())
+        .filter_map(|r| filament_peerloop::recv::store::record_label(&r))
         .find(|n| n.eq_ignore_ascii_case(peer_name))
         .map(str::to_string)
     else {

@@ -52,10 +52,8 @@ pub(crate) fn with_devices_mut<T>(f: impl FnOnce(&mut Vec<Value>) -> Result<T>) 
 /// `device_pub_hex`.
 pub(crate) fn name_pinned_by_other(name: &str, device_pub_hex: &str) -> bool {
     store().devices_records().iter().any(|d| {
-        d["name"].as_str() == Some(name)
-            && d["deviceCert"]["devicePub"]
-                .as_str()
-                .is_some_and(|p| p != device_pub_hex)
+        filament_peerloop::recv::store::record_label(&d) == Some(name)
+            && filament_peerloop::recv::store::record_key_hex(d).is_some_and(|p| p != device_pub_hex)
     })
 }
 

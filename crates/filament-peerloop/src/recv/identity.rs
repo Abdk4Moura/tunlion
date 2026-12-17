@@ -423,10 +423,7 @@ impl IdentityService {
         let Some(record) = self.store.devices_find_by_device_pub(device_pub) else {
             return renewal::Standing::default();
         };
-        let stored = record["deviceCert"]["devicePub"]
-            .as_str()
-            .and_then(|h| hex::decode(h).ok())
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+        let stored = crate::recv::store::record_key(&record);
         renewal::Standing {
             known: true,
             revoked: record["certRevoked"].as_bool() == Some(true)
@@ -466,7 +463,7 @@ impl IdentityService {
                     .store
                     .devices_find_by_device_pub(&device_pub)
                     .as_ref()
-                    .and_then(|r| DeviceCert::from_json(&r["deviceCert"]))
+                    .and_then(|r| crate::recv::store::record_cert(&r))
                 else {
                     self.log
                         .debug("  cert renewal refused: no stored certificate to extend");
@@ -486,7 +483,7 @@ impl IdentityService {
                     return CertRenewal::Unsigned;
                 };
                 if let Some(record) = self.store.devices_find_by_device_pub(&device_pub) {
-                    if let Some(name) = record["name"].as_str() {
+                    if let Some(name) = crate::recv::store::record_label(&record) {
                         let _ = self.store.devices_upsert_atomic(
                             name,
                             None,
@@ -536,7 +533,7 @@ impl IdentityService {
             .store
             .local_device_cert_record()
             .as_ref()
-            .and_then(|r| r["name"].as_str().map(str::to_string))
+            .and_then(|r| crate::recv::store::record_label(&r).map(str::to_string))
             .unwrap_or_default();
         let body = json!({ "name": name, "cert": fresh.to_json() });
         match self.store.write_local_device_cert_record(&body) {

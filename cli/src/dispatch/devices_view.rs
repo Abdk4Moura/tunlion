@@ -130,9 +130,7 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
     let records: Vec<Value> = crate::listing_snapshot::device_records();
     let record_keys: std::collections::HashSet<[u8; 32]> = records
         .iter()
-        .filter_map(|r| r["deviceCert"]["devicePub"].as_str())
-        .filter_map(|h| hex::decode(h).ok())
-        .filter_map(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .filter_map(filament_peerloop::recv::store::record_key)
         .collect();
     let now = identity::now_secs();
     let mesh_name = crate::l3::mesh_name();
@@ -144,7 +142,7 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
     }
     let mut by_name: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
     for r in &records {
-        if let Some(n) = r["name"].as_str() {
+        if let Some(n) = filament_peerloop::recv::store::record_label(&r) {
             by_name.entry(n).or_insert(r);
         }
     }
@@ -419,7 +417,7 @@ fn key_member_rows(
         .into_iter()
         .filter(|m| {
             let hex = hex::encode(m.device);
-            !records.iter().any(|r| r["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
+            !records.iter().any(|r| filament_peerloop::recv::store::record_key_hex(r) == Some(hex.as_str()))
         })
         .collect();
     members

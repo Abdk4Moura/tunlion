@@ -65,7 +65,7 @@ pub(crate) fn devices_store_v2(name: &str, secret: &str, caps: &[String]) -> Res
 /// [`device_cert_valid_for`] for any decision that should reopen on expiry.
 pub(crate) fn device_cert_for(name: &str) -> Option<identity::DeviceCert> {
     if let Some(record) = crate::listing_snapshot::record(name) {
-        return record.and_then(|d| identity::DeviceCert::from_json(&d["deviceCert"]));
+        return record.and_then(|d| filament_peerloop::recv::store::record_cert(&d));
     }
     crate::devices_store::store().device_cert_for(name)
 }
@@ -461,7 +461,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     let mut first: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
     let mut revoked_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for r in &records {
-        if let Some(n) = r["name"].as_str() {
+        if let Some(n) = filament_peerloop::recv::store::record_label(&r) {
             first.entry(n).or_insert(r);
             if record_is_revoked(r) {
                 revoked_names.insert(n);
@@ -474,7 +474,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     // would hide exactly the devices this surface exists to show.
     records
         .iter()
-        .filter_map(|r| r["name"].as_str().map(str::to_string))
+        .filter_map(|r| filament_peerloop::recv::store::record_label(&r).map(str::to_string))
         .map(|name| {
             let cert = device_cert_for(&name);
             let record = first.get(name.as_str()).copied();

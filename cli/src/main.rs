@@ -1319,7 +1319,7 @@ fn devices_store_snapshot() -> Option<Vec<Value>> {
 /// Pure but for the key-revocation file: why `peer` (a device name) is barred
 /// from requests, judged against the device records `arr` at `now`.
 pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]>, now: u64) -> Option<RequestBar> {
-    let Some(record) = arr.iter().find(|d| d["name"].as_str() == Some(peer)) else {
+    let Some(record) = arr.iter().find(|d| filament_peerloop::recv::store::record_label(&d) == Some(peer)) else {
         // No record under that name. A member known only by its key (an owned
         // key, a group key, a device the owner made) has none, and is judged
         // by that key: cut or revoked bars it, nothing else does. Only a name
@@ -1336,11 +1336,7 @@ pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]
     if record["certRevoked"].as_bool().unwrap_or(false) {
         return Some(RequestBar::Revoked);
     }
-    if let Some(key) = record["deviceCert"]["devicePub"]
-        .as_str()
-        .and_then(|h| hex::decode(h).ok())
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-    {
+    if let Some(key) = filament_peerloop::recv::store::record_key(record) {
         if crate::fleet_support::device_key_revoked(&key, now) {
             return Some(RequestBar::Revoked);
         }
@@ -1597,7 +1593,7 @@ fn joined_owner_record() -> Option<(String, String)> {
     crate::devices_store::store().pairings().into_iter().find_map(|p| {
         let cert = crate::devices_store::store()
             .devices_find_by_device_pub(&p.key())
-            .and_then(|r| identity::DeviceCert::from_json(&r["deviceCert"]))?;
+            .and_then(|r| filament_peerloop::recv::store::record_cert(&r))?;
         (cert.user_pub == mine.user_pub && cert.device_pub != mine.device_pub).then_some((p.label, p.secret))
     })
 }

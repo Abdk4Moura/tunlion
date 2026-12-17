@@ -350,7 +350,7 @@ pub(crate) fn device_entries(
         }
         _ => Default::default(),
     };
-    let key_of = |record: &Value| -> Option<[u8; 32]> { DeviceCert::from_json(&record["deviceCert"]).map(|c| c.device_pub) };
+    let key_of = |record: &Value| -> Option<[u8; 32]> { filament_peerloop::recv::store::record_key(record) };
     // The members no record holds, and how each is a member.
     let mut extra: Vec<([u8; 32], bool)> = enrolled.into_iter().map(|k| (k, false)).collect();
     extra.extend(keyed.iter().map(|m| (m.device, m.ephemeral)));
@@ -362,7 +362,7 @@ pub(crate) fn device_entries(
             facts.push(NameFacts {
                 key,
                 signed: given.get(&key).cloned(),
-                record: record["name"].as_str().map(str::to_string),
+                record: filament_peerloop::recv::store::record_label(&record).map(str::to_string),
                 link_said: None,
                 membership: Membership::Owned,
                 removed: opened.as_ref().zip(me.as_ref()).is_some_and(|(ps, me)| {
@@ -396,7 +396,7 @@ pub(crate) fn device_entries(
         let mut record = record;
         if let Some(key) = key_of(&record) {
             seen.push(key);
-            if let (Some(name), Some(old)) = (shown.get(&key), record["name"].as_str().map(str::to_string)) {
+            if let (Some(name), Some(old)) = (shown.get(&key), filament_peerloop::recv::store::record_label(&record).map(str::to_string)) {
                 if *name != old {
                     record["recordName"] = Value::String(old);
                     record["name"] = Value::String(name.clone());
@@ -449,7 +449,7 @@ fn project_with(
         .as_str()
         .filter(|name| !name.is_empty())
         .ok_or_else(|| CoreError::Config("device record has no name".into()))?;
-    let cert = DeviceCert::from_json(&record["deviceCert"]);
+    let cert = filament_peerloop::recv::store::record_cert(&record);
     let key = cert.as_ref().map(|cert| cert.device_pub).or(member_key);
     let record_revoked = record_is_revoked(record);
     let key_blocked = key

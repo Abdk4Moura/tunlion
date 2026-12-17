@@ -129,7 +129,7 @@ fn delegated_access_for(store: &DeviceStore, device_pub: &[u8; 32]) -> Option<De
                 .collect()
         })
         .unwrap_or_default();
-    let cert_expires = DeviceCert::from_json(&record["deviceCert"])
+    let cert_expires = filament_peerloop::recv::store::record_cert(&record)
         .map(|c| c.expires)
         .unwrap_or(0);
     let (mut deadline, _) = effective_principal_deadline(
@@ -243,7 +243,7 @@ impl HostServices for CoreHost {
             .store
             .devices_records()
             .into_iter()
-            .find(|d| d["name"].as_str() == Some(name))?;
+            .find(|d| filament_peerloop::recv::store::record_label(&d) == Some(name))?;
         if record["principalKind"].as_str() != Some("delegated") {
             return None;
         }

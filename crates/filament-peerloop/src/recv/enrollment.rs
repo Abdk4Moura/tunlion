@@ -334,7 +334,7 @@ impl EnrollmentService {
                     if persistent
                         && prior_record["principalState"].as_str() == Some(PRINCIPAL_STATE_LAPSED)
                     {
-                        if let Some(name) = prior_record["name"].as_str() {
+                        if let Some(name) = crate::recv::store::record_label(&prior_record) {
                             requested_name = name.to_string();
                         }
                     }
@@ -342,7 +342,7 @@ impl EnrollmentService {
 
                 let mut candidate = sanitize_device_name(&requested_name);
                 let allow_reanchor =
-                    prior.as_ref().and_then(|r| r["name"].as_str()) == Some(candidate.as_str());
+                    prior.as_ref().and_then(|r| crate::recv::store::record_label(&r)) == Some(candidate.as_str());
                 if !allow_reanchor {
                     let base = candidate.clone();
                     let key_hex = hex::encode(device_pub);

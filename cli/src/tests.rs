@@ -5699,7 +5699,7 @@ fn this_device_is_in_the_one_resolver() {
 fn a_signed_name_wins_over_the_pairing_record_name() {
     use crate::device_names::{given_over_record_names, resolve_known, with_given_names, Known, Resolution};
     let key = [0x5a; 32];
-    let rec = serde_json::json!({"name": "mac", "deviceCert": {"devicePub": hex::encode(key)}});
+    let rec = serde_json::json!({"name": "mac", "deviceKey": hex::encode(key), "deviceCert": {"devicePub": hex::encode(key)}});
     let given: std::collections::HashMap<[u8; 32], String> = [(key, "pop-os".to_string())].into();
     assert_eq!(given_over_record_names(&[rec], &given).get("mac").map(String::as_str), Some("pop-os"));
     let known = with_given_names(vec![Known { name: "mac".into(), key: Some(key), addr: None, is_self: false }], &given);

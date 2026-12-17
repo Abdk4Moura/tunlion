@@ -254,7 +254,7 @@ mod unrecognized_tests {
 pub(crate) fn revoked_send_refusal(name: &str, records: &[serde_json::Value]) -> Option<String> {
     let record = records
         .iter()
-        .find(|d| d["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+        .find(|d| filament_peerloop::recv::store::record_label(&d).is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
     let revoked = record["certRevoked"].as_bool() == Some(true)
         || record["principalState"].as_str() == Some(crate::PRINCIPAL_STATE_REVOKED);
     revoked.then(|| {

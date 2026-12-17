@@ -72,7 +72,7 @@ impl Core {
         let record_name = entry.record["recordName"].as_str().unwrap_or(name).to_string();
         let (last_seen, v6, v4) = store.devices_info(&record_name).unwrap_or((0, None, None));
         let mesh = filament_peerloop::access_store::mesh_names_in(&self.dir, filament_id::now_secs()).pop();
-        let key = DeviceCert::from_json(&entry.record["deviceCert"]).map(|c| c.device_pub).or(entry.member_key).map(hex::encode);
+        let key = filament_peerloop::recv::store::record_key(&entry.record).or(entry.member_key).map(hex::encode);
         Ok(Some(DeviceFacts {
             mesh_ipv4: v4,
             mesh_ipv6: v6,

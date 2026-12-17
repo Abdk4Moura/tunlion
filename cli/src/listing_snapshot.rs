@@ -85,7 +85,7 @@ impl Snapshot {
             let records = crate::devices_store::store().devices_records();
             let mut index = HashMap::new();
             for (i, r) in records.iter().enumerate() {
-                if let Some(name) = r["name"].as_str() {
+                if let Some(name) = filament_peerloop::recv::store::record_label(&r) {
                     index.entry(name.to_string()).or_insert(i);
                 }
             }
@@ -157,7 +157,7 @@ pub(crate) fn held_until(subject: [u8; 32], verb: Verb, now: u64) -> Option<Opti
             .records()
             .0
             .iter()
-            .filter_map(|r| identity_pub(&r["deviceCert"]))
+            .filter_map(filament_peerloop::recv::store::record_key)
             .collect();
         subjects.push(subject);
         subjects.sort_unstable();
@@ -172,10 +172,6 @@ pub(crate) fn held_until(subject: [u8; 32], verb: Verb, now: u64) -> Option<Opti
         *held = Some((now, queries.into_iter().zip(answers).collect()));
     }
     held.as_ref().and_then(|(_, table)| table.get(&(subject, verb)).copied())
-}
-
-fn identity_pub(cert: &Value) -> Option<[u8; 32]> {
-    crate::identity::DeviceCert::from_json(cert).map(|c| c.device_pub)
 }
 
 /// [`crate::device_names::key_members_here`]'s answer from the snapshot at

@@ -944,7 +944,7 @@ pub(crate) fn delegated_device_state(
     records: &[Value],
 ) -> Option<(String, ui::Tone)> {
     let cert = cert?;
-    let record = records.iter().find(|d| d["name"].as_str() == Some(name))?;
+    let record = records.iter().find(|d| filament_peerloop::recv::store::record_label(&d) == Some(name))?;
     // REVOCATION FIRST, before the principal-kind gate. Revoking is a decision
     // about a device, not about a principal kind, and it applies to any record we
     // hold. A fleet sibling is indexed WITHOUT a delegated principal, so gating

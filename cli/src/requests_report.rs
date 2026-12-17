@@ -109,7 +109,7 @@ pub(crate) fn report(
     let mut ending_soon: Vec<api::EndingSoon> = active
         .iter()
         .filter_map(|d| {
-            let name = d["name"].as_str()?;
+            let name = filament_peerloop::recv::store::record_label(&d)?;
             // The earliest end: the end of all its access (an invitation's
             // deadline) or a capability's own end, whichever comes first.
             // It used to be the invitation's deadline when there was one,

@@ -780,8 +780,8 @@ pub(crate) fn record_name(dir: &Path, key: &DeviceKey) -> Option<String> {
         .ok()
         .and_then(|records| {
             records.iter().find_map(|r| {
-                let cert = filament_id::DeviceCert::from_json(&r["deviceCert"])?;
-                (cert.device_pub == *key).then(|| r["name"].as_str().map(filament_peerloop::own_enrol::claimed_name))?
+                let cert = filament_peerloop::recv::store::record_cert(&r)?;
+                (cert.device_pub == *key).then(|| filament_peerloop::recv::store::record_label(&r).map(filament_peerloop::own_enrol::claimed_name))?
             })
         })
 }

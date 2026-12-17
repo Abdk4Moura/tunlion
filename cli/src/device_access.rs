@@ -22,8 +22,8 @@ pub(crate) fn effective_device_caps(name: &str) -> Vec<String> {
 /// `expired`, `lapsed` or `active`), and what the engine allows it now. Past
 /// `active` nothing is effective.
 pub(crate) fn device_access_json(record: &Value, now: u64) -> Value {
-    let name = record["name"].as_str().unwrap_or("");
-    let cert = crate::identity::DeviceCert::from_json(&record["deviceCert"]);
+    let name = filament_peerloop::recv::store::record_label(&record).unwrap_or("");
+    let cert = filament_peerloop::recv::store::record_cert(&record);
     let delegated = crate::identity_state::delegated_access_from_record(record);
     let revoked = record["certRevoked"].as_bool() == Some(true)
         || record["principalState"].as_str() == Some(crate::PRINCIPAL_STATE_REVOKED);
@@ -89,7 +89,7 @@ pub(crate) fn perms_json(names: &[&str]) -> Vec<Value> {
 
 /// The names a set of `devices --json` rows lists. Pure.
 pub(crate) fn row_names(rows: &[Value]) -> Vec<&str> {
-    rows.iter().filter_map(|d| d["name"].as_str()).collect()
+    rows.iter().filter_map(|d| filament_peerloop::recv::store::record_label(&d)).collect()
 }
 
 #[cfg(test)]

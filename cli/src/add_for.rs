@@ -32,7 +32,7 @@ fn report_invitation_uptake(ttl_abs: u64) -> Vec<String> {
             .into_iter()
             .filter(|d| d["principalExpires"].as_u64() == Some(ttl_abs))
             .filter_map(|d| {
-                let name = d["name"].as_str()?.to_string();
+                let name = filament_peerloop::recv::store::record_label(&d)?.to_string();
                 let caps = d["principalCeiling"]
                     .as_array()
                     .map(|a| {
@@ -496,7 +496,7 @@ pub(crate) fn joined_with(expires: u64) -> Vec<String> {
         .devices_records()
         .into_iter()
         .filter(|d| d["principalExpires"].as_u64() == Some(expires))
-        .filter_map(|d| d["name"].as_str().map(str::to_string))
+        .filter_map(|d| filament_peerloop::recv::store::record_label(&d).map(str::to_string))
         .collect()
 }
 

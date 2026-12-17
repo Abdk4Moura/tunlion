@@ -315,13 +315,13 @@ pub(crate) fn saved_claim(peer_acked: bool) -> &'static str {
 /// A name is a petname, never an identity: an existing record with a different
 /// secret or certified key is never rewritten. A free name is chosen instead.
 fn choose_pair_name(records: &[Value], requested: &str, secret: &str, cert_pub: Option<&str>) -> (String, bool) {
-    let Some(existing) = records.iter().find(|d| d["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(requested))) else {
+    let Some(existing) = records.iter().find(|d| filament_peerloop::recv::store::record_label(&d).is_some_and(|n| n.eq_ignore_ascii_case(requested))) else {
         return (requested.to_string(), false);
     };
     let same = existing["secret"].as_str() == Some(secret)
-        && cert_pub.is_none_or(|p| existing["deviceCert"]["devicePub"].as_str() == Some(p));
+        && cert_pub.is_none_or(|p| filament_peerloop::recv::store::record_key_hex(existing) == Some(p));
     if same {
-        (existing["name"].as_str().unwrap_or(requested).to_string(), false)
+        (filament_peerloop::recv::store::record_label(&existing).unwrap_or(requested).to_string(), false)
     } else {
         (crate::devices_store::free_device_name(records, requested), true)
     }
@@ -425,7 +425,7 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
     let records: Vec<Value> = crate::devices_store::store()
         .devices_snapshot()
         .map_err(crate::devices_store::map_error)?;
-    if records.iter().any(|d| d["name"].as_str() == Some(&requested)) && crate::device_view::device_record_revoked(&requested) {
+    if records.iter().any(|d| filament_peerloop::recv::store::record_label(&d) == Some(&requested)) && crate::device_view::device_record_revoked(&requested) {
         bail!("{requested} paired, but it is REVOKED on this device, so it stays refused. To let it back in, on your primary device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
     }
     if outcome.cert.is_none() {
@@ -1018,7 +1018,7 @@ mod tests {
         let records = vec![serde_json::json!({
             "name": "laptop",
             "secret": "old",
-            "deviceCert": {"devicePub": "aa"}
+            "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
         let (name, renamed) = choose_pair_name(&records, "laptop", "new", Some("bb"));
         assert!(renamed);
@@ -1030,7 +1030,7 @@ mod tests {
         let records = vec![serde_json::json!({
             "name": "laptop",
             "secret": "same",
-            "deviceCert": {"devicePub": "aa"}
+            "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
         assert_eq!(choose_pair_name(&records, "laptop", "same", Some("aa")), ("laptop".into(), false));
         assert_eq!(choose_pair_name(&records, "laptop", "same", None), ("laptop".into(), false));
@@ -1046,7 +1046,7 @@ mod tests {
         let records = vec![serde_json::json!({
             "name": "Laptop",
             "secret": "old",
-            "deviceCert": {"devicePub": "aa"}
+            "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
         let (name, renamed) = choose_pair_name(&records, "laptop", "new", Some("bb"));
         assert!(renamed);
@@ -1058,7 +1058,7 @@ mod tests {
         let records = vec![serde_json::json!({
             "name": "Laptop",
             "secret": "same",
-            "deviceCert": {"devicePub": "aa"}
+            "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
         assert_eq!(choose_pair_name(&records, "laptop", "same", Some("aa")), ("Laptop".into(), false));
     }
