@@ -285,7 +285,6 @@ impl HostServices for SimHost {
         match key {
             "network.transports" => Some("direct,relay".to_string()),
             "lan" => Some("0".to_string()),
-            "auto-warm" => Some("1".to_string()),
             "tun-addr" if self.meshes.is_some() => Some("auto".to_string()),
             _ => None,
         }
@@ -323,8 +322,8 @@ impl HostServices for SimHost {
         })
     }
 
-    fn settings_get_bool(&self, key: &str) -> bool {
-        key == "auto-warm"
+    fn settings_get_bool(&self, _key: &str) -> bool {
+        false
     }
 
     fn devices_load(&self) -> Vec<(String, String)> {

@@ -490,10 +490,10 @@ pub type WarmPtys = std::sync::Arc<std::sync::Mutex<HashMap<String, (String, u32
 /// the reason instead of rendering a clean EOF. Bounded: a new bridge for the
 /// same session overwrites it, and the query removes it.
 static WARM_PTY_END_REASONS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<String, String>>,
+    std::sync::Mutex<HashMap<String, crate::refusal::Refused>>,
 > = std::sync::OnceLock::new();
 
-pub fn record_warm_pty_end(session: &str, reason: String) {
+pub fn record_warm_pty_end(session: &str, reason: crate::refusal::Refused) {
     let reasons = WARM_PTY_END_REASONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     reasons
         .lock()
@@ -521,7 +521,7 @@ pub fn record_warm_pty_exit(session: &str) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .entry(session.to_string())
-        .or_insert_with(|| WARM_PTY_EXITED.to_string());
+        .or_insert_with(|| crate::refusal::Refused::plain(WARM_PTY_EXITED));
 }
 
 /// Whether a finished warm bridge counts as a clean shell exit. Pure, so both
@@ -531,7 +531,7 @@ pub fn warm_pty_ended_by_exit(reason_recorded: bool, link_alive: bool) -> bool {
     !reason_recorded && link_alive
 }
 
-pub fn take_warm_pty_end(session: &str) -> Option<String> {
+pub fn take_warm_pty_end(session: &str) -> Option<crate::refusal::Refused> {
     let reasons = WARM_PTY_END_REASONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     reasons
         .lock()
@@ -715,7 +715,7 @@ pub async fn handle_warm_open(
                 log.debug(&format!(
                     "tunlion: warm open to '{peer}':{rport} refused by the peer ({reason})"
                 ));
-                req.reject(&format!("refused: {reason}")).await;
+                req.reject_refused(&reason).await;
             }
             // This end refused its own fresh sid. Nothing was sent and the
             // link says nothing about its health (it may carry live shells),
@@ -778,7 +778,7 @@ pub async fn handle_warm_stream(
             }
             crate::l2::MemberOpen::Refused(reason) => {
                 log.debug(&format!("tunlion: stream to '{peer}' refused by the peer ({reason})"));
-                req.reject(&format!("refused: {reason}")).await;
+                req.reject_refused(&reason).await;
             }
             crate::l2::MemberOpen::Unavailable(why) => {
                 req.reject(&format!("no warm path: {why}")).await;
@@ -1015,7 +1015,7 @@ pub async fn handle_warm_pty(
                 log.debug(&format!(
                     "tunlion: warm pty to '{peer}' refused by the peer ({reason})"
                 ));
-                req.reject(&format!("refused: {reason}")).await;
+                req.reject_refused(&reason).await;
             }
             crate::l2::WarmPtyVerdict::Unavailable(why) => {
                 log.debug(&format!(
@@ -1150,10 +1150,14 @@ pub async fn handle_warm_pty_reason(req: control::Req) {
         return;
     };
     match take_warm_pty_end(session) {
-        Some(reason) if reason == WARM_PTY_EXITED => {
+        Some(reason) if reason.reason == WARM_PTY_EXITED => {
             req.reply(&json!({ "ok": true, "exited": true })).await
         }
-        Some(reason) => req.reply(&json!({ "ok": true, "reason": reason })).await,
+        Some(reason) => {
+            let mut reply = json!({ "ok": true, "reason": reason.reason });
+            reason.annotate(&mut reply);
+            req.reply(&reply).await
+        }
         None => req.reply(&json!({ "ok": true })).await,
     }
 }
@@ -1229,12 +1233,12 @@ mod liveness_tests {
 
     #[test]
     fn exit_marker_never_overwrites_a_scoped_reason() {
-        record_warm_pty_end("s-revoked", "revoked".into());
+        record_warm_pty_end("s-revoked", crate::refusal::Refused::plain("revoked"));
         record_warm_pty_exit("s-revoked");
-        assert_eq!(take_warm_pty_end("s-revoked").as_deref(), Some("revoked"));
+        assert_eq!(take_warm_pty_end("s-revoked").map(|r| r.reason).as_deref(), Some("revoked"));
 
         record_warm_pty_exit("s-exited");
-        assert_eq!(take_warm_pty_end("s-exited").as_deref(), Some(WARM_PTY_EXITED));
+        assert_eq!(take_warm_pty_end("s-exited").map(|r| r.reason).as_deref(), Some(WARM_PTY_EXITED));
         assert_eq!(take_warm_pty_end("s-exited"), None, "the query consumes it");
     }
 }

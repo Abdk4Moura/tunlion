@@ -17,7 +17,7 @@ use crate::display_name;
 use crate::fleet;
 use crate::identity;
 use crate::platform;
-use crate::recv_files::{IncomingFile, RecvReport, finalize_incoming};
+use crate::recv_files::{IncomingFile, RecvReport};
 use crate::session;
 use crate::settings;
 use crate::ui;
@@ -433,58 +433,3 @@ pub(crate) async fn apply_reconfigure(
 }
 
 
-/// G-k completion sweep: file-end delivery is best-effort. A stream can
-/// receive every expected byte yet have its file-end LOST when the sender's
-/// PeerConnection tears down first (observed under load). The bytes are whole
-/// (held in `inc.received`; `finalize_incoming` flushes the BufWriter before
-/// rename so the on-disk file is complete), but the stream is stranded in
-/// `by_sid` with no live link to ever deliver file-end, and that non-empty
-/// `by_sid` plus `completed == 0` blocks the quiet-exit while the dead link
-/// spins through the reconnect-retry loop to the 120s ceiling. Finalize any
-/// fully received stream whose link is gone. `received == size` is exactly the
-/// bar the file-end handler itself checks, so this can never claim a genuine
-/// partial (received < size stays parked for resume, gate 2) and never
-/// touches the offer-stage corruption guard (gate 3). Called both at top-of-
-/// loop and right after a link is dropped in the Stuck/GraceExpired handlers,
-/// so the bail on `completed == 0` sees the finalized file.
-pub(crate) async fn sweep_completed_streams(
-    by_sid: &mut HashMap<(String, u32), IncomingFile>,
-    conn: &Conn,
-    dir: &Path,
-    output: &Option<String>,
-    to_stdout: bool,
-    daemon: bool,
-    report: &RecvReport,
-    completed: &mut usize,
-) -> Result<()> {
-    let done_sids: Vec<(String, u32)> = by_sid
-        .iter()
-        .filter(|((pid, _), inc)| {
-            inc.received.load(Ordering::Relaxed) == inc.size && !conn.links.contains_key(pid)
-        })
-        .map(|(k, _)| k.clone())
-        .collect();
-    for key in done_sids {
-        if let Some(inc) = by_sid.remove(&key) {
-            if to_stdout {
-                let f = inc.file.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = f.sync_all();
-                })
-                .await;
-                *completed += 1;
-                continue;
-            }
-            let rename_to = if *completed == 0 {
-                output.clone()
-            } else {
-                None
-            };
-            crate::render::orphan_transfer_finalized(&inc.name);
-            if finalize_incoming(inc, dir, rename_to.as_deref(), daemon, "", report).await? {
-                *completed += 1;
-            }
-        }
-    }
-    Ok(())
-}

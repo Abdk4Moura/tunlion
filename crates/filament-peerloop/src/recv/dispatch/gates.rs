@@ -138,11 +138,12 @@ pub(crate) fn file_offer_gate(
     if verdict.allowed {
         return (true, None);
     }
-    let refusal = crate::refusal::Refusal::from_verdict(verdict, "files", None);
-    if daemon || verdict.reason == tunlion_access::Reason::Freeze {
-        return (false, Some(refusal));
+    match crate::access_gate::offer_after_refusal(verdict.reason, daemon, consent) {
+        crate::access_gate::Offer::Decline => {
+            (false, Some(crate::refusal::Refusal::from_verdict(verdict, "files", None)))
+        }
+        crate::access_gate::Offer::OnConsent => (consent, None),
     }
-    (consent, None)
 }
 
 /// Is this the peer a transfer's explicit consent names, for identity

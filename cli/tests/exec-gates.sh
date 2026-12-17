@@ -654,12 +654,9 @@ fi
 #       the final error.
 say W1-W6
 A_DROP="$WORK/Adrop"; mkdir -p "$A_DROP"
-# The standby link is the daemon's job; make that default explicit instead of
-# relying on the runner's persisted settings.
-env TUNLION_CONFIG_DIR="$DA" "$BIN" set auto-warm on >"$WORK/W-set.log" 2>&1 || true
 start_initiator
 # Wait for the control socket to answer, then for warm-hold to actually hold
-# the link (auto-warm is on by default; the debug line names the peer).
+# the link (the debug line names the peer).
 warm_ready=0
 for _ in $(seq 1 40); do
   if env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" status --json >/dev/null 2>&1 \

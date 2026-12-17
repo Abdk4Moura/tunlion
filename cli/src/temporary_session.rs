@@ -484,7 +484,7 @@ impl Session {
                 }
             }
             "l2-close" => {
-                if let Some(sid) = filament_peerloop::l2::wire_sid(&payload) { mux.on_close(sid, payload["err"].as_str()).await; }
+                if let Some(sid) = filament_peerloop::l2::wire_sid(&payload) { mux.on_close(sid, filament_peerloop::refusal::Refused::from_close(&payload)).await; }
             }
             // Transport liveness probe (see Conn::link_alive). It carries no
             // grant and is never answered with authority; ignoring it keeps a
@@ -740,7 +740,7 @@ async fn read_folder(snapshot: &AgreementSnapshot, request: &crate::folder_acces
             .map_err(|_| anyhow!("folder endpoint activation timed out"))?.map_err(|_| anyhow!("folder activation channel closed"))?;
         let frame = match outcome {
             OpenOutcome::Opened(frame) => frame,
-            OpenOutcome::Refused(reason) => bail!("folder endpoint refused: {}", crate::access_ui::terminal_label(&reason)),
+            OpenOutcome::Refused(reason) => bail!("folder endpoint refused: {}", crate::access_ui::terminal_label(&reason.reason)),
             OpenOutcome::ClosedWithoutAck => bail!("folder endpoint closed without activation"),
         };
         let caps = filament_peerloop::mount_proto::parse_mount_caps(frame["caps"].clone())?;
@@ -800,9 +800,9 @@ async fn reconcile_services(endpoints: &mut Vec<Endpoint>, snapshot: &AgreementS
                                 Ok(Ok(OpenOutcome::Opened(_))) => serve_stream(mux, sid, socket, pipe, true, None, None, None).await,
                                 outcome => {
                                     let reason = match outcome {
-                                        Ok(Ok(OpenOutcome::Refused(reason))) => reason,
-                                        Ok(Ok(OpenOutcome::ClosedWithoutAck)) => "host closed without activation".into(),
-                                        _ => "host did not acknowledge activation".into(),
+                                        Ok(Ok(OpenOutcome::Refused(reason))) => reason.reason,
+                                        Ok(Ok(OpenOutcome::ClosedWithoutAck)) => "host closed without activation".to_string(),
+                                        _ => "host did not acknowledge activation".to_string(),
                                     };
                                     crate::render::temp_service_failed(&crate::access_ui::terminal_label(&reason));
                                     mux.drop_stream(sid).await;
@@ -924,8 +924,8 @@ mod tests {
         let (_pipe, generation) = mux.register_access_stream(sid).await.unwrap();
         let ack = mux.arm_open_ack(sid).await;
         pending.lock().await.insert(sid, PendingOpen { generation, revision: 1, resource: "service-0".into(), kind: OpenKind::Tcp });
-        mux.on_close(sid, Some("target refused")).await;
-        assert!(matches!(ack.await.unwrap(), OpenOutcome::Refused(reason) if reason == "target refused"));
+        mux.on_close(sid, Some(filament_peerloop::refusal::Refused::plain("target refused"))).await;
+        assert!(matches!(ack.await.unwrap(), OpenOutcome::Refused(reason) if reason.reason == "target refused"));
         let payload = json!({"type":"l2-open-ack","sid":sid});
         assert!(!complete_open_ack(&mux, &pending, &snapshot, true, sid, &payload).await);
         let (_pipe, next_generation) = mux.register_access_stream(sid).await.unwrap();

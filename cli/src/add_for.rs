@@ -33,14 +33,7 @@ fn report_invitation_uptake(ttl_abs: u64) -> Vec<String> {
             .filter(|d| d["principalExpires"].as_u64() == Some(ttl_abs))
             .filter_map(|d| {
                 let name = d["name"].as_str()?.to_string();
-                let caps = d["principalCeiling"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|c| c.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let caps = filament_peerloop::recv::store::delegated_ceiling(&d).unwrap_or_default();
                 Some((name, caps))
             })
             .collect();

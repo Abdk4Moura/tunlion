@@ -126,7 +126,7 @@ mod imp {
     pub async fn try_dial_reason(
         peer: &str,
         port: u16,
-    ) -> std::result::Result<UnixStream, Option<String>> {
+    ) -> std::result::Result<UnixStream, Option<tunlion_client::DaemonNo>> {
         client().try_dial_reason(peer, port).await
     }
 
@@ -137,11 +137,11 @@ mod imp {
     pub async fn try_open_reason(
         peer: &str,
         rport: u16,
-    ) -> std::result::Result<UnixStream, Option<String>> {
+    ) -> std::result::Result<UnixStream, Option<tunlion_client::DaemonNo>> {
         client().try_open_reason(peer, rport).await
     }
 
-    pub async fn forward_probe(peer: &str, rport: u16) -> Option<std::result::Result<(), String>> {
+    pub async fn forward_probe(peer: &str, rport: u16) -> Option<std::result::Result<(), tunlion_client::PeerRefusal>> {
         client().forward_probe(peer, rport).await
     }
 
@@ -154,7 +154,7 @@ mod imp {
 
     pub async fn try_pty_reason(
         peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
-    ) -> std::result::Result<UnixStream, Option<String>> {
+    ) -> std::result::Result<UnixStream, Option<tunlion_client::DaemonNo>> {
         let ask = crate::access_ask::pty_ask().map(|ask| ask.to_json());
         client().try_pty_reason(peer, session, cols, rows, term, cmd, keep, ask, crate::login_target::requested().as_deref()).await
     }
@@ -963,7 +963,7 @@ mod stub {
     pub async fn forward_probe(
         peer: &str,
         rport: u16,
-    ) -> Option<std::result::Result<(), String>> {
+    ) -> Option<std::result::Result<(), tunlion_client::PeerRefusal>> {
         client().forward_probe(peer, rport).await
     }
 
@@ -991,7 +991,7 @@ mod warm_pty_end_tests {
         assert_eq!(parse_warm_pty_end(&json!({"ok": true, "exited": true})), Some(WarmPtyEnd::Exited));
         assert_eq!(
             parse_warm_pty_end(&json!({"ok": true, "reason": "revoked"})),
-            Some(WarmPtyEnd::Reason("revoked".into()))
+            Some(WarmPtyEnd::Reason(tunlion_client::PeerRefusal::plain("revoked")))
         );
         assert_eq!(parse_warm_pty_end(&json!({"ok": true})), None);
         assert_eq!(parse_warm_pty_end(&json!({"ok": false, "exited": true})), None);

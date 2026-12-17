@@ -321,17 +321,6 @@ pub fn registry() -> &'static [Setting] {
             help: "Peers to keep connected (comma-separated names). These stay warm for instant ssh/ping. Recently-used peers are also kept warm automatically (last 5).",
         },
         Setting {
-            key: "auto-warm",
-            aliases: &["warm-all"],
-            store: "auto-warm",
-            kind: Kind::Bool,
-            default: "on",
-            scope: ScopeKind::GlobalOnly,
-            env: Some("TUNLION_AUTO_WARM"),
-            daemon: true,
-            help: "Keep a live link to every online paired peer so ssh/pty/ping are instant (Tailscale-style). Turn off to connect on demand only (while the overlay is on it keeps links warm whatever this says). Capped by warm-max.",
-        },
-        Setting {
             key: "warm-max",
             aliases: &[],
             store: "warm-max",
@@ -340,7 +329,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: Some("TUNLION_WARM_MAX"),
             daemon: true,
-            help: "Auto-warm at most this many online peers (most recently used win). Others stay discoverable via signaling and connect on demand.",
+            help: "Keep at most this many online peers warm (most recently used win). Others stay discoverable via signaling and connect on demand.",
         },
         Setting {
             key: "auto-proxy",

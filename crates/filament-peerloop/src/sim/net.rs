@@ -497,7 +497,6 @@ impl SimNetwork {
             |key, _peer| match key {
                 "network.transports" => Some("direct,relay".to_string()),
                 "lan" => Some("0".to_string()),
-                "auto-warm" => Some("1".to_string()),
                 _ => None,
             },
             |_| "off".to_string(),

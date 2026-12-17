@@ -1544,7 +1544,14 @@ async fn teardown_doomed_links(
         // finding its link gone.
         if let (Some(mux), Some(reason)) = (l2_muxes.get(pid), frame["reason"].as_str()) {
             for sid in mux.live_sids().await {
-                let close = json!({ "type": "l2-close", "sid": sid, "err": reason });
+                // The refusal's own code and name ride every stream's close:
+                // the other side reads the cause from them, not the words.
+                let mut close = json!({ "type": "l2-close", "sid": sid, "err": reason });
+                for key in ["code", "as"] {
+                    if let Some(v) = frame.get(key) {
+                        close[key] = v.clone();
+                    }
+                }
                 let _ = tokio::time::timeout(Duration::from_secs(2), mux.transport().send_control(&close)).await;
                 mux.drop_stream(sid).await;
                 if frame["type"].as_str() == Some("link-revoked") {

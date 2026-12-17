@@ -775,7 +775,7 @@ pub(crate) fn grant_vs_ceiling(
 ) -> GrantVsCeiling {
     match ceiling {
         None => GrantVsCeiling::Proceed,
-        Some(c) if !resource_scoped && c.iter().any(|x| x == capability) => {
+        Some(c) if !resource_scoped && filament_peerloop::recv::store::ceiling_covers(Some(c), capability) => {
             GrantVsCeiling::AlreadyCovered
         }
         Some(_) => GrantVsCeiling::OutsideCeiling,

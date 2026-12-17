@@ -2,11 +2,8 @@ use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 use std::io::IsTerminal;
 
-const MOUNTS_FILE: &str = "mounts.json";
-
-fn mounts_path() -> PathBuf {
-    crate::settings::config_dir().join(MOUNTS_FILE)
-}
+use crate::host_impl::CliHost;
+use filament_peerloop::mount::store::{self as mount_store, MountEntry};
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 struct MountProfile {
@@ -62,98 +59,11 @@ fn delete_profile(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn generate_mount_id() -> String {
-    use std::io::Read;
-    let mut buf = [0u8; 4];
-    // Use /dev/urandom for true randomness.
-    let _ = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf));
-    let val = u32::from_ne_bytes(buf);
-    format!("{:06x}", val & 0xffffff)
-}
-
-pub(crate) fn unique_mount_id() -> String {
-    let mounts = load_mounts();
-    loop {
-        let id = generate_mount_id();
-        if !mounts.iter().any(|m| m.id == id) {
-            return id;
-        }
-    }
-}
-
-fn default_auto_restore() -> bool {
-    false
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
-pub(crate) struct MountEntry {
-    pub(crate) id: String,
-    pub(crate) parent_id: Option<String>,
-    pub(crate) local: String,
-    pub(crate) peer: String,
-    pub(crate) remote: String,
-    pub(crate) pid: u32,
-    pub(crate) read_only: bool,
-    #[serde(default = "default_auto_restore")]
-    pub(crate) auto_restore: bool,
-    pub(crate) created: String,
-}
-
-fn load_mounts() -> Vec<MountEntry> {
-    let path = mounts_path();
-    let Ok(data) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    serde_json::from_str(&data).unwrap_or_default()
-}
-
-fn save_mounts(mounts: &[MountEntry]) -> Result<()> {
-    let path = mounts_path();
-    let data = serde_json::to_string_pretty(mounts)?;
-    // Owner-only and atomic (creates the directory 0700 too).
-    crate::platform::SecretFile::write_str(&path, &data)?;
-    Ok(())
-}
-
-pub(crate) fn add_mount(entry: MountEntry) -> Result<()> {
-    let mut mounts = load_mounts();
-    // Remove any stale entry for the same local path.
-    mounts.retain(|m| m.local != entry.local);
-    mounts.push(entry);
-    save_mounts(&mounts)
-}
-
-pub(crate) fn remove_mount(local: &str) -> Result<()> {
-    let mut mounts = load_mounts();
-    mounts.retain(|m| m.local != local);
-    save_mounts(&mounts)
-}
-
-pub(crate) fn find_parent_mount(local: &str) -> Option<String> {
-    let mounts = load_mounts();
-    mounts.iter()
-        .filter(|m| local.starts_with(&m.local) && m.local != local && is_mount_alive(m))
-        .max_by_key(|m| m.local.len())
-        .map(|m| m.id.clone())
-}
-
-fn find_child_mounts(parent_id: &str) -> Vec<MountEntry> {
-    load_mounts().into_iter()
-        .filter(|m| m.parent_id.as_deref() == Some(parent_id))
-        .collect()
-}
-
-fn is_mount_alive(entry: &MountEntry) -> bool {
-    // Check if the mount point is still active via /proc/mounts.
-    is_mount_point(&entry.local)
-}
-
 fn check_mount_health(entry: &MountEntry) -> MountStatus {
     if !Path::new(&entry.local).exists() {
         return MountStatus::Missing;
     }
-    if !is_mount_alive(entry) {
+    if !mount_store::is_mount_alive(&CliHost, entry) {
         return MountStatus::Dead;
     }
     // Try to stat a file to check if mount is responsive.
@@ -392,11 +302,11 @@ pub async fn mount_cmd(
 
         let pid = child.id();
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let mount_id = unique_mount_id();
+        let mount_id = mount_store::unique_mount_id(&CliHost);
 
-        let parent_id = find_parent_mount(&local_path);
+        let parent_id = mount_store::find_parent_mount(&CliHost, &local_path);
 
-        add_mount(MountEntry {
+        mount_store::add_mount(&CliHost, MountEntry {
             id: mount_id.clone(),
             parent_id,
             local: local_path.clone(),
@@ -433,7 +343,7 @@ fn monitor_mount(local: String, peer: String, remote: String, _server: String, _
     loop {
         std::thread::sleep(check_interval);
 
-        let mounts = load_mounts();
+        let mounts = mount_store::load_mounts(&CliHost);
         let entry = match mounts.iter().find(|m| m.local == local) {
             Some(e) => e.clone(),
             None => return, // Mount was removed.
@@ -453,13 +363,13 @@ fn monitor_mount(local: String, peer: String, remote: String, _server: String, _
                     crate::ui::say(&format!(
                         "  to recover: tunlion mount --off {local} && tunlion mount {peer} {remote} {local}"
                     ));
-                    let _ = remove_mount(&local);
+                    let _ = mount_store::remove_mount(&CliHost, &local);
                     return;
                 }
             }
             MountStatus::Missing => {
                 crate::ui::say(&format!("mount {local} point gone, removing tracking"));
-                let _ = remove_mount(&local);
+                let _ = mount_store::remove_mount(&CliHost, &local);
                 return;
             }
         }
@@ -467,7 +377,7 @@ fn monitor_mount(local: String, peer: String, remote: String, _server: String, _
 }
 
 pub fn list_cmd() -> Result<()> {
-    let mounts = load_mounts();
+    let mounts = mount_store::load_mounts(&CliHost);
     if mounts.is_empty() {
         crate::ui::say("no active tunlion mounts");
         return Ok(());
@@ -511,13 +421,13 @@ pub fn list_cmd() -> Result<()> {
 }
 
 pub async fn restore_mounts(server: &str, relay: bool) -> Result<()> {
-    let mounts = load_mounts();
+    let mounts = mount_store::load_mounts(&CliHost);
     let mut restored = 0;
     for entry in mounts {
         if !entry.auto_restore {
             continue;
         }
-        if is_mount_alive(&entry) {
+        if mount_store::is_mount_alive(&CliHost, &entry) {
             continue;
         }
         crate::ui::say(&format!("restoring mount {}:{} at {}", entry.peer, entry.remote, entry.local));
@@ -534,7 +444,7 @@ pub async fn restore_mounts(server: &str, relay: bool) -> Result<()> {
 }
 
 pub fn check_cmd(target: &str) -> Result<()> {
-    let mounts = load_mounts();
+    let mounts = mount_store::load_mounts(&CliHost);
     // Try to find by ID first, then by path.
     let entry = mounts.iter().find(|m| m.id == target || m.local == target);
 
@@ -587,7 +497,7 @@ pub(crate) fn is_mount_point(path: &str) -> bool {
 }
 
 pub fn unmount_cmd(target: &str) -> Result<()> {
-    let mounts = load_mounts();
+    let mounts = mount_store::load_mounts(&CliHost);
 
     // Try to find by ID first, then by path.
     let entry = mounts.iter().find(|m| m.id == target || m.local == target);
@@ -595,7 +505,7 @@ pub fn unmount_cmd(target: &str) -> Result<()> {
     match entry {
         Some(entry) => {
             // Recursively unmount children first.
-            let children = find_child_mounts(&entry.id);
+            let children = mount_store::find_child_mounts(&CliHost, &entry.id);
             for child in children {
                 if let Err(e) = unmount_cmd(&child.local) {
                     crate::ui::say(&format!("warning: failed to unmount child {}: {}", child.local, e));
@@ -611,19 +521,19 @@ pub fn unmount_cmd(target: &str) -> Result<()> {
 
             match status {
                 Ok(s) if s.success() => {
-                    let _ = remove_mount(path);
+                    let _ = mount_store::remove_mount(&CliHost, path);
                     crate::ui::say(&format!("unmounted {path} (id: {})", entry.id));
                     Ok(())
                 }
                 _ => {
                     let status = crate::platform::command("umount").arg(path).status()?;
                     if status.success() {
-                        let _ = remove_mount(path);
+                        let _ = mount_store::remove_mount(&CliHost, path);
                         crate::ui::say(&format!("unmounted {path} (id: {})", entry.id));
                         Ok(())
                     } else {
                         // Still remove tracking even if unmount fails.
-                        let _ = remove_mount(path);
+                        let _ = mount_store::remove_mount(&CliHost, path);
                         bail!("failed to unmount {path}, but tracking removed");
                     }
                 }
@@ -659,7 +569,7 @@ pub fn unmount_cmd(target: &str) -> Result<()> {
 }
 
 pub async fn unmount_cmd_async(target: &str) -> Result<()> {
-    let mounts = load_mounts();
+    let mounts = mount_store::load_mounts(&CliHost);
 
     let entry = mounts.iter().find(|m| m.id == target || m.local == target);
 
@@ -675,7 +585,7 @@ pub async fn unmount_cmd_async(target: &str) -> Result<()> {
 
     match entry {
         Some(entry) => {
-            let children = find_child_mounts(&entry.id);
+            let children = mount_store::find_child_mounts(&CliHost, &entry.id);
             for child in children {
                 if let Err(e) = Box::pin(unmount_cmd_async(&child.local)).await {
                     crate::ui::say(&format!("warning: failed to unmount child {}: {}", child.local, e));
@@ -691,7 +601,7 @@ pub async fn unmount_cmd_async(target: &str) -> Result<()> {
 
             match status {
                 Ok(s) if s.success() => {
-                    let _ = remove_mount(path);
+                    let _ = mount_store::remove_mount(&CliHost, path);
                     crate::ui::say(&format!("unmounted {path} (id: {})", entry.id));
                     Ok(())
                 }
@@ -701,11 +611,11 @@ pub async fn unmount_cmd_async(target: &str) -> Result<()> {
                         .status()
                         .await?;
                     if status.success() {
-                        let _ = remove_mount(path);
+                        let _ = mount_store::remove_mount(&CliHost, path);
                         crate::ui::say(&format!("unmounted {path} (id: {})", entry.id));
                         Ok(())
                     } else {
-                        let _ = remove_mount(path);
+                        let _ = mount_store::remove_mount(&CliHost, path);
                         bail!("failed to unmount {path}, but tracking removed");
                     }
                 }
@@ -744,7 +654,7 @@ pub async fn unmount_cmd_async(target: &str) -> Result<()> {
 }
 
 pub fn save_profile_cmd(name: &str) -> Result<()> {
-    let mounts = load_mounts();
+    let mounts = mount_store::load_mounts(&CliHost);
     let profile = MountProfile {
         name: name.to_string(),
         mounts: mounts.iter().map(|m| ProfileMount {
@@ -912,7 +822,7 @@ pub async fn interactive_mount_fancy(server: &str, relay: bool) -> Result<()> {
     }
 
     // Add active mounts (filter out dead/missing)
-    let mounts = load_mounts();
+    let mounts = mount_store::load_mounts(&CliHost);
     for entry in &mounts {
         let status = check_mount_health(entry);
         if status == MountStatus::Dead || status == MountStatus::Missing {

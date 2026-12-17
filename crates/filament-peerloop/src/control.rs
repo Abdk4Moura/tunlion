@@ -252,8 +252,21 @@ impl Req {
 
     /// Decline (no warm link / not permitted); the client falls back to a
     /// fresh establish. Best-effort; the socket drops on return.
-    pub async fn reject(mut self, err: &str) {
-        let line = serde_json::json!({ "ok": false, "err": err }).to_string();
+    pub async fn reject(self, err: &str) {
+        self.reject_with(serde_json::json!({ "ok": false, "err": err })).await;
+    }
+
+    /// Decline with the peer's refusal: its words (`refused: <words>`) and the
+    /// typed code and name its close frame carried, so the client never reads
+    /// the code back out of the words.
+    pub async fn reject_refused(self, refused: &crate::refusal::Refused) {
+        let mut reply = serde_json::json!({ "ok": false, "err": format!("refused: {}", refused.reason) });
+        refused.annotate(&mut reply);
+        self.reject_with(reply).await;
+    }
+
+    async fn reject_with(mut self, reply: Value) {
+        let line = reply.to_string();
         let _ = self.sock.write_all(line.as_bytes()).await;
         let _ = self.sock.write_all(b"\n").await;
         let _ = self.sock.flush().await;
@@ -295,6 +308,10 @@ impl Req {
     /// Uninhabited here, so this is never called; the control loop still names
     /// the refusal path on every target.
     pub async fn reject(self, _err: &str) {
+        match self {}
+    }
+
+    pub async fn reject_refused(self, _refused: &crate::refusal::Refused) {
         match self {}
     }
 }

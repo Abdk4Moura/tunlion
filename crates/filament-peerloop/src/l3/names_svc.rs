@@ -178,11 +178,7 @@ pub(crate) fn names_served_from_memory(
     own: Option<crate::access_store::Standing>,
     members: BTreeSet<[u8; 32]>,
 ) -> BTreeSet<[u8; 32]> {
-    use crate::access_store::Standing;
-    match own {
-        Some(Standing::Removed | Standing::Frozen) => BTreeSet::new(),
-        _ => members,
-    }
+    if own.is_some_and(|s| s.is_cut()) { BTreeSet::new() } else { members }
 }
 
 /// Every entry this device serves: none at all when THIS device was removed

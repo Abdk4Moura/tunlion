@@ -33,7 +33,14 @@ pub fn lf(text: &str) -> String {
 
 /// The repository root (the workspace this crate sits in).
 pub fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("crates/<name>").to_path_buf()
+    // Read at run time: cargo sets it for the test process to the crate under
+    // test. A compile-time `env!` is baked into a cached build of this crate
+    // and names whichever checkout built it first.
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().expect("a current directory"));
+    dir.ancestors()
+        .find(|d| d.join("Cargo.lock").is_file() && d.join("crates").is_dir())
+        .expect("a workspace root with Cargo.lock above the crate under test")
+        .to_path_buf()
 }
 
 fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {

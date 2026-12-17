@@ -786,11 +786,11 @@ mod status_exit_tests {
         let said = |s| crate::device_names::own_standing_sentence(s);
         assert_eq!(
             said(Standing::Removed).as_deref(),
-            Some("this device was removed from this mesh by its owner; it comes back only as a new device")
+            Standing::Removed.said_of("this device").as_deref()
         );
         assert_eq!(
             said(Standing::Frozen).as_deref(),
-            Some("this device is frozen by its owner; nothing reaches it until it is unfrozen")
+            Standing::Frozen.said_of("this device").as_deref()
         );
         assert_eq!(said(Standing::InMesh), None);
         assert_eq!(said(Standing::Outside), None, "a device that never joined has no standing to state");

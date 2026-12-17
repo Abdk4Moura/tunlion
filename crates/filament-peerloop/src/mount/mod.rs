@@ -7,6 +7,7 @@
 //! `fleet_share_root`, `TUNLION_L2` or a settings file.
 
 pub mod gate;
+pub mod store;
 #[cfg(all(feature = "mount-daemon", unix))]
 pub mod daemon;
 

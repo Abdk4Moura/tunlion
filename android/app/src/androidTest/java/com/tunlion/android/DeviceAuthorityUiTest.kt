@@ -281,10 +281,10 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText("Send files to this device").assertExists()
         compose.onNodeWithText("Send a file").assertDoesNotExist()
         compose.onNodeWithText("Not reached yet").assertExists()
-        compose.onNodeWithText("Try sending a file").performScrollTo().performClick()
-        compose.onNodeWithText("Try sending to Stored laptop").assertExists()
-        compose.onNodeWithText("Remote permission is unknown, not granted. The receiver will decide whether to accept this attempt.").assertExists()
-        compose.onNodeWithText("Try sending files").performScrollTo().assertIsNotEnabled()
+        // The app makes no send decision of its own: with the core's answer "unknown" there is no
+        // button at all, not even a "try" one, and the core's reason is what the page says.
+        compose.onNodeWithText("Try sending a file").assertDoesNotExist()
+        compose.onAllNodesWithText("Remote receiver authorization is not observed").onFirst().assertExists()
     }
 
     @Test fun detailsNeverShowTheFullDeviceKey() {
@@ -356,15 +356,18 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText("PENDING").performScrollTo().assertExists()
         compose.onNodeWithText("Waiting for delivery: a grant or invitation ceiling is recorded on this phone, but delivery and live access are not confirmed. Pending is never working access.").performScrollTo().assertExists()
         // The core's reason is the authority and is shown verbatim.
-        compose.onNodeWithText("Granted on this phone; the peer has not acknowledged delivery").performScrollTo().assertExists()
+        // The page also states it up front, so the details row is picked by its tag.
+        compose.onNode(hasText("Granted on this phone; the peer has not acknowledged delivery") and hasAnyAncestor(hasTestTag("policy-SEND")))
+            .performScrollTo().assertExists()
         compose.onNodeWithText("From a capability recorded on this phone").performScrollTo().assertExists()
         // Pending is exactly one chip, and it is not the effective chip.
         compose.onAllNodesWithText("Pending").assertCountEquals(1)
         compose.onNodeWithText("Available").assertDoesNotExist()
         compose.onNodeWithText("EFFECTIVE").assertDoesNotExist()
-        // A pending send is not a working send: no send button, no attempt copy.
+        // A pending send is not a working send: no send button and no "try" button; the page says
+        // only the core's reason (asserted above).
         compose.onNodeWithText("Send a file").assertDoesNotExist()
-        compose.onNodeWithText("Sending is not available for this device in the current core snapshot. The reason above is the core's own fact, not a client guess.").performScrollTo().assertExists()
+        compose.onNodeWithText("Try sending a file").assertDoesNotExist()
     }
 
     @Test fun forgetAsksForConfirmationAndShowsTheCoreReceipt() {

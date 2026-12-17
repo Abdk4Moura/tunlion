@@ -53,3 +53,17 @@ mod up_already_running_tests;
 mod warm_one_shot_tests;
 #[path = "cli_integration/warm_pty_tests.rs"]
 mod warm_pty_tests;
+#[path = "cli_integration/one_engine_copy.rs"]
+mod one_engine_copy;
+#[path = "cli_integration/one_ceiling_reader.rs"]
+mod one_ceiling_reader;
+#[path = "cli_integration/one_lockdown_predicate.rs"]
+mod one_lockdown_predicate;
+#[path = "cli_integration/one_session_end.rs"]
+mod one_session_end;
+#[path = "cli_integration/one_refusal_code.rs"]
+mod one_refusal_code;
+#[path = "cli_integration/one_refusal_heads.rs"]
+mod one_refusal_heads;
+#[path = "cli_integration/one_standing_words.rs"]
+mod one_standing_words;

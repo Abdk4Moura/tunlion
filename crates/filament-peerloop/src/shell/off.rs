@@ -24,7 +24,7 @@ use serde_json::Value;
 /// `OutsideCeiling`; `cli/src/pair_cmd.rs` pins the two together over `None`,
 /// covered and outside ceilings so they cannot drift.
 pub fn ceiling_excludes(ceiling: Option<&[String]>, capability: &str) -> bool {
-    ceiling.is_some_and(|c| !c.iter().any(|x| x == capability))
+    !crate::recv::store::ceiling_covers(ceiling, capability)
 }
 
 /// The refusal for a shell-class open while serving is OFF here (`off` is
