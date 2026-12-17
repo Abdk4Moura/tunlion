@@ -56,19 +56,30 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
-  capability-smoke:
+  # BUILD ONCE PER OS, THEN SHARD THE HARNESS. The smoke used to be one job per
+  # OS that built and then ran every harness cell one after another (28-30
+  # minutes on Linux and Windows on a red commit). Now `smoke build (<os>)`
+  # builds the test-hooks binary AND the capability_harness test executable
+  # (`cargo test --no-run`, the same command the old job's harness step
+  # compiled with, so no feature re-unification is skipped) in one target dir,
+  # and hands both to the shards. The shards run no cargo.
+  #
+  # The harness finds the binary through CARGO_BIN_EXE_tunlion, an absolute
+  # path compiled into the harness; the shards put the binary back at that
+  # exact path (the hosted runners' workspace path is the same on every job),
+  # and the harness prints the sha256 of what it ran.
+  #
+  # The split never drops a cell: the build job lists the harness's tests and
+  # plans the shards (scripts/ci_shards.py: every test in exactly one shard,
+  # checked), and each shard checks that libtest accounted for exactly the
+  # tests it was given. The steps that ran once per OS around the harness
+  # (ack-loss reproducer, Windows installer, the Linux gates after the
+  # harness) each run in exactly one shard, named in its `if:`.
+  capability-smoke-build:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
-    name: smoke (${{ matrix.os }})
+    name: smoke build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
-    # nightly schedule use the read-write token; every other run (pull
-    # requests, manual dispatch) uses the read-only token, so no PR code,
-    # build.rs or test can write an object a main or release build reuses.
-    # Set per job, not workflow-wide, so jobs that do not compile never see
-    # either token. Without the secrets (a fork's PR) the bucket name is
-    # empty and sccache stays on the Actions cache backend, as before; the
-    # two backends are never on together.
     env:
       SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
@@ -79,17 +90,19 @@ jobs:
       SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
       AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     # #26 (resolved): macOS ARM64 required check. The root cause was webrtc-rs
     # gathering ZERO loopback host candidates on ARM64 macOS. With the
     # loopback-only filter enabled, only unusable srflx candidates remained and
     # ICE never nominated a pair. The fix: disable the IP filter on macOS so the
     # runner's bridge IP (192.168.64.x) provides a host candidate.
-    continue-on-error: false
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - {os: ubuntu-latest, shards: 3}
+          - {os: macos-latest, shards: 2}
+          - {os: windows-latest, shards: 2}
     steps:
       - uses: actions/checkout@v4
 
@@ -105,60 +118,6 @@ jobs:
             echo "::warning::sccache unavailable; building without it"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install Python deps
-        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
-
-      # direct::bind_endpoint asks for SO_RCVBUF at 8 MiB, then 4, then 1, and
-      # returns Err if all three fail. Option A has already dropped the WebRTC
-      # link by the time that Err propagates, so a platform that refuses all
-      # three sizes loses the fast path AND its fallback. macOS caps socket
-      # buffers via kern.ipc.maxsockbuf far below what Linux grants by default,
-      # which makes it the platform where this can actually fire.
-      #
-      # Reported on the runner image that exhibits the failure, which is better
-      # evidence than any developer machine. Never fails the job: this is a
-      # measurement, not a gate.
-      - name: Probe UDP socket buffer limits (diagnostic)
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "--- kernel socket buffer ceiling ---"
-          sysctl kern.ipc.maxsockbuf 2>/dev/null \
-            || cat /proc/sys/net/core/rmem_max 2>/dev/null \
-            || echo "(no ceiling reported on this platform)"
-          echo "--- what SO_RCVBUF actually grants, the sizes bind_endpoint tries ---"
-          python3 - <<'PY'
-          import socket
-          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-          for mib in (8, 4, 1):
-              want = mib * 1024 * 1024
-              try:
-                  s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, want)
-                  got = s.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
-                  print(f"{mib} MiB: OK (kernel granted {got} bytes)")
-              except OSError as e:
-                  print(f"{mib} MiB: FAILED {e}")
-          s.close()
-          PY
-
-      # direct-QUIC candidates EXCLUDE loopback (direct.rs:433 filters
-      # is_loopback), so two peers on one host must reach each other via the
-      # host's OWN interface address: a UDP hairpin. The local-tcp path does not
-      # need this, it dials 127.0.0.1 explicitly, which is a candidate mechanism
-      # for macOS completing transfers over "direct over lo" while never once
-      # completing direct-QUIC.
-      #
-      # Linux baseline, measured: hairpin works, so this is not the blocker there.
-      - name: Probe same-host UDP hairpin (diagnostic)
-        continue-on-error: true
-        shell: bash
-        run: python3 experiments/py/hairpin_probe.py
 
       # Only main saves this cache: a PR-scoped entry can be read by no other
       # PR, and those entries were what pushed the repo past its 10 GB cache
@@ -228,6 +187,152 @@ jobs:
         if: runner.os == 'macOS'
         run: codesign --force --sign - target/release/tunlion
 
+      # The binary as built here is what the steps BEFORE the harness used
+      # (ack-loss reproducer, Windows installer); the harness compile below may
+      # relink it, and the harness and the Linux gates after it used that one.
+      # Both are handed on, so every step runs the same bytes as before.
+      - name: Keep the pre-harness binary
+        shell: bash
+        run: |
+          mkdir -p smoke-out
+          ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          cp "target/release/tunlion$ext" "smoke-out/tunlion-preharness$ext"
+
+      - name: Build the capability harness (no run)
+        working-directory: cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --features test-hooks --release --test capability_harness --no-run --message-format=json > "$RUNNER_TEMP/harness-build.json"
+          exe=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="capability_harness" and .executable!=null) | .executable' "$RUNNER_TEMP/harness-build.json" | tail -1)
+          [ -n "$exe" ] && [ -f "$exe" ] || { echo "::error::no capability_harness executable"; exit 1; }
+          echo "harness: $exe"
+          ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          cp "$exe" "../smoke-out/capability_harness$ext"
+          cp "../target/release/tunlion$ext" "../smoke-out/tunlion$ext"
+          PY=python3; python3 -c 1 >/dev/null 2>&1 || PY=python
+          "$exe" --list --format terse > ../smoke-out/harness-list.txt
+          "$PY" ../scripts/ci_shards.py libtest-list ../smoke-out/harness-list.txt > ../smoke-out/harness-tests.txt
+          "$PY" ../scripts/ci_shards.py plan --shards ${{ matrix.shards }} --names-file ../smoke-out/harness-tests.txt --out ../smoke-out/plan.json
+          "$PY" ../scripts/ci_shards.py check-plan ../smoke-out/plan.json --names-file ../smoke-out/harness-tests.txt
+          (cd ../smoke-out && sha256sum * 2>/dev/null || shasum -a 256 *)
+        env:
+          RUST_MIN_STACK: 8388608
+          CMAKE_C_COMPILER_LAUNCHER: ${{ runner.os != 'Windows' && 'sccache' || '' }}
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ runner.os != 'Windows' && 'sccache' || '' }}
+          CC: ${{ runner.os != 'Windows' && 'sccache cc' || '' }}
+          CXX: ${{ runner.os != 'Windows' && 'sccache c++' || '' }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-bins-${{ matrix.os }}
+          path: smoke-out/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
+
+  capability-smoke:
+    needs: [changes, capability-smoke-build]
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') && needs.capability-smoke-build.result == 'success' }}
+    name: smoke (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.shards }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, shard: 1, shards: 3}
+          - {os: ubuntu-latest, shard: 2, shards: 3}
+          - {os: ubuntu-latest, shard: 3, shards: 3}
+          - {os: macos-latest, shard: 1, shards: 2}
+          - {os: macos-latest, shard: 2, shards: 2}
+          - {os: windows-latest, shard: 1, shards: 2}
+          - {os: windows-latest, shard: 2, shards: 2}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python deps
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+
+      # direct::bind_endpoint asks for SO_RCVBUF at 8 MiB, then 4, then 1, and
+      # returns Err if all three fail. Option A has already dropped the WebRTC
+      # link by the time that Err propagates, so a platform that refuses all
+      # three sizes loses the fast path AND its fallback. macOS caps socket
+      # buffers via kern.ipc.maxsockbuf far below what Linux grants by default,
+      # which makes it the platform where this can actually fire.
+      #
+      # Reported on the runner image that exhibits the failure, which is better
+      # evidence than any developer machine. Never fails the job: this is a
+      # measurement, not a gate.
+      - name: Probe UDP socket buffer limits (diagnostic)
+        if: matrix.shard == 1
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "--- kernel socket buffer ceiling ---"
+          sysctl kern.ipc.maxsockbuf 2>/dev/null \
+            || cat /proc/sys/net/core/rmem_max 2>/dev/null \
+            || echo "(no ceiling reported on this platform)"
+          echo "--- what SO_RCVBUF actually grants, the sizes bind_endpoint tries ---"
+          python3 - <<'PY'
+          import socket
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          for mib in (8, 4, 1):
+              want = mib * 1024 * 1024
+              try:
+                  s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, want)
+                  got = s.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+                  print(f"{mib} MiB: OK (kernel granted {got} bytes)")
+              except OSError as e:
+                  print(f"{mib} MiB: FAILED {e}")
+          s.close()
+          PY
+
+      # direct-QUIC candidates EXCLUDE loopback (direct.rs:433 filters
+      # is_loopback), so two peers on one host must reach each other via the
+      # host's OWN interface address: a UDP hairpin. The local-tcp path does not
+      # need this, it dials 127.0.0.1 explicitly, which is a candidate mechanism
+      # for macOS completing transfers over "direct over lo" while never once
+      # completing direct-QUIC.
+      #
+      # Linux baseline, measured: hairpin works, so this is not the blocker there.
+      - name: Probe same-host UDP hairpin (diagnostic)
+        if: matrix.shard == 1
+        continue-on-error: true
+        shell: bash
+        run: python3 experiments/py/hairpin_probe.py
+
+      - name: Download the smoke build
+        uses: actions/download-artifact@v4
+        with:
+          name: smoke-bins-${{ matrix.os }}
+          path: ${{ runner.temp }}/smoke-bins
+      # The pre-harness binary goes where the old job's build left it, for the
+      # steps before the harness.
+      - name: Place the pre-harness binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          src="$RUNNER_TEMP/smoke-bins"
+          [ "$RUNNER_OS" = "Windows" ] && src="$(cygpath -u "$RUNNER_TEMP")/smoke-bins"
+          mkdir -p target/release
+          cp "$src/tunlion-preharness$ext" "target/release/tunlion$ext"
+          chmod +x "target/release/tunlion$ext" "$src/capability_harness$ext"
+          PY=python3; python3 -c 1 >/dev/null 2>&1 || PY=python
+          "$PY" scripts/ci_shards.py check-plan "$src/plan.json" --names-file "$src/harness-tests.txt"
+          "$PY" scripts/ci_shards.py names "$src/plan.json" ${{ matrix.shard }} > "$src/mine.txt"
+          echo "this shard runs $(wc -l < "$src/mine.txt") of $(wc -l < "$src/harness-tests.txt") harness tests:"
+          cat "$src/mine.txt"
+
       # Loop budget (crates/filament-peerloop/src/recv/loop_budget.rs): every
       # test-hooks daemon this job starts judges each event-loop iteration's
       # busy time against one second. A healthy handler takes milliseconds; an
@@ -258,7 +363,7 @@ jobs:
       # It asserts PROMPTNESS: with the receiver vanishing at the ack, a sender
       # that detects the dead connection gives up once and never re-probes.
       - name: Ack-loss reproducer (fault injection)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard == 1
         env:
           TUNLION_SKIP_BUILD: "1"
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
@@ -298,7 +403,7 @@ jobs:
       #     release asset; -Archive keeps this test independent of which
       #     release is current.
       - name: Windows installer (syntax, scopes, per-user install)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.shard == 1
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -643,24 +748,37 @@ jobs:
             [Environment]::SetEnvironmentVariable('Path', $before, 'User')
           }
 
-      - name: Run capability harness
+      # The harness's binary: the one the harness compile left (the old job's
+      # harness step and every Linux gate after it ran this file).
+      - name: Place the harness binary
+        shell: bash
+        run: |
+          ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          src="$RUNNER_TEMP/smoke-bins"
+          [ "$RUNNER_OS" = "Windows" ] && src="$(cygpath -u "$RUNNER_TEMP")/smoke-bins"
+          cp "$src/tunlion$ext" "target/release/tunlion$ext"
+          chmod +x "target/release/tunlion$ext"
+
+      - name: Run capability harness (shard ${{ matrix.shard }} of ${{ matrix.shards }})
         working-directory: cli
         shell: bash
         run: |
-          # This step's `shell: bash` above already supplies pipefail: GitHub
-          # runs `bash --noprofile --norc -eo pipefail {0}` for an EXPLICIT
-          # `shell: bash`, and the bare default `bash -e {0}` only when no
-          # shell key is given. The explicit form, which reads like a no-op, is
-          # the one that ADDS pipefail. A commit on 2026-08-04 asserted the
-          # opposite here and briefly declared every macOS harness green
-          # invalid; it was wrong and the greens were always valid.
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            cargo test --features test-hooks --release --test capability_harness \
-              -- --nocapture --test-threads=1 2>&1 | tee /tmp/harness-macos.log
-          else
-            cargo test --features test-hooks --release --test capability_harness \
-              -- --nocapture --test-threads=1
-          fi
+          # Explicit `shell: bash` runs with -eo pipefail (see the old note in
+          # git history: the bare default does not add pipefail).
+          ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          src="$RUNNER_TEMP/smoke-bins"
+          [ "$RUNNER_OS" = "Windows" ] && src="$(cygpath -u "$RUNNER_TEMP")/smoke-bins"
+          names=()
+          while IFS= read -r n; do n="${n%$'\r'}"; [ -n "$n" ] && names+=("$n"); done < "$src/mine.txt"
+          log="$src/harness.log"
+          set +e
+          "$src/capability_harness$ext" --exact "${names[@]}" --nocapture --test-threads=1 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          [ "$RUNNER_OS" = "macOS" ] && cp "$log" /tmp/harness-macos.log
+          PY=python3; python3 -c 1 >/dev/null 2>&1 || PY=python
+          "$PY" ../scripts/ci_shards.py check-libtest-result "$log" "${#names[@]}" || rc=1
+          exit $rc
         env:
           RUST_BACKTRACE: 1
           RUST_LOG: trace
@@ -675,14 +793,10 @@ jobs:
           # direct-QUIC coverage.
           TUNLION_DIRECT_PER_OS: ${{ runner.os == 'macOS' && '0' || '1' }}
           TUNLION_DIRECT_LOOPBACK_ONLY: ${{ runner.os == 'macOS' && '0' || '1' }}   # macOS ARM64 webrtc-rs gathers no loopback host candidates; allow all interfaces so the runner's bridge IP provides a candidate
-          CMAKE_C_COMPILER_LAUNCHER: ${{ runner.os != 'Windows' && 'sccache' || '' }}
-          CMAKE_CXX_COMPILER_LAUNCHER: ${{ runner.os != 'Windows' && 'sccache' || '' }}
-          CC: ${{ runner.os != 'Windows' && 'sccache cc' || '' }}
-          CXX: ${{ runner.os != 'Windows' && 'sccache c++' || '' }}
         timeout-minutes: 15
 
       - name: Expiry/close race gate (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard == 1
         shell: bash
         run: bash cli/tests/expiry-race-gates.sh
         env:
@@ -690,7 +804,7 @@ jobs:
         timeout-minutes: 6
 
       - name: Loop-stall exit gate (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard == 1
         shell: bash
         run: bash cli/tests/loop-stall-exit-gates.sh
         env:
@@ -703,7 +817,7 @@ jobs:
       # gives no shell. It reuses this job's test-hooks binary (the hook only
       # shortens the claim window so the limit is reached in the step).
       - uses: actions/setup-node@v4
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard == 2
         with:
           node-version: "22"
           cache: npm
@@ -717,7 +831,7 @@ jobs:
       # mirror now costs time here, with one retry, and never eats the gate's
       # own bound.
       - name: Temporary access browser gate, app build and Chromium (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard == 2
         shell: bash
         run: |
           set -euo pipefail
@@ -732,7 +846,7 @@ jobs:
           [ "$ok" = 1 ]
         timeout-minutes: 25
       - name: Temporary access browser gate (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard == 2
         shell: bash
         run: |
           set -euo pipefail
@@ -741,7 +855,7 @@ jobs:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
         timeout-minutes: 12
       - name: Temporary access evidence
-        if: always() && runner.os == 'Linux'
+        if: always() && runner.os == 'Linux' && matrix.shard == 2
         uses: actions/upload-artifact@v4
         with:
           name: temporary-access-browser
@@ -753,14 +867,15 @@ jobs:
       # standby holds the verify window and the link cuts back; a flaky standby
       # is discarded with no flap. It reuses the release + test-hooks binary this
       # job already built (the direct-path freeze is a test hook), so it adds no
-      # compile, only the coturn install and about a minute of run. On a pull
-      # request it runs only when the change can reach tunlion-peerloop's tests
-      # (scripts/ci_impact.py via the changes job: transport, peerloop, the link
-      # manager and everything they depend on); on main it always runs, and
-      # relay-upgrade-nightly.yml runs it every night. A missing or silent coturn
+      # compile, only the coturn install and about a minute of run. It runs on
+      # every pull request now: it used to be skipped when a path diff said the
+      # change could not reach tunlion-peerloop, but that diff trusted an
+      # untested base (scripts/ci_suite_reuse.py says why), and a skip must be
+      # a passing record on identical inputs, which a single step cannot hold.
+      # relay-upgrade-nightly.yml also runs it every night. A missing or silent coturn
       # fails the step (TUNLION_REQUIRE_TURN=1), never skips it.
       - name: Relay upgrade gate (Linux, coturn)
-        if: runner.os == 'Linux' && (github.event_name != 'pull_request' || needs.changes.outputs.peerloop != 'false')
+        if: runner.os == 'Linux' && matrix.shard == 3
         shell: bash
         run: |
           bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" coturn
@@ -792,13 +907,9 @@ jobs:
         if: runner.os == 'macOS' && always()
         uses: actions/upload-artifact@v4
         with:
-          name: harness-macos-log
+          name: harness-macos-log-${{ matrix.shard }}
           path: /tmp/harness-macos.log
           if-no-files-found: warn
-
-      - name: Show sccache stats
-        if: always()
-        run: sccache --show-stats
 
   # Security gate: confirm capability_harness is ABSENT in release builds.
   # The test-hooks feature enables signaling-bypass paths; a release binary
@@ -807,8 +918,14 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: release build (no test-hooks)
-    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
+    # Hosted, not HEAVY_LINUX_RUNS_ON: on the measured run (d367c3f) it queued
+    # 11 minutes for a heavy runner and ran 19, past the whole run's budget,
+    # while hosted runners started in under 2. It is also the BUILD STORE
+    # PRODUCER of the plain release binary (scripts/ci_build_store.py):
+    # TURN stream gates fetch this binary instead of building it again, and
+    # the hosted image is what they run on, so the toolchain in the key
+    # matches.
+    runs-on: ubuntu-latest
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -830,7 +947,7 @@ jobs:
     # A fat-LTO release link on a 3-CPU heavy slot takes 8 to 10 min under load,
     # so 10 min timed out about one run in four. This bounds build time; it
     # does not relax any check.
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -873,10 +990,36 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
 
+      - name: Build store key (plain release binary)
+        id: rel_key
+        run: >-
+          python3 scripts/ci_build_store.py key --variant release-linux
+          --target x86_64-unknown-linux-gnu --profile release
+          --cmd "cargo build --release -p tunlion --bin tunlion"
+      # `cargo build --release` in cli/ and `cargo build --release -p tunlion
+      # --bin tunlion` at the root build the same unit: tunlion is cli/'s only
+      # package and only binary, default features, no RUSTFLAGS here.
+      - name: Build the release binary (no test-hooks)
+        working-directory: cli
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: sccache
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+          CC: sccache cc
+          CXX: sccache c++
+        run: |
+          cargo build --release 2>&1
+          mkdir -p ../release-out
+          cp ../target/release/tunlion ../release-out/tunlion
+          python3 ../scripts/ci_build_store.py seal --variant release-linux --dir ../release-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.rel_key.outputs.name }}
+          path: release-out/
+          if-no-files-found: error
+          retention-days: 3
       - name: Assert test-hooks NOT in release build
         working-directory: cli
         run: |
-          cargo build --release 2>&1
           # The test must NOT compile in release builds (cfg gate).
           # cargo test --no-run will compile it regardless, but then `cargo test`
           # will report 0 tests (all functions cfg'd out).

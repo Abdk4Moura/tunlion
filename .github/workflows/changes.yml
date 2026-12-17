@@ -35,6 +35,19 @@ on:
       windows_crates:
         description: "'false' only when the change cannot reach the Windows crate tests"
         value: ${{ jobs.classify.outputs.windows_crates }}
+      # Per-suite reuse (scripts/ci_suite_reuse.py, .github/ci-suites.json):
+      # peerloop, crates_rest, windows_crates (above), l3 and peerloop_mesh
+      # are 'false' only when that suite already PASSED on the same input
+      # fingerprint; the log and the step summary name the run reused.
+      l3:
+        description: "'false' only when test-l3 already passed on the same inputs"
+        value: ${{ jobs.classify.outputs.l3 }}
+      peerloop_mesh:
+        description: "'false' only when peerloop-mesh already passed on the same inputs"
+        value: ${{ jobs.classify.outputs.peerloop_mesh }}
+      fingerprints:
+        description: "JSON {suite: input fingerprint} for the suites that run; a passing suite records it"
+        value: ${{ jobs.classify.outputs.fingerprints }}
 
 jobs:
   classify:
@@ -67,6 +80,9 @@ jobs:
       peerloop: ${{ steps.c.outputs.peerloop }}
       crates_rest: ${{ steps.c.outputs.crates_rest }}
       windows_crates: ${{ steps.c.outputs.windows_crates }}
+      l3: ${{ steps.c.outputs.l3 }}
+      peerloop_mesh: ${{ steps.c.outputs.peerloop_mesh }}
+      fingerprints: ${{ steps.c.outputs.fingerprints }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,6 +98,10 @@ jobs:
       # /Users/runner.)
       - id: c
         shell: bash
+        env:
+          # Read-only lookups: the last fully-tested commit of a push, and the
+          # pass records of suites (public artifact metadata).
+          GH_TOKEN: ${{ github.token }}
         run: |
           PY=""
           for p in python3 python3.14 python3.13 python3.12 python3.11 \
