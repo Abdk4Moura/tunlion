@@ -3638,6 +3638,14 @@ impl SharedAccessStore {
             .is_cut(peer)
     }
 
+    /// Lock-free: does `objects` carry at least one object this store does
+    /// not hold (by hash, from the published held set; decoded, not verified)?
+    /// A gossip push of new content is never held behind the rate limit.
+    pub fn carries_unheld(&self, objects: &[Vec<u8>]) -> bool {
+        let held = self.held_hashes.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        objects.iter().any(|raw| Signed::decode(raw).is_ok_and(|s| !held.contains(&s.hash())))
+    }
+
     /// Lock-free loop-side precheck for a rate-limited gossip message: inspects
     /// only index 0 of `GossipMsg::Objects` (no signature check on the loop)
     /// and returns that single candidate object only when it is a safety object

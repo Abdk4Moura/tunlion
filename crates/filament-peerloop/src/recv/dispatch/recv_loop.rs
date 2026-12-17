@@ -219,6 +219,8 @@ pub(super) struct StoreReads {
     pub(super) store_watch: held_reads::WriteLaneWatch,
     pub(super) access_cache: crate::access_store::SharedAccessStore,
     pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
+    /// The last gossip fingerprint each link sent: a changed one is new state.
+    pub(super) gossip_last_fp: HashMap<String, tunlion_objects::Hash>,
     pub(super) safety_probe_rate: HashMap<String, (Instant, u32)>,
     pub(super) denied_history_rate: HashMap<[u8; 32], Instant>,
     pub(super) authkey_admitter: std::sync::Arc<std::sync::Mutex<crate::authkey_access::AdmitterState>>,
