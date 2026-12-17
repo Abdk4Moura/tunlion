@@ -157,7 +157,7 @@ churn_once() {
 }
 churn_once || echo "setup: A did not relink to boxb after the first restart"
 s_first=$(socks "$a_pid")
-for _ in $(seq 1 "$CHURN"); do churn_once || echo "note: A did not relink within 60 s"; done
+for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink within 60 s"; done
 s_last=$(socks "$a_pid")
 echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
 if [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
