@@ -810,13 +810,42 @@ impl DeviceStore {
             secret_write::SecretFile::write_str(&self.root.join(FORMAT_FILE), FORMAT_CURRENT)
                 .context("write the store format marker")?;
         }
-        self.with_json_array_mut(
+        // The pairings this write newly binds to a key: judged after the file
+        // is written and its lock released, because asking the mesh opens the
+        // access store, whose lock is taken before this one (never inside it).
+        let mut bound: Vec<[u8; 32]> = Vec::new();
+        let out = self.with_json_array_mut(
             &self.devices_path(),
             &self.devices_lock_path(),
             "devices.json",
             JsonArrayBackup::Devices,
-            |arr| Ok((f(arr)?, true)),
-        )
+            |arr| {
+                let before = pairing_bindings(arr);
+                let out = f(arr)?;
+                bound = pairing_bindings(arr).into_iter().filter(|b| !before.contains(b)).map(|(k, _)| k).collect();
+                Ok((out, true))
+            },
+        )?;
+        if !bound.is_empty() {
+            self.retire_enrolled_pairings(&bound)?;
+        }
+        Ok(out)
+    }
+
+    /// One key, one relationship, from the pairing side: a device the owner
+    /// has enrolled is reached as a member, so a pairing bound to its key is
+    /// not kept.
+    fn retire_enrolled_pairings(&self, keys: &[[u8; 32]]) -> Result<()> {
+        let now = now_secs();
+        let enrolled: Vec<[u8; 32]> = keys
+            .iter()
+            .copied()
+            .filter(|k| self.mesh_standing(k, now) == crate::access_store::Standing::InMesh)
+            .collect();
+        if !enrolled.is_empty() {
+            self.retire_pairings_for_keys(&enrolled)?;
+        }
+        Ok(())
     }
 
     /// The device records, fail-closed: a missing file is empty, but an
@@ -1442,6 +1471,9 @@ impl DeviceStore {
     /// already holds a different key (a remember never re-keys a device), or
     /// when another record already holds this key (one key, one pairing).
     pub fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &DeviceCert) -> Result<()> {
+        if self.mesh_standing(&cert.device_pub, now_secs()) == crate::access_store::Standing::InMesh {
+            anyhow::bail!("'{name}' is already a member of your mesh, so it is reached as a member and no separate pairing is kept");
+        }
         self.with_devices_mut(|arr| {
             let Some(existing) = arr.iter().find(|d| record_label(&d) == Some(name)) else {
                 anyhow::bail!("no remembered record '{name}'");
@@ -1992,6 +2024,14 @@ mod port_impl {
         }
 
     }
+}
+
+/// The `(key, secret)` of every pairing in `arr`: a record that holds a pair
+/// secret and a device key.
+fn pairing_bindings(arr: &[Value]) -> Vec<([u8; 32], String)> {
+    arr.iter()
+        .filter_map(|d| Some((record_key(d)?, d["secret"].as_str().filter(|s| !s.is_empty())?.to_string())))
+        .collect()
 }
 
 /// Write `devices.json` in `dir` together with the format marker, as the store
