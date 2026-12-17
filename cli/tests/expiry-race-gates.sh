@@ -45,12 +45,11 @@ T_MINT=$(now)
 ACCESS_FOR=$EXP enroll_delegate "$GUEST" --allow shell,transfer
 start_spoke "$DG" "$GUEST"
 END=$(cat "$DA.until")
-# Ready means the guest's daemon holds its link to alpha: a plain exec runs.
-# (A fixed pause was not enough on a loaded runner: the held exec found no link.)
-for _ in $(seq 1 15); do
-  "${G_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/true >/dev/null 2>&1 && break
-  sleep 1
-done
+# Ready means the guest's daemon holds its link to alpha: its own log says the
+# link is Up. An event, not a pause (tail -F ends on the line, or at the bound).
+grep -qE 'link verdict .* -> Up .*name="alpha"' \
+  < <(timeout 60 tail -n +1 -F "$WORK/up-$GUEST.log" 2>/dev/null) \
+  || { bad "setup: the guest's daemon never held its link to alpha"; echo "== expiry-race gates: $PASS passed, $FAIL failed =="; exit 1; }
 
 ( timeout $((EXP + 90)) "${G_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/sleep 600 \
     </dev/null >"$WORK/held.out" 2>"$WORK/held.err"; echo $? >"$WORK/held.rc" ) &
