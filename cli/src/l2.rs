@@ -1880,6 +1880,13 @@ pub(crate) fn forward_unreachable_line(peer: &str, secs: u64) -> String {
 fn forward_refusal_fix(peer: &str, refused: &filament_peerloop::refusal::Refused) -> Option<(String, Option<String>)> {
     let reason = refused.reason.as_str();
     let code = refused.code?;
+    // Access that reached its end: ask again for the grant that ended (a
+    // forward to a port nothing published rode the shell grant), never a
+    // connect grant it never had.
+    if let Some((action, _)) = filament_peerloop::refusal::grant_ended_from_reason(reason) {
+        let (text, ask) = crate::refusal::ended_remedy("forward", peer, &action);
+        return Some((text, Some(ask)));
+    }
     // A forward asks to connect, never for a shell: a missing grant is the
     // port's (connect) remedy, not the shell one.
     let code = match code {

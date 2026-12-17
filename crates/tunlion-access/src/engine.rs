@@ -1177,7 +1177,7 @@ impl<'a> Engine<'a> {
 
     /// The ask a decision rests on: a loopback connect rests on the published
     /// service's grant or on shell; every other ask on itself.
-    fn basis(&self, t: &str, s: &str, ask: &Ask) -> Ask {
+    pub fn basis(&self, t: &str, s: &str, ask: &Ask) -> Ask {
         match ask {
             Ask::Connect(Service::Loopback(p)) => self.lo_decide(t, s, *p).1,
             other => other.clone(),
