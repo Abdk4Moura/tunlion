@@ -989,7 +989,7 @@ mod imp {
 // --------------------------------------------------------------- stub impl ----
 #[cfg(not(unix))]
 mod stub {
-    use super::Client;
+    use super::{Client, PeerRefusal};
     use serde_json::Value;
 
     impl Client {
