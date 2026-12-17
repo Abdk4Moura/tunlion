@@ -370,10 +370,14 @@ DFG="$WORK/$FORGOTTEN"
 enroll_delegate "$FORGOTTEN" --allow transfer
 start_spoke "$DFG" "$FORGOTTEN"
 sleep 4
-FG_PUB=$(python3 -c "import json,sys;print(next((d.get('deviceCert',{}).get('devicePub','') for d in json.load(open('$DA/devices.json')) if d.get('label')=='$FORGOTTEN'),''))" 2>/dev/null)
+FG_PUB=$(python3 -c "import json,sys;print(next(((d.get('deviceKey') or d.get('deviceCert',{}).get('devicePub','')) for d in json.load(open('$DA/devices.json')) if d.get('label')=='$FORGOTTEN'),''))" 2>/dev/null)
 say "FORGET-REVOKES: forgetting a live certificate holder revokes its key and frees the name"
+# Forgetting one of the owner's devices is removing it: a signed Remove with
+# owner proof. From a script the Remove is queued (exit 17) and confirmed with
+# the owner's phrase, as every owner-proof change a gate makes.
 "${O_ENV[@]}" "$BIN" --server "$SERVER" devices forget "$FORGOTTEN" -y >"$WORK/forget.log" 2>&1
 rcFG=$?
+[ "$rcFG" = 17 ] && access_confirm "$DA" >>"$WORK/forget.log" 2>&1 && rcFG=0
 pkill -f "up --dir $WORK/$FORGOTTEN-drop" 2>/dev/null || true
 sleep 2
 FG_OWNER_FROM=$(wc -l <"$OWNER_TRACE" 2>/dev/null || echo 0)
@@ -435,12 +439,12 @@ sleep 5
 # Positive control, read after the settle: the owner must not have admitted
 # the forgotten key on any link since the restart.
 fg_admitted && FG_ADMITTED=1
-FG_REINDEXED=$(python3 -c "import json;print(1 if any(d.get('deviceCert',{}).get('devicePub')=='$FG_PUB' or d.get('label')=='$FORGOTTEN' for d in json.load(open('$DA/devices.json'))) else 0)" 2>/dev/null)
+FG_REINDEXED=$(python3 -c "import json;print(1 if any((d.get('deviceKey') or d.get('deviceCert',{}).get('devicePub'))=='$FG_PUB' or d.get('label')=='$FORGOTTEN' for d in json.load(open('$DA/devices.json'))) else 0)" 2>/dev/null)
 FG_LISTED=$(python3 -c "import json;print(1 if any(e.get('devicePub')=='$FG_PUB' for e in json.load(open('$DA/revoked-keys.json'))) else 0)" 2>/dev/null)
 echo "## forget rc=$rcFG key=${FG_PUB:0:16}... on key list=$FG_LISTED re-indexed after a fresh hello=$FG_REINDEXED (owner refused it=$FG_HELLO, owner admitted it=$FG_ADMITTED)"
 if [ "$rcFG" = "0" ] && [ -n "$FG_PUB" ] \
    && grep -q "Forgot $FORGOTTEN" "$WORK/forget.log" \
-   && grep -qE "key refused for [0-9]+ days?" "$WORK/forget.log" \
+   && grep -qE "key refused for ([0-9]+ days?|good)" "$WORK/forget.log" \
    && [ "$FG_LISTED" = "1" ] && [ "$FG_REINDEXED" = "0" ] && [ "$FG_HELLO" = "1" ] \
    && [ "$FG_HELLO_S" -ge 0 ] && [ "$FG_HELLO_S" -le "$FG_HELLO_BOUND" ] && [ "$FG_RECONNECTS" = "0" ] \
    && [ "$FG_ADMITTED" = "0" ]; then
@@ -457,40 +461,32 @@ else
   bad "gateFORGET-REVOKES: forget of a live certificate holder did not cut it off truthfully (rc=$rcFG listed=$FG_LISTED reindexed=$FG_REINDEXED owner_refused=$FG_HELLO owner_admitted=$FG_ADMITTED after=${FG_HELLO_S}s bound=${FG_HELLO_BOUND}s reconnects=$FG_RECONNECTS)"
 fi
 pkill -f "up --dir $WORK/$FORGOTTEN-again-drop" 2>/dev/null || true
-# The impostor shape these gates need, "valid cert, no record, NOT revoked",
-# can no longer be produced by `devices forget` (above: it revokes the key).
-# Build it the way forget used to: drop the record from the store under the
-# same devices.json.lock flock the CLI and daemon take, with the same atomic
-# owner-only replace. Fixture setup only; nothing asserted below changes.
-# The impostor's device key, read before its record is dropped: the owner's
+# The impostor: one of the owner's devices that was forgotten. Forgetting one
+# of the owner's devices IS removing it (a signed Remove with owner proof, its
+# key refused for good), so its hello is refused as removed; when it also
+# claims the victim's name, the transplant refusal applies too. An enrolled
+# device whose record was merely dropped would be re-indexed under its own
+# signed name, a member as before, and test nothing.
+# The impostor's device key, read before its record goes: the owner's
 # verdict lines name it, which is how a dump tells the impostor's own hello
 # from the victim's (both claim the same name).
 NOT_EXERCISED=0
 NOT_EXERCISED_LIST=()
-MALLORY_PUB=$(python3 -c "import json;print(next((d.get('deviceCert',{}).get('devicePub','') for d in json.load(open('$DA/devices.json')) if d.get('label')=='$MALLORY'),''))" 2>/dev/null)
-python3 - "$DA" "$MALLORY" <<'PY'
-import fcntl, json, os, sys, tempfile
-d, name = sys.argv[1], sys.argv[2]
-with open(os.path.join(d, "devices.json.lock"), "a+") as lk:
-    fcntl.flock(lk, fcntl.LOCK_EX)
-    p = os.path.join(d, "devices.json")
-    arr = [r for r in json.load(open(p)) if r.get("name") != name]
-    fd, tmp = tempfile.mkstemp(dir=d)
-    with os.fdopen(fd, "w") as f:
-        json.dump(arr, f, indent=2)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, p)
-PY
+MALLORY_PUB=$(python3 -c "import json;print(next(((d.get('deviceKey') or d.get('deviceCert',{}).get('devicePub','')) for d in json.load(open('$DA/devices.json')) if d.get('label')=='$MALLORY'),''))" 2>/dev/null)
+"${O_ENV[@]}" "$BIN" --server "$SERVER" devices forget "$MALLORY" -y >"$WORK/forget-mallory.log" 2>&1
+[ $? = 17 ] && access_confirm "$DA" >>"$WORK/forget-mallory.log" 2>&1
+grep -q "Forgot $MALLORY" "$WORK/forget-mallory.log" \
+  || fixture_die "setup: forgetting the impostor failed: $(tail -3 "$WORK/forget-mallory.log" | tr '\n' ' ')"
 sleep 2
 # Stable fields only (timestamps/last_seen drift between snapshots, so a
 # whole-record comparison would fail spuriously).
 python3 - "$DA/devices.json" "$SPOKE" "$MALLORY" >"$WORK/victim.before" <<'PY'
 import json,sys
 arr=json.load(open(sys.argv[1]))
-rec={d.get("name"):d for d in arr}
+rec={d.get("label", d.get("name")):d for d in arr}
 v=rec.get(sys.argv[2]) or {}
 print(json.dumps({
-  "victim_pub":v.get("deviceCert",{}).get("devicePub"),
+  "victim_pub":(v.get("deviceKey") or v.get("deviceCert",{}).get("devicePub")),
   "victim_ceiling":v.get("principalCeiling"),
   "victim_revoked":v.get("certRevoked",False),
   "mallory_absent":sys.argv[3] not in rec,
@@ -562,10 +558,10 @@ run_impostor_variant() {
   python3 - "$DA/devices.json" "$SPOKE" "$MALLORY" "$WORK/victim.before" >"$WORK/victim.$tag.after" <<'PY'
 import json,sys
 arr=json.load(open(sys.argv[1]))
-rec={d.get("name"):d for d in arr}
+rec={d.get("label", d.get("name")):d for d in arr}
 v=rec.get(sys.argv[2]) or {}
 now=json.dumps({
-  "victim_pub":v.get("deviceCert",{}).get("devicePub"),
+  "victim_pub":(v.get("deviceKey") or v.get("deviceCert",{}).get("devicePub")),
   "victim_ceiling":v.get("principalCeiling"),
   "victim_revoked":v.get("certRevoked",False),
   "mallory_absent":sys.argv[3] not in rec,
