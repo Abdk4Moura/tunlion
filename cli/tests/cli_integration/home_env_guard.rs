@@ -10,28 +10,11 @@
 // for the cfg attribute), not a parser: good enough to catch the class, which
 // a lint rule must be.
 
-use std::path::Path;
-
 #[test]
 fn no_env_home_outside_unix_cfg() {
-    let manifest = env!("CARGO_MANIFEST_DIR");
-    let src = Path::new(manifest).join("src");
     let mut offenders: Vec<String> = Vec::new();
 
-    fn walk(dir: &Path, out: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else if path.extension().map(|e| e == "rs").unwrap_or(false) {
-                check_file(&path, out);
-            }
-        }
-    }
-
-    fn check_file(path: &Path, out: &mut Vec<String>) {
-        let content = tunlion_source_scan::read_to_string(path).unwrap_or_default();
+    fn check_file(rel: &str, content: &str, out: &mut Vec<String>) {
         for (idx, line) in content.lines().enumerate() {
             if line.contains("env::var(\"HOME\")") {
                 // The cfg attribute must be within the preceding lines.
@@ -46,13 +29,15 @@ fn no_env_home_outside_unix_cfg() {
                     .iter()
                     .any(|attr| window.contains(attr));
                 if !guarded {
-                    out.push(format!("{}:{}", path.display(), idx + 1));
+                    out.push(format!("{rel}:{}", idx + 1));
                 }
             }
         }
     }
 
-    walk(&src, &mut offenders);
+    for (rel, content) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+        check_file(&rel, &content, &mut offenders);
+    }
 
     assert!(
         offenders.is_empty(),

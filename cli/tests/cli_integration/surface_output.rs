@@ -16,7 +16,6 @@
 //! the footer and not the invitation.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 /// Bare print macros allowed per file, relative to `cli/src/`.
 /// LOWER THESE. Raising one needs a comment saying why, and "it was easier"
@@ -97,31 +96,21 @@ fn count(src: &str) -> usize {
     n + src.matches("eprintln!").count()
 }
 
-fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, usize>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk(&path, root, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-            let src = tunlion_source_scan::read_to_string(&path).unwrap_or_default();
-            let n = count(&src);
-            if n > 0 {
-                out.insert(rel, n);
-            }
+/// Bare print macros per file, keyed by the path under `cli/src/`.
+fn found() -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for (rel, src) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+        let n = count(&src);
+        if n > 0 {
+            out.insert(rel.strip_prefix("cli/src/").unwrap_or(&rel).to_string(), n);
         }
     }
+    out
 }
 
 #[test]
 fn bare_print_macros_do_not_grow() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut found = BTreeMap::new();
-    walk(&root, &root, &mut found);
+    let found = found();
     let budget = budget();
 
     let mut over = Vec::new();

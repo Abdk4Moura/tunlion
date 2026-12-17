@@ -105,29 +105,15 @@ mod tests {
     /// path in a file that does not consult the gate fails here.
     #[test]
     fn every_path_that_ends_a_membership_passes_the_gate() {
-        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for e in std::fs::read_dir(dir).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, out);
-                } else if p.extension().is_some_and(|x| x == "rs") {
-                    out.push(p);
-                }
-            }
-        }
-        // cargo runs a crate's tests from the crate's own directory.
-        let src = std::path::Path::new("src").to_path_buf();
-        assert!(src.join("self_guard.rs").is_file(), "run from the crate directory");
-        let mut files = Vec::new();
-        walk(&src, &mut files);
         let mut sites = Vec::new();
-        for f in files {
-            let name = f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+            // Named under this crate's `src/`.
+            let name = rel.strip_prefix("crates/filament-peerloop/src/").unwrap_or(&rel).to_string();
             if name.contains("tests") || name.starts_with("sim/") || name == "self_guard.rs" {
                 continue;
             }
             // Production code only: without the file's test modules.
-            let code = tunlion_source_scan::production(&tunlion_source_scan::read(&f));
+            let code = tunlion_source_scan::production(&text);
             let code = code.as_str();
             let signs_left = code.lines().any(|l| l.contains("Object::Left { device") && l.contains("at: now"));
             let lapses = code.lines().any(|l| l.contains(".mark_lapsed_now(") && !l.contains("fn mark_lapsed_now"));

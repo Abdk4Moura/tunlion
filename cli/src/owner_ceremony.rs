@@ -293,7 +293,6 @@ mod tests {
     /// (Pure scan of the CLI's production sources.)
     #[test]
     fn no_command_signs_an_owner_object_outside_the_ceremony() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let allowed = ["owner_ceremony.rs", "owner_sign.rs"];
         let needles = [
             "owner_sign::sign_now(",
@@ -303,30 +302,22 @@ mod tests {
             "sign_with_owner_auth_confirmed(",
         ];
         let mut offenders = Vec::new();
-        let mut stack = vec![dir];
-        while let Some(d) = stack.pop() {
-            for e in std::fs::read_dir(&d).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                    continue;
-                }
-                let name = p.file_name().unwrap().to_string_lossy().to_string();
-                if !name.ends_with(".rs") || allowed.contains(&name.as_str()) || name == "tests.rs" || name.ends_with("_tests.rs") {
-                    continue;
-                }
-                let src = tunlion_source_scan::production(&tunlion_source_scan::read(&p));
-                let src = src.as_str();
-                for n in needles {
-                    // The signer's own definitions (and the docs naming them)
-                    // are not callers.
-                    let calls = src.lines().filter(|l| {
-                        let t = l.trim_start();
-                        l.contains(n) && !t.starts_with("//") && !t.contains("fn ")
-                    });
-                    if calls.count() > 0 {
-                        offenders.push(format!("{name}: {n}"));
-                    }
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+            let name = rel.rsplit('/').next().unwrap_or(&rel);
+            if allowed.contains(&name) || name == "tests.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
+            let src = tunlion_source_scan::production(&text);
+            let src = src.as_str();
+            for n in needles {
+                // The signer's own definitions (and the docs naming them)
+                // are not callers.
+                let calls = src.lines().filter(|l| {
+                    let t = l.trim_start();
+                    l.contains(n) && !t.starts_with("//") && !t.contains("fn ")
+                });
+                if calls.count() > 0 {
+                    offenders.push(format!("{name}: {n}"));
                 }
             }
         }

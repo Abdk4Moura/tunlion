@@ -2159,35 +2159,15 @@ fn a_device_with_no_identity_is_offered_both_ways_in() {
 /// every other file a `#[cfg(test)] mod ... { ... }` block is blanked, kept as
 /// empty lines so reported line numbers stay true.
 fn product_sources() -> Vec<(String, String)> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut out = Vec::new();
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
-        let rd = std::fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display()));
-        for entry in rd {
-            let path = entry.expect("directory entry").path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !path.extension().is_some_and(|x| x == "rs") {
-                continue;
-            }
-            let rel = format!(
-                "src/{}",
-                path.strip_prefix(&root)
-                    .expect("walked path is under src/")
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            );
-            if rel == "src/tests.rs" {
-                continue;
-            }
-            let text =
-                tunlion_source_scan::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
-            out.push((rel, tunlion_source_scan::production_keeping_lines(&text)));
+    for (rel, path) in tunlion_source_scan::workspace_files(&["cli/src"]) {
+        let rel = rel.strip_prefix("cli/").unwrap_or(&rel).to_string();
+        if rel == "src/tests.rs" {
+            continue;
         }
+        let text =
+            tunlion_source_scan::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
+        out.push((rel, tunlion_source_scan::production_keeping_lines(&text)));
     }
     out.sort();
     assert!(
@@ -2686,29 +2666,8 @@ fn hooks_that_nothing_calls() {
     // `fail_adopt` are read by the moved `Conn`, so scanning only cli/src would
     // report wired hooks as orphans.
     let mut all = String::new();
-    let roots = [
-        format!("{}/src", env!("CARGO_MANIFEST_DIR")),
-        format!(
-            "{}/../crates/filament-peerloop/src",
-            env!("CARGO_MANIFEST_DIR")
-        ),
-    ];
-    let mut stack: Vec<std::path::PathBuf> =
-        roots.into_iter().map(std::path::PathBuf::from).collect();
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let path = e.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|x| x == "rs") {
-                if let Ok(t) = tunlion_source_scan::read_to_string(&path) {
-                    all.push_str(&t);
-                }
-            }
-        }
+    for (_, text) in tunlion_source_scan::workspace_sources(&["cli/src", "crates/filament-peerloop/src"]) {
+        all.push_str(&text);
     }
 
     let orphans: Vec<&str> = hooks
@@ -5283,11 +5242,11 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
         // The sim fleet's tests check its hello with the production verifier.
         ("crates/filament-peerloop/src/sim/fleet.rs", hello, 2, None),
     ];
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    // Scan roots come from the workspace's own member list, so a member added
-    // outside `crates/` is scanned too. Outside the workspace (a packaged
+    // The scan's roots are `cli/src` and `crates`, which are the workspace's
+    // members today: a member added anywhere else must be added to the scan,
+    // so the member list is pinned here. Outside the workspace (a packaged
     // crate with no root manifest) there is nothing to pin.
-    let Ok(manifest) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+    let Ok(manifest) = std::fs::read_to_string(tunlion_source_scan::workspace_root().join("Cargo.toml")) else {
         return;
     };
     let members: Vec<String> = manifest
@@ -5301,47 +5260,23 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
                 .collect()
         })
         .unwrap_or_default();
-    assert!(!members.is_empty(), "workspace members not found in the root Cargo.toml");
-    let mut stack: Vec<std::path::PathBuf> = members
-        .iter()
-        .map(|m| match m.strip_suffix("/*") {
-            Some(dir) => root.join(dir),
-            None => root.join(m).join("src"),
-        })
-        .collect();
+    assert_eq!(members, ["cli", "crates/*"], "a workspace member outside cli/ and crates/ is not scanned here");
     let mut found: BTreeMap<(String, &str), usize> = BTreeMap::new();
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                if p.file_name().is_some_and(|n| n == "target") {
-                    continue;
-                }
-                stack.push(p);
-            } else if p.extension().is_some_and(|e| e == "rs") {
-                let Ok(src) = tunlion_source_scan::read_to_string(&p) else { continue };
-                let rel = p
-                    .strip_prefix(&root)
-                    .unwrap_or(&p)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let h = src.matches(hello).count() - src.matches(hello_def).count();
-                if h > 0 {
-                    found.insert((rel.clone(), hello), h);
-                }
-                let a = src.matches(announce).count();
-                if a > 0 {
-                    found.insert((rel, announce), a);
-                }
-            }
+    for (rel, src) in tunlion_source_scan::workspace_sources(&["cli/src", "crates"]) {
+        let h = src.matches(hello).count() - src.matches(hello_def).count();
+        if h > 0 {
+            found.insert((rel.clone(), hello), h);
+        }
+        let a = src.matches(announce).count();
+        if a > 0 {
+            found.insert((rel, announce), a);
         }
     }
     let mut want: BTreeMap<(String, &str), usize> = BTreeMap::new();
     for (path, needle, n, guard) in listed {
         want.insert((path.to_string(), *needle), *n);
         if let Some(guard) = guard {
-            let src = tunlion_source_scan::read_to_string(root.join(path)).expect("listed file readable");
+            let src = tunlion_source_scan::workspace_read(path);
             let at = src.find(needle).expect("listed site present");
             let window: String = src[at..].chars().take(4000).collect();
             assert!(
@@ -5356,9 +5291,7 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
     );
     // The handler's verdict goes through `check_hello`, and the own key is
     // refused right after it.
-    let handler = tunlion_source_scan::read(
-        root.join("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs"),
-    );
+    let handler = tunlion_source_scan::workspace_read("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs");
     let at = handler.find("check_hello(").expect("the handler asks check_hello");
     let window: String = handler[at..].chars().take(4000).collect();
     assert!(
@@ -5428,33 +5361,15 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
 /// outside that crate.
 #[test]
 fn handshake_data_is_read_only_on_established_connections() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let needle = [".handshake", "_data("].concat();
     let mut sites = Vec::new();
-    let mut stack = vec![root.join("crates"), root.join("cli/src")];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                if p.file_name().is_some_and(|n| n != "target") {
-                    stack.push(p);
-                }
-                continue;
-            }
-            if p.extension().is_some_and(|e| e == "rs") && !p.ends_with("cli/src/tests.rs") {
-                let text = tunlion_source_scan::read_to_string(&p).unwrap();
-                for (i, line) in text.lines().enumerate() {
-                    if line.contains(&needle) && !line.trim_start().starts_with("//") {
-                        // `/` on every platform, so the list below matches on Windows.
-                        let rel: Vec<String> = p
-                            .strip_prefix(&root)
-                            .unwrap()
-                            .components()
-                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                            .collect();
-                        sites.push(format!("{}:{}", rel.join("/"), i + 1));
-                    }
-                }
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src"]) {
+        if rel == "cli/src/tests.rs" {
+            continue;
+        }
+        for (i, line) in text.lines().enumerate() {
+            if line.contains(&needle) && !line.trim_start().starts_with("//") {
+                sites.push(format!("{rel}:{}", i + 1));
             }
         }
     }
@@ -5474,36 +5389,24 @@ fn handshake_data_is_read_only_on_established_connections() {
 /// repository's cargo config), so the calls themselves are pinned here.
 #[test]
 fn ml_kem_calls_are_the_portable_instantiation() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let entry = ["generate_key_pair", "encapsulate", "decapsulate", "validate_public_key", "validate_private_key"];
     let prefix = ["mlkem", "768::"].concat();
     let mut bad = Vec::new();
     let mut portable = 0;
-    let mut stack = vec![root.join("crates"), root.join("cli/src"), root.join("pake/src")];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry_path in entries.flatten().map(|e| e.path()) {
-            if entry_path.is_dir() {
-                if entry_path.file_name().is_some_and(|n| n != "target") {
-                    stack.push(entry_path);
-                }
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src", "pake/src"]) {
+        if rel == "cli/src/tests.rs" {
+            continue;
+        }
+        for (i, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
                 continue;
             }
-            if !entry_path.extension().is_some_and(|e| e == "rs") || entry_path.ends_with("cli/src/tests.rs") {
-                continue;
-            }
-            let text = tunlion_source_scan::read_to_string(&entry_path).unwrap();
-            for (i, line) in text.lines().enumerate() {
-                if line.trim_start().starts_with("//") {
-                    continue;
+            for f in entry {
+                if line.contains(&format!("{prefix}{f}(")) {
+                    bad.push(format!("{rel}:{}", i + 1));
                 }
-                for f in entry {
-                    if line.contains(&format!("{prefix}{f}(")) {
-                        bad.push(format!("{}:{}", entry_path.display(), i + 1));
-                    }
-                    if line.contains(&format!("{prefix}portable::{f}(")) {
-                        portable += 1;
-                    }
+                if line.contains(&format!("{prefix}portable::{f}(")) {
+                    portable += 1;
                 }
             }
         }
@@ -5638,27 +5541,15 @@ fn there_is_one_code_issuing_path() {
         concat!("accept", "_join"),
         concat!("Accept", "Join"),
     ];
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let this = std::path::Path::new(file!()).file_name().unwrap().to_owned();
+    let this = std::path::Path::new(file!()).file_name().unwrap().to_string_lossy().into_owned();
     let mut hits = Vec::new();
-    let mut stack = vec![root.join("cli/src"), root.join("crates"), root.join("desktop")];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if p.file_name().is_some_and(|n| n == "target") {
-                    continue;
-                }
-                stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "rs") && p.file_name() != Some(this.as_os_str()) {
-                if let Ok(text) = tunlion_source_scan::read_to_string(&p) {
-                    for n in needles {
-                        if text.contains(n) {
-                            hits.push(format!("{}: {n}", p.strip_prefix(root).unwrap().display()));
-                        }
-                    }
-                }
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src", "crates", "desktop"]) {
+        if rel.rsplit('/').next() == Some(this.as_str()) {
+            continue;
+        }
+        for n in needles {
+            if text.contains(n) {
+                hits.push(format!("{rel}: {n}"));
             }
         }
     }

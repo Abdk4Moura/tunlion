@@ -1139,29 +1139,13 @@ mod tests {
     /// teardown path cannot appear without saying why it may drop.
     #[test]
     fn every_drop_link_names_its_reason() {
-        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            let Ok(entries) = std::fs::read_dir(dir) else { return };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, out);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    out.push(path);
-                }
-            }
-        }
-        let root = std::path::PathBuf::from("src");
-        assert!(root.join("conn.rs").is_file(), "run from the crate directory (cargo test does)");
-        let mut files = Vec::new();
-        walk(&root, &mut files);
         let mut sites = 0usize;
         let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for path in &files {
-            let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests") {
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+            let base = rel.rsplit('/').next().unwrap_or(&rel);
+            if base == "tests.rs" || base.ends_with("_tests.rs") || rel.split('/').any(|c| c == "tests") {
                 continue;
             }
-            let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
             for raw in tunlion_source_scan::production(&text).lines() {
                 let line = raw.trim();
                 if line.starts_with("//") || !(line.contains(".drop_link(") || line.contains(".retire_link(")) {
@@ -1176,8 +1160,7 @@ mod tests {
                 sites += 1;
                 assert!(
                     line.contains("DropReason::"),
-                    "{}: drop_link without a DropReason: {line}",
-                    path.display()
+                    "{rel}: drop_link without a DropReason: {line}"
                 );
                 if let Some(at) = line.find("DropReason::") {
                     let name: String = line[at + "DropReason::".len()..]
@@ -1216,44 +1199,29 @@ mod tests {
     /// its only production reference sits in the test-hooks repro block.
     #[test]
     fn drop_link_stays_inside_the_link_manager() {
-        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            let Ok(entries) = std::fs::read_dir(dir) else { return };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, out);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    out.push(path);
-                }
-            }
+        fn is_test_file(rel: &str) -> bool {
+            let base = rel.rsplit('/').next().unwrap_or(rel);
+            base == "tests.rs" || base.ends_with("_tests.rs") || rel.split('/').any(|c| c == "tests")
         }
-        fn is_test_file(path: &std::path::Path) -> bool {
-            let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests")
-        }
-        fn inside_manager(path: &std::path::Path) -> bool {
-            let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-            if parts.ends_with(&["src".to_string(), "conn.rs".to_string()]) {
+        fn inside_manager(rel: &str) -> bool {
+            let parts: Vec<&str> = rel.split('/').collect();
+            if parts.ends_with(&["src", "conn.rs"]) {
                 return true;
             }
-            if parts.ends_with(&["heartbeat.rs".to_string()])
-                && parts.windows(2).any(|w| w == ["conn", "heartbeat.rs"])
-            {
+            if parts.ends_with(&["heartbeat.rs"]) && parts.windows(2).any(|w| w == ["conn", "heartbeat.rs"]) {
                 return true;
             }
-            parts.iter().any(|c| c == "link_manager" || c == "link_manager.rs")
+            parts.iter().any(|c| *c == "link_manager" || *c == "link_manager.rs")
         }
-        let mut files = Vec::new();
-        walk(&std::path::PathBuf::from("src"), &mut files);
-        walk(&std::path::PathBuf::from("../../cli/src"), &mut files);
+        let files = tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src", "cli/src"]);
         assert!(files.len() > 50, "the scan found too few files (vacuous): {}", files.len());
         let mut offenders: Vec<String> = Vec::new();
         let mut test_repro_refs: Vec<String> = Vec::new();
-        for path in &files {
+        for (rel, text) in &files {
+            let path = rel.as_str();
             if is_test_file(path) {
                 continue;
             }
-            let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
             for raw in tunlion_source_scan::production(&text).lines() {
                 let line = raw.trim();
                 if line.starts_with("//") {
@@ -1263,10 +1231,10 @@ mod tests {
                     && !line.contains("fn drop_link(")
                     && !inside_manager(path)
                 {
-                    offenders.push(format!("{}: {line}", path.display()));
+                    offenders.push(format!("{path}: {line}"));
                 }
                 if line.contains("DropReason::TestRepro") {
-                    test_repro_refs.push(format!("{}: {line}", path.display()));
+                    test_repro_refs.push(format!("{path}: {line}"));
                 }
             }
         }
@@ -1282,7 +1250,7 @@ mod tests {
         );
         for refr in &test_repro_refs {
             assert!(
-                refr.starts_with("src/conn.rs") || refr.contains("store_done.rs"),
+                refr.starts_with("crates/filament-peerloop/src/conn.rs") || refr.contains("store_done.rs"),
                 "TestRepro referenced outside the repro block: {refr}"
             );
         }

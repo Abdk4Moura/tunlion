@@ -69,33 +69,24 @@ mod tests {
     /// reader above is the only place. (Pure scan of the CLI sources.)
     #[test]
     fn no_prompt_reads_raw_keys_or_matches_enter_spellings_itself() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         // The demo is a recording script; roaming only drains typed input.
         let allowed = ["keys.rs", "demo.rs", "roaming.rs"];
         let mut offenders = Vec::new();
-        let mut stack = vec![dir];
-        while let Some(d) = stack.pop() {
-            for e in std::fs::read_dir(&d).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                    continue;
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+            let name = rel.rsplit('/').next().unwrap_or(&rel);
+            if allowed.contains(&name) || name.ends_with("_tests.rs") {
+                continue;
+            }
+            // Production code only: without the test modules.
+            let src = tunlion_source_scan::production(&text);
+            let src = src.as_str();
+            for needle in ["event::read(", "event::poll(", "Char('\\r')", "Char('\\n')"] {
+                if src.contains(needle) {
+                    offenders.push(format!("{rel}: {needle}"));
                 }
-                let name = p.file_name().unwrap().to_string_lossy().to_string();
-                if !name.ends_with(".rs") || allowed.contains(&name.as_str()) || name.ends_with("_tests.rs") {
-                    continue;
-                }
-                // Production code only: without the test modules.
-                let src = tunlion_source_scan::production(&tunlion_source_scan::read(&p));
-                let src = src.as_str();
-                for needle in ["event::read(", "event::poll(", "Char('\\r')", "Char('\\n')"] {
-                    if src.contains(needle) {
-                        offenders.push(format!("{}: {needle}", p.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap().display()));
-                    }
-                }
-                if src.contains("Char('j') if ctrl") || src.contains("Char('j') if k.modifiers.contains(KeyModifiers::CONTROL)") {
-                    offenders.push(format!("{}: matches Ctrl-J itself", p.display()));
-                }
+            }
+            if src.contains("Char('j') if ctrl") || src.contains("Char('j') if k.modifiers.contains(KeyModifiers::CONTROL)") {
+                offenders.push(format!("{rel}: matches Ctrl-J itself"));
             }
         }
         assert!(offenders.is_empty(), "prompts must read keys through crate::keys: {offenders:#?}");
