@@ -6,6 +6,8 @@
 #   - fd_limit: the soft limit is raised from 256 and children get 256 back;
 #   - peer_fd_release: WebRTC peers ended by close() or by drop release every
 #     socket (host, mDNS, TURN client, TURN bridges);
+#   - peer_link_release: connected pairs ended by flap, refusal or no answer
+#     give back their ICE agents and UDP sockets (Linux only: reads /proc);
 #   - exec_recv: finished exec sessions and shells release their pipes and
 #     pseudoterminals.
 name: Descriptor limits
@@ -19,6 +21,8 @@ on:
       - 'crates/filament-transport/src/net.rs'
       - 'crates/filament-transport/src/turn_bridge.rs'
       - 'crates/filament-transport/tests/peer_fd_release.rs'
+      - 'crates/filament-transport/tests/peer_link_release.rs'
+      - 'crates/filament-transport/src/live.rs'
       - 'cli/src/exec_recv.rs'
       - 'cli/src/main.rs'
       - 'cli/src/platform/mod.rs'
@@ -32,6 +36,8 @@ on:
       - 'crates/filament-transport/src/net.rs'
       - 'crates/filament-transport/src/turn_bridge.rs'
       - 'crates/filament-transport/tests/peer_fd_release.rs'
+      - 'crates/filament-transport/tests/peer_link_release.rs'
+      - 'crates/filament-transport/src/live.rs'
       - 'cli/src/exec_recv.rs'
       - 'cli/src/main.rs'
       - 'cli/src/platform/mod.rs'
@@ -75,6 +81,10 @@ jobs:
       - name: Peer connections release their sockets
         shell: bash
         run: cargo test --profile ci-test --locked --manifest-path crates/filament-transport/Cargo.toml --test peer_fd_release -- --nocapture
+      - name: Ended links release their ICE agents and sockets (Linux; counts /proc)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo test --profile ci-test --locked --manifest-path crates/filament-transport/Cargo.toml --features test-hooks --test peer_link_release -- --nocapture
       - name: Exec sessions and shells release their descriptors
         shell: bash
         working-directory: cli

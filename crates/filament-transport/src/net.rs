@@ -1886,7 +1886,11 @@ impl Peer {
 
         // P2P ICE diagnostic: log gathering state changes to see when/if
         // complete fires vs stalls (used for CI capability-harness debugging).
+        // Counted for as long as the peer connection exists (`live`); its
+        // handlers go when it does.
+        let census = crate::live::AgentToken::new();
         pc.on_ice_gathering_state_change(Box::new(move |s| {
+            let _ = &census;
             crate::hooks::trace(&format!("[ice-gathering] state={}", s));
             Box::pin(async {})
         }));
