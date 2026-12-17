@@ -181,6 +181,13 @@ pub fn gate_binding(link: &Link) -> BindingStrength {
     }
 }
 
+/// The key a link PROVED, for a link whose proof stands for a device of this
+/// owner too (`gate_binding`: a proof on an unauthenticated link is only
+/// inferred). `None` otherwise. Pure.
+pub fn gate_proved_key(link: &Link) -> Option<[u8; 32]> {
+    (gate_binding(link) == BindingStrength::Proven).then_some(link.identity_device_pub).flatten()
+}
+
 /// The principal a link must carry once liveness is known. `alive` is whether
 /// the peer's certificate verifies AND its composed deadline is still ahead.
 ///
@@ -391,6 +398,29 @@ mod proves_key_tests {
         l.identity_state = IdentityState::Pending;
         resolve_peer_identity(&mut l);
         l
+    }
+
+    #[test]
+    fn only_a_link_whose_binding_is_proven_gives_a_proved_key() {
+        let mut l = resolved(true);
+        l.identity_device_pub = Some([7; 32]);
+        for binding in [BindingStrength::None, BindingStrength::Inferred] {
+            l.identity_binding = binding;
+            assert_eq!(l.proved_key(), None, "{binding:?} proves nothing");
+            assert!(!l.is_proven());
+            assert_eq!(l.claimed_key(), Some([7; 32]), "the claim is still there");
+            assert_eq!(gate_proved_key(&l), None);
+        }
+        l.identity_binding = BindingStrength::Proven;
+        assert_eq!(l.proved_key(), Some([7; 32]));
+        assert!(l.is_proven());
+        // On a link nobody authenticated (no verified name, not a fleet
+        // sibling) the proof alone is only inferred for the gate.
+        l.verified_name = None;
+        l.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
+        assert_eq!(gate_proved_key(&l), None);
+        l.verified_name = Some("phone".into());
+        assert_eq!(gate_proved_key(&l), Some([7; 32]));
     }
 
     #[test]

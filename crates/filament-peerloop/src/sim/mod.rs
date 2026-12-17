@@ -24,3 +24,25 @@ pub use world::{
     CapStatusResult, L3Routes, NodeSpec, OneShotDial, ScheduledFault, SimConfig, SimSend, SimMutant, SimOutcome, SimTraceEntry,
     SimWorld,
 };
+
+#[cfg(test)]
+mod shipped_membership_tests {
+    /// The simulated node's identity port answers who is a member by asking
+    /// the shipped `DeviceStore` over the node's real access store, the way
+    /// the daemon does. It carries no membership rule of its own: no standing
+    /// computation, no `in_mesh`, no copy of the recognition rule. (Before, it
+    /// re-implemented `DeviceStore::mesh_standing` and `sibling_recognized`
+    /// by hand, so the simulator could agree with itself while the shipped
+    /// code did something else.)
+    #[test]
+    fn the_sim_identity_asks_the_shipped_store_for_membership() {
+        let world = tunlion_source_scan::source!("world.rs");
+        for banned in [concat!("fn in_", "mesh"), concat!("self.in_", "mesh("), concat!("standing", "_of(")] {
+            assert!(!world.contains(banned), "sim/world.rs answers membership itself: `{banned}`");
+        }
+        assert!(
+            world.contains("mesh_standing(") || world.contains("sibling_admissible("),
+            "sim/world.rs asks DeviceStore for the standing"
+        );
+    }
+}

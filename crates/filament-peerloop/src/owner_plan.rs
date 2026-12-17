@@ -109,26 +109,6 @@ pub fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet
 }
 
 
-/// The label rule for a name a person typed. Same character rule as the
-/// hostname default (`short_host_label`), applied to the whole input: a typed
-/// name is not a hostname, so `home.box` means `home-box`, not the first DNS label
-/// `pop`. None when nothing usable is left (`"!!!"`), which the caller refuses
-/// rather than silently storing `device`. Pure.
-pub fn user_label(input: &str) -> Option<String> {
-    let mut label = String::new();
-    for c in input.trim().chars() {
-        let c = c.to_ascii_lowercase();
-        let c = if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' };
-        if c == '-' && (label.is_empty() || label.ends_with('-')) {
-            continue;
-        }
-        label.push(c);
-    }
-    let label: String = label.trim_end_matches('-').chars().take(63).collect();
-    let label = label.trim_end_matches('-').to_string();
-    (!label.is_empty()).then_some(label)
-}
-
 /// The `Rename` the owner signs: `want` cleaned to a label, made distinct from
 /// every other device's name. None when no usable name is left. Pure over `taken`.
 pub fn rename_object(
@@ -137,7 +117,7 @@ pub fn rename_object(
     want: &str,
     at: u64,
 ) -> Option<Object> {
-    let name = crate::access_store::unique_device_name(taken, &device, &user_label(want)?);
+    let name = crate::access_store::unique_device_name(taken, &device, &crate::device_name::label(want)?);
     Some(Object::Rename { device, name, at })
 }
 

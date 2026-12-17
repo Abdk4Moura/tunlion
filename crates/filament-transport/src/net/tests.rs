@@ -955,21 +955,6 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
             }
         }
     }
-    // Production text of one file: everything before its trailing
-    // `#[cfg(test)] mod ...`, so test strings cannot trip (or hide) a writer.
-    fn production_text(text: &str) -> &str {
-        let mut from = 0;
-        while let Some(rel) = text[from..].find("#[cfg(test)]") {
-            let at = from + rel;
-            let rest = text[at + "#[cfg(test)]".len()..].trim_start_matches([' ', '\t']);
-            let rest = rest.strip_prefix('\n').unwrap_or(rest).trim_start();
-            if rest.starts_with("mod ") || rest.starts_with("mod\t") {
-                return &text[..at];
-            }
-            from = at + 1;
-        }
-        text
-    }
     // One line, comment stripped: a trailing `// gate` must not count.
     fn strip_comment(line: &str) -> &str {
         match line.find(" //") {
@@ -1035,9 +1020,9 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
         let mut enclosing = String::new();
-        for raw_line in production_text(&text).lines() {
+        for raw_line in tunlion_source_scan::production(&text).lines() {
             let line = strip_comment(raw_line.trim());
             if line.starts_with("//") {
                 continue;
@@ -1095,7 +1080,7 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
         if path.starts_with(&transport_src) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
         for line in text.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
             assert!(
                 !line.contains("write_data_channel(") && !line.contains("write_raw(&"),
@@ -1126,7 +1111,7 @@ fn a_second_channel_or_a_rekey_is_refused() {
 /// gets, the one it opens and the ones the other end opens.
 #[test]
 fn every_channel_goes_through_admission() {
-    let src = include_str!("../net.rs");
+    let src = tunlion_source_scan::source!("../net.rs");
     let wire = &src[src.find("async fn wire_channel(").expect("wire_channel")..];
     let body = &wire[..wire.find("dc.on_open(").expect("on_open")];
     assert!(body.contains("admit_channel(&mut kex_state"), "wire_channel admits before wiring");

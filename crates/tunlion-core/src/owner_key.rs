@@ -510,7 +510,7 @@ pub(crate) fn bootstrap_rooted_store(
             },
         }),
         by_phrase(Object::Mesh { window: BOOTSTRAP_MESH_WINDOW_SECS, until: None }),
-        by_phrase(Object::Enrol { device: *me, until: None, name: None }),
+        by_phrase(Object::Enrol { device: *me, until: None, name: Some(crate::Core::own_device_name(dir)) }),
     ];
     let frames: Vec<Vec<u8>> = objects.iter().map(|s| s.encode()).collect();
     ps.insert_many_raw(&frames)
@@ -554,7 +554,7 @@ pub(crate) fn complete_rooted_store(
         .iter()
         .any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == *me));
     if !enrolled {
-        missing.push(Object::Enrol { device: *me, until: None, name: None });
+        missing.push(Object::Enrol { device: *me, until: None, name: Some(crate::Core::own_device_name(dir)) });
     }
     if !missing.is_empty() {
         let frames: Vec<Vec<u8>> = missing.iter().cloned().map(by_phrase).map(|s| s.encode()).collect();
@@ -659,7 +659,7 @@ pub(crate) fn enrol(
     let _ = ps.insert_signed(&own);
     let path = public_path(dir);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| CoreError::Io(e.to_string()))?;
+        secret_write::create_private_dir_all(parent).map_err(|e| CoreError::Io(e.to_string()))?;
     }
     std::fs::write(&path, format!("{}\n", hex::encode(public))).map_err(|e| CoreError::Io(e.to_string()))?;
     Ok(OwnerKeyReceipt {
@@ -839,7 +839,14 @@ pub(crate) fn enrol_device_checked(
     }
     let shown = device_label(dir, key);
     let label = |d: &DeviceKey| (d == key).then(|| shown.clone());
-    let signed = sign_owner_action(dir, Object::Enrol { device: *key, until: None, name: None }, signer, &label)?;
+    // The name this phone shows for it, unless that is only the key's own name
+    // (an unnamed device): then the name it would give itself.
+    let name = if filament_peerloop::device_ref::DeviceRef::is_key_name(&shown) {
+        filament_peerloop::device_name::own_name(None, "", Some(key))
+    } else {
+        shown.clone()
+    };
+    let signed = sign_owner_action(dir, Object::Enrol { device: *key, until: None, name: Some(name) }, signer, &label)?;
     ps.reload_incremental().map_err(|e| CoreError::Engine(e.to_string()))?;
     still_valid(&ps)?;
     ps.insert_signed(&signed).map_err(|e| CoreError::Refused(format!("the addition was not recorded: {e}")))?;
@@ -1553,7 +1560,8 @@ mod tests {
         // After a freeze the set flips: unfreeze in, freeze out; freezing twice is refused.
         let freeze = ask(K::Freeze, &key);
         answer(dir.path(), 0, &freeze, &[], true, &chip).unwrap();
-        assert_eq!(applicable(dir.path(), &key).unwrap(), vec![K::Unfreeze, K::Remove]); // a frozen device is no longer in the enrolled set, so the list could not show a new name
+        // A frozen member keeps its name in the list (one display rule), so the owner may still rename it: rename is how an unnamed device gets its name.
+        assert_eq!(applicable(dir.path(), &key).unwrap(), vec![K::Rename, K::Unfreeze, K::Remove]);
         assert!(begin(dir.path(), 0, &freeze).is_err());
         assert!(begin(dir.path(), 0, &ask(K::Unfreeze, &key)).is_ok());
     }
@@ -1900,7 +1908,6 @@ mod tests {
 
     #[test]
     fn no_legacy_user_key_anywhere() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let needles = [
             concat!("U", "serKey"),
             concat!("user_k", "ey_path"),
@@ -1911,47 +1918,22 @@ mod tests {
             concat!("RootKey", "Store"),
             concat!("LegacyU", "serKey"),
         ];
-        // The source tree, walked on disk (the crate spawns no process, so
-        // no console window can flash on Windows). Build output and vendored
-        // trees are not source.
-        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
-            let Ok(rd) = std::fs::read_dir(dir) else { return };
-            for e in rd.flatten() {
-                let p = e.path();
-                let name = e.file_name().to_string_lossy().to_string();
-                if p.is_dir() {
-                    if !matches!(name.as_str(), "target" | "node_modules" | "build" | ".gradle" | ".git") {
-                        walk(&p, root, out);
-                    }
-                } else if let Ok(rel) = p.strip_prefix(root) {
-                    out.push(rel.to_string_lossy().replace('\\', "/"));
-                }
-            }
-        }
-        let mut files: Vec<String> = Vec::new();
-        for top in ["crates", "cli", "android", "scripts"] {
-            walk(&root.join(top), root, &mut files);
-        }
-        assert!(!files.is_empty(), "guard scanned zero files");
         let mut hits = Vec::new();
-        for rel in &files {
-            let p = root.join(rel);
-            let is_source = p.extension().is_some_and(|e| {
-                matches!(e.to_str(), Some("rs" | "kt" | "sh" | "py" | "toml" | "md"))
-            });
-            if !is_source {
-                continue;
-            }
-            let text = std::fs::read_to_string(&p)
-                .unwrap_or_else(|e| panic!("guard failed to read {}: {e}", p.display()));
-            for (idx, line) in text.lines().enumerate() {
-                for n in needles {
-                    if line.contains(n) {
-                        hits.push(format!("{}:{}: {}", rel, idx + 1, n));
+        let mut scanned = 0;
+        for ext in ["rs", "kt", "sh", "py", "toml", "md"] {
+            for (rel, path) in tunlion_source_scan::workspace_files_with(&["crates", "cli", "android", "scripts"], ext) {
+                let text = tunlion_source_scan::read(&path);
+                scanned += 1;
+                for (idx, line) in text.lines().enumerate() {
+                    for n in needles {
+                        if line.contains(n) {
+                            hits.push(format!("{}:{}: {}", rel, idx + 1, n));
+                        }
                     }
                 }
             }
         }
+        assert!(scanned > 0, "guard scanned zero files");
         assert!(hits.is_empty(), "legacy user-key references remain:\n{}", hits.join("\n"));
     }
 }

@@ -192,6 +192,10 @@ pub struct UpgradeProbe {
     /// is released only once the switch is announced on that proof; if the
     /// direct dies first, these fields restore the relay link as it was.
     pub retiring: Option<RetiringLink>,
+    /// What a probe dials with when the link carries no pair binding: the
+    /// fleet name and rendezvous secret of the fleet dial this commitment
+    /// came from. Never written onto the link (that would read as a pairing).
+    pub fleet_dial: Option<(String, String)>,
 }
 
 /// The relay link as it was before the direct adoption, kept so the switch
@@ -224,6 +228,7 @@ impl UpgradeProbe {
             deferred: false,
             joined: false,
             retiring: None,
+            fleet_dial: None,
         }
     }
 }
@@ -499,35 +504,6 @@ impl Conn {
         // P3: a fresh byte means the (warm-cut-over) path is healthy again, let a
         // FUTURE episode warm-cut-over once more if it too stalls.
         self.resil.warm_cutover.remove(pid);
-    }
-
-    /// P0 liveness cross-check: is the link's CONTROL path still answering? A
-    /// black-holed *data* path (the case we recover) still carries reliable,
-    /// ordered control frames, so a successful control send distinguishes
-    /// "data wedged, link alive" (→ correction ladder) from "link dead" (→ the
-    /// established C3/C4 establishment-retry path, which already handles it).
-    /// We send a cheap `ping` control frame; success ⇒ alive. We do NOT await a
-    /// pong (F8: the event loop must never block on something a remote controls),
-    /// a send that returns Ok over a reliable channel is sufficient evidence
-    /// the transport itself is up; a dead transport errors or is flagged dead and
-    /// returns Err here.
-    ///
-    /// BOUNDED by [`CONTROL_PROBE_BUDGET`]: this runs inline in the event loop,
-    /// and a write to a peer that vanished without closing the association does
-    /// not error, it waits for an acknowledgement that never comes. A probe that
-    /// cannot even be queued within the budget is a link that is not answering.
-    pub async fn link_alive(&self, pid: &str) -> bool {
-        match self.transport_of(pid) {
-            Some(t) => matches!(
-                tokio::time::timeout(
-                    CONTROL_PROBE_BUDGET,
-                    t.send_control(&json!({ "type": "ping", "v": 1, "reason": "stall-probe" })),
-                )
-                .await,
-                Ok(Ok(()))
-            ),
-            None => false,
-        }
     }
 
     /// Decide the correction RUNG for the current stall episode and (for rung c)
@@ -1037,7 +1013,11 @@ impl Conn {
                 }
             }
             // Fire a probe: dial direct ALONGSIDE the relay link.
-            let known = self.links.get(&pid).and_then(|l| l.expected_secret.clone());
+            let known = self
+                .links
+                .get(&pid)
+                .and_then(|l| l.expected_secret.clone())
+                .or_else(|| self.resil.upgrade_probe.get(&pid).and_then(|u| u.fleet_dial.clone()));
             let Some((name, secret)) = known else {
                 // No stored secret to authenticate a direct dial, can't probe;
                 // disarm so we don't spin.

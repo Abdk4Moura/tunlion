@@ -31,7 +31,7 @@ fn no_env_home_outside_unix_cfg() {
     }
 
     fn check_file(path: &Path, out: &mut Vec<String>) {
-        let content = std::fs::read_to_string(path).unwrap_or_default();
+        let content = tunlion_source_scan::read_to_string(path).unwrap_or_default();
         for (idx, line) in content.lines().enumerate() {
             if line.contains("env::var(\"HOME\")") {
                 // The cfg attribute must be within the preceding lines.

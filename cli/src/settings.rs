@@ -329,7 +329,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: Some("TUNLION_AUTO_WARM"),
             daemon: true,
-            help: "Keep a live link to every online paired peer so ssh/pty/ping are instant (Tailscale-style). Turn off to connect on demand only. Capped by warm-max.",
+            help: "Keep a live link to every online paired peer so ssh/pty/ping are instant (Tailscale-style). Turn off to connect on demand only (while the overlay is on it keeps links warm whatever this says). Capped by warm-max.",
         },
         Setting {
             key: "warm-max",

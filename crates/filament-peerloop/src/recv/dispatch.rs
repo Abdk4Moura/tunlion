@@ -84,6 +84,7 @@ pub const PROVEN_CHALLENGE_DEADLINE: Duration = Duration::from_secs(3);
 // (`use super::*`). Everything that was public here is re-exported below at
 // the same path; what was private is `pub(super)`, the same reach as before
 // (this module and its submodules).
+mod announce_gate;
 mod binding;
 mod code_stream;
 mod completion;
@@ -1717,6 +1718,8 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_bound: HashMap::new(),
             #[cfg(feature = "mesh")]
+            l3_rejudged: HashMap::new(),
+            #[cfg(feature = "mesh")]
             l3_status,
             l3_status_json,
             #[cfg(feature = "mesh")]
@@ -2012,7 +2015,7 @@ fn lan_dial_plan(
                 .map(|(n, _)| n.clone())
                 .collect();
             let remembered: Vec<String> = lan_store.load().into_keys().collect();
-            let siblings = store.sibling_dial_names();
+            let siblings = store.sibling_dial_names(host.now_secs());
             let targets = crate::lan_glue::dial_targets(
                 &devices,
                 &remembered,
@@ -2224,8 +2227,8 @@ mod provisional_record_tests {
     /// timed sweep or a reset to find it.
     #[test]
     fn the_loop_marks_a_record_at_its_proof_and_clears_it_when_the_link_ends() {
-        let store_done = include_str!("dispatch/phases/store_done.rs");
-        let gates = include_str!("dispatch/phases/fleet_gates.rs");
+        let store_done = tunlion_source_scan::source!("dispatch/phases/store_done.rs");
+        let gates = tunlion_source_scan::source!("dispatch/phases/fleet_gates.rs");
         assert!(store_done.contains("provisional_held.insert("), "the proof must mark the record");
         assert!(gates.contains("provisional_records_to_clear("), "the link end must clear it");
     }
@@ -2277,9 +2280,9 @@ mod member_presence_tests {
     #[test]
     fn the_warm_tick_and_registry_growth_dial_members_through_one_function() {
         for (name, src) in [
-            ("phases/upkeep.rs", include_str!("dispatch/phases/upkeep.rs")),
-            ("phases/store_done.rs", include_str!("dispatch/phases/store_done.rs")),
-            ("recv_loop.rs", include_str!("dispatch/recv_loop.rs")),
+            ("phases/upkeep.rs", tunlion_source_scan::source!("dispatch/phases/upkeep.rs")),
+            ("phases/store_done.rs", tunlion_source_scan::source!("dispatch/phases/store_done.rs")),
+            ("recv_loop.rs", tunlion_source_scan::source!("dispatch/recv_loop.rs")),
         ] {
             assert!(src.contains("dial_unlinked_members("), "{name} must dial members through the one function");
             assert!(!src.contains("unlinked_member_presences("), "{name} must not select members itself");

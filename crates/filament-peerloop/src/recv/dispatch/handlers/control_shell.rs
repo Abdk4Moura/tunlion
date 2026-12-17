@@ -266,7 +266,7 @@ impl RecvLoop<'_> {
                 st.pending_proven.lock().unwrap().contains_key(&pid);
             let proven = conn
                 .link(&pid)
-                .map(|l| l.identity_binding == cap::BindingStrength::Proven)
+                .map(|l| l.is_proven())
                 .unwrap_or(false);
             if challenge_in_flight && !proven {
                 let rtx = tx.clone();

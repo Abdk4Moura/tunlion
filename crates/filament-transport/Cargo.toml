@@ -91,3 +91,6 @@ filament-pair = { path = "../filament-pair", version = "0.1.3" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tunlion-source-scan = { path = "../tunlion-source-scan" }

@@ -55,30 +55,13 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
             bail!("this device already holds a certificate; refusing to overwrite it");
         }
     }
-    if let (Some(root_hex), Some(frames)) = (grant["root"].as_str(), grant["mesh_frames"].as_array()) {
-        use base64::Engine as _;
-        if let Ok(root_vec) = hex::decode(root_hex) {
-            if let Ok(root) = <[u8; 32]>::try_from(root_vec.as_slice()) {
-                let raw: Vec<Vec<u8>> = frames
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .filter_map(|s| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).ok())
-                    .collect();
-                if !raw.is_empty() {
-                    let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-                    filament_peerloop::access_store::replace_from_join_bundle(
-                        &crate::settings::config_dir(),
-                        &our_pub,
-                        root,
-                        &raw,
-                        identity::now_secs(),
-                        &verifier,
-                    )
-                    .context("activate the enrolment bundle")?;
-                }
-            }
-        }
-    }
+    filament_peerloop::pair_host::store_granted_mesh(
+        &crate::settings::config_dir(),
+        &our_pub,
+        grant,
+        identity::now_secs(),
+    )
+    .context("activate the enrolment bundle")?;
     // The other device's claim, stored cleaned: every later line that prints
     // it (device lists, status, prompts) gets a name with no escapes.
     let owner_name = filament_peerloop::own_enrol::claimed_name(grant["owner_name"].as_str().unwrap_or("owner"));

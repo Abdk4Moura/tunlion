@@ -44,7 +44,8 @@ impl RecvLoop<'_> {
     ) -> Result<Step> {
         let view = self.conn.store_view();
         if let Some(l) = self.conn.link_mut(&pid) {
-            if l.identity_device_pub.is_none() && l.verified_name.is_some() {
+            // claimed_key: identity is resolved while there is no claim yet; the claim itself is the state.
+            if l.claimed_key().is_none() && l.verified_name.is_some() {
                 crate::identity::resolve_peer_identity_in(l, view.as_deref());
             }
         }
@@ -286,7 +287,7 @@ impl RecvLoop<'_> {
                     // key, not per link: a sibling with several links
                     // counts once.
                     let requester = crate::lockdown_remote::requester(
-                        self.conn.link(&pid).and_then(|l| l.identity_device_pub),
+                        self.conn.link(&pid).and_then(|l| l.proved_key()),
                         &pid,
                     );
                     crate::lockdown_remote::challenge_answer(sibling, device, &pid, &requester, &v)

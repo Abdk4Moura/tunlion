@@ -3809,8 +3809,8 @@ mod tests {
         // An enrolment's prompt names the device in words, never key digits.
         assert_eq!(touch_reason_named(&enrol, None), "Make the new device one of your devices");
         assert_eq!(touch_reason_named(&enrol, Some("jane-laptop")), "Make \"jane-laptop\" one of your devices");
-        let src = include_str!("owner_proof.rs").replace("\r\n", "\n");
-        let code = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests")).unwrap()];
+        let src = tunlion_source_scan::source!("owner_proof.rs");
+        let code = tunlion_source_scan::production(&src);
         assert!(!code.contains(concat!("touchid::", "sign_object(")) && !code.contains(concat!("touchid::", "sign_object,")), "an unnamed Touch ID prompt");
     }
 

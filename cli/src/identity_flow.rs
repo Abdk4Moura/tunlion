@@ -451,7 +451,7 @@ pub(crate) async fn join_cmd(
         bail!("this invitation has expired");
     }
     let owner_name = to.or_else(|| Some(inv.owner_name.clone()));
-    let proposed_name = name.unwrap_or_else(l3::hostname);
+    let proposed_name = name.unwrap_or_else(crate::display_name);
     if caps.interactive {
         // Default to the existing hostname; --name is an optional override,
         // not a required onboarding question.
@@ -699,7 +699,7 @@ mod first_run_tests {
     /// `id` only looks. It used to mint, and `join` then refused the machine.
     #[test]
     fn id_never_mints_an_identity() {
-        let src = include_str!("dispatch.rs");
+        let src = tunlion_source_scan::source!("dispatch.rs");
         let arm = src
             .split_once("Cmd::Id { action }")
             .expect("the id arm must exist")

@@ -355,7 +355,7 @@ impl RecvLoop<'_> {
                     Ok(ok)
                         if sibling_link
                             && !ports.identity.device_cert_revoked(&ok.device_pub)
-                            && !ports.identity.sibling_admissible(&ok.device_pub) =>
+                            && !ports.identity.sibling_admissible(&ok.device_pub, host.now_secs()) =>
                     {
                         // Certificate fine, the access store does not
                         // hold the key as a member yet: not admitted.
@@ -796,12 +796,11 @@ impl RecvLoop<'_> {
                         // The key the hello proved on this link goes on the
                         // link (no fleet standing), so the cut and lapse
                         // sweeps end the link when its membership ends.
+                        // A member of the mesh is not met as a stranger: the
+                        // link stays and says nothing (the verdict line below
+                        // records it for the trace).
                         if let Some(proved) = vouched_key {
-                            conn.note_announced_key(&pid, proved);
-                            log.say_folded(&format!(
-                                "a device of another owner ({}) is connected through your mesh: it stays connected as a member of the mesh, not as one of your devices",
-                                &hex::encode(proved)[..16]
-                            ));
+                            conn.bind_mesh_member(&pid, proved);
                         }
                         fleet_hello_note(
                             log.as_ref(),
@@ -947,7 +946,8 @@ impl RecvLoop<'_> {
                 // these is not one to accept a meeting place from.
                 let broker = conn.link(&pid).and_then(|l| {
                     Some(crate::recv::revocation::BrokeredBy {
-                        device_pub: l.identity_device_pub?,
+                        // claimed_key: a verified fleet hello admits the key with no possession proof recorded; the hello check, not the binding, is the proof here.
+                        device_pub: l.claimed_key()?,
                         owner_pub: l.identity_user_pub?,
                         expires: l.identity_cert_expires?,
                         name: l.verified_name.clone(),
@@ -1036,44 +1036,6 @@ impl RecvLoop<'_> {
                     }) {
                         Some((t, cb)) => match ann.verify(&cb) {
                             Ok(ip) => {
-                                // Our own overlay key, from a peer: never
-                                // a route to install.
-                                if fleet_bind::is_own_device(
-                                    &ann.pubkey,
-                                    host.overlay_pubkey().ok(),
-                                ) {
-                                    log.debug(&format!(
-                                        "  l3-announce from {pid} ignored: {}",
-                                        fleet_bind::OWN_DEVICE_KEY
-                                    ));
-                                    fleet_step(
-                                        log.as_ref(),
-                                        daemon,
-                                        fleet_trace.as_deref(),
-                                        &conn,
-                                        &pid,
-                                        "ignored",
-                                        concat!("announce-", "own-device-key"),
-                                        "none",
-                                        "none",
-                                    );
-                                    return Ok(Step::NextPass);
-                                }
-                                // The overlay key IS the device key: a
-                                // revoked or forgotten device gets no route.
-                                if overlay_key_refused(
-                                    &ports,
-                                    host.as_ref(),
-                                    &ann.pubkey,
-                                ) || super::control_links::check_peer_cut(
-                                    access_cache,
-                                    &ann.pubkey,
-                                ) {
-                                    log.debug(&format!(
-                                        "  l3-announce from {pid} ignored: its key is revoked here"
-                                    ));
-                                    return Ok(Step::NextPass);
-                                }
                                 // Seq check AFTER verify, never before, so an
                                 // unauthenticated message cannot poison the
                                 // last-seen map. verify() proves address-is-key,
@@ -1081,11 +1043,30 @@ impl RecvLoop<'_> {
                                 // stop a GENUINE announce captured on this
                                 // channel from being replayed onto it later,
                                 // which is an address rollback (see accept_seq).
-                                if !l3.accept_seq(&ann.pubkey, ann.seq).await {
-                                    log.debug(&format!(
-                                        "  l3-announce from {pid} ignored: stale sequence {}",
-                                        ann.seq
-                                    ));
+                                // Looked at here, RECORDED when the route installs
+                                // (store_done): a check that is refused or
+                                // superseded must not spend the sequence.
+                                // Our own overlay key, from a peer, and a key
+                                // revoked or cut here (the overlay key IS the
+                                // device key) get no route either. The relay
+                                // and admission checks are made where the route
+                                // installs (store_done) and on the store lane.
+                                let facts = super::super::announce_gate::AnnounceFacts {
+                                    seq: ann.seq,
+                                    own_device_key: fleet_bind::is_own_device(&ann.pubkey, host.overlay_pubkey().ok()),
+                                    key_refused: overlay_key_refused(&ports, host.as_ref(), &ann.pubkey),
+                                    cut_in_store: super::control_links::check_peer_cut(access_cache, &ann.pubkey),
+                                    route_carries_datagrams: true,
+                                    admission: crate::access_gate::OverlayAdmission::Route,
+                                    seq_fresh: l3.seq_is_fresh(&ann.pubkey, ann.seq).await,
+                                };
+                                if let super::super::announce_gate::AnnounceVerdict::Refuse(why) =
+                                    super::super::announce_gate::judge_announce(&facts)
+                                {
+                                    log.debug(&why.log_text(&pid));
+                                    if let Some(step) = why.fleet_step() {
+                                        fleet_step(log.as_ref(), daemon, fleet_trace.as_deref(), &conn, &pid, "ignored", step, "none", "none");
+                                    }
                                     return Ok(Step::NextPass);
                                 }
                                 // The name the link PROVED, if any. A presence
@@ -1125,11 +1106,20 @@ impl RecvLoop<'_> {
                                 // the check back, for the same transport
                                 // generation and sequence (store_done.rs).
                                 let advertised = ann.verify_routes(&cb);
+                                // The verified announce is a possession proof of
+                                // its key on this channel (the overlay key IS the
+                                // device key), and it is the first control message
+                                // of a link, ahead of the hello: the identity
+                                // machine takes the key as proved NOW, so the
+                                // admission below asks the one question it always
+                                // asks (`authenticated_device_key`) and a member
+                                // is not refused for the moment the hello takes.
+                                conn.prove_key_from_announce(&pid, ann.pubkey);
                                 let idev = conn.authenticated_device_key(&pid);
                                 let Some(link) = conn.link(&pid) else {
                                     return Ok(Step::NextPass);
                                 };
-                                let paired = link.expected_secret.is_some();
+                                let paired = crate::recv::fleet::pair_link(&conn, &pid, ports.identity.fleet_rv().as_deref());
                                 let transport_id = link.transport_id;
                                 let store = ports.store.clone();
                                 let identity = ports.identity.clone();
@@ -1280,20 +1270,27 @@ pub(in crate::recv::dispatch) struct AnnounceCheck<'a> {
 #[cfg(feature = "mesh")]
 pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) -> L3AnnounceOutcome {
     let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, paired, advertised } = check;
-    // ONE notion of "one of ours": a device the access engine counts a member
-    // (an owner's device, or a key member) may have an overlay route; a link
-    // that proves nothing else (no pair secret) and is no member buys none.
-    // The fleet certificate is not a second source: a device whose
-    // fleet-hello never verified is still a member if the registry says so.
+    // ONE notion of "one of ours", of its kind: an owner's device may have an
+    // overlay route; a member that joined with a group key is a member (no
+    // refusal) and has none; a link that proves nothing else (no pair secret)
+    // and is no member buys none. The fleet certificate is not a second
+    // source: a device whose fleet-hello never verified is still a member if
+    // the registry says so.
     if !paired {
-        match crate::access_gate::peer_is_member(host.as_ref(), access_cache, idev) {
+        use crate::access_gate::OverlayAdmission;
+        match crate::access_gate::peer_overlay(host.as_ref(), access_cache, idev) {
             Err(crate::access_gate::StoreBusy) => return L3AnnounceOutcome::Busy,
-            Ok(false) => {
+            Ok(OverlayAdmission::NotMember) => {
                 return L3AnnounceOutcome::RefuseNotMember {
-                    message: format!("l3-announce from {who} ignored: this device is not a member of the mesh, so it has no overlay route"),
+                    message: super::super::announce_gate::AnnounceRefusal::NotMember.message(who),
                 };
             }
-            Ok(true) => {}
+            Ok(OverlayAdmission::MemberNoRoute) => {
+                return L3AnnounceOutcome::MemberNoRoute {
+                    message: super::super::announce_gate::AnnounceRefusal::MemberNoRoute.message(who),
+                };
+            }
+            Ok(OverlayAdmission::Route) => {}
         }
     }
     // Pinned-certificate and provisional-identity steps exist only for a
@@ -1413,7 +1410,7 @@ mod tests {
     /// provisional-identity steps only under a proved name.
     #[test]
     fn record_steps_on_the_announce_path_run_only_under_a_proved_name() {
-        let src = include_str!("control_fleet.rs").replace("\r\n", "\n");
+        let src = tunlion_source_scan::source!("control_fleet.rs");
         let src = &src[..src.find("#[cfg(all(test, feature = \"mesh\"))]\nmod tests").unwrap()];
         let helper = src.find("fn announce_store_check(").expect("the off-loop check");
         let gate = src[helper..].find("if let Some(who) = anchor {").expect("the gate") + helper;

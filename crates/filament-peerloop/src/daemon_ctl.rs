@@ -179,7 +179,7 @@ pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
     // The key this link proved: a challenge must name it, so a sibling cannot
     // relay another device's challenge for the owner to sign, and a result
     // must name it with lockdown off, or it is no success.
-    let proven = conn.link(&pid).and_then(|l| l.identity_device_pub);
+    let proven = lockdown_requester_key(conn.link(&pid));
     let answer = lr::expect(&pid, answer_kind, &id);
     if t.send_control(&frame).await.is_err() {
         lr::give_up(&pid, answer_kind, &id);
@@ -200,6 +200,14 @@ pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
 /// The reply to the CLI for a sibling's answer `v`. `ok` is this daemon's
 /// own finding, never copied from the answer: a challenge that names the
 /// proven key, or a result that names it with lockdown off. Pure.
+/// The key a remote-lockdown challenge may name: the one the link PROVED by
+/// possession. A link that only claims a key (an inferred or lost proof) names
+/// none, so a sibling cannot relay another device's challenge for the owner to
+/// sign. Pure.
+pub fn lockdown_requester_key(link: Option<&crate::conn::Link>) -> Option<[u8; 32]> {
+    link.and_then(|l| l.proved_key())
+}
+
 pub fn remote_lockdown_reply(kind: &str, v: &Value, proven: Option<[u8; 32]>) -> Value {
     use crate::lockdown_remote as lr;
     let checked = if let Some(why) = v["refused"].as_str() {
@@ -1151,6 +1159,26 @@ pub async fn handle_warm_pty_reason(req: control::Req) {
 }
 
 #[cfg(test)]
+mod lockdown_key_tests {
+    use super::lockdown_requester_key;
+    use crate::host::NoHost;
+    use crate::shell_gate::link_fixture::link;
+    use filament_cap::capability::BindingStrength;
+    use std::sync::Arc;
+
+    #[test]
+    fn an_unproven_link_gets_no_lockdown_challenge_keyed_to_it() {
+        let mut l = link(Arc::new(NoHost), Some([7; 32]), None);
+        assert_eq!(lockdown_requester_key(Some(&l)), Some([7; 32]), "proved: its key");
+        for b in [BindingStrength::Inferred, BindingStrength::None] {
+            l.identity_binding = b;
+            assert_eq!(lockdown_requester_key(Some(&l)), None, "{b:?} names no key");
+        }
+        assert_eq!(lockdown_requester_key(None), None);
+    }
+}
+
+#[cfg(test)]
 mod route_label_tests {
     use super::route_label;
 
@@ -1167,7 +1195,7 @@ mod route_label_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod liveness_tests {
     use super::*;
 

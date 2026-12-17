@@ -1109,16 +1109,30 @@ impl RecvLoop<'_> {
                             // pair link is left alone: the fleet
                             // relationship must not replace it.
                             let now = Instant::now();
+                            // An upgrade probe's offers (`probe: true`) are
+                            // answered on a clock of their own: the probe lives
+                            // for a few seconds and comes once per steady
+                            // interval, so an arm spent by the restart or
+                            // presence arm moments before would leave the
+                            // answer 30 s late, always after the probe's own
+                            // budget (#892 gate F4-F6). Each clock is still one
+                            // arm per window, so the retirement drain stays
+                            // bounded.
+                            let arm_key = if data["probe"].as_bool() == Some(true) {
+                                format!("{from}#probe")
+                            } else {
+                                from.clone()
+                            };
                             if fleet_arm_blocked_by_pair_link(&conn, &from, &host.devices_load()) {
                                 log.debug(&format!(
                                     "fleet: arm for {from} skipped, it is a live pair link"
                                 ));
                             } else if fleet_arm_allowed(
-                                fleet_arm_at.get(&from).copied(),
+                                fleet_arm_at.get(&arm_key).copied(),
                                 now,
                                 FLEET_ARM_COOLDOWN,
                             ) {
-                                fleet_arm_at.insert(from.clone(), now);
+                                fleet_arm_at.insert(arm_key, now);
                                 log.debug(&format!(
                                     "fleet: arming direct for linked sibling {from}'s transport-offer ({})",
                                     if action == LinkedFleetOffer::ArmDial {
@@ -1355,7 +1369,7 @@ impl RecvLoop<'_> {
                     if let Some(l) = conn.link_mut(&from) {
                         crate::identity::resolve_peer_identity(l);
                     }
-                    if let Some(dk) = conn.link(&from).and_then(|l| l.identity_device_pub) {
+                    if let Some(dk) = conn.link(&from).and_then(|l| l.swept_key()) {
                         if super::control_links::check_peer_cut(access_cache, &dk) {
                             super::control_links::drop_cut_link_on_bind(conn, &from, access_cache, log.as_ref());
                             return Ok(Step::NextPass);
@@ -1365,8 +1379,9 @@ impl RecvLoop<'_> {
                         .link(&from)
                         .map(|l| {
                             (
-                                l.identity_device_pub.is_some(),
-                                l.identity_binding == cap::BindingStrength::Proven,
+                                // claimed_key: a challenge is issued while the key is unproven, so it must see the claim.
+                                l.claimed_key().is_some(),
+                                l.is_proven(),
                             )
                         })
                         .unwrap_or((false, false));

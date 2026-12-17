@@ -1,6 +1,6 @@
 //! Device names: one spelling rule, and a forgiving lookup.
 //!
-//! The hostname default already goes through `short_host_label` (lowercase,
+//! The hostname default already goes through `device_name::host_label` (lowercase,
 //! `[a-z0-9-]`, everything else to `-`, dashes collapsed and trimmed), so it
 //! works as a DNS label (`<name>.<mesh name>`). A name the person TYPES (`add "home box"`,
 //! `--name`, `devices rename`) used to keep its spaces, which made a name that
@@ -20,12 +20,11 @@ use crate::cli_def::{Cmd, DevicesAction};
 use crate::ui;
 use anyhow::Result;
 
-pub(crate) use filament_peerloop::owner_plan::user_label;
 
 /// The comparison key for the forgiving lookup: the label with its dashes
 /// dropped, so `home-box`, `homebox`, `HomeBox` and `home box` share one key. Pure.
 pub(crate) fn match_key(name: &str) -> String {
-    user_label(name).unwrap_or_default().replace('-', "")
+    filament_peerloop::device_name::match_key(name)
 }
 
 /// What a typed device name resolves to among the known names.
@@ -98,20 +97,18 @@ pub(crate) fn key_members_here() -> Vec<filament_peerloop::authkey_access::KeyMe
     if let Some(members) = crate::listing_snapshot::key_members_but_me(crate::identity::now_secs()) {
         return members;
     }
-    let dir = crate::platform::Paths::config_dir();
-    if !PersistentAccessStore::exists(&dir) {
-        return Vec::new();
-    }
-    let Ok(ps) = PersistentAccessStore::open(&dir) else { return Vec::new() };
     let me = crate::overlay::existing_pubkey_bytes();
-    let mut members = filament_peerloop::authkey_access::key_members(
-        ps.store(),
-        me.as_ref(),
-        ps.local_state(),
-        crate::identity::now_secs(),
-    );
-    members.retain(|m| Some(m.device) != me);
-    members
+    crate::access_book::read_active(|ps| {
+        let mut members = filament_peerloop::authkey_access::key_members(
+            ps.store(),
+            me.as_ref(),
+            ps.local_state(),
+            crate::identity::now_secs(),
+        );
+        members.retain(|m| Some(m.device) != me);
+        members
+    })
+    .unwrap_or_default()
 }
 
 /// The owner's devices by the access store's signed `Enrol`s, other than
@@ -134,11 +131,7 @@ pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
     if let Some(got) = crate::listing_snapshot::with_active_access(read) {
         return got.unwrap_or_default();
     }
-    let dir = crate::platform::Paths::config_dir();
-    if !PersistentAccessStore::exists(&dir) {
-        return Vec::new();
-    }
-    PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or_default()
+    crate::access_book::read_active(read).unwrap_or_default()
 }
 
 /// What the owner's signed objects say `key` is to this mesh ([`Standing`]):
@@ -153,11 +146,7 @@ pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::
     if let Some(got) = crate::listing_snapshot::with_active_access(read) {
         return got.unwrap_or(Standing::Outside);
     }
-    let dir = crate::platform::Paths::config_dir();
-    if !PersistentAccessStore::exists(&dir) {
-        return Standing::Outside;
-    }
-    PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or(Standing::Outside)
+    crate::access_book::read_active(read).unwrap_or(Standing::Outside)
 }
 
 /// The refusal for a command aimed at a device the owner removed or froze, in
@@ -185,13 +174,7 @@ pub(crate) fn name_in_use_by_a_member(name: &str, by_owner_key: bool) -> String 
 /// A device that joined with a group key has no owner-given name: the name it
 /// goes by is the one it announced on its link. Pure.
 pub(crate) fn warm_link_key_named(name: &str, warm: Option<&serde_json::Value>) -> Option<[u8; 32]> {
-    warm?["links"].as_array()?.iter().find_map(|l| {
-        // A link's `name` is its key name; `said` is the name the device
-        // announced, which is what the owner's list shows for it.
-        (l["name"].as_str() == Some(name) || l["said"].as_str() == Some(name))
-            .then(|| l["key"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()))
-            .flatten()
-    })
+    filament_peerloop::warm_view::WarmView::parse(warm?).key_named(name)
 }
 
 /// [`name_in_use_by_a_member`] for `name` typed on the command line: Some when
@@ -253,11 +236,7 @@ pub(crate) fn given_names_here() -> std::collections::HashMap<[u8; 32], String> 
     if let Some(got) = crate::listing_snapshot::with_active_access(read) {
         return got.unwrap_or_default();
     }
-    let dir = crate::platform::Paths::config_dir();
-    if !PersistentAccessStore::exists(&dir) {
-        return Default::default();
-    }
-    PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or_default()
+    crate::access_book::read_active(read).unwrap_or_default()
 }
 
 /// Of `enrolled`, the ones no row lists yet: no record holds their key (as
@@ -316,12 +295,30 @@ pub(crate) fn addressed_by_key(mut known: Vec<Known>) -> Vec<Known> {
     known
 }
 
+/// The names a NEW name must not take: the given names minus those of devices
+/// the owner removed (a removed key releases its name; a frozen one keeps it
+/// taken). [`filament_peerloop::access_store::owner_taken_names`]. Display and
+/// lookup keep reading [`given_names_here`].
+pub(crate) fn taken_names_here() -> std::collections::HashMap<[u8; 32], String> {
+    use filament_peerloop::access_store::{owner_taken_names, PersistentAccessStore};
+    let now = crate::identity::now_secs();
+    let me = crate::overlay::existing_pubkey_bytes();
+    let read = |ps: &PersistentAccessStore| -> std::collections::HashMap<[u8; 32], String> {
+        owner_taken_names(ps.store(), me.as_ref(), ps.local_state(), now).into_iter().collect()
+    };
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.unwrap_or_default();
+    }
+    crate::access_book::read_active(read).unwrap_or_default()
+}
+
 /// The `Enrol` the owner signs for `device`: with the name the owner confirmed
 /// (`want`, cleaned to a label), made distinct from every name already given
-/// ([`filament_peerloop::access_store::unique_device_name`]). No usable name
-/// leaves it unnamed. Reads the names given so far itself.
+/// ([`filament_peerloop::access_store::unique_device_name`]). With no usable
+/// name it takes the one the device would give itself (`device-1bec`), never
+/// none. Reads the names given so far itself.
 pub(crate) fn enrol_named(device: [u8; 32], until: Option<u64>, want: &str) -> tunlion_objects::Object {
-    let mut taken: std::collections::BTreeMap<[u8; 32], String> = given_names_here().into_iter().collect();
+    let mut taken: std::collections::BTreeMap<[u8; 32], String> = taken_names_here().into_iter().collect();
     enrol_named_among(&mut taken, device, until, want)
 }
 
@@ -333,11 +330,13 @@ pub(crate) fn enrol_named_among(
     until: Option<u64>,
     want: &str,
 ) -> tunlion_objects::Object {
-    let name = user_label(want).map(|w| filament_peerloop::access_store::unique_device_name(taken, &device, &w));
-    if let Some(n) = &name {
-        taken.insert(device, n.clone());
-    }
-    tunlion_objects::Object::Enrol { device, until, name }
+    // An `Enrol` always carries a name: what was asked for, else the name the
+    // device would give itself with nothing else to go on (`device-1bec`).
+    let wanted = filament_peerloop::device_name::label(want)
+        .unwrap_or_else(|| filament_peerloop::device_name::own_name(None, "", Some(&device)));
+    let name = filament_peerloop::access_store::unique_device_name(taken, &device, &wanted);
+    taken.insert(device, name.clone());
+    tunlion_objects::Object::Enrol { device, until, name: Some(name) }
 }
 
 /// The keys of every device that is a member of this mesh without a pairing
@@ -444,10 +443,11 @@ pub(crate) fn known_devices() -> Vec<Known> {
 /// name, and requests still go under the record's name (`addr`). Pure.
 pub(crate) fn with_given_names(mut known: Vec<Known>, given: &std::collections::HashMap<[u8; 32], String>) -> Vec<Known> {
     for k in &mut known {
-        let Some(g) = k.key.and_then(|key| given.get(&key)) else { continue };
-        if *g != k.name {
+        let signed = k.key.and_then(|key| given.get(&key)).map(String::as_str);
+        let shown = filament_peerloop::device_name::signed_over_record(&k.name, signed).to_string();
+        if shown != k.name {
             k.addr.get_or_insert_with(|| k.name.clone());
-            k.name = g.clone();
+            k.name = shown;
         }
     }
     known
@@ -466,10 +466,10 @@ pub(crate) fn given_over_record_names(
             .as_str()
             .and_then(|h| hex::decode(h).ok())
             .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
-        if let Some(g) = key.and_then(|k| given.get(&k)) {
-            if g != name {
-                out.insert(name.to_string(), g.clone());
-            }
+        let signed = key.and_then(|k| given.get(&k)).map(String::as_str);
+        let shown = filament_peerloop::device_name::signed_over_record(name, signed);
+        if shown != name {
+            out.insert(name.to_string(), shown.to_string());
         }
     }
     out
@@ -747,7 +747,7 @@ pub(crate) fn normalize_new_name(input: &str) -> Result<String> {
     if input.trim().is_empty() {
         return Ok(input.to_string());
     }
-    let Some(label) = user_label(input) else {
+    let Some(label) = filament_peerloop::device_name::label(input) else {
         crate::bail_usage!(
             "'{input}' has no letters or digits to name a device with; use letters, digits and dashes, e.g. home-box"
         );
@@ -985,20 +985,20 @@ mod tests {
 
     #[test]
     fn a_typed_name_takes_the_hostname_rule() {
-        assert_eq!(user_label("home box").as_deref(), Some("home-box"));
-        assert_eq!(user_label("Home Box").as_deref(), Some("home-box"));
-        assert_eq!(user_label("  Robin's  MacBook!! ").as_deref(), Some("robin-s-macbook"));
-        assert_eq!(user_label("home.box").as_deref(), Some("home-box"));
-        assert_eq!(user_label("--a__b--").as_deref(), Some("a-b"));
-        assert_eq!(user_label("home-box").as_deref(), Some("home-box"));
-        assert_eq!(user_label("!!!"), None);
-        assert_eq!(user_label(""), None);
+        assert_eq!(filament_peerloop::device_name::label("home box").as_deref(), Some("home-box"));
+        assert_eq!(filament_peerloop::device_name::label("Home Box").as_deref(), Some("home-box"));
+        assert_eq!(filament_peerloop::device_name::label("  Robin's  MacBook!! ").as_deref(), Some("robin-s-macbook"));
+        assert_eq!(filament_peerloop::device_name::label("home.box").as_deref(), Some("home-box"));
+        assert_eq!(filament_peerloop::device_name::label("--a__b--").as_deref(), Some("a-b"));
+        assert_eq!(filament_peerloop::device_name::label("home-box").as_deref(), Some("home-box"));
+        assert_eq!(filament_peerloop::device_name::label("!!!"), None);
+        assert_eq!(filament_peerloop::device_name::label(""), None);
         // Same characters as the hostname default for a single label.
         for h in ["home-box", "Robin-MacBook", "desk_1", "Ünïcode box"] {
-            assert_eq!(user_label(h).unwrap(), crate::short_host_label(h), "{h}");
+            assert_eq!(filament_peerloop::device_name::label(h).unwrap(), filament_peerloop::device_name::host_name(h), "{h}");
         }
         // A mesh label is at most 63 characters.
-        assert!(user_label(&"a".repeat(80)).unwrap().len() <= 63);
+        assert!(filament_peerloop::device_name::label(&"a".repeat(80)).unwrap().len() <= 63);
     }
 
     #[test]
@@ -1345,6 +1345,24 @@ mod shown_tests {
 
     /// No screen prints a key name for a device that has a signed name.
     #[test]
+fn an_enrol_always_carries_a_name() {
+    let mut taken = std::collections::BTreeMap::new();
+    for (dev, want) in [([0x1b; 32], ""), ([0x2c; 32], "!!!"), ([0x3d; 32], "home box")] {
+        let o = enrol_named_among(&mut taken, dev, None, want);
+        let tunlion_objects::Object::Enrol { name, .. } = o else { panic!("an Enrol") };
+        let name = name.unwrap_or_else(|| panic!("{want:?}: the Enrol carries no name"));
+        assert!(!name.is_empty());
+        if want == "home box" {
+            assert_eq!(name, "home-box");
+        } else {
+            assert!(name.starts_with("device-"), "{want:?}: {name}");
+        }
+    }
+    let names: std::collections::BTreeSet<_> = taken.values().collect();
+    assert_eq!(names.len(), 3, "each its own name: {taken:?}");
+}
+
+#[test]
     fn a_key_name_is_shown_as_the_signed_name() {
         let key = [7u8; 32];
         let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;

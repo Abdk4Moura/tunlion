@@ -402,15 +402,15 @@ fn an_arm_the_cooldown_refused_is_owed_and_fires_when_it_ends() {
 /// recently" and the buffered offer was stranded.
 #[test]
 fn the_cooldown_refusals_owe_their_arm_and_upkeep_fires_it() {
-    let signaling = include_str!("../handlers/signaling.rs");
+    let signaling = tunlion_source_scan::source!("../handlers/signaling.rs");
     for skipped in ["\"fleet: re-arm for {from} skipped, armed recently\"", "\"fleet: arm for {from} skipped, armed recently\""] {
         let at = signaling.rfind(skipped).unwrap_or_else(|| panic!("{skipped} is gone"));
         let rest = &signaling[at..];
         let close = rest.find("buffering re-dial transport-offer").expect("the offer is buffered after the arm sites");
         assert!(rest[..close].contains("fleet_arm_owed"), "{skipped}: the refused arm is not owed");
     }
-    let upkeep = include_str!("../phases/upkeep.rs");
+    let upkeep = tunlion_source_scan::source!("../phases/upkeep.rs");
     assert!(upkeep.contains("OwedStep::Fire =>"), "upkeep does not fire owed arms");
-    let recv_loop = include_str!("../recv_loop.rs");
+    let recv_loop = tunlion_source_scan::source!("../recv_loop.rs");
     assert!(recv_loop.contains("self.owed_fleet_arms().await;"), "the owed arms phase does not run");
 }

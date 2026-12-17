@@ -133,6 +133,30 @@ mod imp {
         Ok(String::from_utf8(buf)?)
     }
 
+    /// The reply line of a request whose reply is the LAST thing on the
+    /// socket (`list-warm`, the pty end reason: the daemon closes after it),
+    /// read in chunks. `read_line` goes a byte at a time because raw stream
+    /// bytes follow its line on an open or a pty; nothing follows here, so
+    /// whatever a chunk holds past the newline is dropped with the socket.
+    pub(crate) async fn read_final_line<R: tokio::io::AsyncRead + Unpin>(s: &mut R, max: usize) -> Result<String> {
+        let mut buf: Vec<u8> = Vec::with_capacity(2048);
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = s.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(anyhow!("control socket closed before newline"));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.iter().position(|b| *b == b'\n') {
+                buf.truncate(end);
+                return Ok(String::from_utf8(buf)?);
+            }
+            if buf.len() > max {
+                return Err(anyhow!("control line too long"));
+            }
+        }
+    }
+
     /// `try_open` against an explicit socket path (the live path comes from
     /// `control_sock_path()`; tests pass a hermetic path with no global env).
     pub async fn try_open_at(path: &Path, peer: &str, rport: u16) -> Option<UnixStream> {
@@ -158,7 +182,7 @@ mod imp {
         line.push(b'\n');
         s.write_all(&line).await.ok()?;
         s.flush().await.ok()?;
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(1), read_line(&mut s, 16384))
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(1), read_final_line(&mut s, 16384))
             .await.ok()?.ok()?;
         let v: Value = serde_json::from_str(&reply).ok()?;
         (v["ok"].as_bool() == Some(true)).then_some(v)
@@ -365,7 +389,7 @@ mod imp {
             line.push(b'\n');
             s.write_all(&line).await.ok()?;
             s.flush().await.ok()?;
-            let reply = tokio::time::timeout(std::time::Duration::from_secs(1), read_line(&mut s, 4096))
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(1), read_final_line(&mut s, 4096))
                 .await
                 .ok()?
                 .ok()?;
@@ -1063,6 +1087,33 @@ mod stub {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A reply that is the last thing on the socket is read in a couple of
+    /// reads, not one read (one system call) per byte: `list-warm` answers
+    /// about 1.2 KB and was read 1200 times, twice per command.
+    #[tokio::test]
+    async fn a_final_reply_line_is_read_buffered_not_a_byte_at_a_time() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, ReadBuf};
+        struct Counting { data: std::io::Cursor<Vec<u8>>, reads: usize }
+        impl AsyncRead for Counting {
+            fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+                self.reads += 1;
+                let room = buf.remaining();
+                let mut tmp = vec![0u8; room];
+                let n = std::io::Read::read(&mut self.data, &mut tmp).unwrap();
+                buf.put_slice(&tmp[..n]);
+                Poll::Ready(Ok(()))
+            }
+        }
+        let body = format!("{{\"ok\":true,\"pad\":\"{}\"}}\n", "x".repeat(1200));
+        let mut r = Counting { data: std::io::Cursor::new(body.clone().into_bytes()), reads: 0 };
+        let line = imp::read_final_line(&mut r, 16384).await.unwrap();
+        assert_eq!(line, body.trim_end());
+        assert!(r.reads <= 3, "{} reads for one reply line", r.reads);
+    }
+
     use serde_json::{json, Value};
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixListener;

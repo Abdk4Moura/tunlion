@@ -261,7 +261,7 @@ impl RecvLoop<'_> {
         let Some(link) = self.conn.link(&pid) else {
             return;
         };
-        let Some(sender) = link.identity_device_pub.or_else(|| self.gossip_peer_key(&pid)) else {
+        let Some(sender) = self.gossip_peer_key(&pid) else {
             return;
         };
         // The fleet key the link proved the sender's certificate under; only
@@ -427,12 +427,7 @@ impl RecvLoop<'_> {
                         now,
                     );
                     let held = crate::access_store::held_hashes_from_store(ps.store());
-                    cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                        ps.store(),
-                        self_key.as_ref(),
-                        ps.local_state(),
-                        now,
-                    )));
+                    cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
                     cache.set_snapshots_for_rev(
                         crate::access_store::CutSnapshot::Active(
                             cuts.iter().copied().collect(),
@@ -614,12 +609,7 @@ impl RecvLoop<'_> {
                         cuts.iter().copied().collect(),
                     ));
                     // The member just admitted is vouched for at once.
-                    cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                        ps.store(),
-                        Some(&self_key),
-                        ps.local_state(),
-                        now,
-                    )));
+                    cache.publish_mesh(ps.store(), Some(&self_key), ps.local_state(), now);
                     newly_cut_devices = cuts;
                     let live: Vec<(String, [u8; 32])> = connected
                         .into_iter()
@@ -732,12 +722,7 @@ impl RecvLoop<'_> {
                     cuts.iter().copied().collect(),
                 ));
                 // The departed device is no longer vouched for.
-                cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                    ps.store(),
-                    Some(&self_key),
-                    ps.local_state(),
-                    now,
-                )));
+                cache.publish_mesh(ps.store(), Some(&self_key), ps.local_state(), now);
                 newly_cut_devices = cuts;
                 let live: Vec<(String, [u8; 32])> = connected
                     .into_iter()
@@ -1114,11 +1099,11 @@ mod tests {
     #[test]
     fn every_handler_cut_check_reads_the_wide_key_set() {
         let files = [
-            ("control.rs", include_str!("control.rs")),
-            ("channel_ready.rs", include_str!("channel_ready.rs")),
-            ("control_identity.rs", include_str!("control_identity.rs")),
-            ("control_shell.rs", include_str!("control_shell.rs")),
-            ("control_files.rs", include_str!("control_files.rs")),
+            ("control.rs", tunlion_source_scan::source!("control.rs")),
+            ("channel_ready.rs", tunlion_source_scan::source!("channel_ready.rs")),
+            ("control_identity.rs", tunlion_source_scan::source!("control_identity.rs")),
+            ("control_shell.rs", tunlion_source_scan::source!("control_shell.rs")),
+            ("control_files.rs", tunlion_source_scan::source!("control_files.rs")),
         ];
         let mut sites = 0;
         for (name, text) in files {

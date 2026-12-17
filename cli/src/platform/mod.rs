@@ -601,6 +601,21 @@ pub fn tighten_config_dir(dir: &Path) {
     }
 }
 
+/// The file's identity number (its inode), so a replaced file reads as another
+/// even when its size and time match. Windows has none readable from
+/// metadata: 0, and the size and time stamp decide.
+pub fn file_inode(m: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::MetadataExt::ino(m)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        0
+    }
+}
+
 /// Open an owner-only (0600 on unix) log-style file, creating it if needed,
 /// for appending, or truncating when `truncate`. An existing file with a
 /// looser mode is tightened through the handle. Used for diag.jsonl and the

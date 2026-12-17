@@ -46,7 +46,8 @@ impl RecvLoop<'_> {
             parked_opens.retain(|p| {
                 let live = conn
                     .link(&p.pid)
-                    .map(|l| (l.identity_binding, l.identity_device_pub, l.generation));
+                    // claimed_key: the sweep compares the held claim with the live one (IdentityChanged), proven or not.
+                    .map(|l| (l.is_proven(), l.claimed_key(), l.generation));
                 match sweep_arm(p.device_pub, p.generation, live, now, p.deadline) {
                     // The re-driven handler re-gathers everything fresh, so
                     // a revoke during the hold denies there.

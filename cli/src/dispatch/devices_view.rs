@@ -173,11 +173,11 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
         if !record_keys.contains(k) {
             continue;
         }
-        if let Some(g) = given.get(k) {
-            if row["name"].as_str() != Some(g.as_str()) {
-                row["recordName"] = row["name"].clone();
-                row["name"] = json!(g);
-            }
+        let record = row["name"].as_str().unwrap_or_default().to_string();
+        let shown = filament_peerloop::device_name::signed_over_record(&record, given.get(k).map(String::as_str)).to_string();
+        if shown != record {
+            row["recordName"] = row["name"].clone();
+            row["name"] = json!(shown);
         }
     }
     let known = crate::device_names::known_devices();
@@ -295,7 +295,12 @@ pub(crate) fn member_labels_here(warm: Option<&Value>) -> std::collections::Hash
         .filter(|d| !given.contains_key(*d) && !enrolled.contains(*d))
         .map(|d| (*d, name_by_link(warm, d)))
         .collect();
-    labels_for(&devices, &given, &by_link, &taken_names())
+    let removed: std::collections::HashSet<DeviceKey> = devices
+        .iter()
+        .filter(|d| crate::device_names::standing_here(d) == filament_peerloop::access_store::Standing::Removed)
+        .copied()
+        .collect();
+    labels_for(&devices, &given, &by_link, &removed, &taken_names())
 }
 
 /// The label of each member: the owner's signed name outright (it is not a
@@ -306,18 +311,21 @@ pub(crate) fn labels_for(
     devices: &[DeviceKey],
     given: &std::collections::HashMap<DeviceKey, String>,
     by_link: &std::collections::HashMap<DeviceKey, Option<String>>,
+    removed: &std::collections::HashSet<DeviceKey>,
     taken: &[String],
 ) -> std::collections::HashMap<DeviceKey, String> {
-    let mut out: std::collections::HashMap<DeviceKey, String> =
-        devices.iter().filter_map(|d| given.get(d).map(|n| (*d, n.clone()))).collect();
-    let said: Vec<(DeviceKey, Option<String>)> = devices
+    let facts: Vec<filament_peerloop::device_name::NameFacts> = devices
         .iter()
-        .filter(|d| !given.contains_key(*d))
-        .map(|d| (*d, by_link.get(d).cloned().flatten()))
+        .map(|d| filament_peerloop::device_name::NameFacts {
+            key: *d,
+            signed: given.get(d).cloned(),
+            record: None,
+            link_said: by_link.get(d).cloned().flatten(),
+            membership: filament_peerloop::device_name::Membership::KeyJoined,
+            removed: removed.contains(d),
+        })
         .collect();
-    let labels = key_member_labels(&said, taken);
-    out.extend(said.into_iter().map(|(d, _)| d).zip(labels));
-    out
+    filament_peerloop::device_name::display_names(&facts, taken)
 }
 
 /// The rows for devices that are members of this mesh through a join key and
@@ -359,15 +367,12 @@ type DeviceKey = [u8; 32];
 /// proved (its certificate's), else what the device's presence said of
 /// itself (`said` in `list-warm`). Never its key name. Pure.
 fn name_by_link(warm: Option<&Value>, device: &DeviceKey) -> Option<String> {
-    let hex = hex::encode(device);
-    let link = warm?
-        .get("links")?
-        .as_array()?
-        .iter()
-        .find(|l| l["key"].as_str() == Some(hex.as_str()))?;
-    match link["name"].as_str() {
-        Some(n) if !n.is_empty() && !DeviceRef::is_key_name(n) => Some(n.to_string()),
-        _ => link["said"].as_str().map(str::to_string),
+    let view = filament_peerloop::warm_view::WarmView::parse(warm?);
+    let (name, said) = view.names_of(device)?;
+    if !name.is_empty() && !DeviceRef::is_key_name(name) {
+        Some(name.to_string())
+    } else {
+        said.map(str::to_string)
     }
 }
 
@@ -375,42 +380,7 @@ pub(crate) use filament_peerloop::device_ref::{short_key, DeviceRef};
 
 /// One device as every surface names it, resolved through `DeviceRef`.
 
-/// The name a key member says it has, as it may be shown: the label rule
-/// for typed names (letters, digits and dashes), and never a run of 20 or
-/// more hex characters (which reads as a key). Pure.
-fn usable_said(said: &str) -> Option<String> {
-    let label = crate::device_names::user_label(said)?;
-    let mut run = 0usize;
-    for b in label.bytes() {
-        run = if b.is_ascii_hexdigit() { run + 1 } else { 0 };
-        if run >= filament_peerloop::petname::KEY_NAME_HEX {
-            return None;
-        }
-    }
-    Some(label)
-}
-
-/// The labels for key members, in order: the name each says it has (a
-/// claim about itself, display only), with its short key added where that
-/// name is one of `taken` (this owner's own device names) or another key
-/// member says the same name; "key 55f0 0019" when it says no usable name.
-/// Never a key name. Pure.
-pub(crate) fn key_member_labels(said: &[(DeviceKey, Option<String>)], taken: &[String]) -> Vec<String> {
-    use crate::device_names::match_key;
-    let names: Vec<Option<String>> = said.iter().map(|(_, s)| s.as_deref().and_then(usable_said)).collect();
-    said.iter()
-        .zip(&names)
-        .map(|((key, _), name)| match name {
-            None => short_key(key),
-            Some(n) => {
-                let mk = match_key(n);
-                let clash = taken.iter().any(|t| match_key(t) == mk)
-                    || names.iter().flatten().filter(|o| match_key(o) == mk).count() > 1;
-                if clash { format!("{n} ({})", short_key(key)) } else { n.clone() }
-            }
-        })
-        .collect()
-}
+pub(crate) use filament_peerloop::device_name::key_member_labels;
 
 /// The `--json` rows for members through a join key that have no record
 /// here, for the human `devices` block. Temporary ones are counted there,
@@ -613,16 +583,16 @@ mod split_by_ping_tests {
     /// `reach`'s reply, not the warm send's preflight.
     #[test]
     fn no_consumer_probes_a_peer_on_its_own() {
-        let strip = |s: &str| s.split_once("#[cfg(test)]").map_or(s.to_string(), |(h, _)| h.to_string());
-        let listing = strip(include_str!("devices_view.rs"));
+        let strip = |s: String| tunlion_source_scan::production(&s);
+        let listing = strip(tunlion_source_scan::source!("devices_view.rs"));
         assert!(!listing.contains(concat!("try_ping", "_verdict")), "the device listing probes a peer on its own");
-        let dispatch = strip(include_str!("../dispatch.rs"));
+        let dispatch = strip(tunlion_source_scan::source!("../dispatch.rs"));
         assert!(!dispatch.contains(concat!("answering", "_links")), "a listing still asks for the ping-split links");
-        let send = strip(include_str!("../../../crates/filament-peerloop/src/l2/warm_send.rs"));
+        let send = strip(tunlion_source_scan::source!("../../../crates/filament-peerloop/src/l2/warm_send.rs"));
         for needle in [concat!("link", "_answers"), concat!("liveness", "_ping(")] {
             assert!(!send.contains(needle), "the warm send probes the peer itself ({needle})");
         }
-        let ctl = strip(include_str!("../../../crates/filament-peerloop/src/daemon_ctl.rs"));
+        let ctl = strip(tunlion_source_scan::source!("../../../crates/filament-peerloop/src/daemon_ctl.rs"));
         let reply = &ctl[ctl.find("pub async fn handle_warm_ping").expect("the reach reply")..];
         let reply = &reply[..reply.find("\n}\n").expect("its end")];
         for needle in [concat!("probes", ".register"), concat!("liveness", "_ping(")] {
@@ -674,9 +644,24 @@ mod key_member_label_tests {
         let (b, c) = (key([0x21, 0x80, 0xc7, 0x22]), key([0x0c, 0x4f, 0x1a, 0x9e]));
         let given: std::collections::HashMap<DeviceKey, String> = [(b, "b".to_string())].into();
         let by_link: std::collections::HashMap<DeviceKey, Option<String>> = [(c, Some("b".to_string()))].into();
-        let got = labels_for(&[b, c], &given, &by_link, &["b".to_string()]);
+        let got = labels_for(&[b, c], &given, &by_link, &Default::default(), &["b".to_string()]);
         assert_eq!(got[&b], "b");
         assert_eq!(got[&c], "b (key 0c4f 1a9e)", "a claimed name that the owner's device holds is labelled");
+    }
+
+    /// The owner removed `b` and signed `c` the name "b": `c` is "b", and `b`
+    /// reads as a key, never under the live device's name.
+    #[test]
+    fn a_removed_key_is_never_labelled_with_a_live_devices_name() {
+        let (b, c) = (key([0x21, 0x80, 0xc7, 0x22]), key([0x0c, 0x4f, 0x1a, 0x9e]));
+        let given: std::collections::HashMap<DeviceKey, String> = [(b, "b".to_string()), (c, "b".to_string())].into();
+        let removed: std::collections::HashSet<DeviceKey> = [b].into();
+        let got = labels_for(&[b, c], &given, &Default::default(), &removed, &[]);
+        assert_eq!(got[&c], "b");
+        assert_ne!(got[&b], "b", "a removed key does not carry the name a live device does: {got:?}");
+        // Not removed, the two would both read "b".
+        let both = labels_for(&[b, c], &given, &Default::default(), &Default::default(), &[]);
+        assert_eq!(both[&b], "b");
     }
 
     /// A key member is shown by the name it says it has; where that name is

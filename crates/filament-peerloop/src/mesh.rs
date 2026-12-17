@@ -181,33 +181,6 @@ pub fn sanitize_host(name: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
-/// `Robin-MacBook.local` -> `robin-macbook`: the first DNS label, lowercased,
-/// with anything outside [a-z0-9-] turned into `-`, so the name works as a
-/// DNS label. Falls back to "device" when nothing usable is left.
-pub fn short_host_label(host: &str) -> String {
-    let first = host.trim().split('.').next().unwrap_or("");
-    let mut label = String::new();
-    for c in first.chars() {
-        let c = c.to_ascii_lowercase();
-        let c = if c.is_ascii_alphanumeric() || c == '-' {
-            c
-        } else {
-            '-'
-        };
-        if c == '-' && (label.is_empty() || label.ends_with('-')) {
-            continue;
-        }
-        label.push(c);
-    }
-    let label: String = label.trim_end_matches('-').chars().take(63).collect();
-    let label = label.trim_end_matches('-').to_string();
-    if label.is_empty() {
-        "device".to_string()
-    } else {
-        label
-    }
-}
-
 /// Which advertised prefixes may actually be installed from one peer.
 ///
 /// TWO GATES, both required, and they answer different questions:
@@ -315,6 +288,8 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn remove_by_pid(&self, pid: &str);
     /// Accept `seq` from `pubkey` if it is strictly fresh.
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool;
+    /// Whether `seq` from `pubkey` would be accepted, without recording it.
+    async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool;
     /// Attach a verified peer to the overlay.
     async fn add_peer(
         &self,
@@ -353,6 +328,10 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<Box<dyn MeshListener>, String>;
     /// Is `addr` a verified overlay peer?
     async fn is_verified_peer(&self, addr: IpAddr) -> bool;
+    /// Every link's registry verdict now, said by the receive loop every
+    /// pass: a verified peer is a route AND an Up link, and a route is kept
+    /// until its link is Down.
+    fn note_link_verdicts(&self, verdicts: Vec<(String, filament_proto::link_liveness::Liveness)>);
 }
 
 #[cfg(test)]
@@ -372,11 +351,12 @@ mod dial_name_tests {
         // The handlers go through these: no record write or rename keyed by
         // the displayed (possibly claimed) name.
         for (file, src) in [
-            ("channel_ready.rs", include_str!("recv/dispatch/handlers/channel_ready.rs")),
-            ("control_fleet.rs", include_str!("recv/dispatch/handlers/control_fleet.rs")),
-            ("upkeep.rs", include_str!("recv/dispatch/phases/upkeep.rs")),
+            ("channel_ready.rs", tunlion_source_scan::source!("recv/dispatch/handlers/channel_ready.rs")),
+            ("control_fleet.rs", tunlion_source_scan::source!("recv/dispatch/handlers/control_fleet.rs")),
+            ("upkeep.rs", tunlion_source_scan::source!("recv/dispatch/phases/upkeep.rs")),
         ] {
-            let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+            let code = tunlion_source_scan::production(&src);
+            let code = code.as_str();
             for bad in [
                 concat!("devices_touch(&", "who"),
                 concat!("rename_peer(&pid, &sanitize_host(&", "shown"),

@@ -317,9 +317,9 @@ pub struct NetstackTun {
 }
 
 impl NetstackTun {
-    /// Is the poll task that owns the stack still running? A finished task means
+    /// Is the poll task that owns the stack still running (a task, not a link: no verdict reads this)? A finished task means
     /// the endpoint is gone, and a published `ready` must be downgraded.
-    pub fn is_alive(&self) -> bool {
+    pub fn poll_task_running(&self) -> bool {
         !self._poll.is_finished()
     }
 

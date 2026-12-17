@@ -85,7 +85,7 @@ use crate::identity::resolve_peer_identity;
 use crate::limits::{MAX_ATTEMPTS, REJOIN_WINDOW};
 #[cfg(test)]
 use crate::limits::{FLEET_LINK_NAME, STALL_MAX_REPAIRS};
-use crate::link_manager::{LinkObs, Placement, Work, peer_present, place};
+use crate::link_manager::{LinkObs, Placement, Work, place};
 use crate::present::{NoScreen, Presentation};
 use crate::test_hooks;
 use filament_cap::capability::{BindingStrength, IdentityState, PrincipalKind};
@@ -517,6 +517,12 @@ pub struct Link {
     /// a pid is one signaling session, so one process.
     pub peer_daemon: bool,
     /// Identity cert device_pub (set when identity-expose is verified).
+    /// Only the identity machine (conn, identity, access_gate) reads this
+    /// field; everyone else asks [`crate::access_gate::peer_device_key`] (a
+    /// decision), [`crate::access_gate::link_named_keys`] (a teardown sweep) or
+    /// [`Link::claimed_key`] (the key the identity machine holds, proven or
+    /// not, for the caller that checks the binding itself). A guard test keeps
+    /// it so.
     pub identity_device_pub: Option<[u8; 32]>,
     /// The device key this link proved by a verified overlay announce: the
     /// announce is signed by the overlay key (which is the device key) over
@@ -558,6 +564,43 @@ pub struct Link {
 }
 
 impl Link {
+    /// The device key the identity machine holds for this link, whether or not
+    /// it is proven on this link. NOT an authenticated key: a decision asks
+    /// `access_gate::peer_device_key`, a teardown sweep `link_named_keys`. Use
+    /// this only where the caller checks the binding (`identity_binding`,
+    /// `gate_binding`) itself, and say so at the call.
+    pub fn claimed_key(&self) -> Option<[u8; 32]> {
+        self.identity_device_pub
+    }
+
+    /// The key this link names for a TEARDOWN SWEEP (a cut, a revocation, a
+    /// lapsed access, a superseded link): any claim, proven or not, because a
+    /// link that names a revoked key must close whatever its proof state. A
+    /// decision never reads this (`access_gate::peer_device_key`).
+    pub fn swept_key(&self) -> Option<[u8; 32]> {
+        self.identity_device_pub
+    }
+
+    /// The key of a link a verified fleet hello admitted (no possession proof
+    /// is recorded for it: the hello's certificate check is the proof).
+    pub fn fleet_admitted_key(&self) -> Option<[u8; 32]> {
+        self.fleet_admitted().then_some(self.identity_device_pub).flatten()
+    }
+
+    /// Was this link's identity proven by possession of the key on this link?
+    /// The one place that compares the binding.
+    pub fn is_proven(&self) -> bool {
+        self.identity_binding == BindingStrength::Proven
+    }
+
+    /// The device key this link PROVED by possession, or `None` while the
+    /// proof is absent, inferred, or lost. Not a decision about the device
+    /// (that is `access_gate::peer_device_key`): the key a challenge, a cert
+    /// renewal or a remember may be bound to.
+    pub fn proved_key(&self) -> Option<[u8; 32]> {
+        self.is_proven().then_some(self.identity_device_pub).flatten()
+    }
+
     /// The name to SHOW for this peer. A known device proves into its local
     /// petname (`verified_name`); show that, so one device reads consistently as
     /// (e.g.) `dvps` everywhere instead of flipping between the petname and the
@@ -640,6 +683,17 @@ impl Link {
         self.identity_state = IdentityState::Resolved;
         self.identity_cert_expires = Some(expires);
         self.principal_kind = PrincipalKind::FleetSibling;
+    }
+
+    /// A key the access store counts a member (not one of the owner's devices)
+    /// proved on this link by a hello: the link's identity is that key, found
+    /// by key like any other. No fleet standing, no owner, no end of its own:
+    /// the store ends a membership, and the cut closes the link.
+    pub fn bind_mesh_member_key(&mut self, device_pub: [u8; 32]) {
+        self.identity_device_pub = Some(device_pub);
+        self.identity_binding = BindingStrength::Proven;
+        self.identity_state = IdentityState::Resolved;
+        self.announced_device_pub = Some(device_pub);
     }
 
     /// Identity bound by a verified fleet-hello: Proven possession of a cert
@@ -1295,6 +1349,14 @@ impl Conn {
         Some((l.generation, l.transport_id))
     }
 
+    /// A key the access store counts a member proved on `pid` by a hello: the
+    /// link's identity is that key (`Link::bind_mesh_member_key`).
+    pub fn bind_mesh_member(&mut self, pid: &str, key: [u8; 32]) {
+        if let Some(l) = self.links.get_mut(pid) {
+            l.bind_mesh_member_key(key);
+        }
+    }
+
     /// A verified overlay announce on `pid` proved `key` (the overlay key is
     /// the device key). Recorded on the link so the access engine can decide
     /// on it and a warm request can be placed by it; a link that already
@@ -1302,6 +1364,17 @@ impl Conn {
     pub fn note_announced_key(&mut self, pid: &str, key: [u8; 32]) {
         if let Some(l) = self.links.get_mut(pid) {
             l.announced_device_pub = Some(key);
+        }
+    }
+
+    /// A verified `l3-announce` proves possession of its key on this link's
+    /// channel: when the link has proved no key yet, that is its key. A key the
+    /// link already proved is never replaced.
+    pub fn prove_key_from_announce(&mut self, pid: &str, key: [u8; 32]) {
+        if let Some(l) = self.links.get_mut(pid) {
+            if l.identity_device_pub.is_none() {
+                l.bind_mesh_member_key(key);
+            }
         }
     }
 
@@ -1676,35 +1749,27 @@ impl Conn {
     ///
     /// Two constraints keep the old behaviour where it was earning its keep:
     ///
-    /// * A dead, absent or half-closed transport is never kept. `peer_present`
-    ///   additionally rejects a relay link that stopped hearing the peer: relay
-    ///   has no QUIC keepalive, only the 5 s application keepalive, so 8 s of
-    ///   silence is a dead path (the relay stale window is owned by the link
-    ///   manager, not repeated here).
+    /// * Only a link at the registry's Up verdict is kept: a dead, closed,
+    ///   half-closed or silent transport is never Up, so none is kept.
     /// * A transfer that is IN FLIGHT is protected only while it is moving. If
     ///   it has gone quiet, the reconnect is the recovery path: that is the
     ///   frozen-receiver supersede gate 11 asserts. Without this clause an idle
     ///   shell and a SIGSTOPped receiver would look identical here.
     ///
-    /// The deferral is bounded by the transport, not by a timer we invent.
-    /// Direct QUIC closes a departed peer at its 21 s idle timeout (7 s
-    /// keepalive); a relay path stops passing `peer_present` after 8 s without
-    /// the peer's keepalive. The daemon's 8 s dead-link sweep then drops the
-    /// link and the next KnownPeer/warm-hold tick rebuilds it under the new sid.
-    /// A fixed grace shorter than the idle lifetime would recreate this bug; a
-    /// longer one would be an arbitrary number of minutes.
+    /// The deferral is bounded by the verdict: a peer that stops answering
+    /// heartbeats reads Suspect after 6 s and Down after 9 s, and the next
+    /// KnownPeer/warm-hold tick rebuilds the link under the new sid.
     fn old_link_survives_reconnect(&self, pid: &str) -> bool {
         let Some(l) = self.links.get(pid) else {
             return false;
         };
-        let Some(t) = l.transport.as_ref() else {
+        if l.transport.is_none() {
             return false;
-        };
-        // `is_alive` and `is_dead` answer different questions on a direct link:
-        // a primary whose peer ended its send half is still "alive" for writes
-        // but can never receive again, so it must not survive a reconnect.
-        let alive = t.is_alive() && !t.is_dead();
-        let usable = alive && peer_present(alive, l.direct, t.heard_ms(), t.idle_ms());
+        }
+        // The registry's verdict, and nothing read off the transport here: Up
+        // means the peer's daemon answered a heartbeat within the window, and
+        // a transport that is closed, dead or half-closed is never Up.
+        let usable = matches!(self.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. });
         if !usable {
             return false;
         }

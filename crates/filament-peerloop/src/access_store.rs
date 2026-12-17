@@ -89,6 +89,17 @@ pub const MAX_OUTSIDER_OBJECTS_PER_SIGNER: usize = 32;
 
 const ACCESS_DIR: &str = "access";
 const LOCK_FILE: &str = "access.lock";
+
+/// How many times this thread has opened (read and verified) an access
+/// store: what a guard counts to hold a command to one read.
+thread_local! {
+    static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The store opens the calling thread has made so far.
+pub fn opens_in_process() -> u64 {
+    OPENS.with(|n| n.get())
+}
 const OBJECTS_LOG: &str = "objects.log";
 const LOG_GEN_FILE: &str = "log.gen";
 const LOCAL_FILE: &str = "local.json";
@@ -1169,6 +1180,22 @@ pub fn given_names(
         }
     }
     out
+}
+
+/// The names a NEW name must not repeat: [`owner_given_names`] of the devices
+/// that are not Removed. A removed key keeps its name for display (a verb
+/// naming it says why it is out) but releases it: a new `Enrol` or `Rename` may
+/// take the name, so a re-joined device under its old name is not renamed
+/// `name-1bec`. A frozen device keeps its name taken. Pure over the store.
+pub fn owner_taken_names(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> BTreeMap<DeviceKey, String> {
+    let mut names = owner_given_names(store, local_device, local_state, clock_now);
+    names.retain(|d, _| !matches!(standing_of(store, local_device, local_state, d, clock_now), Standing::Removed));
+    names
 }
 
 /// The name to put in `device`'s `Enrol` or `Rename`: `want`, unless another
@@ -3523,6 +3550,10 @@ pub struct SharedAccessStore {
     /// members a certificate-free hello may be admitted as one of the owner's
     /// own. Published and cleared together with `mesh_members`.
     owner_devices: Arc<RwLock<Option<BTreeSet<DeviceKey>>>>,
+    /// This device is itself one of the owner's (not only key-joined):
+    /// published with `owner_devices`. A key-joined device holds no overlay
+    /// routes whoever it is linked to.
+    self_owner: Arc<std::sync::atomic::AtomicBool>,
     /// The latest decision snapshot, published under the store lock after
     /// a reload or write changed the revision. Readers take this briefly
     /// and never touch disk or lock files.
@@ -3549,8 +3580,10 @@ impl SharedAccessStore {
                 .is_some_and(|m| m.contains(peer))
     }
 
-    /// Publish [`mesh_members`]; computed where the cut snapshot is.
-    pub fn set_mesh_members(&self, members: Option<BTreeSet<DeviceKey>>) {
+    /// Publish [`mesh_members`] alone. Private: the members and the owner's
+    /// devices are published together by [`Self::publish_mesh`], never one
+    /// without the other.
+    fn set_mesh_members(&self, members: Option<BTreeSet<DeviceKey>>) {
         *self.mesh_members.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = members;
     }
 
@@ -3560,6 +3593,8 @@ impl SharedAccessStore {
         self.set_mesh_members(Some(mesh_members(store, me, local, now)));
         let owners: BTreeSet<DeviceKey> =
             owner_enrolled_devices(store, me, local, now).into_iter().collect();
+        self.self_owner
+            .store(me.is_some_and(|m| owners.contains(m)), std::sync::atomic::Ordering::Release);
         *self.owner_devices.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(owners);
     }
 
@@ -3574,6 +3609,21 @@ impl SharedAccessStore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .as_ref()
                 .is_some_and(|m| m.contains(peer))
+    }
+
+    /// Lock-free [`crate::access_gate::OverlayAdmission`] of `peer` from the
+    /// published snapshot: the same kinds the store answer gives
+    /// (`peer_overlay_in`), for the places that must not wait on the store.
+    /// Unknown is no.
+    pub fn overlay_admission_now(&self, peer: &DeviceKey) -> crate::access_gate::OverlayAdmission {
+        use crate::access_gate::OverlayAdmission::{MemberNoRoute, NotMember, Route};
+        if !self.mesh_vouches_now(peer) {
+            NotMember
+        } else if self.owner_device_now(peer) && self.self_owner.load(std::sync::atomic::Ordering::Acquire) {
+            Route
+        } else {
+            MemberNoRoute
+        }
     }
 
     /// Lock-free read of the latest published cut set (never hits disk or waits on store locks).
@@ -3984,6 +4034,7 @@ impl PersistentAccessStore {
         config_dir: &Path,
         verifier: Arc<dyn Verifier + Send + Sync>,
     ) -> Result<Self> {
+        OPENS.with(|n| n.set(n.get() + 1));
         let dir = config_dir.join(ACCESS_DIR);
         let lock_path = dir.join(LOCK_FILE);
         let objects_path = dir.join(OBJECTS_LOG);
@@ -7726,9 +7777,9 @@ mod tests {
         let cert = serde_json::json!({ "cert": { "devicePub": hex::encode(me), "userPub": hex::encode([7u8; 32]), "expires": u64::MAX, "issued": 1, "sig": hex::encode([0u8; 64]) } });
         let store = crate::recv::store::DeviceStore::open(&dir.0);
         store.write_local_device_cert_record(&cert).unwrap();
-        assert!(store.sibling_admissible(&a), "an enrolled device is admitted by the store");
-        assert!(!store.sibling_admissible(&b), "a removed device is refused though the roster lists it");
-        assert!(!store.sibling_admissible(&stranger), "a roster listing admits nobody");
+        assert!(store.sibling_admissible(&a, crate::access_store::now_utc_secs()), "an enrolled device is admitted by the store");
+        assert!(!store.sibling_admissible(&b, crate::access_store::now_utc_secs()), "a removed device is refused though the roster lists it");
+        assert!(!store.sibling_admissible(&stranger, crate::access_store::now_utc_secs()), "a roster listing admits nobody");
     }
 
     /// ONE answer to "is this key one of the owner's devices": the published
@@ -7881,6 +7932,42 @@ mod tests {
         assert_eq!(names.get(&b).map(String::as_str), Some("b"), "removed keeps its name");
     }
 
+    /// A removed key releases its name for a NEW name (it keeps it for display
+    /// and for a verb that says why it is out); a frozen one keeps it taken.
+    #[test]
+    fn a_removed_device_releases_its_name_for_a_new_one() {
+        let dir = TempDir::new("released-names");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let (_, fresh) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: Some("pixel".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: b, until: None, name: Some("laptop".into()) }),
+            sign_phrase(&phrase, Object::Freeze { device: a }),
+            sign_phrase(&phrase, Object::Remove { device: b }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let taken = owner_taken_names(ps.store(), Some(&me), ps.local_state(), 100);
+        assert_eq!(taken.get(&a).map(String::as_str), Some("pixel"), "a frozen device keeps its name taken");
+        assert!(!taken.contains_key(&b), "a removed one releases it");
+        assert_eq!(unique_device_name(&taken, &fresh, "laptop"), "laptop", "a new device may take it, unsuffixed");
+        assert_ne!(unique_device_name(&taken, &fresh, "pixel"), "pixel", "a frozen device's name is still taken");
+        // Display still knows it.
+        let all = owner_given_names(ps.store(), Some(&me), ps.local_state(), 100);
+        assert_eq!(all.get(&b).map(String::as_str), Some("laptop"));
+    }
+
     /// ONE notion of "one of ours": a device the engine counts (an owner's
     /// device or a key member) is a member for the overlay as for a shell,
     /// whatever its fleet certificate did; a stranger is not. The device here
@@ -7907,15 +7994,46 @@ mod tests {
         ] {
             ps.insert_signed(&o).unwrap();
         }
-        let member = |p: &DeviceKey| crate::access_gate::peer_is_member_in(ps.store(), ps.local_state(), &me, p, 100);
-        assert!(member(&enrolled), "an enrolled device is a member");
-        assert!(!member(&stranger), "a device the registry does not hold is not");
-        let _ = member;
+        use crate::access_gate::OverlayAdmission::{NotMember, Route};
+        let member = |p: &DeviceKey| crate::access_gate::peer_overlay_in(ps.store(), ps.local_state(), &me, p, 100);
+        assert_eq!(member(&enrolled), Route, "an enrolled device is a member with a route");
+        assert_eq!(member(&stranger), NotMember, "a device the registry does not hold is not");
         // The owner removes THIS device: it has no members to route to, though
         // it still holds links to devices that remain enrolled.
         ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: me })).unwrap();
-        let member = |p: &DeviceKey| crate::access_gate::peer_is_member_in(ps.store(), ps.local_state(), &me, p, 100);
-        assert!(!member(&enrolled), "a removed device counts no one a member, so it holds no overlay routes");
+        let member = |p: &DeviceKey| crate::access_gate::peer_overlay_in(ps.store(), ps.local_state(), &me, p, 100);
+        assert_eq!(member(&enrolled), NotMember, "a removed device counts no one a member, so it holds no overlay routes");
+    }
+
+    /// A route is for an owner's device on BOTH ends: a member that joined with
+    /// a group key has none, and a device that is itself only key-joined holds
+    /// none (the rule book's group_join journey, in the sim and the real mesh).
+    #[test]
+    fn a_group_key_member_is_a_member_without_an_overlay_route_either_way() {
+        use crate::access_gate::{peer_overlay_in, OverlayAdmission::{MemberNoRoute, Route}};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, runner_dev) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let key_id: KeyId = [0x11; 8];
+        let mut st = Store::new(owner_fingerprint(&phrase_pk));
+        for raw in [
+            sign_phrase(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None } }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }),
+            sign_phrase(&phrase, Object::AuthKey { key_id, public: ak_pub, uses: Some(5), expires: 10_000, ephemeral: true, groups: Vec::new() }),
+        ] {
+            st.insert(&raw.encode(), &OwnerVerifier::tunlion()).unwrap();
+        }
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &runner_dev, 1, 50)).as_ref().try_into().unwrap();
+        st.insert(&sign_ed(&a_kp, Object::Redeem { key_id, device: runner_dev, nonce: 1, at: 50, proof }).encode(), &OwnerVerifier::tunlion()).unwrap();
+        let local = LocalState::default();
+        assert_eq!(peer_overlay_in(&st, &local, &a_dev, &runner_dev, 100), MemberNoRoute, "the owner's device gives a group-key member no route");
+        assert_eq!(peer_overlay_in(&st, &local, &runner_dev, &a_dev, 100), MemberNoRoute, "a group-key member holds no route to the owner's device");
+        let (_, b_dev) = gen_ed25519();
+        st.insert(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None }).encode(), &OwnerVerifier::tunlion()).unwrap();
+        assert_eq!(peer_overlay_in(&st, &local, &a_dev, &b_dev, 100), Route, "two owner devices route");
     }
 
     /// The overlay route is decided by that one notion: the announce handler
@@ -7924,7 +8042,7 @@ mod tests {
     /// with no route and no reader for any peer's datagrams.
     #[test]
     fn an_announce_is_not_gated_on_a_second_notion_of_verified() {
-        let src = include_str!("recv/dispatch/handlers/control_fleet.rs");
+        let src = tunlion_source_scan::source!("recv/dispatch/handlers/control_fleet.rs");
         let start = src.find("pub(in crate::recv::dispatch) async fn on_l3_announce").unwrap();
         let end = src[start..].find("/// `Some(\"depart\")`").unwrap();
         let handler = &src[start..start + end];

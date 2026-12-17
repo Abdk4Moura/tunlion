@@ -1,21 +1,10 @@
 //! Which owner actions apply to a device, and how an owner object is signed,
 //! each have one owner. An allow-list per fact: a file not listed may not name
 //! the needle; a listed file says why it may. Test modules are excluded.
-use std::path::{Path, PathBuf};
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
 fn production_text(text: &str) -> String {
     let mut out = String::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim() == "#[cfg(test)]" && lines.peek().is_some_and(|n| n.trim_start().starts_with("mod ")) {
-            break;
-        }
-        let t = line.trim_start();
-        if t.starts_with("//") {
+    for line in tunlion_source_scan::production(text).lines() {
+        if line.trim_start().starts_with("//") {
             continue;
         }
         out.push_str(line);
@@ -26,21 +15,13 @@ fn production_text(text: &str) -> String {
 
 fn sources() -> Vec<(String, String)> {
     let mut found = Vec::new();
-    let mut stack = vec![root().join("cli/src"), root().join("crates")];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = p.file_name().unwrap().to_string_lossy().to_string();
-            if p.is_dir() {
-                if name != "tests" && name != "target" && name != "bin" {
-                    stack.push(p);
-                }
-            } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") && name != "tests.rs" {
-                let rel = p.strip_prefix(root()).unwrap().to_string_lossy().replace("../", "");
-                found.push((rel, production_text(&std::fs::read_to_string(&p).unwrap())));
-            }
+    for (rel, path) in tunlion_source_scan::workspace_files(&["cli/src", "crates"]) {
+        let parts: Vec<&str> = rel.split('/').collect();
+        let name = parts[parts.len() - 1];
+        if parts[..parts.len() - 1].iter().any(|d| *d == "tests" || *d == "bin") || name.ends_with("_tests.rs") || name == "tests.rs" {
+            continue;
         }
+        found.push((rel, production_text(&tunlion_source_scan::read(path))));
     }
     found
 }

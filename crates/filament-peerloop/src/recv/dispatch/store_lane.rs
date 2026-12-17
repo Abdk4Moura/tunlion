@@ -184,6 +184,9 @@ pub(super) enum L3AnnounceOutcome {
     /// The access engine does not count the announcing device a member, and
     /// the link has no pair secret of its own: presence buys no route.
     RefuseNotMember { message: String },
+    /// A member that joined with a group key: its announce is no refusal and
+    /// it gets no overlay route.
+    MemberNoRoute { message: String },
 }
 
 /// One checked announce, carried from the handler to its completion.

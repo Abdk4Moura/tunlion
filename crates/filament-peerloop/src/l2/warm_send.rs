@@ -444,7 +444,7 @@ mod imp {
                                 continue;
                             }
                             if t.send_control(&v).await.is_err() {
-                                return "the warm link died";
+                                return crate::link_end::WARM_LINK_DIED;
                             }
                         }
                         (WS_DATA, payload) => {
@@ -460,7 +460,7 @@ mod imp {
                             let mut at = off;
                             for chunk in bytes.chunks(piece) {
                                 if t.send_frame(sid, at, chunk).await.is_err() {
-                                    return "the warm link died";
+                                    return crate::link_end::WARM_LINK_DIED;
                                 }
                                 at += chunk.len() as u64;
                             }
@@ -473,7 +473,7 @@ mod imp {
                                 return "the client closed";
                             }
                             if !ok {
-                                return "the warm link died";
+                                return crate::link_end::WARM_LINK_DIED;
                             }
                         }
                         _ => {}
@@ -508,7 +508,7 @@ mod imp {
                         let _ = out_tx.send(Out::Frame(WS_HEALTH, h.to_string().into_bytes())).await;
                         if dead {
                             pump.abort();
-                            break "the warm link died".to_string();
+                            break crate::link_end::WARM_LINK_DIED.to_string();
                         }
                     }
                 }

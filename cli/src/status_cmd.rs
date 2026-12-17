@@ -112,6 +112,11 @@ pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> 
             // device belongs to a mesh, not to an owner fingerprint it holds.
             None => match membership {
                 Some((SelfMembership::Key(_), _)) => (Value::Null, json!("key-joined")),
+                // Enrolled by the owner: it names its owner, and is a member.
+                Some((SelfMembership::Owner { .. }, _)) => match crate::auth_keys::store_owner_key() {
+                    Some(owner) => (json!(owner_fingerprint(&owner)), json!("member")),
+                    None => (Value::Null, Value::Null),
+                },
                 _ => (Value::Null, Value::Null),
             },
         },
@@ -156,12 +161,22 @@ pub(crate) fn membership_json(m: Option<&(SelfMembership, String)>) -> Value {
 }
 
 /// What `id` says on a device that holds no owner key and no certificate but
-/// joined its mesh with a join key: what it is, instead of "no identity yet".
-/// `None` for anything else, which keeps the no-identity answer. The text
-/// names no key, device or mesh ID; `--json` carries the same `membership`
-/// object as `status --json`. Pure.
-pub(crate) fn id_key_member_view(m: Option<&(SelfMembership, String)>, name: &str, json: bool) -> Option<String> {
-    let (SelfMembership::Key(k), _) = m? else { return None };
+/// is a mesh member: through a join key, or enrolled by the owner (`owner`
+/// is the mesh's owner key, `device` this device's key). It says what it is,
+/// instead of "no identity yet". `None` for no membership, which keeps the
+/// no-identity answer. The key-joined text names no key, device or mesh ID;
+/// `--json` carries the same `membership` object as `status --json`. Pure.
+pub(crate) fn id_key_member_view(
+    m: Option<&(SelfMembership, String)>,
+    owner: Option<&[u8; 32]>,
+    device: Option<&[u8; 32]>,
+    name: &str,
+    json: bool,
+) -> Option<String> {
+    let k = match m? {
+        (SelfMembership::Key(k), _) => k,
+        (SelfMembership::Owner { .. }, _) => return Some(id_enrolled_view(m, owner?, device, name, json)),
+    };
     if json {
         let v = json!({
             "ok": true,
@@ -185,6 +200,40 @@ pub(crate) fn id_key_member_view(m: Option<&(SelfMembership, String)>, name: &st
     Some(format!(
         "  role:              mesh member by join key (no owner signing key)\n  groups:            {groups}\n  membership:        {ends}"
     ))
+}
+
+/// `id` on a device the owner enrolled in the mesh (a store member): its
+/// owner, its own key, and that it holds no signing key. Pure.
+fn id_enrolled_view(
+    m: Option<&(SelfMembership, String)>,
+    owner: &[u8; 32],
+    device: Option<&[u8; 32]>,
+    name: &str,
+    json: bool,
+) -> String {
+    let fp = owner_fingerprint(owner);
+    if json {
+        let v = json!({
+            "ok": true,
+            "verb": "id",
+            "name": name,
+            "configured": true,
+            "identity": fp,
+            "fingerprint": fp,
+            "role": "member",
+            "holdsOwnerSigningKey": false,
+            "device": device_json(device),
+            "membership": membership_json(m),
+        });
+        return serde_json::to_string_pretty(&v).unwrap_or_default();
+    }
+    let mut out = format!(
+        "  identity:          {fp}\n  role:              mesh member, enrolled by the owner (no owner signing key)"
+    );
+    if let Some(d) = device {
+        out.push_str(&format!("\n  device key:        {}", hex::encode(d)));
+    }
+    out
 }
 
 /// The fingerprint of an owner public key, as `owner_fingerprint` renders
@@ -792,7 +841,7 @@ mod status_exit_tests {
         };
         let mesh = "ed746647ec436dda".to_string();
         let m = (SelfMembership::Key(k(tunlion_access::FOREVER, true)), mesh.clone());
-        let text = super::id_key_member_view(Some(&m), "box", false).expect("a key member is described");
+        let text = super::id_key_member_view(Some(&m), None, None, "box", false).expect("a key member is described");
         assert!(text.contains("mesh member by join key"), "{text}");
         assert!(text.contains("groups:            ci"), "{text}");
         assert!(text.contains("ephemeral: ends on `tunlion down`"), "{text}");
@@ -800,20 +849,35 @@ mod status_exit_tests {
             assert!(!text.contains(id), "{id} in {text}");
         }
         let timed = (SelfMembership::Key(k(1_800_000_000, false)), mesh.clone());
-        let text = super::id_key_member_view(Some(&timed), "box", false).unwrap();
+        let text = super::id_key_member_view(Some(&timed), None, None, "box", false).unwrap();
         assert!(text.contains("ends at 2027-01-15 08:00 UTC"), "{text}");
         let v: serde_json::Value =
-            serde_json::from_str(&super::id_key_member_view(Some(&m), "box", true).unwrap()).unwrap();
+            serde_json::from_str(&super::id_key_member_view(Some(&m), None, None, "box", true).unwrap()).unwrap();
         assert_eq!(v["ok"], serde_json::json!(true));
         assert_eq!(v["role"], serde_json::json!("key-joined"));
         assert_eq!(v["identity"], serde_json::Value::Null);
         assert_eq!(v["membership"]["groups"], serde_json::json!(["ci"]));
         assert_eq!(v["membership"]["ephemeral"], serde_json::json!(true));
-        // No membership, or an owner-enrolled one: not this answer.
-        assert_eq!(super::id_key_member_view(None, "box", false), None);
-        assert_eq!(super::id_key_member_view(None, "box", true), None);
+        // No membership: not this answer.
+        assert_eq!(super::id_key_member_view(None, None, None, "box", false), None);
+        assert_eq!(super::id_key_member_view(None, None, None, "box", true), None);
+        // Enrolled by the owner (no certificate, no owner key here): a member
+        // that says who its owner is and which key it is, never "no identity".
         let owner = (SelfMembership::Owner { until: 5 }, mesh);
-        assert_eq!(super::id_key_member_view(Some(&owner), "box", false), None);
+        let (okey, dkey) = ([0xab; 32], [0xcd; 32]);
+        let text = super::id_key_member_view(Some(&owner), Some(&okey), Some(&dkey), "box", false)
+            .expect("an enrolled member is described");
+        assert!(text.contains("abababab"), "the owner: {text}");
+        assert!(text.contains(&hex::encode(dkey)), "this device's key: {text}");
+        assert!(text.contains("enrolled by the owner"), "{text}");
+        let v: serde_json::Value = serde_json::from_str(
+            &super::id_key_member_view(Some(&owner), Some(&okey), Some(&dkey), "box", true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["role"], serde_json::json!("member"));
+        assert_eq!(v["identity"], serde_json::json!("abababab"));
+        assert_eq!(v["device"]["key"], serde_json::json!(hex::encode(dkey)));
+        assert_eq!(v["membership"]["by"], serde_json::json!("owner"));
     }
 
     #[test]

@@ -298,7 +298,7 @@ impl HostServices for CoreHost {
     }
 
     fn device_record_revoked(&self, name: &str) -> bool {
-        self.store.device_record_revoked(name)
+        self.store.device_record_revoked(name, filament_peerloop::access_store::now_utc_secs())
     }
 
     fn revoked_record_names(&self, _devices: &[(String, String)]) -> std::collections::HashSet<String> {
@@ -353,7 +353,7 @@ impl HostServices for CoreHost {
 
     fn cert_revoked_for(&self, device_pub: Option<&[u8; 32]>) -> bool {
         device_pub
-            .map(|p| self.store.device_cert_revoked(p))
+            .map(|p| self.store.device_cert_revoked(p, filament_peerloop::access_store::now_utc_secs()))
             .unwrap_or(false)
     }
 
@@ -421,7 +421,7 @@ impl HostServices for CoreHost {
                 reason: filament_peerloop::refusal::UNRECOGNIZED_REASON.to_string(),
             });
         }
-        if self.store.device_cert_revoked(idev) {
+        if self.store.device_cert_revoked(idev, filament_peerloop::access_store::now_utc_secs()) {
             return Some(LiveCut {
                 cause: LiveCutCause::Revoked,
                 expires_at: None,
@@ -609,8 +609,8 @@ impl RecvIdentity for CoreIdentity {
     fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
         self.identity.device_cert_revoked(device_pub)
     }
-    fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
-        self.identity.store().sibling_admissible(device_pub)
+    fn sibling_admissible(&self, device_pub: &[u8; 32], now: u64) -> bool {
+        self.identity.store().sibling_admissible(device_pub, now)
     }
     fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {
         self.identity.owner_pub_for_resources()
@@ -886,15 +886,6 @@ impl RecvDaemon for CoreDaemon {
         req: filament_peerloop::control::Req,
     ) {
         Self::reject(req, "warm bootstrap");
-    }
-    fn peer_present(
-        &self,
-        _alive: bool,
-        _direct: bool,
-        _heard_ms: Option<u64>,
-        _idle_ms: u64,
-    ) -> bool {
-        false
     }
     async fn complete_warm_bootstrap(&mut self, _conn: &Conn, _pid: &str, _reply: &Value) {}
     fn reap_warm_bootstraps(&mut self) {}
