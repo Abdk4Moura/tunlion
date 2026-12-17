@@ -72,7 +72,7 @@ pub fn warm_reach(v: &Value) -> WarmReach {
     let route = v["route"].as_str().unwrap_or("?").to_string();
     let path = &v["path"];
     WarmReach {
-        relayed: is_relay_route(&route) || path["relay"].as_bool().unwrap_or(false),
+        relayed: crate::route_kind::RouteKind::is_relay(&route) || path["relay"].as_bool().unwrap_or(false),
         route,
         addr: path["remote"]
             .as_str()
@@ -80,11 +80,6 @@ pub fn warm_reach(v: &Value) -> WarmReach {
             .map(str::to_string),
         rtt_ms: v["rtt_ms"].as_u64(),
     }
-}
-
-/// Is `route` the label of a relayed path? Pure.
-pub fn is_relay_route(route: &str) -> bool {
-    matches!(route, "relay" | "relayed")
 }
 
 /// Answer a `tunlion reach`: report the daemon's warm link to `peer` (route,

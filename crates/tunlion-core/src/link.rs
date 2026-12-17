@@ -231,7 +231,9 @@ fn link_probe_from_reply(line: &str) -> LinkProbe {
     let r = filament_peerloop::daemon_ctl::warm_reach(&v);
     LinkProbe::Link {
         relayed: r.relayed,
-        route: r.route,
+        // The kind (`lan`, `direct`, `relay`), read once by the daemon's rule;
+        // a label it does not know is `unknown`, never a guess.
+        route: filament_peerloop::route_kind::RouteKind::parse(&r.route).map_or("unknown", |k| k.word()).to_string(),
         rtt_ms: r.rtt_ms,
     }
 }

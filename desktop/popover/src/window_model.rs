@@ -185,14 +185,10 @@ pub fn span_words(secs: u64) -> String {
     }
 }
 
-/// The route as people read it: "local network", "direct", "relayed"
-/// (the devices view's words). "LAN" means nothing to a guest.
+/// The route as people read it ("local network", "direct", "relayed"): the
+/// one words, `api_types::route_shown`; a word it does not know is shown as is.
 pub fn route_word(r: &str) -> &str {
-    match r {
-        "lan" => "local network",
-        "relay" => "relayed",
-        other => other,
-    }
+    tunlion_desktop_common::api_types::route_shown(r).unwrap_or(r)
 }
 
 /// The status in words, always beside the dot: "online · direct", "online
