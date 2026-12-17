@@ -87,6 +87,13 @@ impl ControlStream {
         imp::hangup_probe(&self.inner).map(HangupProbe)
     }
 
+    /// Resolves once the far end's handle is closed, as the kernel sees it:
+    /// the event a hangup probe answers to. Test support only.
+    #[cfg(test)]
+    pub(crate) async fn far_end_closed(&mut self) {
+        imp::far_end_closed(&mut self.inner).await
+    }
+
     /// The two halves, each usable from its own task.
     pub fn into_split(self) -> (tokio::io::ReadHalf<ControlStream>, tokio::io::WriteHalf<ControlStream>) {
         tokio::io::split(self)
@@ -183,6 +190,10 @@ mod framed {
         }
         pub fn get_ref(&self) -> &P {
             &self.io
+        }
+        #[cfg(test)]
+        pub fn get_mut(&mut self) -> &mut P {
+            &mut self.io
         }
     }
 
@@ -413,6 +424,11 @@ mod imp {
     pub fn hangup_probe(s: &Stream) -> Option<Probe> {
         s.as_fd().try_clone_to_owned().ok()
     }
+
+    /// Dropping a unix socket closes its descriptor in the drop itself, so the
+    /// far end is already closed when this is reached: no event to wait for.
+    #[cfg(test)]
+    pub async fn far_end_closed(_s: &mut Stream) {}
 
     /// A full close (the process exited or was killed, so the kernel closed
     /// its descriptor) shuts BOTH directions, which `poll` reports as
@@ -720,6 +736,24 @@ mod imp {
         s.get_ref().handle().try_clone_to_owned().ok()
     }
 
+    /// Dropping a tokio pipe end does not close its handle in the drop: mio
+    /// cancels the end's pending overlapped read, and the handle is closed
+    /// when that cancellation completes on the reactor. The kernel then fails
+    /// THIS end's own pending read with ERROR_BROKEN_PIPE, so reading the raw
+    /// pipe (under the framing, which stops at the EOF chunk) to its end is
+    /// the event: it resolves exactly when the far handle is closed, and it
+    /// drains whatever was still in transit.
+    #[cfg(test)]
+    pub async fn far_end_closed(s: &mut Stream) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = s.get_mut().read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
     /// Peeking a pipe whose far end closed its handle fails with
     /// ERROR_BROKEN_PIPE (or not-connected / being-closed). A half-close is a
     /// zero-length chunk, which leaves the pipe open, so it is not a hangup.
@@ -869,20 +903,15 @@ mod tests {
     /// A closed client is a hangup; a half-close (stdin EOF) is not.
     #[tokio::test]
     async fn a_closed_peer_is_a_hangup_and_a_half_close_is_not() {
-        let (ours, mut theirs) = ControlStream::pair().await.unwrap();
+        let (mut ours, mut theirs) = ControlStream::pair().await.unwrap();
         let probe = ours.hangup_probe().expect("probe");
         assert!(!probe.peer_hung_up(), "a live peer is not a hangup");
         theirs.shutdown().await.unwrap();
         assert!(!probe.peer_hung_up(), "a half-close is stdin EOF, not a hangup");
         drop(theirs);
-        // The probe is a poll (the daemon asks every 500 ms). On Windows the
-        // far end's handle closes when its cancelled overlapped read completes
-        // on the reactor, a moment after the drop, so the closed peer shows by
-        // a later poll; on unix it shows at once.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !probe.peer_hung_up() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        // Asked once, after the far end's close has completed (see
+        // `far_end_closed`: at once on unix, on the reactor on Windows).
+        ours.far_end_closed().await;
         assert!(probe.peer_hung_up(), "a closed peer is a hangup");
         drop(ours);
     }
