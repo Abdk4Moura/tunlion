@@ -2818,7 +2818,7 @@ pub fn mesh_names_in(config_dir: &Path, now: u64) -> Vec<String> {
     if !PersistentAccessStore::exists(config_dir) {
         return Vec::new();
     }
-    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return Vec::new() };
+    let Ok(ps) = PersistentAccessStore::open_shared(config_dir) else { return Vec::new() };
     let label = mesh_label_of(ps.store());
     let alias = current_mesh_name(ps.store(), now).filter(|a| Some(a) != label.as_ref());
     label.into_iter().chain(alias).collect()

@@ -401,7 +401,7 @@ pub(crate) fn answer(
 /// Whether `asker` still asks and this phone still receives, in this phone's
 /// own view now.
 fn still_routed(dir: &Path, me: &DeviceKey, asker: &DeviceKey) -> bool {
-    let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open(dir) else { return false };
+    let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open_shared(dir) else { return false };
     let (b, now) = oa::bridged(ps.store(), Some(me), ps.local_state(), filament_peerloop::access_store::now_utc_secs());
     let engine = oa::engine_of(&b, now);
     oa::receivers_in(ps.store(), &engine, asker).iter().any(|(d, _)| d == me)

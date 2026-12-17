@@ -386,7 +386,7 @@ pub(crate) fn owner_enrol_end_here(peer: &[u8; 32]) -> Option<u64> {
     if !PersistentAccessStore::exists(&dir) {
         return None;
     }
-    PersistentAccessStore::open(&dir).ok().and_then(|ps| read(&ps))
+    PersistentAccessStore::open_shared(&dir).ok().and_then(|ps| read(&ps))
 }
 
 /// Every device this machine knows: each stored record (with or without a
