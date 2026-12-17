@@ -1109,16 +1109,30 @@ impl RecvLoop<'_> {
                             // pair link is left alone: the fleet
                             // relationship must not replace it.
                             let now = Instant::now();
+                            // An upgrade probe's offers (`probe: true`) are
+                            // answered on a clock of their own: the probe lives
+                            // for a few seconds and comes once per steady
+                            // interval, so an arm spent by the restart or
+                            // presence arm moments before would leave the
+                            // answer 30 s late, always after the probe's own
+                            // budget (#892 gate F4-F6). Each clock is still one
+                            // arm per window, so the retirement drain stays
+                            // bounded.
+                            let arm_key = if data["probe"].as_bool() == Some(true) {
+                                format!("{from}#probe")
+                            } else {
+                                from.clone()
+                            };
                             if fleet_arm_blocked_by_pair_link(&conn, &from, &host.known_by_secret()) {
                                 log.debug(&format!(
                                     "fleet: arm for {from} skipped, it is a live pair link"
                                 ));
                             } else if fleet_arm_allowed(
-                                fleet_arm_at.get(&from).copied(),
+                                fleet_arm_at.get(&arm_key).copied(),
                                 now,
                                 FLEET_ARM_COOLDOWN,
                             ) {
-                                fleet_arm_at.insert(from.clone(), now);
+                                fleet_arm_at.insert(arm_key, now);
                                 log.debug(&format!(
                                     "fleet: arming direct for linked sibling {from}'s transport-offer ({})",
                                     if action == LinkedFleetOffer::ArmDial {

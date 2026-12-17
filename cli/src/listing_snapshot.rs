@@ -82,7 +82,7 @@ fn current() -> Option<Arc<Snapshot>> {
 impl Snapshot {
     fn records(&self) -> &(Vec<Value>, HashMap<String, usize>) {
         self.records.get_or_init(|| {
-            let records = crate::devices_store::store().devices_records();
+            let records = crate::access_book::records();
             let mut index = HashMap::new();
             for (i, r) in records.iter().enumerate() {
                 if let Some(name) = filament_peerloop::recv::store::record_label(&r) {
@@ -134,7 +134,7 @@ pub(crate) fn record(name: &str) -> Option<Option<Value>> {
 pub(crate) fn device_records() -> Vec<Value> {
     match current() {
         Some(snap) => snap.records().0.clone(),
-        None => crate::devices_store::store().devices_records(),
+        None => crate::access_book::records(),
     }
 }
 
@@ -201,4 +201,4 @@ pub(crate) fn with_active_access<R>(f: impl FnOnce(&PersistentAccessStore) -> R)
 
 #[cfg(test)]
 #[path = "listing_snapshot_tests.rs"]
-mod tests;
+pub(crate) mod tests;

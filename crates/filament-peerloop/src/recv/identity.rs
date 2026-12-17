@@ -261,7 +261,7 @@ impl IdentityService {
             .persisted_principal_for_cert(cert, own_user_pub.as_ref());
         // Is the proven key a recognized sibling (recorded, or on a joined
         // device the access store holds as a member)?
-        let recognized = self.store.sibling_recognized(&cert.device_pub);
+        let recognized = self.store.sibling_recognized(&cert.device_pub, now_secs());
         let (deadline, _clock) =
             effective_principal_deadline(cert.expires, not_after, last_seen, max_offline);
         ExposeRecord {
@@ -576,7 +576,7 @@ impl IdentityService {
     }
 
     pub fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
-        self.store.device_cert_revoked(device_pub)
+        self.store.device_cert_revoked(device_pub, now_secs())
     }
 
     pub fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {

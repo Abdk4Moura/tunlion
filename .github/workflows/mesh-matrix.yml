@@ -1,0 +1,204 @@
+name: mesh-matrix
+
+# The deploy gate. Nothing deploys until, on the exact commit, all of these pass:
+#   - the fixed journeys of proofs/rulebook on a real mesh, in both service modes;
+#   - 200 random rule-book sequences on a real mesh (shards x sequences below);
+#   - the simulator at 10,000 sequences (tests/dst_rulebook.rs);
+#   - the fleet-shaped journeys: a fleet built on the PREVIOUS build (legacy invitation
+#     file, reset and re-join, a device left on the old build), upgraded in place, then
+#     every pair probed, with the membership and no-stale-view invariants checked;
+# and the gate job prints exactly what ran: counts and "N of M transitions" per consumer.
+#
+# A real mesh here: 3 daemons, each in its own network namespace on one runner
+# with root, kernel L3, the real signaling server (backend/app.py), devices
+# joined by code, group key, owned key and owner add (the rule book's histories).
+# Service modes: root (daemon as root) and user (daemon as an unprivileged user
+# holding only an ambient CAP_NET_ADMIN, as the system unit gives it).
+#
+# Another workflow can require it with `uses: ./.github/workflows/mesh-matrix.yml`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: Random-sequence shards per service mode
+        default: "5"
+      seqs_per_shard:
+        description: Sequences per shard (shards x seqs x 2 modes = real-mesh budget)
+        default: "20"
+      sim_seqs:
+        description: Simulator sequences
+        default: "10000"
+      previous_ref:
+        description: "The previous build for the fleet journeys (a tag or commit; default: the last release)"
+        default: ""
+  workflow_call:
+    inputs:
+      previous_ref: {type: string, default: ""}
+      shards: {type: string, default: "5"}
+      seqs_per_shard: {type: string, default: "20"}
+      sim_seqs: {type: string, default: "10000"}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mesh-matrix-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  SHARDS: ${{ inputs.shards || '5' }}
+  SEQS_PER_SHARD: ${{ inputs.seqs_per_shard || '20' }}
+  SIM_SEQS: ${{ inputs.sim_seqs || '10000' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.p.outputs.shards }}
+    steps:
+      - id: p
+        run: echo "shards=$(python3 -c "print(list(range(1, $SHARDS + 1)))")" >> "$GITHUB_OUTPUT"
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ github.sha }}", persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mesh-matrix-${{ hashFiles('Cargo.lock') }}
+          restore-keys: mesh-matrix-
+      - run: cargo build --locked --profile fuzz -p tunlion --bin tunlion
+      - uses: actions/upload-artifact@v4
+        with: {name: tunlion-bin, path: target/fuzz/tunlion, retention-days: 3}
+
+  # The previous build: what the owner's fleet runs before the upgrade. A tag or a
+  # commit (the parent of a push, the base of a pull request, else the last release).
+  build-previous:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0, persist-credentials: false}
+      - id: ref
+        env:
+          WANT: ${{ inputs.previous_ref || github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          ref="$WANT"
+          if [ -z "$ref" ] || ! git cat-file -e "$ref^{commit}" 2>/dev/null; then ref="$(git describe --tags --abbrev=0 --match 'v*' HEAD)"; fi
+          echo "previous build: $ref ($(git rev-parse --short "$ref^{commit}"))"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - run: git checkout --detach "${{ steps.ref.outputs.ref }}"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mesh-matrix-prev-${{ steps.ref.outputs.ref }}
+      - run: cargo build --locked --profile fuzz -p tunlion --bin tunlion
+      - uses: actions/upload-artifact@v4
+        with: {name: tunlion-prev-bin, path: target/fuzz/tunlion, retention-days: 3}
+
+  # Three lanes: the two ways the product runs a kernel TUN (root; an unprivileged
+  # user holding an ambient CAP_NET_ADMIN, as the system unit gives it), and the
+  # zero-privilege userspace overlay.
+  journeys:
+    needs: [build, build-previous]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {lane: root, service: root, l3: kernel}
+          - {lane: user, service: user, l3: kernel}
+          - {lane: userspace, service: root, l3: userspace}
+    env:
+      RULEBOOK_L3: ${{ matrix.l3 }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ github.sha }}", persist-credentials: false}
+      - uses: ./.github/actions/mesh-env
+        with: {previous: "true"}
+      - name: Journeys on a real mesh (${{ matrix.lane }})
+        run: scripts/mesh-matrix-run.sh journeys ${{ matrix.service }} 1 ${{ matrix.lane }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "journeys-${{ matrix.lane }}", path: mesh-out}
+
+  fuzz:
+    needs: [build, plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [root, user]
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ github.sha }}", persist-credentials: false}
+      - uses: ./.github/actions/mesh-env
+      - name: Random sequences on a real mesh (${{ matrix.service }}, shard ${{ matrix.shard }})
+        run: scripts/mesh-matrix-run.sh fuzz ${{ matrix.service }} ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "fuzz-${{ matrix.service }}-${{ matrix.shard }}", path: mesh-out}
+
+  sim-fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ github.sha }}", persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mesh-matrix-sim-${{ hashFiles('Cargo.lock') }}
+          restore-keys: mesh-matrix-sim-
+      - name: Simulator at ${{ env.SIM_SEQS }} sequences
+        env:
+          RULEBOOK_SEQS: ${{ env.SIM_SEQS }}
+          RUSTFLAGS: --cfg tokio_unstable
+        run: |
+          set -o pipefail
+          mkdir -p mesh-out
+          cargo test --locked -p tunlion-peerloop --features sim --test dst_rulebook -- --nocapture 2>&1 | tee mesh-out/sim-fuzz.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: sim-fuzz, path: mesh-out}
+
+  gate:
+    needs: [journeys, fuzz, sim-fuzz]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ github.sha }}", persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {path: reports}
+      - name: The gate
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "commit ${{ github.sha }}"
+          echo "jobs: $RESULTS"
+          set +e
+          python3 scripts/mesh_gate_report.py reports --min-sim-seqs "$SIM_SEQS" --min-real-seqs "$((SHARDS * SEQS_PER_SHARD * 2))" | tee gate.txt
+          rc=${PIPESTATUS[0]}
+          { echo '```'; cat gate.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if echo "$RESULTS" | grep -qv '^\["success"\(,"success"\)*\]$'; then echo "a job did not succeed"; rc=1; fi
+          exit $rc

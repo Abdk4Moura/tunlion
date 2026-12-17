@@ -1,0 +1,22 @@
+name: mesh-env
+description: "The real-mesh environment: the built binary, the backend Python dependencies, the tools the namespaces need."
+inputs:
+  previous:
+    description: "Download the previous build (only the journeys that upgrade a device start on it; the fuzz does not need it, so it must not wait for it)."
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      with: {name: tunlion-bin, path: bin}
+    - if: inputs.previous == 'true'
+      uses: actions/download-artifact@v4
+      with: {name: tunlion-prev-bin, path: bin-prev}
+    - shell: bash
+      run: |
+        chmod +x bin/tunlion
+        [ -f bin-prev/tunlion ] && chmod +x bin-prev/tunlion || true
+        python3 -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/bin/pip" install -q -r backend/requirements.txt
+        sudo apt-get install -y -q iptables iproute2 >/dev/null
+        echo "MESH_PY=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"

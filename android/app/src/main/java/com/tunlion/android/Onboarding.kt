@@ -39,6 +39,7 @@ internal object OnboardingStrings {
     const val STEP2 = "Your identity stays here"
     const val STEP2_SUB = "Stored privately on this phone, not on a server."
     const val CREATE = "Create identity"
+    const val NAME_LABEL = "This phone's name"
     const val HAVE_CODE = "I already have a code"
     const val JOINED = "This phone joined"
     const val JOINED_ANY = "It's on your Home now, with the devices it can reach."
@@ -78,7 +79,7 @@ internal fun WelcomeScreen(onJoin: () -> Unit, onSetup: () -> Unit) {
 
 /** Setting up: what happens, as two numbered steps in one panel, then the one primary action. */
 @Composable
-internal fun SetupIntro(busy: Boolean, onCreate: () -> Unit, onHaveCode: () -> Unit) {
+internal fun SetupIntro(busy: Boolean, name: String, onName: (String) -> Unit, onCreate: () -> Unit, onHaveCode: () -> Unit) {
     val tl = LocalTl.current
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
         Text(OnboardingStrings.SETUP_TITLE, style = TlType.display, color = tl.ink, modifier = Modifier.semantics { heading() })
@@ -89,7 +90,8 @@ internal fun SetupIntro(busy: Boolean, onCreate: () -> Unit, onHaveCode: () -> U
         Hairline()
         StepRow("02", OnboardingStrings.STEP2, OnboardingStrings.STEP2_SUB)
     }
-    PrimaryButton(OnboardingStrings.CREATE, busy = busy, onClick = onCreate)
+    TlField(name, onName, OnboardingStrings.NAME_LABEL, enabled = !busy)
+    PrimaryButton(OnboardingStrings.CREATE, busy = busy && name.isNotBlank(), onClick = { if (name.isNotBlank()) onCreate() })
     QuietLink(OnboardingStrings.HAVE_CODE, Modifier.fillMaxWidth(), onHaveCode)
 }
 

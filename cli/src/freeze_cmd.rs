@@ -42,6 +42,21 @@ fn cut_state(ps: &PersistentAccessStore, me: &DeviceKey, dev: &DeviceKey) -> (bo
 
 pub(crate) use filament_peerloop::owner_plan::keys_created_on;
 
+/// The shared owner-actions rule (`filament_peerloop::owner_actions`), the
+/// same one the core and the app refuse and offer by: a verb outside it is
+/// refused with its reason before anything is asked.
+fn refuse_by_the_rule(
+    ps: &PersistentAccessStore,
+    me: &DeviceKey,
+    dev: &DeviceKey,
+    verb: filament_peerloop::owner_actions::OwnerVerb,
+) -> Result<()> {
+    match filament_peerloop::owner_actions::refusal_in(ps, me, dev, verb, &label(dev), now_utc_secs()) {
+        Some(why) => Err(err(ExitKind::Usage, why)),
+        None => Ok(()),
+    }
+}
+
 fn other_device(dev: &DeviceKey, me: &DeviceKey, verb: &str) -> Result<()> {
     if dev == me {
         return Err(err(ExitKind::Usage, format!("{verb} names another device; this one cannot {verb} itself")));
@@ -70,6 +85,7 @@ pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bo
     let c = Ceremony::begin(json_out, yes, &auth)?;
     let dev = resolve_device_as(&device, ps.store(), c.attended())?;
     other_device(&dev, &me, "freeze")?;
+    refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Freeze)?;
     let now = now_utc_secs();
     let all_keys = list_auth_keys(ps.store(), Some(&me), ps.local_state(), now);
     let keys = keys_created_on(&all_keys, &dev);
@@ -179,7 +195,8 @@ pub(crate) async fn rename_cmd(device: String, new_name: String, auth: OwnerAuth
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
     let c = Ceremony::begin(json_out, yes, &auth)?;
     let dev = crate::access_target::resolve_device_as(&device, ps.store(), c.attended())?;
-    let taken: std::collections::BTreeMap<[u8; 32], String> = crate::device_names::given_names_here().into_iter().collect();
+    refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Rename)?;
+    let taken: std::collections::BTreeMap<[u8; 32], String> = crate::device_names::taken_names_here().into_iter().collect();
     let Some(object) = rename_object(&taken, dev, &new_name, now_utc_secs()) else {
         return Err(err(ExitKind::Usage, format!("'{new_name}' leaves no usable name (letters, digits and dashes)")));
     };
@@ -224,16 +241,7 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     let dev = resolve_device_as(&device, ps.store(), c.attended())?;
     other_device(&dev, &me, "unfreeze")?;
     let name = label(&dev);
-    let (frozen, final_cut, _) = cut_state(&ps, &me, &dev);
-    if final_cut {
-        return Err(err(
-            ExitKind::Denied,
-            format!("{name} was frozen with the recovery phrase (nothing lifts that), or removed: add it back as a new device"),
-        ));
-    }
-    if !frozen {
-        return Err(err(ExitKind::Usage, format!("{name} is not frozen")));
-    }
+    refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Unfreeze)?;
     let objects: Vec<Object> =
         freezes_of(ps.store(), &dev).into_iter().map(|(h, _)| Object::Unfreeze { freeze: h }).collect();
     c.ask(&Screen {
@@ -295,6 +303,7 @@ pub(crate) async fn remove_cmd(
     let c = Ceremony::begin(json_out, yes, &auth)?;
     let dev = resolve_device_as(&device, ps.store(), c.attended())?;
     other_device(&dev, &me, "remove")?;
+    refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Remove)?;
     let name = label(&dev);
     let plan = removal_items(&ps, &me, &dev, &keep, c.attended());
     let mut keeps: Vec<bool> = plan.iter().map(|p| p.keep).collect();

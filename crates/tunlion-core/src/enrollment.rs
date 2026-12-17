@@ -304,6 +304,28 @@ impl Core {
         crate::devices::signed_name_of_self(&self.dir).or_else(|| DeviceStore::open(&self.dir).device_name())
     }
 
+    /// A name this device can be served under, from `hint` (the platform's
+    /// own word for it, such as the phone model): cleaned, and with four hex
+    /// digits of its key when the mesh cannot serve the word itself. The
+    /// person may edit it; it is only a start. Never empty.
+    pub fn suggest_device_name(&self, hint: String) -> String {
+        // A label: lowercase letters and digits, one dash between words.
+        let mut label = String::new();
+        for c in sanitize_device_name(&hint).chars() {
+            if c.is_ascii_alphanumeric() {
+                label.push(c.to_ascii_lowercase());
+            } else if !label.ends_with('-') && !label.is_empty() {
+                label.push('-');
+            }
+        }
+        let label = label.trim_end_matches('-').chars().take(40).collect::<String>();
+        let clean = if label.is_empty() { "phone".to_string() } else { label };
+        match OverlayKey::in_dir(&self.dir).public_key_bytes() {
+            Ok(key) => filament_peerloop::access_store::servable_name(&clean, &key),
+            Err(_) => clean,
+        }
+    }
+
     /// Set the local device name under the config lock.
     pub fn set_device_name(&self, name: String) -> Result<(), CoreError> {
         let clean = sanitize_device_name(&name);
@@ -720,5 +742,22 @@ mod tests {
         core.set_device_name("phone".into()).unwrap();
         assert_eq!(core.device_name().as_deref(), Some("phone"));
         assert!(core.set_device_name("  ".into()).is_err());
+    }
+
+    #[test]
+    fn a_suggested_name_is_servable_and_never_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::open(root.path()).unwrap();
+        let pixel = core.suggest_device_name("Pixel 8 Pro".into());
+        assert!(filament_peerloop::dns::servable(&pixel), "{pixel}");
+        assert!(pixel.to_ascii_lowercase().starts_with("pixel"), "{pixel}");
+        let blank = core.suggest_device_name("  ".into());
+        assert!(!blank.is_empty() && filament_peerloop::dns::servable(&blank), "{blank}");
+        // A word the mesh cannot serve gets the key's suffix rather than going unserved.
+        let local = core.suggest_device_name("localhost".into());
+        assert_ne!(local, "localhost");
+        assert!(filament_peerloop::dns::servable(&local), "{local}");
+        // The suggestion is only a start: nothing is recorded by asking.
+        assert_eq!(core.device_name(), None);
     }
 }

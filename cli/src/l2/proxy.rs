@@ -660,14 +660,11 @@ pub(crate) fn mesh_verdict(l2: Option<&str>, l3: Option<&str>) -> Option<MeshFai
 /// membership, and a second, key-name-only reading of "who can I dial" left a
 /// sibling reachable by `exec` and `reach` but not by the proxy.
 fn access_member_for(peer: &str) -> Option<[u8; 32]> {
-    use filament_peerloop::access_store::{PersistentAccessStore, member_keys};
-    let dir = crate::platform::Paths::config_dir();
-    if !PersistentAccessStore::exists(&dir) {
-        return None;
-    }
-    let ps = PersistentAccessStore::open(&dir).ok()?;
+    use filament_peerloop::access_store::member_keys;
     let me = crate::overlay::overlay_pubkey_bytes().ok();
-    let members = member_keys(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs());
+    let members = crate::access_book::read_active(|ps| {
+        member_keys(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs())
+    })?;
     crate::owner_proof::resolve_expose_peer_device_key(peer).filter(|k| members.contains(k))
 }
 

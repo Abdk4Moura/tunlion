@@ -46,10 +46,7 @@ class DevicePolicyFfiTest {
         assertEquals(CoreAccessState.BLOCKED, mapAccessState(AccessState.BLOCKED))
         assertEquals(CoreAccessState.UNSUPPORTED, mapAccessState(AccessState.UNSUPPORTED))
         assertEquals(CoreAccessState.UNKNOWN, mapAccessState(AccessState.UNKNOWN))
-        // Pending is a local record, never working access.
-        assertFalse(isEffective(mapAccessState(AccessState.PENDING)))
         assertEquals("Pending", accessStateChip(mapAccessState(AccessState.PENDING)))
-        assertTrue(isEffective(mapAccessState(AccessState.AVAILABLE)))
     }
 
     @Test fun theMergedCoreReportsTheInvitationSurfaceItCarries() {

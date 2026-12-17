@@ -72,6 +72,7 @@ use policy::*;
 use spool::*;
 use wording::*;
 pub(crate) use policy::{establish_window, offline_window};
+use filament_peerloop::send::ceremony::{pake_partner, PakePartner};
 pub(crate) use wording::{establish_timeout_hint, missing_input, no_peer_hint, refusal_text, unreachable_from_here_message};
 #[cfg(test)]
 pub(crate) use wording::offline_message;
@@ -866,7 +867,10 @@ pub(crate) async fn send_cmd(
     }
     if let Some(n) = key_target.as_deref() {
         // Rides the daemon's link (taken above); nothing to subscribe to.
-        ui::say(&format!("  sending to {} over this device's daemon link", ui::paint(ui::Tone::Bold, n)));
+        ui::say(&format!(
+            "  sending to {} over this device's daemon link",
+            ui::paint(ui::Tone::Bold, &crate::device_names::address_shown(n))
+        ));
     } else if let Some((n, sec)) = &known_target {
         ui::say(&format!(
             "  waiting for known device {}",
@@ -962,7 +966,10 @@ pub(crate) async fn send_cmd(
                     let t: Arc<dyn Transport> = w.transport.clone();
                     if conn.adopt_warm_link(&w.pid, t.clone(), n, None, w.route.clone()) {
                         w.transport.start(w.pid.clone(), tx.clone());
-                        ui::debug(&format!("send: riding the local daemon's link to '{n}'"));
+                        ui::debug(&format!(
+                            "send: riding the local daemon's warm link to '{}'",
+                            crate::device_names::address_shown(n)
+                        ));
                         let _ = tx.send(Ev::sourced_channel_ready(w.pid.clone(), t));
                         warm_pid = Some(w.pid.clone());
                         warm_link = Some(w.transport.clone());
@@ -1252,7 +1259,7 @@ pub(crate) async fn send_cmd(
                     warm_link
                         .as_ref()
                         .and_then(|t| t.end_reason())
-                        .unwrap_or_else(|| "the warm link died".to_string())
+                        .unwrap_or_else(|| filament_peerloop::link_end::WARM_LINK_DIED.to_string())
                 };
                 ui::debug(&format!(
                     "send: the local daemon's warm link ended ({why}); asking it for the repaired one"
@@ -1313,7 +1320,8 @@ pub(crate) async fn send_cmd(
                         if conn.adopt_warm_link(&w.pid, t.clone(), &n, sec.as_deref(), w.route.clone()) {
                             w.transport.start(w.pid.clone(), tx.clone());
                             ui::debug(&format!(
-                                "send: riding the local daemon's repaired link to '{n}' ({})",
+                                "send: riding the local daemon's repaired link to '{}' ({})",
+                                crate::device_names::address_shown(&n),
                                 w.route
                             ));
                             let _ = tx.send(Ev::sourced_channel_ready(w.pid.clone(), t));
@@ -1844,22 +1852,19 @@ pub(crate) async fn send_cmd(
             };
             // A dead channel is a stall here: the sender owns re-establishing it.
             if let Some(idle) = conn.detect_stall(&active, in_flight, true) {
-                let transport_dead = conn
-                    .transport_of(&active)
-                    .is_some_and(|t| Conn::transport_severed(t.as_ref()));
-                // A dead transport can't pass link_alive (write_framed sees
-                // dead=true and returns Err), but a structurally dead transport
-                // (I/O error, not a vanished peer) IS repairable via the
-                // ladder's re-dial rung. Only suppress the stall when the
-                // transport is NOT dead AND the control path is silent — which
-                // means the peer itself is gone (the C3/C4 establishment path
-                // owns that case).
+                let transport_dead = conn.link_ended(&active);
+                // A structurally dead transport (I/O error, not a vanished
+                // peer) IS repairable via the ladder's re-dial rung. Only
+                // suppress the stall when the transport has NOT ended AND the
+                // peer is not answering (the registry's verdict), which means
+                // the peer itself is gone (the C3/C4 establishment path owns
+                // that case).
                 // The daemon's warm link has no C3/C4 path of its own here,
                 // and its probe can sit behind a data write the daemon is not
                 // taking: the stall always goes to the warm grace (the
                 // TransferStalled arm), never to "the peer is gone".
                 let warm_active = warm_pid.as_deref() == Some(active.as_str());
-                if transport_dead || warm_active || conn.link_alive(&active).await {
+                if transport_dead || warm_active || conn.link_answers(&active) {
                     let _ = tx.send(Ev::TransferStalled(active, idle));
                 } else {
                     conn.note_progress(&active);

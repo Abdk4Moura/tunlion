@@ -302,28 +302,9 @@ mod imp {
     /// The longest a session waits to tell the peer to park its streams.
     const PARK_BUDGET: Duration = Duration::from_secs(3);
 
-    /// The bound on the preflight ping. Generous on purpose: a miss sends the
-    /// client to build its own link, which on the slow, lossy path this exists
-    /// for costs tens of seconds and often fails, while a live link there may
-    /// need a retransmission or two (and quinn's RTT estimate can still be the
-    /// one from before the path degraded). At least `PREFLIGHT_MIN`, four
-    /// round trips on a slower link, never more than `PREFLIGHT_MAX`. Only a
-    /// link that is truly gone pays it, once.
-    fn preflight_window(t: &Arc<dyn Transport>) -> Duration {
-        let base = crate::daemon_ctl::liveness_window().max(PREFLIGHT_MIN);
-        let rtt = t.rtt_ms().map(|ms| Duration::from_millis(ms.saturating_mul(4)));
-        rtt.map_or(base, |r| base.max(r)).min(PREFLIGHT_MAX)
-    }
-    const PREFLIGHT_MIN: Duration = Duration::from_secs(5);
-    const PREFLIGHT_MAX: Duration = Duration::from_secs(8);
-
     /// Handle one `send-link` control request. Resolves the warm link inline
     /// (cheap) and spawns the session, so nothing here blocks the receive loop.
-    pub async fn handle_warm_send(
-        conn: &Conn,
-        probes: &crate::daemon_ctl::LivenessProbes,
-        req: control::Req,
-    ) {
+    pub async fn handle_warm_send(conn: &Conn, req: control::Req) {
         let control::ReqKind::SendLink { peer, ids, any } = req.kind.clone() else {
             return;
         };
@@ -358,81 +339,16 @@ mod imp {
         }
         let route = crate::daemon_ctl::RouteFacts::of(link);
         let log = conn.log.clone();
-        let probes = probes.clone();
         conn.log.debug(&format!(
             "warm-send: riding the daemon's link to '{peer}' (pid={pid})"
         ));
         tokio::spawn(async move {
-            // PREFLIGHT: a held link can be up at the QUIC layer and still
-            // black-hole frames. Nothing has been offered yet, so a miss is a
-            // clean "no warm path"; the link itself is left to its own
-            // keepalive (a slow answer is not proof it is dead).
-            let window = preflight_window(&t);
-            let answered = link_answers(&t, &probes, &peer, &pid, window).await;
-            if !answered {
-                log.debug(&format!(
-                    "warm-send: link to '{peer}' did not answer a preflight ping in {}ms; cold fallback",
-                    window.as_millis()
-                ));
-                req.reject("no warm path: the held link did not answer a preflight ping")
-                    .await;
-                return;
-            }
+            // No preflight of its own: the link was placed at the registry's
+            // Up verdict (the peer daemon answered a heartbeat within the
+            // window; its transport acks only while its loop makes passes).
             let route = crate::daemon_ctl::link_route(route).await;
             run(t, pid, peer, ids, route, log, req).await;
         });
-    }
-
-    /// Datagrams this end has received on the link's QUIC connection, when it
-    /// has one. Any increase is the peer's QUIC stack answering.
-    fn rx_datagrams(t: &Arc<dyn Transport>) -> Option<u64> {
-        t.quic_connection().map(|c| c.stats().udp_rx.datagrams)
-    }
-
-    /// Does the peer answer on this link within `window`? Its daemon's pong
-    /// says so, and so does any datagram its QUIC stack sends back (the ack of
-    /// the ping, a keepalive): those are answered below the application, so a
-    /// ping queued behind a large frame on a slow link still counts as heard.
-    /// A peer whose process is gone sends neither.
-    async fn link_answers(
-        t: &Arc<dyn Transport>,
-        probes: &crate::daemon_ctl::LivenessProbes,
-        peer: &str,
-        pid: &str,
-        window: Duration,
-    ) -> bool {
-        let deadline = tokio::time::Instant::now() + window;
-        let rx0 = rx_datagrams(t);
-        let mut probe = probes.register(peer, pid);
-        let ping = crate::daemon_ctl::liveness_ping(probe.nonce());
-        let sent = tokio::time::timeout_at(deadline, t.send_control(&ping)).await;
-        if matches!(sent, Ok(Err(_))) {
-            return false;
-        }
-        let heard = || match (rx0, rx_datagrams(t)) {
-            (Some(a), Some(b)) => b > a,
-            _ => false,
-        };
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        let answered = {
-            let pong = probe.answered();
-            tokio::pin!(pong);
-            loop {
-                tokio::select! {
-                    ok = &mut pong => break ok,
-                    _ = tick.tick() => {
-                        if heard() {
-                            break true;
-                        }
-                        if tokio::time::Instant::now() >= deadline {
-                            break false;
-                        }
-                    }
-                }
-            }
-        };
-        drop(probe);
-        answered
     }
 
     /// The largest data frame the session puts on the link. On a link with a
@@ -528,7 +444,7 @@ mod imp {
                                 continue;
                             }
                             if t.send_control(&v).await.is_err() {
-                                return "the warm link died";
+                                return crate::link_end::WARM_LINK_DIED;
                             }
                         }
                         (WS_DATA, payload) => {
@@ -544,7 +460,7 @@ mod imp {
                             let mut at = off;
                             for chunk in bytes.chunks(piece) {
                                 if t.send_frame(sid, at, chunk).await.is_err() {
-                                    return "the warm link died";
+                                    return crate::link_end::WARM_LINK_DIED;
                                 }
                                 at += chunk.len() as u64;
                             }
@@ -557,7 +473,7 @@ mod imp {
                                 return "the client closed";
                             }
                             if !ok {
-                                return "the warm link died";
+                                return crate::link_end::WARM_LINK_DIED;
                             }
                         }
                         _ => {}
@@ -592,7 +508,7 @@ mod imp {
                         let _ = out_tx.send(Out::Frame(WS_HEALTH, h.to_string().into_bytes())).await;
                         if dead {
                             pump.abort();
-                            break "the warm link died".to_string();
+                            break crate::link_end::WARM_LINK_DIED.to_string();
                         }
                     }
                 }

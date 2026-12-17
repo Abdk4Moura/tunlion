@@ -23,6 +23,7 @@ const NOT_STATE: &[(&str, &str)] = &[
     ("crates/filament-peerloop/src/mount/daemon.rs", "the user's mount point"),
     ("crates/filament-transfer/src/path_bounds.rs", "paths inside a receive root, bounded by the caller"),
     ("crates/secret-write/src/lib.rs", "the non-unix arm of the creator itself"),
+    ("cli/src/platform/service.rs", "the user's service-manager unit and agent directories"),
     // Test-only code outside a `#[cfg(test)]` module.
     ("cli/src/lan_pair_faults.rs", "test fixtures"),
     ("cli/src/send_warm.rs", "test fixtures"),

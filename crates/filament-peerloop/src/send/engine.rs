@@ -23,7 +23,7 @@ use crate::host::{HostServices, LogSink};
 use crate::present::Presentation;
 use crate::recv::dispatch::proof_for;
 use crate::recv::identity::IdentityService;
-use crate::send::ceremony::{pair_v2_caps, Ceremony, Inbound as PakeInbound};
+use crate::send::ceremony::{pair_v2_caps, pake_partner, PakePartner, Ceremony, Inbound as PakeInbound};
 use crate::send::source::{as_source_read, head_hash, source_digest};
 use crate::session::Session;
 use anyhow::Result;
@@ -258,37 +258,6 @@ fn build_outgoing(request: &SendRequest, log: &dyn LogSink) -> Result<Vec<Outgoi
         outgoing.push(out);
     }
     Ok(outgoing)
-}
-
-fn code_partner(
-    latched: Option<&str>,
-    from: &str,
-    is_msg: bool,
-    addressed: Option<bool>,
-    code_claimed: bool,
-) -> Partner {
-    match latched {
-        Some(p) if p == from => Partner::Ours,
-        Some(_) => Partner::NotOurs,
-        None => {
-            let ours = match addressed {
-                Some(mine) => mine,
-                None => code_claimed,
-            };
-            if ours && is_msg {
-                Partner::Latch
-            } else {
-                Partner::NotOurs
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Partner {
-    Ours,
-    Latch,
-    NotOurs,
 }
 
 /// May a link carry the transfer yet? A code ceremony, a direct link (born
@@ -988,20 +957,20 @@ async fn drive_over(
                 ) {
                     if let Some(cer) = send_cer.as_mut() {
                         pake_heard.insert(from.clone());
-                        match code_partner(
+                        match pake_partner(
                             pake_peer.as_deref(),
                             &from,
                             data["type"].as_str() == Some("pake-msg"),
                             crate::send::ceremony::addressed_to(&data, &send_nameplate),
                             code_used,
                         ) {
-                            Partner::Ours => {}
-                            Partner::Latch => {
+                            PakePartner::Ours => {}
+                            PakePartner::Latch => {
                                 pake_peer = Some(from.clone());
                                 pake_deadline = Some(Instant::now() + PAKE_GRACE);
                                 ports.log.say("  authenticating...");
                             }
-                            Partner::NotOurs => continue,
+                            PakePartner::NotOurs => continue,
                         }
                         let fps = match conn.link(&from).and_then(|l| l.peer.as_ref()) {
                             Some(peer) => peer.fingerprints().await,

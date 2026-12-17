@@ -333,6 +333,23 @@ mod tests {
         assert!(offenders.is_empty(), "owner objects must be signed through owner_ceremony: {offenders:#?}");
     }
 
+    /// The enrolment a code join buys is signed in one place: the shared
+    /// grant builder, through the signer's one door. `pair_cmd.rs` calls the
+    /// owner signer only from the `EnrolSigner` implementation, never from the
+    /// ceremony's own code.
+    #[test]
+    fn the_code_join_enrol_is_signed_only_through_the_shared_door() {
+        let src = tunlion_source_scan::source!("pair_cmd.rs");
+        let src = &src[..src.find("\n#[cfg(test)]\nmod enrol_flow_tests").unwrap_or(src.len())];
+        let door = src.find("impl filament_peerloop::pair_host::EnrolSigner for").expect("the terminal's EnrolSigner");
+        // The impl is the last item of its block; everything else in the file is outside the door.
+        let end = src[door..].find("\n}\n").map(|e| door + e + 3).unwrap();
+        let outside = format!("{}{}", &src[..door], &src[end..]);
+        for n in ["sign_blocking(", "sign_with_owner_auth", "insert_signed(", "persist_counter_update("] {
+            assert!(!outside.contains(n), "the code join must sign through pair_host::seal_enrol_grant, not call {n}");
+        }
+    }
+
     /// `pending confirm` is the ceremony too: its command owns no consent
     /// question, no signing and no recording of its own.
     #[test]

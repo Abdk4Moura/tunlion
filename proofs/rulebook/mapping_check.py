@@ -110,7 +110,58 @@ def _files(surface: str):
 
 
 def _production(src: str, path: str) -> str:
-    return src.split("#[cfg(test)]")[0] if path.endswith(".rs") else src
+    """The source without its test-only items. A Rust file is NOT cut at its
+    first `#[cfg(test)]`: a test-only `use` near the top used to hide the whole
+    file from every scan. Each `#[cfg(test)]` item is removed on its own (to its
+    `;` or its matching `}`)."""
+    if not path.endswith(".rs"):
+        return src
+    out, i, tag = [], 0, "#[cfg(test)]"
+    while True:
+        j = src.find(tag, i)
+        if j < 0:
+            out.append(src[i:])
+            return "".join(out)
+        out.append(src[i:j])
+        k, depth = j + len(tag), 0
+        while k < len(src):
+            c = src[k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth <= 0:
+                    k += 1
+                    break
+            elif c == ";" and depth == 0:
+                k += 1
+                break
+            k += 1
+        # keep line numbers: the removed item leaves its newlines behind
+        out.append("\n" * src.count("\n", j, k))
+        i = k
+
+
+_FN = re.compile(r"\bfn\s+(\w+)")
+
+
+def enclosing_fn(src: str, pos: int):
+    """The name of the last `fn` declared before `pos` (a hit sits in the
+    function whose signature is the nearest one above it; a nested fn inside
+    the body is not told apart, which only matters to a rule that allows its
+    outer function by name)."""
+    last = None
+    for m in _FN.finditer(src, 0, pos):
+        last = m.group(1)
+    return last
+
+
+def _fn_allowed(rule, rel: str, src: str, pos: int) -> bool:
+    """An `allow` entry `path::name` allows the hits inside that function of
+    that file only: a second rule added to the same file elsewhere is still
+    reported."""
+    fns = {a.split("::", 1)[1] for a in rule.get("allow", []) if a.startswith(rel + "::")}
+    return bool(fns) and enclosing_fn(src, pos) in fns
 
 
 def scan():
@@ -124,7 +175,7 @@ def scan():
             for p, rel in _files(rule["surface"]):
                 src = _production(p.read_text(errors="replace"), rel)
                 for mt in rx.finditer(src):
-                    if rel in rule.get("allow", []):
+                    if rel in rule.get("allow", []) or _fn_allowed(rule, rel, src, mt.start()):
                         allowed += 1
                     else:
                         hits.append((rel, src.count("\n", 0, mt.start()) + 1))

@@ -176,6 +176,7 @@ impl RecvLoop<'_> {
                 } else if matches!(&req.kind, ReqKind::AccessSync) {
                     let config_dir = host.config_dir();
                     let self_key = host.device_pubkey_bytes();
+                    let host_now = host.now_secs();
                     let mut connected: Vec<(String, [u8; 32])> = Vec::new();
                     for (pid, l) in &conn.links {
                         if !matches!(
@@ -205,7 +206,7 @@ impl RecvLoop<'_> {
                             };
                         }
                         match cache.with_store(&config_dir, |ps| {
-                            let now = crate::access_store::now_utc_secs();
+                            let now = host_now;
                             let newly_cut_devices = crate::access_store::all_cut_devices(
                                 ps.store(),
                                 self_key.as_ref(),
@@ -219,12 +220,7 @@ impl RecvLoop<'_> {
                                 now,
                             );
                             let held = crate::access_store::held_hashes_from_store(ps.store());
-                            cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                                ps.store(),
-                                self_key.as_ref(),
-                                ps.local_state(),
-                                now,
-                            )));
+                            cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
                             let live: Vec<(String, [u8; 32])> = connected
                                 .iter()
                                 .filter(|(_, k)| !newly_cut_devices.contains(k))
@@ -327,7 +323,7 @@ impl RecvLoop<'_> {
                         && crate::access_store::PersistentAccessStore::exists(&config_dir)
                     {
                         if let Some(self_key) = host.device_pubkey_bytes() {
-                            let now = crate::access_store::now_utc_secs();
+                            let now = host.now_secs();
                             let is_eph = match access_cache.decision_snapshot(&config_dir) {
                                 Some(snap) => crate::authkey_access::is_self_ephemeral_key_joined(
                                     &snap.store,

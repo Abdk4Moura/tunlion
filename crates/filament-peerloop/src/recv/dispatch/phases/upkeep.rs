@@ -378,7 +378,7 @@ impl RecvLoop<'_> {
     /// effective one) outlive the entries, so retiring a link sooner never
     /// makes a device that was there look silent. Once per second at most.
     pub(in crate::recv::dispatch) fn note_link_attempts(&mut self) {
-        let now = crate::access_store::now_utc_secs();
+        let now = self.host.now_secs();
         let RecvLoop {
             ref conn,
             reads: StoreReads {
@@ -456,12 +456,13 @@ impl RecvLoop<'_> {
         }
         *last_gossip = Instant::now();
         let config_dir = host.config_dir();
+        let host_now = host.now_secs();
         if config_dir.as_os_str().is_empty()
             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
         {
             return;
         }
-        let now_sec = crate::access_store::now_utc_secs();
+        let now_sec = host.now_secs();
         // Claims made by another device about this one are refused by the
         // runtime guard; say each refusal once, at info.
         for line in crate::self_guard::drain_refusals() {
@@ -524,7 +525,7 @@ impl RecvLoop<'_> {
         let cache = access_cache.clone();
         store_lane.write("access tick", move || {
             match cache.with_store(&config_dir, |ps| {
-                let raw_now = crate::access_store::now_utc_secs();
+                let raw_now = host_now;
                 // One clock: stamps are judged, and records signed, on this
                 // device's effective clock.
                 let now = crate::access_store::effective_now(raw_now, ps.store(), self_key.as_ref(), ps.local_state());
@@ -604,12 +605,7 @@ impl RecvLoop<'_> {
                     now,
                 );
                 let held = crate::access_store::held_hashes_from_store(ps.store());
-                cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                    ps.store(),
-                    self_key.as_ref(),
-                    ps.local_state(),
-                    now,
-                )));
+                cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
                 let msgs = if selected.is_empty() {
                     Vec::new()
                 } else {
@@ -1237,6 +1233,33 @@ impl RecvLoop<'_> {
                     }
                 }
             }
+        }
+        #[cfg(feature = "mesh")]
+        self.l3_rejudge().await;
+    }
+
+    /// An announce seen from a device that was no member then is judged again
+    /// when the store counts its sender one of the owner's devices now (a
+    /// device that just joined announces once, as the link comes up, before
+    /// its membership reaches this device). One judgement per announce: the
+    /// state decides, nothing is retried. Lock-free reads only.
+    #[cfg(feature = "mesh")]
+    async fn l3_rejudge(&mut self) {
+        let due: Vec<(String, Announce)> = self
+            .mesh
+            .l3_seen
+            .iter()
+            .filter(|(pid, ann)| {
+                !self.mesh.l3_verified.contains_key(*pid)
+                    && self.mesh.l3_rejudged.get(*pid) != Some(&ann.seq)
+                    && self.reads.access_cache.overlay_admission_now(&ann.pubkey)
+                        == crate::access_gate::OverlayAdmission::Route
+            })
+            .map(|(p, a)| (p.clone(), a.clone()))
+            .collect();
+        for (pid, ann) in due {
+            self.mesh.l3_rejudged.insert(pid.clone(), ann.seq);
+            let _ = self.on_l3_announce(pid, ann.to_json()).await;
         }
     }
 

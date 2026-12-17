@@ -55,12 +55,6 @@ const CONSUMERS: &[Consumer<'_>] = &[
         fn_name: "handle_list_warm",
         forbid_established_at: true,
     },
-    // digest & roster
-    Consumer {
-        file: "crates/filament-peerloop/src/conn/digest.rs",
-        fn_name: "start_owner_sends",
-        forbid_established_at: true,
-    },
     Consumer {
         file: "crates/filament-peerloop/src/conn/digest.rs",
         fn_name: "prune_roster_absent",

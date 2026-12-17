@@ -257,7 +257,7 @@ fi
 T_COOL=$(first_at "$A" "DIRECT-COOLDOWN peer=.* level=1 ")
 strikes_before=0
 if [ -n "$T_COOL" ]; then
-  strikes_before=$(awk -v t="$T_COOL" '$1 <= t && /direct-flap strike .*device=name:/' "$A" | wc -l)
+  strikes_before=$(awk -v t="$T_COOL" '$1 <= t && /direct-flap strike .*device=key:/' "$A" | wc -l)
 fi
 if [ -n "$T_COOL" ] && [ "$strikes_before" -eq 1 ]; then
   ok "F1 strike: one strike on the first early death, the cooldown on the second ($(grep -m1 'DIRECT-COOLDOWN peer' "$A" | cut -d' ' -f2-))"

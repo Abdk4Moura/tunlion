@@ -264,6 +264,10 @@ pub(super) struct MeshState {
     /// A new Up generation rebinds; cleanup for any other generation is inert.
     #[cfg(feature = "mesh")]
     pub(super) l3_bound: HashMap<String, u64>,
+    /// The announce sequence last judged again for a peer that was no member
+    /// when it announced (`l3_rejudge`).
+    #[cfg(feature = "mesh")]
+    pub(super) l3_rejudged: HashMap<String, u64>,
     #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
     pub(super) l3_status_json: Value,
@@ -374,6 +378,9 @@ impl RecvLoop<'_> {
         // redial intent acts at once (revalidated there), not at the next
         // warm-hold scan.
         let intents = self.conn.observe_heartbeats();
+        if let Some(l3) = self.mesh.l3.as_ref() {
+            l3.note_link_verdicts(self.conn.link_verdicts());
+        }
         for intent in &intents {
             if self.conn.heartbeat_redial_is_current(intent) {
                 self.log.debug(&format!(

@@ -172,7 +172,7 @@ private object NoCore : TunlionCore {
     override fun status() = no()
     override suspend fun refresh() = no()
     override suspend fun prepareIdentity() = no()
-    override suspend fun confirmIdentity(phrase: String) = no()
+    override suspend fun confirmIdentity(phrase: String, name: String) = no()
     override fun discardIdentity() = no()
     override suspend fun start() = no()
     override suspend fun stop() = no()

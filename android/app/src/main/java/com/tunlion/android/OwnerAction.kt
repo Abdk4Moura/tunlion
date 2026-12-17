@@ -36,7 +36,7 @@ data class CoreOwnerActionScreen(
 )
 
 /** One grant the core lists; [sentence] is the core's words, [counts] says it is in force now. */
-data class CoreOwnerGrant(val id: String, val sentence: String, val counts: Boolean)
+data class CoreOwnerGrant(val id: String, val sentence: String, val targetKey: String?, val counts: Boolean)
 
 sealed interface CoreOwnerActionResult<out T> {
     data class Ok<T>(val value: T) : CoreOwnerActionResult<T>

@@ -36,12 +36,46 @@ pub const HELLO: &str = "fleet-hello";
 ///
 /// Loading the identity and the certificate is the caller's job; this only
 /// assembles what they hand over.
-pub fn build_hello(announce: &Announce, cert: &DeviceCert, name: &str) -> Value {
-    json!({
+///
+/// The certificate is optional: a device that joined through the access store
+/// holds none, and its key is a member by the store's signed objects alone.
+pub fn build_hello(announce: &Announce, cert: Option<&DeviceCert>, name: &str) -> Value {
+    let mut hello = json!({
         "type": HELLO,
         "name": name,
-        "cert": cert.to_json(),
         "announce": announce.to_json(),
+    });
+    if let Some(cert) = cert {
+        hello["cert"] = cert.to_json();
+    }
+    hello
+}
+
+/// The device key a `fleet-hello` proves it holds on THIS link: possession of
+/// the announced key bound to `cb`, and, when the hello carries a certificate,
+/// that the certificate names the same key. Says nothing of whose device it is:
+/// that is the access store's answer, asked of this key.
+pub fn proved_key(v: &Value, cb: &[u8]) -> Result<[u8; 32]> {
+    let ann = Announce::from_json(&v["announce"])?;
+    ann.verify(cb)?;
+    if let Some(cert) = DeviceCert::from_json(&v["cert"]) {
+        ensure_same_device_key(cert.device_pub, ann.pubkey)?;
+    }
+    Ok(ann.pubkey)
+}
+
+/// What a hello proves for a key the access store counts one of the owner's
+/// devices: the proved key, with the certificate's owner and deadline only
+/// when it carries one. No owner check here and no deadline of its own: the
+/// store decided membership, and ends it.
+pub fn store_member_hello(v: &Value, cb: &[u8]) -> Result<Verified> {
+    let device_pub = proved_key(v, cb)?;
+    let cert = DeviceCert::from_json(&v["cert"]);
+    Ok(Verified {
+        device_pub,
+        owner_pub: cert.as_ref().map(|c| c.user_pub).unwrap_or([0; 32]),
+        cert_expires: cert.as_ref().map(|c| c.expires).unwrap_or(u64::MAX),
+        claimed_name: v["name"].as_str().unwrap_or("peer").to_string(),
     })
 }
 
@@ -143,6 +177,36 @@ fn bind_cert_to_possession(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hello_with(cert: Option<&DeviceCert>, seed: u8, cb: &[u8]) -> (Value, [u8; 32]) {
+        let _ = seed;
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let id = filament_overlay::Identity::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let ann = id.announce(1, cb);
+        (build_hello(&ann, cert, "peer"), id.public_key_bytes())
+    }
+
+    /// A device that joined through the access store holds no certificate; the
+    /// key it proves on the link is all a hello then says, and the store says
+    /// whose device it is.
+    #[test]
+    fn a_hello_without_a_certificate_still_proves_its_key_on_this_link() {
+        let (hello, key) = hello_with(None, 5, b"link-a");
+        assert!(hello.get("cert").is_none());
+        assert_eq!(proved_key(&hello, b"link-a").unwrap(), key);
+        assert!(proved_key(&hello, b"link-b").is_err(), "a hello replayed onto another link proves nothing");
+        let v = store_member_hello(&hello, b"link-a").unwrap();
+        assert_eq!((v.device_pub, v.cert_expires), (key, u64::MAX));
+    }
+
+    /// A certificate that names another key than the one proved never fronts.
+    #[test]
+    fn a_certificate_for_another_key_never_fronts_for_the_proved_one() {
+        let other = cert([9; 32], [1; 32]);
+        let (hello, key) = hello_with(Some(&other), 5, b"cb");
+        assert_ne!(other.device_pub, key);
+        assert!(proved_key(&hello, b"cb").is_err());
+    }
 
     fn cert(device_pub: [u8; 32], user_pub: [u8; 32]) -> DeviceCert {
         DeviceCert { device_pub, user_pub, expires: u64::MAX, issued: 0, sig: [0; 64] }
