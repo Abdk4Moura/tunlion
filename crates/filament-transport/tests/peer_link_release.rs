@@ -6,7 +6,7 @@
 //! ways a daemon's links end: a link that opened and then dropped (a flap,
 //! with `close()` and by plain drop), a link the answering side refused once
 //! its channel was up (a refused fleet hello closes the link from one end
-//! while the other end still holds it), and an attempt that was never
+//! while the other end still holds it), and an offer that was never
 //! answered. After each one the census (`filament_transport::live`) must be
 //! back where it started: no peer connection (ICE agent) left allocated, no
 //! UDP socket left open, and the process's descriptor count with it.
@@ -16,28 +16,38 @@
 //! after `close()`: a daemon answering a peer that reconnected all day held
 //! two hundred UDP sockets.
 //!
+//! Every wait is on an event (gathering complete, a connection state change, a
+//! peer connection freed) under one deadline. The one exception is the
+//! kernel's socket table, which announces nothing when a socket closes.
+//!
 //! Its own test binary, so no other test opens sockets while it counts.
 
 #![cfg(all(target_os = "linux", feature = "test-hooks"))]
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use filament_transport::live;
 use filament_transport::net::{Ev, Peer};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
-use webrtc::ice_transport::ice_gathering_state::RTCIceGatheringState;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 
 /// Attempts per way of ending.
 const ROUNDS: u32 = 4;
 /// Descriptors the runtime may settle on between counts (a lazily started
 /// helper thread's eventfd). A leaked pair costs at least four UDP sockets.
 const FD_SLACK: usize = 2;
-/// How long a released link may take to give everything back. Release
-/// happens in tasks (the close, the ICE agent's receive loops), so it is
-/// observed, not assumed; a leak never comes back at all.
+/// The one deadline for everything an ended link must give back. Release
+/// happens in tasks (the close, the ICE agent's receive loops); a leak never
+/// comes back at all.
 const SETTLE: Duration = Duration::from_secs(15);
+/// The one deadline for a pair to connect, or for one end to see the other go.
+const CONNECT: Duration = Duration::from_secs(20);
+/// How often the kernel's socket table is re-read once every peer connection
+/// is freed. It has no close event to wait on.
+const SOCKET_TABLE_REREAD: Duration = Duration::from_millis(100);
 
 fn open_fds() -> usize {
     std::fs::read_dir("/proc/self/fd").expect("/proc/self/fd").count()
@@ -57,29 +67,41 @@ fn census() -> Census {
 /// Wait until the census is back at `base`, or fail naming what was kept.
 async fn released(base: Census, what: &str) {
     let deadline = Instant::now() + SETTLE;
+    let kept = |now: Census| -> ! {
+        panic!("{what}: {now:?} after the link ended, baseline {base:?} (the link kept what it created)")
+    };
+    // Peer connections: each free is an event.
+    loop {
+        let freed = live::agents_changed().notified();
+        tokio::pin!(freed);
+        freed.as_mut().enable();
+        if live::ice_agents() <= base.agents {
+            break;
+        }
+        if tokio::time::timeout_at(deadline, freed).await.is_err() {
+            kept(census());
+        }
+    }
+    // Sockets and descriptors: the kernel's table is read again until it
+    // agrees, within the same deadline.
     loop {
         let now = census();
-        if now.agents <= base.agents && now.udp <= base.udp && now.fds <= base.fds + FD_SLACK {
+        if now.udp <= base.udp && now.fds <= base.fds + FD_SLACK {
             return;
         }
         if Instant::now() >= deadline {
-            panic!("{what}: {now:?} after the link ended, baseline {base:?} (the link kept what it created)");
+            kept(now);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-async fn gathered(p: &Peer) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while p.raw_pc().ice_gathering_state() != RTCIceGatheringState::Complete {
-        assert!(Instant::now() < deadline, "ICE gathering never completed");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // allowance: time (the kernel's socket table has no close event to wait on; this re-reads it, bounded by the one deadline above)
+        tokio::time::sleep(SOCKET_TABLE_REREAD).await;
     }
 }
 
 /// The complete local description, candidates included, as a signal.
 async fn description(p: &Peer, pc: u32) -> Value {
-    gathered(p).await;
+    // Ends (None) when gathering is complete, at once if it already is.
+    let mut complete = p.raw_pc().gathering_complete_promise().await;
+    tokio::time::timeout(CONNECT, complete.recv()).await.expect("ICE gathering never completed");
     let ld = p.raw_pc().local_description().await.expect("local description");
     json!({ "type": "description", "uid": "u", "pc": pc, "description": ld })
 }
@@ -109,7 +131,7 @@ async fn side(n: u32, polite: bool, sio: &filament_signal::Client) -> Side {
 /// Wait for this side's keyed channel; the transport is dropped at once, as
 /// the daemon's link would drop it when the link ends.
 async fn channel_ready(s: &mut Side) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + CONNECT;
     loop {
         let ev = tokio::time::timeout_at(deadline, s.events.recv())
             .await
@@ -118,6 +140,18 @@ async fn channel_ready(s: &mut Side) {
         if ev.kind() == "ChannelReady" {
             return;
         }
+    }
+}
+
+/// Wait for this side's connection state to report the link gone.
+async fn sees_link_go(s: &mut Side) {
+    let deadline = Instant::now() + CONNECT;
+    while s.peer.is_connected() {
+        let ev = tokio::time::timeout_at(deadline, s.events.recv())
+            .await
+            .expect("the offerer never saw the refused link go")
+            .expect("event stream ended");
+        drop(ev);
     }
 }
 
@@ -148,7 +182,6 @@ async fn ended_links_release_their_agents_and_sockets() {
     b.peer.close().await;
     drop((a, b));
     released(Census { fds: usize::MAX - FD_SLACK, ..start }, "warm-up flap").await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
     let base = census();
     eprintln!("baseline {base:?}");
 
@@ -180,27 +213,31 @@ async fn ended_links_release_their_agents_and_sockets() {
         released(base, &format!("flap, dropped (round {round})")).await;
 
         // Refused: the answering daemon refuses the link once its channel is
-        // up and closes its end; the offerer holds its end until it sees the
-        // link go, then drops it.
+        // up and closes its end; the offerer holds its end until its
+        // connection state says the link went, then drops it.
         n += 1;
-        let (a, b) = open_pair(n, &sio).await;
+        let (mut a, b) = open_pair(n, &sio).await;
         b.peer.close().await;
         drop(b);
-        let gone = Instant::now() + Duration::from_secs(20);
-        while a.peer.is_connected() && Instant::now() < gone {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        sees_link_go(&mut a).await;
         drop(a);
         released(base, &format!("refused by the answerer (round {round})")).await;
 
-        // Never answered: the answerer applied the offer (its agent checks
-        // the offerer's candidates) but its answer never arrives.
+        // Never answered: the answerer applied the offer and its agent is
+        // checking the offerer's candidates, but its answer never arrives.
         n += 1;
         let a = side(n, false, &sio).await;
         let b = side(n, true, &sio).await;
+        let (checking_tx, mut checking) = watch::channel(RTCIceConnectionState::New);
+        b.peer.raw_pc().on_ice_connection_state_change(Box::new(move |s| {
+            let _ = checking_tx.send(s);
+            Box::pin(async {})
+        }));
         b.peer.handle_signal(description(&a.peer, n).await).await.expect("offer applies");
-        gathered(&b.peer).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::timeout(CONNECT, checking.wait_for(|s| *s != RTCIceConnectionState::New))
+            .await
+            .expect("the answerer's agent never started checking")
+            .expect("state channel ended");
         a.peer.close().await;
         b.peer.close().await;
         drop((a, b));

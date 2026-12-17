@@ -38,6 +38,7 @@ impl AgentToken {
 impl Drop for AgentToken {
     fn drop(&mut self) {
         AGENTS.fetch_sub(1, Ordering::SeqCst);
+        agents_changed().notify_waiters();
     }
 }
 
@@ -45,6 +46,15 @@ impl Drop for AgentToken {
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn ice_agents() -> usize {
     AGENTS.load(Ordering::SeqCst)
+}
+
+/// Notified each time a peer connection is freed, so a test waits on the
+/// event instead of polling [`ice_agents`]. Enable the `Notified` before
+/// reading the count, or a free between the two is missed.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn agents_changed() -> &'static tokio::sync::Notify {
+    static CHANGED: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    CHANGED.get_or_init(tokio::sync::Notify::new)
 }
 
 /// Open UDP sockets of this process: the descriptors in `/proc/self/fd`
