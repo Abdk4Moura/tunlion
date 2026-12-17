@@ -888,6 +888,59 @@ fn test_relay_establishes_under_direct_churn() {
     // the simulator lane; the product proposal path is unit-pinned.
 }
 
+/// The direct data path goes dark while the heartbeat keeps answering: the
+/// link verdict stays Up, so only the stall ladder can see it. The session
+/// must still reach the peer over the relay and complete byte-exact, with
+/// both ends holding the direct link until the relay is proven and neither
+/// closing it alone. (CI relay upgrade gate: the relay was never built,
+/// then built and installed unproven on one end only.)
+#[test]
+fn test_relay_rescues_a_blackholed_direct_data_path() {
+    let mut cfg = fleet_config(2_026_122, vec![]);
+    cfg.duration_ms = 90_000;
+    cfg.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes: 16 << 20,
+        ..Default::default()
+    }];
+    cfg.schedule = vec![ScheduledFault {
+        at_ms: 11_000,
+        fault: Fault::BlackholeData {
+            a: "alpha".to_string(),
+            b: "bravo".to_string(),
+            active: true,
+        },
+    }];
+    cfg.inbox_tag = "data-blackhole".to_string();
+    let outcome = SimWorld::run(cfg);
+    let joined = outcome
+        .events
+        .iter()
+        .filter(|e| {
+            ["stall", "relay", "verified", "send", "big", "sim-send", "upgrade", "link verdict", "drop_link", "ESTABLISH"]
+                .iter()
+                .any(|k| e.message.contains(k))
+        })
+        .map(|e| format!("{}@{}: {}", e.node, e.at_ms, e.message))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        outcome.budget_violations.is_empty(),
+        "budget violations: {:?}",
+        outcome.budget_violations
+    );
+    assert!(
+        joined.contains("transfer stalled, cutting over to the warm relay standby"),
+        "the black hole was never seen by the stall ladder; events: {joined}"
+    );
+    assert!(
+        joined.contains("verified (whole-file sha256 matched)"),
+        "the transfer did not complete over the relay; events: {joined}"
+    );
+}
+
 /// Completion fidelity: a transfer whose link partitions mid-send must
 /// not complete until the partition heals. The sender cannot call
 /// itself done on bytes the impaired network is still holding, and
