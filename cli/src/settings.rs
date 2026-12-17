@@ -31,7 +31,7 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::ui;
@@ -789,7 +789,15 @@ fn canonicalize(s: &Setting, raw: &str) -> Result<String> {
             if !writable {
                 bail!("{} is not writable (or its parent does not exist)", probe.display());
             }
-            Ok(raw.to_string()) // store as given (keep ~ portable)
+            // Stored absolute: a relative value is resolved against the
+            // directory `set` ran in, never left for the daemon's own working
+            // directory to reinterpret. `~/` stays as given (portable, and
+            // already anchored at the home directory).
+            if raw.starts_with("~/") || Path::new(raw).is_absolute() {
+                Ok(raw.to_string())
+            } else {
+                Ok(crate::identity_flow::absolute_path(Path::new(raw))?.display().to_string())
+            }
         }
         Kind::Str if s.key == "shell-user" => validate_lend(raw),
         Kind::Str => {
@@ -995,6 +1003,13 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
             peer_save(&m)?;
         }
         None => global_put(s.store, &stored)?,
+    }
+    // The inbox a person names exists from the moment it is set, as the one
+    // setup records does: a send that lands before the daemon restarts
+    // never finds it missing.
+    if s.key == "drop-dir" {
+        let dir = expand_tilde(&new);
+        crate::platform::create_inbox_dir(&dir).with_context(|| format!("create the inbox {}", dir.display()))?;
     }
     Ok(Change { key: s.key, old, new, scope: scope_str, daemon: s.daemon })
 }

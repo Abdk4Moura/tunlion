@@ -760,3 +760,53 @@ mod own_access_tests {
         assert_eq!(crate::exit_codes::classify_text(plain), crate::exit_codes::ExitKind::Unreachable);
     }
 }
+
+/// The inbox `setup` records: always absolute. With HOME set (and no other
+/// choice) it is `~/Tunlion`. With HOME unset, an explicit config dir is a
+/// complete location this invocation owns, so the inbox goes under it
+/// (`<config dir>/inbox`) and the password database is not consulted. With
+/// neither there is no right default: refuse and say how to choose. Pure over
+/// its inputs and the current directory (a relative config dir is made
+/// absolute against it).
+pub(crate) fn setup_inbox(home_known: bool, config_fallback: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
+    match config_fallback {
+        Some(dir) => Ok(absolute_path(&dir)?.join("inbox")),
+        None if home_known => Ok(crate::default_drop_dir()),
+        None => Err(anyhow::anyhow!(
+            "cannot choose an inbox: HOME is not set and no config directory was given. Set HOME or TUNLION_CONFIG_DIR, or `tunlion set drop-dir <absolute dir>` first",
+        )),
+    }
+}
+
+/// `p` made absolute against the current directory (what a person typing a
+/// relative path meant). A stored relative path would name a different
+/// directory from every directory the daemon is started in.
+pub(crate) fn absolute_path(p: &std::path::Path) -> Result<std::path::PathBuf> {
+    if p.is_absolute() {
+        return Ok(p.to_path_buf());
+    }
+    Ok(std::env::current_dir()
+        .map_err(|e| anyhow::anyhow!("cannot resolve the relative path {}: the current directory is unreadable: {e}", p.display()))?
+        .join(p))
+}
+
+#[cfg(test)]
+mod setup_inbox_tests {
+    use super::{absolute_path, setup_inbox};
+    use std::path::PathBuf;
+
+    /// `env -u HOME tunlion setup` with a config dir puts the inbox under it;
+    /// with no home anywhere it refuses; whatever it records is absolute.
+    #[test]
+    fn setup_never_records_a_relative_inbox() {
+        let cfg = std::env::temp_dir().join("cfg-fallback");
+        assert_eq!(setup_inbox(false, Some(cfg.clone())).unwrap(), cfg.join("inbox"));
+        assert_eq!(setup_inbox(true, Some(cfg.clone())).unwrap(), cfg.join("inbox"), "HOME unset: the config dir, not the password database");
+        let rel = setup_inbox(false, Some(PathBuf::from("rel-cfg"))).unwrap();
+        assert_eq!(rel, std::env::current_dir().unwrap().join("rel-cfg").join("inbox"));
+        let err = setup_inbox(false, None).unwrap_err().to_string();
+        assert!(err.contains("HOME is not set"), "{err}");
+        assert!(setup_inbox(true, None).unwrap().is_absolute());
+        assert_eq!(absolute_path(&PathBuf::from("x")).unwrap(), std::env::current_dir().unwrap().join("x"));
+    }
+}
