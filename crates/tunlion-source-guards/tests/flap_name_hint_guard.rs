@@ -4,22 +4,6 @@
 //! else: no other code may read it, so it can never become a name-to-identity
 //! path (admission, addressing, authorization).
 
-use std::path::{Path, PathBuf};
-
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.is_dir() {
-            if p.file_name().is_some_and(|n| n == "target") {
-                continue;
-            }
-            rust_files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") {
-            out.push(p);
-        }
-    }
-}
-
 /// The name of the `fn` whose body holds line `at` (nearest `fn` above it).
 fn enclosing_fn(lines: &[&str], at: usize) -> String {
     for i in (0..=at).rev() {
@@ -41,20 +25,11 @@ fn enclosing_fn(lines: &[&str], at: usize) -> String {
 
 #[test]
 fn only_the_flap_cooling_code_touches_the_name_hint() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut files = Vec::new();
-    for d in ["cli/src", "crates", "desktop"] {
-        if root.join(d).exists() {
-            rust_files(&root.join(d), &mut files);
-        }
-    }
     let mut bad = Vec::new();
-    for f in files {
-        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src", "crates", "desktop"]) {
         if rel.contains("/tests/") || rel.ends_with("tests.rs") || rel.ends_with("_tests.rs") {
             continue;
         }
-        let text = tunlion_source_scan::read_to_string(&f).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         for (i, l) in lines.iter().enumerate() {
             let t = l.trim_start();
