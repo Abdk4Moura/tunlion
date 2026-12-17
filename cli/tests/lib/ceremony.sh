@@ -10,8 +10,15 @@
 # Logs are $WORK/TAG.owner.log and $WORK/TAG.join.log; returns 0 when the owner
 # said the device is one of its own. Needs $BIN, $SERVER and $WORK.
 _ceremony_wait() {  # $1 file, $2 regex, $3 seconds
-  # Returns when the line is in the file: tail -F blocks on the file's own writes.
-  grep -qE "$2" < <(timeout "$3" tail -n +1 -F "$1" 2>/dev/null)
+  # Returns when the text is in the file, a prompt's last line included. A
+  # prompt ends without a newline, so a line reader on `tail -F` matched it
+  # only when the timeout closed the pipe: the gate answered "Add it?" at the
+  # full timeout (60 s), exactly the pairing budget, and the ceremony raced it.
+  local end=$((SECONDS + $3))
+  until grep -qE "$2" "$1" 2>/dev/null; do
+    [ "$SECONDS" -ge "$end" ] && return 1
+    sleep 0.1
+  done
 }
 own_device_by_code() {
   local od=$1 jd=$2 tag=$3 ofd jfd code="" ocmd jcmd p; local -a cpids=()
