@@ -10,7 +10,8 @@ import json
 import os
 import sys
 
-from . import journeys, oracle, previous
+from . import journeys, oracle
+from . import previous as previous_build
 from .netns import build
 
 
@@ -31,7 +32,7 @@ def main():
     every = {**{k: (v[0], (), v[1]) for k, v in journeys.JOURNEYS.items()}, **journeys.FLEET_JOURNEYS}
     names = list(every) if a.journey == "all" else [a.journey]
     if a.previous_tunlion:
-        why = previous.check_binary(a.previous_tunlion)
+        why = previous_build.check_binary(a.previous_tunlion)
         if why:
             sys.exit(why)
         os.environ["RULEBOOK_PREVIOUS_BIN"] = a.previous_tunlion
@@ -54,7 +55,7 @@ def main():
         rc |= r is not None
     if a.out:
         with open(a.out, "w") as f:
-            json.dump({"mesh": a.mesh, "service": a.service, "lane": a.lane or a.service, "previous": previous.commit(),
+            json.dump({"mesh": a.mesh, "service": a.service, "lane": a.lane or a.service, "previous": previous_build.commit(),
                        "journeys": results}, f, default=str)
     sys.exit(rc)
 
