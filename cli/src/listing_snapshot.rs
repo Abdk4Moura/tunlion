@@ -33,7 +33,7 @@ struct Snapshot {
     /// This device's overlay key, `None` when it has none.
     me: OnceLock<Option<[u8; 32]>>,
     /// The opened access store, `None` when there is none or it did not open.
-    access: OnceLock<Option<PersistentAccessStore>>,
+    access: OnceLock<Option<std::sync::Arc<PersistentAccessStore>>>,
     /// Whether the access store is active (`PersistentAccessStore::exists`).
     active: OnceLock<bool>,
     /// The engine's answers for every recorded device and verb at one `now`.
@@ -114,9 +114,9 @@ impl Snapshot {
                 if !PersistentAccessStore::has_files(&dir) {
                     return None;
                 }
-                PersistentAccessStore::open(&dir).ok()
+                PersistentAccessStore::open_shared(&dir).ok()
             })
-            .as_ref()
+            .as_deref()
     }
 
     /// The opened store when it is active, as the readers that ask

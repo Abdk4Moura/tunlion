@@ -597,7 +597,7 @@ pub enum Membership {
 pub(crate) fn membership_in(dir: &std::path::Path) -> Membership {
     use filament_peerloop::access_store::PersistentAccessStore;
     let set_up = PersistentAccessStore::has_files(dir)
-        && PersistentAccessStore::open(dir).map(|ps| ps.local_state().setup_complete).unwrap_or(false);
+        && PersistentAccessStore::open_shared(dir).map(|ps| ps.local_state().setup_complete).unwrap_or(false);
     if set_up {
         return Membership::Member;
     }
@@ -1207,7 +1207,7 @@ impl Core {
         let given = if PersistentAccessStore::has_files(&self.dir) {
             let me = crate::host::existing_device_key(OverlayKey::in_dir(&self.dir).path())
                 .and_then(|k| k.public_key_bytes().ok());
-            match (PersistentAccessStore::open(&self.dir).ok(), me) {
+            match (PersistentAccessStore::open_shared(&self.dir).ok(), me) {
                 (Some(ps), Some(me)) => {
                     owner_given_names(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs()).into_iter().collect()
                 }

@@ -2889,7 +2889,7 @@ pub fn mesh_names_in(config_dir: &Path, now: u64) -> Vec<String> {
     if !PersistentAccessStore::exists(config_dir) {
         return Vec::new();
     }
-    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return Vec::new() };
+    let Ok(ps) = PersistentAccessStore::open_shared(config_dir) else { return Vec::new() };
     let label = mesh_label_of(ps.store());
     let alias = current_mesh_name(ps.store(), now).filter(|a| Some(a) != label.as_ref());
     label.into_iter().chain(alias).collect()
@@ -5712,6 +5712,44 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &third), "a write: a new read");
         assert_eq!(opens_in_process() - before, 1, "only the local state changed: the verified objects are kept");
         assert_ne!(first.local_state().root_hash().unwrap(), third.local_state().root_hash().unwrap());
+    }
+
+    /// A write by another handle (another process opens the same files) is seen
+    /// by the very next `open_shared`, for the object log and for `local.json`:
+    /// the shared read validates by the files' identity, so an append in place
+    /// (same inode, the log only longer) and a rewrite of the local state both
+    /// move it, with no wait and no hashing. Twenty appends, each read
+    /// straight after, none stale.
+    #[test]
+    fn a_write_by_another_handle_is_seen_by_the_next_shared_read() {
+        let dir = TempDir::new("shared-fresh");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let cred = |key| Credential { kind: CredKind::Phrase, key, label: "k".into(), held_on: None };
+        let mut other = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        other.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        other.insert_signed(&sign_phrase(&phrase, Object::Genesis { cred: cred(phrase_pk.clone()) })).unwrap();
+        other.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 3600, until: None })).unwrap();
+
+        let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
+        let inode = file_ino(&log);
+        let enrols = |ps: &PersistentAccessStore| ps.store().of_kind(Kind::Enrol).count();
+        assert_eq!(enrols(&PersistentAccessStore::open_shared(dir.0.as_path()).unwrap()), 0);
+
+        for n in 1..=20usize {
+            let (_, dev) = gen_ed25519();
+            other.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev, until: None, name: None })).unwrap();
+            assert_eq!(file_ino(&log), inode, "append {n}: the log was appended to in place, not replaced");
+            let seen = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+            assert_eq!(enrols(&seen), n, "append {n}: the shared read missed a write made just before it");
+        }
+
+        // local.json: a rewrite by another handle shows at once, in the same second.
+        let before = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap().local_state().departed_at;
+        assert_eq!(before, None);
+        other.update_local_settings(|l| l.departed_at = Some(1234)).unwrap();
+        let after = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap().local_state().departed_at;
+        assert_eq!(after, Some(1234), "a local-state write by another handle was not seen");
     }
 
     struct TempDir(PathBuf);

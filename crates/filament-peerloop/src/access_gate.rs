@@ -1116,7 +1116,7 @@ pub fn held_until_in_dir(
     if !PersistentAccessStore::has_files(config_dir) {
         return None;
     }
-    let ps = PersistentAccessStore::open(config_dir).ok()?;
+    let ps = PersistentAccessStore::open_shared(config_dir).ok()?;
     let v = decide_in(ps.store(), ps.local_state(), &self_key, &subject, &use_ask(verb), clock_now);
     v.allowed.then_some(v.until)
 }
@@ -1150,7 +1150,7 @@ pub fn may_serve_shells(config_dir: &std::path::Path, self_key: DeviceKey) -> bo
     if !PersistentAccessStore::has_files(config_dir) {
         return false;
     }
-    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return false };
+    let Ok(ps) = PersistentAccessStore::open_shared(config_dir) else { return false };
     // An owner grant arrives inside a confirmed batch; look in those too.
     fn shell_grant_here(o: &tunlion_objects::Object, self_key: &DeviceKey) -> bool {
         match o {

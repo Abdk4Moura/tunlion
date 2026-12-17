@@ -86,6 +86,17 @@ eq('a switch with no remembered devices closes everything',
 eq('an introduced device with no link changes nothing',
   decideRoomSwitchLinks({ linkIds: ['a'], knownIds: ['zzz'] }), { close: ['a'], keep: [] })
 
+// --- rejoin() closes links only through decideRoomSwitchLinks ---
+{
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../../../lib/useTunlion.js', import.meta.url), 'utf8')
+  const body = src.split('const rejoin = useCallback(')[1]?.split('\n  }, [])')[0] || ''
+  eq('rejoin exists', body.length > 0, true)
+  eq('rejoin asks decideRoomSwitchLinks', body.includes('decideRoomSwitchLinks('), true)
+  eq('rejoin does not close every link itself', /linksRef\.current\.forEach\(\(l\) => l\.close\(\)\)/.test(body), false)
+  eq('rejoin does not clear the link map', body.includes('linksRef.current.clear()'), false)
+}
+
 // --- shouldRebuildLink: dead ICE states ---
 eq('rebuild states', REBUILD_STATES, ['failed', 'closed', 'disconnected'])
 eq('failed → rebuild', shouldRebuildLink('failed'), true)

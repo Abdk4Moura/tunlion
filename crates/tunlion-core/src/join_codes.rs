@@ -402,7 +402,7 @@ fn owner_proof(dir: &Path, kind: JoinCodeKind, device_pub: &str) -> OwnerProofSt
         return OwnerProofStep::NoMesh;
     }
     let (Ok(ps), Some(dev)) = (
-        PersistentAccessStore::open(dir),
+        PersistentAccessStore::open_shared(dir),
         hex::decode(device_pub).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()),
     ) else {
         return OwnerProofStep::NeedsOwnerProof;

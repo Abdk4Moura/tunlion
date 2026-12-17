@@ -591,7 +591,7 @@ fn device_enrolled_here(dev: &[u8; 32]) -> bool {
     use filament_peerloop::access_store::{is_owner_enrolled, PersistentAccessStore};
     let dir = crate::settings::config_dir();
     let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return false };
-    PersistentAccessStore::open(&dir)
+    PersistentAccessStore::open_shared(&dir)
         .map(|ps| is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), dev, crate::identity::now_secs()))
         .unwrap_or(false)
 }
