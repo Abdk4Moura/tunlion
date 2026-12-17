@@ -10842,6 +10842,66 @@ async fn a_signal_stages_into_a_relay_rescue_built_beside_a_direct_link() {
     }
 }
 
+/// A peer's relay offer never displaces a link THIS end sees flowing. The
+/// rescue candidate is built and parked as a standby; it installs only once
+/// this end's own verdict (the same flowing bound the stall watchdog uses)
+/// says the data path is stalled, and is discarded after the hold bound.
+#[tokio::test]
+async fn a_peers_rescue_never_displaces_a_link_this_end_sees_flowing() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rescue-flowing";
+    let flowing = FakeQuic::with(0, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", flowing);
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.link_flowing(pid), "premise: the direct link flows");
+
+    // The peer's rescue arrives: direct stays, the candidate waits.
+    assert!(
+        !install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await,
+        "a rescue candidate displaced a link this end sees flowing"
+    );
+    assert!(conn.links[pid].direct, "direct was displaced");
+    assert!(conn.resil.rescue_parked.contains_key(pid), "the candidate was not kept as a standby");
+    assert!(conn.builds.builds.contains_key(pid), "the build must stay pending so signals stage into it");
+
+    // Still flowing: settle changes nothing.
+    conn.settle_rescue_holds();
+    assert!(conn.links[pid].direct);
+    assert!(conn.resil.rescue_parked.contains_key(pid));
+
+    // The data path stalls on this end too: the standby installs.
+    let stalled = FakeQuic::with(25_000, None, true, false, false);
+    conn.links.get_mut(pid).unwrap().transport = Some(stalled);
+    assert!(!conn.link_flowing(pid), "premise: this end now sees the path stalled");
+    conn.settle_rescue_holds();
+    assert!(!conn.links[pid].direct, "the parked relay did not install once this end saw the stall");
+    assert!(!conn.resil.rescue_parked.contains_key(pid));
+}
+
+/// A parked rescue that this end never agrees with is discarded at the bound.
+#[tokio::test]
+async fn a_parked_rescue_is_discarded_at_the_hold_bound() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rescue-parked-bound";
+    let flowing = FakeQuic::with(0, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", flowing);
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(!install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
+    let bound = Conn::rescue_hold_bound();
+    conn.resil.rescue_parked.get_mut(pid).unwrap().1 =
+        Instant::now().checked_sub(bound).expect("clock");
+    conn.settle_rescue_holds();
+    assert!(!conn.resil.rescue_parked.contains_key(pid), "the standby outlived its bound");
+    assert!(!conn.builds.builds.contains_key(pid), "the build state was left behind");
+    assert!(conn.links[pid].direct, "direct must stay");
+}
+
 /// A relay rescue installed over a direct link keeps that link open until the
 /// relay link is Up: this end must not close the direct path alone, or the
 /// peer sees a lost connection before its own ladder has cut over and never

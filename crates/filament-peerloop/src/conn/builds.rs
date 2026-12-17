@@ -196,7 +196,7 @@ fn close_built(peer: Arc<net::Peer>) {
     tokio::spawn(async move { peer.close().await });
 }
 
-fn discard_built(built: BuiltPeer) {
+pub(super) fn discard_built(built: BuiltPeer) {
     close_built(built.peer);
 }
 
@@ -220,7 +220,7 @@ fn discard_pending_state(mut state: BuildState) {
     }
 }
 
-fn discard_state(state: BuildState, peer: Arc<net::Peer>) {
+pub(super) fn discard_state(state: BuildState, peer: Arc<net::Peer>) {
     discard_pending_state(state);
     close_built(peer);
 }
@@ -1197,13 +1197,27 @@ impl Conn {
         // data path is frozen (idle past the flowing bound) must not block
         // the rescue candidate - that discard strands relay establishment
         // behind a heartbeat-alive, data-dead link.
-        if built.replace != Replace::RelayRescue
-            && matches!(
-                self.link_liveness(&built.peer_id),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            )
-            && self.link_flowing(&built.peer_id)
+        if matches!(
+            self.link_liveness(&built.peer_id),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ) && self.link_flowing(&built.peer_id)
         {
+            if built.replace == Replace::RelayRescue {
+                // A peer's relay offer never displaces a link THIS end sees
+                // flowing. Keep the candidate as a standby: it installs when
+                // this end's own verdict agrees the data path is stalled, and
+                // is discarded at the hold bound (`settle_rescue_holds`).
+                self.log.debug(&format!(
+                    "tunlion: RESCUE-PARKED peer={}: this end still sees the direct link flowing",
+                    built.peer_id
+                ));
+                let pid = built.peer_id.clone();
+                self.builds.builds.insert(pid.clone(), state);
+                if let Some((old, _)) = self.resil.rescue_parked.insert(pid, (built, Instant::now())) {
+                    discard_built(old);
+                }
+                return;
+            }
             self.log.debug(&format!(
                 "tunlion: ESTABLISH-REFUSED peer={} caller={}: the incumbent link is up",
                 built.peer_id, built.caller
@@ -1219,7 +1233,7 @@ impl Conn {
         if live
             && (newer
                 || (self.link_flowing(&built.peer_id)
-                    && !matches!(built.replace, Replace::StuckAttempt | Replace::RelayRescue)))
+                    && built.replace != Replace::StuckAttempt))
         {
             self.log.debug(&format!(
                 "tunlion: ESTABLISH-REFUSED peer={} caller={}: a newer link won the race",
@@ -1237,7 +1251,7 @@ impl Conn {
             return;
         }
         debug_assert!(
-            matches!(built.replace, Replace::StuckAttempt | Replace::RelayRescue)
+            built.replace == Replace::StuckAttempt
                 || !live
                 || !self.link_flowing(&built.peer_id),
             "apply_built_peer must never drop a link with a live, flowing transport"

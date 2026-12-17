@@ -1604,6 +1604,7 @@ impl Conn {
             resil: ResilienceState {
                 stall_repairs: SimHashMap::default(),
                 rescue_hold: SimHashMap::default(),
+                rescue_parked: SimHashMap::default(),
                 relay_committed: SimHashSet::default(),
                 warm_standby: net::warm_standby_override().unwrap_or(warm_standby_default),
                 warm_cutover: SimHashSet::default(),

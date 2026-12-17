@@ -31,6 +31,8 @@ pub struct ResilienceState {
     /// Direct links displaced by a relay rescue, held open until the relay
     /// link is Up (see `RescueHold`, `settle_rescue_holds`).
     pub rescue_hold: SimHashMap<String, RescueHold>,
+    /// Relay-rescue candidates kept as standbys (see `settle_rescue_holds`).
+    pub rescue_parked: SimHashMap<String, (super::builds::BuiltPeer, Instant)>,
     /// P1 (GAP-4): peers this session has COMMITTED to the relay route after the
     /// direct ladder exhausted (rung d). Once a pid is in here, we stop dialing /
     /// answering direct-QUIC for it (the direct path is what just failed and would
@@ -1362,6 +1364,38 @@ fn release_retiring(retiring: RetiringLink) {
     /// Close each held direct link once the relay link that replaced it is Up,
     /// or when the bound passes. Called every loop tick.
     pub(super) fn settle_rescue_holds(&mut self) {
+        // Parked relay candidates: install once this end's own verdict agrees
+        // the data path is stalled; discard at the bound, or when the build
+        // they belong to is gone.
+        let parked: Vec<String> = self.resil.rescue_parked.keys().cloned().collect();
+        for pid in parked {
+            let still_flowing = matches!(
+                self.link_liveness(&pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            ) && self.link_flowing(&pid);
+            let expired = self
+                .resil
+                .rescue_parked
+                .get(&pid)
+                .is_some_and(|(_, since)| since.elapsed() >= Self::rescue_hold_bound());
+            let build_gone = !self.builds.builds.contains_key(&pid);
+            if still_flowing && !expired && !build_gone {
+                continue;
+            }
+            let Some((built, _)) = self.resil.rescue_parked.remove(&pid) else { continue };
+            if build_gone {
+                super::builds::discard_built(built);
+            } else if still_flowing {
+                self.log.debug(&format!(
+                    "tunlion: RESCUE-DISCARDED peer={pid}: this end never saw the direct link stall"
+                ));
+                if let Some(state) = self.builds.builds.remove(&pid) {
+                    super::builds::discard_state(state, built.peer);
+                }
+            } else {
+                self.apply_built_peer(built);
+            }
+        }
         let pids: Vec<String> = self.resil.rescue_hold.keys().cloned().collect();
         for pid in pids {
             let relay_up = self.links.get(&pid).is_some_and(|l| !l.direct)
