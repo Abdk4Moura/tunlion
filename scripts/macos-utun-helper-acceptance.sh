@@ -43,6 +43,7 @@
 set -uo pipefail
 BIN="$1"; WORK="$2"; INV="$3"
 EV="$WORK/evidence"; CFG="$WORK/config"; H="$WORK/home"
+trap 'cp "$CFG"/daemon.log "$EV/" 2>/dev/null' EXIT
 mkdir -p "$EV" "$CFG" "$H"
 SOCK=/var/run/autumated.tunlion.utun-helper.sock
 HBIN=/Library/PrivilegedHelperTools/autumated.tunlion.utun-helper
@@ -153,7 +154,11 @@ probe() { curl -fsS --max-time 20 -g "http://[$PEER_V6]:8766/probe/$MY_V6/$1" | 
 python3 -m http.server 9081 --bind 127.0.0.1 >"$EV/srv-9081.log" 2>&1 & S1=$!
 python3 -m http.server 8082 --bind :: >"$EV/srv-8082.log" 2>&1 & S2=$!
 sleep 1
-T expose 8081 --to 127.0.0.1:9081 --peer mine >>"$EV/mac.log" 2>&1
+# Bounded (macOS has no timeout(1)): a command that hangs fails its check and
+# the run goes on, instead of sitting until the job's 90 minutes run out.
+bounded() { local s=$1; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
+bounded 120 env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 "$BIN" expose 8081 --to 127.0.0.1:9081 --peer mine </dev/null >>"$EV/mac.log" 2>&1
+erc=$?; [ "$erc" -ge 128 ] && rec expose-bounded FAIL "expose 8081 did not return in 120 s (rc $erc)"
 sleep 4
 rc=$(probe 8081); [ "$rc" = 0 ] && rec inbound-allowed PASS "peer reaches exposed :8081 (curl rc 0)" || rec inbound-allowed FAIL "curl rc $rc"
 # Diagnostic only: whether a local app reaches this Mac's own overlay address.
