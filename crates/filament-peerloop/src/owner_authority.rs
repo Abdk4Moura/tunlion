@@ -260,9 +260,20 @@ pub fn owner_authority_in(dir: &Path, opened: Option<&PersistentAccessStore>) ->
 
 /// The mesh owner public key when this device holds live owner authority
 /// (`OwnerDevice` or `PasskeyHere`).
+///
+/// The daemon asks this on every pass of its event loop (the enrolment
+/// channel's arm gate, the overlay's names), so it reads through the
+/// process's one verified read (`open_shared`): handed out from memory while
+/// the store's files are unchanged, it takes no lock then. A full open took
+/// the store's lock with no bound on every pass, and another process holding
+/// that lock (a CLI command, a stopped process) stopped the loop for as long
+/// as it held it.
 pub fn owner_pub(dir: &Path) -> Option<[u8; 32]> {
-    let opened = open_any(dir).ok()?;
-    owner_pub_in(dir, opened.as_ref())
+    if !PersistentAccessStore::has_files(dir) {
+        return owner_pub_in(dir, None);
+    }
+    let opened = PersistentAccessStore::open_shared(dir).ok()?;
+    owner_pub_in(dir, Some(opened.as_ref()))
 }
 
 /// [`owner_pub`] over the access store the caller already opened.
