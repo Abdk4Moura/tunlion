@@ -450,16 +450,10 @@ impl RecvLoop<'_> {
         } = *self;
         let conn = &mut **conn;
         let st = &mut **st;
-        let why = v["error"].as_str().unwrap_or("?").to_string();
-        // The server distinguishes (additively) a dead creator from a
-        // typo'd/expired code, say the actionable thing for each.
-        let hint = match v["why"].as_str() {
-            Some("sender-gone") => {
-                "the sender who made that code already left, ask them for a fresh one"
-                    .to_string()
-            }
-            _ => format!("{why}, codes burn after one use and expire after 10 min"),
-        };
+        let hint = filament_pair::pair_words::pair_error_sentence(
+            v["error"].as_str().unwrap_or("?"),
+            v["why"].as_str().unwrap_or_default(),
+        );
         if code.is_some() && conn.links.is_empty() && st.completed == 0 {
             // started WITH a code that failed: nothing else to do
             bail!("code rejected: {hint}");

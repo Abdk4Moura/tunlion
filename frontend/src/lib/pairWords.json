@@ -1,0 +1,25 @@
+{
+  "words": {
+    "bad-nameplate": "That code is not valid. Check it and enter it again (a full code looks like brave-otter-ruby-3141). Nothing was joined.",
+    "sender-gone": "That code is not waiting for anyone any more. Ask the other device for a fresh one. Nothing was joined.",
+    "unknown": "That code does not match a waiting device. It may be mistyped, expired or already used, and a code works once. Ask for a fresh one. Nothing was joined.",
+    "taken": "This code was already used by another device.",
+    "slow-down": "Too many tries just now. Wait a moment, then try again. Nothing was joined.",
+    "update-required": "This server needs a newer app for joining with a code. Nothing was joined.",
+    "other": "The code was not accepted. Nothing was joined."
+  },
+  "cases": [
+    ["invalid", "bad-nameplate", "bad-nameplate"],
+    ["invalid", "sender-gone", "sender-gone"],
+    ["invalid", "unknown", "unknown"],
+    ["invalid", "", "other"],
+    ["taken", "", "taken"],
+    ["invalid", "used", "taken"],
+    ["invalid", "taken", "taken"],
+    ["slow-down", "", "slow-down"],
+    ["update-required", "", "update-required"],
+    ["?", "", "other"],
+    ["", "", "other"],
+    ["slow-down", "unknown", "unknown"]
+  ]
+}

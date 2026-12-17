@@ -2429,15 +2429,10 @@ async fn pair_with_purpose(
                         .ok();
                     continue;
                 }
-                let hint = match v["why"].as_str() {
-                    Some("sender-gone") => {
-                        "that code's creator already left, ask them for a fresh one".to_string()
-                    }
-                    _ => format!(
-                        "{}, codes burn after one use; a failed setup needs a FRESH code (re-run `tunlion add`)",
-                        v["error"].as_str().unwrap_or("?")
-                    ),
-                };
+                let hint = filament_pair::pair_words::pair_error_sentence(
+                    v["error"].as_str().unwrap_or("?"),
+                    v["why"].as_str().unwrap_or_default(),
+                );
                 bail!("code rejected: {hint}");
             }
             Ev::PeerJoined(v) => {
