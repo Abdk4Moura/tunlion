@@ -297,7 +297,7 @@ pub(crate) async fn send_cmd(
     // item / Esc drops to the code path: Enter = local network, typed words mint a
     // shareable code. Skipped when reading payload from stdin ('-').
     if !use_code && to.is_none() && !paths.iter().any(|p| p == "-") && interactive_allowed() {
-        let names: Vec<String> = devices_load().into_iter().map(|(n, _)| n).collect();
+        let names: Vec<String> = crate::devices_store::paired_labels();
         let mut chose_device = false;
         if !names.is_empty() {
             let mut items = names
@@ -1526,7 +1526,7 @@ pub(crate) async fn send_cmd(
                 if lan_offline {
                     return Err(exit_codes::err(ExitKind::Network, unreachable_from_here_message(n)));
                 }
-                let names: Vec<String> = devices_load().into_iter().map(|(name, _)| name).collect();
+                let names: Vec<String> = crate::devices_store::paired_labels();
                 let successor =
                     crate::reset_hints::successor_of(n, names.iter().map(String::as_str));
                 return Err(exit_codes::err(

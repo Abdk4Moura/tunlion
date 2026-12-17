@@ -135,10 +135,7 @@ fn probe_progress_line(device: &str, secs: u64) -> String {
 /// record can never find, so "presence FAILED" alone sent people to check a
 /// machine that was running fine.
 fn print_reset_hint(device: &str, o: &crate::l2::ProbeOutcome, own: Option<crate::ping::OwnLink>) {
-    let names: Vec<String> = crate::devices_store::devices_load()
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
+    let names: Vec<String> = crate::devices_store::paired_labels();
     if let Some(hint) = reset_hint_for(device, o, &names, own) {
         ui::say(&format!("  {hint}"));
     }

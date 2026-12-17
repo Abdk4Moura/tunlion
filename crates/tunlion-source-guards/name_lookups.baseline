@@ -1,9 +1,8 @@
 # Production uses of a store lookup keyed by a record name, per file. Only goes down.
 2 cli/src/add_for.rs
 5 cli/src/device_view.rs
-10 cli/src/dispatch.rs
+4 cli/src/dispatch.rs
 3 cli/src/dispatch/read_verbs.rs
-1 cli/src/doctor.rs
 1 cli/src/expose.rs
 1 cli/src/fleet_support.rs
 4 cli/src/host_impl.rs
@@ -11,7 +10,7 @@
 1 cli/src/lan_pair.rs
 1 cli/src/lan_send.rs
 1 cli/src/lockdown_off.rs
-3 cli/src/main.rs
+1 cli/src/main.rs
 4 cli/src/membership.rs
 1 cli/src/mount.rs
 2 cli/src/mount_cmd.rs
@@ -20,11 +19,7 @@
 2 cli/src/refusal.rs
 1 cli/src/requests_report.rs
 1 cli/src/revocation_live.rs
-5 cli/src/send_cmd.rs
-1 cli/src/set_menu.rs
-1 cli/src/settings.rs
-1 cli/src/status_cmd.rs
-1 cli/src/temporary_session.rs
+3 cli/src/send_cmd.rs
 12 crates/filament-peerloop/src/conn.rs
 5 crates/filament-peerloop/src/conn/builds.rs
 3 crates/filament-peerloop/src/conn/direct.rs

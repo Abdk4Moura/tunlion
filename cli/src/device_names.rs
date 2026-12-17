@@ -360,6 +360,12 @@ fn member_keys_here() -> Vec<[u8; 32]> {
 
 pub(crate) use filament_peerloop::device_name::key_named;
 
+/// The key of the paired device `name` addresses: the name its owner gave it, or
+/// the label it was paired under. The one step from a typed name to a pairing.
+pub(crate) fn pairing_key_for(name: &str) -> Option<[u8; 32]> {
+    filament_peerloop::device_name::pairing_key_named(&crate::devices_store::store().pairings(), &given_names_here(), name)
+}
+
 /// Every device this machine knows: each stored record (with or without a
 /// pair secret) and each device
 /// that is a member of this mesh through a join key.
@@ -630,7 +636,7 @@ pub(crate) fn resolve_arg_in(input: &str, known: &[Known]) -> Result<String> {
 /// join key: no pair secret, no roster entry? Such a device is reached only
 /// over the link the daemon holds with it.
 pub(crate) fn is_key_member_only(name: &str) -> bool {
-    let paired: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
+    let paired: Vec<String> = crate::devices_store::paired_labels();
     member_only_in(&paired, &known_devices(), &given_names_here(), &member_keys_here(), name)
 }
 

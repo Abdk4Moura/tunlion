@@ -925,7 +925,7 @@ pub struct Change {
 }
 
 fn require_peer_known(device: &str) -> Result<()> {
-    if crate::devices_load().iter().any(|(n, _)| n == device) {
+    if crate::device_names::pairing_key_for(device).is_some() {
         Ok(())
     } else {
         bail!("no device named '{device}' (see `tunlion devices`)")
@@ -1802,7 +1802,7 @@ mod tests {
         with_tmp_cfg(|| {
             // a known device is required for set --peer; write devices.json
             crate::devices_store::with_devices_mut(|arr| {
-                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                arr.push(serde_json::json!({"name": "laptop", "secret": "x", "deviceCert": {"devicePub": "11".repeat(32)}}));
                 Ok(())
             })
             .unwrap();
@@ -1818,7 +1818,7 @@ mod tests {
     fn global_only_rejects_peer_scope() {
         with_tmp_cfg(|| {
             crate::devices_store::with_devices_mut(|arr| {
-                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                arr.push(serde_json::json!({"name": "laptop", "secret": "x", "deviceCert": {"devicePub": "11".repeat(32)}}));
                 Ok(())
             })
             .unwrap();
@@ -1928,7 +1928,7 @@ mod tests {
     fn avoid_resolve_matches_what_was_set() {
         with_tmp_cfg(|| {
             crate::devices_store::with_devices_mut(|arr| {
-                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                arr.push(serde_json::json!({"name": "laptop", "secret": "x", "deviceCert": {"devicePub": "11".repeat(32)}}));
                 Ok(())
             })
             .unwrap();
@@ -1945,7 +1945,7 @@ mod tests {
     fn fix_overlap_removes_from_other_key() {
         with_tmp_cfg(|| {
             crate::devices_store::with_devices_mut(|arr| {
-                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                arr.push(serde_json::json!({"name": "laptop", "secret": "x", "deviceCert": {"devicePub": "11".repeat(32)}}));
                 Ok(())
             })
             .unwrap();
@@ -1963,7 +1963,7 @@ mod tests {
     fn fix_overlap_clears_other_when_all_removed() {
         with_tmp_cfg(|| {
             crate::devices_store::with_devices_mut(|arr| {
-                arr.push(serde_json::json!({"name": "laptop", "secret": "x"}));
+                arr.push(serde_json::json!({"name": "laptop", "secret": "x", "deviceCert": {"devicePub": "11".repeat(32)}}));
                 Ok(())
             })
             .unwrap();

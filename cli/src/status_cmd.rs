@@ -83,7 +83,7 @@ pub(crate) async fn tour_cmd() -> Result<()> {
     } else {
         act("tunlion mount", "open files from another device");
         // A real name from this device's list, so the line runs as printed.
-        if let Some((first, _)) = devices_load().first() {
+        if let Some(first) = crate::devices_store::paired_labels().first() {
             act(&format!("tunlion shell {}", crate::refusal::word(first)), "open an authorized terminal");
         }
     }

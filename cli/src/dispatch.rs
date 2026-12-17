@@ -221,7 +221,7 @@ pub(crate) async fn async_main() -> Result<()> {
             match classify_bare_token(
                 &first,
                 &|t| std::path::Path::new(t).exists(),
-                &|t| devices_load().iter().any(|(n, _)| n == t),
+                &|t| crate::device_names::pairing_key_for(t).is_some(),
                 crate::l3::mesh_name().as_deref(),
             ) {
                 BareTarget::Help => {
@@ -242,7 +242,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     let to_device = argv.len() == 3
                         && !argv[2].starts_with('-')
                         && !std::path::Path::new(&argv[2]).exists()
-                        && devices_load().iter().any(|(n, _)| *n == argv[2]);
+                        && crate::device_names::pairing_key_for(&argv[2]).is_some();
                     if to_device {
                         let device = argv.remove(2);
                         argv.insert(1, "send".into());
@@ -341,7 +341,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         return Err(crate::exit_codes::exit_with(2));
                     }
                     let mut cands: Vec<String> = cmd_names.iter().cloned().collect();
-                    cands.extend(devices_load().into_iter().map(|(n, _)| n));
+                    cands.extend(crate::devices_store::paired_labels());
                     let hint = cands
                         .iter()
                         .map(|c| (settings::levenshtein(&first, c), c))
@@ -375,7 +375,7 @@ pub(crate) async fn async_main() -> Result<()> {
         return Err(crate::exit_codes::exit_with(2));
     }
     if argv.len() == 1 && std::io::stdin().is_terminal() {
-        let device_count = devices_load().len();
+        let device_count = crate::devices_store::paired_labels().len();
         // Say the state in words. "PAUSED" on a fresh install read as an error
         // when it only meant "not running in the background", which is normal.
         let devices = match device_count {
@@ -396,7 +396,7 @@ pub(crate) async fn async_main() -> Result<()> {
         // ONE list: everyday actions first, the rarer ones after; the picker
         // scrolls it in place. The last interactive shell, if its device is
         // still known, leads it: Enter repeats it.
-        let recent = crate::first_screen::recent_action(&devices_load().into_iter().map(|(n, _)| n).collect::<Vec<_>>());
+        let recent = crate::first_screen::recent_action(&crate::devices_store::paired_labels());
         let chosen = {
             let mut actions: Vec<(String, String)> = first_screen_actions(owner, joined, device_count)
                 .into_iter()
@@ -2014,7 +2014,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // one the daemon formed on the fleet channel, admitted on
                     // its certificate. So reach asks the daemon about THAT link
                     // instead of attempting a cold dial that cannot work.
-                    let sibling = !devices_load().iter().any(|(n, _)| n == &d)
+                    let sibling = crate::device_names::pairing_key_for(&d).is_none()
                         && crate::fleet_indexed_name(&d);
                     if sibling && !until_direct {
                         // `--until-direct` already watches the daemon's link,

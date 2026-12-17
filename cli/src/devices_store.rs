@@ -118,6 +118,12 @@ pub(crate) fn devices_upsert_atomic(
         .map_err(map_error)
 }
 
+/// The labels of every device this machine holds a pair secret for, for menus,
+/// counts and completion. Display only: a label is never matched against.
+pub(crate) fn paired_labels() -> Vec<String> {
+    store().devices_load().into_iter().map(|(n, _)| n).collect()
+}
+
 pub(crate) fn devices_load() -> Vec<(String, String)> {
     store().devices_load()
 }
