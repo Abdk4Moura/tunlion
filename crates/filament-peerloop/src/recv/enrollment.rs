@@ -469,7 +469,7 @@ impl EnrollmentService {
                 // grants the owner's devices exactly the invitation's caps
                 // (`own_enrol::adopt_runner`). Without them it serves nobody.
                 if !persistent {
-                    match crate::access_store::PersistentAccessStore::open(self.store.root())
+                    match crate::access_store::PersistentAccessStore::open_shared(self.store.root())
                         .map_err(|e| e.to_string())
                         .and_then(|ps| crate::own_enrol::runner_bundle(&ps).map_err(|e| format!("{e:?}")))
                     {
@@ -734,10 +734,9 @@ pub fn persist_join_ack(
             if let Some(bundle) = ack.get(crate::own_enrol::RUNNER_BUNDLE_FIELD) {
                 let kp = key.keypair().map_err(|e| anyhow::anyhow!("{e}"))?;
                 let sign = |m: &[u8]| kp.sign(m).as_ref().to_vec();
-                let mut ps = crate::access_store::PersistentAccessStore::open(store.root())?;
                 let verbs = crate::own_enrol::runner_verbs(&ceiling);
-                crate::own_enrol::adopt_runner(
-                    &mut ps,
+                crate::own_enrol::adopt_runner_in(
+                    store.root(),
                     overlay_pub,
                     &sign,
                     &owner_cert.user_pub,

@@ -1038,7 +1038,7 @@ async fn recv_run(
                             if let Some((v6, v4_addr)) = m.identity_addrs() {
                                 let key = host.device_pubkey_bytes();
                                 let signed = key.and_then(|k| {
-                                    let ps = crate::access_store::PersistentAccessStore::open(&host.config_dir()).ok()?;
+                                    let ps = crate::access_store::PersistentAccessStore::open_shared(&host.config_dir()).ok()?;
                                     crate::access_store::owner_given_names(ps.store(), Some(&k), ps.local_state(), host.now_secs())
                                         .remove(&k)
                                 });

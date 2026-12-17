@@ -936,6 +936,23 @@ pub fn runner_serves_line(owner_name: &str, verbs: &[tunlion_access::Verb]) -> S
     format!("{owner_name}'s devices may use this box for: {} (as the runner invitation lists, nothing more)", words.join(", "))
 }
 
+/// [`adopt_runner`] on the access store in `config_dir`, written as the
+/// join's introduction is (`access_gate::introduce_as`): the store is opened
+/// for the write here, never on the receive path.
+pub fn adopt_runner_in(
+    config_dir: &Path,
+    self_key: &DeviceKey,
+    sign: &dyn Fn(&[u8]) -> Vec<u8>,
+    issuer: &[u8; 32],
+    verbs: &[tunlion_access::Verb],
+    until: u64,
+    v: &Value,
+    now: u64,
+) -> Result<Hash> {
+    let mut ps = PersistentAccessStore::open(config_dir)?;
+    adopt_runner(&mut ps, self_key, sign, issuer, verbs, until, v, now)
+}
+
 /// The box side: adopt the owner's `bundle` into this box's rootless store
 /// after checking that its genesis is the mesh it names and that `issuer`
 /// (the owner key that signed the runner invitation) is a credential of that

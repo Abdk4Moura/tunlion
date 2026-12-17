@@ -1234,7 +1234,7 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
     // here, by name.
     let b_records = read_devices_json(&h.b_dir);
     let b_has_a_cert = b_records.as_array().unwrap().iter().any(|d| {
-        d["name"].as_str() == Some("test-a") && d["deviceCert"]["devicePub"].as_str().is_some()
+        filament_peerloop::recv::store::record_label(d) == Some("test-a") && d["deviceCert"]["devicePub"].as_str().is_some()
     });
     let a_cert_on_disk = std::fs::read_to_string(&a_cert_path).unwrap_or_default();
     assert!(
