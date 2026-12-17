@@ -96,9 +96,17 @@ if [ "$(uname -s)" != "Linux" ]; then
   echo "SKIP gateR: account switching is unix only"
 elif [ "$(id -u)" != "0" ] && ! sudo -n true 2>/dev/null; then
   echo "SKIP gateR: needs root or passwordless sudo"
-elif ! sudo -n -u nobody test -x "$BIN" 2>/dev/null && [ "$(id -u)" != "0" ]; then
-  echo "SKIP gateR: nobody cannot run $BIN"
 else
+  # Another account runs this binary here (R3), so nobody must be able to
+  # reach it. A build under a private home (a CI runner's /home/runner is
+  # 0750) is not reachable: the gate runs its own copy from $WORK (0755)
+  # rather than skipping the arm, so all of R runs.
+  if ! sudo -n -u nobody test -x "$BIN" 2>/dev/null; then
+    mkdir -p "$WORK/bin" && chmod 755 "$WORK/bin" && cp "$BIN" "$WORK/bin/tunlion" && chmod 755 "$WORK/bin/tunlion" \
+      || { echo "setup: could not copy $BIN where nobody can run it"; exit 2; }
+    BIN="$WORK/bin/tunlion"
+    sudo -n -u nobody test -x "$BIN" || { echo "setup: nobody cannot run $BIN even from $WORK"; exit 2; }
+  fi
   if [ "$(id -u)" = "0" ]; then AS_ROOT=(); else AS_ROOT=(sudo -n); fi
   DR="$WORK/Broot"; RHOME="$WORK/Broot-home"; RDROP="$WORK/Broot-drop"; RRT="$WORK/rt"
   start_root_acceptor() {
