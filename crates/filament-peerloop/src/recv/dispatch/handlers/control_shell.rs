@@ -56,7 +56,7 @@ impl RecvLoop<'_> {
         }
     }
 
-    /// `Some("mount-open-ack") | Some("sync-open-ack")`.
+    /// `Some("mount-open-ack") | Some("sync-open-ack") | Some("pty-open-ack")`.
     pub(in crate::recv::dispatch) async fn on_stream_open_ack(&mut self, pid: String, v: Value) {
         let RecvLoop { ref mut l2_muxes, .. } = *self;
         if let Some(sid) = l2::wire_sid(&v) {
