@@ -57,9 +57,6 @@ pub fn seal_enrol_grant(
     if let Some(enrol) = &input.enrol {
         signer.sign_and_record(ps, enrol.clone())?;
     }
-    // Enrolled, the device is reached as a member; a pairing for its key kept
-    // beside that would be a second way to reach it.
-    crate::recv::store::DeviceStore::open(input.config_dir).retire_pairings_for_key(&input.device)?;
     let mesh_frames: Vec<String> = ps
         .store()
         .iter()
@@ -130,13 +127,8 @@ pub fn store_granted_mesh(
         return Ok(false);
     }
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-    crate::access_store::replace_from_join_bundle(config_dir, our_key, root, &raw, now, &verifier)?;
-    // The device that certified this one is its owner now: the pairing held
-    // for its key, from before the enrolment, is retired.
-    if let Some(inviter) = crate::own_enrol::inviter_of_grant(grant, now) {
-        crate::recv::store::DeviceStore::open(config_dir).retire_pairings_for_key(&inviter.device)?;
-    }
-    Ok(true)
+    crate::access_store::replace_from_join_bundle(config_dir, our_key, root, &raw, now, &verifier)
+        .map(|_| true)
 }
 
 /// What the owner device does with a certless device's offer of its key.
@@ -436,6 +428,13 @@ mod tests {
         let k = [9u8; 32];
         let joiner = [7u8; 32];
         let owner_device = [5u8; 32];
+        // The owner's own device is a member of its mesh, so the bundle carries it.
+        ps.insert_signed(&tunlion_objects::Signed::sign(
+            Object::Enrol { device: owner_device, until: None, name: Some("owner-box".into()) },
+            sk.public_key(),
+            |m| sk.sign(m).to_vec(),
+        ))
+        .unwrap();
         let enrol = Object::Enrol { device: joiner, until: None, name: Some("peer".into()) };
         let payload = seal_enrol_grant(&mut ps, &inputs(dir.path(), &k, Some(enrol)), &door).unwrap();
         let mut grant = open_grant(&k, &payload);
