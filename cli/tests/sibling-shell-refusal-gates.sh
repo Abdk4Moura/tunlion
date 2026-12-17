@@ -13,9 +13,14 @@
 #
 # Topology, every node with its own HOME and config dir:
 #
-#   alpha    owner (`tunlion init`), its own acceptor
-#   bravo    enrolled device, the dialing sibling
-#   charlie  enrolled device, `up --userspace`; its own access store decides
+#   alpha    owner (`tunlion setup`), its own acceptor
+#   bravo    alpha's device (the code ceremony), the dialing sibling
+#   charlie  alpha's device, `up --userspace`; its engine decides on the
+#            mesh store it holds
+#
+# One mesh per owner: bravo and charlie are members by the store's signed
+# Enrol, so bravo is known to charlie with no step of its own, and a grant on
+# charlie is the owner's, signed at alpha with owner proof.
 #
 # Gates:
 #   B   brokered: bravo's daemon is reachable, so the dial meets charlie on a
@@ -26,9 +31,8 @@
 #       and meets every fleet device on the shared channel; same expectations,
 #       repeated because which device answers first is a race
 #   G   no authorization was weakened: no attempt produced a shell, and after
-#       charlie's owner grants bravo shell in charlie's access store (owner
-#       proof, lib/access.sh) bravo's shell runs, brokered and over the fleet
-#       secret
+#       the owner grants bravo shell on charlie (owner proof, lib/access.sh)
+#       bravo's shell runs, brokered and over the fleet secret
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -73,10 +77,8 @@ env HOME="$WORK/home-charlie" TUNLION_CONFIG_DIR="$WORK/charlie" TUNLION_LOG=deb
   "$BIN" --server "$SERVER" up --userspace --dir "$WORK/charlie-drop" \
   --no-interactive >"$WORK/up-charlie.log" 2>&1 &
 FIX_PIDS+=($!)
-# bravo enrolled in charlie's access store with no grant: its shell is then
-# refused for the missing grant, not as an unknown device.
-HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" >"$WORK/enrol-bravo.log" 2>&1 \
-  || fixture_die "setup: enrolling bravo on charlie failed: $(tail -3 "$WORK/enrol-bravo.log" | tr '\n' ' ')"
+# bravo is a member with no grant on charlie: its shell is then refused for
+# the missing grant, not as an unknown device.
 wait_log "$WORK/up-bravo.log" "fleet device 'charlie' joined the mesh" 60 \
   || fixture_die "setup: bravo never admitted charlie: $(grep -iE 'fleet|roster' "$WORK/up-bravo.log" | tail -5)"
 wait_log "$WORK/up-charlie.log" "fleet device 'bravo' joined the mesh" 30 \
@@ -128,9 +130,8 @@ for i in $(seq 1 "$W_REPS"); do try_shell "W$i" SHELL-MARK-W; assert_refused "W$
 show_sock
 
 say "G: the refusal is the grant decision, not a broken link"
-HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" shell >"$WORK/grant-G.log" 2>&1 \
-  || bad "gateG-setup: charlie could not grant bravo shell: $(tail -3 "$WORK/grant-G.log" | tr '\n' ' ')"
-sleep 2
+{ access_grant "$DA" "$WORK/bravo" "$WORK/charlie" shell && access_store_reached "$DA" "$WORK/charlie" 60; } >"$WORK/grant-G.log" 2>&1 \
+  || bad "gateG-setup: the owner's grant of shell to bravo on charlie did not reach charlie: $(tail -3 "$WORK/grant-G.log" | tr '\n' ' ')"
 try_shell G SHELL-MARK-G
 if [ "$(fs_rc)" = 0 ] && grep -q SHELL-MARK-G "$WORK/G.out"; then ok "gateG1: shell runs once charlie granted it"
 else bad "gateG1: granted shell rc=$(fs_rc): $(tail -4 "$WORK/G.out" | tr '\n' ' ')"; fi
