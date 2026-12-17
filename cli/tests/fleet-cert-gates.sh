@@ -370,7 +370,7 @@ DFG="$WORK/$FORGOTTEN"
 enroll_delegate "$FORGOTTEN" --allow transfer
 start_spoke "$DFG" "$FORGOTTEN"
 sleep 4
-FG_PUB=$(python3 -c "import json,sys;print(next((d.get('deviceCert',{}).get('devicePub','') for d in json.load(open('$DA/devices.json')) if d.get('name')=='$FORGOTTEN'),''))" 2>/dev/null)
+FG_PUB=$(python3 -c "import json,sys;print(next((d.get('deviceCert',{}).get('devicePub','') for d in json.load(open('$DA/devices.json')) if d.get('label')=='$FORGOTTEN'),''))" 2>/dev/null)
 say "FORGET-REVOKES: forgetting a live certificate holder revokes its key and frees the name"
 "${O_ENV[@]}" "$BIN" --server "$SERVER" devices forget "$FORGOTTEN" -y >"$WORK/forget.log" 2>&1
 rcFG=$?
@@ -435,7 +435,7 @@ sleep 5
 # Positive control, read after the settle: the owner must not have admitted
 # the forgotten key on any link since the restart.
 fg_admitted && FG_ADMITTED=1
-FG_REINDEXED=$(python3 -c "import json;print(1 if any(d.get('deviceCert',{}).get('devicePub')=='$FG_PUB' or d.get('name')=='$FORGOTTEN' for d in json.load(open('$DA/devices.json'))) else 0)" 2>/dev/null)
+FG_REINDEXED=$(python3 -c "import json;print(1 if any(d.get('deviceCert',{}).get('devicePub')=='$FG_PUB' or d.get('label')=='$FORGOTTEN' for d in json.load(open('$DA/devices.json'))) else 0)" 2>/dev/null)
 FG_LISTED=$(python3 -c "import json;print(1 if any(e.get('devicePub')=='$FG_PUB' for e in json.load(open('$DA/revoked-keys.json'))) else 0)" 2>/dev/null)
 echo "## forget rc=$rcFG key=${FG_PUB:0:16}... on key list=$FG_LISTED re-indexed after a fresh hello=$FG_REINDEXED (owner refused it=$FG_HELLO, owner admitted it=$FG_ADMITTED)"
 if [ "$rcFG" = "0" ] && [ -n "$FG_PUB" ] \
@@ -467,7 +467,7 @@ pkill -f "up --dir $WORK/$FORGOTTEN-again-drop" 2>/dev/null || true
 # from the victim's (both claim the same name).
 NOT_EXERCISED=0
 NOT_EXERCISED_LIST=()
-MALLORY_PUB=$(python3 -c "import json;print(next((d.get('deviceCert',{}).get('devicePub','') for d in json.load(open('$DA/devices.json')) if d.get('name')=='$MALLORY'),''))" 2>/dev/null)
+MALLORY_PUB=$(python3 -c "import json;print(next((d.get('deviceCert',{}).get('devicePub','') for d in json.load(open('$DA/devices.json')) if d.get('label')=='$MALLORY'),''))" 2>/dev/null)
 python3 - "$DA" "$MALLORY" <<'PY'
 import fcntl, json, os, sys, tempfile
 d, name = sys.argv[1], sys.argv[2]

@@ -425,10 +425,10 @@ mod tests {
         let owner = [7u8; 32];
         let cert = |u: [u8; 32]| json!({"userPub": hex::encode(u), "devicePub": hex::encode([1u8; 32])});
         let records = vec![
-            json!({"name": "laptop", "deviceCert": cert(owner)}),
-            json!({"name": "carol", "deviceCert": cert([8u8; 32])}),
-            json!({"name": "plain"}),
-            json!({"name": "cut", "deviceCert": cert(owner), "certRevoked": true}),
+            json!({"label": "laptop", "deviceCert": cert(owner)}),
+            json!({"label": "carol", "deviceCert": cert([8u8; 32])}),
+            json!({"label": "plain"}),
+            json!({"label": "cut", "deviceCert": cert(owner), "certRevoked": true}),
         ];
         assert!(intro_hub_is_same_owner(&records, "laptop", Some(owner)));
         assert!(!intro_hub_is_same_owner(&records, "carol", Some(owner)), "someone else's device");

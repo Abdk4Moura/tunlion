@@ -996,7 +996,7 @@ mod tests {
     }
 
     fn rec(name: &str, key: [u8; 32]) -> serde_json::Value {
-        serde_json::json!({ "name": name, "deviceKey": hex::encode(key), "deviceCert": { "devicePub": hex::encode(key) } })
+        serde_json::json!({ "label": name, "deviceKey": hex::encode(key), "deviceCert": { "devicePub": hex::encode(key) } })
     }
 
     /// A key-joined device is known by its key name, or by the petname of a
@@ -1119,9 +1119,9 @@ mod tests {
     #[test]
     fn a_record_holds_its_own_key() {
         let key = [0x33; 32];
-        let r = serde_json::json!({"name": "b", "deviceKey": hex::encode(key), "deviceCert": {"devicePub": hex::encode(key)}});
+        let r = serde_json::json!({"label": "b", "deviceKey": hex::encode(key), "deviceCert": {"devicePub": hex::encode(key)}});
         assert_eq!(record_key(&r), Some(key));
-        assert_eq!(record_key(&serde_json::json!({"name": "b"})), None);
+        assert_eq!(record_key(&serde_json::json!({"label": "b"})), None);
     }
 
     #[test]

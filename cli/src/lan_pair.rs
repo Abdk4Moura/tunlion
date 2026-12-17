@@ -1016,7 +1016,7 @@ mod tests {
     #[test]
     fn a_different_identity_never_overwrites_a_pinned_name() {
         let records = vec![serde_json::json!({
-            "name": "laptop",
+            "label": "laptop",
             "secret": "old",
             "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
@@ -1028,7 +1028,7 @@ mod tests {
     #[test]
     fn the_same_pairing_can_be_updated_in_place() {
         let records = vec![serde_json::json!({
-            "name": "laptop",
+            "label": "laptop",
             "secret": "same",
             "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
@@ -1044,7 +1044,7 @@ mod tests {
     #[test]
     fn a_case_different_pinned_name_is_not_overwritten() {
         let records = vec![serde_json::json!({
-            "name": "Laptop",
+            "label": "Laptop",
             "secret": "old",
             "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
@@ -1056,7 +1056,7 @@ mod tests {
     #[test]
     fn a_case_different_same_pairing_keeps_the_stored_name() {
         let records = vec![serde_json::json!({
-            "name": "Laptop",
+            "label": "Laptop",
             "secret": "same",
             "deviceKey": "aa", "deviceCert": {"devicePub": "aa"}
         })];
@@ -1069,7 +1069,7 @@ mod tests {
         assert!(!FRAME_TYPES.contains(&"enrol-offer"));
         assert!(ceremony_frame_kind(&serde_json::json!({"type":"pair-stored","v":1}), false).is_err());
         assert!(ceremony_frame_kind(&serde_json::json!({"type":"pair-stored","v":1}), true).is_err());
-        assert!(ceremony_frame_kind(&serde_json::json!({"type":"pair-name","name":"x"}), false).is_err());
+        assert!(ceremony_frame_kind(&serde_json::json!({"type":"pair-name","label":"x"}), false).is_err());
         assert!(ceremony_frame_kind(&serde_json::json!({"type":"pake-msg","v":2}), false).is_ok());
     }
 
@@ -1097,7 +1097,7 @@ mod tests {
 
     #[test]
     fn the_actual_store_allocates_a_case_insensitive_free_name() {
-        let mut arr = vec![serde_json::json!({"name":"Laptop","secret":"old"})];
+        let mut arr = vec![serde_json::json!({"label":"Laptop","secret":"old"})];
         let final_name = filament_peerloop::recv::store::upsert_peer_record(
             &mut arr,
             "laptop",
@@ -1109,7 +1109,7 @@ mod tests {
             None,
         );
         assert_eq!(final_name, "laptop-2");
-        assert_eq!(arr[0]["name"], "Laptop", "the existing record is unchanged");
+        assert_eq!(arr[0]["label"], "Laptop", "the existing record is unchanged");
     }
 }
 

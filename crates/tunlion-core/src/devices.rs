@@ -255,7 +255,7 @@ impl Core {
         let entries = device_entries(&self.dir, &store, &self.live_links().said)?;
         let entry = entries
             .iter()
-            .find(|entry| entry.record["name"].as_str() == Some(name))
+            .find(|entry| filament_peerloop::recv::store::record_label(&entry.record) == Some(name))
             .or_else(|| entries.iter().find(|entry| entry.record["recordName"].as_str() == Some(name)))
             .ok_or_else(|| CoreError::Usage(format!("no known device named '{name}'")))?;
         let (granted, enrolled, cut) = engine_access(&self.dir);
@@ -398,7 +398,7 @@ pub(crate) fn device_entries(
             if let (Some(name), Some(old)) = (shown.get(&key), filament_peerloop::recv::store::record_label(&record).map(str::to_string)) {
                 if *name != old {
                     record["recordName"] = Value::String(old);
-                    record["name"] = Value::String(name.clone());
+                    filament_peerloop::recv::store::set_record_label(&mut record, name);
                 }
             }
         }
@@ -409,7 +409,8 @@ pub(crate) fn device_entries(
             continue;
         }
         seen.push(key);
-        let mut record = serde_json::json!({ "name": shown.get(&key).cloned().unwrap_or_default() });
+        let mut record = serde_json::json!({});
+        filament_peerloop::recv::store::set_record_label(&mut record, &shown.get(&key).cloned().unwrap_or_default());
         if ephemeral {
             record["ephemeral"] = Value::Bool(true);
         }
@@ -447,8 +448,7 @@ fn project_with(
     profile: &ProfileFacts,
     member_key: Option<[u8; 32]>,
 ) -> Result<DevicePolicy, CoreError> {
-    let name = record["name"]
-        .as_str()
+    let name = filament_peerloop::recv::store::record_label(record)
         .filter(|name| !name.is_empty())
         .ok_or_else(|| CoreError::Config("device record has no name".into()))?;
     let cert = filament_peerloop::recv::store::record_cert(&record);
@@ -855,7 +855,7 @@ mod tests {
     fn a_device_is_live_by_its_key_and_never_by_a_name() {
         let k = |b: u8| hex::encode([b; 32]);
         let reply = format!(
-            r#"{{"ok":true,"links":[{{"name":"Mac","warm":true,"key":"{}"}}]}}"#,
+            r#"{{"ok":true,"links":[{{"label":"Mac","warm":true,"key":"{}"}}]}}"#,
             k(1)
         );
         let live = crate::link::live_links_from_reply(&reply);
@@ -881,8 +881,8 @@ mod tests {
         let core = Core::open(root.path()).unwrap();
         assert!(core.devices().unwrap().is_empty());
         filament_peerloop::recv::store::write_devices_json(&root.path(), json!([
-            {"name":"external", "secret":"must-not-cross-ffi", "caps":["shell"]},
-            {"name":"worker", "ephemeral":true, "principalExpires":1},
+            {"label":"external", "secret":"must-not-cross-ffi", "caps":["shell"]},
+            {"label":"worker", "ephemeral":true, "principalExpires":1},
         ]).to_string()).unwrap();
         let devices = core.devices().unwrap();
         assert_eq!(devices[0].relationship, DeviceRelationship::Paired);
@@ -913,15 +913,15 @@ mod tests {
         crate::owner_key::bootstrap_registry(root.path()).unwrap();
         let owner = filament_peerloop::owner_authority::load_owner_device_signer(root.path()).unwrap();
         let cert = DeviceCert::certify_with(&owner, [7; 32], 1, 1).unwrap();
-        let record = json!({"name":"old-laptop", "deviceCert":cert.to_json()});
+        let record = json!({"label":"old-laptop", "deviceCert":cert.to_json()});
         let device = project(&record, &store, 3).unwrap();
         assert_eq!(device.relationship, DeviceRelationship::Fleet);
         assert_eq!(device.actions[1].state, AccessState::Blocked);
         // Personal and external invitations both have delegated bounds; those
         // bounds are not a relationship classification.
-        let personal = json!({"name":"personal", "deviceCert":cert.to_json(), "principalKind":"delegated", "secret":"pair"});
+        let personal = json!({"label":"personal", "deviceCert":cert.to_json(), "principalKind":"delegated", "secret":"pair"});
         assert_eq!(project(&personal, &store, 3).unwrap().relationship, DeviceRelationship::Fleet);
-        let external = json!({"name":"external", "deviceCert":cert.to_json(), "principalKind":"delegated", "invitedAs":"person", "secret":"pair"});
+        let external = json!({"label":"external", "deviceCert":cert.to_json(), "principalKind":"delegated", "invitedAs":"person", "secret":"pair"});
         assert_eq!(project(&external, &store, 3).unwrap().relationship, DeviceRelationship::Paired);
     }
 
@@ -929,7 +929,7 @@ mod tests {
     fn a_served_grant_is_pending_not_working_access() {
         let root = tempfile::tempdir().unwrap();
         let store = DeviceStore::open(root.path());
-        let record = json!({"name":"alpha", "secret":"s".repeat(64), "deviceCert": {
+        let record = json!({"label":"alpha", "secret":"s".repeat(64), "deviceCert": {
             "devicePub": hex::encode([7u8; 32]), "userPub": hex::encode([8u8; 32]),
             "expires": u64::MAX, "issued": 1, "sig": hex::encode([0u8; 64]),
         }});
@@ -956,7 +956,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = DeviceStore::open(root.path());
         let record = json!({
-            "name":"guest",
+            "label":"guest",
             "secret":"s".repeat(64),
             "principalKind":"delegated",
             "principalCeiling":["shell"],
@@ -999,14 +999,14 @@ mod tests {
             issued: 0,
             sig: [0; 64],
         };
-        filament_peerloop::recv::store::write_devices_json(&root.path(), json!([{"name":"beta", "secret":"s".repeat(64), "deviceCert":cert.to_json()}]).to_string())
+        filament_peerloop::recv::store::write_devices_json(&root.path(), json!([{"label":"beta", "secret":"s".repeat(64), "deviceCert":cert.to_json()}]).to_string())
         .unwrap();
         std::fs::write(
             root.path().join(filament_peerloop::recv::store::KEY_REVOCATIONS_FILE),
             json!([{
                 "devicePub": hex::encode(cert.device_pub),
                 "certExpires": now + 1_000,
-                "name": "beta",
+                "label": "beta",
                 "revokedAt": now,
             }])
             .to_string(),
@@ -1061,9 +1061,9 @@ mod tests {
         drop(ps);
         // This phone also holds a pairing record for build1 under the name it joined with.
         let cert = DeviceCert { device_pub: build1, user_pub: [1; 32], expires: u64::MAX / 2, issued: 1, sig: [0; 64] };
-        std::fs::write(
-            dir.path().join(filament_peerloop::recv::store::DEVICES_FILE),
-            json!([{"name": "build-1", "deviceCert": cert.to_json()}]).to_string(),
+        filament_peerloop::recv::store::write_devices_json(
+            dir.path(),
+            json!([{"label": "build-1", "deviceCert": cert.to_json()}]).to_string(),
         )
         .unwrap();
         let core = Core::open(dir.path()).unwrap();
@@ -1128,7 +1128,7 @@ mod tests {
         let cert = DeviceCert { device_pub: legacy, user_pub: [1; 32], expires: u64::MAX / 2, issued: 1, sig: [0; 64] };
         filament_peerloop::recv::store::write_devices_json(
             dir.path(),
-            json!([{"name": "build-1", "deviceCert": cert.to_json()}]).to_string(),
+            json!([{"label": "build-1", "deviceCert": cert.to_json()}]).to_string(),
         )
         .unwrap();
         let core = Core::open(dir.path()).unwrap();

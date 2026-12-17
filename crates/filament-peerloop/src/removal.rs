@@ -698,7 +698,7 @@ mod tests {
 
     fn record(name: &str, cert: &DeviceCert, revoked: bool) -> Value {
         let mut record = json!({
-            "name": name,
+            "label": name,
             "secret": "s".repeat(64),
             "deviceCert": cert.to_json(),
             "caps": ["transfer"],
@@ -981,10 +981,10 @@ mod tests {
         let store = root.store();
         write_devices(
             root.path(),
-            &[json!({"name": "beta", "secret": "s".repeat(64)})],
+            &[json!({"label": "beta", "secret": "s".repeat(64)})],
         );
         let plan = plan_removal(
-            &json!({"name": "beta", "secret": "s".repeat(64)}),
+            &json!({"label": "beta", "secret": "s".repeat(64)}),
             None,
             Some([0x22u8; 32]),
             RemovalMode::Forget,
@@ -1030,7 +1030,7 @@ mod tests {
         let cert = cert(0x11, [0x22u8; 32], 1_000);
         // A record whose name says one thing and whose cert says another still
         // plans by the key.
-        let stale_name = json!({"name": "renamed", "deviceCert": cert.to_json()});
+        let stale_name = json!({"label": "renamed", "deviceCert": cert.to_json()});
         let plan = plan_removal(
             &stale_name,
             Some(&cert),

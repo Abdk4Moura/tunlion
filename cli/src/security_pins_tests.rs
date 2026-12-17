@@ -80,8 +80,8 @@ fn name_pinned_by_other_names_only_a_different_key_under_that_name() {
         write_devices(
             dir,
             json!([
-                {"name": "laptop", "secret": "s1", "deviceCert": cert(&u, a).to_json()},
-                {"name": "phone", "secret": "s2"}
+                {"label": "laptop", "secret": "s1", "deviceCert": cert(&u, a).to_json()},
+                {"label": "phone", "secret": "s2"}
             ]),
         );
         assert!(name_pinned_by_other("laptop", &hex::encode(b)), "a different key took a pinned name");
@@ -99,7 +99,7 @@ fn unreadable_devices_store_is_not_overwritten() {
         let garbage = vec![0xffu8, 0xfe, 0x00, 0x7b];
         std::fs::write(&p, &garbage).unwrap();
         let r = crate::devices_store::with_devices_mut(|arr| {
-            arr.push(json!({"name": "intruder"}));
+            arr.push(json!({"label": "intruder"}));
             Ok(())
         });
         assert!(r.is_err(), "a write proceeded over an unreadable store");
@@ -112,8 +112,8 @@ fn unreadable_devices_store_is_not_overwritten() {
 #[test]
 fn colliding_new_device_gets_a_fresh_name() {
     let mut arr = vec![
-        json!({"name": "Laptop", "secret": "s1"}),
-        json!({"name": "laptop-2", "secret": "s2"}),
+        json!({"label": "Laptop", "secret": "s1"}),
+        json!({"label": "laptop-2", "secret": "s2"}),
     ];
     let got = crate::devices_store::upsert_peer_record(&mut arr, "laptop", Some("s3"), None, None, None, None, None);
     assert_eq!(got, "laptop-3");

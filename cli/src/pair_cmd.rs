@@ -67,7 +67,7 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
     let owner_name = filament_peerloop::own_enrol::claimed_name(grant["owner_name"].as_str().unwrap_or("owner"));
     crate::platform::SecretFile::write_str(
         &local_device_cert_path(),
-        &serde_json::to_string_pretty(&json!({ "name": owner_name, "cert": cert.to_json() }))?,
+        &serde_json::to_string_pretty(&json!({ "label": owner_name, "cert": cert.to_json() }))?,
     )?;
     // The meeting point.
     if let Some(rv) = grant["fleet_rv"].as_str() {
@@ -212,9 +212,9 @@ mod relationship_tests {
             })
         };
         let records = vec![
-            serde_json::json!({"name": "u2-a", "deviceCert": cert(owner)}),
-            serde_json::json!({"name": "carol", "deviceCert": cert([8u8; 32])}),
-            serde_json::json!({"name": "plain"}),
+            serde_json::json!({"label": "u2-a", "deviceCert": cert(owner)}),
+            serde_json::json!({"label": "carol", "deviceCert": cert([8u8; 32])}),
+            serde_json::json!({"label": "plain"}),
         ];
         assert!(names_own_device(&records, "u2-a", &owner));
         assert!(names_own_device(&records, "U2-A", &owner));
@@ -1308,7 +1308,7 @@ async fn pair_with_purpose(
     sess.emit(
         &sio,
         "join",
-        json!({ "room": solo, "name": display_name(), "uid": my_uid }),
+        json!({ "room": solo, "label": display_name(), "uid": my_uid }),
     )
     .await;
     // A code that looks like a one-time TRANSFER code (word-word-NNN, 2-3 digit
@@ -2096,7 +2096,7 @@ async fn pair_with_purpose(
                         // pairing became, in the result line.
                         if for_program && failed.is_none() {
                             if let Some(w) = outcome_word(&outcome, owner_asked_own, certified_here, same_person || same_identity_member) {
-                                ui::json_out(&json!({ "ok": true, "verb": "add", "name": n, "outcome": w }));
+                                ui::json_out(&json!({ "ok": true, "verb": "add", "label": n, "outcome": w }));
                             }
                         }
                         if expose_x.should_linger() && issued_mesh_enrol.is_none() {
@@ -2427,7 +2427,7 @@ async fn pair_with_purpose(
                 sess.emit(
                     &sio,
                     "join",
-                    json!({ "room": room, "name": display_name(), "uid": my_uid }),
+                    json!({ "room": room, "label": display_name(), "uid": my_uid }),
                 )
                 .await;
             }

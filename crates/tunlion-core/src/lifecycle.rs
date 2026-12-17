@@ -174,13 +174,13 @@ impl Core {
         // or the name the record carries.
         let shown = crate::devices::device_entries(&self.dir, &store, &self.live_links().said)?;
         let entry = shown.iter().find(|e| {
-            e.record["name"].as_str() == Some(name) || e.record["recordName"].as_str() == Some(name)
+            filament_peerloop::recv::store::record_label(&e.record) == Some(name) || e.record["recordName"].as_str() == Some(name)
         });
         if let Some(entry) = entry.filter(|e| e.member_key.is_some()) {
             // A member the owner enrolled and no record here holds: there is
             // nothing on this device to remove. Only the owner's key removes it.
             if mode != RemovalMode::Restore {
-                let shown_name = entry.record["name"].as_str().unwrap_or(name);
+                let shown_name = filament_peerloop::recv::store::record_label(&entry.record).unwrap_or(name);
                 return Err(CoreError::Usage(format!(
                     "'{shown_name}' is one of your owner's devices, so only a device that holds the owner key can remove it (tunlion remove {shown_name})"
                 )));

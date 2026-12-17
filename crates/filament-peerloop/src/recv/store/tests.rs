@@ -10,7 +10,7 @@ fn stale_provisional_identities_are_collected_and_fresh_ones_kept() {
     let write = |name: &str, at: u64| {
         std::fs::write(
             dir.join(format!("provisional_{name}.json")),
-            serde_json::json!({"name": name, "storedAt": at}).to_string(),
+            serde_json::json!({"label": name, "storedAt": at}).to_string(),
         )
         .unwrap();
     };
@@ -147,7 +147,7 @@ mod receive_history_tests {
         assert_eq!(store.prune_held(&mut held).len(), 2);
         assert!(held.is_empty());
 
-        crate::recv::store::write_devices_json(&root.path(), r#"[{"name":"a","secret":"s-a"}]"#)
+        crate::recv::store::write_devices_json(&root.path(), r#"[{"label":"a","secret":"s-a"}]"#)
         .unwrap();
         let mut held = vec![("a".into(), "s-a".into()), ("b".into(), "s-b".into())];
         assert_eq!(
@@ -160,7 +160,7 @@ mod receive_history_tests {
 
         // A rename of the same secret follows the current name; it is not a
         // removal and must not leave the old name authorizing the new record.
-        crate::recv::store::write_devices_json(&root.path(), r#"[{"name":"renamed","secret":"s-a"}]"#)
+        crate::recv::store::write_devices_json(&root.path(), r#"[{"label":"renamed","secret":"s-a"}]"#)
         .unwrap();
         let mut held = vec![("a".into(), "s-a".into())];
         assert!(store.prune_held(&mut held).is_empty());
@@ -203,7 +203,7 @@ mod store_guards {
         let store = DeviceStore::open(&root);
         store
             .with_devices_mut(|arr| {
-                arr.push(json!({"name": "base", "secret": "s0"}));
+                arr.push(json!({"label": "base", "secret": "s0"}));
                 Ok(())
             })
             .unwrap();
@@ -217,7 +217,7 @@ mod store_guards {
                 barrier.wait();
                 store
                     .with_devices_mut(|arr| {
-                        arr.push(json!({"name": format!("w{i}"), "secret": format!("s{i}")}));
+                        arr.push(json!({"label": format!("w{i}"), "secret": format!("s{i}")}));
                         Ok(())
                     })
                     .unwrap();
@@ -229,7 +229,7 @@ mod store_guards {
         let names: Vec<String> = store
             .devices_records()
             .iter()
-            .filter_map(|d| d["name"].as_str().map(str::to_string))
+            .filter_map(|d| d["label"].as_str().map(str::to_string))
             .collect();
         assert!(names.contains(&"base".to_string()));
         assert!(names.contains(&"w0".to_string()));
@@ -267,7 +267,7 @@ mod store_guards {
             if role == "verb" {
                 store
                     .with_devices_mut(|arr| {
-                        let d = arr.iter_mut().find(|d| d["name"] == "bravo").unwrap();
+                        let d = arr.iter_mut().find(|d| d["label"] == "bravo").unwrap();
                         d["writes"] = json!(d["writes"].as_u64().unwrap() + 1);
                         Ok(())
                     })
@@ -294,8 +294,8 @@ mod store_guards {
         let store = DeviceStore::open(&root);
         store
             .with_devices_mut(|arr| {
-                arr.push(json!({"name": "bravo", "secret": "sb", "writes": 0}));
-                arr.push(json!({"name": "charlie", "secret": "sc"}));
+                arr.push(json!({"label": "bravo", "secret": "sb", "writes": 0}));
+                arr.push(json!({"label": "charlie", "secret": "sc"}));
                 Ok(())
             })
             .unwrap();
@@ -352,7 +352,7 @@ mod store_guards {
         let writes = store
             .devices_records()
             .iter()
-            .find(|d| d["name"] == "bravo")
+            .find(|d| d["label"] == "bravo")
             .and_then(|d| d["writes"].as_u64());
         assert_eq!(
             writes,
@@ -387,16 +387,16 @@ mod store_guards {
         let p = store.devices_path();
         let (gone, kept) = ("ab".repeat(32), "cd".repeat(32));
         crate::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&json!([
-            {"name": "declinedev", "secret": gone},
-            {"name": "laptop", "secret": kept},
-            {"name": "browser-only"},
+            {"label": "declinedev", "secret": gone},
+            {"label": "laptop", "secret": kept},
+            {"label": "browser-only"},
         ])).unwrap()).unwrap();
         store.devices_remove("declinedev").unwrap();
         let bak = std::fs::read_to_string(backup_path(&p)).unwrap();
         assert!(!bak.contains(&gone) && !bak.contains("declinedev"), "{bak}");
         assert!(bak.contains(&kept) && bak.contains("browser-only"), "the rest is still the last good copy: {bak}");
         // A rename keeps the secret, so the record stays restorable.
-        store.with_devices_mut(|arr| { arr[0]["name"] = json!("laptop-2"); Ok(()) }).unwrap();
+        store.with_devices_mut(|arr| { arr[0]["label"] = json!("laptop-2"); Ok(()) }).unwrap();
         let bak = std::fs::read_to_string(backup_path(&p)).unwrap();
         assert!(bak.contains(&kept) && bak.contains("\"laptop\""), "{bak}");
         let _ = std::fs::remove_dir_all(&root);
@@ -447,7 +447,7 @@ mod store_guards {
         let user = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
         let cert = DeviceCert::certify_with(&user, [7u8; 32], now_secs(), 60).unwrap();
         store
-            .write_local_device_cert_record(&json!({"name": "joined", "cert": cert.to_json()}))
+            .write_local_device_cert_record(&json!({"label": "joined", "cert": cert.to_json()}))
             .unwrap();
         assert_eq!(
             store.owner_pub_for_resources(None),
@@ -1223,12 +1223,12 @@ mod sibling_mesh_standing {
         let now = now_secs();
         let me = DeviceCert::certify_with(&owner, [1u8; 32], now, 3600).unwrap();
         store
-            .write_local_device_cert_record(&json!({"name": "me", "cert": me.to_json()}))
+            .write_local_device_cert_record(&json!({"label": "me", "cert": me.to_json()}))
             .unwrap();
         let sib = [2u8; 32];
         let sib_cert = DeviceCert::certify_with(&owner, sib, now, 3600).unwrap();
         crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
-                {"name": "sib", "deviceCert": sib_cert.to_json(), "caps": []},
+                {"label": "sib", "deviceCert": sib_cert.to_json(), "caps": []},
             ]))
             .unwrap(),
         )
@@ -1258,7 +1258,7 @@ mod sibling_mesh_standing {
         store
             .devices_records()
             .iter()
-            .filter_map(|r| r["name"].as_str().map(str::to_string))
+            .filter_map(|r| r["label"].as_str().map(str::to_string))
             .collect()
     }
 
@@ -1391,8 +1391,8 @@ mod sibling_mesh_standing {
         std::fs::write(
             j.store.devices_path(),
             serde_json::to_string(&json!([
-                {"name": "paired", "secret": "ab".repeat(32), "deviceCert": paired.to_json()},
-                {"name": "revoked", "deviceCert": revoked.to_json(), "certRevoked": true},
+                {"label": "paired", "secret": "ab".repeat(32), "deviceCert": paired.to_json()},
+                {"label": "revoked", "deviceCert": revoked.to_json(), "certRevoked": true},
             ]))
             .unwrap(),
         )
@@ -1504,7 +1504,7 @@ mod ephemeral_records {
         store
             .devices_records()
             .iter()
-            .filter_map(|r| r["name"].as_str().map(str::to_string))
+            .filter_map(|r| r["label"].as_str().map(str::to_string))
             .collect()
     }
 
@@ -1603,7 +1603,7 @@ mod forget_admission_precedence {
         let key = [0x5au8; 32];
         let now = now_secs();
         crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
-                {"name": "guest", "deviceCert": {"devicePub": hex::encode(key)}, "caps": []},
+                {"label": "guest", "deviceCert": {"devicePub": hex::encode(key)}, "caps": []},
             ]))
             .unwrap(),
         )
@@ -1612,7 +1612,7 @@ mod forget_admission_precedence {
         std::fs::write(
             revocations.path(),
             serde_json::to_string(&json!([
-                {"devicePub": hex::encode(key), "certExpires": now + 3600, "revokedAt": now, "name": "guest"},
+                {"devicePub": hex::encode(key), "certExpires": now + 3600, "revokedAt": now, "label": "guest"},
             ]))
             .unwrap(),
         )
@@ -1631,7 +1631,7 @@ mod forget_admission_precedence {
         std::fs::remove_file(revocations.path()).unwrap();
         crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
                 {
-                    "name": "guest",
+                    "label": "guest",
                     "deviceCert": {"devicePub": hex::encode(key)},
                     "certRevoked": true,
                     "caps": [],
@@ -1921,7 +1921,7 @@ mod pairing_by_key {
     }
 
     fn pending_json(name: &str, secret: &str, since: u64) -> serde_json::Value {
-        json!({"name": name, "secret": secret, "pendingSince": since})
+        json!({"label": name, "secret": secret, "pendingSince": since})
     }
 
     /// A pending record lives for the pairing ceremony's one lifetime. Past it,
@@ -1941,7 +1941,7 @@ mod pairing_by_key {
             serde_json::to_string(&json!([
                 pending_json("old", &old, now - PAIR_CEREMONY_SECS - 1),
                 pending_json("fresh", &fresh, now - 5),
-                {"name": "bound", "secret": bound, "deviceCert": cert(0x33).to_json(), "pendingSince": 1},
+                {"label": "bound", "secret": bound, "deviceCert": cert(0x33).to_json(), "pendingSince": 1},
             ]))
             .unwrap(),
         )
@@ -1980,7 +1980,7 @@ mod store_format {
         // Written by hand, without the marker a current store carries.
         std::fs::write(
             dir.join(DEVICES_FILE),
-            serde_json::json!([{"name": "laptop", "secret": "ab".repeat(32), "caps": ["transfer"]}]).to_string(),
+            serde_json::json!([{"label": "laptop", "secret": "ab".repeat(32), "caps": ["transfer"]}]).to_string(),
         )
         .unwrap();
     }

@@ -1917,14 +1917,24 @@ pub fn write_devices_json(dir: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std:
     create_private_dir_all(dir)?;
     std::fs::write(dir.join(FORMAT_FILE), FORMAT_CURRENT)?;
     // A fixture that names a record's certificate gets the `deviceKey` the
-    // store would have written beside it; the store itself reads only that.
+    // store would have written beside it, and a record named the old way gets
+    // its `label`; the store itself reads only those.
     let mut data = data.as_ref().to_vec();
     if let Ok(Value::Array(mut records)) = serde_json::from_slice::<Value>(&data) {
         let mut changed = false;
-        for r in records.iter_mut().filter(|r| r["deviceKey"].is_null()) {
-            if let Some(k) = r["deviceCert"]["devicePub"].as_str().map(str::to_string) {
-                r["deviceKey"] = json!(k);
-                changed = true;
+        for r in records.iter_mut() {
+            if r["deviceKey"].is_null() {
+                if let Some(k) = r["deviceCert"]["devicePub"].as_str().map(str::to_string) {
+                    r["deviceKey"] = json!(k);
+                    changed = true;
+                }
+            }
+            // A fixture written with the old field name gets the label field.
+            if r[LABEL_FIELD].is_null() {
+                if let Some(n) = r.as_object_mut().and_then(|o| o.remove("name")) {
+                    r[LABEL_FIELD] = n;
+                    changed = true;
+                }
             }
         }
         if changed {

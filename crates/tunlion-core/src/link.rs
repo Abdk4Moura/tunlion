@@ -65,7 +65,7 @@ impl Core {
     pub fn device_facts(&self, name: &str) -> Result<Option<DeviceFacts>, CoreError> {
         let store = DeviceStore::open(&self.dir);
         let Some(entry) = crate::devices::device_entries(&self.dir, &store, &self.live_links().said)?.into_iter().find(|e| {
-            e.record["name"].as_str() == Some(name) || e.record["recordName"].as_str() == Some(name)
+            filament_peerloop::recv::store::record_label(&e.record) == Some(name) || e.record["recordName"].as_str() == Some(name)
         }) else {
             return Ok(None);
         };

@@ -103,7 +103,7 @@ mod row_names_tests {
     /// A1).
     #[test]
     fn every_listed_row_gets_a_perms_name() {
-        let rows = vec![json!({"name": "bravo", "tier": "MESH"}), json!({"name": "pop"}), json!({"tier": "FLEET"})];
+        let rows = vec![json!({"label": "bravo", "tier": "MESH"}), json!({"label": "pop"}), json!({"tier": "FLEET"})];
         assert_eq!(row_names(&rows), vec!["bravo", "pop"]);
     }
 }

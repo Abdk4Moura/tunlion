@@ -582,7 +582,7 @@ pub fn record_label(record: &Value) -> Option<&str> {
 }
 
 /// The record's label field. The one place its name is spelled.
-pub const LABEL_FIELD: &str = "name";
+pub const LABEL_FIELD: &str = filament_id::RECORD_LABEL_FIELD;
 
 /// Give a record its label (a rename, or a new record's first label).
 pub fn set_record_label(record: &mut Value, label: &str) {

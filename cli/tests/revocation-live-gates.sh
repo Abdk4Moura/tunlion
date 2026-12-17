@@ -200,7 +200,7 @@ GAMMA=gamma
 DG="$WORK/$GAMMA"
 say "IA: a fresh invitation enrols (positive control for the join path)"
 enroll_delegate "$GAMMA" --allow transfer
-if grep -q "\"name\": *\"$GAMMA\"" "$DA/devices.json"; then
+if grep -q "\"label\": *\"$GAMMA\"" "$DA/devices.json"; then
   ok "gateIA: a fresh invitation enrolled '$GAMMA'"
 else
   bad "gateIA: the fresh invitation did not enrol '$GAMMA'"
@@ -225,7 +225,7 @@ mkdir -p "$WORK/$GAMMA-newkey"
 fs_bounded 45 env TUNLION_CONFIG_DIR="$WORK/$GAMMA-newkey" "$BIN" --server "$SERVER" \
   join --invite-file "$WORK/$GAMMA-inv.txt" --name "$GAMMA" --no-interactive >"$WORK/IB.out" 2>&1
 stIB=$(fs_state); rcIB=$(fs_rc)
-REC_IB=$(grep -c "\"name\": *\"$GAMMA" "$DA/devices.json" || true)
+REC_IB=$(grep -c "\"label\": *\"$GAMMA" "$DA/devices.json" || true)
 echo "## (replay, new key) state=$stIB rc=$rcIB records=$REC_IB"
 if [ "$stIB" = "err" ] && grep -qi "already been used" "$WORK/IB.out" && [ "$REC_IB" = "0" ]; then
   ok "gateIB: the used invitation was refused for a new key ('already been used'), nothing enrolled"
@@ -239,7 +239,7 @@ say "IC: the used invitation is refused for the SAME device key"
 fs_bounded 45 env TUNLION_CONFIG_DIR="$WORK/$GAMMA-samekey" "$BIN" --server "$SERVER" \
   join --invite-file "$WORK/$GAMMA-inv.txt" --name "$GAMMA" --no-interactive >"$WORK/IC.out" 2>&1
 stIC=$(fs_state); rcIC=$(fs_rc)
-REC_IC=$(grep -c "\"name\": *\"$GAMMA" "$DA/devices.json" || true)
+REC_IC=$(grep -c "\"label\": *\"$GAMMA" "$DA/devices.json" || true)
 echo "## (replay, same key) state=$stIC rc=$rcIC records=$REC_IC"
 if [ "$stIC" = "err" ] && grep -qiE "already been used|revoked" "$WORK/IC.out" && [ "$REC_IC" = "0" ]; then
   ok "gateIC: the used invitation was refused for the same key, nothing enrolled"
@@ -251,7 +251,7 @@ fi
 # ==================================================================== GATE ID ==
 say "ID: on the restarted owner, a fresh invitation still enrols"
 enroll_delegate delta --allow transfer
-if grep -q "\"name\": *\"delta\"" "$DA/devices.json"; then
+if grep -q "\"label\": *\"delta\"" "$DA/devices.json"; then
   ok "gateID: a fresh invitation enrolled on the restarted owner, so IB/IC were the burn"
 else
   bad "gateID: the restarted owner enrolled nothing, so IB/IC prove nothing"

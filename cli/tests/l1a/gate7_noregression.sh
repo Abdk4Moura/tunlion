@@ -43,10 +43,11 @@ fi
 SECRET="$(head -c 32 /dev/urandom | xxd -p -c 64)"
 mkdir -p "$T/g7/cfgA" "$T/g7/cfgB"
 cat > "$T/g7/cfgA/devices.json" <<EOF
-[{"name":"bob","secret":"$SECRET","v":2,"caps":["transfer"],"addedAt":1700000000}]
+[{"label":"bob","secret":"$SECRET","v":2,"caps":["transfer"],"addedAt":1700000000}]
 EOF
+printf pairings-by-key-1 > "$T/g7/cfgA/devices.format"; printf pairings-by-key-1 > "$T/g7/cfgB/devices.format"
 cat > "$T/g7/cfgB/devices.json" <<EOF
-[{"name":"alice","secret":"$SECRET","v":2,"caps":["transfer"],"addedAt":1700000000}]
+[{"label":"alice","secret":"$SECRET","v":2,"caps":["transfer"],"addedAt":1700000000}]
 EOF
 
 TUNLION_CONFIG_DIR=$T/g7/cfgA TUNLION_NAME=alice "$BIN" --server "$SERVER" up --dir "$T/g7/upA" </dev/null >"$T/g7/upA.log" 2>&1 &

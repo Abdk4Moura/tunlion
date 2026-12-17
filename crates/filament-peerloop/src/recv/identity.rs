@@ -533,7 +533,7 @@ impl IdentityService {
             .store
             .local_device_cert_record()
             .as_ref()
-            .and_then(|r| crate::recv::store::record_label(&r).map(str::to_string))
+            .and_then(|local| local["name"].as_str().map(str::to_string))
             .unwrap_or_default();
         let body = json!({ "name": name, "cert": fresh.to_json() });
         match self.store.write_local_device_cert_record(&body) {

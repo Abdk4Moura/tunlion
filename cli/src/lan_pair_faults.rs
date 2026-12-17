@@ -63,7 +63,7 @@ impl ConfigDir {
     }
 
     fn record<'a>(&self, records: &'a [Value], name: &str) -> Option<&'a Value> {
-        records.iter().find(|d| d["name"].as_str() == Some(name))
+        records.iter().find(|d| d["label"].as_str() == Some(name))
     }
 }
 
@@ -208,13 +208,13 @@ async fn provisional_failure_keeps_the_durable_record_and_sends_no_ack() {
     let secret = "same-pair-secret";
     cfg.write_devices(&json!([
         {
-            "name": "laptop",
+            "label": "laptop",
             "secret": secret,
             "deviceCert": cert.to_json(),
             "caps": ["transfer"],
             "v": 2
         },
-        {"name": "phone", "secret": "phone-secret", "caps": ["transfer"], "v": 2}
+        {"label": "phone", "secret": "phone-secret", "caps": ["transfer"], "v": 2}
     ]));
 
     // A real filesystem failure at the provisional path, not a mock: the
@@ -462,7 +462,7 @@ fn a_missing_pair_used_token_cannot_reach_the_real_store() {
 
 impl ConfigDir {
     fn device_exists(&self, name: &str) -> bool {
-        self.devices().iter().any(|d| d["name"].as_str() == Some(name))
+        self.devices().iter().any(|d| d["label"].as_str() == Some(name))
     }
 }
 

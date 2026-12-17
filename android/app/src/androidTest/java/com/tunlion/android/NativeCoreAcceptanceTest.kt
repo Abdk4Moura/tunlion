@@ -47,8 +47,8 @@ class NativeCoreAcceptanceTest {
             CoreSession.open(config.absolutePath).use { core ->
                 File(config, "devices.format").writeText("pairings-by-key-1")
                 File(config, "devices.json").writeText(
-                    """[{"name":"external","secret":"must-not-cross-ffi","caps":["shell"]},""" +
-                        """{"name":"worker","ephemeral":true,"principalExpires":1}]""")
+                    """[{"label":"external","secret":"must-not-cross-ffi","caps":["shell"]},""" +
+                        """{"label":"worker","ephemeral":true,"principalExpires":1}]""")
                 val devices = core.devices()
                 val external = devices.single { it.name == "external" }
                 assertEquals(DeviceRelationship.PAIRED, external.relationship)

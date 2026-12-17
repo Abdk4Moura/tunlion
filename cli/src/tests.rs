@@ -525,7 +525,7 @@ fn stored_user_key(dir: &std::path::Path, name: &str) -> Option<String> {
     let raw = std::fs::read_to_string(dir.join(filament_peerloop::recv::store::DEVICES_FILE)).ok()?;
     let arr: Vec<Value> = serde_json::from_str(&raw).ok()?;
     arr.into_iter()
-        .find(|d| d["name"].as_str() == Some(name))
+        .find(|d| d["label"].as_str() == Some(name))
         .and_then(|d| d["userKey"].as_str().map(|s| s.to_string()))
 }
 
@@ -586,7 +586,7 @@ fn cert_only_upsert_preserves_principal_ceiling() {
     let dir = td("ceiling-pin");
     // Seed a delegated record carrying a ceiling, as join/certify would.
     let rec = serde_json::json!({
-        "name": "spoke",
+        "label": "spoke",
         "principalKind": "delegated",
         "principalCeiling": ["transfer", "shell"],
         "deviceCert": {
@@ -614,7 +614,7 @@ fn cert_only_upsert_preserves_principal_ceiling() {
     .unwrap();
     let raw = std::fs::read_to_string(dir.join(filament_peerloop::recv::store::DEVICES_FILE)).unwrap();
     let arr: Vec<Value> = serde_json::from_str(&raw).unwrap();
-    let got = arr.iter().find(|d| d["name"] == "spoke").unwrap();
+    let got = arr.iter().find(|d| d["label"] == "spoke").unwrap();
     assert_eq!(
         got["principalCeiling"],
         serde_json::json!(["transfer", "shell"]),
@@ -635,7 +635,7 @@ fn upsert_refuses_cert_reanchor_under_existing_name() {
     let _guard = lock_test_config();
     let dir = td("reanchor");
     let victim = serde_json::json!({
-        "name": "laptop",
+        "label": "laptop",
         "principalKind": "delegated",
         "principalCeiling": ["transfer", "shell"],
         "deviceKey": hex::encode([0xa1u8; 32]),
@@ -829,8 +829,8 @@ fn require_known_device_names_the_known_devices() {
     let sec = "b".repeat(64);
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
     filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&json!([
-            {"name": "homebox", "secret": sec},
-            {"name": "pixel", "secret": "c".repeat(64)},
+            {"label": "homebox", "secret": sec},
+            {"label": "pixel", "secret": "c".repeat(64)},
         ]))
         .unwrap(),
     )
@@ -942,8 +942,8 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
     std::fs::create_dir_all(&dir).unwrap();
     unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
     filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&json!([
-            {"name": "home-box", "secret": "b".repeat(64)},
-            {"name": "old box", "secret": "c".repeat(64)},
+            {"label": "home-box", "secret": "b".repeat(64)},
+            {"label": "old box", "secret": "c".repeat(64)},
         ]))
         .unwrap())
     .unwrap();
@@ -971,8 +971,8 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
     }
     // Two devices sharing the key: refused with both names, exit 3.
     filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&json!([
-            {"name": "home-box", "secret": "b".repeat(64)},
-            {"name": "home-b-ox", "secret": "c".repeat(64)},
+            {"label": "home-box", "secret": "b".repeat(64)},
+            {"label": "home-b-ox", "secret": "c".repeat(64)},
         ]))
         .unwrap())
     .unwrap();
@@ -1029,9 +1029,9 @@ fn revoked_reader_absent_field_is_not_revoked_but_missing_record_is() {
     let revoked = [0x22u8; 32];
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
     filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&json!([
-            {"name": "cleanbox", "secret": "b".repeat(64), "v": 2, "caps": ["transfer"],
+            {"label": "cleanbox", "secret": "b".repeat(64), "v": 2, "caps": ["transfer"],
              "deviceCert": {"devicePub": hex::encode(clean)}},
-            {"name": "revokedbox", "secret": "b".repeat(64), "v": 2, "caps": ["transfer"],
+            {"label": "revokedbox", "secret": "b".repeat(64), "v": 2, "caps": ["transfer"],
              "deviceCert": {"devicePub": hex::encode(revoked)}, "certRevoked": true},
         ]))
         .unwrap(),
@@ -1283,14 +1283,14 @@ fn devices_store_collision_auto_suffixes() {
     // When a name collision occurs, the new device gets auto-suffixed.
     // This prevents two devices from silently shadowing each other.
     let mut arr: Vec<serde_json::Value> =
-        serde_json::from_str(r#"[{"name":"host1","secret":"aaa"}]"#).unwrap();
+        serde_json::from_str(r#"[{"label":"host1","secret":"aaa"}]"#).unwrap();
     let new_secret = "bbb";
     let name = "host1";
     // Simulate collision handling (same logic as devices_store)
-    let final_name = if arr.iter().any(|d| d["name"].as_str() == Some(name)) {
+    let final_name = if arr.iter().any(|d| d["label"].as_str() == Some(name)) {
         let mut suffix = 2;
         let mut new_name = format!("{name}-{suffix}");
-        while arr.iter().any(|d| d["name"].as_str() == Some(&new_name)) {
+        while arr.iter().any(|d| d["label"].as_str() == Some(&new_name)) {
             suffix += 1;
             new_name = format!("{name}-{suffix}");
         }
@@ -1298,16 +1298,16 @@ fn devices_store_collision_auto_suffixes() {
     } else {
         name.to_string()
     };
-    arr.push(serde_json::json!({"name": &final_name, "secret": new_secret}));
+    arr.push(serde_json::json!({"label": &final_name, "secret": new_secret}));
     // Verify auto-suffix was applied
     assert_eq!(arr.len(), 2, "both entries preserved");
     assert_eq!(
-        arr[0]["name"].as_str().unwrap(),
+        arr[0]["label"].as_str().unwrap(),
         "host1",
         "original unchanged"
     );
     assert_eq!(
-        arr[1]["name"].as_str().unwrap(),
+        arr[1]["label"].as_str().unwrap(),
         "host1-2",
         "new device auto-suffixed"
     );
@@ -1317,14 +1317,14 @@ fn devices_store_collision_auto_suffixes() {
 fn devices_store_collision_increments_suffix() {
     // Multiple collisions should increment the suffix.
     let mut arr: Vec<serde_json::Value> = serde_json::from_str(
-        r#"[{"name":"host1","secret":"aaa"},{"name":"host1-2","secret":"bbb"}]"#,
+        r#"[{"label":"host1","secret":"aaa"},{"label":"host1-2","secret":"bbb"}]"#,
     )
     .unwrap();
     let name = "host1";
-    let final_name = if arr.iter().any(|d| d["name"].as_str() == Some(name)) {
+    let final_name = if arr.iter().any(|d| d["label"].as_str() == Some(name)) {
         let mut suffix = 2;
         let mut new_name = format!("{name}-{suffix}");
-        while arr.iter().any(|d| d["name"].as_str() == Some(&new_name)) {
+        while arr.iter().any(|d| d["label"].as_str() == Some(&new_name)) {
             suffix += 1;
             new_name = format!("{name}-{suffix}");
         }
@@ -1332,9 +1332,9 @@ fn devices_store_collision_increments_suffix() {
     } else {
         name.to_string()
     };
-    arr.push(serde_json::json!({"name": &final_name, "secret": "ccc"}));
+    arr.push(serde_json::json!({"label": &final_name, "secret": "ccc"}));
     assert_eq!(
-        arr[2]["name"].as_str().unwrap(),
+        arr[2]["label"].as_str().unwrap(),
         "host1-3",
         "suffix incremented"
     );
@@ -1662,7 +1662,7 @@ fn periodic_observation_keeps_idle_connected_device_live() {
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
     filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&json!([
             {
-                "name": "quietbox",
+                "label": "quietbox",
                 "secret": "b".repeat(64),
                 "v": 2,
                 "caps": ["transfer"],
@@ -1742,7 +1742,7 @@ fn sweep_marks_lapsed_and_keeps_evidence() {
     let now = 1_000_000u64;
     let delegated = |dpub: u8, overrides: &[(&str, serde_json::Value)]| -> Value {
         let mut v = json!({
-            "name": format!("dev-{}", dpub),
+            "label": format!("dev-{}", dpub),
             "secret": "b".repeat(64),
             "v": 2,
             "caps": ["transfer"],
@@ -1822,7 +1822,7 @@ fn fresh_join_bounds_win_over_revived_record() {
     };
     let cert = mk_cert(0xa1);
     let mut arr: Vec<Value> = vec![json!({
-        "name": "quietbox",
+        "label": "quietbox",
         "secret": "b".repeat(64),
         "v": 2,
         "caps": ["mount", "transfer"],
@@ -1868,7 +1868,7 @@ fn fresh_join_bounds_win_over_revived_record() {
 fn revoked_record_is_not_revivable_by_enrollment() {
     let mk_record = |state: Option<&str>, revoked: bool| -> Value {
         let mut v = json!({
-            "name": "quietbox",
+            "label": "quietbox",
             "secret": "b".repeat(64),
             "deviceCert": {
                 "devicePub": hex::encode([0x42u8; 32]),
@@ -1911,7 +1911,7 @@ fn revoked_record_is_not_revivable_by_enrollment() {
     unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
     filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&serde_json::json!([{
-            "name": "quietbox",
+            "label": "quietbox",
             "secret": "b".repeat(64),
             "v": 2,
             "caps": ["transfer"],
@@ -3426,7 +3426,7 @@ fn revoked_device_survives_cert_renewal() {
     let cert_a = mk_cert(0xa1);
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
     filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&serde_json::json!([{
-            "name": "quietbox",
+            "label": "quietbox",
             "secret": "b".repeat(64),
             "v": 2,
             "caps": ["transfer"],
@@ -3484,7 +3484,7 @@ fn mark_lapsed_now_frees_slot_and_keeps_evidence() {
     unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
     filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&serde_json::json!([{
-            "name": "quietbox",
+            "label": "quietbox",
             "secret": "b".repeat(64),
             "v": 2,
             "caps": ["transfer"],
@@ -3543,15 +3543,15 @@ fn joined_owner_record_finds_the_owner_not_self() {
     std::fs::write(
         dir.join("identity/device-cert.json"),
         serde_json::to_string(&serde_json::json!({
-            "name": "joinedbox",
+            "label": "joinedbox",
             "cert": mine.to_json(),
         }))
         .unwrap(),
     )
     .unwrap();
     filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&serde_json::json!([
-            { "name": "self",      "secret": "b".repeat(64), "deviceCert": mine.to_json() },
-            { "name": "ownerbox",  "secret": "c".repeat(64), "deviceCert": owner_cert.to_json() },
+            { "label": "self",      "secret": "b".repeat(64), "deviceCert": mine.to_json() },
+            { "label": "ownerbox",  "secret": "c".repeat(64), "deviceCert": owner_cert.to_json() },
         ]))
         .unwrap())
     .unwrap();
@@ -4020,7 +4020,7 @@ fn key_revocations_match_by_key_until_the_certificate_expires() {
     use crate::fleet_support::{key_revocation_in_force, load_key_revocations_at};
     let k = [0x11u8; 32];
     let entries = vec![serde_json::json!({
-        "devicePub": hex::encode(k), "certExpires": 500, "name": "laptop"
+        "devicePub": hex::encode(k), "certExpires": 500, "label": "laptop"
     })];
     assert!(key_revocation_in_force(&entries, &k, 100));
     assert!(
@@ -4074,8 +4074,8 @@ fn the_relink_chain_runs_against_a_store_and_keeps_the_old_key_revoked() {
     let old = identity::DeviceCert::certify_with(&uk, [0x51u8; 32], now, 30 * 86_400).unwrap();
     let new = identity::DeviceCert::certify_with(&uk, [0x52u8; 32], now, 30 * 86_400).unwrap();
     filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&serde_json::json!([
-            { "name": "p9-b",   "secret": "a".repeat(64), "deviceCert": old.to_json() },
-            { "name": "p9-b-2", "secret": "b".repeat(64), "deviceCert": new.to_json() },
+            { "label": "p9-b",   "secret": "a".repeat(64), "deviceCert": old.to_json() },
+            { "label": "p9-b-2", "secret": "b".repeat(64), "deviceCert": new.to_json() },
         ]))
         .unwrap())
     .unwrap();
@@ -4350,7 +4350,7 @@ fn the_default_device_name_comes_from_the_os_not_a_constant() {
 
 fn c1_seed(dir: &std::path::Path) -> String {
     let before = serde_json::to_string(&serde_json::json!([{
-        "name": "laptop",
+        "label": "laptop",
         "secret": "a".repeat(64),
         "v": 2,
         "caps": ["transfer", "shell", "mount"],
@@ -4432,7 +4432,7 @@ fn c1_owner_repair_still_rekeys() {
 #[test]
 fn c1_network_secret_lands_in_a_new_record() {
     let mut arr: Vec<Value> = serde_json::from_str(&format!(
-        r#"[{{"name":"Laptop","secret":"{}","caps":["transfer","shell"]}}]"#,
+        r#"[{{"label":"Laptop","secret":"{}","caps":["transfer","shell"]}}]"#,
         "a".repeat(64)
     ))
     .unwrap();
@@ -4479,9 +4479,9 @@ fn fleet_pair_fixture(
     let laptop = identity::DeviceCert::certify_with(&uk, [0x11u8; 32], now, 86400).unwrap();
     let desktop = identity::DeviceCert::certify_with(&uk, [0x22u8; 32], now, 86400).unwrap();
     filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&json!([
-            {"name": "laptop", "secret": "a".repeat(64), "v": 2, "caps": ["transfer"],
+            {"label": "laptop", "secret": "a".repeat(64), "v": 2, "caps": ["transfer"],
              "userKey": hex::encode(uk_pub), "deviceCert": laptop.to_json()},
-            {"name": "desktop", "secret": "b".repeat(64), "v": 2, "caps": ["transfer"],
+            {"label": "desktop", "secret": "b".repeat(64), "v": 2, "caps": ["transfer"],
              "userKey": hex::encode(uk_pub), "deviceCert": desktop.to_json()},
         ]))
         .unwrap())
@@ -4499,12 +4499,12 @@ fn join_leaves_a_certless_record_named_like_the_owner_untouched() {
     for (label, record) in [
         (
             "secret-only",
-            json!({"name": "owner", "secret": "a".repeat(64), "v": 2,
+            json!({"label": "owner", "secret": "a".repeat(64), "v": 2,
                    "caps": ["transfer", "shell"], "deniedCaps": []}),
         ),
         (
             "vouched",
-            json!({"name": "owner", "secret": "a".repeat(64), "v": 2,
+            json!({"label": "owner", "secret": "a".repeat(64), "v": 2,
                    "caps": ["transfer", "shell"], "introducedBy": "hub",
                    "userKey": hex::encode([0x41u8; 32])}),
         ),
@@ -4547,7 +4547,7 @@ fn join_updates_only_the_record_pinned_to_the_owner_key() {
     let owner_cert = cert_for(0x41, 0x42, now + 86400);
     // Re-join: the record pinned to the same device key is updated in place,
     // whatever it is called now.
-    let mut arr = vec![json!({"name": "renamed", "secret": "a".repeat(64), "v": 2,
+    let mut arr = vec![json!({"label": "renamed", "secret": "a".repeat(64), "v": 2,
                               "deviceKey": hex::encode(owner_cert.device_pub), "deviceCert": owner_cert.to_json()})];
     let stored = crate::devices_store::place_joined_owner(
         &mut arr,
@@ -4564,7 +4564,7 @@ fn join_updates_only_the_record_pinned_to_the_owner_key() {
 
     // A record under the owner's name pinned to a DIFFERENT key is refused.
     let other = cert_for(0x41, 0x43, now + 86400);
-    let mut arr = vec![json!({"name": "owner", "secret": "a".repeat(64), "v": 2,
+    let mut arr = vec![json!({"label": "owner", "secret": "a".repeat(64), "v": 2,
                               "deviceKey": hex::encode(other.device_pub), "deviceCert": other.to_json()})];
     let before = arr.clone();
     assert!(crate::devices_store::place_joined_owner(
@@ -4865,8 +4865,8 @@ fn every_printed_relink_chain_runs_against_a_store() {
         let old = identity::DeviceCert::certify_with(&uk, [0x61u8; 32], now, 30 * 86_400).unwrap();
         let new = identity::DeviceCert::certify_with(&uk, [0x62u8; 32], now, 30 * 86_400).unwrap();
         filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&serde_json::json!([
-                { "name": "p9-b",   "secret": "a".repeat(64), "deviceCert": old.to_json() },
-                { "name": "p9-b-2", "secret": "b".repeat(64), "deviceCert": new.to_json() },
+                { "label": "p9-b",   "secret": "a".repeat(64), "deviceCert": old.to_json() },
+                { "label": "p9-b-2", "secret": "b".repeat(64), "deviceCert": new.to_json() },
             ]))
             .unwrap())
         .unwrap();
@@ -5012,7 +5012,7 @@ fn every_reenrolment_recipe_runs_as_printed_in_a_script() {
         let now = identity::now_secs();
         let live = identity::DeviceCert::certify_with(&uk, [0x63u8; 32], now, 30 * 86_400).unwrap();
         filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&serde_json::json!([
-                { "name": "p9-b", "secret": "c".repeat(64), "deviceCert": live.to_json() },
+                { "label": "p9-b", "secret": "c".repeat(64), "deviceCert": live.to_json() },
             ]))
             .unwrap())
         .unwrap();
@@ -5122,9 +5122,9 @@ fn a_barred_device_is_named_for_why_and_live_devices_are_not_barred() {
     let _cfg = scratch_config_dir("barred-device");
     let now = 1_000_000;
     let store = vec![
-        json!({ "name": "rev", "certRevoked": true }),
-        json!({ "name": "gone-by", "principalKind": "delegated", "principalExpires": 10, "principalCeiling": ["transfer"] }),
-        json!({ "name": "fine" }),
+        json!({ "label": "rev", "certRevoked": true }),
+        json!({ "label": "gone-by", "principalKind": "delegated", "principalExpires": 10, "principalCeiling": ["transfer"] }),
+        json!({ "label": "fine" }),
     ];
     assert_eq!(
         request_bar_in(&store, "rev", None, now),
@@ -5685,7 +5685,7 @@ fn this_device_is_in_the_one_resolver() {
 fn a_signed_name_wins_over_the_pairing_record_name() {
     use crate::device_names::{given_over_record_names, resolve_known, with_given_names, Known, Resolution};
     let key = [0x5a; 32];
-    let rec = serde_json::json!({"name": "mac", "deviceKey": hex::encode(key), "deviceCert": {"devicePub": hex::encode(key)}});
+    let rec = serde_json::json!({"label": "mac", "deviceKey": hex::encode(key), "deviceCert": {"devicePub": hex::encode(key)}});
     let given: std::collections::HashMap<[u8; 32], String> = [(key, "pop-os".to_string())].into();
     assert_eq!(given_over_record_names(&[rec], &given).get("mac").map(String::as_str), Some("pop-os"));
     let known = with_given_names(vec![Known { name: "mac".into(), key: Some(key), addr: None, is_self: false }], &given);
@@ -5805,8 +5805,8 @@ fn each_job_has_exactly_one_verb() {
 fn the_cli_reads_one_link_per_key_never_per_name() {
     let key = |b: u8| [b; 32];
     let links = json!({"ok": true, "links": [
-        {"name": "mac", "warm": true, "key": hex::encode(key(1)), "route": "relay"},
-        {"name": "mac", "warm": true, "key": hex::encode(key(2)), "route": "lan"},
+        {"label": "mac", "warm": true, "key": hex::encode(key(1)), "route": "relay"},
+        {"label": "mac", "warm": true, "key": hex::encode(key(2)), "route": "lan"},
     ]});
     let v = Some(&links);
     assert_eq!(warm_route_kind(v, Some(key(1))), Some("relay"));

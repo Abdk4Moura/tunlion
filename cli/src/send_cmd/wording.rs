@@ -273,9 +273,9 @@ mod revoked_send_tests {
     #[test]
     fn a_send_to_a_revoked_device_is_refused_as_revoked() {
         let records = vec![
-            json!({"name": "p9-b", "certRevoked": true}),
-            json!({"name": "laptop", "principalState": "revoked"}),
-            json!({"name": "desk", "certRevoked": false}),
+            json!({"label": "p9-b", "certRevoked": true}),
+            json!({"label": "laptop", "principalState": "revoked"}),
+            json!({"label": "desk", "certRevoked": false}),
         ];
         let r = revoked_send_refusal("p9-b", &records).expect("revoked is refused");
         assert!(r.contains("revoked") && !r.contains("offline"), "{r}");

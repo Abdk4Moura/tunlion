@@ -341,8 +341,7 @@ pub(crate) fn fleet_identity_pending(
 
 pub(crate) fn fleet_indexed_name(name: &str) -> bool {
     devices_store::store().devices_records().iter().any(|d| {
-        d["name"]
-            .as_str()
+        filament_peerloop::recv::store::record_label(d)
             .map(|n| n.eq_ignore_ascii_case(name))
             .unwrap_or(false)
             && d["secret"].as_str().is_none()
