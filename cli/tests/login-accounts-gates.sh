@@ -138,7 +138,9 @@ else
   run_exec "nobody@boxb" -- /bin/sh -c 'printf "%s %s" "$(id -un)" "$(id -u)"'
   WANT="nobody $(id -u nobody)"
   if [ "$RC" = "0" ] && [ "$OUT" = "$WANT" ]; then ok "R2: nobody@boxb ran as nobody (id matches)"; else bad "R2: rc=$RC out='$OUT' (wanted '$WANT')"; fi
-  grep -q "login: .* as nobody on " "$WORK/upR.log" && ok "R2: the login is logged once with the caller's key" || bad "R2: no login line in upR.log"
+  # A detached daemon logs to its own daemon.log (upR.log holds only what
+  # `up --detach` printed), and that file is root's.
+  "${AS_ROOT[@]}" grep -q "login: $KEYA as nobody on " "$DR/daemon.log" && ok "R2: the login is logged once with the caller's key" || bad "R2: no login line in $DR/daemon.log"
 
   # R3: the read-only socket, from another local account.
   RD=$(sudo -n -u nobody env RUNTIME_DIRECTORY="$RRT" "$BIN" devices --json 2>&1 | head -c 400)
