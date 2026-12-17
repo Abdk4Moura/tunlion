@@ -147,12 +147,15 @@ impl AccessSyncWaiter {
         }
     }
 
-    /// A link the one link verdict holds as not usable (Down, or gone: no
-    /// link is Down) ends its wait: that member learns the change when it
-    /// reconnects (gossip), and is reported so. A Suspect link is still usable
-    /// for continuity and is still waited on. No timer: the verdict decides.
+    /// A link that cannot carry the change now ends its wait: Down or gone (no
+    /// link is Down), or Dialing (no transport: a member whose daemon stopped
+    /// is redialled, never answered). That member learns the change when it
+    /// reconnects (gossip), and is reported so. Proving, Up and Suspect links
+    /// hold a transport and are still waited on. No timer: the verdict decides.
     pub(super) fn note_verdicts(&mut self, verdict: impl Fn(&str) -> filament_proto::link_liveness::Liveness) {
-        let gone: Vec<String> = self.pending.keys().filter(|p| !verdict(p).usable_for_continuity()).cloned().collect();
+        use filament_proto::link_liveness::Liveness;
+        let ended = |v: Liveness| !v.usable_for_continuity() || matches!(v, Liveness::Dialing);
+        let gone: Vec<String> = self.pending.keys().filter(|p| ended(verdict(p))).cloned().collect();
         for pid in gone {
             if let Some(key) = self.pending.remove(&pid) {
                 self.lost.push(key);
@@ -490,6 +493,26 @@ mod access_sync_waiter_tests {
     /// A partitioned member's link goes Down by the verdict: the wait for it
     /// ends (the member learns on reconnect) instead of lasting until the
     /// transport is torn down. Up and Suspect links are still waited on.
+    /// A member whose daemon stopped is redialled (Dialing, no transport): it
+    /// cannot answer, so the wait for it ends (fuzz: grant with the member
+    /// offline timed out).
+    #[tokio::test]
+    async fn a_dialing_link_ends_its_wait() {
+        let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let a = [1u8; 32];
+        let pending = [("pa".to_string(), a)].into_iter().collect();
+        let mut w = AccessSyncWaiter {
+            req: Req { kind: crate::control::ReqKind::AccessSync, sock },
+            pending,
+            confirmed: Vec::new(),
+            lost: Vec::new(),
+            closed: 0,
+        };
+        w.note_verdicts(|_| Liveness::Dialing);
+        assert!(w.done());
+        assert_eq!(w.lost, vec![a]);
+    }
+
     #[tokio::test]
     async fn a_link_the_verdict_holds_down_ends_its_wait() {
         let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
@@ -504,6 +527,8 @@ mod access_sync_waiter_tests {
         };
         w.note_verdicts(|_| Liveness::Up { rtt_ms: 3 });
         assert!(!w.done(), "live links are waited on");
+        w.note_verdicts(|p| if p == "pb" { Liveness::Proving } else { Liveness::Up { rtt_ms: 3 } });
+        assert!(!w.done(), "a Proving link holds a transport: still waited on");
         w.note_verdicts(|p| if p == "pb" { Liveness::Down } else { Liveness::Suspect });
         assert!(!w.done(), "a Suspect link is still usable: still waited on");
         assert_eq!(w.lost, vec![b], "the Down link ends its wait: told on reconnect");
