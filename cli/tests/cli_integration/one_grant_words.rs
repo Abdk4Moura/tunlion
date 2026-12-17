@@ -5,36 +5,18 @@
 //! `verb_words` and the CLI's grant line both build on. Before, the summary was
 //! typed in the CLI and in the receiver, and the verb phrases in two files.
 
-use std::path::Path;
-
-fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        let name = e.file_name().to_string_lossy().to_string();
-        if p.is_dir() {
-            if !matches!(name.as_str(), "target" | "tests" | ".git") {
-                walk(&p, out);
-            }
-        } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") && name != "tests.rs" {
-            out.push(p);
-        }
-    }
-}
 
 #[test]
 fn capability_and_grant_verb_words_are_spelled_in_owner_words_only() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut files = Vec::new();
-    for d in ["cli/src", "crates"] {
-        walk(&root.join(d), &mut files);
-    }
+    let root = tunlion_source_scan::workspace_root();
+    let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["cli/src", "crates"]).into_iter().filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs")).map(|(_, p)| p).collect();
     let mut hits = Vec::new();
     for f in files {
         let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
         if rel == "crates/filament-peerloop/src/owner_words.rs" {
             continue;
         }
-        let text = std::fs::read_to_string(&f).unwrap();
+        let text = tunlion_source_scan::read_to_string(&f).unwrap();
         let body = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (i, l) in body.lines().enumerate() {
             let t = l.trim_start();
@@ -58,11 +40,8 @@ fn capability_and_grant_verb_words_are_spelled_in_owner_words_only() {
 /// invitation preview each typed them).
 #[test]
 fn receive_and_route_invitation_sentences_are_spelled_once() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut files = Vec::new();
-    for d in ["cli/src", "crates"] {
-        walk(&root.join(d), &mut files);
-    }
+    let root = tunlion_source_scan::workspace_root();
+    let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["cli/src", "crates"]).into_iter().filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs")).map(|(_, p)| p).collect();
     let owners: [(&str, &str); 3] = [
         ("remote dir is outside this device's drop directory", "crates/filament-transfer/src/path_bounds.rs"),
         ("must name the prefixes it allows", "crates/filament-cap/src/capability.rs"),
@@ -71,7 +50,7 @@ fn receive_and_route_invitation_sentences_are_spelled_once() {
     let mut hits = Vec::new();
     for f in files {
         let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-        let text = std::fs::read_to_string(&f).unwrap();
+        let text = tunlion_source_scan::read_to_string(&f).unwrap();
         let body = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (i, l) in body.lines().enumerate() {
             let t = l.trim_start();

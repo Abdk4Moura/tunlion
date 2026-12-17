@@ -940,15 +940,7 @@ impl DeviceStore {
     /// pair, which are not ceiling-restricted.
     pub fn ceiling_for_key(&self, key: &[u8; 32]) -> Option<Vec<String>> {
         let record = self.devices_records().into_iter().find(|d| record_key(d).as_ref() == Some(key))?;
-        if record["principalKind"].as_str() != Some("delegated") {
-            return None;
-        }
-        Some(
-            record["principalCeiling"]
-                .as_array()
-                .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                .unwrap_or_default(),
-        )
+        delegated_ceiling(&record)
     }
 
     /// Whether the record that holds pair secret `secret` must have its key

@@ -961,7 +961,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = DeviceStore::open(root.path());
         let record = json!({
-            "name":"guest",
+            "label":"guest",
             "secret":"s".repeat(64),
             "principalKind":"delegated",
             "principalCeiling":["shell","mount"],
@@ -1146,7 +1146,7 @@ mod tests {
         let cert = DeviceCert { device_pub: sibling, user_pub: [1; 32], expires: u64::MAX / 2, issued: 1, sig: [0; 64] };
         std::fs::write(
             dir.path().join(filament_peerloop::recv::store::DEVICES_FILE),
-            json!([{"name": "sibling", "secret": "pair", "deviceCert": cert.to_json()}]).to_string(),
+            json!([{"label": "sibling", "secret": "pair", "deviceCert": cert.to_json()}]).to_string(),
         )
         .unwrap();
         let core = Core::open(dir.path()).unwrap();

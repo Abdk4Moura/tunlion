@@ -42,7 +42,7 @@ fn cli_spawns_only_through_the_platform_helper() {
     let mut bad = Vec::new();
     let mut helpers = 0;
     for f in &files {
-        let text = tunlion_source_scan::read_to_string(f).unwrap();
+        let text = tunlion_source_scan::production(&tunlion_source_scan::read_to_string(f).unwrap());
         for (n, l) in spawn_lines(&text) {
             if *f == helper && l.contains("// spawn-helper") {
                 helpers += 1;

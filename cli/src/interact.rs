@@ -48,10 +48,10 @@ mod tests {
     #[test]
     fn no_interface_listing_spawns_a_program() {
         for (file, src) in [
-            ("interact.rs", include_str!("interact.rs")),
-            ("doctor.rs", include_str!("doctor.rs")),
+            ("interact.rs", tunlion_source_scan::source!("interact.rs")),
+            ("doctor.rs", tunlion_source_scan::source!("doctor.rs")),
         ] {
-            let production = src.split("#[cfg(test)]").next().unwrap();
+            let production = tunlion_source_scan::production(&src);
             for banned in ["command(\"ip\")", "Command::new(\"ip\")", "command(\"ifconfig\")"] {
                 assert!(!production.contains(banned), "{file} lists interfaces by spawning a program: {banned}");
             }

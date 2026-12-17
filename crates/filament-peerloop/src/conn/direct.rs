@@ -1226,7 +1226,19 @@ impl Conn {
     /// rather than clobbering the serving relay link. A no-op if a probe is
     /// already in flight for this peer.
     pub(super) async fn start_upgrade_probe(&mut self, pid: &str, secret: &str) {
-        let Some(name) = self.label_for_secret(secret) else { return };
+        // The name this dial goes by: the pairing's label, or, for a fleet
+        // sibling (no pairing, only the fleet rendezvous secret), the fleet
+        // name the probe itself holds for that secret.
+        let Some(name) = self.label_for_secret(secret).or_else(|| {
+            self.resil
+                .upgrade_probe
+                .get(pid)
+                .and_then(|u| u.fleet_dial.as_ref())
+                .filter(|(_, s)| s == secret)
+                .map(|(n, _)| n.clone())
+        }) else {
+            return;
+        };
         let name = name.as_str();
         // A probe must not re-arm a binding the store dropped or a pid whose
         // current authorization was revoked. The relay path stays serving.

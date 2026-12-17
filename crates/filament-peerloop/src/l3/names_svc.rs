@@ -190,11 +190,10 @@ pub(crate) fn served_entries(
     known: &BTreeMap<[u8; 32], Entry>,
     members: &BTreeSet<[u8; 32]>,
 ) -> Vec<Entry> {
-    use crate::access_store::Standing;
-    match own {
-        Some(Standing::Removed | Standing::Frozen) => Vec::new(),
-        _ => merge_known(live, known, members),
+    if own.is_some_and(|standing| standing.is_cut()) {
+        return Vec::new();
     }
+    merge_known(live, known, members)
 }
 
 /// Does a live entry hold this remembered entry's v6, v4 or name? Pure.
