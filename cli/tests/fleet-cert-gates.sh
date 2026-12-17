@@ -254,6 +254,12 @@ access_freeze "$DA" "$DS" >"$WORK/revoke.log" 2>&1 \
 # The owner names a freeze as "frozen or removed in access store" (it closes
 # the link and refuses the hello); a NEW such line must follow each attempt.
 frozen_count() { grep -c "frozen or removed in access store" "$1" 2>/dev/null || true; }
+# The freeze reaches the spoke's own store too, and a frozen device refuses
+# locally, first, in its own standing's words (Standing::said_of): then the
+# owner never sees the attempt. Either way the refusal names the freeze: said
+# locally ("this device is frozen"), or by the owner (its "frozen or removed"
+# line, the client told "revoked").
+frozen_here() { grep -q "this device is frozen by its owner" "$1"; }
 say "C: the revoked spoke's exec is refused"
 FZ_C=$(frozen_count "$WORK/up.log")
 OUTC=$(timeout 60 "${S_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo SHOULD-NOT-RUN 2>"$WORK/C.err" </dev/null)
@@ -261,8 +267,7 @@ rcC=$?
 echo "## (exec after revoke) rc=$rcC out='$OUTC'"
 if [ "$rcC" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTC" \
-   && grep -qi "revoked" "$WORK/C.err" \
-   && [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_C" ]; then
+   && { frozen_here "$WORK/C.err" || { grep -qi "revoked" "$WORK/C.err" && [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_C" ]; }; }; then
   ok "gateC: the frozen spoke's exec was REFUSED (nonzero, reason on both ends)"
 else
   echo "-- C.err --"; cat "$WORK/C.err"
@@ -278,7 +283,7 @@ rcD=$?
 echo "## (shell after revoke) rc=$rcD"
 if [ "$rcD" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTD" \
-   && [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_D" ]; then
+   && { frozen_here "$WORK/D.err" || [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_D" ]; }; then
   ok "gateD: the frozen spoke's shell was REFUSED (nonzero, owner names the reason)"
 else
   echo "-- D.err --"; cat "$WORK/D.err"
@@ -305,7 +310,7 @@ SENT_AFTER=$(grep -c "l2: ssh host keys sent to '$SPOKE'" "$WORK/up.log")
 echo "## (ssh bootstrap after revoke) rc=$rcE answers=$SENT_BEFORE -> $SENT_AFTER"
 if [ "$rcE" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" "$WORK/E.out" \
-   && tail -n +"$E_OWNER_START" "$WORK/up.log" | grep -qE "(frozen or removed in access store|shell bootstrap refused: ($SPOKE|<unverified>): (device revoked|identity-not-proven))" \
+   && { frozen_here "$WORK/E.err" || tail -n +"$E_OWNER_START" "$WORK/up.log" | grep -qE "(frozen or removed in access store|shell bootstrap refused: ($SPOKE|<unverified>): (device revoked|identity-not-proven))"; } \
    && [ "$SENT_AFTER" = "$SENT_BEFORE" ]; then
   ok "gateE: revoked certificate REFUSED shell --ssh and sent no host keys"
 else
@@ -736,8 +741,7 @@ echo "## (authoritative exec after revoke) revoke rc=$rcRevAC exec rc=$rcAC out=
 if [ "$rcRevAC" = "0" ] \
    && [ "$rcAC" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTAC" \
-   && grep -qi "revoked" "$WORK/AC.err" \
-   && [ "$ac_reason_after" -gt "$ac_reason_before" ]; then
+   && { frozen_here "$WORK/AC.err" || { grep -qi "revoked" "$WORK/AC.err" && [ "$ac_reason_after" -gt "$ac_reason_before" ]; }; }; then
   ok "gateRESTART-C: frozen spoke refused after an owner restart (nonzero, reason on both ends)"
 else
   echo "-- revoke-auth.log --"; cat "$WORK/revoke-auth.log"
