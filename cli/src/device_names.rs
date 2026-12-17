@@ -513,7 +513,22 @@ pub(crate) async fn links_for(cmd: &Cmd) -> Option<serde_json::Value> {
     // What the daemon was refused is part of why a device is not found: kept for
     // the unknown-device answer (`identity_state::require_known_device`).
     let _ = DAEMON_REFUSALS.set(crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default());
+    // The names the verb's device was resolved with are the names it is shown
+    // with ([`known_shown`]).
+    let _ = LINKS.set(warm.clone());
     warm
+}
+
+/// What the daemon's links called their devices when this command resolved
+/// its device names ([`links_for`]).
+static LINKS: std::sync::OnceLock<Option<serde_json::Value>> = std::sync::OnceLock::new();
+
+/// The device list every sentence and result names devices from: the same
+/// labelled list a typed name was resolved against, so an address (the key
+/// name a request goes under) is shown as the name it was resolved from,
+/// a member known only by its key included.
+pub(crate) fn known_shown() -> Vec<Known> {
+    known_labelled(LINKS.get().and_then(|w| w.as_ref()))
 }
 
 /// The refusals the daemon held when this command started (name, reason, when).
@@ -603,9 +618,9 @@ pub(crate) fn named_for_display(text: &str, known: &[Known]) -> String {
     out
 }
 
-/// [`address_shown_in`] over this device's own list.
+/// [`address_shown_in`] over the list names were resolved against ([`known_shown`]).
 pub(crate) fn address_shown(address: &str) -> String {
-    address_shown_in(address, &known_devices())
+    address_shown_in(address, &known_shown())
 }
 
 /// The device key a record holds in its certificate, if it has one. A record

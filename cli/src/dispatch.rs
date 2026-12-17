@@ -672,7 +672,9 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
             }
             let remember_name = remember.clone();
-            let peer = to.clone();
+            // The result and the history name the device; the send itself goes
+            // under its address (`to`, as resolved).
+            let peer = to.as_deref().map(crate::device_names::address_shown);
             crate::send_report::arm_history(
                 peer.as_deref(),
                 crate::send_report::source_labels(&paths, name.as_deref()),

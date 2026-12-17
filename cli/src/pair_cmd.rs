@@ -139,6 +139,14 @@ pub(crate) fn outcome_word(o: &EnrolOutcome, owner_asked_own: bool, certified_he
     }
 }
 
+/// The `--json` result line of a scripted `add --for device --expect-key`
+/// whose Enrol was queued: not done yet (`ok` false, the queued error, exit
+/// 17), and `outcome` says so, so the program reads what it became from the
+/// result line as it does for every other outcome. Pure.
+pub(crate) fn queued_result(label: &str) -> Value {
+    json!({ "ok": false, "verb": "add", "label": label, "outcome": "queued", "error": crate::owner_sign::queued_error() })
+}
+
 /// Whether the "filed as EXTERNAL" notice applies: only when this side asked
 /// for one of its own devices and the peer turned out to hold a different
 /// identity. Pure.
@@ -2142,7 +2150,9 @@ async fn pair_with_purpose(
                         // The program that showed the code learns what the
                         // pairing became, in the result line.
                         if for_program && failed.is_none() {
-                            if let Some(w) = outcome_word(&outcome, owner_asked_own, certified_here, same_person || same_identity_member) {
+                            if ENROL_QUEUED.load(std::sync::atomic::Ordering::Relaxed) {
+                                ui::json_out(&queued_result(&n));
+                            } else if let Some(w) = outcome_word(&outcome, owner_asked_own, certified_here, same_person || same_identity_member) {
                                 ui::json_out(&json!({ "ok": true, "verb": "add", "label": n, "outcome": w }));
                             }
                         }
@@ -3711,6 +3721,8 @@ mod enrol_flow_tests {
         assert_eq!(w(&O::OwnerBrowserNotFleet, true, false, false), Some("browser"), "a browser claim is never a member");
         assert_eq!(w(&O::OwnerUnconfirmed, true, true, false), Some("unconfirmed"));
         assert_eq!(w(&O::OwnerNotEnrolled { offer_seen: false, failed_proof: false }, true, false, false), None, "an error, not a result");
+        let q = super::queued_result("laptop");
+        assert_eq!((q["ok"].as_bool(), q["outcome"].as_str(), q["error"]["exit"].as_i64()), (Some(false), Some("queued"), Some(17)));
     }
 
     #[test]
