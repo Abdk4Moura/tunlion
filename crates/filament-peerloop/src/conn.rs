@@ -2310,6 +2310,25 @@ impl Conn {
         self.roster.insert(pid.to_string(), v.clone());
     }
 
+    /// Has a link of this sid ended before while its device was not a member?
+    pub fn ended_unadmitted(&self, pid: &str) -> bool {
+        self.digest.unadmitted_ends.contains_key(pid)
+    }
+
+    /// Retire the sid of a device the access store does not know: its link
+    /// ended while its fleet-hello was held as "not a member". That is no
+    /// transient fault a retry might clear, so the window grows four times
+    /// per return where [`Conn::retire_sid`] doubles it (2, 8, 32 minutes,
+    /// capped), and a stranger's redials thin out instead of repeating at the
+    /// sync tick for as long as it stays on signaling.
+    pub(super) fn retire_sid_unadmitted(&mut self, pid: &str) {
+        let ends = self.digest.unadmitted_ends.entry(pid.to_string()).or_insert(0);
+        let level = ends.saturating_mul(2);
+        *ends = ends.saturating_add(1);
+        self.digest.suppressed_digest_adoptions.insert(pid.to_string());
+        self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
+    }
+
     /// `retire_sid` without raising the level: the retirement window stays
     /// what the sid's history earned. For a ladder stop that says nothing
     /// about the path (the sid left, or never offered).
@@ -3158,6 +3177,8 @@ impl Conn {
         // #892: a direct link to a sid that left ends by the departure, not
         // by its path (a restarted daemon sends no QUIC close).
         self.note_sid_departed(pid_val);
+        // A device that returns does so on a new sid: its refusals are not this one's.
+        self.digest.unadmitted_ends.remove(pid_val);
         // A force/revoked departure is an IMMEDIATE teardown order. It must not
         // be swallowed by a hand-over already in flight: clear BOTH once-only
         // markers first, so the queued barrier and the controls it carried can

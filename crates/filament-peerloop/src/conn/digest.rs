@@ -82,6 +82,11 @@ pub struct DigestTracker {
     /// ladder or the link cap (`Conn::retire_sid`), and how many times it was
     /// retired before (the window doubles, `conn::retired_sid_ttl`).
     pub(super) retired_at: SimHashMap<String, (Instant, u32)>,
+    /// How many times each sid's link ended while its device was not a
+    /// member (`Conn::retire_sid_unadmitted`). Kept apart from `retired_at`:
+    /// a sid's signal lifts its retirement (`note_sid_contact`), and a
+    /// stranger's offers must not also wipe the count of its refusals.
+    pub(super) unadmitted_ends: SimHashMap<String, u32>,
 }
 
 impl DigestTracker {
