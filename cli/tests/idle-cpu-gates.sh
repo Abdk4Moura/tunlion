@@ -173,11 +173,11 @@ s_first=$(socks "$a_pid")
 locals_of() { ss -uanpH 2>/dev/null | grep "pid=$1," | awk '{print $4}' | sort | uniq -c | sort -rn; }
 first_locals=$(locals_of "$a_pid")
 for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink within 60 s"; done
-# Each departed boxb sid gets its own retry ladder in A (up to 5 rungs, each a
-# peer connection toward a sid that is gone, so ICE sockets) and the restarts
-# above come far faster than a ladder runs out (about 90 s). The count is read
-# once they have: what must hold is that nothing is kept afterwards.
-LADDER_SECS=100
+# Each restart leaves a retry ladder in A toward the sid that is gone. A ladder
+# ends at its next due retry once the newer sid is up (a retry is at most
+# stuck_backoff's cap, 10 s, away), so by then A holds only the live link's
+# sockets. Read after that bound, plus a rung that was already building.
+LADDER_SECS=25
 interval "$LADDER_SECS"
 s_last=$(socks "$a_pid")
 echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
