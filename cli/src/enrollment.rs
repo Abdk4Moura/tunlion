@@ -110,6 +110,16 @@ pub(crate) async fn enroll_cmd(
         }))?;
     } else {
         crate::render::enrollment_joined(&outcome.name, &hex::encode(outcome.device_pub));
+        // A runner box that took its owner's mesh says, in one sentence, what
+        // it now gives the owner's devices: what the invitation lists.
+        if outcome.ephemeral {
+            if let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open(&crate::settings::config_dir()) {
+                if !filament_peerloop::own_enrol::is_rootless(&ps) {
+                    let verbs = filament_peerloop::own_enrol::runner_verbs(&outcome.ceiling);
+                    ui::say(&format!("  {}", filament_peerloop::own_enrol::runner_serves_line(&outcome.owner_name, &verbs)));
+                }
+            }
+        }
     }
     // The owner files a new key under a free name when the one asked for is
     // held by another key (a stale record of this same machine, usually). Say

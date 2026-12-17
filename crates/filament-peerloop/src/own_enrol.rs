@@ -866,3 +866,213 @@ mod tests {
         assert!(line.contains("70 KiB") && line.contains("60 KiB") && line.contains("none were sent"), "{line}");
     }
 }
+
+// --- A runner box: the owner's mesh, and exactly what its invitation lists --
+//
+// A box the owner made with `add --for runner` is a borrowed box: the owner
+// runs jobs on it. Redeeming the runner invitation is the box operator's
+// consent to that, so the owner's daemon sends the mesh's core objects with
+// the join acknowledgement ([`runner_bundle`]) and the box adopts them
+// ([`adopt_runner`]): its access store is rooted in the owner's mesh, and the
+// box signs, as itself, a grant of exactly the invitation's capabilities on
+// itself to each of the owner's enrolled devices, under an introduction of
+// that device, ending at the box's lease. Nothing more is granted.
+
+/// The join acknowledgement field carrying a runner's bundle.
+pub const RUNNER_BUNDLE_FIELD: &str = "runner_bundle";
+/// The bundle's type.
+pub const RUNNER_BUNDLE_TYPE: &str = "access-runner-bundle";
+
+/// The owner side: this mesh's core objects, for a runner box's join. Only
+/// from a store that holds a mesh, and only when it fits one control message.
+pub fn runner_bundle(ps: &PersistentAccessStore) -> std::result::Result<Value, NoBundle> {
+    let store = ps.store();
+    if store.of_kind(Kind::Genesis).next().is_none() {
+        return Err(NoBundle::NotMember);
+    }
+    let objects: Vec<String> = visible_hashes(store, GossipPeerScope::OwnerEnrolled)
+        .iter()
+        .filter_map(|h| store.get(h))
+        .filter(|s| CORE.contains(&s.object.kind()))
+        .map(|s| B64.encode(s.encode()))
+        .collect();
+    let v = json!({ "type": RUNNER_BUNDLE_TYPE, "root": hash_id(store.root()), "objects": objects });
+    let len = v.to_string().len();
+    if len > MAX_BUNDLE_BYTES {
+        return Err(NoBundle::TooLarge(len));
+    }
+    Ok(v)
+}
+
+/// The engine verbs a runner invitation's capabilities name; any other
+/// capability (a route, a resource scope) grants nothing here. Pure.
+pub fn runner_verbs(caps: &[String]) -> Vec<tunlion_access::Verb> {
+    let mut out = Vec::new();
+    for c in caps {
+        let v = match c.as_str() {
+            "transfer" | "files" => tunlion_access::Verb::Files,
+            "mount" | "folders" => tunlion_access::Verb::Folders,
+            "shell" => tunlion_access::Verb::Shell,
+            _ => continue,
+        };
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// The line the box prints once it serves its owner. Pure.
+pub fn runner_serves_line(owner_name: &str, verbs: &[tunlion_access::Verb]) -> String {
+    let words: Vec<&str> = verbs
+        .iter()
+        .map(|v| match v {
+            tunlion_access::Verb::Files => "files",
+            tunlion_access::Verb::Folders => "folders",
+            tunlion_access::Verb::Shell => "shell",
+            _ => "access",
+        })
+        .collect();
+    format!("{owner_name}'s devices may use this box for: {} (as the runner invitation lists, nothing more)", words.join(", "))
+}
+
+/// The box side: adopt the owner's `bundle` into this box's rootless store
+/// after checking that its genesis is the mesh it names and that `issuer`
+/// (the owner key that signed the runner invitation) is a credential of that
+/// mesh, not removed; then sign, as this device, the grants of `verbs` on
+/// itself to the owner's enrolled devices, ending at `until`. On a refusal
+/// before the root is set nothing is written. Returns the adopted root.
+pub fn adopt_runner(
+    ps: &mut PersistentAccessStore,
+    self_key: &DeviceKey,
+    sign: &dyn Fn(&[u8]) -> Vec<u8>,
+    issuer: &[u8; 32],
+    verbs: &[tunlion_access::Verb],
+    until: u64,
+    v: &Value,
+    now: u64,
+) -> Result<Hash> {
+    if v.get("type").and_then(Value::as_str) != Some(RUNNER_BUNDLE_TYPE) {
+        bail!("expected {RUNNER_BUNDLE_TYPE}");
+    }
+    if !is_rootless(ps) {
+        bail!("this device's access store already belongs to a mesh");
+    }
+    let root = v
+        .get("root")
+        .and_then(Value::as_str)
+        .and_then(parse_hash_id)
+        .ok_or_else(|| anyhow!("the bundle names no mesh"))?;
+    let raws = decode_objects(v)?;
+    let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+    let mut mem = Store::new(root);
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let _ = mem.insert_many(&refs, &verifier);
+    let _ = mem.insert_many(&refs, &verifier);
+    let genesis_ok = mem.of_kind(Kind::Genesis).any(|(_, s)| {
+        matches!(&s.object, Object::Genesis { cred } if tunlion_objects::owner_fingerprint(&cred.key) == root)
+    });
+    if !genesis_ok {
+        bail!("the bundle's genesis is not the mesh it names");
+    }
+    if mem.of_kind(Kind::Mesh).next().is_none() {
+        bail!("the bundle carries no mesh object");
+    }
+    let issuer_key = tunlion_objects::PublicKey::ed25519(*issuer);
+    let is_cred = mem.iter().any(|(_, s)| {
+        matches!(&s.object, Object::Genesis { cred } | Object::CredAdd { cred } if cred.key == issuer_key)
+    });
+    let removed = mem.iter().any(|(_, s)| matches!(&s.object, Object::CredRm { key, .. } if *key == issuer_key));
+    if !is_cred || removed {
+        bail!("the bundle's mesh is not the one whose owner signed this invitation");
+    }
+    ps.set_root_cas(root)?;
+    let frames: Vec<Vec<u8>> = mem.iter().map(|(_, s)| s.encode()).collect();
+    let _ = ps.insert_many_raw(&frames)?;
+    ps.record_heard(now)?;
+    // Not activated: the box is not a member of the mesh (no Enrol of its
+    // own), and an inactive store still decides (`access_gate::decide_for`
+    // reads any store with files). It never offers itself as one of the
+    // owner's devices.
+    // The box is not in the mesh, so the engine counts what it grants a
+    // device only under an introduction of that device: one `Pair` per owner
+    // device, each with exactly the invitation's verbs, all ending at the
+    // lease (`access_gate::introduce_in`, the one introduction writer).
+    let sign64 = |m: &[u8]| -> std::result::Result<[u8; 64], String> {
+        sign(m).as_slice().try_into().map_err(|_| "bad signature length".to_string())
+    };
+    let owners = crate::access_store::owner_enrolled_devices(&mem, Some(self_key), &LocalState::default(), now);
+    for d in owners.iter().filter(|d| *d != self_key) {
+        crate::access_gate::introduce_in(ps, *self_key, &sign64, *d, until, verbs).map_err(|e| anyhow!(e))?;
+    }
+    Ok(root)
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+    use crate::access_gate::test_store::TestMesh;
+
+    fn key(seed: u8) -> ring::signature::Ed25519KeyPair {
+        ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
+    }
+    fn pubkey(kp: &ring::signature::Ed25519KeyPair) -> [u8; 32] {
+        use ring::signature::KeyPair as _;
+        kp.public_key().as_ref().try_into().unwrap()
+    }
+    fn box_store(tag: &str) -> (std::path::PathBuf, PersistentAccessStore) {
+        let dir = std::env::temp_dir().join(format!("tunlion-runner-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ps = PersistentAccessStore::open(&dir).unwrap();
+        (dir, ps)
+    }
+
+    #[test]
+    fn a_runner_adopts_its_owners_mesh_and_grants_exactly_the_invitation() {
+        let owner_dev = key(1);
+        let mesh = TestMesh::new(pubkey(&owner_dev), &[]);
+        let issuer: [u8; 32] = mesh.phrase.signing_key().public_key().key.as_slice().try_into().unwrap();
+        let bundle = runner_bundle(&PersistentAccessStore::open(&mesh.dir).unwrap()).unwrap();
+        let boxk = key(7);
+        let (_dir, mut ps) = box_store("good");
+        let now = crate::access_store::now_utc_secs();
+        let sign = |m: &[u8]| boxk.sign(m).as_ref().to_vec();
+        let verbs = runner_verbs(&["transfer".into(), "shell".into()]);
+        adopt_runner(&mut ps, &pubkey(&boxk), &sign, &issuer, &verbs, now + 3600, &bundle, now).unwrap();
+        let grants: Vec<_> = ps
+            .store()
+            .of_kind(Kind::Grant)
+            .filter_map(|(_, s)| match &s.object { Object::Grant(g) => Some(g.clone()), _ => None })
+            .collect();
+        assert_eq!(grants.len(), 2, "exactly the invitation's capabilities, to the one owner device");
+        assert!(grants.iter().all(|g| g.from == tunlion_objects::Grantee::Device(pubkey(&owner_dev))
+            && g.target == tunlion_objects::Target::Device(pubkey(&boxk))
+            && g.until == Some(now + 3600)));
+        // The owner's device may open a shell on the box; an outsider may not.
+        let shell = crate::access_gate::use_ask(tunlion_access::Verb::Shell);
+        let decide = |peer: [u8; 32]| crate::access_gate::decide_in_at(ps.store(), ps.local_state(), &pubkey(&boxk), &peer, &shell, now, &Default::default());
+        let v = decide(pubkey(&owner_dev));
+        assert!(v.allowed, "the owner enrolled device: {:?}", v.reason);
+        assert!(!decide(pubkey(&key(9))).allowed, "anyone else");
+    }
+
+    #[test]
+    fn a_forged_bundle_whose_genesis_is_not_the_issuers_mesh_is_refused() {
+        let owner_dev = key(1);
+        let real = TestMesh::new(pubkey(&owner_dev), &[]);
+        let issuer: [u8; 32] = real.phrase.signing_key().public_key().key.as_slice().try_into().unwrap();
+        // Another mesh, presented as the box's owner's.
+        let forged = TestMesh::new(pubkey(&key(2)), &[]);
+        let bundle = runner_bundle(&PersistentAccessStore::open(&forged.dir).unwrap()).unwrap();
+        let boxk = key(7);
+        let (_dir, mut ps) = box_store("forged");
+        let now = crate::access_store::now_utc_secs();
+        let sign = |m: &[u8]| boxk.sign(m).as_ref().to_vec();
+        let verbs = runner_verbs(&["shell".into()]);
+        let err = adopt_runner(&mut ps, &pubkey(&boxk), &sign, &issuer, &verbs, now + 3600, &bundle, now).unwrap_err();
+        assert!(err.to_string().contains("not the one whose owner signed"), "{err}");
+        assert!(is_rootless(&ps), "nothing written");
+        assert_eq!(ps.store().of_kind(Kind::Grant).count(), 0);
+    }
+}
