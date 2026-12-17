@@ -147,9 +147,12 @@ impl AccessSyncWaiter {
         }
     }
 
-    /// Links that died before they answered count as not told.
-    pub(super) fn note_gone(&mut self, is_live: impl Fn(&str) -> bool) {
-        let gone: Vec<String> = self.pending.keys().filter(|p| !is_live(p)).cloned().collect();
+    /// A link the one link verdict holds as not usable (Down, or gone: no
+    /// link is Down) ends its wait: that member learns the change when it
+    /// reconnects (gossip), and is reported so. A Suspect link is still usable
+    /// for continuity and is still waited on. No timer: the verdict decides.
+    pub(super) fn note_verdicts(&mut self, verdict: impl Fn(&str) -> filament_proto::link_liveness::Liveness) {
+        let gone: Vec<String> = self.pending.keys().filter(|p| !verdict(p).usable_for_continuity()).cloned().collect();
         for pid in gone {
             if let Some(key) = self.pending.remove(&pid) {
                 self.lost.push(key);
@@ -469,7 +472,7 @@ pub(super) fn answer_finished_access_syncs(
     conn: &crate::conn::Conn,
 ) {
     for w in waiters.iter_mut() {
-        w.note_gone(|pid| conn.links.contains_key(pid));
+        w.note_verdicts(|pid| conn.link_liveness(pid));
     }
     let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(waiters).into_iter().partition(AccessSyncWaiter::done);
     *waiters = waiting;
@@ -482,6 +485,31 @@ pub(super) fn answer_finished_access_syncs(
 #[cfg(all(test, unix))]
 mod access_sync_waiter_tests {
     use super::*;
+    use filament_proto::link_liveness::Liveness;
+
+    /// A partitioned member's link goes Down by the verdict: the wait for it
+    /// ends (the member learns on reconnect) instead of lasting until the
+    /// transport is torn down. Up and Suspect links are still waited on.
+    #[tokio::test]
+    async fn a_link_the_verdict_holds_down_ends_its_wait() {
+        let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let pending = [("pa".to_string(), a), ("pb".to_string(), b)].into_iter().collect();
+        let mut w = AccessSyncWaiter {
+            req: Req { kind: crate::control::ReqKind::AccessSync, sock },
+            pending,
+            confirmed: Vec::new(),
+            lost: Vec::new(),
+            closed: 0,
+        };
+        w.note_verdicts(|_| Liveness::Up { rtt_ms: 3 });
+        assert!(!w.done(), "live links are waited on");
+        w.note_verdicts(|p| if p == "pb" { Liveness::Down } else { Liveness::Suspect });
+        assert!(!w.done(), "a Suspect link is still usable: still waited on");
+        assert_eq!(w.lost, vec![b], "the Down link ends its wait: told on reconnect");
+        w.note_covered("pa");
+        assert!(w.done());
+    }
 
     /// A membership change is confirmed by the members' answers or ended by
     /// their links' death, nothing else: a link that dies before answering is
@@ -500,7 +528,8 @@ mod access_sync_waiter_tests {
             closed: 0,
         };
         w.note_covered("pa");
-        w.note_gone(|p| p != "pb"); // pb's link is gone; pc's is live and silent
+        // pb's link is Down (or gone); pc's is Suspect: silent, still usable.
+        w.note_verdicts(|p| if p == "pb" { Liveness::Down } else { Liveness::Suspect });
         assert!(!w.done(), "a live link that has not answered is still waited on");
         assert_eq!(w.confirmed, vec![a]);
         assert_eq!(w.lost, vec![b]);
