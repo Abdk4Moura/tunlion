@@ -154,7 +154,7 @@ env TUNLION_CONFIG_DIR="$DA" "$BIN" grants 2>&1 | sed 's/^/  posture| /'
 for n in bravo charlie dave echo; do up_node "$n"; done
 # Every grant the owner holds, at each sibling, before anything asks for one.
 for n in bravo charlie echo; do
-  access_store_reached "$DA" "$WORK/$n" 60 || fixture_die "setup: the owner's grants never reached $n"
+  access_store_reached "$DA" "$WORK/$n" 60 "$WORK/up-$n.log" || fixture_die "setup: the owner's grants never reached $n"
 done
 
 say "M: siblings meet as the owner's devices, unpaired"
@@ -232,7 +232,7 @@ print(sum(1 for x in r if x.get('peer')=='bravo' and x.get('status')=='pending')
 if [ "$rc" = 4 ] && ! fs_out | grep -q EXEC-MARK-PRE && fs_out | grep -q -- "--request" && [ "$S1_PENDING" = 0 ]; then
   ok "gateS1: ungranted exec refused (rc=$rc), named --request, filed no request"
 else bad "gateS1: ungranted exec was not refused cleanly (rc=$rc, pending=$S1_PENDING): $(fs_out | tail -3)"; fi
-{ access_grant "$DA" "$WORK/bravo" "$WORK/charlie" shell files && access_store_reached "$DA" "$WORK/charlie" 60; } >"$WORK/grant-S.log" 2>&1 \
+{ access_grant "$DA" "$WORK/bravo" "$WORK/charlie" shell files && access_store_reached "$DA" "$WORK/charlie" 60 "$WORK/up-charlie.log"; } >"$WORK/grant-S.log" 2>&1 \
   || bad "gateS-setup: the owner's grant of shell and files to bravo on charlie did not reach charlie: $(tail -3 "$WORK/grant-S.log" | tr '\n' ' ')"
 fs_cli 60 as_node bravo exec charlie -- echo EXEC-MARK-OK; rc=$(fs_rc)
 if [ "$rc" = 0 ] && fs_out | grep -q EXEC-MARK-OK; then ok "gateS2: exec works once charlie granted shell"
@@ -336,7 +336,7 @@ say "V: the owner's freeze of charlie cuts charlie off at bravo"
 # charlie's shell on bravo: V2 shows the freeze wins over a held grant.
 { access_grant "$DA" "$WORK/echo" "$WORK/bravo" files \
     && access_grant "$DA" "$WORK/charlie" "$WORK/bravo" shell \
-    && access_store_reached "$DA" "$WORK/bravo" 60; } >"$WORK/grant-V.log" 2>&1 \
+    && access_store_reached "$DA" "$WORK/bravo" 60 "$WORK/up-bravo.log"; } >"$WORK/grant-V.log" 2>&1 \
   || bad "gateV-setup: the owner's grants of files to echo and shell to charlie did not reach bravo: $(tail -3 "$WORK/grant-V.log" | tr '\n' ' ')"
 # The positive control needs echo on a live sibling link BEFORE the revoke.
 wait_log "$WORK/up-bravo.log" "fleet device 'echo' joined the mesh" 60 || echo "  (echo never joined bravo's mesh; gateV5 will say so)"

@@ -454,6 +454,12 @@ impl RecvLoop<'_> {
                 } else {
                     Vec::new()
                 };
+                // The store on disk now holds what this message carried: the
+                // line a gate waits on (cli/tests/lib/access.sh
+                // access_store_reached) instead of polling the store.
+                if inserted > 0 {
+                    log.note(&format!("access store: {inserted} object(s) applied from {pid}"));
+                }
                 let tamper_alert = match audit {
                     Some(crate::access_store::HistoryAudit::Tampered { seq, kind }) => Some((
                         crate::access_store::device_id(&peer_key),

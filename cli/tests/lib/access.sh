@@ -15,7 +15,9 @@
 #                                            the owner at OWNER_DIR grants SUBJECT VERBs on
 #                                            TARGET, a device of its mesh (owner proof,
 #                                            confirmed with OWNER_DIR.rec.txt); ACCESS_UNTIL as above
-#   access_store_reached OWNER_DIR DIR SECS  wait until DIR lists every grant OWNER_DIR lists
+#   access_store_reached OWNER_DIR DIR SECS LOG
+#                                            wait until DIR lists every grant OWNER_DIR lists
+#                                            (LOG: DIR's daemon log, read for its applied lines)
 #   access_freeze DIR SUBJECT_DIR            freeze SUBJECT with owner proof
 #   access_never DIR VERB                    switch VERB off on DIR (its own never switch)
 #   access_key   DIR                         the device key of DIR (hex)
@@ -148,20 +150,42 @@ access_grant() {
 # over the links the daemons hold, so a gate that has just signed a grant on a
 # member waits for it here instead of sleeping. Exit 1 at the bound.
 access_store_reached() {
-  local d=$1 m=$2 secs=$3 i want
+  local d=$1 m=$2 secs=$3 log=$4 want from line tailfd tailpid
   want=$(env TUNLION_CONFIG_DIR="$d" "$BIN" grants --json 2>/dev/null | python3 -c "
 import json,sys
 print(' '.join(sorted(g['name'] + '=' + str(g.get('state')) for g in json.load(sys.stdin).get('grants',[]))))")
   [ -n "$want" ] || return 1
-  for i in $(seq 1 $((secs * 2))); do
-    env TUNLION_CONFIG_DIR="$m" "$BIN" grants --json 2>/dev/null | python3 -c "
-import json,sys
-have={g['name'] + '=' + str(g.get('state')) for g in json.load(sys.stdin).get('grants',[])}
-sys.exit(0 if set(sys.argv[1].split()) <= have else 1)" "$want" 2>/dev/null && return 0
-    sleep 0.5
+  [ -f "$log" ] || { echo "access fixture: no daemon log at $log for $m"; return 1; }
+  # The member's store changes only when its daemon applies access objects,
+  # and the daemon says so ("access store: N object(s) applied from ...").
+  # Read the grants once now, then again on each such line written after
+  # this point, all under one deadline: no poll.
+  from=$(( $(wc -l <"$log") + 1 ))
+  exec {tailfd}< <(exec timeout "$secs" tail -n +"$from" -F "$log" 2>/dev/null)
+  tailpid=$!
+  if access_grants_held "$m" "$want"; then
+    kill "$tailpid" 2>/dev/null; exec {tailfd}<&-; return 0
+  fi
+  while IFS= read -r line <&"$tailfd"; do
+    case "$line" in
+      *"access store: "*" applied from "*)
+        if access_grants_held "$m" "$want"; then
+          kill "$tailpid" 2>/dev/null; exec {tailfd}<&-; return 0
+        fi ;;
+    esac
   done
+  exec {tailfd}<&-
   echo "access fixture: $m never listed the owner's grants: $want"
   return 1
+}
+
+# $1 member dir, $2 the owner's grants ("name=state ..."): does the member
+# list every one of them?
+access_grants_held() {
+  env TUNLION_CONFIG_DIR="$1" "$BIN" grants --json 2>/dev/null | python3 -c "
+import json,sys
+have={g['name'] + '=' + str(g.get('state')) for g in json.load(sys.stdin).get('grants',[])}
+sys.exit(0 if set(sys.argv[1].split()) <= have else 1)" "$2" 2>/dev/null
 }
 
 # $1 dir, $2 name, $3 log file. A device the owner made reaches its owner's

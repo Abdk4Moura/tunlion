@@ -131,7 +131,7 @@ for i in $(seq 1 "$W_REPS"); do
 done
 
 say "G: the refusal is the grant decision, not a broken link"
-{ access_grant "$DA" "$WORK/bravo" "$WORK/charlie" shell && access_store_reached "$DA" "$WORK/charlie" 60; } >"$WORK/grant-G.log" 2>&1 \
+{ access_grant "$DA" "$WORK/bravo" "$WORK/charlie" shell && access_store_reached "$DA" "$WORK/charlie" 60 "$WORK/up-charlie.log"; } >"$WORK/grant-G.log" 2>&1 \
   || bad "gateG-setup: the owner's grant of shell to bravo on charlie did not reach charlie: $(tail -3 "$WORK/grant-G.log" | tr '\n' ' ')"
 try_shell G SHELL-MARK-G
 if [ "$(fs_rc)" = 0 ] && grep -q SHELL-MARK-G "$WORK/G.out"; then ok "gateG1: shell runs once charlie granted it"
