@@ -271,3 +271,35 @@ fn the_access_sync_and_tick_read_the_hosts_clock_not_the_process_clock() {
         }
     }
 }
+
+/// A device the owner removed or froze is kept out by ONE verdict, whichever
+/// step reaches it first: the cut before its hello (the link's named keys
+/// asked of the store, `drop_cut_link_on_bind`), or the refusal of its hello
+/// (`check_peer_cut` in the fleet-hello arm). Both ask the access store's
+/// `is_peer_cut`; neither judges the standing from a record field or a
+/// `Standing` pair of its own, so the two steps cannot disagree about who is
+/// out (the dst_sim removed-member test accepts either step's refusal).
+#[test]
+fn the_cut_before_hello_and_the_hello_refusal_take_one_verdict() {
+    let fleet = PRODUCTION.iter().find(|(p, _)| *p == "dispatch/handlers/control_fleet.rs").expect("control_fleet.rs is listed");
+    let links = PRODUCTION.iter().find(|(p, _)| *p == "dispatch/handlers/control_links.rs").expect("control_links.rs is listed");
+    let fleet = tunlion_source_scan::production(fleet.1);
+    let links = tunlion_source_scan::production(links.1);
+    assert!(
+        fleet.contains("Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub)"),
+        "the hello refusal must ask check_peer_cut"
+    );
+    let check = tunlion_source_scan::body_of(&links, "fn check_peer_cut(", "}");
+    assert!(check.contains("access_cache.is_peer_cut(peer_key)"), "check_peer_cut is the store's is_peer_cut and nothing else:\n{check}");
+    let bind = tunlion_source_scan::body_of(&links, "fn drop_cut_link_on_bind(", "}");
+    assert!(bind.contains("access.is_peer_cut(k)"), "the cut before hello must ask the store's is_peer_cut:\n{bind}");
+    for (path, text) in PRODUCTION {
+        if matches!(*path, "dispatch/handlers/control_fleet.rs" | "dispatch/handlers/control_links.rs") {
+            let code = tunlion_source_scan::production(text);
+            assert!(
+                !code.contains("Standing::Removed") && !code.contains("Standing::Frozen") && !code.contains(".is_cut()"),
+                "{path} judges a cut from a standing of its own; ask is_peer_cut"
+            );
+        }
+    }
+}

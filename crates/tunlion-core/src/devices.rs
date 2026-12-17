@@ -1144,11 +1144,12 @@ mod tests {
         }
         // The spoke holds the sibling's record and the owner's certificate on it.
         let cert = DeviceCert { device_pub: sibling, user_pub: [1; 32], expires: u64::MAX / 2, issued: 1, sig: [0; 64] };
-        std::fs::write(
-            dir.path().join(filament_peerloop::recv::store::DEVICES_FILE),
-            json!([{"label": "sibling", "secret": "pair", "deviceCert": cert.to_json()}]).to_string(),
-        )
-        .unwrap();
+        DeviceStore::open(dir.path())
+            .with_devices_mut(|records| {
+                records.push(json!({"label": "sibling", "secret": "pair", "deviceKey": hex::encode(sibling), "deviceCert": cert.to_json()}));
+                Ok(())
+            })
+            .unwrap();
         let core = Core::open(dir.path()).unwrap();
         let key = hex::encode(sibling);
         let relationship = |core: &Core| {

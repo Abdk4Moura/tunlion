@@ -1134,13 +1134,16 @@ fn test_a_device_offline_at_its_removal_learns_it_when_it_returns() {
 #[test]
 fn test_a_removed_member_with_a_valid_certificate_is_refused_at_hello() {
     let out = SimWorld::run(removal_config(Some(("bravo".into(), 10_000, 20_000))));
-    let refused: Vec<&str> = out
-        .events
-        .iter()
-        .filter(|e| e.node == "alpha" && e.at_ms >= 20_000)
-        .map(|e| e.message.as_str())
-        .filter(|m| m.contains("fleet-hello") && (m.contains("revoked") || m.contains("removed")))
+    // The outcome: once it is back, alpha never admits the removed bravo, and
+    // says it is revoked or removed. Which step refuses is not the point: the
+    // cut before its hello and the refusal of its hello take the one verdict
+    // (`the_cut_before_hello_and_the_hello_refusal_take_one_verdict`).
+    let after_return = || out.events.iter().filter(|e| e.node == "alpha" && e.at_ms >= 20_000).map(|e| e.message.as_str());
+    let refused: Vec<&str> = after_return()
+        .filter(|m| (m.contains("fleet-hello") || m.contains("closed the link to")) && (m.contains("revoked") || m.contains("removed")))
         .collect();
     println!("REFUSALS: {refused:?}");
-    assert!(!refused.is_empty(), "alpha never refused the removed bravo's hello after it returned");
+    assert!(!refused.is_empty(), "alpha never refused the removed bravo after it returned");
+    let admitted: Vec<&str> = after_return().filter(|m| m.contains("fleet device 'bravo' joined the mesh")).collect();
+    assert!(admitted.is_empty(), "alpha admitted the removed bravo: {admitted:?}");
 }
