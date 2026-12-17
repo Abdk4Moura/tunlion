@@ -256,7 +256,7 @@ use platform::install_system_service;
 /// The devices.json substrate: load, atomic upsert, locked mutation.
 mod devices_store;
 pub(crate) use devices_store::{
-    devices_load, devices_upsert_atomic, upsert_peer_record, with_devices_mut,
+    devices_upsert_atomic, upsert_peer_record, with_devices_mut,
 };
 #[cfg(test)]
 use identity_lifecycle::{VOUCH_CERT_SCOPE, principal_after_liveness, update_peer_identity};

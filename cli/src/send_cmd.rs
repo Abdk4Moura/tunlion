@@ -19,7 +19,6 @@ use crate::ctl;
 
 use crate::device_names::cert_named;
 use crate::device_name_for_pub;
-use crate::devices_store::devices_load;
 use crate::display_name;
 use crate::dlog;
 use crate::fleet;

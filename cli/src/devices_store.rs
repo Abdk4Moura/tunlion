@@ -122,6 +122,9 @@ pub(crate) fn paired_labels() -> Vec<String> {
     store().pairings().into_iter().map(|p| p.label).collect()
 }
 
-pub(crate) fn devices_load() -> Vec<(String, String)> {
+/// Every record that holds a pair secret, as `(label, secret)`, pending
+/// records included: a first dial reaches a record by its secret before any
+/// link has proved its key. A listing, never a lookup of who a peer is.
+pub(crate) fn secret_holders() -> Vec<(String, String)> {
     store().devices_load()
 }

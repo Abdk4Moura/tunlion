@@ -12,7 +12,7 @@
 //! here and re-exported from the crate root in one unconditional group. The stray
 //! #[test] fn that sat between mint_capability and mark_lapsed_now stayed in main.rs.
 use crate::device_view::device_cert_revoked;
-use crate::devices_store::{devices_load, with_devices_mut};
+use crate::devices_store::with_devices_mut;
 use crate::{
     DeadlineClock, PRINCIPAL_STATE_LAPSED, fleet_ui, identity, ui,
 };

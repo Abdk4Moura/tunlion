@@ -12,7 +12,6 @@ use crate::command_arg;
 use crate::daemon_alive;
 use crate::default_mount_point;
 use crate::device_names::cert_named;
-use crate::devices_store::devices_load;
 use crate::interactive_requested;
 use crate::mount_proto;
 use crate::principal_ceiling_for;

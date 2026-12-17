@@ -488,7 +488,7 @@ pub async fn far_ips(paths: Vec<(String, FarEnd)>) -> Vec<(String, IpAddr)> {
 /// capability store.
 pub fn keys(host: &dyn crate::host::HostServices, fleet_rv: Option<String>) -> Vec<LanKey> {
     let revoked = host.revoked_secrets();
-    host.known_by_secret()
+    host.secret_holders()
         .into_iter()
         .filter(|(_, secret)| !revoked.contains(secret))
         .map(|(name, secret)| LanKey { name, secret, fleet: false })

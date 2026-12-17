@@ -10,7 +10,7 @@
 //! SystemRandom};`, which travels with it.
 use crate::net::{self, Ev};
 use crate::{
-    AdoptSource, Conn, channel_of, devices_load, direct, display_name,
+    AdoptSource, Conn, channel_of, direct, display_name,
     fresh_secret, is_self_uid, joined_owner_record, mk_uid, overlay, proof_for, session, ui,
 };
 use anyhow::{Result, anyhow, bail};

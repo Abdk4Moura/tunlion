@@ -500,7 +500,7 @@ async fn recv_run(
         recv_deadlines: HashMap::new(),
         parking: Vec::new(),
     });
-    let devices = host.known_by_secret(); // channel -> identity lookup for proofs
+    let devices = host.secret_holders(); // channel -> identity lookup for proofs
                                            // C30: the convergent session repairs whatever the one-shot emits below
                                            // lose, room membership, channel subscriptions, the lease. The emits
                                            // stay as the fast path (and old-server compat); the session is truth.
@@ -1996,7 +1996,7 @@ fn lan_dial_plan(
             None => Vec::new(),
         };
         crate::sim_rt::run_blocking(move || {
-            let devices = host.known_by_secret();
+            let devices = host.secret_holders();
             let stored: Vec<(String, Option<String>, Option<String>)> = devices
                 .iter()
                 .map(|(n, _)| {

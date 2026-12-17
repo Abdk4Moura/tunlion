@@ -35,7 +35,6 @@ use crate::device_access::effective_device_caps;
 use crate::device_countdown;
 use crate::device_entries;
 use crate::devices_info;
-use crate::devices_store::devices_load;
 use crate::doctor;
 use crate::down_cmd;
 use crate::drop_dir;

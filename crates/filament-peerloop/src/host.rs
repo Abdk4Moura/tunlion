@@ -416,7 +416,7 @@ pub trait HostServices: Send + Sync + 'static {
     /// Every record that holds a pair secret, keyed or not, as `(label,
     /// secret)`. The first link that proves a key finds its record through
     /// this; it is not a lookup of who a peer is.
-    fn known_by_secret(&self) -> Vec<(String, String)> {
+    fn secret_holders(&self) -> Vec<(String, String)> {
         let mut all: Vec<(String, String)> = self.pairings().into_iter().map(|p| (p.label, p.secret)).collect();
         all.extend(self.pending_records());
         all

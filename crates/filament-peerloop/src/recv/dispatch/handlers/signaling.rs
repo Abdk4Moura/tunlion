@@ -1047,7 +1047,7 @@ impl RecvLoop<'_> {
                         // Bounded like the other arms, and it must not
                         // take over a live pair link.
                         let now = Instant::now();
-                        if fleet_arm_blocked_by_pair_link(&conn, &from, &host.known_by_secret()) {
+                        if fleet_arm_blocked_by_pair_link(&conn, &from, &host.secret_holders()) {
                             log.debug(&format!(
                                 "fleet: answer for {from} skipped, it is a live pair link"
                             ));
@@ -1127,7 +1127,7 @@ impl RecvLoop<'_> {
                             } else {
                                 from.clone()
                             };
-                            if fleet_arm_blocked_by_pair_link(&conn, &from, &host.known_by_secret()) {
+                            if fleet_arm_blocked_by_pair_link(&conn, &from, &host.secret_holders()) {
                                 log.debug(&format!(
                                     "fleet: arm for {from} skipped, it is a live pair link"
                                 ));

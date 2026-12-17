@@ -14,7 +14,6 @@ use crate::PRINCIPAL_STATE_LAPSED;
 use crate::PRINCIPAL_STATE_REVOKED;
 use crate::cli_def::RequestsAction;
 use crate::daemon_alive;
-use crate::devices_store::devices_load;
 use crate::effective_principal_deadline;
 use crate::expose;
 use crate::fleet_ui;

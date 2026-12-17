@@ -1180,7 +1180,7 @@ pub struct IdentityFacts {
 impl StoreView {
     /// Read the view. Blocking: a store read per fact.
     pub fn read(host: &dyn HostServices) -> Self {
-        let devices = host.known_by_secret();
+        let devices = host.secret_holders();
         let revoked_secrets = host.revoked_secrets();
         StoreView {
             devices,
@@ -1232,7 +1232,7 @@ impl Conn {
     pub fn store_devices(&self) -> Vec<(String, String)> {
         match &self.store_view() {
             Some(v) => v.devices.clone(),
-            None => self.host.known_by_secret(),
+            None => self.host.secret_holders(),
         }
     }
 
