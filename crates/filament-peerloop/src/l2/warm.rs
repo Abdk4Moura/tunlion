@@ -388,9 +388,13 @@ pub async fn open_pty_stream_verified(
     // nothing since its client last read has nothing to replay, and waiting
     // for output there read a live link as a zombie and dropped it.
     let answer = tokio::time::timeout(verify, async {
+        // The ack first: a refusal is handed to the open waiter BEFORE the
+        // stream is dropped (`Mux::on_close`), so when both are ready the
+        // closed pipe must not be read as a silent end that lost the reason.
         tokio::select! {
-            item = rx.recv() => PtyAnswer::Frame(item),
+            biased;
             outcome = &mut acked => PtyAnswer::Ack(outcome.ok()),
+            item = rx.recv() => PtyAnswer::Frame(item),
         }
     })
     .await;
