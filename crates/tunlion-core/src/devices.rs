@@ -1102,6 +1102,72 @@ mod tests {
         }
     }
 
+    /// A joined spoke holds a certified sibling's record before its synced
+    /// store enrols that sibling. Until the enrolment arrives the sibling is
+    /// the pairing it was (not one of the owner's devices); once the store
+    /// holds the `Enrol` it reads Fleet, with no change to the record. The
+    /// enrolment reaching a spoke is the sync's work (dst_l3
+    /// `an_announce_before_membership_is_judged_again_and_a_removed_device_never_routes`
+    /// runs it through the simulator); this is the label reading it.
+    #[test]
+    fn a_certified_sibling_reads_fleet_once_the_synced_store_enrols_it() {
+        use tunlion_objects::{CredKind, Credential, Object, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        let dir = tempfile::tempdir().unwrap();
+        let me = filament_peerloop::recv::store::OverlayKey::new(
+            dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE),
+        )
+        .public_key_bytes()
+        .unwrap();
+        let sibling = [0x5bu8; 32];
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+        let insert = |objects: Vec<Object>| {
+            let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(dir.path()).unwrap();
+            for o in objects {
+                ps.insert_signed(&by_owner(o)).unwrap();
+            }
+            ps.record_heard(filament_peerloop::access_store::now_utc_secs()).unwrap();
+        };
+        {
+            let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(dir.path()).unwrap();
+            ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        }
+        let cred = Credential { kind: CredKind::Phrase, key: pk.clone(), label: "phrase".into(), held_on: None };
+        insert(vec![
+            Object::Genesis { cred },
+            Object::Mesh { window: 7 * 24 * 3600, until: None },
+            Object::Enrol { device: me, until: None, name: Some("spoke".into()) },
+        ]);
+        {
+            let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(dir.path()).unwrap();
+            ps.mark_setup_complete_and_activate(&me).unwrap();
+        }
+        // The spoke holds the sibling's record and the owner's certificate on it.
+        let cert = DeviceCert { device_pub: sibling, user_pub: [1; 32], expires: u64::MAX / 2, issued: 1, sig: [0; 64] };
+        std::fs::write(
+            dir.path().join(filament_peerloop::recv::store::DEVICES_FILE),
+            json!([{"name": "sibling", "secret": "pair", "deviceCert": cert.to_json()}]).to_string(),
+        )
+        .unwrap();
+        let core = Core::open(dir.path()).unwrap();
+        let key = hex::encode(sibling);
+        let relationship = |core: &Core| {
+            core.devices()
+                .unwrap()
+                .into_iter()
+                .find(|d| d.device_key.as_deref() == Some(key.as_str()))
+                .map(|d| d.relationship)
+        };
+        // Before the sync: certified, not enrolled, so not the owner's device.
+        assert_eq!(relationship(&core), Some(DeviceRelationship::Paired));
+        // The sync brings the enrolment into the store.
+        insert(vec![Object::Enrol { device: sibling, until: None, name: Some("sibling".into()) }]);
+        assert_eq!(relationship(&core), Some(DeviceRelationship::Fleet));
+    }
+
     /// An owner's Freeze cuts a device in the access engine; the list says
     /// "revoked" for it whatever kind of row it is (here a legacy pairing
     /// record no Enrol names), so no client shows a cut device as fine.
