@@ -1232,7 +1232,8 @@ impl DeviceStore {
     /// Record `cert` on the remembered device `name`, the record a remember
     /// ceremony stored with `secret`: the key that ceremony proved. Refused
     /// when `name` holds another secret (not this ceremony's record) or
-    /// already holds a different key (a remember never re-keys a device).
+    /// already holds a different key (a remember never re-keys a device), or
+    /// when another record already holds this key (one key, one pairing).
     pub fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &DeviceCert) -> Result<()> {
         self.with_devices_mut(|arr| {
             let Some(existing) = arr.iter().find(|d| d["name"].as_str() == Some(name)) else {
@@ -1244,6 +1245,9 @@ impl DeviceStore {
             let incoming = hex::encode(cert.device_pub);
             if existing["deviceCert"]["devicePub"].as_str().is_some_and(|k| k != incoming) {
                 anyhow::bail!("'{name}' already holds another device key");
+            }
+            if arr.iter().any(|d| d["name"].as_str() != Some(name) && d["deviceCert"]["devicePub"].as_str() == Some(incoming.as_str())) {
+                anyhow::bail!("another record already holds that device key");
             }
             upsert_peer_record(arr, name, None, Some(cert), None, None, None, None);
             Ok(())

@@ -1827,6 +1827,32 @@ mod pairing_by_key {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A pending record becomes a pairing when a ceremony proves its key, and
+    /// that key may belong to one record only.
+    #[test]
+    fn proving_a_key_promotes_a_pending_record_once() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-promote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000).unwrap();
+        let (s1, s2) = ("ab".repeat(32), "cd".repeat(32));
+        store.devices_store_new("page", &s1, None).unwrap();
+        store.devices_store_new("other", &s2, None).unwrap();
+        assert!(store.pairings().is_empty(), "no key proven yet");
+        assert_eq!(store.pending_records().len(), 2);
+        store.devices_set_remembered_cert("page", &s1, &cert(0x11)).unwrap();
+        assert_eq!(store.pairing_for_key(&[0x11; 32]).map(|p| p.label), Some("page".to_string()));
+        assert_eq!(store.pending_records(), vec![("other".to_string(), s2.clone())]);
+        // The same key may not become a second record's key.
+        assert!(
+            store.devices_set_remembered_cert("other", &s2, &cert(0x11)).is_err(),
+            "one key, one pairing"
+        );
+        assert!(store.pairing_for_key(&[0x11; 32]).is_some_and(|p| p.label == "page"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A record with no proven device key (a browser pairing, or a secret
     /// written before its certificate) is not a pairing yet: it is not listed
     /// and no key finds it.
