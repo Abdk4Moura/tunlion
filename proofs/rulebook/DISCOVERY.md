@@ -19,7 +19,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 
 | decision | status | model | code | guard | second makers (OPEN) |
 |---|---|---|---|---|---|
-| membership | mapped | 1 | 2 | yes | 49 |
+| membership | mapped | 1 | 2 | yes | 48 |
 | link_online | mapped | 2 | 3 | yes | 0 |
 | dialable_peer | mapped | 1 | 3 | yes | 0 |
 | exec_send_outcome | mapped | 2 | 2 | yes | 0 |
@@ -44,7 +44,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | member_stream | mapped | 0 | 2 | yes | 0 |
 | owner_actions | mapped | 0 | 2 | yes | 0 |
 
-## OPEN violations: 87
+## OPEN violations: 86
 
 ### android (owner: claude-build-1-93b02bd8 (work/android-one-interface))
 
@@ -61,13 +61,11 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `cli/src/main.rs:1345`
   - `cli/src/recv_ports.rs:353`
   - `cli/src/recv_ports.rs:354`
-- **membership**: 'one of the owner's own devices' decided from a certificate's issuer in the CLI, not from the store (device_names::owner_device_here): 1 site(s)
-  - `cli/src/device_view.rs:515`
 - **membership**: a tier (FLEET/KEY/other) of a device decided by the CLI beside the engine's standing: 7 site(s)
   - `cli/src/device_names.rs:118`
   - `cli/src/device_names.rs:411`
-  - `cli/src/device_view.rs:360`
-  - `cli/src/device_view.rs:377`
+  - `cli/src/device_view.rs:362`
+  - `cli/src/device_view.rs:379`
   - `cli/src/dispatch/devices_view.rs:448`
   - `cli/src/dispatch/devices_view.rs:457`
   - `cli/src/dispatch/devices_view.rs:500`
@@ -109,8 +107,8 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/recv/store.rs:979`
 - **membership**: core's own relationship of a device (Fleet), decided from the certificate and the record: 3 site(s)
   - `crates/tunlion-core/src/devices.rs:10`
-  - `crates/tunlion-core/src/devices.rs:475`
-  - `crates/tunlion-core/src/devices.rs:748`
+  - `crates/tunlion-core/src/devices.rs:466`
+  - `crates/tunlion-core/src/devices.rs:739`
 - **membership**: a revoked/removed verdict read from a pairing record instead of standing_of: 19 site(s)
   - `crates/filament-peerloop/src/consent.rs:413`
   - `crates/filament-peerloop/src/recv/enrollment.rs:766`
@@ -153,6 +151,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 ## Rules with no second maker found
 
 - membership / crates: membership or 'one of your devices' decided from a certificate's issuer, not from the engine's standing: 0 sites
+- membership / cli: 'one of the owner's own devices' decided from a certificate's issuer in the CLI, not from the store (device_names::owner_device_here): 0 sites
 - membership / cli: a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading): 0 sites
 - membership / crates: a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading): 0 sites
 - link_online / frontend: online/idle decided from a stamp: 0 sites

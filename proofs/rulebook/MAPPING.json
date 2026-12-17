@@ -56,9 +56,10 @@
             "cli/src/own_device.rs",
             "cli/src/main.rs",
             "cli/src/ephemeral.rs",
-            "cli/src/pair_cmd.rs"
+            "cli/src/pair_cmd.rs",
+            "cli/src/device_view.rs::device_entries"
           ],
-          "allow_note": "own_device.rs backfills an Enrol for a device whose certificate the owner issued (the certificate is the input, the store the result); main.rs joined_owner_record follows the certificate chain to the owner a joined device must reach; ephemeral.rs and pair_cmd.rs verify an invitation's or pairing's issuer",
+          "allow_note": "own_device.rs backfills an Enrol for a device whose certificate the owner issued (the certificate is the input, the store the result); main.rs joined_owner_record follows the certificate chain to the owner a joined device must reach; ephemeral.rs and pair_cmd.rs verify an invitation's or pairing's issuer device_view.rs::device_entries compares a row's certificate issuer with this device's own LAPSED certificate (own_cert_ignoring_expiry) to say 'your access to that owner ended': after the access ends the store no longer holds that owner, so the certificate is the only record of who it was, and the question is genuinely who issued the certificate.",
           "why": "'one of the owner's own devices' decided from a certificate's issuer in the CLI, not from the store (device_names::owner_device_here)"
         },
         {
