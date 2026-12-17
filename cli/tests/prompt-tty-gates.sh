@@ -60,8 +60,14 @@ PHRASE=$(tr -s ' \n' ' ' <"$WORK/H.phrase" | sed 's/^ *//; s/ *$//')
 W1=$(echo "$PHRASE" | cut -d' ' -f1-3)
 
 # A fresh pane per scenario: a bare shell with the store's config dir.
+# Each pane gets a server on its own socket. `kill-server` returns before the
+# old server has exited, so a new session on the SAME socket could join the
+# dying server and go with it: the arm then saw "no server running" and was
+# NOT-EXERCISED at random, the more often the busier the box.
+PANES=0
 pane_start() { # pane_start STORE [COLUMNS]
   tmux -L "$SOCK" kill-server 2>/dev/null
+  PANES=$((PANES + 1)); SOCK="prompt-tty-$$-$PANES"
   tmux -L "$SOCK" new-session -d -s t -x "${2:-120}" -y 30 \
     "env -i HOME=$WORK/home TERM=xterm-256color TUNLION_CONFIG_DIR=$WORK/$1 PATH=$WORK/bin:/usr/bin:/bin bash --norc --noprofile"
   sleep 0.5
