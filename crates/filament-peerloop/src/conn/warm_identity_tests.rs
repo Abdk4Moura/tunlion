@@ -9611,12 +9611,42 @@ async fn a_failed_joined_upgrade_uncommits() {
     let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
     conn.links.insert(pid.into(), l);
-    conn.answer_upgrade_probe(pid).await;
+    conn.answer_upgrade_probe(pid, None).await;
     assert!(conn.resil.relay_committed.contains(pid), "the probe was not joined");
     assert!(conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined));
     conn.mark_probe_failed(pid);
     assert!(!conn.resil.relay_committed.contains(pid), "a failed join left us committed");
     assert!(!conn.resil.upgrade_probe.contains_key(pid));
+}
+
+/// #892 gate F4-F6: this end restarted while the peer was cooling. The peer's
+/// `cooldown: true` hint reached us, so it is a WebRTC-only peer here, and its
+/// upgrade probe finds a fleet link with no pair binding (a certified sibling).
+/// Answering the probe must arm a probe-capable pending that accepts the
+/// standby, and commit this end to the upgrade with the fleet dial's name and
+/// secret kept on the probe. A plain fleet dial is held back by the hint, so
+/// it armed nothing and the peer's probe timed out every cycle, for ever.
+#[tokio::test]
+async fn a_probe_from_a_cooling_fleet_sibling_is_answered_with_a_probe_pending() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-fleet";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+    l.expected_secret = None;
+    l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
+    conn.links.insert(pid.into(), l);
+    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false, "cooldown": true })).await;
+    assert!(conn.direct.cooldown_hinted.contains(pid));
+    conn.answer_upgrade_probe(pid, Some("fleet-rv")).await;
+    assert!(
+        conn.direct_pending.get(pid).is_some_and(|p| p.probe),
+        "the probe of a cooling fleet sibling armed nothing here"
+    );
+    assert!(conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined));
+    assert!(
+        conn.links.get(pid).is_some_and(|l| l.expected_secret.is_none()),
+        "the fleet binding was written onto the link (that would read as a pairing)"
+    );
 }
 
 /// A live link whose far end is at `remote`.

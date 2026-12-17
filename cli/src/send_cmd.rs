@@ -2270,7 +2270,7 @@ pub(crate) async fn send_cmd(
                     // winner posts DirectUpgradeReady (verify-before-upgrade), never
                     // clobbering the serving relay link.
                     if data["probe"].as_bool() == Some(true) {
-                        conn.answer_upgrade_probe(&from).await;
+                        conn.answer_upgrade_probe(&from, None).await;
                     }
                     // Bug 2: same buffer-and-replay as the recv-side handler.
                     // The receiver's re-dial transport-offer may arrive before
