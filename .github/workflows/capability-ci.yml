@@ -560,13 +560,12 @@ jobs:
               # needs (a live `up` holding the image), and it touches no network.
               $cfg = Join-Path $tempRoot 'running-config'
               New-Item -ItemType Directory -Force -Path $cfg | Out-Null
-              # The store reads pairings by key: a current-format marker beside
-              # a record that carries its label and device key. A record in the
-              # old name-matched shape is refused and `up` starts nothing.
-              Set-Content -LiteralPath (Join-Path $cfg 'devices.format') -Value 'pairings-by-key-1' -Encoding Ascii
-              ('[{"label":"boxB","deviceKey":"' + ('cd' * 32) + '","secret":"' + ('ab' * 32) + '","v":2}]') |
-                Set-Content -LiteralPath (Join-Path $cfg 'devices.json') -Encoding Ascii
+              # The daemon's config comes from the product's own first-device
+              # flow (`setup`), not from a hand-written record: the store's
+              # record shape is spelled in one place, the store.
               $env:TUNLION_CONFIG_DIR = $cfg
+              & $runExe setup --yes --phrase-out (Join-Path $tempRoot 'running-phrase.txt') --server=http://127.0.0.1:9 | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "test setup: setup failed ($LASTEXITCODE)" }
               # Not `& ... | Write-Host`: the detached daemon would inherit
               # that pipe and the step would wait on it forever.
               $up = Start-Process -FilePath $runExe -ArgumentList 'up --detach --server=http://127.0.0.1:9' -NoNewWindow -PassThru
