@@ -521,10 +521,10 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
     if !terminal && !touch_id_here(&dir) && !(json_out && phone) {
         return Err(err(ExitKind::Denied, NEEDS_A_PERSON));
     }
-    // A daemon on Unix answers on its control socket. Windows has none yet:
-    // the approval is checked here, and the daemon there clears lockdown at
-    // its next start.
-    let daemon = cfg!(unix) && crate::daemon_running();
+    // A running daemon answers on its control channel (a unix socket, or a
+    // named pipe on Windows). With none running, the approval is checked
+    // here and the daemon clears lockdown at its next start.
+    let daemon = crate::daemon_running();
     // The challenge: the daemon's, or this process's own when none runs.
     let (nonce, device) = if daemon {
         // A challenge for the phone lives as long as the ask (D4, v1.1).

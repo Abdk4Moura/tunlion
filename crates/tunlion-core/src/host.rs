@@ -136,10 +136,8 @@ pub struct CoreHost {
 /// the Core that started the engine holds the sender for its read-only calls
 /// (`Core::probe` sends a `Ping` and nothing else).
 #[derive(Clone, Default)]
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct ControlSlot(Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<Req>>>>);
 
-#[cfg_attr(not(unix), allow(dead_code))]
 impl ControlSlot {
     fn hand_over(&self, tx: mpsc::UnboundedSender<Req>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);

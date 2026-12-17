@@ -1,4 +1,3 @@
-#![cfg_attr(not(unix), allow(dead_code))]
 //! `tunlion send --to <device>` warm reuse: ride the local daemon's live
 //! direct link to that device instead of building one.
 //!

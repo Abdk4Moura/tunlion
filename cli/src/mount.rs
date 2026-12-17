@@ -165,7 +165,8 @@ pub async fn mount_cmd(
     };
 
     // Try daemon first (daemon handles sshfs spawn + monitoring centrally).
-    #[cfg(unix)]
+    // Asked on every platform over the one control transport: a daemon built
+    // without daemon-managed mounts refuses, and this falls through.
     if !foreground && crate::ctl::daemon_present().await {
         let port: u16 = std::env::var("TUNLION_SSH_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(22);
         if let Some(_reply) = crate::ctl::try_mount(peer, &remote_path, &local_path, read_only, auto_restore, port).await {
@@ -573,13 +574,10 @@ pub async fn unmount_cmd_async(target: &str) -> Result<()> {
 
     let entry = mounts.iter().find(|m| m.id == target || m.local == target);
 
-    #[cfg(unix)]
-    {
-        if crate::ctl::daemon_present().await {
-            if let Some(_reply) = crate::ctl::try_unmount(target).await {
-                crate::ui::say(&format!("unmounted {target} (daemon-managed)"));
-                return Ok(());
-            }
+    if crate::ctl::daemon_present().await {
+        if let Some(_reply) = crate::ctl::try_unmount(target).await {
+            crate::ui::say(&format!("unmounted {target} (daemon-managed)"));
+            return Ok(());
         }
     }
 

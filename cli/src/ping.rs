@@ -183,7 +183,8 @@ pub async fn reach_sibling(peer: &str, json_out: bool, timeout: Option<u64>) -> 
         crate::render::ping_header(peer, None);
     }
     let warm = loop {
-        // Portable: off Unix there is no control socket and this is `None`.
+        // Portable: the control channel is a unix socket or a Windows named
+        // pipe; `None` when no daemon answers on it.
         if let Some(v) = crate::ctl::try_ping(peer).await {
             break Some(v);
         }
