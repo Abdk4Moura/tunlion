@@ -63,3 +63,5 @@ mod one_lockdown_predicate;
 mod one_session_end;
 #[path = "cli_integration/one_refusal_heads.rs"]
 mod one_refusal_heads;
+#[path = "cli_integration/one_standing_words.rs"]
+mod one_standing_words;

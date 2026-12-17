@@ -909,10 +909,7 @@ impl DeviceStore {
             // No record to refuse it by: the access store is the answer. A key
             // the owner cut (removed or frozen) stays refused after its record
             // is gone; a stranger is not "revoked", it was never admitted.
-            None => matches!(
-                self.mesh_standing(device_pub),
-                crate::access_store::Standing::Removed | crate::access_store::Standing::Frozen
-            ),
+            None => self.mesh_standing(device_pub).is_cut(),
             Some(d) => {
                 d["certRevoked"].as_bool().unwrap_or(false) || self.sibling_record_delisted(d)
             }

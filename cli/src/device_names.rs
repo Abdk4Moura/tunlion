@@ -165,12 +165,7 @@ pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::
 /// "not granted" about a mesh it no longer belongs to. None for any other
 /// standing. Pure.
 pub(crate) fn standing_refusal(name: &str, standing: filament_peerloop::access_store::Standing) -> Option<String> {
-    use filament_peerloop::access_store::Standing;
-    match standing {
-        Standing::Removed => Some(format!("{name} was removed from this mesh by its owner; it comes back only as a new device")),
-        Standing::Frozen => Some(format!("{name} is frozen by its owner; nothing reaches it until it is unfrozen")),
-        Standing::InMesh | Standing::Outside => None,
-    }
+    standing.said_of(name)
 }
 
 /// Why an invitation cannot be made under `name`: a device of this mesh
@@ -210,8 +205,7 @@ pub(crate) fn member_named_refusal(name: &str, warm: Option<&serde_json::Value>)
     let key = key_named(&known_devices(), &given, name).or_else(|| warm_link_key_named(name, warm))?;
     // A member in good standing: the owner's own device, or one that joined
     // with a group key (its standing reads Outside: no owner enrolment).
-    let member = standing_here(&key) != Standing::Removed
-        && standing_here(&key) != Standing::Frozen
+    let member = !standing_here(&key).is_cut()
         && member_keys_here().contains(&key);
     member.then(|| name_in_use_by_a_member(name, given.contains_key(&key)))
 }
@@ -230,11 +224,7 @@ pub(crate) fn own_standing_here() -> Option<(&'static str, String)> {
     // A read never makes a key: a directory with no key has no standing.
     let me = crate::overlay::existing_pubkey_bytes()?;
     let standing = standing_here(&me);
-    let state = match standing {
-        Standing::Removed => "removed",
-        Standing::Frozen => "frozen",
-        Standing::InMesh | Standing::Outside => return None,
-    };
+    let state = standing.word()?;
     own_standing_sentence(standing).map(|text| (state, text))
 }
 

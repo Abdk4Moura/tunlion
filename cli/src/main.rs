@@ -1355,10 +1355,7 @@ pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]
         // with no key to judge is forgotten.
         return match device {
             Some(key) if crate::fleet_support::device_key_revoked(key, now) => Some(RequestBar::Revoked),
-            Some(key) => match crate::device_names::standing_here(key) {
-                filament_peerloop::access_store::Standing::Removed | filament_peerloop::access_store::Standing::Frozen => Some(RequestBar::Revoked),
-                _ => None,
-            },
+            Some(key) => crate::device_names::standing_here(key).is_cut().then_some(RequestBar::Revoked),
             None => Some(RequestBar::Forgotten),
         };
     };

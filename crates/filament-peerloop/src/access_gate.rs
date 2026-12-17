@@ -834,10 +834,7 @@ pub fn route_via_in(
 pub fn peer_is_member_in(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> bool {
     // A device the owner removed or froze is itself outside the mesh: it has
     // no members to route to, whoever it still holds a link to.
-    if matches!(
-        access_store::standing_of(store, Some(self_key), local, self_key, clock_now),
-        access_store::Standing::Removed | access_store::Standing::Frozen
-    ) {
+    if access_store::standing_of(store, Some(self_key), local, self_key, clock_now).is_cut() {
         return false;
     }
     !matches!(
