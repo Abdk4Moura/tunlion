@@ -1066,6 +1066,45 @@ mod tests {
 
 
 
+    /// An owner device whose `Enrol` ended is cut mid-session here as it is by
+    /// the CLI daemon, so the access end the device list shows is the one the
+    /// live re-check enforces.
+    #[test]
+    fn an_owner_device_whose_enrolment_ended_is_cut_live() {
+        use tunlion_objects::{CredKind, Credential, Object, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        let h = host();
+        let dir = h.config_dir();
+        let me = OverlayKey::new(dir.join(filament_peerloop::recv::store::OVERLAY_KEY_FILE))
+            .public_key_bytes()
+            .unwrap();
+        let (ended, open) = ([0xe1u8; 32], [0x0au8; 32]);
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+        let now = filament_peerloop::access_store::now_utc_secs();
+        let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        let cred = Credential { kind: CredKind::Phrase, key: pk.clone(), label: "phrase".into(), held_on: None };
+        for o in [
+            Object::Genesis { cred },
+            Object::Mesh { window: 7 * 24 * 3600, until: None },
+            Object::Enrol { device: me, until: None, name: Some("pixel".into()) },
+            Object::Enrol { device: ended, until: Some(now - 60), name: Some("ended".into()) },
+            Object::Enrol { device: open, until: None, name: Some("open".into()) },
+        ] {
+            ps.insert_signed(&by_owner(o)).unwrap();
+        }
+        ps.record_heard(now).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        drop(ps);
+        let cut = h.live_session_cut(Some(&ended)).expect("an ended enrolment cuts the session");
+        assert_eq!(cut.cause, LiveCutCause::Expired);
+        assert_eq!(cut.expires_at, Some(now - 60));
+        assert_eq!(h.live_session_cut(Some(&open)), None, "an enrolment with no end is not cut");
+    }
+
     #[test]
     fn core_server_and_daemon_refusals_are_named_frames() {
         for what in ["pty-open", "exec-open", "ssh-sign-request"] {
