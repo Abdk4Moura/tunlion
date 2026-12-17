@@ -1174,8 +1174,9 @@ impl Core {
         device: String,
         timeout: Option<u64>,
     ) -> Result<SendResult, CoreError> {
+        let key = self.pairing_key_named(&device)?;
         let (events, generation) =
-            self.begin_send(paths, SendMode::Device { name: device }, false, timeout)?;
+            self.begin_send(paths, SendMode::Device { key, label: device }, false, timeout)?;
         let result = loop {
             match events.recv() {
                 Ok(SendEvent::Done(result)) => break result,
@@ -1195,6 +1196,29 @@ impl Core {
                 other.map(Into::into)
             }
         }
+    }
+
+    /// The key of the paired device `name` addresses: a name the owner gave it,
+    /// or the label it was paired under. The one place core turns a name into a
+    /// key for a send.
+    fn pairing_key_named(&self, name: &str) -> Result<[u8; 32], CoreError> {
+        use filament_peerloop::access_store::{owner_given_names, PersistentAccessStore};
+        let store = DeviceStore::open(&self.dir);
+        let given = if PersistentAccessStore::has_files(&self.dir) {
+            let me = crate::host::existing_device_key(OverlayKey::in_dir(&self.dir).path())
+                .and_then(|k| k.public_key_bytes().ok());
+            match (PersistentAccessStore::open(&self.dir).ok(), me) {
+                (Some(ps), Some(me)) => {
+                    owner_given_names(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs()).into_iter().collect()
+                }
+                _ => Default::default(),
+            }
+        } else {
+            Default::default()
+        };
+        filament_peerloop::device_name::pairing_key_named(&store.pairings(), &given, name).ok_or_else(|| {
+            CoreError::Usage(format!("send to '{name}': no known device by that name; pair it first"))
+        })
     }
 
     /// Claim the engine slot, build the shared sender ports and spawn the

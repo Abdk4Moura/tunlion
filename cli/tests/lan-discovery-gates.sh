@@ -400,7 +400,7 @@ run_scenario() {
   cp -a "$WORK/tplA/." "$DA/"; cp -a "$WORK/tplB/." "$DB/"
   # The pair secret the code pairing stored (stranger-blind checks no beacon
   # carries it).
-  SECRET=$("$PYV" -I -c 'import json,sys; print(next(r["secret"] for r in json.load(open(sys.argv[1])) if r.get("name")=="boxb"))' "$DA/devices.json")
+  SECRET=$("$PYV" -I -c 'import json,sys; print(next(r["secret"] for r in json.load(open(sys.argv[1])) if r.get("label")=="boxb"))' "$DA/devices.json")
   : > "$WORK/upA.log"; : > "$WORK/upB.log"
 
   say "$name: learn (server up)"

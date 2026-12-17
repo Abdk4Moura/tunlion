@@ -76,14 +76,23 @@ impl WarmView {
         route_kind_of(self.link(key)?.route.as_deref()?)
     }
 
-    /// The key of the device a held link calls `name` (its listed name or the
-    /// one it said): where a TYPED name becomes a key. The one direction a
-    /// name is read against links; everything after this works by key.
-    pub fn key_named(&self, name: &str) -> Option<[u8; 32]> {
+    /// The held links as devices the one resolver may match a typed name
+    /// against (`device_name::key_named`): each link that proved a key, under
+    /// its listed name and under the name it said. A link that proved no key
+    /// names no device. This is not a second resolver: it only adds what the
+    /// links hold to the list the resolver reads.
+    pub fn as_known(&self) -> Vec<crate::device_name::Known> {
+        let known = |name: &str, key: [u8; 32]| crate::device_name::Known {
+            name: name.to_string(),
+            key: Some(key),
+            addr: None,
+            is_self: false,
+        };
         self.links
             .iter()
-            .find(|l| l.name == name || l.said.as_deref() == Some(name))
-            .and_then(|l| l.key)
+            .filter_map(|l| l.key.map(|k| (l, k)))
+            .flat_map(|(l, k)| std::iter::once(known(&l.name, k)).chain(l.said.as_deref().map(|s| known(s, k))))
+            .collect()
     }
 
     /// The (listed name, said name) of the link held to this device.
@@ -162,15 +171,17 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_name_is_turned_into_a_key_once() {
+    fn the_held_links_are_devices_for_the_one_resolver() {
         let w = WarmView::parse(&json!({ "ok": true, "links": [
             { "name": "ab12", "said": "nas", "warm": true, "key": hex::encode(key(7)) },
             { "name": "old", "warm": true },
         ]}));
-        assert_eq!(w.key_named("nas"), Some(key(7)));
-        assert_eq!(w.key_named("ab12"), Some(key(7)));
-        assert_eq!(w.key_named("old"), None, "a link that proved no key names no device");
-        assert_eq!(w.key_named("Nas"), None, "no case folding");
+        let known = w.as_known();
+        let given = std::collections::HashMap::new();
+        let named = |n: &str| crate::device_name::key_named(&known, &given, n);
+        assert_eq!(named("nas"), Some(key(7)));
+        assert_eq!(named("ab12"), Some(key(7)));
+        assert_eq!(named("old"), None, "a link that proved no key names no device");
     }
 
     #[test]

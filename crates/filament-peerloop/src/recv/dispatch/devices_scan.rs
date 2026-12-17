@@ -120,13 +120,13 @@ pub(super) fn read(
             covered,
         }
     });
-    let paired = host.devices_load();
+    let paired = host.secret_holders();
     let mut sweep = sweep;
     if let Some(s) = sweep.as_mut().filter(|s| s.snap.is_some()) {
         s.cert_for = paired
             .iter()
             .filter(|(_, held)| !held.is_empty())
-            .map(|(name, _)| (name.clone(), host.device_cert_for(name)))
+            .map(|(name, secret)| (name.clone(), host.pairing_by_secret(secret).and_then(|p| host.cert_for_key(&p.key()))))
             .collect();
     }
     let access = q

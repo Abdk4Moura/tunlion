@@ -618,7 +618,7 @@ impl RecvLoop<'_> {
                             devices.iter().any(|(n, s)| *n == t.name && *s == t.secret)
                                 && !revoked_secrets.contains(&t.secret)
                         };
-                        if held && !conn.has_link_to_in(&t.name, &plan.devices, &plan.revoked_records) {
+                        if held && !conn.has_link_to_in(&t.name, &plan.devices, &plan.revoked_secrets) {
                             missing += 1;
                             conn.lan_dial_to(&t.name, &t.secret, t.fleet, t.addrs);
                         }

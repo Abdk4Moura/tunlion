@@ -900,14 +900,6 @@ pub fn member_keys(
     keys.into_iter().filter(|k| engine.in_mesh(&device_id(k))).collect()
 }
 
-/// The one member whose device key starts with `name` (20 to 64 hex
-/// characters); `None` for any other name, no match, or more than one.
-pub fn member_by_key_name(members: &[DeviceKey], name: &str) -> Option<DeviceKey> {
-    let mut hits = members.iter().filter(|k| crate::device_ref::DeviceRef::matches_key(name, k));
-    let first = *hits.next()?;
-    hits.next().is_none().then_some(first)
-}
-
 /// The devices this device's access mesh vouches for: every current, uncut
 /// member (enrolled with owner proof, or admitted by a join key and in the
 /// mesh) other than this device, when this device is itself a member; else
@@ -1116,7 +1108,19 @@ pub fn owner_given_names(
         Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
         _ => None,
     });
-    given_names(&enrolled, enrols.chain(batched).collect(), renames.collect())
+    // A rename the owner confirmed from the pending queue is signed inside a
+    // batch, like an Enrol is.
+    let batched_renames = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
+        Object::Batch { items } => items
+            .iter()
+            .filter_map(|i| match &i.object {
+                Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    });
+    given_names(&enrolled, enrols.chain(batched).collect(), renames.chain(batched_renames).collect())
 }
 
 /// [`owner_given_names`] over the objects' contents. Pure.
@@ -3984,6 +3988,38 @@ impl PersistentAccessStore {
         Self::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))
     }
 
+    /// The verified store at `config_dir` for a reader that only reads: opened
+    /// and verified once per process, then handed out until a write changes the
+    /// files (this process's or another's). The daemon's reads (the mesh
+    /// standing of a sibling at each hello, the channel list) come through here,
+    /// so a refused or retried link does not read and re-verify the whole log
+    /// each time. A change is seen by the files' identity (inode, length,
+    /// modification time of the log, its generation and the local state, and the
+    /// active marker), never by hashing.
+    pub fn open_shared(config_dir: &Path) -> Result<Arc<PersistentAccessStore>> {
+        type Entry = (SharedFingerprint, Arc<PersistentAccessStore>);
+        static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Entry>>> = std::sync::Mutex::new(None);
+        let print = shared_fingerprint(config_dir);
+        {
+            let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((seen, ps)) = guard.as_ref().and_then(|m| m.get(config_dir)) {
+                if *seen == print {
+                    return Ok(ps.clone());
+                }
+            }
+        }
+        // Read after the fingerprint: a write between the two is read here and
+        // seen by the next call's fingerprint, never missed.
+        let ps = Arc::new(Self::open(config_dir)?);
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(Default::default);
+        if map.len() >= 16 && !map.contains_key(config_dir) {
+            map.clear();
+        }
+        map.insert(config_dir.to_path_buf(), (print, ps.clone()));
+        Ok(ps)
+    }
+
     pub fn open_with_verifier(
         config_dir: &Path,
         verifier: Arc<dyn Verifier + Send + Sync>,
@@ -4840,6 +4876,20 @@ fn takes_authority_away(obj: &Object) -> bool {
 /// the load path only: gossip still refuses every new such object.
 ///
 /// Returns how many objects were ignored.
+/// What [`PersistentAccessStore::open_shared`] compares: the identity of each
+/// file a write changes (`None`: the file is not there).
+type SharedFingerprint = [Option<(Option<u64>, u64, Option<std::time::SystemTime>)>; 4];
+
+fn shared_fingerprint(config_dir: &Path) -> SharedFingerprint {
+    let dir = config_dir.join(ACCESS_DIR);
+    let one = |name: &str| {
+        let path = dir.join(name);
+        let meta = std::fs::metadata(&path).ok()?;
+        Some((file_ino(&path), meta.len(), meta.modified().ok()))
+    };
+    [one(OBJECTS_LOG), one(LOG_GEN_FILE), one(LOCAL_FILE), one(ACTIVE_MARKER)]
+}
+
 fn load_own_log<B: AsRef<[u8]>>(
     store: &mut Store,
     raws: &[B],
@@ -5444,6 +5494,28 @@ mod tests {
     use tunlion_access::{Reason, Service};
     use tunlion_objects::{authkey_seed, owner_fingerprint, CredKind, Credential};
     use tunlion_owner_proof::phrase::RecoveryPhrase;
+
+    /// One verified read serves every reader until a write changes the files:
+    /// the second `open_shared` is the same store (no second read), and a write
+    /// by anyone makes the next one a fresh read that sees it.
+    #[test]
+    fn a_shared_read_is_reused_until_a_write_changes_the_files() {
+        let dir = TempDir::new("shared-read");
+        let mut writer = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        writer.set_root([1u8; 32]).unwrap();
+
+        let before = opens_in_process();
+        let first = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+        let second = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "no write between: the same store");
+        assert_eq!(opens_in_process() - before, 1, "one read for both");
+
+        writer.set_root([2u8; 32]).unwrap();
+        let third = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third), "a write: a new read");
+        assert_eq!(opens_in_process() - before, 2);
+        assert_ne!(first.local_state().root_hash().unwrap(), third.local_state().root_hash().unwrap());
+    }
 
     struct TempDir(PathBuf);
 
@@ -7649,6 +7721,35 @@ mod tests {
         // A rename outranks the key's name.
         ps.insert_signed(&sign_phrase(&phrase, Object::Rename { device: boxkey, name: "ci-box".into(), at: 60 })).unwrap();
         assert_eq!(names(&ps).get(&boxkey).map(String::as_str), Some("ci-box"));
+    }
+
+    /// A rename the owner confirmed from the pending queue is signed inside a
+    /// batch, and it names the device all the same: the Enrol's name is read
+    /// from a batch, and the Rename must be too.
+    #[test]
+    fn a_rename_signed_inside_a_batch_names_the_device() {
+        let dir = TempDir::new("batch-rename");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: Some("laptop".into()) }),
+            sign_phrase(&phrase, Object::Batch {
+                items: vec![tunlion_objects::BatchItem { queued_by: me, object: Object::Rename { device: a, name: "desk".into(), at: 50 } }],
+            }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let names = owner_given_names(ps.store(), Some(&me), ps.local_state(), 100);
+        assert_eq!(names.get(&a).map(String::as_str), Some("desk"), "the confirmed rename names the device");
     }
 
     /// The membership answer names its cause: an enrolled device is in the

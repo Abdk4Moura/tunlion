@@ -69,10 +69,16 @@ pub use records::{
     record_is_revoked, refuse_unowned_rewrite, reinvite_from_record, sanitize_device_name,
     sibling_record_ended, sweep_lapsed, sweep_stale_provisional,
     upsert_peer_record,
+    record_cert, record_key, record_key_hex, record_label, record_user_key_hex, set_record_label, LABEL_FIELD,
 };
 
 /// The device store's file name, relative to the root.
 pub const DEVICES_FILE: &str = "devices.json";
+/// Marks a `devices.json` written once pairings were keyed by device key.
+const FORMAT_FILE: &str = "devices.format";
+const FORMAT_CURRENT: &str = "pairings-by-key-1";
+/// Where an older `devices.json` is kept when pairing starts a new store.
+pub const OLD_FORMAT_ASIDE: &str = "devices.json.before-pairings-by-key";
 /// The cross-process lock sidecar used for `devices.json` writes.
 pub const DEVICES_LOCK_FILE: &str = "devices.json.lock";
 /// The local device certificate record, relative to the root.
@@ -81,6 +87,18 @@ pub const LOCAL_DEVICE_CERT_FILE: &str = "identity/device-cert.json";
 /// session's identity proof to that session's overlay announcement, which
 /// follows within seconds; an hour is generous.
 pub const PROVISIONAL_TTL_SECS: u64 = 3600;
+/// The lifetime of one pairing ceremony: a pair code, and a record written for
+/// it whose peer has not yet proven its device key. The signaling server's
+/// code lifetime is the same ten minutes (backend/app.py CODE_TTL).
+pub const PAIR_CEREMONY_SECS: u64 = 600;
+
+/// A record that holds a pair secret, no device key, and a ceremony that has
+/// ended: it grants nothing and nothing can bind to it.
+fn pending_expired(record: &Value, now: u64) -> bool {
+    record["deviceCert"].is_null()
+        && record["secret"].as_str().is_some()
+        && record["pendingSince"].as_u64().is_some_and(|since| now.saturating_sub(since) >= PAIR_CEREMONY_SECS)
+}
 /// One structured receive-history row.
 ///
 /// Lives here, not in `recv::files`, because a host that persists receipts
@@ -641,7 +659,7 @@ impl DeviceStore {
         let current: std::collections::HashMap<String, String> = records
             .iter()
             .filter_map(|record| {
-                let name = record["name"].as_str()?.to_string();
+                let name = record_label(&record)?.to_string();
                 let secret = record["secret"].as_str()?.to_string();
                 Some((secret, name))
             })
@@ -757,7 +775,28 @@ impl DeviceStore {
     /// cannot lose each other's update. The closure runs on the freshly-read
     /// array; if it returns Err the file is NOT written, and if the store cannot
     /// be read or parsed the write is skipped too.
+    /// Why this store cannot be read, when it was written by a tunlion that
+    /// matched devices by name: one sentence naming the way back. `None` for a
+    /// fresh store, a current one, or one with no records.
+    pub fn format_refusal(&self) -> Option<String> {
+        let raw = std::fs::read_to_string(self.devices_path()).ok()?;
+        let has_records = serde_json::from_str::<Vec<Value>>(&raw).is_ok_and(|a| !a.is_empty());
+        let marked = std::fs::read_to_string(self.root.join(FORMAT_FILE)).is_ok_and(|m| m.trim() == FORMAT_CURRENT);
+        (has_records && !marked).then(|| {
+            "This device's pairings were saved by an older tunlion that matched devices by name, so they are not read: run `tunlion add` to pair each device again.".to_string()
+        })
+    }
+
     pub fn with_devices_mut<T>(&self, f: impl FnOnce(&mut Vec<Value>) -> Result<T>) -> Result<T> {
+        if self.format_refusal().is_some() {
+            std::fs::rename(self.devices_path(), self.root.join(OLD_FORMAT_ASIDE))
+                .context("move the old devices.json aside")?;
+        }
+        if !self.root.join(FORMAT_FILE).exists() {
+            create_private_dir_all(&self.root)?;
+            secret_write::SecretFile::write_str(&self.root.join(FORMAT_FILE), FORMAT_CURRENT)
+                .context("write the store format marker")?;
+        }
         self.with_json_array_mut(
             &self.devices_path(),
             &self.devices_lock_path(),
@@ -773,6 +812,9 @@ impl DeviceStore {
     /// mistaken for "no record to remove" (the tolerant [`devices_records`]
     /// remains for read-only display paths).
     pub fn devices_snapshot(&self) -> Result<Vec<Value>> {
+        if self.format_refusal().is_some() {
+            return Ok(Vec::new());
+        }
         read_json_array_checked(&self.devices_path(), "devices.json")
     }
 
@@ -807,15 +849,18 @@ impl DeviceStore {
     pub fn devices_records_at(&self, now: u64) -> Vec<Value> {
         use crate::access_store::PersistentAccessStore;
         let opened = PersistentAccessStore::has_files(&self.root)
-            .then(|| PersistentAccessStore::open(&self.root).ok())
+            .then(|| PersistentAccessStore::open_shared(&self.root).ok())
             .flatten();
-        self.devices_records_in(opened.as_ref(), now)
+        self.devices_records_in(opened.as_deref(), now)
     }
 
     /// [`Self::devices_records`] over the access store the caller already
     /// opened (`None`: this device holds none that opens).
     pub fn devices_records_in(&self, opened: Option<&crate::access_store::PersistentAccessStore>, now: u64) -> Vec<Value> {
         crate::test_hooks::trace_store_read("devices_records");
+        if self.format_refusal().is_some() {
+            return Vec::new();
+        }
         let path = self.devices_path();
         let raw = match snapshot_read(&path) {
             Some(raw) => raw,
@@ -841,7 +886,7 @@ impl DeviceStore {
             .iter()
             .filter_map(|d| {
                 Some((
-                    d["name"].as_str()?.to_string(),
+                    record_label(&d)?.to_string(),
                     d["secret"].as_str()?.to_string(),
                 ))
             })
@@ -849,10 +894,77 @@ impl DeviceStore {
     }
 
 
+    /// Every pairing: a record that holds both a pair secret and a proven
+    /// device key. A record with no key yet (a browser pairing, or a secret
+    /// written before its certificate) is not listed; it becomes a pairing
+    /// when a link proves its key.
+    pub fn pairings(&self) -> Vec<Pairing> {
+        self.devices_records().iter().filter_map(Pairing::from_record).collect()
+    }
+
+    /// `(label, secret)` of records with a pair secret and no proven device
+    /// key yet. The signaling listener hears their channels, and a link that
+    /// proves a key finds its record through them.
+    pub fn pending_records(&self) -> Vec<(String, String)> {
+        self.devices_records()
+            .iter()
+            .filter(|d| Pairing::from_record(d).is_none())
+            .filter_map(|d| Some((record_label(&d)?.to_string(), d["secret"].as_str()?.to_string())))
+            .collect()
+    }
+
+    /// The pairing for `key`, whatever its label is now.
+    pub fn pairing_for_key(&self, key: &[u8; 32]) -> Option<Pairing> {
+        self.pairings().into_iter().find(|p| &p.key() == key)
+    }
+
+    /// The certificate the record bound to `key` holds, valid or not.
+    pub fn cert_for_key(&self, key: &[u8; 32]) -> Option<DeviceCert> {
+        self.devices_records().into_iter().find(|d| record_key(d).as_ref() == Some(key)).and_then(|d| record_cert(&d))
+    }
+
+    /// The persisted capability ceiling of the record bound to `key`, when that
+    /// record is a delegated (joined) device; None for an owner device or a plain
+    /// pair, which are not ceiling-restricted.
+    pub fn ceiling_for_key(&self, key: &[u8; 32]) -> Option<Vec<String>> {
+        let record = self.devices_records().into_iter().find(|d| record_key(d).as_ref() == Some(key))?;
+        if record["principalKind"].as_str() != Some("delegated") {
+            return None;
+        }
+        Some(
+            record["principalCeiling"]
+                .as_array()
+                .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Whether the record that holds pair secret `secret` must have its key
+    /// proven on each link, bound yet or not: a record whose page can read its
+    /// pair secret (a browser) is never proved by the secret alone.
+    pub fn proves_key_for_secret(&self, secret: &str) -> bool {
+        self.devices_records().iter().any(|d| d["secret"].as_str() == Some(secret) && d["provesKey"].as_bool() == Some(true))
+    }
+
+    /// Whether the record bound to `key` must have the key proven on each link.
+    pub fn pairing_proves_key(&self, key: &[u8; 32]) -> bool {
+        self.devices_records().iter().any(|d| record_key(d).as_ref() == Some(key) && d["provesKey"].as_bool() == Some(true))
+    }
+
+    /// Is the record bound to `key` revoked? False when no record holds it.
+    pub fn pairing_revoked(&self, key: &[u8; 32], now: u64) -> bool {
+        self.devices_records_at(now).iter().any(|d| record_key(d).as_ref() == Some(key) && record_is_revoked(d))
+    }
+
+    /// The keys of every revoked record, from one read.
+    pub fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
+        self.devices_records().iter().filter(|d| record_is_revoked(d)).filter_map(record_key).collect()
+    }
+
     pub fn device_cert_for(&self, name: &str) -> Option<DeviceCert> {
         self.devices_records()
             .into_iter()
-            .find(|d| d["name"].as_str() == Some(name))
+            .find(|d| record_label(&d) == Some(name))
             .and_then(|d| DeviceCert::from_json(&d["deviceCert"]))
     }
 
@@ -865,22 +977,22 @@ impl DeviceStore {
     pub fn device_record_exists(&self, name: &str) -> bool {
         self.devices_records()
             .iter()
-            .any(|d| d["name"].as_str() == Some(name))
+            .any(|d| record_label(&d) == Some(name))
     }
 
     pub fn device_name_for_pub(&self, device_pub: &[u8; 32]) -> Option<String> {
         let key = hex::encode(device_pub);
         self.devices_records()
             .iter()
-            .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(&key))
-            .and_then(|d| d["name"].as_str().map(str::to_string))
+            .find(|d| d["deviceKey"].as_str() == Some(&key))
+            .and_then(|d| record_label(&d).map(str::to_string))
     }
 
     pub fn devices_find_by_device_pub(&self, device_pub: &[u8; 32]) -> Option<Value> {
         let key = hex::encode(device_pub);
         self.devices_records()
             .into_iter()
-            .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(&key))
+            .find(|d| d["deviceKey"].as_str() == Some(&key))
     }
 
     /// Is the stored record named `name` revoked? False when there is no
@@ -892,14 +1004,24 @@ impl DeviceStore {
         self.devices_records()
             .iter()
             .filter(|d| record_is_revoked(d))
-            .filter_map(|d| d["name"].as_str().map(str::to_string))
+            .filter_map(|d| record_label(&d).map(str::to_string))
+            .collect()
+    }
+
+    /// The pair secret of every revoked record, from one read: a secret in it
+    /// authorizes nothing, whatever the record is called.
+    pub fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        self.devices_records()
+            .iter()
+            .filter(|d| record_is_revoked(d))
+            .filter_map(|d| d["secret"].as_str().map(str::to_string))
             .collect()
     }
 
     pub fn device_record_revoked(&self, name: &str, now: u64) -> bool {
         self.devices_records_at(now)
             .iter()
-            .any(|d| d["name"].as_str() == Some(name) && record_is_revoked(d))
+            .any(|d| record_label(&d) == Some(name) && record_is_revoked(d))
     }
 
 
@@ -932,7 +1054,7 @@ impl DeviceStore {
         let key = hex::encode(device_pub);
         match arr
             .iter()
-            .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(&key))
+            .find(|d| d["deviceKey"].as_str() == Some(&key))
         {
             // No record to refuse it by: the access store is the answer. A key
             // the owner cut (removed or frozen) stays refused after its record
@@ -980,7 +1102,7 @@ impl DeviceStore {
         if !PersistentAccessStore::exists(&self.root) {
             return None;
         }
-        let ps = PersistentAccessStore::open(&self.root).ok()?;
+        let ps = PersistentAccessStore::open_shared(&self.root).ok()?;
         let me = self.local_device_pub();
         Some(move |key: &[u8; 32]| {
             crate::access_store::standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now)
@@ -1081,16 +1203,15 @@ impl DeviceStore {
     /// The same predicate the fleet-hello admission applies, read from the
     /// same store, so the dial plan and the admission cannot disagree about
     /// who is a sibling.
-    pub fn sibling_dial_names(&self, now: u64) -> Vec<String> {
+    pub fn sibling_dial_targets(&self, now: u64) -> Vec<(String, [u8; 32])> {
         self.devices_records()
             .iter()
             .filter(|d| d["secret"].as_str().is_none_or(str::is_empty) && !record_is_revoked(d))
             .filter_map(|d| {
-                let name = d["name"].as_str()?;
-                let pub_hex = d["deviceCert"]["devicePub"].as_str()?;
-                let device_pub: [u8; 32] = hex::decode(pub_hex).ok()?.try_into().ok()?;
+                let name = record_label(&d)?;
+                let device_pub = record_key(d)?;
                 (self.sibling_admissible(&device_pub, now) && !self.device_cert_revoked(&device_pub, now))
-                    .then(|| name.to_string())
+                    .then(|| (name.to_string(), device_pub))
             })
             .collect()
     }
@@ -1126,7 +1247,7 @@ impl DeviceStore {
     ) -> Result<()> {
         self.with_devices_mut(|arr| {
             for d in arr.iter_mut() {
-                if d["name"].as_str() == Some(name) {
+                if record_label(&d) == Some(name) {
                     d["lastSeen"] = json!(now);
                     if let Some(v6) = v6 {
                         d["overlayV6"] = json!(v6.to_string());
@@ -1144,7 +1265,7 @@ impl DeviceStore {
     /// Read the `lastSeen` timestamp and overlay addresses for a known device.
     pub fn devices_info(&self, name: &str) -> Option<(u64, Option<String>, Option<String>)> {
         let arr = self.devices_records();
-        let d = arr.iter().find(|d| d["name"].as_str() == Some(name))?;
+        let d = arr.iter().find(|d| record_label(&d) == Some(name))?;
         let last_seen = d["lastSeen"].as_u64();
         let v6 = d["overlayV6"].as_str().map(|s| s.to_string());
         let v4 = d["overlayV4"].as_str().map(|s| s.to_string());
@@ -1173,6 +1294,9 @@ impl DeviceStore {
             let lapsed = sweep_lapsed(arr, now);
             let before = arr.len();
             arr.retain(|record| {
+                if pending_expired(record, now) {
+                    return false;
+                }
                 if record_is_ephemeral(record) {
                     return !ephemeral_record_ended(record, now);
                 }
@@ -1193,7 +1317,7 @@ impl DeviceStore {
     /// readable by the page while the key is not).
     pub fn devices_mark_proves_key(&self, name: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
-            if let Some(rec) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) {
+            if let Some(rec) = arr.iter_mut().find(|d| record_label(&d) == Some(name)) {
                 rec["provesKey"] = json!(true);
             }
             Ok(())
@@ -1205,7 +1329,7 @@ impl DeviceStore {
     pub fn device_proves_key(&self, name: &str) -> bool {
         self.devices_records()
             .iter()
-            .any(|d| d["name"].as_str() == Some(name) && d["provesKey"].as_bool() == Some(true))
+            .any(|d| record_label(&d) == Some(name) && d["provesKey"].as_bool() == Some(true))
     }
 
     /// Mark a record as an ephemeral device (a CI lease, a borrowed box) and
@@ -1213,7 +1337,7 @@ impl DeviceStore {
     /// kept, once its lease or offline budget ends or it departs.
     pub fn devices_mark_ephemeral(&self, name: &str, now: u64) -> Result<()> {
         self.with_devices_mut(|arr| {
-            if let Some(rec) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) {
+            if let Some(rec) = arr.iter_mut().find(|d| record_label(&d) == Some(name)) {
                 rec["ephemeral"] = json!(true);
                 rec["lastSeen"] = json!(now);
             }
@@ -1223,7 +1347,7 @@ impl DeviceStore {
 
     pub fn devices_remove(&self, name: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
-            arr.retain(|d| d["name"].as_str() != Some(name));
+            arr.retain(|d| record_label(&d) != Some(name));
             Ok(())
         })
     }
@@ -1243,7 +1367,7 @@ impl DeviceStore {
             .devices_records()
             .iter()
             .find(|d| d["secret"].as_str() == Some(secret))
-            .and_then(|d| d["name"].as_str())
+            .and_then(|d| record_label(&d))
         {
             return Ok(existing.to_string());
         }
@@ -1253,18 +1377,25 @@ impl DeviceStore {
     /// Record `cert` on the remembered device `name`, the record a remember
     /// ceremony stored with `secret`: the key that ceremony proved. Refused
     /// when `name` holds another secret (not this ceremony's record) or
-    /// already holds a different key (a remember never re-keys a device).
+    /// already holds a different key (a remember never re-keys a device), or
+    /// when another record already holds this key (one key, one pairing).
     pub fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &DeviceCert) -> Result<()> {
         self.with_devices_mut(|arr| {
-            let Some(existing) = arr.iter().find(|d| d["name"].as_str() == Some(name)) else {
+            let Some(existing) = arr.iter().find(|d| record_label(&d) == Some(name)) else {
                 anyhow::bail!("no remembered record '{name}'");
             };
             if existing["secret"].as_str() != Some(secret) {
                 anyhow::bail!("'{name}' is not the record this remember stored");
             }
+            if pending_expired(existing, now_secs()) {
+                anyhow::bail!("the pairing ceremony for '{name}' has ended; pair again");
+            }
             let incoming = hex::encode(cert.device_pub);
-            if existing["deviceCert"]["devicePub"].as_str().is_some_and(|k| k != incoming) {
+            if existing["deviceKey"].as_str().is_some_and(|k| k != incoming) {
                 anyhow::bail!("'{name}' already holds another device key");
+            }
+            if arr.iter().any(|d| record_label(&d) != Some(name) && d["deviceKey"].as_str() == Some(incoming.as_str())) {
+                anyhow::bail!("another record already holds that device key");
             }
             upsert_peer_record(arr, name, None, Some(cert), None, None, None, None);
             Ok(())
@@ -1298,7 +1429,7 @@ impl DeviceStore {
     pub fn device_was_introduced(&self, name: &str) -> bool {
         self.devices_records()
             .iter()
-            .find(|d| d["name"].as_str() == Some(name))
+            .find(|d| record_label(&d) == Some(name))
             .is_some_and(|d| d.get("introducedBy").is_some_and(|v| !v.is_null()))
     }
 
@@ -1307,7 +1438,7 @@ impl DeviceStore {
     /// `device` is what the owner-proof offer for your own devices reads.
     pub fn devices_mark_invited_as(&self, name: &str, kind: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
-            if let Some(rec) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) {
+            if let Some(rec) = arr.iter_mut().find(|d| record_label(&d) == Some(name)) {
                 rec["invitedAs"] = json!(kind);
             }
             Ok(())
@@ -1396,20 +1527,20 @@ impl DeviceStore {
         self.with_devices_mut(|arr| {
             let name = arr
                 .iter()
-                .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(&key))
-                .and_then(|d| d["name"].as_str().map(str::to_string))
+                .find(|d| d["deviceKey"].as_str() == Some(&key))
+                .and_then(|d| record_label(&d).map(str::to_string))
                 .ok_or_else(|| anyhow::anyhow!("device not in the store"))?;
             // An ephemeral device that departs is gone: drop the record, so
             // nothing renews it, nothing lists it, and its key is refused.
             if arr
                 .iter()
-                .any(|d| d["name"].as_str() == Some(&name) && record_is_ephemeral(d))
+                .any(|d| record_label(&d) == Some(&name) && record_is_ephemeral(d))
             {
-                arr.retain(|d| d["name"].as_str() != Some(&name));
+                arr.retain(|d| record_label(&d) != Some(&name));
                 return Ok(name);
             }
             for d in arr.iter_mut() {
-                if d["name"].as_str() == Some(&name) {
+                if record_label(&d) == Some(&name) {
                     d["principalState"] = json!(PRINCIPAL_STATE_LAPSED);
                     d["lapsedAt"] = json!(now);
                     break;
@@ -1482,9 +1613,9 @@ impl DeviceStore {
     pub fn owner_pub_for_resources(&self, local_device_pub: Option<&[u8; 32]>) -> Option<[u8; 32]> {
         use crate::access_store::PersistentAccessStore;
         let opened = PersistentAccessStore::has_files(&self.root)
-            .then(|| PersistentAccessStore::open(&self.root).ok())
+            .then(|| PersistentAccessStore::open_shared(&self.root).ok())
             .flatten();
-        self.owner_pub_for_resources_in(local_device_pub, opened.as_ref())
+        self.owner_pub_for_resources_in(local_device_pub, opened.as_deref())
     }
 
     /// [`Self::owner_pub_for_resources`] over the access store the caller
@@ -1614,8 +1745,8 @@ impl DeviceStore {
     /// `device_pub_hex`.
     pub fn name_pinned_by_other(&self, name: &str, device_pub_hex: &str) -> bool {
         self.devices_records().iter().any(|d| {
-            d["name"].as_str() == Some(name)
-                && d["deviceCert"]["devicePub"]
+            record_label(&d) == Some(name)
+                && d["deviceKey"]
                     .as_str()
                     .is_some_and(|p| p != device_pub_hex)
         })
@@ -1628,7 +1759,7 @@ impl DeviceStore {
         let key = hex::encode(device_pub);
         self.devices_records()
             .iter()
-            .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(key.as_str()))
+            .find(|d| d["deviceKey"].as_str() == Some(key.as_str()))
             .and_then(reinvite_from_record)
     }
 
@@ -1706,8 +1837,8 @@ mod port_impl {
         fn devices_overlay(&self, name: &str) -> (Option<String>, Option<String>) {
             self.devices_info(name).map(|(_, v6, v4)| (v6, v4)).unwrap_or((None, None))
         }
-        fn sibling_dial_names(&self, now: u64) -> Vec<String> {
-            DeviceStore::sibling_dial_names(self, now)
+        fn sibling_dial_targets(&self, now: u64) -> Vec<(String, [u8; 32])> {
+            DeviceStore::sibling_dial_targets(self, now)
         }
 
         fn devices_touch(
@@ -1798,6 +1929,82 @@ mod port_impl {
             DeviceStore::devices_find_by_device_pub(self, device_pub)
         }
 
+    }
+}
+
+/// Write `devices.json` in `dir` together with the format marker, as the store
+/// itself does. For fixtures that need a store with given records already in it.
+pub fn write_devices_json(dir: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let dir = dir.as_ref();
+    create_private_dir_all(dir)?;
+    std::fs::write(dir.join(FORMAT_FILE), FORMAT_CURRENT)?;
+    // A fixture that names a record's certificate gets the `deviceKey` the
+    // store would have written beside it, and a record named the old way gets
+    // its `label`; the store itself reads only those.
+    let mut data = data.as_ref().to_vec();
+    if let Ok(Value::Array(mut records)) = serde_json::from_slice::<Value>(&data) {
+        let mut changed = false;
+        for r in records.iter_mut() {
+            if r["deviceKey"].is_null() {
+                if let Some(k) = r["deviceCert"]["devicePub"].as_str().map(str::to_string) {
+                    r["deviceKey"] = json!(k);
+                    changed = true;
+                }
+            }
+            // A fixture written with the old field name gets the label field.
+            if r[LABEL_FIELD].is_null() {
+                if let Some(n) = r.as_object_mut().and_then(|o| o.remove("name")) {
+                    r[LABEL_FIELD] = n;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            data = serde_json::to_vec_pretty(&records).unwrap_or(data);
+        }
+    }
+    std::fs::write(dir.join(DEVICES_FILE), data)
+}
+
+/// A device key a pairing is bound to. There is no public constructor: a
+/// pairing is bound only where a record that holds the key is read (this
+/// module), or by a simulated store through [`Pairing::bind`], which a guard
+/// confines to the simulator. The key never changes once bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BoundKey([u8; 32]);
+
+impl BoundKey {
+    pub fn bytes(&self) -> [u8; 32] {
+        self.0
+    }
+}
+
+/// One pairing: the peer's device key, the secret both sides share, and the
+/// label this device shows for it. The label is display only and is never
+/// matched against. A record whose key no link has proven is not a pairing yet
+/// (see `pending_records`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pairing {
+    key: BoundKey,
+    pub secret: String,
+    pub label: String,
+}
+
+impl Pairing {
+    /// The key this pairing is bound to.
+    pub fn key(&self) -> [u8; 32] {
+        self.key.0
+    }
+
+    /// A pairing bound to `key`. For a store that holds the key from a proof;
+    /// the simulator's store is the only caller outside this module.
+    pub fn bind(key: [u8; 32], secret: String, label: String) -> Self {
+        Self { key: BoundKey(key), secret, label }
+    }
+
+    fn from_record(d: &Value) -> Option<Self> {
+        let key = hex::decode(d["deviceKey"].as_str()?).ok()?;
+        Some(Self::bind(key.try_into().ok()?, d["secret"].as_str()?.to_string(), record_label(&d)?.to_string()))
     }
 }
 

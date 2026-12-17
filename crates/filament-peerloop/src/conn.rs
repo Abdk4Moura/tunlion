@@ -239,7 +239,7 @@ pub struct LanBinding {
 ///   case-insensitively, secret exactly) — a forgotten or re-paired device
 ///   matches nothing;
 /// * the secret must not be in the session's revoked set;
-/// * `record_revoked` must say the matching record is live. `devices_load`
+/// * `secret_revoked` must say the matching record is live. `devices_load`
 ///   deliberately KEEPS revoked rows with their secret, so this is the
 ///   authoritative check that fails closed before the next revocation sweep.
 ///
@@ -249,7 +249,7 @@ pub fn authenticated_lan_device_name<'a, S: std::hash::BuildHasher>(
     binding: Option<&LanBinding>,
     devices: &'a [(String, String)],
     revoked: &HashSet<String, S>,
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> Option<&'a str> {
     let (bound_name, secret) = binding?.device.as_ref()?;
     if secret.is_empty() || revoked.contains(secret) {
@@ -264,7 +264,7 @@ pub fn authenticated_lan_device_name<'a, S: std::hash::BuildHasher>(
                 // can be displayed/re-enabled. A revoked record is not a live
                 // authority: resolution and consent fail closed NOW, not at the
                 // next sweep.
-                && !record_revoked(entry.0.as_str())
+                && !secret_revoked(entry.1.as_str())
         })
         .map(|entry| entry.0.as_str())
 }
@@ -353,7 +353,7 @@ mod lan_resolution_tests {
     #[test]
     fn a_revoked_record_with_a_retained_secret_resolves_nothing() {
         let devices = store(&[("laptop", "s1")]);
-        let revoked_record = |name: &str| name.eq_ignore_ascii_case("Laptop");
+        let revoked_record = |secret: &str| secret == "s1";
         assert_eq!(
             authenticated_lan_device_name(
                 Some(&device_binding("laptop", "s1")),
@@ -601,6 +601,18 @@ impl Link {
         self.is_proven().then_some(self.identity_device_pub).flatten()
     }
 
+    /// The pair secret this link is paired by: the one it expects (a dial, or
+    /// a verified pair proof), else the one its authenticated LAN device
+    /// binding holds. The record behind it is found by this secret, never by
+    /// the name the link shows.
+    pub fn pair_secret(&self) -> Option<&str> {
+        self.expected_secret
+            .as_ref()
+            .map(|(_, s)| s.as_str())
+            .or_else(|| self.lan_binding.as_ref().and_then(|b| b.device.as_ref()).map(|(_, s)| s.as_str()))
+            .filter(|s| !s.is_empty())
+    }
+
     /// The name to SHOW for this peer. A known device proves into its local
     /// petname (`verified_name`); show that, so one device reads consistently as
     /// (e.g.) `dvps` everywhere instead of flipping between the petname and the
@@ -639,9 +651,9 @@ impl Link {
         &self,
         devices: &'a [(String, String)],
         revoked: &HashSet<String, S>,
-        record_revoked: &dyn Fn(&str) -> bool,
+        secret_revoked: &dyn Fn(&str) -> bool,
     ) -> Option<&'a str> {
-        authenticated_lan_device_name(self.lan_binding.as_ref(), devices, revoked, record_revoked)
+        authenticated_lan_device_name(self.lan_binding.as_ref(), devices, revoked, secret_revoked)
     }
 
     /// The exact device secret this link is bound to: a pair-secret hypothesis,
@@ -1142,10 +1154,10 @@ impl Drop for StoreViewScope {
 #[derive(Debug, Clone, Default)]
 pub struct StoreView {
     pub devices: Vec<(String, String)>,
-    pub revoked_records: HashSet<String>,
+    pub revoked_secrets: HashSet<String>,
     pub fleet_rv_present: bool,
-    /// What identity resolution reads, per paired device name, when the read
-    /// was made for an event that adopts a link (`read_with_identity`).
+    /// What identity resolution reads, per pair secret, when the read was made
+    /// for an event that adopts a link (`read_with_identity`).
     pub identity: Option<HashMap<String, IdentityFacts>>,
     /// The store files themselves, when the read was made for an event whose
     /// handler decides through host reads too (a file offer's transfer gate):
@@ -1168,11 +1180,11 @@ pub struct IdentityFacts {
 impl StoreView {
     /// Read the view. Blocking: a store read per fact.
     pub fn read(host: &dyn HostServices) -> Self {
-        let devices = host.devices_load();
-        let revoked_records = host.revoked_record_names(&devices);
+        let devices = host.secret_holders();
+        let revoked_secrets = host.revoked_secrets();
         StoreView {
             devices,
-            revoked_records,
+            revoked_secrets,
             fleet_rv_present: host.fleet_rv_present(),
             identity: None,
             files: None,
@@ -1183,14 +1195,15 @@ impl StoreView {
     /// event that adopts a link. Blocking.
     pub fn read_with_identity(host: &dyn HostServices) -> Self {
         let mut view = Self::read(host);
-        let identity = view
-            .devices
-            .iter()
-            .map(|(name, _)| {
-                let cert = host.device_cert_for(name);
+        let identity = host
+            .pairings()
+            .into_iter()
+            .map(|p| {
+                let key = p.key();
+                let cert = host.cert_for_key(&key);
                 let principal = cert.as_ref().map(|c| host.persisted_principal_for_cert(c));
-                let proves_key = host.device_proves_key(name);
-                (name.clone(), IdentityFacts { cert, ceiling: host.principal_ceiling_for(name), principal, proves_key })
+                let proves_key = host.pairing_proves_key(&key);
+                (p.secret, IdentityFacts { cert, ceiling: host.principal_ceiling_for_key(&key), principal, proves_key })
             })
             .collect();
         view.identity = Some(identity);
@@ -1219,7 +1232,7 @@ impl Conn {
     pub fn store_devices(&self) -> Vec<(String, String)> {
         match &self.store_view() {
             Some(v) => v.devices.clone(),
-            None => self.host.devices_load(),
+            None => self.host.secret_holders(),
         }
     }
 
@@ -1227,10 +1240,10 @@ impl Conn {
     /// when one is set (a name it does not hold as paired has no revoked
     /// record there, which every caller also requires of a binding), else
     /// read now.
-    pub fn store_record_revoked(&self, name: &str) -> bool {
+    pub fn store_secret_revoked(&self, secret: &str) -> bool {
         match &self.store_view() {
-            Some(v) => v.revoked_records.contains(name),
-            None => self.host.device_record_revoked(name),
+            Some(v) => v.revoked_secrets.contains(secret),
+            None => self.host.revoked_secrets().contains(secret),
         }
     }
 
@@ -1285,7 +1298,7 @@ pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
 
 pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transport>)> {
     let devices = conn.store_devices();
-    warm_link_for_in(conn, peer, &devices, &|name: &str| conn.store_record_revoked(name))
+    warm_link_for_in(conn, peer, &devices, &|secret: &str| conn.store_secret_revoked(secret))
 }
 
 impl Conn {
@@ -1325,7 +1338,7 @@ impl Conn {
         // A record whose pair secret its own page can read (a browser,
         // `provesKey`) is proved only by the key-possession gate; a pair-secret
         // proof says nothing about the device there.
-        if self.host.device_proves_key(name.as_str()) {
+        if self.host.proves_key_for_secret(secret.as_str()) {
             return false;
         }
         if !self.link_matches_device(pid, name.as_str(), secret.as_str()) {
@@ -1335,7 +1348,7 @@ impl Conn {
         // When the store holds the target's key, the proved key must BE that
         // key. Hosts that expose no certificate fall back to "an authenticated
         // key over the target's secret", which is the binding the proof made.
-        match self.host.device_cert_for(name.as_str()) {
+        match self.host.pairing_by_secret(secret.as_str()).and_then(|p| self.host.cert_for_key(&p.key())) {
             Some(cert) => proven == Some(cert.device_pub),
             None => proven.is_some(),
         }
@@ -1390,20 +1403,23 @@ impl Conn {
     }
 }
 
-/// Whether `link` may carry what is meant for the device recorded as `name`:
-/// always, unless that record's key proves itself (`provesKey`, a browser),
+/// Whether `link` may carry what is meant for the device its pair secret
+/// names: always, unless that record's key proves itself (`provesKey`, a browser),
 /// in which case only a link that proved exactly that key by possession, on
 /// the DTLS fingerprints it has now (`current`: ours, theirs).
 pub fn link_proves_recorded_key(
     host: &dyn HostServices,
     link: &Link,
-    name: &str,
     current: Option<(&str, &str)>,
 ) -> bool {
-    if !host.device_proves_key(name) {
+    let Some(secret) = link.pair_secret() else { return true };
+    if !host.proves_key_for_secret(secret) {
         return true;
     }
-    let Some(key) = host.device_cert_for(name).map(|c| c.device_pub) else { return false };
+    // Fail closed: a provesKey record with no bound key gates every link shut.
+    let Some(key) = host.pairing_by_secret(secret).and_then(|p| host.cert_for_key(&p.key())).map(|c| c.device_pub) else {
+        return false;
+    };
     let same_link = match (&link.identity_proven_fps, current) {
         (Some((a, b)), Some((c, d))) => same_fps((a, b), (c, d)),
         _ => false,
@@ -1421,16 +1437,16 @@ pub fn same_fps(x: (&str, &str), y: (&str, &str)) -> bool {
 }
 
 /// [`warm_link_for`] against a snapshot of the device store: `devices` as
-/// `devices_load` returned it and `record_revoked` answering from the same
+/// `devices_load` returned it and `secret_revoked` answering from the same
 /// read. Touches no store file, so a daemon loop that planned the snapshot
 /// off the loop can ask it inline.
 pub fn warm_link_for_in(
     conn: &Conn,
     peer: &str,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> Option<(String, Arc<dyn Transport>)> {
-    with_link_observations(conn, devices, record_revoked, |links| {
+    with_link_observations(conn, devices, secret_revoked, |links| {
         match place(Work::Interactive, peer, links) {
             Placement::Reuse { pid } => {
                 let t = conn.links.get(&pid)?.transport.clone()?;
@@ -1450,9 +1466,9 @@ pub fn link_reaches_in(
     conn: &Conn,
     peer: &str,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> bool {
-    with_link_observations(conn, devices, record_revoked, |links| {
+    with_link_observations(conn, devices, secret_revoked, |links| {
         links.iter().any(|l| crate::link_manager::eligible(l, peer))
     })
 }
@@ -1462,7 +1478,7 @@ pub fn link_reaches_in(
 fn with_link_observations<R>(
     conn: &Conn,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
     f: impl FnOnce(&[LinkObs<'_>]) -> R,
 ) -> R {
     // Eligibility is "do I know WHO this link reaches", because the caller is
@@ -1487,7 +1503,7 @@ fn with_link_observations<R>(
             (
                 pid.as_str(),
                 l,
-                l.authenticated_device_name(devices, &conn.builds.revoked_bindings, record_revoked)
+                l.authenticated_device_name(devices, &conn.builds.revoked_bindings, secret_revoked)
                     .map(str::to_string),
             )
         })
@@ -1597,7 +1613,6 @@ impl Conn {
                 flap_params: stall::direct_flap_params(),
                 flap_committed: SimHashSet::default(),
                 departed: SimHashSet::default(),
-                name_devices: SimHashMap::default(),
             },
             direct_ok: direct_permitted(relay_only, direct_ok),
             local_port: None,
@@ -2960,7 +2975,7 @@ impl Conn {
                 // Candidate gathering (public_ip probe + srflx) runs off the
                 // loop (`gather_and_offer`), so arming the warm dial returns at
                 // once and is never cut short half-way.
-                self.start_direct(&pid, petname, secret).await;
+                self.start_direct(&pid, secret).await;
                 self.note_binding(&pid, (petname.clone(), secret.clone()));
             }
             let result = self.establish_as(info, None).await;
@@ -3773,7 +3788,7 @@ mod relay_privacy_tests {
                 Arc::new(crate::host::NoHost),
             );
             assert!(!conn.direct_ok, "relay mode must not keep direct_ok");
-            conn.start_direct("peer-sid", "peer", "00").await;
+            conn.start_direct("peer-sid", "00").await;
             conn.start_direct_fleet("peer-sid", "00").await;
             let _ = conn
                 .start_direct_promote("peer-sid", "peer", "00", PromoteRole::Lead, true)
@@ -3834,7 +3849,7 @@ mod relay_privacy_tests {
             conn.roster
                 .insert(pid.to_string(), json!({ "id": pid, "direct": false }));
             conn.direct.webrtc_only.insert(pid.to_string());
-            conn.start_direct(pid, "web", "00").await;
+            conn.start_direct(pid, "00").await;
             assert!(
                 conn.direct_pending.is_empty(),
                 "a browser peer armed the direct-QUIC ladder"

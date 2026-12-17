@@ -1467,7 +1467,8 @@ TUNLION_CONFIG_DIR="$D22" "$BIN" add g22a --for g22b </dev/null >"$WORK/g22-add.
 TUNLION_CONFIG_DIR="$D22" "$BIN" setup --window-secs 0 >"$WORK/g22-setup.log" 2>&1; R22W=$?
 TUNLION_CONFIG_DIR="$D22" "$BIN" grant g22peer nosuchcap >"$WORK/g22-grant.log" 2>&1; R22G=$?
 # A known device that never comes online. The secret only names its channel.
-printf '[{"name":"g22off","secret":"%s"}]' "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$D22/devices.json"
+printf pairings-by-key-1 > "$D22/devices.format"
+printf '[{"label":"g22off","secret":"%s"}]' "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$D22/devices.json"
 T22=$(date +%s)
 TUNLION_CONFIG_DIR="$D22" timeout 50 "$BIN" --server "$SERVER" send "$SMALL" --to g22off >"$WORK/g22-off.out" 2>"$WORK/g22-off.err"; R22O=$?
 E22=$(( $(date +%s) - T22 ))

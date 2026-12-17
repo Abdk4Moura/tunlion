@@ -139,9 +139,7 @@ mod tests {
         fn settings_get_str(&self, _key: &str) -> Option<String> {
             None
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            Vec::new()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
         fn is_self_uid(&self, _my_uid: &str, _peer_uid: Option<&str>) -> bool {
             false
         }

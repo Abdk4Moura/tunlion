@@ -278,10 +278,9 @@ pub use imp::handle_warm_send;
 pub fn key_refusal(
     host: &dyn crate::host::HostServices,
     link: &crate::conn::Link,
-    peer: &str,
     current: Option<(&str, &str)>,
 ) -> Option<&'static str> {
-    (!crate::conn::link_proves_recorded_key(host, link, peer, current))
+    (!crate::conn::link_proves_recorded_key(host, link, current))
         .then_some("no warm path: the held link has not proved that device's key")
 }
 
@@ -322,7 +321,7 @@ mod imp {
         // daemon's link may hold only the pair secret. The CLI's own link
         // then challenges for the key itself.
         let fps = crate::conn::proof_fps(link).await;
-        if let Some(why) = super::key_refusal(conn.host.as_ref(), link, &peer, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
+        if let Some(why) = super::key_refusal(conn.host.as_ref(), link, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
             conn.log.debug(&format!("warm-send: refused for '{peer}' (pid={pid}): {why}"));
             req.reject(why).await;
             return;

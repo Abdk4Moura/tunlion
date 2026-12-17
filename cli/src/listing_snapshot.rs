@@ -85,7 +85,7 @@ impl Snapshot {
             let records = crate::access_book::records();
             let mut index = HashMap::new();
             for (i, r) in records.iter().enumerate() {
-                if let Some(name) = r["name"].as_str() {
+                if let Some(name) = filament_peerloop::recv::store::record_label(&r) {
                     index.entry(name.to_string()).or_insert(i);
                 }
             }
@@ -96,6 +96,11 @@ impl Snapshot {
     fn record(&self, name: &str) -> Option<&Value> {
         let (records, index) = self.records();
         index.get(name).map(|&i| &records[i])
+    }
+
+    fn record_for_key(&self, key: &[u8; 32]) -> Option<&Value> {
+        let (records, _) = self.records();
+        records.iter().find(|r| filament_peerloop::recv::store::record_key(r).as_ref() == Some(key))
     }
 
     fn me(&self) -> Option<[u8; 32]> {
@@ -129,6 +134,13 @@ pub(crate) fn record(name: &str) -> Option<Option<Value>> {
     Some(snap.record(name).cloned())
 }
 
+/// The record bound to `key`. `None` outside a scope: the caller reads the
+/// store.
+pub(crate) fn record_for_key(key: &[u8; 32]) -> Option<Option<Value>> {
+    let snap = current()?;
+    Some(snap.record_for_key(key).cloned())
+}
+
 /// The raw device records, tolerating a missing or malformed store: from
 /// the snapshot inside a scope, else read now.
 pub(crate) fn device_records() -> Vec<Value> {
@@ -157,7 +169,7 @@ pub(crate) fn held_until(subject: [u8; 32], verb: Verb, now: u64) -> Option<Opti
             .records()
             .0
             .iter()
-            .filter_map(|r| identity_pub(&r["deviceCert"]))
+            .filter_map(filament_peerloop::recv::store::record_key)
             .collect();
         subjects.push(subject);
         subjects.sort_unstable();
@@ -172,10 +184,6 @@ pub(crate) fn held_until(subject: [u8; 32], verb: Verb, now: u64) -> Option<Opti
         *held = Some((now, queries.into_iter().zip(answers).collect()));
     }
     held.as_ref().and_then(|(_, table)| table.get(&(subject, verb)).copied())
-}
-
-fn identity_pub(cert: &Value) -> Option<[u8; 32]> {
-    crate::identity::DeviceCert::from_json(cert).map(|c| c.device_pub)
 }
 
 /// [`crate::device_names::key_members_here`]'s answer from the snapshot at

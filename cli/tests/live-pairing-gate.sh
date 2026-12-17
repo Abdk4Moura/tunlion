@@ -46,7 +46,7 @@ ok()   { printf '\033[1;32mPASS\033[0m: %s\n' "$1"; }
 bad()  { printf '\033[1;31mFAIL\033[0m: %s\n' "$1"; }
 hashof() { sha256sum "$1" | cut -d' ' -f1; }
 mk_secret() { head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
-seed_store() { printf '%s\n' "$2" > "$1/devices.json"; chmod 600 "$1/devices.json"; }
+seed_store() { printf pairings-by-key-1 > "$1/devices.format"; printf '%s\n' "$2" > "$1/devices.json"; chmod 600 "$1/devices.json"; }
 
 PIDS=(); OWN_BACKEND=""
 cleanup() {
@@ -103,9 +103,9 @@ sec_old="$(mk_secret)"
 sec_new="$(mk_secret)"
 
 # At startup the daemon knows ONLY `old`.
-seed_store "$UP"  "[{\"name\":\"old\",\"secret\":\"$sec_old\"}]"
-seed_store "$OLD" "[{\"name\":\"box\",\"secret\":\"$sec_old\"}]"
-seed_store "$NEW" "[{\"name\":\"box\",\"secret\":\"$sec_new\"}]"
+seed_store "$UP"  "[{\"label\":\"old\",\"secret\":\"$sec_old\"}]"
+seed_store "$OLD" "[{\"label\":\"box\",\"secret\":\"$sec_old\"}]"
+seed_store "$NEW" "[{\"label\":\"box\",\"secret\":\"$sec_new\"}]"
 
 PAY="$WORK/payload.bin"; head -c 800000 /dev/urandom > "$PAY"
 PAYHASH="$(hashof "$PAY")"
@@ -138,7 +138,7 @@ say "pair a NEW device into the store while the daemon is RUNNING (no restart)"
 # Atomic-ish: write the new record into the daemon's own store, exactly as a
 # separate `tunlion pair` process would. (We append; the real pair path uses
 # devices_store, which we exercise indirectly — the store shape is identical.)
-seed_store "$UP" "[{\"name\":\"old\",\"secret\":\"$sec_old\"},{\"name\":\"new\",\"secret\":\"$sec_new\"}]"
+seed_store "$UP" "[{\"label\":\"old\",\"secret\":\"$sec_old\"},{\"label\":\"new\",\"secret\":\"$sec_new\"}]"
 echo "store now = { old, new } — daemon was NOT restarted"
 
 # (1) the daemon must LOG that it picked the new device up live.

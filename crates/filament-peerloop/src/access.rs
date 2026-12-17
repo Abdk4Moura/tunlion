@@ -1525,7 +1525,7 @@ mod tests {
         impl HostServices for Host {
             fn now_secs(&self) -> u64 { 10 }
             fn settings_get_str(&self, _: &str) -> Option<String> { None }
-            fn devices_load(&self) -> Vec<(String, String)> { vec![] }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
             fn is_self_uid(&self, _: &str, _: Option<&str>) -> bool { false }
             fn rejoin_unwarned(&self) -> std::time::Duration { std::time::Duration::ZERO }
             fn relay_banner(&self) -> String { String::new() }
@@ -2163,7 +2163,7 @@ mod tests {
         impl HostServices for TcpHost {
             fn now_secs(&self) -> u64 { 10 }
             fn settings_get_str(&self, _: &str) -> Option<String> { None }
-            fn devices_load(&self) -> Vec<(String,String)> { vec![] }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
             fn is_self_uid(&self, _: &str, _: Option<&str>) -> bool { false }
             fn rejoin_unwarned(&self) -> std::time::Duration { std::time::Duration::ZERO }
             fn relay_banner(&self) -> String { String::new() }
@@ -2262,7 +2262,7 @@ mod tests {
     impl HostServices for StoreHost {
         fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
         fn settings_get_str(&self, _: &str) -> Option<String> { None }
-        fn devices_load(&self) -> Vec<(String, String)> { vec![] }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
         fn is_self_uid(&self, _: &str, _: Option<&str>) -> bool { false }
         fn rejoin_unwarned(&self) -> std::time::Duration { std::time::Duration::ZERO }
         fn relay_banner(&self) -> String { String::new() }
@@ -2292,7 +2292,7 @@ mod tests {
         #[async_trait::async_trait]
         impl HostServices for Keyless {
             fn settings_get_str(&self, _: &str) -> Option<String> { None }
-            fn devices_load(&self) -> Vec<(String, String)> { vec![] }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
             fn is_self_uid(&self, _: &str, _: Option<&str>) -> bool { false }
             fn rejoin_unwarned(&self) -> std::time::Duration { std::time::Duration::ZERO }
             fn relay_banner(&self) -> String { String::new() }

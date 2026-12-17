@@ -32,6 +32,7 @@ const NOT_STATE: &[(&str, &str)] = &[
     ("crates/filament-peerloop/src/sim/corpus.rs", "the simulator's corpus dir"),
     ("crates/filament-peerloop/src/sim/world.rs", "the simulator's scratch dir"),
     ("crates/tunlion-client/src/lib.rs", "test fixtures"),
+    ("cli/src/platform/service.rs", "the OS user-service directories (systemd units, LaunchAgents), not tunlion state"),
 ];
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -60,7 +61,7 @@ fn bare_sites(root: &Path) -> Vec<(String, usize)> {
     let mut found = Vec::new();
     for f in files {
         let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-        let text = tunlion_source_scan::production(&tunlion_source_scan::read_to_string(&f).unwrap_or_default());
+        let text = tunlion_source_scan::production_keeping_lines(&tunlion_source_scan::read_to_string(&f).unwrap_or_default());
         for (i, line) in text.lines().enumerate() {
             let t = line.trim_start();
             if t.starts_with("//") || t.contains("fn create_private_dir_all") {

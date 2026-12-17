@@ -265,14 +265,14 @@ pub(crate) fn reachers() -> Vec<Reacher> {
         .filter(|r| !filament_peerloop::recv::store::record_is_revoked(r))
         .filter(|r| !filament_peerloop::recv::store::ephemeral_record_ended(r, now))
         .filter_map(|r| {
-            let name = r["name"].as_str()?.to_string();
+            let name = filament_peerloop::recv::store::record_label(&r)?.to_string();
             // The record's own key; only a record with no certificate is
             // looked up, by the one name resolver.
             let key = crate::device_names::record_key(r).or_else(|| crate::owner_proof::resolve_expose_peer_device_key(&name))?;
             if Some(key) == me {
                 return None;
             }
-            let own_cert = crate::device_view::device_cert_for(&name).is_some_and(|c| Some(c.user_pub) == owner);
+            let own_cert = filament_peerloop::recv::store::record_cert(r).is_some_and(|c| Some(c.user_pub) == owner);
             let kind = classify(
                 own_cert,
                 r["invitedAs"].as_str(),

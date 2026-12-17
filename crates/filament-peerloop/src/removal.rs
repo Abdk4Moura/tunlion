@@ -217,7 +217,7 @@ pub fn plan_removal(
     mode: RemovalMode,
     now: u64,
 ) -> RemovalPlan {
-    let name = record["name"].as_str().unwrap_or_default().to_string();
+    let name = crate::recv::store::record_label(&record).unwrap_or_default().to_string();
     let device_key = cert.map(|cert| cert.device_pub);
     let user_key = cert.map(|cert| cert.user_pub);
     let already_revoked = record_is_revoked(record);
@@ -482,7 +482,7 @@ fn preflight(plan: &RemovalPlan, current: Option<&Value>) -> Result<()> {
 /// key is a different device.
 fn check_planned_key(plan: &RemovalPlan, record: &Value) -> Result<()> {
     if let Some(device_key) = plan.device_key {
-        let current_key = DeviceCert::from_json(&record["deviceCert"]).map(|cert| cert.device_pub);
+        let current_key = crate::recv::store::record_key(record);
         if current_key != Some(device_key) {
             bail!(
                 "device '{}' no longer holds the planned key; refusing to change it",
@@ -504,7 +504,7 @@ fn remove_record_last(store: &DeviceStore, plan: &RemovalPlan) -> Result<bool> {
     store.with_devices_mut(|records| {
         let Some(index) = records
             .iter()
-            .position(|record| record["name"].as_str() == Some(plan.name.as_str()))
+            .position(|record| crate::recv::store::record_label(&record) == Some(plan.name.as_str()))
         else {
             return Ok(false);
         };
@@ -518,7 +518,7 @@ fn set_record_revocation(store: &DeviceStore, plan: &RemovalPlan, revoked: bool)
     store.with_devices_mut(|records| {
         let Some(record) = records
             .iter_mut()
-            .find(|record| record["name"].as_str() == Some(plan.name.as_str()))
+            .find(|record| crate::recv::store::record_label(&record) == Some(plan.name.as_str()))
         else {
             // Restore is idempotent when the record is already gone. Cut off
             // preflights the record, so this arm is only a race.
@@ -579,7 +579,7 @@ impl DeviceStore {
         let records = self.devices_snapshot()?;
         let current = records
             .iter()
-            .find(|record| record["name"].as_str() == Some(plan.name.as_str()));
+            .find(|record| crate::recv::store::record_label(&record) == Some(plan.name.as_str()));
         preflight(plan, current)?;
         let revocations = crate::recv::store::RevocationStore::open(self.root());
         if plan.write_key_block || plan.lift_key_block {
@@ -698,7 +698,7 @@ mod tests {
 
     fn record(name: &str, cert: &DeviceCert, revoked: bool) -> Value {
         let mut record = json!({
-            "name": name,
+            "label": name,
             "secret": "s".repeat(64),
             "deviceCert": cert.to_json(),
             "caps": ["transfer"],
@@ -710,10 +710,7 @@ mod tests {
     }
 
     fn write_devices(root: &Path, records: &[Value]) {
-        std::fs::write(
-            root.join(crate::recv::store::DEVICES_FILE),
-            serde_json::to_string_pretty(&json!(records)).unwrap(),
-        )
+        crate::recv::store::write_devices_json(&root, serde_json::to_string_pretty(&json!(records)).unwrap())
         .unwrap();
     }
 
@@ -929,7 +926,7 @@ mod tests {
         let records = read_devices(root.path());
         assert_eq!(records.len(), 1);
         assert_eq!(
-            DeviceCert::from_json(&records[0]["deviceCert"])
+            crate::recv::store::record_cert(&records[0])
                 .unwrap()
                 .device_pub,
             new_cert.device_pub,
@@ -948,7 +945,7 @@ mod tests {
         let store = root.store();
         let owner = [0x22u8; 32];
         let cert = cert(0x11, [0x22u8; 32], 1_000);
-        std::fs::write(root.path().join(crate::recv::store::DEVICES_FILE), "{not json").unwrap();
+        crate::recv::store::write_devices_json(&root.path(), "{not json").unwrap();
         let plan = plan_removal(
             &record("beta", &cert, false),
             Some(&cert),
@@ -969,10 +966,7 @@ mod tests {
         );
 
         // A corrupt key list also fails closed, and leaves the record in place.
-        std::fs::write(
-            root.path().join(crate::recv::store::DEVICES_FILE),
-            serde_json::to_string(&json!([record("beta", &cert, false)])).unwrap(),
-        )
+        crate::recv::store::write_devices_json(&root.path(), serde_json::to_string(&json!([record("beta", &cert, false)])).unwrap())
         .unwrap();
         std::fs::write(root.path().join(KEY_REVOCATIONS_FILE), "{not json").unwrap();
         let error = store.apply_removal(&plan).unwrap_err();
@@ -987,10 +981,10 @@ mod tests {
         let store = root.store();
         write_devices(
             root.path(),
-            &[json!({"name": "beta", "secret": "s".repeat(64)})],
+            &[json!({"label": "beta", "secret": "s".repeat(64)})],
         );
         let plan = plan_removal(
-            &json!({"name": "beta", "secret": "s".repeat(64)}),
+            &json!({"label": "beta", "secret": "s".repeat(64)}),
             None,
             Some([0x22u8; 32]),
             RemovalMode::Forget,
@@ -1036,7 +1030,7 @@ mod tests {
         let cert = cert(0x11, [0x22u8; 32], 1_000);
         // A record whose name says one thing and whose cert says another still
         // plans by the key.
-        let stale_name = json!({"name": "renamed", "deviceCert": cert.to_json()});
+        let stale_name = json!({"label": "renamed", "deviceCert": cert.to_json()});
         let plan = plan_removal(
             &stale_name,
             Some(&cert),

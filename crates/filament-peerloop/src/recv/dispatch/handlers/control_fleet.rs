@@ -643,7 +643,7 @@ impl RecvLoop<'_> {
                                     .store
                                     .devices_records()
                                     .iter()
-                                    .any(|d| d["name"].as_str() == Some(shown.as_str()));
+                                    .any(|d| crate::recv::store::record_label(&d) == Some(shown.as_str()));
                                 fhello_outcome = format!(
                                     "outcome=admitted why=unindexed-no-cert name={:?}",
                                     shown
@@ -1119,7 +1119,9 @@ impl RecvLoop<'_> {
                                 let Some(link) = conn.link(&pid) else {
                                     return Ok(Step::NextPass);
                                 };
-                                let paired = crate::recv::fleet::pair_link(&conn, &pid, ports.identity.fleet_rv().as_deref());
+                                // The secret this link proved, if any. Whether it is a pairing's
+                                // is read from the store on the lane, below.
+                                let link_secret = link.pair_secret().map(str::to_string);
                                 let transport_id = link.transport_id;
                                 let store = ports.store.clone();
                                 let identity = ports.identity.clone();
@@ -1135,6 +1137,7 @@ impl RecvLoop<'_> {
                                     anchor.clone(),
                                 );
                                 priority_lane.write("l3-announce check", move || {
+                                    let paired = crate::recv::fleet::secret_is_pairing(&host.pairings(), link_secret.as_deref());
                                     let outcome = announce_store_check(AnnounceCheck {
                                         store: &store,
                                         identity: &identity,

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The code's lifetime, the same 10 minutes the signaling server uses.
-pub const CODE_TTL: Duration = Duration::from_secs(600);
+pub const CODE_TTL: Duration = Duration::from_secs(filament_peerloop::recv::store::PAIR_CEREMONY_SECS);
 /// One ceremony's budget once a carrier starts it.
 pub const CEREMONY_BUDGET: Duration = Duration::from_secs(60);
 /// Backoff between failed attempts. It never closes the code; the deadline does.

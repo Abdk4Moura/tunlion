@@ -418,8 +418,8 @@ impl RecvStore for CliRecv {
     fn devices_overlay(&self, name: &str) -> (Option<String>, Option<String>) {
         crate::device_view::devices_info(name).map(|(_, v6, v4)| (v6, v4)).unwrap_or((None, None))
     }
-    fn sibling_dial_names(&self, now: u64) -> Vec<String> {
-        crate::devices_store::store().sibling_dial_names(now)
+    fn sibling_dial_targets(&self, now: u64) -> Vec<(String, [u8; 32])> {
+        crate::devices_store::store().sibling_dial_targets(now)
     }
     fn devices_touch(
         &self,

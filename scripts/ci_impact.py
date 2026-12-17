@@ -68,8 +68,10 @@ OPEN_PATTERNS = [
 # (path relative to the repo, exact stripped line): why it cannot reach the repo.
 REVIEWED: dict[tuple[str, str], str] = {
     ("crates/tunlion-source-scan/src/lib.rs",
-     'Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("crates/<name>").to_path_buf()'):
+     'let dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().expect("a current directory"));'):
         "the one place that locates the repository for source scans; callers name literal scopes, which are inputs",
+    ("crates/tunlion-source-scan/src/lib.rs", "dir.ancestors()"):
+        "the walk up from the crate under test to the workspace root, in the same helper",
     ("crates/tunlion-source-scan/src/lib.rs", '$crate::lf(include_str!($path))'):
         "source!(\"x.rs\") embeds a file named by a literal at the call site; a `../` literal is an input",
     ("crates/tunlion-source-scan/src/lib.rs", 'TEXT.get_or_init(|| $crate::lf(include_str!($path))).as_str()'):

@@ -59,8 +59,9 @@ class NativeAdapterAcceptanceTest {
             withTimeout(10_000) {
                 while (context.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == 1003 }) delay(100)
             }
+            File(root, "devices.format").writeText("pairings-by-key-1")
             File(root, "devices.json").writeText(
-                """[{"name":"fixture-peer","secret":"must-not-cross-ffi","caps":["shell"],"deniedCaps":["transfer"],"principalExpires":1}]""")
+                """[{"label":"fixture-peer","secret":"must-not-cross-ffi","caps":["shell"],"deniedCaps":["transfer"],"principalExpires":1}]""")
             val facts = core.refresh().devices.single { it.name == "fixture-peer" }
             assertEquals(CoreRelationship.PAIRED, facts.relationship)
             assertNull("Presence is not inferred from a stored record", facts.online)

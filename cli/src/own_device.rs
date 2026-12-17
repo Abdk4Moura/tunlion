@@ -155,8 +155,8 @@ fn candidates_for(ps: &PersistentAccessStore, me: &DeviceKey, owner: [u8; 32]) -
     records
         .iter()
         .filter_map(|r| {
-            let name = r["name"].as_str()?.to_string();
-            let cert = crate::device_view::device_cert_for(&name)?;
+            let name = filament_peerloop::recv::store::record_label(&r)?.to_string();
+            let cert = filament_peerloop::recv::store::record_cert(r)?;
             Some(Candidate {
                 key: cert.device_pub,
                 own_cert: cert.user_pub == owner,

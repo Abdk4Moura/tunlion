@@ -4175,9 +4175,7 @@ pub(crate) mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             crate::host::NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            crate::host::NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
         fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool {
             crate::host::NoHost.is_self_uid(a, b)
         }
@@ -4221,9 +4219,7 @@ pub(crate) mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             crate::host::NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            crate::host::NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
         fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool {
             crate::host::NoHost.is_self_uid(a, b)
         }

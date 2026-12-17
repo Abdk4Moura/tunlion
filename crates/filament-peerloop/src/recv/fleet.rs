@@ -11,34 +11,29 @@ pub fn route_ok(conn: &Conn, pid: &str, peer_relay_datagrams: bool) -> bool {
     conn.link(pid).map(|l| l.direct).unwrap_or(false) || peer_relay_datagrams
 }
 
-/// Does this link carry a pair secret of its own (a pairing held in the device
-/// store)? The fleet rendezvous secret is no pairing: a link bound to it is a
-/// fleet link, whose standing is the access store's.
-pub fn pair_link(conn: &Conn, pid: &str, rv: Option<&str>) -> bool {
-    pair_secret(conn.link(pid).and_then(|l| l.expected_secret.as_ref()), rv)
-}
-
-/// The pure rule behind [`pair_link`]: a bound secret is a pairing unless it
-/// is the fleet rendezvous secret.
-pub fn pair_secret(expected: Option<&(String, String)>, rv: Option<&str>) -> bool {
-    expected.is_some_and(|(_, secret)| rv != Some(secret.as_str()))
+/// Is `secret` the secret of one of these pairings (the store's, from
+/// `HostServices::pairings`)? Only a pairing's secret makes a link paired: a
+/// secret that no pairing holds (the fleet rendezvous secret among them) leaves
+/// the link a fleet link, whose standing is the access store's. The one place
+/// that decides it.
+pub fn secret_is_pairing(pairings: &[crate::recv::store::Pairing], secret: Option<&str>) -> bool {
+    secret.is_some_and(|s| pairings.iter().any(|p| p.secret == s))
 }
 
 #[cfg(test)]
-mod pair_secret_tests {
-    use super::pair_secret;
+mod secret_is_pairing_tests {
+    use super::secret_is_pairing;
+    use crate::recv::store::Pairing;
 
-    /// A link bound to the fleet rendezvous secret is a fleet link: its
-    /// standing is the access store's, so its announce is never waved through
-    /// as pair-authenticated (group-key members got overlay routes that way).
+    /// A link is paired by a pairing's secret and by nothing else: the fleet
+    /// rendezvous secret, or any other secret no pairing holds, makes none.
     #[test]
-    fn the_fleet_rendezvous_secret_is_no_pairing() {
-        let fleet = ("fleet: unverified".to_string(), "rv-secret".to_string());
-        let pair = ("laptop".to_string(), "pair-secret".to_string());
-        assert!(!pair_secret(Some(&fleet), Some("rv-secret")), "bound to the fleet rendezvous secret");
-        assert!(pair_secret(Some(&pair), Some("rv-secret")), "bound to a pairing");
-        assert!(pair_secret(Some(&pair), None), "no fleet rendezvous here");
-        assert!(!pair_secret(None, Some("rv-secret")), "bound to nothing");
+    fn only_a_secret_a_pairing_holds_makes_a_link_paired() {
+        let pairings = [Pairing::bind([1; 32], "pair-secret".into(), "laptop".into())];
+        assert!(secret_is_pairing(&pairings, Some("pair-secret")), "a pairing's secret");
+        assert!(!secret_is_pairing(&pairings, Some("rv-secret")), "the fleet rendezvous secret");
+        assert!(!secret_is_pairing(&pairings, Some("anything-else")), "a secret no pairing holds");
+        assert!(!secret_is_pairing(&pairings, None), "no secret");
     }
 }
 

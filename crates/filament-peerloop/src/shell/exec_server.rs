@@ -2384,7 +2384,7 @@ process.stdout.write('ok\n');
             fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.mac_pub) }
             fn now_secs(&self) -> u64 { filament_id::now_secs() }
             fn settings_get_str(&self, k: &str) -> Option<String> { crate::host::NoHost.settings_get_str(k) }
-            fn devices_load(&self) -> Vec<(String, String)> { crate::host::NoHost.devices_load() }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
             fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
             fn rejoin_unwarned(&self) -> std::time::Duration { crate::host::NoHost.rejoin_unwarned() }
             fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
@@ -2492,7 +2492,7 @@ process.stdout.write('ok\n');
             fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.mac_pub) }
             fn now_secs(&self) -> u64 { filament_id::now_secs() }
             fn settings_get_str(&self, k: &str) -> Option<String> { crate::host::NoHost.settings_get_str(k) }
-            fn devices_load(&self) -> Vec<(String, String)> { crate::host::NoHost.devices_load() }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
             fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
             fn rejoin_unwarned(&self) -> std::time::Duration { crate::host::NoHost.rejoin_unwarned() }
             fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }

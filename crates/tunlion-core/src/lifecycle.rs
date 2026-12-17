@@ -174,13 +174,13 @@ impl Core {
         // or the name the record carries.
         let shown = crate::devices::device_entries(&self.dir, &store, &self.live_links().said)?;
         let entry = shown.iter().find(|e| {
-            e.record["name"].as_str() == Some(name) || e.record["recordName"].as_str() == Some(name)
+            filament_peerloop::recv::store::record_label(&e.record) == Some(name) || e.record["recordName"].as_str() == Some(name)
         });
         if let Some(entry) = entry.filter(|e| e.member_key.is_some()) {
             // A member the owner enrolled and no record here holds: there is
             // nothing on this device to remove. Only the owner's key removes it.
             if mode != RemovalMode::Restore {
-                let shown_name = entry.record["name"].as_str().unwrap_or(name);
+                let shown_name = filament_peerloop::recv::store::record_label(&entry.record).unwrap_or(name);
                 return Err(CoreError::Usage(format!(
                     "'{shown_name}' is one of your owner's devices, so only a device that holds the owner key can remove it (tunlion remove {shown_name})"
                 )));
@@ -192,7 +192,7 @@ impl Core {
         let name = record_name.as_str();
         let record = records
             .iter()
-            .find(|record| record["name"].as_str() == Some(name));
+            .find(|record| filament_peerloop::recv::store::record_label(&record) == Some(name));
         if record.is_none() && mode != RemovalMode::Restore {
             return Err(CoreError::Usage(format!("no known device named '{name}'")));
         }
@@ -203,7 +203,7 @@ impl Core {
         let owner = store.owner_pub_for_resources(None);
         let plan = match record {
             Some(record) => {
-                let cert = DeviceCert::from_json(&record["deviceCert"]);
+                let cert = filament_peerloop::recv::store::record_cert(&record);
                 plan_removal(record, cert.as_ref(), owner, shared_mode(mode), now)
             }
             // A restore after a forget has only the name left. This is the
@@ -252,7 +252,7 @@ impl Core {
         let records = store.devices_snapshot().map_err(crate::store_err)?;
         let record = records
             .iter()
-            .find(|record| record["name"].as_str() == Some(device))
+            .find(|record| filament_peerloop::recv::store::record_label(&record) == Some(device))
             .ok_or_else(|| CoreError::Usage(format!("no known device named '{device}'")))?;
         let now = now_secs();
         let delegated = record["principalKind"].as_str() == Some("delegated");
@@ -282,7 +282,7 @@ impl Core {
             });
         }
 
-        let subject = DeviceCert::from_json(&record["deviceCert"])
+        let subject = filament_peerloop::recv::store::record_cert(&record)
             .map(|cert| cert.device_pub)
             .ok_or_else(|| CoreError::Usage(format!("'{device}' has no device key to grant to")))?;
         let verb = filament_peerloop::access_gate::verb_of_request(capability)
@@ -363,10 +363,7 @@ mod tests {
 
     fn write_record(root: &Path, record: Value) {
         let store = DeviceStore::open(root);
-        std::fs::write(
-            store.root().join(filament_peerloop::recv::store::DEVICES_FILE),
-            serde_json::to_string(&json!([record])).unwrap(),
-        )
+        filament_peerloop::recv::store::write_devices_json(&store.root(), serde_json::to_string(&json!([record])).unwrap())
         .unwrap();
     }
 

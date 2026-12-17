@@ -14,7 +14,6 @@ use crate::PRINCIPAL_STATE_LAPSED;
 use crate::PRINCIPAL_STATE_REVOKED;
 use crate::cli_def::RequestsAction;
 use crate::daemon_alive;
-use crate::devices_store::devices_load;
 use crate::effective_principal_deadline;
 use crate::expose;
 use crate::fleet_ui;
@@ -83,7 +82,7 @@ pub(crate) async fn tour_cmd() -> Result<()> {
     } else {
         act("tunlion mount", "open files from another device");
         // A real name from this device's list, so the line runs as printed.
-        if let Some((first, _)) = devices_load().first() {
+        if let Some(first) = crate::devices_store::paired_labels().first() {
             act(&format!("tunlion shell {}", crate::refusal::word(first)), "open an authorized terminal");
         }
     }
@@ -775,9 +774,11 @@ mod status_exit_tests {
         assert!(crate::device_names::name_in_use_by_a_member("dev-c", true).contains("already one of your devices"));
         // A group-key member has no owner-given name: its link's name counts.
         let warm = serde_json::json!({"links": [{"name": "0404", "said": "dev-c", "key": hex::encode([4u8; 32])}, {"name": "x"}]});
-        assert_eq!(crate::device_names::warm_link_key_named("dev-c", Some(&warm)), Some([4u8; 32]));
-        assert_eq!(crate::device_names::warm_link_key_named("x", Some(&warm)), None, "a link with no proven key names no device");
-        assert_eq!(crate::device_names::warm_link_key_named("dev-c", None), None);
+        let links = filament_peerloop::warm_view::WarmView::parse(&warm).as_known();
+        let given = std::collections::HashMap::new();
+        let named = |n: &str| crate::device_names::key_named(&links, &given, n);
+        assert_eq!(named("dev-c"), Some([4u8; 32]));
+        assert_eq!(named("x"), None, "a link with no proven key names no device");
     }
 
     #[test]
@@ -944,7 +945,7 @@ pub(crate) fn delegated_device_state(
     records: &[Value],
 ) -> Option<(String, ui::Tone)> {
     let cert = cert?;
-    let record = records.iter().find(|d| d["name"].as_str() == Some(name))?;
+    let record = records.iter().find(|d| filament_peerloop::recv::store::record_label(&d) == Some(name))?;
     // REVOCATION FIRST, before the principal-kind gate. Revoking is a decision
     // about a device, not about a principal kind, and it applies to any record we
     // hold. A fleet sibling is indexed WITHOUT a delegated principal, so gating

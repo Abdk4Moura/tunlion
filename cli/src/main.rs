@@ -189,7 +189,7 @@ mod touchid_digest;
 mod fido_digest;
 /// Device lookups and views.
 mod device_view;
-pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
+pub(crate) use device_view::{devices_store, devices_store_v2, cert_for_key, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
 #[cfg(test)]
 pub(crate) use device_view::devices_touch_at;
 /// Mount planning/implementation and reset.
@@ -256,7 +256,7 @@ use platform::install_system_service;
 /// The devices.json substrate: load, atomic upsert, locked mutation.
 mod devices_store;
 pub(crate) use devices_store::{
-    devices_load, devices_upsert_atomic, upsert_peer_record, with_devices_mut,
+    devices_upsert_atomic, upsert_peer_record, with_devices_mut,
 };
 #[cfg(test)]
 use identity_lifecycle::{VOUCH_CERT_SCOPE, principal_after_liveness, update_peer_identity};
@@ -1297,7 +1297,7 @@ pub(crate) fn request_covered(r: &PendingRequest, now: u64) -> bool {
 /// queue's word) right now, as the access engine answers it: `None` when
 /// nothing allows it, `Some(None)` with no end, `Some(Some(t))` until `t`.
 pub(crate) fn access_held_until(name: &str, capability: &str, now: u64) -> Option<Option<u64>> {
-    let subject = device_cert_for(name)?.device_pub;
+    let subject = crate::device_names::cert_named(name)?.device_pub;
     let verb = filament_peerloop::access_gate::verb_of_request(capability)?;
     // A listing answers every device from one read of the access store.
     if let Some(held) = crate::listing_snapshot::held_until(subject, verb, now) {
@@ -1320,7 +1320,7 @@ fn devices_store_snapshot() -> Option<Vec<Value>> {
 /// Pure but for the key-revocation file: why `peer` (a device name) is barred
 /// from requests, judged against the device records `arr` at `now`.
 pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]>, now: u64) -> Option<RequestBar> {
-    let Some(record) = arr.iter().find(|d| d["name"].as_str() == Some(peer)) else {
+    let Some(record) = arr.iter().find(|d| filament_peerloop::recv::store::record_label(&d) == Some(peer)) else {
         // No record under that name. A member known only by its key (an owned
         // key, a group key, a device the owner made) has none, and is judged
         // by that key: cut or revoked bars it, nothing else does. Only a name
@@ -1337,11 +1337,7 @@ pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]
     if record["certRevoked"].as_bool().unwrap_or(false) {
         return Some(RequestBar::Revoked);
     }
-    if let Some(key) = record["deviceCert"]["devicePub"]
-        .as_str()
-        .and_then(|h| hex::decode(h).ok())
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-    {
+    if let Some(key) = filament_peerloop::recv::store::record_key(record) {
         if crate::fleet_support::device_key_revoked(&key, now) {
             return Some(RequestBar::Revoked);
         }
@@ -1565,10 +1561,11 @@ fn human_duration(secs: u64) -> String {
 /// the owner and ask it to free the slot now.
 fn joined_owner_record() -> Option<(String, String)> {
     let mine = local_device_cert()?;
-    devices_load().into_iter().find(|(name, _)| {
-        device_cert_for(name)
-            .map(|cert| cert.user_pub == mine.user_pub && cert.device_pub != mine.device_pub)
-            .unwrap_or(false)
+    crate::devices_store::store().pairings().into_iter().find_map(|p| {
+        let cert = crate::devices_store::store()
+            .devices_find_by_device_pub(&p.key())
+            .and_then(|r| filament_peerloop::recv::store::record_cert(&r))?;
+        (cert.user_pub == mine.user_pub && cert.device_pub != mine.device_pub).then_some((p.label, p.secret))
     })
 }
 
@@ -1990,6 +1987,11 @@ fn main_inner() -> std::process::ExitCode {
     }
     ui::exit_quietly_on_broken_pipe();
     ui::set_closed_pipe_verb(verb_on_command_line().as_deref());
+    // A store saved before pairings were keyed by device key is not read; say so
+    // once, on stderr, before the command shows an empty list.
+    if let Some(why) = crate::devices_store::store().format_refusal() {
+        ui::critical(&why);
+    }
     let first = std::env::args().nth(1);
     // A bare launch at a terminal is the menu, and the menu leads straight into
     // network actions (and pre-connects signaling while it waits for a key), so
