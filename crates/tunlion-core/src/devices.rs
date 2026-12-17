@@ -1126,8 +1126,8 @@ mod tests {
         ps.record_heard(filament_peerloop::access_store::now_utc_secs()).unwrap();
         ps.mark_setup_complete_and_activate(&me).unwrap();
         let cert = DeviceCert { device_pub: legacy, user_pub: [1; 32], expires: u64::MAX / 2, issued: 1, sig: [0; 64] };
-        std::fs::write(
-            dir.path().join(filament_peerloop::recv::store::DEVICES_FILE),
+        filament_peerloop::recv::store::write_devices_json(
+            dir.path(),
             json!([{"name": "build-1", "deviceCert": cert.to_json()}]).to_string(),
         )
         .unwrap();
