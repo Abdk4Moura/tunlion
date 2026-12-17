@@ -147,6 +147,8 @@ impl Signed {
     /// with a different valid signature is the same object; Revoke and
     /// Unfreeze name objects by this hash.
     pub fn hash(&self) -> Hash {
+        #[cfg(feature = "hash-count")]
+        hash_count::bump();
         sha256(&[&self.signing_bytes()])
     }
 
@@ -210,4 +212,24 @@ fn signing_bytes(object: &Object, signer: &PublicKey) -> Vec<u8> {
     let mut out = OBJECT_DOMAIN.to_vec();
     out.extend(cbor::encode(&Value::Map(envelope(object, signer))));
     out
+}
+
+/// Per-thread count of [`Signed::hash`] calls, for the simulator (its runtime
+/// runs on the calling thread). Compiled only with the `hash-count` feature.
+#[cfg(feature = "hash-count")]
+pub mod hash_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static HASHES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn bump() {
+        HASHES.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The calls so far on this thread.
+    pub fn get() -> u64 {
+        HASHES.with(Cell::get)
+    }
 }
