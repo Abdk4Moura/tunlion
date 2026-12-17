@@ -45,12 +45,13 @@ T_MINT=$(now)
 ACCESS_FOR=$EXP enroll_delegate "$GUEST" --allow shell,transfer
 start_spoke "$DG" "$GUEST"
 END=$(cat "$DA.until")
-# Ready means the guest's daemon holds its link to alpha: a plain exec runs.
-# (A fixed pause was not enough on a loaded runner: the held exec found no link.)
-for _ in $(seq 1 15); do
-  "${G_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/true >/dev/null 2>&1 && break
-  sleep 1
-done
+# Ready means the guest's daemon holds its link to alpha: its own verdict line
+# says the link is Up. Blocks on the log file's writes; no polling, no sleep.
+wait_line() {  # $1 file, $2 regex, $3 seconds
+  grep -qE "$2" < <(timeout "$3" tail -n +1 -F "$1" 2>/dev/null)
+}
+wait_line "$WORK/up-$GUEST.log" 'link verdict .* -> Up .*name="alpha"' 60 \
+  || fixture_die "setup: the guest's link to alpha never came Up"
 
 ( timeout $((EXP + 90)) "${G_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/sleep 600 \
     </dev/null >"$WORK/held.out" 2>"$WORK/held.err"; echo $? >"$WORK/held.rc" ) &
