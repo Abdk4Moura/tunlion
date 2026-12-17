@@ -203,6 +203,132 @@ pub fn enrol_offer_decision(i: EnrolOfferInputs) -> EnrolOfferDecision {
 
 
 
+/// One signing the host must run (off its event loop: the owner key may prompt).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignJob {
+    /// The peer the grant goes to.
+    pub to: String,
+    pub device: [u8; 32],
+    /// The name the owner confirmed for the device: it goes into the signed Enrol.
+    pub name: Option<String>,
+    /// The person answered yes at this device: the owner key signs a new Enrol.
+    /// False for a device a person already enrolled: the mesh and a certificate
+    /// are delivered and nothing new is signed.
+    pub asked: bool,
+    /// The device holds its answer until it stores the grant and says so.
+    pub wait_ack: bool,
+}
+
+/// What the host does with one `enrol-offer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfferStep {
+    /// Busy with this device (a question open, or a signing running): tell it
+    /// to hold.
+    Hold,
+    /// Already answered: send the same answer again, verbatim.
+    Replay(Value),
+    /// Tell the device to hold, then ask the person once.
+    Ask { device: [u8; 32], name: String },
+    /// Sign now, no question.
+    Sign(SignJob),
+    /// No person here: queue the Enrol for `pending confirm`, sign nothing,
+    /// answer with `frame`.
+    Queue { device: [u8; 32], name: String, frame: Value },
+    /// Refuse: send `frame`. `proof_failed` is set when this device holds the
+    /// owner key and the offer did not open or its possession proof failed.
+    Decline { frame: Value, proof_failed: bool },
+}
+
+/// What the host does with the person's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerStep {
+    /// No question was open.
+    None,
+    Sign(SignJob),
+    Decline(Value),
+}
+
+fn decline_frame() -> Value {
+    json!({"type": "enrol-decline", "v": 1})
+}
+
+/// The owner side of one own-device pairing: the one place that remembers
+/// whether the person was asked, what they said, and what was answered. Pure
+/// transitions; the caller runs the question and the signing and reports back.
+/// `already_asked` is this machine's own memory, not something a caller keeps.
+#[derive(Debug, Default)]
+pub struct OwnDeviceHost {
+    /// The question is on screen: (peer, device, name).
+    asking: Option<(String, [u8; 32], String)>,
+    /// A signing is running.
+    signing: bool,
+    /// The answer already given, resent verbatim to a repeated offer.
+    answer: Option<Value>,
+}
+
+impl OwnDeviceHost {
+    pub fn on_offer(&mut self, from: &str, mut i: EnrolOfferInputs, opened: Option<[u8; 32]>, name: &str) -> OfferStep {
+        if self.asking.is_some() || self.signing {
+            return OfferStep::Hold;
+        }
+        if let Some(answer) = &self.answer {
+            return OfferStep::Replay(answer.clone());
+        }
+        i.offer_opened = opened.is_some();
+        match (enrol_offer_decision(i), opened) {
+            (EnrolOfferDecision::Deliver, Some(device)) => {
+                self.signing = true;
+                OfferStep::Sign(SignJob { to: from.into(), device, name: Some(name.into()), asked: false, wait_ack: i.peer_can_hold })
+            }
+            (EnrolOfferDecision::Queue, Some(device)) => {
+                let frame = decline_frame();
+                self.answer = Some(frame.clone());
+                OfferStep::Queue { device, name: name.into(), frame }
+            }
+            (EnrolOfferDecision::Ask, Some(device)) => {
+                self.asking = Some((from.into(), device, name.into()));
+                OfferStep::Ask { device, name: name.into() }
+            }
+            _ => {
+                let frame = decline_frame();
+                self.answer = Some(frame.clone());
+                OfferStep::Decline { frame, proof_failed: i.owner_here && opened.is_none() }
+            }
+        }
+    }
+
+    /// The person answered. A yes signs only where the owner key is held.
+    pub fn on_answer(&mut self, yes: bool, owner_here: bool) -> AnswerStep {
+        let Some((to, device, name)) = self.asking.take() else { return AnswerStep::None };
+        if yes && owner_here {
+            self.signing = true;
+            return AnswerStep::Sign(SignJob { to, device, name: Some(name), asked: true, wait_ack: true });
+        }
+        let frame = decline_frame();
+        self.answer = Some(frame.clone());
+        AnswerStep::Decline(frame)
+    }
+
+    /// The signing finished; `grant` is what was sent. A failure leaves the
+    /// host refusing nothing it has not signed.
+    pub fn on_signed(&mut self, grant: Option<Value>) {
+        self.signing = false;
+        if let Some(g) = grant {
+            self.answer = Some(g);
+        }
+    }
+
+    /// The question is on screen.
+    pub fn asking(&self) -> bool {
+        self.asking.is_some()
+    }
+
+    /// A question or signing is open.
+    pub fn busy(&self) -> bool {
+        self.asking.is_some() || self.signing
+    }
+}
+
 /// What the owner device shows before it asks: the device's name, its full
 /// key (compared with the joining device's own screen), and what yes does. Pure.
 pub fn own_device_question(name: &str, key: &[u8; 32]) -> Vec<String> {
@@ -230,6 +356,68 @@ pub fn default_device_ceiling() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn host_inputs() -> EnrolOfferInputs {
+        base()
+    }
+    const DEV: [u8; 32] = [9u8; 32];
+
+    #[test]
+    fn the_owner_is_asked_once_and_no_signs_nothing() {
+        let mut h = OwnDeviceHost::default();
+        // The first offer is asked, once.
+        let step = h.on_offer("peer", host_inputs(), Some(DEV), "Laptop");
+        assert_eq!(step, OfferStep::Ask { device: DEV, name: "Laptop".into() });
+        // A re-sent offer while the question is open is told to hold, not asked again.
+        assert_eq!(h.on_offer("peer", host_inputs(), Some(DEV), "Laptop"), OfferStep::Hold);
+        // "No" signs nothing and the same decline answers every later copy.
+        let declined = match h.on_answer(false, true) {
+            AnswerStep::Decline(frame) => frame,
+            other => panic!("a no must decline, got {other:?}"),
+        };
+        assert_eq!(declined["type"], "enrol-decline");
+        assert_eq!(h.on_offer("peer", host_inputs(), Some(DEV), "Laptop"), OfferStep::Replay(declined));
+    }
+
+    #[test]
+    fn a_yes_signs_for_exactly_the_asked_device_and_waits_for_the_ack() {
+        let mut h = OwnDeviceHost::default();
+        h.on_offer("peer", host_inputs(), Some(DEV), "Laptop");
+        let job = match h.on_answer(true, true) {
+            AnswerStep::Sign(job) => job,
+            other => panic!("a yes must sign, got {other:?}"),
+        };
+        assert_eq!((job.to.as_str(), job.device, job.name.as_deref(), job.wait_ack), ("peer", DEV, Some("Laptop"), true));
+        // Signing in flight: another copy holds.
+        assert_eq!(h.on_offer("peer", host_inputs(), Some(DEV), "Laptop"), OfferStep::Hold);
+        // Only one answer per question: a second yes signs nothing more.
+        assert!(matches!(h.on_answer(true, true), AnswerStep::None));
+        // A yes where the owner key is not held here is a decline, not a signature.
+        let mut h = OwnDeviceHost::default();
+        h.on_offer("peer", host_inputs(), Some(DEV), "Laptop");
+        assert!(matches!(h.on_answer(true, false), AnswerStep::Decline(_)));
+    }
+
+    #[test]
+    fn a_device_already_enrolled_is_delivered_without_a_question() {
+        let mut h = OwnDeviceHost::default();
+        let mut i = host_inputs();
+        i.operator_said_own = true;
+        i.already_enrolled = true;
+        match h.on_offer("peer", i, Some(DEV), "Laptop") {
+            OfferStep::Sign(job) => assert!(!job.asked && job.wait_ack),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_offer_that_did_not_open_is_declined_and_the_decline_is_replayed() {
+        let mut h = OwnDeviceHost::default();
+        let first = h.on_offer("peer", host_inputs(), None, "Laptop");
+        let OfferStep::Decline { frame, proof_failed } = first else { panic!("{first:?}") };
+        assert!(proof_failed);
+        assert_eq!(h.on_offer("peer", host_inputs(), None, "Laptop"), OfferStep::Replay(frame));
+    }
 
     fn base() -> EnrolOfferInputs {
         EnrolOfferInputs {
