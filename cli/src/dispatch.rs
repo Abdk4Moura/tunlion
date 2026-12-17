@@ -1727,10 +1727,41 @@ pub(crate) async fn async_main() -> Result<()> {
                     if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), &name).is_none() {
                         bail!("no device named '{name}', see `tunlion devices`");
                     }
+                    // Forgetting one of the owner's devices IS removing it: the
+                    // one owner-removal path (a signed Remove with owner proof,
+                    // as `remove`), then its record, its key refused for good.
+                    // A device without owner authority cannot remove one.
+                    let removed = crate::freeze_cmd::names_an_enrolled_device(&name);
+                    if removed {
+                        if !filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir())
+                            .holds_authority_here()
+                        {
+                            return Err(crate::exit_codes::err(
+                                crate::exit_codes::ExitKind::Denied,
+                                format!("'{name}' is one of the owner's devices: remove it from a primary device (`tunlion remove {name}` there)"),
+                            ));
+                        }
+                    }
                     ui_caps.confirm(&format!(
                         "forget {name} (delete its record; its key stays refused)"
                     ))?;
-                    let outcome = crate::fleet_support::forget_device(&name, identity::now_secs())?;
+                    // Without a person at the owner device the Remove is queued for
+                    // `pending confirm` (one consent, F35), as `remove` queues it:
+                    // the record and the key go here now, and the exit says the
+                    // removal still waits on owner proof.
+                    let mut removal_queued = None;
+                    if removed {
+                        if let Err(e) = crate::freeze_cmd::remove_cmd(name.clone(), Vec::new(), Default::default(), false, true).await {
+                            let queued = e
+                                .downcast_ref::<crate::exit_codes::Reported>()
+                                .is_some_and(|r| r.0 == crate::exit_codes::ExitKind::Queued);
+                            if !queued {
+                                return Err(e);
+                            }
+                            removal_queued = Some(e);
+                        }
+                    }
+                    let outcome = crate::fleet_support::forget_device_as(&name, identity::now_secs(), removed)?;
                     // Its pending access requests cannot be approved into
                     // anything any more; drop them with the record.
                     crate::withdraw_requests_for(&name);
@@ -1741,6 +1772,9 @@ pub(crate) async fn async_main() -> Result<()> {
                     match crate::revocation_live::forget_line(&outcome, &answer) {
                         Ok(line) => crate::outln!("{line}"),
                         Err(e) => return Err(crate::revocation_live::unconfirmed_exit(e)),
+                    }
+                    if let Some(queued) = removal_queued {
+                        return Err(queued);
                     }
                 }
                 Some(DevicesAction::Rename { old, new }) => {
