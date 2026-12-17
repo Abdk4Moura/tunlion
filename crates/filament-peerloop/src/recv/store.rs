@@ -69,7 +69,7 @@ pub use records::{
     record_is_revoked, refuse_unowned_rewrite, reinvite_from_record, sanitize_device_name,
     sibling_record_ended, sweep_lapsed, sweep_stale_provisional,
     upsert_peer_record,
-    record_cert, record_key, record_key_hex, record_label, record_user_key_hex,
+    record_cert, record_key, record_key_hex, record_label, record_user_key_hex, set_record_label, LABEL_FIELD,
 };
 
 /// The device store's file name, relative to the root.
@@ -659,7 +659,7 @@ impl DeviceStore {
         let current: std::collections::HashMap<String, String> = records
             .iter()
             .filter_map(|record| {
-                let name = record["name"].as_str()?.to_string();
+                let name = record_label(&record)?.to_string();
                 let secret = record["secret"].as_str()?.to_string();
                 Some((secret, name))
             })
@@ -867,7 +867,7 @@ impl DeviceStore {
             .iter()
             .filter_map(|d| {
                 Some((
-                    d["name"].as_str()?.to_string(),
+                    record_label(&d)?.to_string(),
                     d["secret"].as_str()?.to_string(),
                 ))
             })
@@ -890,7 +890,7 @@ impl DeviceStore {
         self.devices_records()
             .iter()
             .filter(|d| Pairing::from_record(d).is_none())
-            .filter_map(|d| Some((d["name"].as_str()?.to_string(), d["secret"].as_str()?.to_string())))
+            .filter_map(|d| Some((record_label(&d)?.to_string(), d["secret"].as_str()?.to_string())))
             .collect()
     }
 
@@ -902,7 +902,7 @@ impl DeviceStore {
     pub fn device_cert_for(&self, name: &str) -> Option<DeviceCert> {
         self.devices_records()
             .into_iter()
-            .find(|d| d["name"].as_str() == Some(name))
+            .find(|d| record_label(&d) == Some(name))
             .and_then(|d| DeviceCert::from_json(&d["deviceCert"]))
     }
 
@@ -915,7 +915,7 @@ impl DeviceStore {
     pub fn device_record_exists(&self, name: &str) -> bool {
         self.devices_records()
             .iter()
-            .any(|d| d["name"].as_str() == Some(name))
+            .any(|d| record_label(&d) == Some(name))
     }
 
     pub fn device_name_for_pub(&self, device_pub: &[u8; 32]) -> Option<String> {
@@ -923,7 +923,7 @@ impl DeviceStore {
         self.devices_records()
             .iter()
             .find(|d| d["deviceKey"].as_str() == Some(&key))
-            .and_then(|d| d["name"].as_str().map(str::to_string))
+            .and_then(|d| record_label(&d).map(str::to_string))
     }
 
     pub fn devices_find_by_device_pub(&self, device_pub: &[u8; 32]) -> Option<Value> {
@@ -942,14 +942,14 @@ impl DeviceStore {
         self.devices_records()
             .iter()
             .filter(|d| record_is_revoked(d))
-            .filter_map(|d| d["name"].as_str().map(str::to_string))
+            .filter_map(|d| record_label(&d).map(str::to_string))
             .collect()
     }
 
     pub fn device_record_revoked(&self, name: &str) -> bool {
         self.devices_records()
             .iter()
-            .any(|d| d["name"].as_str() == Some(name) && record_is_revoked(d))
+            .any(|d| record_label(&d) == Some(name) && record_is_revoked(d))
     }
 
 
@@ -1078,7 +1078,7 @@ impl DeviceStore {
             .iter()
             .filter(|d| d["secret"].as_str().is_none_or(str::is_empty) && !record_is_revoked(d))
             .filter_map(|d| {
-                let name = d["name"].as_str()?;
+                let name = record_label(&d)?;
                 let pub_hex = d["deviceKey"].as_str()?;
                 let device_pub: [u8; 32] = hex::decode(pub_hex).ok()?.try_into().ok()?;
                 (self.sibling_admissible(&device_pub) && !self.device_cert_revoked(&device_pub))
@@ -1118,7 +1118,7 @@ impl DeviceStore {
     ) -> Result<()> {
         self.with_devices_mut(|arr| {
             for d in arr.iter_mut() {
-                if d["name"].as_str() == Some(name) {
+                if record_label(&d) == Some(name) {
                     d["lastSeen"] = json!(now);
                     if let Some(v6) = v6 {
                         d["overlayV6"] = json!(v6.to_string());
@@ -1136,7 +1136,7 @@ impl DeviceStore {
     /// Read the `lastSeen` timestamp and overlay addresses for a known device.
     pub fn devices_info(&self, name: &str) -> Option<(u64, Option<String>, Option<String>)> {
         let arr = self.devices_records();
-        let d = arr.iter().find(|d| d["name"].as_str() == Some(name))?;
+        let d = arr.iter().find(|d| record_label(&d) == Some(name))?;
         let last_seen = d["lastSeen"].as_u64();
         let v6 = d["overlayV6"].as_str().map(|s| s.to_string());
         let v4 = d["overlayV4"].as_str().map(|s| s.to_string());
@@ -1188,7 +1188,7 @@ impl DeviceStore {
     /// readable by the page while the key is not).
     pub fn devices_mark_proves_key(&self, name: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
-            if let Some(rec) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) {
+            if let Some(rec) = arr.iter_mut().find(|d| record_label(&d) == Some(name)) {
                 rec["provesKey"] = json!(true);
             }
             Ok(())
@@ -1200,7 +1200,7 @@ impl DeviceStore {
     pub fn device_proves_key(&self, name: &str) -> bool {
         self.devices_records()
             .iter()
-            .any(|d| d["name"].as_str() == Some(name) && d["provesKey"].as_bool() == Some(true))
+            .any(|d| record_label(&d) == Some(name) && d["provesKey"].as_bool() == Some(true))
     }
 
     /// Mark a record as an ephemeral device (a CI lease, a borrowed box) and
@@ -1208,7 +1208,7 @@ impl DeviceStore {
     /// kept, once its lease or offline budget ends or it departs.
     pub fn devices_mark_ephemeral(&self, name: &str, now: u64) -> Result<()> {
         self.with_devices_mut(|arr| {
-            if let Some(rec) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) {
+            if let Some(rec) = arr.iter_mut().find(|d| record_label(&d) == Some(name)) {
                 rec["ephemeral"] = json!(true);
                 rec["lastSeen"] = json!(now);
             }
@@ -1218,7 +1218,7 @@ impl DeviceStore {
 
     pub fn devices_remove(&self, name: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
-            arr.retain(|d| d["name"].as_str() != Some(name));
+            arr.retain(|d| record_label(&d) != Some(name));
             Ok(())
         })
     }
@@ -1238,7 +1238,7 @@ impl DeviceStore {
             .devices_records()
             .iter()
             .find(|d| d["secret"].as_str() == Some(secret))
-            .and_then(|d| d["name"].as_str())
+            .and_then(|d| record_label(&d))
         {
             return Ok(existing.to_string());
         }
@@ -1252,7 +1252,7 @@ impl DeviceStore {
     /// when another record already holds this key (one key, one pairing).
     pub fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &DeviceCert) -> Result<()> {
         self.with_devices_mut(|arr| {
-            let Some(existing) = arr.iter().find(|d| d["name"].as_str() == Some(name)) else {
+            let Some(existing) = arr.iter().find(|d| record_label(&d) == Some(name)) else {
                 anyhow::bail!("no remembered record '{name}'");
             };
             if existing["secret"].as_str() != Some(secret) {
@@ -1265,7 +1265,7 @@ impl DeviceStore {
             if existing["deviceKey"].as_str().is_some_and(|k| k != incoming) {
                 anyhow::bail!("'{name}' already holds another device key");
             }
-            if arr.iter().any(|d| d["name"].as_str() != Some(name) && d["deviceKey"].as_str() == Some(incoming.as_str())) {
+            if arr.iter().any(|d| record_label(&d) != Some(name) && d["deviceKey"].as_str() == Some(incoming.as_str())) {
                 anyhow::bail!("another record already holds that device key");
             }
             upsert_peer_record(arr, name, None, Some(cert), None, None, None, None);
@@ -1300,7 +1300,7 @@ impl DeviceStore {
     pub fn device_was_introduced(&self, name: &str) -> bool {
         self.devices_records()
             .iter()
-            .find(|d| d["name"].as_str() == Some(name))
+            .find(|d| record_label(&d) == Some(name))
             .is_some_and(|d| d.get("introducedBy").is_some_and(|v| !v.is_null()))
     }
 
@@ -1309,7 +1309,7 @@ impl DeviceStore {
     /// `device` is what the owner-proof offer for your own devices reads.
     pub fn devices_mark_invited_as(&self, name: &str, kind: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
-            if let Some(rec) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) {
+            if let Some(rec) = arr.iter_mut().find(|d| record_label(&d) == Some(name)) {
                 rec["invitedAs"] = json!(kind);
             }
             Ok(())
@@ -1399,19 +1399,19 @@ impl DeviceStore {
             let name = arr
                 .iter()
                 .find(|d| d["deviceKey"].as_str() == Some(&key))
-                .and_then(|d| d["name"].as_str().map(str::to_string))
+                .and_then(|d| record_label(&d).map(str::to_string))
                 .ok_or_else(|| anyhow::anyhow!("device not in the store"))?;
             // An ephemeral device that departs is gone: drop the record, so
             // nothing renews it, nothing lists it, and its key is refused.
             if arr
                 .iter()
-                .any(|d| d["name"].as_str() == Some(&name) && record_is_ephemeral(d))
+                .any(|d| record_label(&d) == Some(&name) && record_is_ephemeral(d))
             {
-                arr.retain(|d| d["name"].as_str() != Some(&name));
+                arr.retain(|d| record_label(&d) != Some(&name));
                 return Ok(name);
             }
             for d in arr.iter_mut() {
-                if d["name"].as_str() == Some(&name) {
+                if record_label(&d) == Some(&name) {
                     d["principalState"] = json!(PRINCIPAL_STATE_LAPSED);
                     d["lapsedAt"] = json!(now);
                     break;
@@ -1607,7 +1607,7 @@ impl DeviceStore {
     /// `device_pub_hex`.
     pub fn name_pinned_by_other(&self, name: &str, device_pub_hex: &str) -> bool {
         self.devices_records().iter().any(|d| {
-            d["name"].as_str() == Some(name)
+            record_label(&d) == Some(name)
                 && d["deviceKey"]
                     .as_str()
                     .is_some_and(|p| p != device_pub_hex)
@@ -1856,7 +1856,7 @@ impl Pairing {
 
     fn from_record(d: &Value) -> Option<Self> {
         let key = hex::decode(d["deviceKey"].as_str()?).ok()?;
-        Some(Self::bind(key.try_into().ok()?, d["secret"].as_str()?.to_string(), d["name"].as_str()?.to_string()))
+        Some(Self::bind(key.try_into().ok()?, d["secret"].as_str()?.to_string(), record_label(&d)?.to_string()))
     }
 }
 

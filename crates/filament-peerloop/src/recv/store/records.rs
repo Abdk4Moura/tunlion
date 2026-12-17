@@ -265,7 +265,7 @@ pub fn upsert_peer_record(
     delegated: Option<(&[String], u64, u64, u64)>,
 ) -> String {
     // For existing name, update in place preserving other fields.
-    if let Some(existing) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) {
+    if let Some(existing) = arr.iter_mut().find(|d| record_label(&d) == Some(name)) {
         if let Some(s) = secret {
             existing["secret"] = json!(s);
         }
@@ -312,7 +312,7 @@ pub fn upsert_peer_record(
                 map.remove("lapsedAt");
             }
         }
-        return existing["name"].as_str().unwrap_or(name).to_string();
+        return record_label(&existing).unwrap_or(name).to_string();
     }
 
     // New device: auto-suffix if collision. Case-insensitive, as the store's
@@ -320,8 +320,7 @@ pub fn upsert_peer_record(
     let mut final_name = name.to_string();
     let taken = |a: &Vec<Value>, n: &str| {
         a.iter().any(|d| {
-            d["name"]
-                .as_str()
+            record_label(d)
                 .is_some_and(|e| e.eq_ignore_ascii_case(n))
         })
     };
@@ -337,7 +336,7 @@ pub fn upsert_peer_record(
     }
 
     let mut obj = serde_json::Map::new();
-    obj.insert("name".to_string(), json!(&final_name));
+    obj.insert(LABEL_FIELD.to_string(), json!(&final_name));
     if let Some(s) = secret {
         obj.insert("secret".to_string(), json!(s));
         if cert.is_none() {
@@ -394,7 +393,7 @@ pub fn refuse_unowned_rewrite(
     if allow_reanchor {
         return Ok(());
     }
-    let Some(existing) = arr.iter().find(|d| d["name"].as_str() == Some(name)) else {
+    let Some(existing) = arr.iter().find(|d| record_label(&d) == Some(name)) else {
         return Ok(());
     };
     if let Some(c) = cert {
@@ -422,8 +421,7 @@ pub fn refuse_unowned_rewrite(
 pub fn free_device_name(arr: &[Value], name: &str) -> String {
     let taken = |n: &str| {
         arr.iter().any(|d| {
-            d["name"]
-                .as_str()
+            record_label(d)
                 .is_some_and(|e| e.eq_ignore_ascii_case(n))
         })
     };
@@ -455,7 +453,7 @@ pub fn insert_new_peer_record(
     if let Some(hub) = introduced_by {
         if let Some(rec) = arr
             .iter_mut()
-            .find(|d| d["name"].as_str() == Some(stored.as_str()))
+            .find(|d| record_label(&d) == Some(stored.as_str()))
         {
             rec["introducedBy"] = json!(hub);
         }
@@ -478,7 +476,7 @@ pub fn place_joined_owner(
     if let Some(same) = arr
         .iter()
         .find(|d| pinned_to(d).as_deref() == Some(incoming.as_str()))
-        .and_then(|d| d["name"].as_str().map(str::to_string))
+        .and_then(|d| record_label(&d).map(str::to_string))
     {
         return Ok(upsert_peer_record(
             arr,
@@ -493,7 +491,7 @@ pub fn place_joined_owner(
     }
     if arr
         .iter()
-        .any(|d| d["name"].as_str() == Some(owner_name) && pinned_to(d).is_some())
+        .any(|d| record_label(&d) == Some(owner_name) && pinned_to(d).is_some())
     {
         anyhow::bail!(
             "already have a different fleet owner recorded as '{owner_name}': forget it first, then join"
@@ -580,5 +578,13 @@ pub fn record_user_key_hex(record: &Value) -> Option<&str> {
 /// The label shown for a record. Display only: nothing matches against it
 /// except the one resolver.
 pub fn record_label(record: &Value) -> Option<&str> {
-    record["name"].as_str()
+    record[LABEL_FIELD].as_str()
+}
+
+/// The record's label field. The one place its name is spelled.
+pub const LABEL_FIELD: &str = "name";
+
+/// Give a record its label (a rename, or a new record's first label).
+pub fn set_record_label(record: &mut Value, label: &str) {
+    record[LABEL_FIELD] = json!(label);
 }

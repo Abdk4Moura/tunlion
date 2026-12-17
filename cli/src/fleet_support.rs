@@ -253,7 +253,7 @@ pub(crate) fn rename_device(old: &str, new: &str) -> Result<()> {
         }
         for d in arr.iter_mut() {
             if filament_peerloop::recv::store::record_label(&d) == Some(old) {
-                d["name"] = json!(new);
+                filament_peerloop::recv::store::set_record_label(d, new);
             }
         }
         Ok(())
