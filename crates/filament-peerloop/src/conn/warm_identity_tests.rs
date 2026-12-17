@@ -10842,6 +10842,44 @@ async fn a_signal_stages_into_a_relay_rescue_built_beside_a_direct_link() {
     }
 }
 
+/// The flowing bound is the stall threshold for every caller, the room digest's
+/// deferred-leave reap included: a link silent for LESS than the threshold is
+/// still flowing (its deferred leave waits), a link silent past it is reaped.
+#[tokio::test]
+async fn a_deferred_leave_is_reaped_past_the_stall_threshold_only() {
+    let stall = net::stall_ms();
+    for (idle, reaped) in [(stall - 1, false), (stall + 1, true)] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let pid = "sid-deferred-bound";
+        conn.links.insert(pid.into(), relay_link(pid, "peer", "peer", FakeQuic::flowing()));
+        assert!(!conn.on_peer_left(&json!({ "id": pid })));
+        assert!(conn.digest.deferred_left.contains_key(pid), "premise: leave deferred");
+        conn.links.get_mut(pid).unwrap().transport = Some(FakeQuic::with_activity(idle, None));
+        conn.reap_deferred();
+        assert_eq!(
+            !conn.digest.deferred_left.contains_key(pid),
+            reaped,
+            "idle {idle} ms against a {stall} ms stall threshold"
+        );
+    }
+}
+
+/// A real teardown ends a relay-rescue hold for its pid: the displaced direct
+/// link closes with it instead of outliving a peer that left.
+#[tokio::test]
+async fn a_teardown_releases_the_rescue_hold() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-hold-teardown";
+    let wedged = FakeQuic::with(25_000, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", wedged);
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    assert!(install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
+    assert!(conn.resil.rescue_hold.contains_key(pid), "premise: displaced link held");
+    conn.drop_link(pid, DropReason::Refused);
+    assert!(!conn.resil.rescue_hold.contains_key(pid), "the hold outlived the teardown");
+}
+
 /// A peer's relay offer never displaces a link THIS end sees flowing. The
 /// rescue candidate is built and parked as a standby; it installs only once
 /// this end's own verdict (the same flowing bound the stall watchdog uses)

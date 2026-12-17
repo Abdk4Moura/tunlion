@@ -2640,6 +2640,15 @@ impl Conn {
         // NEWER in-flight build: a build ends only by its own failure or by
         // a proven replacement installing, not by an unrelated teardown.
         if cancel_builds {
+            // A real teardown ends any relay-rescue hold or standby for this
+            // pid: the displaced direct link closes with it (an install
+            // replaces through `cancel_builds = false` and sets its own).
+            if let Some(held) = self.resil.rescue_hold.remove(pid) {
+                close_dropped_link(held.link);
+            }
+            if let Some((parked, _)) = self.resil.rescue_parked.remove(pid) {
+                builds::discard_built(parked);
+            }
             let link_gen = self.links.get(pid).map(|l| l.generation);
             let newer_in_flight = link_gen.is_some_and(|g| {
                 self.builds

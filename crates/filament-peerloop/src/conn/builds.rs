@@ -1212,6 +1212,12 @@ impl Conn {
                     built.peer_id
                 ));
                 let pid = built.peer_id.clone();
+                // One rescue build per pid: its state was removed above and no
+                // second build can start while it is registered.
+                debug_assert!(
+                    !self.builds.builds.contains_key(&pid) && !self.resil.rescue_parked.contains_key(&pid),
+                    "a second rescue candidate for {pid} while one is parked"
+                );
                 self.builds.builds.insert(pid.clone(), state);
                 if let Some((old, _)) = self.resil.rescue_parked.insert(pid, (built, Instant::now())) {
                     discard_built(old);
