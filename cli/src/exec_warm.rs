@@ -68,8 +68,8 @@ mod imp {
     /// cold path classifies through `link_died_error`: if THIS device's own
     /// access ended (an invitation expiring mid-exec), that is a refusal
     /// (exit 4 naming the expiry), not an unreachable peer (exit 6).
-    fn warm_link_died(peer: &str) -> anyhow::Error {
-        crate::identity_flow::link_died_error(peer, &format!("during exec ({})", filament_peerloop::link_end::WARM_LINK_DIED))
+    fn warm_link_died(peer: &str, ends_at: Option<u64>) -> anyhow::Error {
+        crate::identity_flow::link_died_error(peer, &format!("during exec ({})", filament_peerloop::link_end::WARM_LINK_DIED), ends_at)
     }
 
     /// Does the RUNNING daemon understand the `exec` op? A stale daemon from
@@ -214,7 +214,7 @@ mod imp {
         .await
         {
             Ok(Ok(line)) => line,
-            Ok(Err(_)) => return WarmExec::Done(Err(warm_link_died(peer))),
+            Ok(Err(_)) => return WarmExec::Done(Err(warm_link_died(peer, None))),
             Err(_) => {
                 return WarmExec::Done(Err(anyhow::anyhow!(
                     "the local daemon did not answer the warm exec request in 15s"
@@ -230,10 +230,11 @@ mod imp {
                 "exec: riding the local daemon's warm link to '{peer}'"
             ));
             // The acceptor named an end within its warning window (#881).
-            if let Some(end) = v["ends"].as_u64() {
+            let ends_at = v["ends"].as_u64();
+            if let Some(end) = ends_at {
                 crate::render::exec_ends_soon(peer, end, crate::capability::now_secs());
             }
-            return WarmExec::Done(serve(sock, peer, opts, interrupted).await);
+            return WarmExec::Done(serve(sock, peer, opts, interrupted, ends_at).await);
         }
         let err = v["err"].as_str().unwrap_or("rejected").to_string();
         if err.starts_with("no warm path") {
@@ -242,7 +243,7 @@ mod imp {
         }
         if let Some(frame) = err.strip_prefix("refused-frame: ") {
             if let Ok(v) = serde_json::from_str::<Value>(frame) {
-                return WarmExec::Done(close_result(peer, opts, &v));
+                return WarmExec::Done(close_result(peer, opts, &v, None));
             }
             return WarmExec::Done(Err(anyhow::anyhow!(
                 "the local daemon sent a malformed warm exec refusal"
@@ -266,7 +267,7 @@ mod imp {
         if err.starts_with("failed: ") {
             // Rejected after `exec-open` was sent: the link may have died with
             // the local access expiring. Same classification as the cold path.
-            return WarmExec::Done(Err(warm_link_died(peer)));
+            return WarmExec::Done(Err(warm_link_died(peer, None)));
         }
         WarmExec::Done(Err(anyhow::anyhow!("{msg}")))
     }
@@ -276,6 +277,7 @@ mod imp {
         peer: &str,
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
+        ends_at: Option<u64>,
     ) -> Result<i32> {
         let (read_half, mut write_half) = sock.into_split();
         let (tx, mut frames) = mpsc::channel::<(u8, Vec<u8>)>(32);
@@ -328,12 +330,12 @@ mod imp {
                     }
                     Some((FRAME_CLOSE, payload)) => {
                         match serde_json::from_slice::<Value>(&payload) {
-                            Ok(v) => break close_result(peer, opts, &v),
+                            Ok(v) => break close_result(peer, opts, &v, ends_at),
                             Err(e) => break Err(e.into()),
                         }
                     }
                     Some(_) => {}
-                    None => break Err(warm_link_died(peer)),
+                    None => break Err(warm_link_died(peer, ends_at)),
                 },
                 chunk = stdin_rx.recv(), if !stdin_done => match chunk {
                     // A write that fails means the daemon stopped reading:
@@ -371,14 +373,14 @@ mod imp {
         result
     }
 
-    fn close_result(peer: &str, opts: &ExecOpts, v: &Value) -> Result<i32> {
+    fn close_result(peer: &str, opts: &ExecOpts, v: &Value, ends_at: Option<u64>) -> Result<i32> {
         if v["type"].as_str() == Some("link-revoked") {
             bail!("{}", revoked_mid_session(peer, v));
         }
         if v["type"].as_str() == Some("warm-error") {
             let msg = v["err"].as_str().unwrap_or("warm exec failed");
             if filament_peerloop::link_end::is_warm_link_died(&msg) || msg.contains("control channel closed") {
-                return Err(warm_link_died(peer));
+                return Err(warm_link_died(peer, ends_at));
             }
             bail!("{msg}");
         }

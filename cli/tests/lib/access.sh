@@ -8,7 +8,9 @@
 #   access_root  DIR                         an access store on DIR (phrase in DIR.rec.txt,
 #                                            outside the config dir, as setup requires)
 #   access_allow DIR SUBJECT_DIR VERB...     make SUBJECT one of DIR's devices (the pair ceremony, once) and grant it
-#                                            VERBs on DIR (DIR signs); ACCESS_UNTIL=<unix secs> ends the grants
+#                                            VERBs on DIR (DIR signs); ACCESS_UNTIL=<unix secs> ends the grants, or
+#                                            ACCESS_FOR=<secs> ends them that long after they are made (the enrolment
+#                                            before them takes as long as it takes); the end is left in DIR.until
 #   access_freeze DIR SUBJECT_DIR            freeze SUBJECT with owner proof
 #   access_never DIR VERB                    switch VERB off on DIR (its own never switch)
 #   access_key   DIR                         the device key of DIR (hex)
@@ -100,11 +102,15 @@ access_allow() {
     echo "$s" >>"$d/enrolled.txt"
   fi
   me=$(access_key "$d"); subj=$(access_key "$s")
+  local until_at=${ACCESS_UNTIL:-}
+  [ -n "${ACCESS_FOR:-}" ] && until_at=$(( $(date +%s) + ACCESS_FOR ))
+  [ -n "$until_at" ] && echo "$until_at" >"$d.until"
   for v in "$@"; do
     case "$v" in transfer) v=files ;; mount) v=folders ;; esac
-    env TUNLION_CONFIG_DIR="$d" "$BIN" grant "$subj" "$v" --on "$me" \
-      ${ACCESS_UNTIL:+--until "$ACCESS_UNTIL"} --json \
-      >/dev/null 2>&1 || { echo "access fixture: grant $v failed"; return 1; }
+    local gout
+    gout=$(env TUNLION_CONFIG_DIR="$d" "$BIN" grant "$subj" "$v" --on "$me" \
+      ${until_at:+--until "$until_at"} --json 2>&1) \
+      || { echo "access fixture: grant $v failed: $(printf '%s' "$gout" | tr '\n' ' ' | cut -c1-300)"; return 1; }
   done
   access_confirm "$d"
 }

@@ -169,9 +169,14 @@ enroll_delegate() {
     || fixture_die "setup: naming $name failed"
   local verbs=() prev=""
   for a in "$@"; do
-    case "$prev" in --allow) IFS=, read -r -a verbs <<<"$a" ;; esac
-    case "$a" in --allow=*) IFS=, read -r -a verbs <<<"${a#--allow=}" ;; esac
-    prev=$a
+    case "$prev" in
+      --allow) IFS=, read -r -a verbs <<<"$a"; prev=""; continue ;;
+    esac
+    case "$a" in
+      --allow) prev=$a ;;
+      --allow=*) IFS=, read -r -a verbs <<<"${a#--allow=}" ;;
+      *) fixture_die "setup: enroll_delegate takes --allow only (got '$a'); a time limit is ACCESS_UNTIL=<unix secs> on the owner's grant" ;;
+    esac
   done
   access_allow "$DA" "$ddir" "${verbs[@]}" >"$WORK/$name-access.log" 2>&1 \
     || fixture_die "setup: access for $name failed: $(tail -3 "$WORK/$name-access.log" | tr '\n' ' ')"

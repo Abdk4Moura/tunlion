@@ -55,16 +55,28 @@ pub(crate) fn own_access_ended(cert: &identity::DeviceCert, ours: &[u8; 32], now
     (cert.device_pub == *ours && cert.expires != 0 && cert.expires <= now.saturating_add(1)).then_some(cert.expires)
 }
 
+/// The end the serving side named, once it is at or past `now` (one second of
+/// grace, as for a certificate's end).
+pub(crate) fn told_end_reached(told_end: Option<u64>, now: u64) -> Option<u64> {
+    told_end.filter(|e| *e != 0 && *e <= now.saturating_add(1))
+}
+
 /// The error for a link to `peer` that died while this device's own access had
 /// just ended. The serving side cuts the session and closes the link at its
 /// deadline; when the close outruns the cut message, the link loss is that cut,
 /// so it reads as the expiry (exit 4), never as an unreachable peer (exit 6).
-pub(crate) fn link_died_error(peer: &str, detail: &str) -> anyhow::Error {
-    match own_access_ended_at(identity::now_secs()) {
-        Some(at) => anyhow::anyhow!(
-            "'{peer}' refused to continue: {}",
-            crate::capability::expired_reason_for(at, None)
-        ),
+///
+/// `told_end` is the end the serving side named when it accepted the session
+/// (its `ends`): a grant of the owner's has no certificate end to read, so the
+/// end it was told is the one that counts, with the same second of grace.
+pub(crate) fn link_died_error(peer: &str, detail: &str, told_end: Option<u64>) -> anyhow::Error {
+    let now = identity::now_secs();
+    if let Some(at) = own_access_ended_at(now) {
+        return anyhow::anyhow!(crate::refusal::head(peer, "to continue", &crate::capability::expired_reason_for(at, None)));
+    }
+    // Only an exec asks this: the end it was told is its shell grant's.
+    match told_end_reached(told_end, now) {
+        Some(at) => anyhow::anyhow!(crate::refusal::head(peer, "to continue", &filament_peerloop::refusal::owner_grant_ended_reason("shell", at))),
         None => anyhow::anyhow!("link to '{peer}' died {detail}"),
     }
 }
@@ -749,6 +761,22 @@ mod own_access_tests {
     /// The race this exists for: the serving side cut the session and closed the
     /// link in the same moment. With our access ended, the link loss must read as
     /// the expiry (exit 4), not as an unreachable peer (exit 6).
+    #[test]
+    fn a_link_lost_at_a_grants_told_end_is_denied_in_the_grants_words() {
+        let msg = format!("'laptop' refused to continue: {}", filament_peerloop::refusal::owner_grant_ended_reason("shell", 1000));
+        assert_eq!(crate::exit_codes::classify_text(&msg), crate::exit_codes::ExitKind::Denied, "{msg}");
+        assert!(!msg.contains("invitation"), "{msg}");
+    }
+
+    #[test]
+    fn the_end_we_were_told_counts_once_reached() {
+        assert_eq!(told_end_reached(Some(1000), 1000), Some(1000));
+        assert_eq!(told_end_reached(Some(1000), 999), Some(1000), "one second of grace");
+        assert_eq!(told_end_reached(Some(1000), 990), None, "not yet");
+        assert_eq!(told_end_reached(None, 2000), None);
+        assert_eq!(told_end_reached(Some(0), 2000), None);
+    }
+
     #[test]
     fn a_link_lost_after_our_access_ended_is_denied_not_unreachable() {
         let msg = format!(

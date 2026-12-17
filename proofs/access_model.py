@@ -233,7 +233,9 @@ Invariants:
               subject that may open a shell there (rule 6: LAN-like reach
               covers the overlay address and all interfaces, never localhost)
   ENDED       ended_at names a time exactly when decide refuses for want of a
-              grant and an unrevoked grant matching the ask reached its own end
+              grant (NO-GRANT, or OWNERSHELL: an owner device with no shell
+              grant is refused for want of one) and an unrevoked grant matching
+              the ask reached its own end
               at or before now; the time is the latest such end (a refusal says
               the access ended, not that there never was any). It never changes
               a decision.
@@ -1275,7 +1277,7 @@ class Engine:
         or no such grant exists. A reason-level answer for the person refused;
         it changes no decision."""
         allow, reason = self.decide(t, s, verb, arg)
-        if allow or (reason != "NO-GRANT" and MUTANT != "ended-any-refusal"):
+        if allow or (reason not in ("NO-GRANT", "OWNERSHELL") and MUTANT != "ended-any-refusal"):
             return None
         verb, arg = self.basis(t, s, verb, arg)
         ends = [g[4] for g in self.matching(t, s, verb, arg)
@@ -1752,11 +1754,11 @@ def check_ended(e, q, got):
     t, s, verb, arg = q
     ea = e.ended_at(*q)
     lapsed = [g[4] for g in e.matching(t, s, verb, arg) if g not in e.revoked and g[4] <= e.now]
-    if ea is not None and (got[0] or got[1] != "NO-GRANT"):
+    if ea is not None and (got[0] or got[1] not in ("NO-GRANT", "OWNERSHELL")):
         return f"ENDED violated: {t} {s} {verb} {arg or ''} decides {got} but ended_at says {ea}"
     if ea is not None and ea not in lapsed:
         return f"ENDED violated: {t} {s} {verb} {arg or ''} names end {ea}, which no unrevoked lapsed grant has"
-    if not got[0] and got[1] == "NO-GRANT" and ea != max(lapsed, default=None):
+    if not got[0] and got[1] in ("NO-GRANT", "OWNERSHELL") and ea != max(lapsed, default=None):
         return f"ENDED violated: {t} {s} {verb} {arg or ''} ended_at {ea}, but the lapsed grants end {lapsed}"
     return None
 
@@ -4973,6 +4975,16 @@ def owner_shell_grant_check():
         got = Engine(objects, local, 5).decide("mac", "pop", "shell", None)
         if got != expected:
             return 2, f"OWNERSHELL {label}: got {got}, expected {expected}"
+    # A shell grant that reached its own end: the owner device is refused for
+    # want of one, and the refusal names when it ended (ENDED), as for any
+    # device; revoked, it names nothing.
+    lapsed = ("grant", ("dev", "pop"), "shell", ("dev", "mac"), 3, "mac")
+    e = Engine(objs + [lapsed], local, 5)
+    if e.decide("mac", "pop", "shell", None) != (False, "OWNERSHELL") or e.ended_at("mac", "pop", "shell") != 3:
+        return 2, f"ENDED violated: a lapsed shell grant on an owner device reads {e.decide('mac', 'pop', 'shell', None)} ended {e.ended_at('mac', 'pop', 'shell')}"
+    e = Engine(objs + [lapsed, ("revoke", lapsed, "mac")], local, 5)
+    if e.ended_at("mac", "pop", "shell") is not None:
+        return 2, "ENDED violated: a revoked shell grant on an owner device reads as one that ended"
     return 2, None
 
 

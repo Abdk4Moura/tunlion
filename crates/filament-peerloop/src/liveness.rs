@@ -79,6 +79,10 @@ pub struct SessionEnd {
     /// The refusal code that cause is: the close frame carries it, so the
     /// initiator never reads the cause out of the words.
     pub code: crate::refusal::Code,
+    /// When the access this session rode ended, if it ended on schedule (an
+    /// invitation's end, or a grant the owner gave an end): the cause reads as
+    /// an end, with its time, and not as a revoke.
+    pub ended_at: Option<u64>,
     /// The host's cut (revoked, expired, forgotten) when that was the cause.
     pub cut: Option<LiveCut>,
 }
@@ -87,6 +91,11 @@ impl SessionEnd {
     /// The words and the code, as the peer will read them.
     pub fn refused(&self) -> crate::refusal::Refused {
         crate::refusal::Refused::coded(self.reason.clone(), self.code)
+    }
+
+    /// Whether this end is an expiry: the access reached the end it was given.
+    pub fn is_expiry(&self) -> bool {
+        self.ended_at.is_some() || self.code == crate::refusal::Code::Expired
     }
 
     /// The `l2-close` that ends stream `sid` with this cause.
@@ -120,12 +129,12 @@ pub fn session_end(host: &dyn HostServices, idev: Option<&[u8; 32]>, withdrawn: 
     if cut.is_none() && withdrawn.is_none() && !lapsed {
         return None;
     }
-    let (reason, code) = match (&cut, withdrawn) {
-        (Some(c), _) => (c.reason.clone(), cut_code(c.cause)),
-        (None, Some(w)) => (w.reason, w.code),
-        (None, None) => (filament_cap::capability::REVOKED_REASON.to_string(), crate::refusal::Code::Revoked),
+    let (reason, code, ended_at) = match (&cut, withdrawn) {
+        (Some(c), _) => (c.reason.clone(), cut_code(c.cause), c.expires_at),
+        (None, Some(w)) => (w.reason, w.code, w.ended_at),
+        (None, None) => (filament_cap::capability::REVOKED_REASON.to_string(), crate::refusal::Code::Revoked, None),
     };
-    Some(SessionEnd { reason, code, cut })
+    Some(SessionEnd { reason, code, ended_at, cut })
 }
 
 /// The rate-limited live-session re-check a request-shaped serving loop uses.

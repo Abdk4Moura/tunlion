@@ -1414,7 +1414,9 @@ impl<'a> Engine<'a> {
     ///
     /// [`decide`]: Engine::decide
     pub fn ended_at(&self, t: &str, s: &str, ask: &Ask) -> Option<Time> {
-        if self.decide(t, s, ask) != (false, Reason::NoGrant) {
+        // An owner device with no shell grant is refused as `OwnerShell`: for
+        // want of a grant, so a grant it held can have ended.
+        if !matches!(self.decide(t, s, ask), (false, Reason::NoGrant | Reason::OwnerShell)) {
             return None;
         }
         let ask = &self.basis(t, s, ask);

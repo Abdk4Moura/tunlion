@@ -596,7 +596,7 @@ pub async fn spawn_pty_session(
                         let reason = end.reason.clone();
                         if cut == Some(filament_peerloop::host::LiveCutCause::Expired) {
                             crate::ui::critical("pty: peer access expired, closing the live session");
-                        } else if reason.starts_with("access ended at") {
+                        } else if end.ended_at.is_some() {
                             crate::ui::critical("pty: the owner's grant for this peer ended, closing the live session");
                         } else if cut == Some(filament_peerloop::host::LiveCutCause::Forgotten) {
                             crate::ui::critical("pty: peer forgotten, closing the live session");

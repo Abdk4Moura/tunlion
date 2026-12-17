@@ -76,9 +76,9 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 - **owner_authority**: an owner/identity fingerprint formatted here instead of one function: 9 site(s)
   - `cli/src/dispatch.rs:1000`
   - `cli/src/dispatch.rs:1081`
-  - `cli/src/identity_flow.rs:264`
-  - `cli/src/identity_flow.rs:265`
-  - `cli/src/identity_flow.rs:423`
+  - `cli/src/identity_flow.rs:276`
+  - `cli/src/identity_flow.rs:277`
+  - `cli/src/identity_flow.rs:435`
   - `cli/src/runtime_support.rs:122`
   - `cli/src/status_cmd.rs:57`
   - `cli/src/status_cmd.rs:241`
@@ -97,8 +97,8 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 ### crates (owner: fresh-mesh)
 
 - **membership**: a separate expression of 'counts as a member': each is a function over the engine, none is standing_of (KeepForMesh reads mesh_vouches_now, the announce reads peer_overlay_in): 11 site(s)
-  - `crates/filament-peerloop/src/access_gate.rs:846`
-  - `crates/filament-peerloop/src/access_gate.rs:866`
+  - `crates/filament-peerloop/src/access_gate.rs:848`
+  - `crates/filament-peerloop/src/access_gate.rs:868`
   - `crates/filament-peerloop/src/access_store.rs:875`
   - `crates/filament-peerloop/src/access_store.rs:916`
   - `crates/filament-peerloop/src/access_store.rs:964`

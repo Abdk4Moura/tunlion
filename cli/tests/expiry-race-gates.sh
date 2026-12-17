@@ -25,7 +25,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/wt-exprace.XXXXXX")"
 DA="$WORK/owner"
 GUEST=guest
 DG="$WORK/$GUEST"
-EXP=30
+EXP=45
 BOUND=20
 
 source "$HERE/lib/fixture.sh"
@@ -40,10 +40,17 @@ init_owner "$DA"
 TUNLION_TEST_EXPIRY_CLOSE_FIRST=1 start_acceptor "$DA"
 
 T_MINT=$(now)
-enroll_delegate "$GUEST" --allow shell,transfer --expires "${EXP}s"
+# The owner's grants end where the window does; the window is longer than the
+# enrolment ceremonies, which run first.
+ACCESS_FOR=$EXP enroll_delegate "$GUEST" --allow shell,transfer
 start_spoke "$DG" "$GUEST"
-sleep 3
-END=$((T_MINT + EXP))
+END=$(cat "$DA.until")
+# Ready means the guest's daemon holds its link to alpha: a plain exec runs.
+# (A fixed pause was not enough on a loaded runner: the held exec found no link.)
+for _ in $(seq 1 15); do
+  "${G_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/true >/dev/null 2>&1 && break
+  sleep 1
+done
 
 ( timeout $((EXP + 90)) "${G_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/sleep 600 \
     </dev/null >"$WORK/held.out" 2>"$WORK/held.err"; echo $? >"$WORK/held.rc" ) &
@@ -68,7 +75,7 @@ fi
 say "R1: the held exec reports the expiry, not an unreachable peer"
 rc=$(cat "$WORK/held.rc" 2>/dev/null)
 echo "## held exec rc='$rc'"; cat "$WORK/held.err" 2>/dev/null
-if [ "$rc" = "4" ] && grep -qi "expired" "$WORK/held.err"; then
+if [ "$rc" = "4" ] && grep -qiE "expired|access ended at" "$WORK/held.err"; then
   ok "gateR1: a link closed at the end ahead of the cut reads as the expiry (exit 4)"
 else
   bad "gateR1: the held exec ended rc='$rc', not 4 naming the expiry"
