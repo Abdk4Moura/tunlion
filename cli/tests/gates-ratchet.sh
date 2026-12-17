@@ -69,7 +69,7 @@ EXPECTED_GREEN=(
   "deferred drop: flowing link survives its peer-left|deferred-drop (#28 trigger)"
   "quiet-exit fired (peer-left dropped)|quiet-exit (G-k)"
   "stepped-away sender: held|stepped-away wait"
-  "U1: created once|u1-implicit-init"
+  "U1: only setup makes the identity|u1-implicit-init"
   "daemon waits for the network|daemon-network-wait"
   "exit codes: send missing file|exit-codes-blind-run"
   "unreadable-source: mode-000|unreadable-source"
