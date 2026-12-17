@@ -86,6 +86,18 @@ pub const LOCAL_DEVICE_CERT_FILE: &str = "identity/device-cert.json";
 /// session's identity proof to that session's overlay announcement, which
 /// follows within seconds; an hour is generous.
 pub const PROVISIONAL_TTL_SECS: u64 = 3600;
+/// The lifetime of one pairing ceremony: a pair code, and a record written for
+/// it whose peer has not yet proven its device key. The signaling server's
+/// code lifetime is the same ten minutes (backend/app.py CODE_TTL).
+pub const PAIR_CEREMONY_SECS: u64 = 600;
+
+/// A record that holds a pair secret, no device key, and a ceremony that has
+/// ended: it grants nothing and nothing can bind to it.
+fn pending_expired(record: &Value, now: u64) -> bool {
+    record["deviceCert"].is_null()
+        && record["secret"].as_str().is_some()
+        && record["pendingSince"].as_u64().is_some_and(|since| now.saturating_sub(since) >= PAIR_CEREMONY_SECS)
+}
 /// One structured receive-history row.
 ///
 /// Lives here, not in `recv::files`, because a host that persists receipts
@@ -1152,6 +1164,9 @@ impl DeviceStore {
             let lapsed = sweep_lapsed(arr, now);
             let before = arr.len();
             arr.retain(|record| {
+                if pending_expired(record, now) {
+                    return false;
+                }
                 if record_is_ephemeral(record) {
                     return !ephemeral_record_ended(record, now);
                 }
@@ -1241,6 +1256,9 @@ impl DeviceStore {
             };
             if existing["secret"].as_str() != Some(secret) {
                 anyhow::bail!("'{name}' is not the record this remember stored");
+            }
+            if pending_expired(existing, now_secs()) {
+                anyhow::bail!("the pairing ceremony for '{name}' has ended; pair again");
             }
             let incoming = hex::encode(cert.device_pub);
             if existing["deviceCert"]["devicePub"].as_str().is_some_and(|k| k != incoming) {

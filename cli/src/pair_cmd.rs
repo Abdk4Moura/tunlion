@@ -1627,7 +1627,7 @@ async fn pair_with_purpose(
     // A joining client waits for the host's first element so the authenticated
     // purpose can choose temporary access without ever entering permanent pairing.
     let mut host_element_received = creator;
-    let deadline = Instant::now() + Duration::from_secs(600); // code TTL
+    let deadline = Instant::now() + Duration::from_secs(filament_peerloop::recv::store::PAIR_CEREMONY_SECS); // code TTL
     // The pairing peer left before the ceremony finished. Give a short grace
     // for a transient reconnect, then FAIL FAST, don't orphan in the room
     // for the full 10-min TTL (the D3/D5 divergence the monitor kept

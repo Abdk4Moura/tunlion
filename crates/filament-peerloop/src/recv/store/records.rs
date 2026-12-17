@@ -272,6 +272,10 @@ pub fn upsert_peer_record(
         if let Some(c) = cert {
             existing["userKey"] = json!(hex::encode(c.user_pub));
             existing["deviceCert"] = c.to_json();
+            if let Some(o) = existing.as_object_mut() {
+                // A bound record is no longer pending.
+                o.remove("pendingSince");
+            }
         } else if let Some(uk) = user_key_hex {
             existing["userKey"] = json!(uk);
         }
@@ -335,6 +339,10 @@ pub fn upsert_peer_record(
     obj.insert("name".to_string(), json!(&final_name));
     if let Some(s) = secret {
         obj.insert("secret".to_string(), json!(s));
+        if cert.is_none() {
+            // A secret with no proven key is pending until a link proves one.
+            obj.insert("pendingSince".to_string(), json!(now_secs()));
+        }
     }
     if let Some(c) = cert {
         obj.insert("userKey".to_string(), json!(hex::encode(c.user_pub)));

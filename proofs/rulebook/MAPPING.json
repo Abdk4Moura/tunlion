@@ -227,7 +227,7 @@
         "crates/filament-peerloop/src/l3/resolve1.rs::plan",
         "crates/filament-peerloop/src/l3/names_svc.rs::register"
       ],
-      "guard": "crates/filament-peerloop/src/l3/resolve1.rs::no_code_spawns_the_resolver_cli",
+      "guard": "crates/tunlion-source-guards/tests/scan_extra_guard.rs::no_code_spawns_the_resolver_cli",
       "second_sources": []
     },
     "rules": {
@@ -303,7 +303,7 @@
       "code": [
         "crates/filament-peerloop/src/owner_authority.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/owner_authority_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/owner_authority_guard.rs",
       "second_sources": [
         {
           "surface": "cli",
@@ -332,7 +332,7 @@
       "code": [
         "crates/filament-peerloop/src/link_manager/liveness.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/link_verdict_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/link_verdict_guard.rs",
       "second_sources": []
     },
     "device_ref": {
@@ -342,7 +342,7 @@
       "code": [
         "crates/filament-peerloop/src/device_ref.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/device_ref_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/device_ref_guard.rs",
       "second_sources": [
         {
           "surface": "crates",
@@ -403,7 +403,7 @@
       "code": [
         "crates/filament-peerloop/src/recv/store.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/state_store_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/state_store_guard.rs",
       "second_sources": []
     },
     "access_decision": {
@@ -413,7 +413,7 @@
       "code": [
         "crates/filament-peerloop/src/access_store.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/access_decision_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/access_decision_guard.rs",
       "second_sources": []
     },
     "async_loop": {
@@ -423,7 +423,7 @@
       "code": [
         "crates/filament-peerloop/src/recv/dispatch/recv_loop.rs"
       ],
-      "guard": "crates/filament-peerloop/tests/async_loop_guard.rs",
+      "guard": "crates/tunlion-source-guards/tests/async_loop_guard.rs",
       "second_sources": []
     },
     "link_sync": {
@@ -502,7 +502,7 @@
       "model": null,
       "model_gap": "names are display in the model; the observable is `names` and the exec/send outcomes",
       "code": [
-        "cli/src/device_names.rs::key_named",
+        "crates/filament-peerloop/src/device_name.rs::key_named",
         "cli/src/device_names.rs::member_only_in"
       ],
       "guard": "cli/src/device_names.rs::a_member_is_known_by_the_name_the_owner_gave_it",
@@ -551,6 +551,26 @@
           "why": "a verb deciding by itself how to reach a member (review each site: does it open through member_stream?)"
         }
       ]
+    },
+    "pairing_binding": {
+      "says": "Which device key a pair secret belongs to, and when: bound once, by the store, never from a name; a pending record grants nothing and ends with its ceremony.",
+      "model": null,
+      "model_gap": "the model starts from joined devices, not from a pairing record's key",
+      "code": [
+        "crates/filament-peerloop/src/recv/store.rs::devices_set_remembered_cert",
+        "crates/filament-peerloop/src/recv/store.rs::pairing_for_key",
+        "crates/filament-peerloop/src/recv/store.rs::pending_expired"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/pairing_binding_guard.rs"
+    },
+    "pairing_ceremony_lifetime": {
+      "says": "How long one pairing ceremony lasts (a pair code and a pending record): one constant, PAIR_CEREMONY_SECS.",
+      "model": null,
+      "model_gap": "time is not in the model",
+      "code": [
+        "crates/filament-peerloop/src/recv/store.rs::pending_expired"
+      ],
+      "guard": "crates/filament-peerloop/src/recv/store/tests.rs::a_pending_record_expires_with_its_ceremony_and_cannot_bind"
     }
   },
   "observations": {

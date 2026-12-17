@@ -1871,6 +1871,42 @@ mod pairing_by_key {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn pending_json(name: &str, secret: &str, since: u64) -> serde_json::Value {
+        json!({"name": name, "secret": secret, "pendingSince": since})
+    }
+
+    /// A pending record lives for the pairing ceremony's one lifetime. Past it,
+    /// the sweep removes it and a key cannot bind to it; a bound record is not
+    /// touched, and a record newer than the lifetime is kept.
+    #[test]
+    fn a_pending_record_expires_with_its_ceremony_and_cannot_bind() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-expire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let now = 5_000_000u64;
+        let (old, fresh, bound) = ("ab".repeat(32), "cd".repeat(32), "ef".repeat(32));
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000_000).unwrap();
+        write_devices_json(
+            &dir,
+            serde_json::to_string(&json!([
+                pending_json("old", &old, now - PAIR_CEREMONY_SECS - 1),
+                pending_json("fresh", &fresh, now - 5),
+                {"name": "bound", "secret": bound, "deviceCert": cert(0x33).to_json(), "pendingSince": 1},
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            store.devices_set_remembered_cert("old", &old, &cert(0x11)).is_err(),
+            "an expired ceremony binds nothing"
+        );
+        assert_eq!(store.devices_sweep_lapsed(now), 1, "one expired pending record");
+        let names: Vec<String> = store.devices_load().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["fresh".to_string(), "bound".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A record with no proven device key (a browser pairing, or a secret
     /// written before its certificate) is not a pairing yet: it is not listed
     /// and no key finds it.
