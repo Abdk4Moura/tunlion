@@ -539,7 +539,7 @@ pub(crate) async fn send_cmd(
     let warm_name: Option<String> = to
         .as_deref()
         .filter(|_| !use_code && !relay)
-        .and_then(|t| daemon_link_name(t, &devices_load(), fleet_indexed_name).or_else(|| key_target.clone()));
+        .and_then(|t| daemon_link_name(t, crate::device_names::pairing_of(t), fleet_indexed_name).or_else(|| key_target.clone()));
     let send_ids: Vec<String> = outgoing.iter().map(|o| o.id.clone()).collect();
     let mut warm: Option<crate::send_warm::WarmSendLink> = None;
     if let Some(n) = warm_name.as_deref() {
@@ -2285,9 +2285,7 @@ pub(crate) async fn send_cmd(
                             peer_proto,
                         );
                     } else {
-                        let known = crate::devices_load().into_iter().find(|(n, _)| {
-                            conn.links.get(&from).map(|l| l.name == *n).unwrap_or(false)
-                        });
+                        let known = conn.links.get(&from).and_then(|l| crate::device_names::pairing_of(&l.name));
                         if let Some((name, secret)) = known {
                             conn.start_direct(&from, &name, &secret).await;
                         }
@@ -4444,11 +4442,9 @@ fn answer_owed(out: &[Outgoing], offered: &mut std::collections::HashSet<String>
 /// The device name to ask the local daemon for a link to, when `to` names a
 /// device it may hold one to: a paired device (its stored name) or a fleet
 /// sibling. Both ride the daemon's link the same way (#930).
-fn daemon_link_name(to: &str, devices: &[(String, String)], fleet_indexed: impl Fn(&str) -> bool) -> Option<String> {
-    devices
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(to))
-        .map(|(n, _)| n.clone())
+fn daemon_link_name(to: &str, pairing: Option<(String, String)>, fleet_indexed: impl Fn(&str) -> bool) -> Option<String> {
+    pairing
+        .map(|(n, _)| n)
         .or_else(|| fleet_indexed(to).then(|| to.to_string()))
 }
 
@@ -4674,11 +4670,11 @@ mod daemon_link_name_tests {
     /// sibling never asked and met its peer on the server.
     #[test]
     fn paired_devices_and_fleet_siblings_both_ask_the_daemon() {
-        let devices = vec![("Laptop".to_string(), "ab".repeat(32))];
+        let laptop = Some(("Laptop".to_string(), "ab".repeat(32)));
         let fleet = |n: &str| n.eq_ignore_ascii_case("charlie");
-        assert_eq!(daemon_link_name("laptop", &devices, fleet).as_deref(), Some("Laptop"), "the stored name");
-        assert_eq!(daemon_link_name("charlie", &devices, fleet).as_deref(), Some("charlie"));
-        assert_eq!(daemon_link_name("stranger", &devices, fleet), None);
+        assert_eq!(daemon_link_name("laptop", laptop.clone(), fleet).as_deref(), Some("Laptop"), "the stored name");
+        assert_eq!(daemon_link_name("charlie", None, fleet).as_deref(), Some("charlie"));
+        assert_eq!(daemon_link_name("stranger", None, fleet), None);
     }
 }
 

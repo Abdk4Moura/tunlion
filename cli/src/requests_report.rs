@@ -143,11 +143,10 @@ pub(crate) fn report(
 /// Read the stores and print the report as one line on stdout.
 pub(crate) async fn requests_json() -> anyhow::Result<()> {
     let now = crate::capability::now_secs();
-    let all = crate::devices_store::devices_load();
     // The rows, the perms and the settled asks all read the device and
     // access stores through one snapshot (`listing_snapshot`).
     let listing = crate::listing_snapshot::Listing::new();
-    let devices = crate::dispatch::devices_json_rows_in(&all, &listing).await;
+    let devices = crate::dispatch::devices_json_rows_in(&listing).await;
     let (perms, requests) = listing.run(|| {
         let perms = crate::device_access::perms_json(&crate::device_access::row_names(&devices));
         // An ask the device's access already covers is settled, not waiting

@@ -83,7 +83,6 @@ async fn devices() -> Result<Value> {
 /// Saying "no identity" is the caller's (it prints); a count asks without
 /// printing.
 async fn devices_listing() -> Option<Value> {
-    let all = crate::devices_store::devices_load();
     // Every row below reads the device and access stores through this one
     // snapshot (`listing_snapshot`).
     let listing = crate::listing_snapshot::Listing::new();
@@ -101,7 +100,7 @@ async fn devices_listing() -> Option<Value> {
     // ONE source of truth for "online": the same answering links and the same
     // per-row rule the human list uses. `data.l3` makes the local endpoint's
     // live state explicit.
-    let arr = super::devices_json_rows_in(&all, &listing).await;
+    let arr = super::devices_json_rows_in(&listing).await;
     let l3 = crate::l3_state::current().await;
     let mut envelope = super::devices_json_envelope(arr, l3);
     // Outstanding invitations: `[]` when there are none, so a script can tell
@@ -135,8 +134,7 @@ async fn addr(device: Option<&str>) -> Result<Value> {
             "l3": l3_status,
         }));
     };
-    let all = crate::devices_store::devices_load();
-    let entry = all.iter().find(|(n, _)| n == name);
+    let entry = crate::device_names::pairing_of(name);
     // A device is whatever the one resolver knows: a pairing record, an owner
     // Enrol, a roster entry, a join-key member, this device. Its overlay
     // address is derived from its key, so no record is needed to show it.
@@ -150,7 +148,7 @@ async fn addr(device: Option<&str>) -> Result<Value> {
     // The effective caps (expiry and revocation folded in) with the fleet-safe
     // channel: a fleet sibling has no pair secret and so no pair channel.
     let caps = crate::device_access::effective_device_caps(name);
-    let channel = entry.map(|(_, secret)| crate::channel_of(secret)).unwrap_or_default();
+    let channel = entry.map(|(_, secret)| crate::channel_of(&secret)).unwrap_or_default();
     let (last_seen, stored_v6, stored_v4) = crate::device_names::addr_facts(key, crate::devices_info(name));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

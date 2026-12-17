@@ -1628,7 +1628,6 @@ pub(crate) async fn async_main() -> Result<()> {
                     ui::json_out(&envelope);
                 }
                 None => {
-                    let all = devices_load();
                     let listing = crate::listing_snapshot::Listing::new();
                     let nothing_to_list = listing.run(|| {
                         crate::identity_flow::devices_has_nothing_to_list(
@@ -1807,17 +1806,13 @@ pub(crate) async fn async_main() -> Result<()> {
             let peer = match peer {
                 Some(peer) => peer,
                 None if ui_caps.interactive => {
-                    let devices = devices_load();
-                    if devices.is_empty() {
+                    let labels = crate::devices_store::paired_labels();
+                    if labels.is_empty() {
                         bail!("no devices are connected; start with `tunlion add`");
                     }
-                    let labels = devices
-                        .iter()
-                        .map(|(name, _)| name.clone())
-                        .collect::<Vec<_>>();
                     let selected = codeentry::pick("OPEN A TERMINAL ON", &labels)?
                         .ok_or_else(|| anyhow!("cancelled"))?;
-                    devices[selected].0.clone()
+                    labels[selected].clone()
                 }
                 None => {
                     crate::bail_usage!("shell needs a device in non-interactive mode: name one after `tunlion shell` (`tunlion devices` lists them)")
@@ -1890,17 +1885,13 @@ pub(crate) async fn async_main() -> Result<()> {
             let peer = match peer {
                 Some(peer) => peer,
                 None if ui_caps.interactive => {
-                    let devices = devices_load();
-                    if devices.is_empty() {
+                    let labels = crate::devices_store::paired_labels();
+                    if labels.is_empty() {
                         bail!("no devices are connected; start with `tunlion add`");
                     }
-                    let labels = devices
-                        .iter()
-                        .map(|(name, _)| name.clone())
-                        .collect::<Vec<_>>();
                     let selected = codeentry::pick("RUN COMMAND ON", &labels)?
                         .ok_or_else(|| anyhow!("cancelled"))?;
-                    devices[selected].0.clone()
+                    labels[selected].clone()
                 }
                 None => {
                     crate::bail_usage!(

@@ -282,13 +282,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
             ));
         }
     }
-    let store = devices_load();
-    let find = |n: &str| {
-        store
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(n))
-            .cloned()
-    };
+    let find = |n: &str| crate::device_names::pairing_of(n);
     let (a_name, a_sec) =
         find(a).ok_or_else(|| anyhow!("'{a}' is not a known device (see: tunlion devices)"))?;
     let (b_name, b_sec) = find(b).ok_or_else(|| anyhow!("'{b}' is not a known device"))?;

@@ -1,14 +1,5 @@
 # Production uses of a store lookup keyed by a record name, per file. Only goes down.
-3 cli/src/dispatch.rs
-2 cli/src/dispatch/read_verbs.rs
-1 cli/src/l2/proxy.rs
-1 cli/src/lan_send.rs
-1 cli/src/membership.rs
-1 cli/src/mount.rs
-1 cli/src/mount_cmd.rs
-1 cli/src/requests_report.rs
 1 cli/src/revocation_live.rs
-2 cli/src/send_cmd.rs
 2 crates/filament-peerloop/src/conn.rs
 1 crates/filament-peerloop/src/lan_glue.rs
 2 crates/filament-peerloop/src/recv/dispatch.rs

@@ -668,24 +668,26 @@ pub(crate) fn member_only_in(
 /// owner made has none (it is reached over the daemon's link). Pure over the
 /// store.
 pub(crate) fn pairing_of(name: &str) -> Option<(String, String)> {
-    pairing_in(&crate::devices_load(), &known_devices(), &given_names_here(), name)
+    let store = crate::devices_store::store();
+    pairing_in(&store.pairings(), &store.pending_records(), &given_names_here(), name)
 }
 
 /// [`pairing_of`] over its facts. The name may be the pairing's own or the key
 /// name every verb now addresses the device by (the resolver turns a paired
 /// device's name into its key name): both reach the same pairing. Pure.
 pub(crate) fn pairing_in(
-    paired: &[(String, String)],
-    known: &[Known],
+    pairings: &[filament_peerloop::recv::store::Pairing],
+    pending: &[(String, String)],
     given: &std::collections::HashMap<[u8; 32], String>,
     name: &str,
 ) -> Option<(String, String)> {
-    if let Some(p) = paired.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-        return Some(p.clone());
+    if let Some(key) = filament_peerloop::device_name::pairing_key_named(pairings, given, name) {
+        return pairings.iter().find(|p| p.key() == key).map(|p| (p.label.clone(), p.secret.clone()));
     }
-    let key = key_named(known, given, name)?;
-    let own = known.iter().find(|k| k.key == Some(key))?;
-    paired.iter().find(|(n, _)| n.eq_ignore_ascii_case(&own.name)).cloned()
+    // A record whose key no link has proven yet has no key to resolve to: the
+    // first dial reaches it by its label and its secret, and the link that
+    // proves the key binds it.
+    pending.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).cloned()
 }
 
 /// Does `name` reach a device here: a pairing of that name, or a member the
@@ -1196,12 +1198,13 @@ mod pairing_lookup_tests {
     fn a_pairing_is_found_by_the_key_name_the_resolver_hands_out() {
         let key = [9u8; 32];
         let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
-        let known = vec![Known { name: "alpha".into(), key: Some(key), addr: Some(key_name.clone()), is_self: false }];
-        let paired = vec![("alpha".to_string(), "sec".to_string())];
+        let paired = vec![filament_peerloop::recv::store::Pairing::bind(key, "sec".to_string(), "alpha".to_string())];
+        let pending = vec![("fresh".to_string(), "psec".to_string())];
         let given = std::collections::HashMap::new();
-        assert_eq!(pairing_in(&paired, &known, &given, "alpha").unwrap().1, "sec");
-        assert_eq!(pairing_in(&paired, &known, &given, &key_name).unwrap().1, "sec");
-        assert!(pairing_in(&[], &known, &given, &key_name).is_none());
+        assert_eq!(pairing_in(&paired, &pending, &given, "alpha").unwrap().1, "sec");
+        assert_eq!(pairing_in(&paired, &pending, &given, &key_name).unwrap().1, "sec");
+        assert!(pairing_in(&[], &[], &given, &key_name).is_none());
+        assert_eq!(pairing_in(&paired, &pending, &given, "fresh").unwrap().1, "psec", "a pending record is dialed by its label");
     }
 }
 

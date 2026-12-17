@@ -899,9 +899,8 @@ pub async fn interactive_mount_fancy(server: &str, relay: bool) -> Result<()> {
     let mut items: Vec<(String, String)> = Vec::new();  // (display_name, type)
 
     // Add available devices
-    let devices = crate::devices_load();
-    for (name, _) in &devices {
-        items.push((name.clone(), "device".to_string()));
+    for name in crate::devices_store::paired_labels() {
+        items.push((name, "device".to_string()));
     }
 
     // Add saved profiles
