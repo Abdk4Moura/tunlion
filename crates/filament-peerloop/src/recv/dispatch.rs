@@ -721,7 +721,7 @@ async fn recv_run(
             if !cfg_dir.as_os_str().is_empty()
                 && crate::access_store::PersistentAccessStore::exists(&cfg_dir)
             {
-                if let Ok(ps) = crate::access_store::PersistentAccessStore::open(&cfg_dir) {
+                if let Ok(ps) = crate::access_store::PersistentAccessStore::open_shared(&cfg_dir) {
                     let now = crate::access_store::now_utc_secs();
                     let self_k = host.device_pubkey_bytes();
                     if let Some(mesh_ch) = crate::authkey_access::mesh_channel(ps.store()) {

@@ -109,6 +109,12 @@ pub struct L3Routes {
     pub at_ms: u64,
     pub node: String,
     pub peers: Vec<String>,
+    /// `Signed::hash` calls the whole world has made up to this moment.
+    pub hashes: u64,
+    /// Transport resources held at this moment (`SimNetwork::live_transports`).
+    pub transports: usize,
+    /// The transports this node alone holds open.
+    pub node_transports: usize,
 }
 
 #[derive(Clone, Default)]
@@ -177,6 +183,9 @@ pub struct SimConfig {
     /// With `fleet`: members that hold no certificate the owner signed (they
     /// joined by a code or a key), so their fleet hello never verifies.
     pub uncertified: Vec<String>,
+    /// With `fleet`: devices another owner certified. They share the fleet's
+    /// channel and secret but are no members of this mesh.
+    pub foreign_owner: Vec<String>,
     /// With `fleet`: fleet members that are not started (an offline device
     /// still has its key, and the others still enrol it).
     pub fleet_extra: Vec<String>,
@@ -1648,6 +1657,7 @@ impl SimWorld {
                             config.fleet_primary.as_deref(),
                             &config.renewal_due,
                             &config.uncertified,
+                            &config.foreign_owner,
                         )
                         .expect("sim fleet keys"),
                     )
@@ -1979,7 +1989,14 @@ impl SimWorld {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .l3_routes
-                                .push(L3Routes { at_ms, node: name, peers });
+                                .push(L3Routes {
+                                    at_ms,
+                                    node_transports: net.live_transports_of(&name),
+                                    node: name,
+                                    peers,
+                                    hashes: tunlion_objects::hash_count::get(),
+                                    transports: net.live_transports(),
+                                });
                         }
                     }
                     Action::InjectInlineStall(stall_ms) => {

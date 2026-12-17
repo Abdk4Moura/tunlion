@@ -4034,6 +4034,38 @@ impl PersistentAccessStore {
         Self::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))
     }
 
+    /// The verified store at `config_dir` for a reader that only reads: opened
+    /// and verified once per process, then handed out until a write changes the
+    /// files (this process's or another's). The daemon's reads (the mesh
+    /// standing of a sibling at each hello, the channel list) come through here,
+    /// so a refused or retried link does not read and re-verify the whole log
+    /// each time. A change is seen by the files' identity (inode, length,
+    /// modification time of the log, its generation and the local state, and the
+    /// active marker), never by hashing.
+    pub fn open_shared(config_dir: &Path) -> Result<Arc<PersistentAccessStore>> {
+        type Entry = (SharedFingerprint, Arc<PersistentAccessStore>);
+        static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Entry>>> = std::sync::Mutex::new(None);
+        let print = shared_fingerprint(config_dir);
+        {
+            let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((seen, ps)) = guard.as_ref().and_then(|m| m.get(config_dir)) {
+                if *seen == print {
+                    return Ok(ps.clone());
+                }
+            }
+        }
+        // Read after the fingerprint: a write between the two is read here and
+        // seen by the next call's fingerprint, never missed.
+        let ps = Arc::new(Self::open(config_dir)?);
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(Default::default);
+        if map.len() >= 16 && !map.contains_key(config_dir) {
+            map.clear();
+        }
+        map.insert(config_dir.to_path_buf(), (print, ps.clone()));
+        Ok(ps)
+    }
+
     pub fn open_with_verifier(
         config_dir: &Path,
         verifier: Arc<dyn Verifier + Send + Sync>,
@@ -4890,6 +4922,20 @@ fn takes_authority_away(obj: &Object) -> bool {
 /// the load path only: gossip still refuses every new such object.
 ///
 /// Returns how many objects were ignored.
+/// What [`PersistentAccessStore::open_shared`] compares: the identity of each
+/// file a write changes (`None`: the file is not there).
+type SharedFingerprint = [Option<(Option<u64>, u64, Option<std::time::SystemTime>)>; 4];
+
+fn shared_fingerprint(config_dir: &Path) -> SharedFingerprint {
+    let dir = config_dir.join(ACCESS_DIR);
+    let one = |name: &str| {
+        let path = dir.join(name);
+        let meta = std::fs::metadata(&path).ok()?;
+        Some((file_ino(&path), meta.len(), meta.modified().ok()))
+    };
+    [one(OBJECTS_LOG), one(LOG_GEN_FILE), one(LOCAL_FILE), one(ACTIVE_MARKER)]
+}
+
 fn load_own_log<B: AsRef<[u8]>>(
     store: &mut Store,
     raws: &[B],
@@ -5494,6 +5540,28 @@ mod tests {
     use tunlion_access::{Reason, Service};
     use tunlion_objects::{authkey_seed, owner_fingerprint, CredKind, Credential};
     use tunlion_owner_proof::phrase::RecoveryPhrase;
+
+    /// One verified read serves every reader until a write changes the files:
+    /// the second `open_shared` is the same store (no second read), and a write
+    /// by anyone makes the next one a fresh read that sees it.
+    #[test]
+    fn a_shared_read_is_reused_until_a_write_changes_the_files() {
+        let dir = TempDir::new("shared-read");
+        let mut writer = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        writer.set_root([1u8; 32]).unwrap();
+
+        let before = opens_in_process();
+        let first = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+        let second = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "no write between: the same store");
+        assert_eq!(opens_in_process() - before, 1, "one read for both");
+
+        writer.set_root([2u8; 32]).unwrap();
+        let third = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third), "a write: a new read");
+        assert_eq!(opens_in_process() - before, 2);
+        assert_ne!(first.local_state().root_hash().unwrap(), third.local_state().root_hash().unwrap());
+    }
 
     struct TempDir(PathBuf);
 

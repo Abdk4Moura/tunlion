@@ -126,7 +126,7 @@ pub struct SimFleet {
 impl SimFleet {
     /// A fleet whose members are `names`, every key derived from `seed`.
     pub fn new(seed: u64, names: &[String]) -> Result<Arc<Self>> {
-        Self::with_roles(seed, names, None, &[], &[])
+        Self::with_roles(seed, names, None, &[], &[], &[])
     }
 
     /// As [`SimFleet::new`], with `primary` holding the owner signing key and
@@ -137,15 +137,21 @@ impl SimFleet {
         primary: Option<&str>,
         due: &[String],
         uncertified: &[String],
+        foreign: &[String],
     ) -> Result<Arc<Self>> {
         let owner = Ed25519KeyPair::from_seed_unchecked(&seed_bytes(seed, "owner"))
             .map_err(|_| anyhow!("bad owner seed"))?;
+        // The owner of the `foreign` devices: another owner whose devices
+        // share this fleet's channel but are no members of this mesh.
+        let foreign_owner = Ed25519KeyPair::from_seed_unchecked(&seed_bytes(seed, "foreign-owner"))
+            .map_err(|_| anyhow!("bad foreign owner seed"))?;
         let rv = hex::encode(seed_bytes(seed, "rv"));
         let mut members = BTreeMap::new();
         for name in names {
             let pkcs8 = ed25519_pkcs8_v2(&seed_bytes(seed, &format!("device:{name}")))?;
             let overlay = filament_overlay::Identity::from_pkcs8(&pkcs8)?;
-            let cert = DeviceCert::certify_with(&owner, overlay.pubkey(), CERT_ISSUED, CERT_TTL)?;
+            let signer = if foreign.contains(name) { &foreign_owner } else { &owner };
+            let cert = DeviceCert::certify_with(signer, overlay.pubkey(), CERT_ISSUED, CERT_TTL)?;
             members.insert(
                 name.clone(),
                 Arc::new(SimFleetMember {
