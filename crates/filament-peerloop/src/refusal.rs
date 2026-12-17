@@ -356,8 +356,10 @@ pub fn files_a_request(reason: Option<tunlion_access::Reason>) -> bool {
     reason != Some(tunlion_access::Reason::Lockdown)
 }
 
+/// A primary device's refusal (`OwnerShell`) is one too: a grant on that
+/// device lifts it, and an approval there is such a grant.
 pub fn askable(code: Code) -> bool {
-    matches!(code, Code::ShellOff | Code::NotGranted | Code::Revoked)
+    matches!(code, Code::ShellOff | Code::NotGranted | Code::Revoked | Code::OwnerShell)
 }
 
 /// What an open frame asks for (`"ask": <seconds>` or `"ask": "never"`),
@@ -767,7 +769,7 @@ mod tests {
     #[test]
     fn only_causes_an_approval_lifts_are_askable() {
         for c in ALL {
-            let want = matches!(c, Code::ShellOff | Code::NotGranted | Code::Revoked);
+            let want = matches!(c, Code::ShellOff | Code::NotGranted | Code::Revoked | Code::OwnerShell);
             assert_eq!(askable(c), want, "{c:?}");
         }
     }

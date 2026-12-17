@@ -111,8 +111,9 @@ kill "$ADAEMON" 2>/dev/null; sleep 2
 if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
   echo "setup: boxb did not join"; tail -5 "$WORK/add.log" "$WORK/join.log"; exit 2
 fi
-# boxa sends to boxb's daemon on an owner grant of files in boxb's access store.
-access_allow "$DB" "$DA" files >"$WORK/grant.log" 2>&1 \
+# boxa sends to boxb's daemon on the owner's files grant on boxb (boxb joined
+# boxa: it holds no store of its own to grant from).
+access_grant "$DA" "$DA" "$DB" files >"$WORK/grant.log" 2>&1 \
   || { echo "setup: files grant on boxb failed"; cat "$WORK/grant.log"; exit 2; }
 DROP="$WORK/B-drop"; mkdir -p "$DROP"
 start_b() {

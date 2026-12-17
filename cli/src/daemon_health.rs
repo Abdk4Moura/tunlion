@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 /// How long `doctor` waits for the daemon to answer.
-const PROBE: Duration = Duration::from_millis(1500);
+pub(crate) const PROBE: Duration = Duration::from_millis(1500);
 
 /// The daemon's `signaling` object, or None when no daemon answered or it is
 /// too old to report one.

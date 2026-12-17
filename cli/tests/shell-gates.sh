@@ -127,18 +127,39 @@ fi
 # No fixture grant: run the grant the refusal PRINTED, exactly as printed, on
 # the device it names. Gate B then proves the shell works through it, so the
 # hint is shown to work as typed (only the binary path is substituted).
+# The refusal says where: on boxb itself (`Or its owner runs on 'boxb'`), or,
+# boxa being a device of boxb's mesh, here on boxa with owner proof (`run here
+# (it asks for owner proof)`): with no person at the prompt it is queued, and
+# the owner's phrase confirms it, as a person confirms a queued change. boxb's
+# daemon then applies it from the link.
 PRINTED=$(sed -n "s/.*Or its owner runs on 'boxb': \(tunlion grant [^ ]* shell\).*/\1/p" "$WORK/A.err" | head -1)
-echo "## printed grant: '$PRINTED'"
+WHERE=boxb
+if [ -z "$PRINTED" ]; then
+  PRINTED=$(sed -n "s/.*Or its owner can grant it: run here (it asks for owner proof): \(tunlion grant [^ ]* shell --on [^ ]*\).*/\1/p" "$WORK/A.err" | head -1)
+  WHERE=boxa
+fi
+echo "## printed grant, to run on $WHERE: '$PRINTED'"
 if [ -n "$PRINTED" ]; then
   read -ra GRANT_ARGV <<<"${PRINTED#tunlion }"
-  if env TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb "$BIN" "${GRANT_ARGV[@]}" </dev/null >"$WORK/grant.log" 2>&1; then
-    ok "gateA1b: the grant the refusal printed ran as typed on boxb: $PRINTED"
+  if [ "$WHERE" = boxb ]; then
+    env TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb "$BIN" "${GRANT_ARGV[@]}" </dev/null >"$WORK/grant.log" 2>&1; grc=$?
+  else
+    "${A_ENV[@]}" "$BIN" "${GRANT_ARGV[@]}" </dev/null >"$WORK/grant.log" 2>&1; grc=$?
+    if [ "$grc" = 17 ]; then
+      "${A_ENV[@]}" "$BIN" pending confirm --phrase-file - --yes --json <"$(access_phrase "$DB")" >>"$WORK/grant.log" 2>&1; grc=$?
+    fi
+    if [ "$grc" = 0 ]; then
+      access_store_reached "$DA" "$DB" 30 "$WORK/up.log" >>"$WORK/grant.log" 2>&1 || grc=reach
+    fi
+  fi
+  if [ "$grc" = 0 ]; then
+    ok "gateA1b: the grant the refusal printed ran as typed on $WHERE: $PRINTED"
   else
     cat "$WORK/grant.log"
-    bad "gateA1b: the printed grant failed on boxb: $PRINTED"
+    bad "gateA1b: the printed grant failed on $WHERE ($grc): $PRINTED"
   fi
 else
-  bad "gateA1b: the refusal printed no grant to run on boxb"
+  bad "gateA1b: the refusal printed no grant to run"
 fi
 
 # ===================================================================== GATE B ==

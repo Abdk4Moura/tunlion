@@ -566,12 +566,32 @@ pub(crate) fn member_cause(daemon_said: &str) -> String {
     }
 }
 
-/// [`key_member_unreachable`] with what the daemon holds now: no daemon, or a
-/// daemon with no link to it.
-pub(crate) async fn key_member_unreachable_now(peer: &str) -> String {
+/// [`key_member_unreachable`] with what the daemon holds now (no daemon, or a
+/// daemon with no link to it), and the kind its cause has: a peer that
+/// REFUSED this device is a refusal (denied, 4), the
+/// same answer the open would have given; no daemon or no link is
+/// unreachable (6).
+pub(crate) async fn key_member_error_now(peer: &str) -> (crate::exit_codes::ExitKind, String) {
     let warm = crate::ctl::try_list_warm().await;
     let cause = member_cause(if warm.is_none() { "no daemon answers here" } else { "no warm link to that peer" });
-    key_member_unreachable(peer, &crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default(), &cause)
+    let refused = crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default();
+    (key_member_error_kind(&refused), key_member_unreachable(peer, &refused, &cause))
+}
+
+/// Denied when the daemon holds a refusal from the peer, else unreachable.
+/// Pure.
+pub(crate) fn key_member_error_kind(refused: &[(String, String, u64)]) -> crate::exit_codes::ExitKind {
+    if refused.is_empty() {
+        crate::exit_codes::ExitKind::Unreachable
+    } else {
+        crate::exit_codes::ExitKind::Denied
+    }
+}
+
+/// [`key_member_error_now`] as the error a verb returns.
+pub(crate) async fn key_member_err_now(peer: &str) -> anyhow::Error {
+    let (kind, text) = key_member_error_now(peer).await;
+    crate::exit_codes::err(kind, text)
 }
 
 /// The ICE route of the last WebRTC link this process brought up, per peer
@@ -662,10 +682,7 @@ async fn bring_up_to_known_in_span(
     // reached over the link its own daemon holds (`member_stream`). Before the
     // fleet fallback below, which would meet it on the fleet channel.
     if !dials_cold(pairing.is_some(), crate::device_names::is_key_member_only(peer_name)) {
-        return Err(crate::exit_codes::err(
-            crate::exit_codes::ExitKind::Unreachable,
-            key_member_unreachable_now(peer_name).await,
-        ));
+        return Err(key_member_err_now(peer_name).await);
     }
     let (secret, fleet_mode) = match pairing
     {
@@ -704,10 +721,7 @@ async fn bring_up_to_known_in_span(
                 None => match (crate::fleet_indexed_name(peer_name), crate::fleet::rv()) {
                     (true, Some(rv)) => (rv, true),
                     _ if crate::device_names::is_key_member_only(peer_name) => {
-                        return Err(crate::exit_codes::err(
-                            crate::exit_codes::ExitKind::Unreachable,
-                            key_member_unreachable_now(peer_name).await,
-                        ))
+                        return Err(key_member_err_now(peer_name).await)
                     }
                     _ => bail!(
                         "no known device named '{peer_name}', run `tunlion add` first (see `tunlion devices`)"
@@ -3087,13 +3101,15 @@ mod cold_dial_tests {
 
 #[cfg(test)]
 mod key_member_unreachable_tests {
-    use super::{key_member_unreachable, member_cause};
+    use super::{key_member_error_kind, key_member_unreachable, member_cause};
 
     /// A removed device used to be told "check that `tunlion up` runs" for a
     /// link that was refused on purpose. The daemon holds the refusal; the
     /// sentence is that refusal.
     #[test]
     fn a_refusal_the_daemon_holds_is_the_reason_not_a_missing_link() {
+        assert_eq!(key_member_error_kind(&[("mac".into(), "device revoked".into(), 7)]), crate::exit_codes::ExitKind::Denied);
+        assert_eq!(key_member_error_kind(&[]), crate::exit_codes::ExitKind::Unreachable);
         let said = key_member_unreachable("dovm", &[("mac".into(), "device revoked".into(), 7)], "the daemon holds no link to it");
         assert!(said.contains("'mac' refused this device: device revoked"), "{said}");
         assert!(!said.contains("Check that `tunlion up` runs"), "{said}");

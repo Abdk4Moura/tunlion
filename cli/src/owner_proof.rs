@@ -2344,6 +2344,12 @@ pub(crate) async fn setup_cmd(
             "access mesh is already set up here; run `tunlion owner list` or `tunlion reset` to start over"
         );
     }
+    // A joined device holds no mesh store of its own, only its owner's
+    // certificate: the store check above does not see it.
+    let role = crate::identity_role::Role::current();
+    if role.is_joined() {
+        bail_usage!("{}", crate::identity_flow::setup_refusal_already_joined(role.fingerprint().as_deref()));
+    }
 
     let verifier = Arc::new(OwnerVerifier::tunlion());
     let mut ps = PersistentAccessStore::open_with_verifier(&config_dir, verifier)?;
