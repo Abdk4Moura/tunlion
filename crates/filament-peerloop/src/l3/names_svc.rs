@@ -185,6 +185,22 @@ pub(crate) fn names_served_from_memory(
     }
 }
 
+/// Every entry this device serves: none at all when THIS device was removed
+/// or frozen by its owner (it belongs to no mesh, so it answers for no mesh
+/// name, a link still up included), else [`merge_known`]. Pure.
+pub(crate) fn served_entries(
+    own: Option<crate::access_store::Standing>,
+    live: &[Entry],
+    known: &BTreeMap<[u8; 32], Entry>,
+    members: &BTreeSet<[u8; 32]>,
+) -> Vec<Entry> {
+    use crate::access_store::Standing;
+    match own {
+        Some(Standing::Removed | Standing::Frozen) => Vec::new(),
+        _ => merge_known(live, known, members),
+    }
+}
+
 /// Does a live entry hold this remembered entry's v6, v4 or name? Pure.
 fn clashes_with_live(live: &[Entry], e: &Entry) -> bool {
     live.iter().any(|l| {
@@ -341,14 +357,13 @@ impl NameService {
         let label = access.store.as_deref().and_then(crate::access_store::mesh_label_of);
         let alias = access.store.as_deref().and_then(|s| crate::access_store::current_mesh_name(s, now));
         // Members per the local store only: offline, nothing else is asked.
+        let own = access.store.as_deref().and_then(|s| {
+            access.self_key.as_ref().map(|me| crate::access_store::standing_of(s, Some(me), &access.local, me, now))
+        });
         let members: BTreeSet<[u8; 32]> = access
             .store
             .as_deref()
             .map(|s| {
-                let own = access
-                    .self_key
-                    .as_ref()
-                    .map(|me| crate::access_store::standing_of(s, Some(me), &access.local, me, now));
                 names_served_from_memory(
                     own,
                     crate::access_store::member_keys(s, access.self_key.as_ref(), &access.local, now).into_iter().collect(),
@@ -360,7 +375,7 @@ impl NameService {
         let (servers, search) = read_resolv_conf();
         let entries = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let merged = signed_labels(merge_known(&st.entries, &st.known, &members), &self.given_names());
+            let merged = signed_labels(served_entries(own, &st.entries, &st.known, &members), &self.given_names());
             st.merged = merged.clone();
             merged
         };
@@ -1369,5 +1384,18 @@ mod served_from_memory_tests {
         assert_eq!(names_served_from_memory(None, members.clone()), members);
         assert!(names_served_from_memory(Some(Standing::Removed), members.clone()).is_empty());
         assert!(names_served_from_memory(Some(Standing::Frozen), members).is_empty());
+    }
+
+    /// A removed or frozen device answers for no name, a live link's
+    /// included: the link outliving the removal is not membership.
+    #[test]
+    fn a_removed_device_serves_no_name_not_even_a_live_links() {
+        let live = vec![Entry { name: "dev-a".into(), v6: "fdf1::1".parse().unwrap(), v4: None }];
+        let known = BTreeMap::new();
+        let members: BTreeSet<[u8; 32]> = BTreeSet::new();
+        assert!(served_entries(Some(Standing::Removed), &live, &known, &members).is_empty());
+        assert!(served_entries(Some(Standing::Frozen), &live, &known, &members).is_empty());
+        assert_eq!(served_entries(Some(Standing::InMesh), &live, &known, &members), live);
+        assert_eq!(served_entries(None, &live, &known, &members), live);
     }
 }
