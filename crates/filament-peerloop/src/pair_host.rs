@@ -57,6 +57,9 @@ pub fn seal_enrol_grant(
     if let Some(enrol) = &input.enrol {
         signer.sign_and_record(ps, enrol.clone())?;
     }
+    // Enrolled, the device is reached as a member; a pairing for its key kept
+    // beside that would be a second way to reach it.
+    crate::recv::store::DeviceStore::open(input.config_dir).retire_pairings_for_key(&input.device)?;
     let mesh_frames: Vec<String> = ps
         .store()
         .iter()
@@ -127,8 +130,13 @@ pub fn store_granted_mesh(
         return Ok(false);
     }
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-    crate::access_store::replace_from_join_bundle(config_dir, our_key, root, &raw, now, &verifier)
-        .map(|_| true)
+    crate::access_store::replace_from_join_bundle(config_dir, our_key, root, &raw, now, &verifier)?;
+    // The device that certified this one is its owner now: the pairing held
+    // for its key, from before the enrolment, is retired.
+    if let Some(inviter) = crate::own_enrol::inviter_of_grant(grant, now) {
+        crate::recv::store::DeviceStore::open(config_dir).retire_pairings_for_key(&inviter.device)?;
+    }
+    Ok(true)
 }
 
 /// What the owner device does with a certless device's offer of its key.
@@ -390,6 +398,60 @@ mod tests {
         let frames = grant["mesh_frames"].as_array().unwrap();
         assert!(frames.len() >= 2, "the mesh (genesis and the new Enrol) travels with the grant");
         assert_eq!(grant["root"].as_str().unwrap(), hex::encode(ps.store().root()));
+    }
+
+    fn write_pairing(dir: &Path, records: &[([u8; 32], &str)]) {
+        let body: Vec<Value> = records
+            .iter()
+            .map(|(k, label)| json!({"label": label, "secret": format!("secret-{label}"), "deviceKey": hex::encode(k)}))
+            .collect();
+        crate::recv::store::write_devices_json(dir, serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    /// One key, one relationship: the owner that enrols a device no longer
+    /// holds a pairing for that device's key; another device's pairing stays.
+    #[test]
+    fn enrolling_a_device_retires_the_owner_side_pairing_for_its_key() {
+        let (dir, mut ps, door) = rooted();
+        write_pairing(dir.path(), &[([7; 32], "peer"), ([8; 32], "bystander")]);
+        let store = crate::recv::store::DeviceStore::open(dir.path());
+        assert!(store.pairing_for_key(&[7; 32]).is_some(), "the fixture holds the pairing");
+        let k = [9u8; 32];
+        let enrol = Object::Enrol { device: [7; 32], until: None, name: Some("peer".into()) };
+        seal_enrol_grant(&mut ps, &inputs(dir.path(), &k, Some(enrol)), &door).unwrap();
+        let store = crate::recv::store::DeviceStore::open(dir.path());
+        assert!(store.pairing_for_key(&[7; 32]).is_none(), "the pairing for the enrolled key is retired");
+        assert!(store.pairing_for_key(&[8; 32]).is_some(), "another device's pairing stays");
+    }
+
+    /// The same on the joining side: storing the grant retires the pairing the
+    /// joiner holds for the owner device that certified it.
+    #[test]
+    fn joining_an_owner_retires_the_joiner_side_pairing_for_the_owner_key() {
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+        let (dir, mut ps, door) = rooted();
+        let sk = door.phrase.signing_key();
+        let pk = sk.public_key();
+        ps.insert_signed(&tunlion_objects::Signed::sign(Object::Mesh { window: 86_400, until: None }, pk, |m| sk.sign(m).to_vec())).unwrap();
+        let k = [9u8; 32];
+        let joiner = [7u8; 32];
+        let owner_device = [5u8; 32];
+        let enrol = Object::Enrol { device: joiner, until: None, name: Some("peer".into()) };
+        let payload = seal_enrol_grant(&mut ps, &inputs(dir.path(), &k, Some(enrol)), &door).unwrap();
+        let mut grant = open_grant(&k, &payload);
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let fleet = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let _ = fleet.public_key();
+        grant["device_cert"] = filament_id::DeviceCert::certify_with(&fleet, joiner, 1_000, 3_600).unwrap().to_json();
+        grant["owner_cert"] = filament_id::DeviceCert::certify_with(&fleet, owner_device, 1_000, 3_600).unwrap().to_json();
+
+        let joiner_dir = tempfile::tempdir().unwrap();
+        write_pairing(joiner_dir.path(), &[(owner_device, "owner-box"), ([8; 32], "bystander")]);
+        assert!(store_granted_mesh(joiner_dir.path(), &joiner, &grant, 1_000).unwrap());
+        let store = crate::recv::store::DeviceStore::open(joiner_dir.path());
+        assert!(store.pairing_for_key(&owner_device).is_none(), "the pairing for the owner's key is retired");
+        assert!(store.pairing_for_key(&[8; 32]).is_some(), "another device's pairing stays");
     }
 
     /// A device a person already enrolled is delivered the mesh and nothing new
