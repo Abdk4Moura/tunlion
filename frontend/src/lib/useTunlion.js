@@ -670,6 +670,8 @@ export function useTunlion() {
         // Budgeted (decideRotation): past it the peer fails.
         onRotated: () => {
           if (linksRef.current.get(id) !== link) return
+          log.debug('rtc: peer answered from a rebuilt connection, replacing the link', id.slice(-6))
+          tel('link-rotated', { peer: id.slice(-6) })
           linksRef.current.delete(id)
           link.close()
           applyRotation({
@@ -684,6 +686,7 @@ export function useTunlion() {
           })
         },
         onStuck: () => {
+          log.debug('rtc: link never connected within the watchdog, rebuilding', id.slice(-6), relayOnly ? '(relay)' : '(direct)')
           linksRef.current.delete(id)
           link.close()
           const n = (attemptsRef.current.get(id) || 0) + 1
