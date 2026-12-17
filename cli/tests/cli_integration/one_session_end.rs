@@ -10,7 +10,6 @@
 
 #[test]
 fn serving_loops_ask_the_composed_session_end() {
-    let root = tunlion_source_scan::workspace_root();
     let allow = [
         "crates/filament-peerloop/src/liveness.rs",
         "crates/filament-peerloop/src/host.rs",
@@ -19,7 +18,7 @@ fn serving_loops_ask_the_composed_session_end() {
     let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["cli/src", "crates"]).into_iter().filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs")).map(|(_, p)| p).collect();
     let mut hits = Vec::new();
     for f in files {
-        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        let rel = tunlion_source_scan::workspace_rel(&f);
         if allow.contains(&rel.as_str()) {
             continue;
         }

@@ -58,6 +58,15 @@ fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// `path` relative to the repository root, with `/` separators on every
+/// platform: the ONE place a scanned file's name is made, so a guard's
+/// allow-list (written with `/`) matches on Windows too. A path outside the
+/// root comes back whole, still with `/`.
+pub fn workspace_rel(path: &Path) -> String {
+    let root = workspace_root();
+    path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
 /// Every file with extension `ext` (no dot) under each of `scopes` (paths
 /// relative to the repository root: a directory or a single file), as
 /// `(path relative to the root with `/` separators, absolute path)`, sorted.
@@ -72,10 +81,7 @@ pub fn workspace_files_with(scopes: &[&str], ext: &str) -> Vec<(String, PathBuf)
             walk(&at, ext, &mut found);
         }
     }
-    let mut out: Vec<(String, PathBuf)> = found
-        .into_iter()
-        .map(|p| (p.strip_prefix(&root).expect("under the root").to_string_lossy().replace('\\', "/"), p))
-        .collect();
+    let mut out: Vec<(String, PathBuf)> = found.into_iter().map(|p| (workspace_rel(&p), p)).collect();
     out.sort();
     out.dedup();
     out
@@ -288,6 +294,18 @@ pub fn body_of<'a>(text: &'a str, fn_head: &str, close: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scanned file's name uses `/` whatever the platform's separator, so
+    /// an allow-list entry such as `crates/x/src/y.rs` matches on Windows. The
+    /// path is built with `join`, which uses a backslash there.
+    #[test]
+    fn a_scanned_name_uses_forward_slashes_on_every_platform() {
+        let p = workspace_root().join("crates").join("x").join("src").join("y.rs");
+        assert_eq!(workspace_rel(&p), "crates/x/src/y.rs");
+        for (rel, _) in workspace_files(&["crates/tunlion-source-scan/src"]) {
+            assert!(!rel.contains('\\'), "{rel}");
+        }
+    }
 
     #[test]
     fn crlf_reads_as_lf() {

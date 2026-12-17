@@ -10,7 +10,6 @@ fn only_the_refusal_module_spells_a_refusal_head() {
         .filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs"))
         .map(|(_, p)| p)
         .collect();
-    let root = tunlion_source_scan::workspace_root().join("cli");
     let shapes = [
         "}' refused ",
         "refused by '{",
@@ -19,8 +18,8 @@ fn only_the_refusal_module_spells_a_refusal_head() {
     ];
     let mut hits = Vec::new();
     for f in files {
-        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-        if rel == "src/refusal.rs" {
+        let rel = tunlion_source_scan::workspace_rel(&f);
+        if rel == "cli/src/refusal.rs" {
             continue;
         }
         let text = tunlion_source_scan::read_to_string(&f).unwrap();
