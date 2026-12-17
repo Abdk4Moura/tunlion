@@ -36,7 +36,7 @@ fn reg_has_our_rule(out: &str) -> bool {
     })
 }
 
-pub(crate) fn resolver() -> Resolver {
+pub(crate) async fn resolver() -> Resolver {
     #[cfg(target_os = "linux")]
     {
         let resolved = std::path::Path::new("/run/systemd/resolve/resolv.conf").exists();
@@ -45,7 +45,7 @@ pub(crate) fn resolver() -> Resolver {
         let nss = std::fs::read_to_string("/etc/nsswitch.conf")
             .map(|t| t.lines().any(|l| l.trim_start().starts_with("hosts:") && l.split_whitespace().any(|w| w == "resolve")))
             .unwrap_or(false);
-        let registered = filament_peerloop::l3::resolve1::has_dns(filament_peerloop::mesh::IFNAME, filament_peerloop::dns::RESPONDER_V6);
+        let registered = filament_peerloop::l3::resolve1::has_dns(filament_peerloop::mesh::IFNAME, filament_peerloop::dns::RESPONDER_V6).await;
         Resolver { resolved, in_path: stub || nss, registered }
     }
     #[cfg(windows)]

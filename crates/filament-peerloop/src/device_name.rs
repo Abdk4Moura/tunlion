@@ -76,6 +76,17 @@ pub fn own_name(configured: Option<&str>, host: &str, key: Option<&DeviceKey>) -
     }
 }
 
+/// The name this device answers as: the one the owner signed for it (its
+/// Enrol, or a Rename) when it is one of the owner's devices, else
+/// [`own_name`]. The one maker for every surface that says "this machine is
+/// called". Pure over what it is given.
+pub fn my_name(signed: Option<&str>, configured: Option<&str>, host: &str, key: Option<&DeviceKey>) -> String {
+    match signed.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => name.to_string(),
+        None => own_name(configured, host, key),
+    }
+}
+
 /// The comparison key for the forgiving name match: the label with its dashes
 /// dropped, so `home-box`, `homebox` and `HomeBox` share one. Pure.
 pub fn match_key(name: &str) -> String {
@@ -382,6 +393,11 @@ mod tests {
     #[test]
     fn a_configured_name_wins_over_the_host() {
         assert_eq!(own_name(Some("Studio Mac"), "laptop", Some(&KEY)), "Studio Mac");
+        // An owner device answers as the name the owner signed, over a local
+        // name and the host (the Mac joined with a key naming it mac-utun).
+        assert_eq!(my_name(Some("mac-utun"), None, "runner-host", Some(&KEY)), "mac-utun");
+        assert_eq!(my_name(Some("mac-utun"), Some("local"), "runner-host", Some(&KEY)), "mac-utun");
+        assert_eq!(my_name(None, None, "laptop", Some(&KEY)), own_name(None, "laptop", Some(&KEY)));
         assert_eq!(own_name(Some("  "), "laptop", None), "laptop", "a blank name is no name");
     }
 

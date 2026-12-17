@@ -314,16 +314,20 @@ impl NameService {
             self.running.store(false, Ordering::Release);
             return;
         };
-        rt.spawn_blocking(move || {
+        // On the runtime: the OS registration is awaited (the network
+        // helper's request, the resolver's bus call), and only the blocking
+        // part of a rebuild goes to the blocking pool (`rebuild`).
+        rt.spawn(async move {
+            let latch = RebuildLatch(me.clone());
             loop {
                 me.again.store(false, Ordering::Release);
-                me.rebuild();
+                me.rebuild().await;
                 if !me.again.swap(false, Ordering::AcqRel) {
                     break;
                 }
             }
-            me.running.store(false, Ordering::Release);
-            // A refresh that arrived between the last check and the store.
+            drop(latch);
+            // A refresh that arrived between the last check and the release.
             if me.again.swap(false, Ordering::AcqRel) {
                 me.rebuild_soon();
             }
@@ -344,7 +348,34 @@ impl NameService {
         }))
     }
 
-    fn rebuild(&self) {
+    /// One rebuild: the zone (files, the hosts file, the upstream checks:
+    /// blocking work, on the blocking pool), then the OS registration, awaited
+    /// on the runtime.
+    async fn rebuild(self: &Arc<Self>) {
+        let me = self.clone();
+        let Ok(Some(z)) = tokio::task::spawn_blocking(move || me.rebuild_zone()).await else { return };
+        // Checked on every rebuild (every 30 s, and on every refresh), so a
+        // move to a network that uses the mesh name, or away from it, takes
+        // effect without a restart.
+        let domains = without_ours(host_domains(&z.dev, &z.search).await, &z.apexes);
+        let want = desired(&z.apexes, &domains);
+        let call = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !due(&st.reg, &want, z.now) {
+                return;
+            }
+            needs_call(&st.reg, &want, LINK_SCOPED)
+        };
+        let result = if call { register(&z.dev, &want).await } else { Ok(Applied::all(&want)) };
+        if result.is_err() && !want.is_empty() {
+            let _ = register(&z.dev, &[]).await;
+        }
+        self.record_registration(&z, &want, result);
+    }
+
+    /// The zone for this rebuild, served from now on, and what the OS
+    /// registration needs (`None` with no kernel TUN: nothing to register).
+    fn rebuild_zone(&self) -> Option<RebuiltZone> {
         let now = now_secs();
         let access = (self.access)();
         // The label is the mesh's own (from its root); the local mesh name, if any, is
@@ -431,17 +462,15 @@ impl NameService {
         if let Ok(mut z) = self.zone.write() {
             *z = zone;
         }
-        let Some(dev) = &self.dev else { return };
-        // Checked on every rebuild (every 30 s, and on every refresh), so a
-        // move to a network that uses the mesh name, or away from it, takes
-        // effect without a restart.
-        let domains = without_ours(host_domains(dev, &search), &apexes);
-        let want = desired(&apexes, &domains);
+        let dev = self.dev.clone()?;
+        Some(RebuiltZone { dev, search, apexes, now })
+    }
+
+    /// Record what the OS registration did, and say it once.
+    fn record_registration(&self, z: &RebuiltZone, want: &[String], result: Result<Applied, String>) {
+        let (apexes, now) = (&z.apexes, z.now);
+        let want = want.to_vec();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !due(&st.reg, &want, now) {
-            return;
-        }
-        let result = if needs_call(&st.reg, &want, LINK_SCOPED) { register(dev, &want) } else { Ok(Applied::all(&want)) };
         let line = match result {
             Ok(applied) => {
                 // What went in is what is recorded. A part refused for a
@@ -484,9 +513,6 @@ impl NameService {
                 line
             }
             Err(e) => {
-                if !want.is_empty() {
-                    let _ = register(dev, &[]);
-                }
                 st.reg.applied = None;
                 let n = match st.reg.failed_want.as_ref() == Some(&want) {
                     true => st.reg.failed.map_or(0, |(_, n)| n) + 1,
@@ -504,6 +530,26 @@ impl NameService {
     }
 }
 
+/// What a rebuild's zone step hands its OS registration step.
+struct RebuiltZone {
+    dev: String,
+    search: Vec<String>,
+    apexes: Vec<String>,
+    now: u64,
+}
+
+/// The rebuild single-flight latch, released when the rebuild task ends by
+/// any way out, a panic included. Left set, it kept every later refresh from
+/// rebuilding for the life of the daemon (a macOS rebuild panicked in the
+/// helper request and never cleared it).
+struct RebuildLatch(Arc<NameService>);
+
+impl Drop for RebuildLatch {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::Release);
+    }
+}
+
 impl Drop for NameService {
     /// A root macOS daemon registered the key itself, and a Windows daemon
     /// the NRPT rule: withdraw it with the endpoint (a helper session
@@ -514,7 +560,7 @@ impl Drop for NameService {
         #[cfg(any(target_os = "macos", windows))]
         if let (Some(dev), Ok(st)) = (&self.dev, self.state.lock()) {
             if st.reg.applied.as_ref().is_some_and(|a| !a.is_empty()) {
-                let _ = register(dev, &[]);
+                let _ = register_blocking(dev, &[]);
             }
         }
     }
@@ -679,9 +725,9 @@ fn host_search_domains() -> Vec<String> {
 /// Linux with systemd-resolved: every other link's routing and search domains
 /// and the global ones, read per link so our own registration never counts.
 /// Elsewhere: the resolv.conf search list.
-fn host_domains(dev: &str, search: &[String]) -> Vec<String> {
+async fn host_domains(dev: &str, search: &[String]) -> Vec<String> {
     #[cfg(target_os = "linux")]
-    if let Ok(rows) = super::resolve1::domains() {
+    if let Ok(rows) = super::resolve1::domains().await {
         // No such link yet: it holds no domains, so nothing to skip.
         return dns::resolved_domains(&rows, super::resolve1::ifindex(dev).unwrap_or(0));
     }
@@ -817,8 +863,8 @@ pub fn public_verdict(local: Upstream, control_answered: bool, public: &[Upstrea
 
 /// The host's own domains (search and, on Linux, every link's routing and
 /// search domains), for refusing a mesh name that would capture one.
-pub fn host_domains_now() -> Vec<String> {
-    host_domains(crate::mesh::IFNAME, &host_search_domains())
+pub async fn host_domains_now() -> Vec<String> {
+    host_domains(crate::mesh::IFNAME, &host_search_domains()).await
 }
 
 /// One query, to the first server that answers.
@@ -855,7 +901,7 @@ fn ask_upstream(name: &str, qtype: u16, servers: &[std::net::SocketAddr]) -> Opt
 /// `b.<mesh>` as a search domain (which is what resolves a bare `dvps`).
 /// `None` withdraws it.
 #[cfg(target_os = "linux")]
-fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
+async fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
     // systemd-resolved takes link changes from root, or from a caller polkit
     // allows: `tunlion up --install --system` installs the rule that lets the
     // service's user make exactly these calls. Without it the call is refused
@@ -868,6 +914,7 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
     // registered: rewriting resolv.conf would fight its owner (NetworkManager,
     // dhclient) and put every lookup through this responder.
     super::resolve1::apply(dev, super::resolve1::plan(dns::RESPONDER_V6, domains).as_ref())
+        .await
         .map_err(|e| format!("{e}; names work through `tunlion shell` and the proxy, and `tunlion doctor` says how to get them system-wide"))?;
     Ok(Applied::all(domains))
 }
@@ -878,11 +925,11 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
 /// and the label alone is not, the label is registered and the local name's
 /// refusal is reported, so the pair is not retried for ever.
 #[cfg(target_os = "macos")]
-fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
+async fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
     let d: Vec<&str> = domains.iter().map(String::as_str).collect();
-    match super::tun::set_mesh_dns(&d) {
+    match super::tun::set_mesh_dns_async(&d).await {
         Ok(()) => Ok(Applied::all(domains)),
-        Err(e) if d.len() == 2 => match super::tun::set_mesh_dns(&d[..1]) {
+        Err(e) if d.len() == 2 => match super::tun::set_mesh_dns_async(&d[..1]).await {
             Ok(()) => {
                 let permanent = e
                     .downcast_ref::<super::tun::utun_helper::Refused>()
@@ -895,13 +942,28 @@ fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
     }
 }
 
+/// macOS, for `Drop` (no runtime to await on): the same withdrawal, blocking.
+#[cfg(target_os = "macos")]
+fn register_blocking(_dev: &str, domains: &[String]) -> Result<Applied, String> {
+    let d: Vec<&str> = domains.iter().map(String::as_str).collect();
+    super::tun::set_mesh_dns(&d).map(|()| Applied::all(domains)).map_err(|e| format!("{e:#}"))
+}
+
 /// Windows: an NRPT rule sends `<mesh>` and everything under it to the
 /// responder, and `b.<mesh>` is our adapter's connection-specific suffix,
 /// which the DNS client appends to a bare name. Needs administrator rights
 /// (the tunlion service). The rule outlives the daemon, so a start removes a
 /// crashed run's rule, and stop and `tunlion uninstall` remove it.
 #[cfg(windows)]
-fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
+async fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
+    let (dev, domains) = (dev.to_string(), domains.to_vec());
+    tokio::task::spawn_blocking(move || register_blocking(&dev, &domains))
+        .await
+        .map_err(|e| format!("the DNS client settings task: {e}"))?
+}
+
+#[cfg(windows)]
+fn register_blocking(dev: &str, domains: &[String]) -> Result<Applied, String> {
     let out = super::command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &nrpt_script(dev, domains)])
         .output()
@@ -923,7 +985,7 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
 /// macOS helper removes its own keys when its session or it ends.
 pub fn withdraw_os_names() -> Result<(), String> {
     #[cfg(windows)]
-    return register(crate::mesh::IFNAME, &[]).map(|_| ());
+    return register_blocking(crate::mesh::IFNAME, &[]).map(|_| ());
     #[cfg(target_os = "macos")]
     if unsafe { libc::geteuid() } == 0 {
         return super::tun::set_mesh_dns(&[]).map_err(|e| format!("{e:#}"));
@@ -967,7 +1029,7 @@ pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn register(_dev: &str, _domains: &[String]) -> Result<Applied, String> {
+async fn register(_dev: &str, _domains: &[String]) -> Result<Applied, String> {
     Err("not supported on this system yet; use `tunlion shell` or the proxy".into())
 }
 
@@ -1001,6 +1063,23 @@ mod signed_label_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rebuild that panics still releases the single-flight latch, so the
+    /// next refresh rebuilds. Left set, names never re-registered for the
+    /// life of the daemon.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rebuild_that_panics_releases_its_latch() {
+        let access: Arc<dyn Fn() -> HostAccess + Send + Sync> = Arc::new(|| panic!("a rebuild that panics"));
+        let svc = Arc::new(NameService::new(None, access, Arc::new(crate::host::NoLog), None));
+        svc.rebuild_soon();
+        for _ in 0..500 {
+            if !svc.running.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the rebuild latch is still set after the rebuild ended");
+    }
 
     #[test]
     fn registration_follows_the_host_and_retries_with_backoff() {
@@ -1245,7 +1324,7 @@ mod tests {
         save_checked(&cache, &checked);
 
         let svc = NameService::new(None, access.clone(), Arc::new(crate::host::NoLog), Some(cache.clone()));
-        svc.rebuild();
+        let _ = svc.rebuild_zone();
         let z = svc.zone();
         assert_eq!(z.mesh(), Some(label.as_str()));
         assert_eq!(z.resolve(&format!("memdev.{label}")).map(|e| e.v6), Some(entry("memdev", 2).v6));
@@ -1259,7 +1338,7 @@ mod tests {
         // Control: the same restart without the remembered file serves nothing.
         std::fs::remove_file(known_path(&cache)).unwrap();
         let bare = NameService::new(None, access, Arc::new(crate::host::NoLog), Some(cache));
-        bare.rebuild();
+        let _ = bare.rebuild_zone();
         assert_eq!(bare.zone().resolve(&format!("memdev.{label}")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

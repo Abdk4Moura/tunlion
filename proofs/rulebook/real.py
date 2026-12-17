@@ -514,7 +514,10 @@ class LocalMesh:
         o = out.lower()
         if rc == 0:
             return "ok"
-        if "not granted" in o or "no shell access" in o or "capability not granted" in o:
+        # A primary that granted no shell refuses with the owner-shell
+        # refusal ("opens a shell only to a device granted one"): not granted.
+        if ("not granted" in o or "no shell access" in o or "capability not granted" in o
+                or "opens a shell only to a device granted one" in o):
             return "not-granted"
         if "revoked" in o or "was removed from this mesh" in o:   # the owner removed it: the product says "removed"
             return "revoked"
