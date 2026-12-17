@@ -2627,7 +2627,7 @@ pub async fn forward_cmd(
                     forward_ready_word(rport, target)
                 ),
                 // NOT reached. Saying "ready" here was a claim nothing backed.
-                None => crate::forward_view::listening_no_link_line(lport, peer, rport),
+                None => crate::forward_view::listening_no_link_line(lport, &shown, rport),
             });
         } else {
             crate::ui::critical(&header);
@@ -2641,7 +2641,7 @@ pub async fn forward_cmd(
         tokio::spawn(async move { watch_daemon_link(act, linked.is_some(), probe.is_some(), cold).await });
         None
     } else {
-        crate::ui::status(&format!("tunlion: bringing up the link to {peer} ..."));
+        crate::ui::status(&format!("tunlion: bringing up the link to {shown} ..."));
         let (tx, mut rx) = tokio::sync::watch::channel::<Option<Arc<Mux>>>(None);
         {
             let (server, peer_s, act) = (server.to_string(), peer.to_string(), activity.handle());
@@ -2675,7 +2675,7 @@ pub async fn forward_cmd(
                 };
                 if view.lines() {
                     crate::ui::critical(&format!(
-                        "tunlion: {}. {ready} Run `tunlion up` here to avoid a separate presence on {peer}.",
+                        "tunlion: {}. {ready} Run `tunlion up` here to avoid a separate presence on {shown}.",
                         forward_ready_word(rport, target)
                     ));
                 } else {
@@ -2695,7 +2695,7 @@ pub async fn forward_cmd(
                 let secs = cold_link_bound().as_secs();
                 view.unreachable(
                     &format!(
-                        "tunlion: cannot reach {peer} yet (no link within {secs}s); listening on localhost:{lport} anyway, closing connections at once until {peer} is back"
+                        "tunlion: cannot reach {shown} yet (no link within {secs}s); listening on localhost:{lport} anyway, closing connections at once until {shown} is back"
                     ),
                     &format!("no link within {secs}s"),
                 );
