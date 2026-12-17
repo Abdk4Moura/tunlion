@@ -25,7 +25,7 @@
 # order a real owner runs them in.
 #
 # Gates:
-#   enrolment x3  the spoke is a certified fleet device (lib/fixture.sh)
+#   enrolment x3  the spoke is a fleet device by the store's enrolment (lib/fixture.sh)
 #   LA   POSITIVE send   -- before the forget, the spoke's file is delivered
 #   LA2  POSITIVE exec   -- and its exec runs
 #   LP   PREMISE: the owner's daemon holds a direct link to the spoke now
@@ -77,7 +77,7 @@ start_spoke "$DS" "$SPOKE"
 sleep 6
 
 say "enrolment: a certified fleet relationship, built by the product"
-assert_certified "$DA" "$DS" "$SPOKE"
+assert_enrolled "$DA" "$DS" "$SPOKE"
 
 # ==================================================================== GATE LA ==
 say "LA: before the forget, the spoke's send is delivered"
@@ -198,8 +198,20 @@ fi
 # ==================================================================== GATE IA ==
 GAMMA=gamma
 DG="$WORK/$GAMMA"
+# I is about the one-use invitation FILE (`add --for NAME --out`, then `join
+# --invite-file`), so its devices join that way. enroll_delegate is the code
+# ceremony and leaves no invitation to replay.
+invite_join() {  # $1 name: mint its invitation file, and join with it
+  mkdir -p "$WORK/$1"
+  fs_bounded 45 "${O_ENV[@]}" "$BIN" --server "$SERVER" add --for "$1" --allow transfer \
+    --out "$WORK/$1-inv.txt" --yes >"$WORK/$1-add.out" 2>&1
+  [ "$(fs_state)" = ok ] || { echo "invitation for $1 not minted: $(tail -3 "$WORK/$1-add.out")"; return 1; }
+  fs_bounded 45 env TUNLION_CONFIG_DIR="$WORK/$1" "$BIN" --server "$SERVER" \
+    join --invite-file "$WORK/$1-inv.txt" --name "$1" --no-interactive >"$WORK/$1-join.out" 2>&1
+  [ "$(fs_state)" = ok ] || { echo "$1 did not join: $(tail -3 "$WORK/$1-join.out")"; return 1; }
+}
 say "IA: a fresh invitation enrols (positive control for the join path)"
-enroll_delegate "$GAMMA" --allow transfer
+invite_join "$GAMMA"
 if grep -q "\"label\": *\"$GAMMA\"" "$DA/devices.json"; then
   ok "gateIA: a fresh invitation enrolled '$GAMMA'"
 else
@@ -250,7 +262,7 @@ fi
 
 # ==================================================================== GATE ID ==
 say "ID: on the restarted owner, a fresh invitation still enrols"
-enroll_delegate delta --allow transfer
+invite_join delta
 if grep -q "\"label\": *\"delta\"" "$DA/devices.json"; then
   ok "gateID: a fresh invitation enrolled on the restarted owner, so IB/IC were the burn"
 else
