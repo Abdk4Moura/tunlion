@@ -705,7 +705,7 @@ impl Conn {
             let was_active = self.is_active(pid);
             self.retire_link(pid, DropReason::StallTeardown); // gate-refused while verdict Up: candidate then builds alongside
             if let Some((name, secret)) = known {
-                self.start_direct(pid, &name, &secret).await;
+                self.start_direct(pid, &secret).await;
                 if was_active {
                     // start_direct creates no Link yet; keep the slot pointed here
                     // so adopt_direct's ChannelReady re-offers to the right target.
@@ -1025,7 +1025,7 @@ impl Conn {
             // Pre-set the NEXT backoff deadline so a probe that silently makes no
             // progress still re-schedules (expired_direct also calls
             // mark_probe_failed on budget expiry; whichever fires first wins).
-            self.start_upgrade_probe(&pid, &name, &secret).await;
+            self.start_upgrade_probe(&pid, &secret).await;
         }
     }
 

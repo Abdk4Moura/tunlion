@@ -2016,7 +2016,7 @@ pub(crate) async fn send_cmd(
                             // arm: an in-flight candidate keeps its answered
                             // channel and a live-but-unbound link is announced.
                             conn.note_binding(&pid, (name.clone(), secret.clone()));
-                            conn.start_direct(&pid, name, secret).await;
+                            conn.start_direct(&pid, secret).await;
                             conn.maybe_adopt_from(p, true, AdoptSource::Digest).await?;
                             if let Some(l) = conn.link_mut(&pid) {
                                 l.expected_secret = Some((name.clone(), secret.clone()));
@@ -2190,7 +2190,7 @@ pub(crate) async fn send_cmd(
                         // re-announced with it. Patching after the fact only
                         // reaches a link that already exists.
                         conn.note_binding(&pid, (n.clone(), sec.clone()));
-                        conn.start_direct(&pid, &n, &sec).await;
+                        conn.start_direct(&pid, &sec).await;
                         conn.maybe_adopt(&v, true).await?;
                         if let Some(l) = conn.link_mut(&pid) {
                             l.expected_secret = Some((n.clone(), sec.clone()));
@@ -2286,7 +2286,7 @@ pub(crate) async fn send_cmd(
                     } else {
                         let known = conn.links.get(&from).and_then(|l| crate::device_names::pairing_of(&l.name));
                         if let Some((name, secret)) = known {
-                            conn.start_direct(&from, &name, &secret).await;
+                            conn.start_direct(&from, &secret).await;
                         }
                         if conn.direct_pending.contains_key(&from) {
                             conn.on_transport_offer(

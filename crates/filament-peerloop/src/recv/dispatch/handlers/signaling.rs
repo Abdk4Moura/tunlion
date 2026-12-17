@@ -98,7 +98,7 @@ impl RecvLoop<'_> {
                 let pid = p["id"].as_str().unwrap_or_default().to_string();
                 let (name, secret) = (name.clone(), secret.clone());
                 conn.file_roster_entry(p);
-                conn.start_direct(&pid, &name, &secret).await;
+                conn.start_direct(&pid, &secret).await;
                 // Channel-digest recovery stays outside the room give-up
                 // suppression (`match_adoption_source`); only the bounded
                 // retirement window above holds it back.
@@ -672,7 +672,7 @@ impl RecvLoop<'_> {
             // past any slot decision, that push changes nothing: adopting it
             // again was 4 to 14 duplicate ADOPT records per push for one peer.
             if !conn.roster_push_changes_nothing(&pid, &n, &sec, v["uid"].as_str()) {
-                conn.start_direct(&pid, &n, &sec).await;
+                conn.start_direct(&pid, &sec).await;
                 let r = conn.maybe_adopt(&v, true).await;
                 peer_step(daemon, &pid, "known-device adoption", r, log.as_ref())?;
             }
@@ -724,7 +724,7 @@ impl RecvLoop<'_> {
             // device (revocation_live::brokered_dial_name).
             let name = crate::recv::revocation::brokered_dial_name(&broker);
             brokered_pids.insert(pid.clone(), broker.clone());
-            conn.start_direct(&pid, &name, &sec).await;
+            conn.start_direct(&pid, &sec).await;
             let r = conn.maybe_adopt(&v, true).await;
             peer_step(daemon, &pid, "brokered adoption", r, log.as_ref())?;
             if let Some(l) = conn.link_mut(&pid) {
@@ -1012,7 +1012,7 @@ impl RecvLoop<'_> {
                         FLEET_ARM_COOLDOWN,
                     ) {
                         fleet_arm_at.insert(from.clone(), now);
-                        conn.start_direct(&from, &name, &secret).await;
+                        conn.start_direct(&from, &secret).await;
                         rearm_armed_nothing = !conn.direct_pending.contains_key(&from);
                     } else {
                         log.debug(&format!(

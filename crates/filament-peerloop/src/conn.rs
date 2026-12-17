@@ -2956,7 +2956,7 @@ impl Conn {
                 // Candidate gathering (public_ip probe + srflx) runs off the
                 // loop (`gather_and_offer`), so arming the warm dial returns at
                 // once and is never cut short half-way.
-                self.start_direct(&pid, petname, secret).await;
+                self.start_direct(&pid, secret).await;
                 self.note_binding(&pid, (petname.clone(), secret.clone()));
             }
             let result = self.establish_as(info, None).await;
@@ -3767,7 +3767,7 @@ mod relay_privacy_tests {
                 Arc::new(crate::host::NoHost),
             );
             assert!(!conn.direct_ok, "relay mode must not keep direct_ok");
-            conn.start_direct("peer-sid", "peer", "00").await;
+            conn.start_direct("peer-sid", "00").await;
             conn.start_direct_fleet("peer-sid", "00").await;
             let _ = conn
                 .start_direct_promote("peer-sid", "peer", "00", PromoteRole::Lead, true)
@@ -3828,7 +3828,7 @@ mod relay_privacy_tests {
             conn.roster
                 .insert(pid.to_string(), json!({ "id": pid, "direct": false }));
             conn.direct.webrtc_only.insert(pid.to_string());
-            conn.start_direct(pid, "web", "00").await;
+            conn.start_direct(pid, "00").await;
             assert!(
                 conn.direct_pending.is_empty(),
                 "a browser peer armed the direct-QUIC ladder"

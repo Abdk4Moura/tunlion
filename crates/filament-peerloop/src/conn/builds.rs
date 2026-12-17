@@ -2087,7 +2087,7 @@ impl Conn {
                     self.direct.buffered_offers.insert(pid.to_string(), staged);
                 }
                 self.builds.detour_attempts.insert(pid.to_string(), rung);
-                self.start_direct(pid, &name, &secret).await;
+                self.start_direct(pid, &secret).await;
                 if self.direct_pending.contains_key(pid) {
                     self.log.debug(&format!(
                         "tunlion: STALL-NO-OFFER peer={pid} attempts={rung} reason={why}: \

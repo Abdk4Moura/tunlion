@@ -899,7 +899,7 @@ async fn drive_over(
                         == Some(crate::recv::store::channel_of(secret).as_str())
                     {
                         let pid = v["id"].as_str().unwrap_or_default().to_string();
-                        conn.start_direct(&pid, name, secret).await;
+                        conn.start_direct(&pid, secret).await;
                         conn.maybe_adopt(&v, true).await.map_err(internal)?;
                         if let Some(l) = conn.link_mut(&pid) {
                             l.expected_secret = Some((name.clone(), secret.clone()));
@@ -940,7 +940,7 @@ async fn drive_over(
                     let proto = data["proto"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
                     if !conn.direct_pending.contains_key(&from) {
                         if let Some((name, secret)) = known_target.as_ref() {
-                            conn.start_direct(&from, name, secret).await;
+                            conn.start_direct(&from, secret).await;
                         }
                     }
                     if conn.direct_pending.contains_key(&from) {

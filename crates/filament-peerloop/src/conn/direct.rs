@@ -1191,9 +1191,21 @@ impl Conn {
     /// when an authenticated connection wins (Ev::DirectReady). Idempotent per
     /// peer (a second call while pending is a no-op). The peer's own
     /// transport-offer (Ev::TransportOffer) drives the race.
-    pub async fn start_direct(&mut self, pid: &str, name: &str, secret: &str) {
-        self.start_direct_inner(pid, name, secret, DirectIntent::Normal)
+    pub async fn start_direct(&mut self, pid: &str, secret: &str) {
+        // The dial is keyed by the pair secret; the record that holds it
+        // gives the label the handshake and the link show.
+        let Some(name) = self.label_for_secret(secret) else {
+            self.log.debug(&format!("direct: no record holds the pair secret for {pid}; not dialed"));
+            return;
+        };
+        self.start_direct_inner(pid, &name, secret, DirectIntent::Normal)
             .await
+    }
+
+    /// The label of the record that holds pair secret `secret`: from the
+    /// event's store view when one is set, else the host. Display only.
+    pub(crate) fn label_for_secret(&self, secret: &str) -> Option<String> {
+        self.store_devices().into_iter().find(|(_, s)| s == secret).map(|(n, _)| n)
     }
 
     /// Dial a same-owner device met on the fleet channel. There is no pair
@@ -1213,7 +1225,9 @@ impl Conn {
     /// probe so the winner posts `Ev::DirectUpgradeReady` (verify-before-upgrade)
     /// rather than clobbering the serving relay link. A no-op if a probe is
     /// already in flight for this peer.
-    pub(super) async fn start_upgrade_probe(&mut self, pid: &str, name: &str, secret: &str) {
+    pub(super) async fn start_upgrade_probe(&mut self, pid: &str, secret: &str) {
+        let Some(name) = self.label_for_secret(secret) else { return };
+        let name = name.as_str();
         // A probe must not re-arm a binding the store dropped or a pid whose
         // current authorization was revoked. The relay path stays serving.
         if self.intent_blocked(pid, Some(&(name.to_string(), secret.to_string()))) {
@@ -1894,7 +1908,7 @@ impl Conn {
         }
         let known = self.links.get(pid).and_then(|l| l.expected_secret.clone());
         if let Some((name, secret)) = known {
-            self.start_upgrade_probe(pid, &name, &secret).await;
+            self.start_upgrade_probe(pid, &secret).await;
         }
     }
 
