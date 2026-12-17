@@ -105,6 +105,10 @@ pub struct L3Routes {
     pub at_ms: u64,
     pub node: String,
     pub peers: Vec<String>,
+    /// `Signed::hash` calls the whole world has made up to this moment.
+    pub hashes: u64,
+    /// Transport resources held at this moment (`SimNetwork::live_transports`).
+    pub transports: usize,
 }
 
 #[derive(Clone, Default)]
@@ -1879,7 +1883,7 @@ impl SimWorld {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .l3_routes
-                                .push(L3Routes { at_ms, node: name, peers });
+                                .push(L3Routes { at_ms, node: name, peers, hashes: tunlion_objects::hash_count::get(), transports: net.live_transports() });
                         }
                     }
                     Action::InjectInlineStall(stall_ms) => {

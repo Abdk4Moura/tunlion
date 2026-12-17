@@ -720,6 +720,17 @@ impl SimNetwork {
             .is_empty()
     }
 
+    /// Transport resources still held: transports not yet closed (the sim's
+    /// sockets) and dials still waiting for a peer. A finished link must give
+    /// these back.
+    pub fn live_transports(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let open: usize =
+            g.active_closers.values().map(|v| v.iter().filter(|c| !c.load(Ordering::Acquire)).count()).sum();
+        let waiting_webrtc = g.webrtc_waiters.iter().filter(|w| !w.closed.load(Ordering::Acquire)).count();
+        open + g.direct_waiters.len() + waiting_webrtc
+    }
+
     pub fn partition_count(&self) -> usize {
         self.inner
             .lock()
