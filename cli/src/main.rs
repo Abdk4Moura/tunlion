@@ -1285,17 +1285,28 @@ fn expire_requests(requests: &mut Vec<PendingRequest>) {
     }
 }
 
-/// Does what `r.peer` already holds here settle the ask? Reads the device
-/// store (any route a grant arrived by is in it).
+/// Does what the asker already holds here settle the ask? The device key the
+/// request names (the key that asked), else its name. Reads the device store
+/// (any route a grant arrived by is in it).
 pub(crate) fn request_covered(r: &PendingRequest, now: u64) -> bool {
-    filament_peerloop::consent::ask_covered(r, access_held_until(&r.peer, &r.capability, now), now)
+    let held = match r.device_key() {
+        Some(key) => access_held_until_key(key, &r.capability, now),
+        None => access_held_until(&r.peer, &r.capability, now),
+    };
+    filament_peerloop::consent::ask_covered(r, held, now)
 }
 
 /// What the device named `name` holds here for `capability` (the request
 /// queue's word) right now, as the access engine answers it: `None` when
 /// nothing allows it, `Some(None)` with no end, `Some(Some(t))` until `t`.
+/// The name reaches a key through the one resolver; a device the owner made
+/// holds no pairing certificate, so the key is not read from one.
 pub(crate) fn access_held_until(name: &str, capability: &str, now: u64) -> Option<Option<u64>> {
-    let subject = crate::device_names::cert_named(name)?.device_pub;
+    access_held_until_key(crate::device_names::key_called(name)?, capability, now)
+}
+
+/// [`access_held_until`] for the device with key `subject`.
+pub(crate) fn access_held_until_key(subject: [u8; 32], capability: &str, now: u64) -> Option<Option<u64>> {
     let verb = filament_peerloop::access_gate::verb_of_request(capability)?;
     // A listing answers every device from one read of the access store.
     if let Some(held) = crate::listing_snapshot::held_until(subject, verb, now) {
