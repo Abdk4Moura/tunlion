@@ -1142,6 +1142,21 @@ impl Drop for StoreViewScope {
     }
 }
 
+/// How a kept peer is held: a pairing by the pair dial, a mesh member by the
+/// fleet dial (see [`Conn::kept_warm_peers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmDial {
+    Pair,
+    Fleet,
+}
+
+/// One peer this device keeps linked, and the dial that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptPeer {
+    pub name: String,
+    pub dial: WarmDial,
+}
+
 /// The device store facts `Conn` asks while it binds and adopts links (the
 /// paired devices, which of them have a revoked record, whether this device
 /// holds a fleet secret), read in one go off the loop. A daemon loop that
@@ -2807,6 +2822,40 @@ impl Conn {
         }
     }
 
+    /// The peers this device keeps linked, as ONE fact: its pairings plus the
+    /// members of its mesh it has a live admitted link to, each with the dial
+    /// that holds it. A pairing is held by the pair dial (warm-hold's own); a
+    /// member has no pair secret and is held by the fleet dial, which redials
+    /// on presence (`fleet_arm_allowed`). Warm-hold and the fleet redial both
+    /// read membership from here, so neither decides it alone. Sorted by name.
+    ///
+    /// A member with no live link yet is not listed: nothing here can know it
+    /// exists until the fleet channel shows it, and the fleet dial is what
+    /// brings it up.
+    pub fn kept_warm_peers(&self, devices: &[(String, String)]) -> Vec<KeptPeer> {
+        let mut kept: Vec<KeptPeer> = devices
+            .iter()
+            .map(|(n, _)| KeptPeer { name: n.clone(), dial: WarmDial::Pair })
+            .collect();
+        for (pid, l) in &self.links {
+            if !l.fleet_admitted()
+                || !matches!(
+                    self.link_liveness(pid),
+                    crate::link_manager::liveness::Liveness::Up { .. }
+                )
+            {
+                continue;
+            }
+            let name = l.verified_name.clone().unwrap_or_else(|| l.name.clone());
+            if kept.iter().any(|k| k.name.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            kept.push(KeptPeer { name, dial: WarmDial::Fleet });
+        }
+        kept.sort_by(|a, b| a.name.cmp(&b.name));
+        kept
+    }
+
     /// Check for warm peers that need connections and establish them.
     /// Called periodically from the daemon event loop. Returns the list of
     /// peers we attempted to connect to.
@@ -2876,6 +2925,13 @@ impl Conn {
         }
         // Drop peers that went offline (or fell over the warm-max recency cut)
         self.warm_hold.auto.retain(|name| current.contains(name));
+        // Members of the mesh are kept by the fleet dial, not this one: say so,
+        // so the log shows every peer this device keeps and how.
+        for k in self.kept_warm_peers(&devices) {
+            if k.dial == WarmDial::Fleet {
+                self.log.debug(&format!("warm-hold: member '{}' of the mesh, held by the fleet dial", k.name));
+            }
+        }
         let mut connected = Vec::new();
         let peers = self.warm_hold.peers_to_connect();
         // At most ONE peer per tick: each attempt may gather candidates, and

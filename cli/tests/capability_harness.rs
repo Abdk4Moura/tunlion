@@ -611,6 +611,7 @@ fn wait_peer_linked(log: &Arc<Mutex<Vec<String>>>, peer: &str, timeout: Duration
             format!("warm-hold: established connection to '{peer}'"),
             format!("warm-hold: skip '{peer}'"),
             format!("fleet device '{peer}' joined the mesh"),
+            format!("warm-hold: member '{peer}' of the mesh"),
         ],
         timeout,
     )
