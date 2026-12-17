@@ -369,7 +369,7 @@ pub fn key_groups(devs: &[Device]) -> Vec<KeyGroup> {
     out
 }
 
-fn side_row(d: &Device, now: u64) -> SideRow {
+pub fn side_row(d: &Device, now: u64) -> SideRow {
     let status = status_line(d, now);
     let line = row_line(d);
     SideRow {
@@ -570,17 +570,7 @@ pub fn plain_lines(d: &Device, here: &str, theirs: Option<&[String]>, now: u64) 
     out
 }
 
-trait LowerFirst {
-    fn to_lowercase_first(&self) -> String;
-}
-
-impl LowerFirst for str {
-    /// "This Mac" as an object: "this Mac".
-    fn to_lowercase_first(&self) -> String {
-        let mut c = self.chars();
-        c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
-    }
-}
+use ux::CaseFirst;
 
 /// What this device can use on `name`, from that device's own view
 /// (`devices NAME --json`, #964): the verbs whose line is on and names this
@@ -745,8 +735,12 @@ pub fn recent(status: &Value, here: &str, only: Option<&str>, max: usize) -> Vec
 }
 
 /// `status --json`: does tunlion run here, and which version.
+///
+/// The same answer the tray gives: `DaemonStatus::up`, the one reading of
+/// `running`, `responding` and `health` (a stalled daemon's process is alive but
+/// it is not running to the person).
 pub fn running(status: &Value) -> bool {
-    status["running"].as_bool() == Some(true)
+    tunlion_desktop_common::parse_status(status).up()
 }
 
 pub fn version(status: &Value) -> String {
@@ -975,9 +969,9 @@ pub fn proof_of(proofs: &[String]) -> Option<(String, bool)> {
 /// (REQ-STALE's fail-closed side).
 pub fn proof_unavailable_line(code: Option<&str>) -> Option<&'static str> {
     match code {
-        Some("touchid_unavailable") => Some("Touch ID isn't available right now."),
-        Some("windows_hello_unavailable") => Some("Windows Hello isn't available right now."),
-        Some("passkey_missing") => Some("Your passkey isn't connected."),
+        Some("touchid_unavailable") => Some(ux::proof_unavailable("Touch ID")),
+        Some("windows_hello_unavailable") => Some(ux::proof_unavailable("Windows Hello")),
+        Some("passkey_missing") => Some(ux::proof_unavailable("your passkey")),
         Some(_) => Some(ux::PROOF_UNKNOWN),
         None => None,
     }
@@ -1314,31 +1308,11 @@ pub fn device_commands(name: &str, person: bool) -> Vec<String> {
 pub fn said_line(said: &str) -> String {
     let lines: Vec<String> = said
         .lines()
-        .map(|l| strip_ansi(l).trim().trim_start_matches(['✓', '✔', '!', '✗']).trim().to_string())
+        .map(|l| tunlion_desktop_common::answer::plain(l).trim().trim_start_matches(['✓', '✔', '!', '✗']).trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
     let line = lines.iter().rev().take(2).rev().cloned().collect::<Vec<_>>().join(" · ");
     line.strip_prefix("error: ").map(str::to_string).unwrap_or(line)
-}
-
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\u{1b}' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                for d in it.by_ref() {
-                    if ('@'..='~').contains(&d) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// How often the window reads again: every 5 s while focused, every 30 s
@@ -1679,6 +1653,32 @@ pub fn rename_args(old: &str, new: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// One copy of each small rule: the window borrows the common crate's
+    /// ANSI stripper, case helper and "proof unavailable" sentences instead of
+    /// typing them again (the audit found each twice).
+    #[test]
+    fn the_window_does_not_retype_what_common_says() {
+        let src = include_str!("window_model.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap();
+        for twin in ["fn strip_ansi", "trait LowerFirst", "isn't available right now", "isn't connected"] {
+            assert!(!production.contains(twin), "window_model retypes `{twin}`");
+        }
+    }
+
+    /// The tray and the window ask one question: is the daemon USABLE. A daemon
+    /// whose process is alive but whose loop stalled is not running to the
+    /// person; the tray already said so, the window said "running".
+    #[test]
+    fn a_stalled_daemon_is_not_running_in_the_window_either() {
+        let alive = serde_json::json!({"running": true, "responding": true, "health": "stalled_loop", "pid": 7});
+        assert!(!running(&alive));
+        let serving = serde_json::json!({"running": true, "responding": true, "health": "serving", "pid": 7});
+        assert!(running(&serving));
+        let old_daemon = serde_json::json!({"running": true, "responding": true, "pid": 7});
+        assert!(running(&old_daemon), "no health word: the old rule");
+        assert!(!running(&serde_json::json!({"running": false})));
+    }
+
     use super::*;
 
     /// Another device's words are drawn only once control, bidi and

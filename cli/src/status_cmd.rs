@@ -41,28 +41,33 @@ pub(crate) async fn tour_cmd() -> Result<()> {
         ui::paint_when(color, ui::Tone::Dim, "/ one thread across every device"),
     ));
     ui::say("");
-    match daemon_alive() {
-        Some(pid) => ui::say(&format!(
+    let health = crate::daemon_health::check().await;
+    match (health.serving_pid(), health.pid) {
+        (Some(pid), _) => ui::say(&format!(
             "  {} daemon up (pid {pid})",
             ui::paint_when(color, ui::Tone::Ok, ui::glyph_ok())
         )),
-        None => ui::say(&format!(
+        (None, Some(pid)) => ui::say(&format!(
+            "  {} daemon running but not serving (pid {pid}); `tunlion status` says why",
+            ui::paint_when(color, ui::Tone::Warn, "!")
+        )),
+        (None, None) => ui::say(&format!(
             "  {} daemon not running",
             ui::paint_when(color, ui::Tone::Dim, "·")
         )),
     }
     let n = crate::dispatch::read_verbs::device_count().await;
-    let owner_fp = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
-        .map(|p| hex::encode(&p[..4]));
+    let role = crate::identity_role::Role::current();
+    let owner_fp = role.is_owner().then(|| role.fingerprint()).flatten();
     ui::say(&format!("  {n} device{}", if n == 1 { "" } else { "s" }));
     match owner_fp {
         Some(fp) => ui::say(&format!(
             "  identity {}",
             ui::paint_when(color, ui::Tone::Bold, &fp)
         )),
-        None if local_device_cert().is_some() => ui::say(&format!(
+        None if role.is_joined() => ui::say(&format!(
             "  identity {}",
-            ui::paint_when(color, ui::Tone::Dim, "joined device (owner holds the key)")
+            ui::paint_when(color, ui::Tone::Dim, &format!("{} (owner holds the key)", crate::identity_role::Role::joined_name()))
         )),
         None => ui::say(&format!(
             "  identity {}",
@@ -103,22 +108,20 @@ pub(crate) async fn tour_cmd() -> Result<()> {
 /// key), "joined-device" (`id --json`'s spelling) or null. `identity` used to be
 /// a fingerprint on one device and the string "joined" on another.
 pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> (Value, Value) {
-    match filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir()) {
-        Some(pub_bytes) => (json!(owner_fingerprint(&pub_bytes)), json!("owner")),
-        None => match local_device_cert() {
-            Some(cert) => (json!(owner_fingerprint(&cert.user_pub)), json!("joined-device")),
-            // Joined with a join key: no owner key, no certificate. The
-            // device belongs to a mesh, not to an owner fingerprint it holds.
-            None => match membership {
-                Some((SelfMembership::Key(_), _)) => (Value::Null, json!("key-joined")),
-                // Enrolled by the owner: it names its owner, and is a member.
-                Some((SelfMembership::Owner { .. }, _)) => match crate::auth_keys::store_owner_key() {
-                    Some(owner) => (json!(owner_fingerprint(&owner)), json!("member")),
-                    None => (Value::Null, Value::Null),
-                },
-                _ => (Value::Null, Value::Null),
-            },
+    let role = crate::identity_role::Role::current();
+    if let Some(word) = role.word() {
+        return (json!(role.fingerprint()), json!(word));
+    }
+    // Joined with a join key: no owner key, no certificate. The device belongs
+    // to a mesh, not to an owner fingerprint it holds.
+    match membership {
+        Some((SelfMembership::Key(_), _)) => (Value::Null, json!("key-joined")),
+        // Enrolled by the owner: it names its owner, and is a member.
+        Some((SelfMembership::Owner { .. }, _)) => match crate::auth_keys::store_owner_key() {
+            Some(owner) => (json!(owner_fingerprint(&owner)), json!("member")),
+            None => (Value::Null, Value::Null),
         },
+        _ => (Value::Null, Value::Null),
     }
 }
 
@@ -360,6 +363,8 @@ pub(crate) async fn status_json() -> (Value, i32) {
                 "stall_reason": h.stall_reason,
                 "error": departed_error(status_error(code, pid, starting), crate::auth_keys::departed_at()),
                 "running": pid.is_some(),
+                // What restarts it when it exits (null: nothing does).
+                "supervisor": h.supervisor().word(),
                 "pid": pid,
                 // A daemon holds this config's election and is not serving
                 // yet: it is starting (or, with no pidfile, stopping). The
@@ -501,8 +506,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 format!("its control socket ({}) does not exist", sock.display())
             };
             ui::say(&format!(
-                "  {} running but not responding (pid {pid}): {at}. It may be stopped (SIGSTOP) or wedged; `tunlion down` then `tunlion up` restarts it",
+                "  {} running but not responding (pid {pid}): {at}. It may be stopped (SIGSTOP) or wedged; restart it: {}",
                 ui::paint(ui::Tone::Err, ui::glyph_err()),
+                crate::update_cmd::restart_line(None),
             ))
         }
         Some(pid) if degraded.is_some() => {

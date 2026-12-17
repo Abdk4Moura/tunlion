@@ -38,28 +38,12 @@ use std::time::Duration;
 /// `tunlion 0.9.4 (9f067fa 2026-12-02 profile=release)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {
-    /// major, minor, patch.
-    pub version: (u64, u64, u64),
-    /// A pre-release suffix (`0.9.4-beta.1`) sorts before the release.
-    pub pre: bool,
+    /// Read and ordered by `version_order`, the one place that does.
+    pub version: crate::version_order::Version,
     /// The short commit, or `dev`.
     pub sha: String,
     /// The build date (`YYYY-MM-DD`), when stamped.
     pub date: Option<String>,
-}
-
-fn parse_version(s: &str) -> Option<((u64, u64, u64), bool)> {
-    let s = s.trim().trim_start_matches('v');
-    let (core, pre) = match s.split_once(['-', '+']) {
-        Some((c, rest)) => (c, s.as_bytes()[c.len()] == b'-' && !rest.is_empty()),
-        None => (s, false),
-    };
-    let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
-    let v = (it.next()??, it.next()??, it.next()??);
-    if it.next().is_some() {
-        return None;
-    }
-    Some((v, pre))
 }
 
 impl Build {
@@ -68,25 +52,24 @@ impl Build {
         let line = line.lines().find(|l| !l.trim().is_empty())?.trim();
         let line = line.strip_prefix("tunlion").unwrap_or(line).trim_start();
         let (ver, rest) = line.split_once(' ').unwrap_or((line, ""));
-        let (version, pre) = parse_version(ver)?;
+        let version = crate::version_order::Version::parse(ver)?;
         let inner = rest.trim().strip_prefix('(').and_then(|r| r.split(')').next()).unwrap_or("");
         let mut words = inner.split_whitespace();
         let sha = words.next().filter(|s| !s.contains('=')).unwrap_or("dev").to_string();
         let date = words.next().filter(|d| is_date(d)).map(str::to_string);
-        Some(Build { version, pre, sha, date })
+        Some(Build { version, sha, date })
     }
 
     /// From the daemon record `status --json` reports (version and commit;
     /// no date).
     pub fn from_info(i: &crate::api_types::DaemonInfo) -> Option<Build> {
-        let (version, pre) = parse_version(&i.version)?;
-        Some(Build { version, pre, sha: i.sha.clone(), date: None })
+        let version = crate::version_order::Version::parse(&i.version)?;
+        Some(Build { version, sha: i.sha.clone(), date: None })
     }
 
     /// `0.9.4 9f067fa`, for logs.
     pub fn short(&self) -> String {
-        let (a, b, c) = self.version;
-        format!("{a}.{b}.{c}{} {}", if self.pre { "-pre" } else { "" }, self.sha)
+        format!("{} {}", self.version.short(), self.sha)
     }
 }
 
@@ -109,8 +92,7 @@ pub enum Order {
 /// then the build date when both have one. Pure.
 pub fn compare(a: &Build, b: &Build) -> Order {
     use std::cmp::Ordering::*;
-    // A release (pre = false) is newer than its pre-release.
-    match a.version.cmp(&b.version).then(b.pre.cmp(&a.pre)) {
+    match a.version.cmp(&b.version) {
         Greater => return Order::Newer,
         Less => return Order::Older,
         Equal => {}
@@ -396,11 +378,11 @@ mod tests {
     #[test]
     fn version_lines_parse() {
         let x = b("tunlion 0.9.4 (9f067fa 2026-12-02 profile=release)\n");
-        assert_eq!(x, Build { version: (0, 9, 4), pre: false, sha: "9f067fa".into(), date: Some("2026-12-02".into()) });
+        assert_eq!(x, Build { version: crate::version_order::Version::parse("0.9.4").unwrap(), sha: "9f067fa".into(), date: Some("2026-12-02".into()) });
         let d = b("tunlion 0.9.4 (dev unstamped profile=debug)");
         assert_eq!((d.sha.as_str(), d.date), ("dev", None));
-        assert!(b("tunlion 0.9.5-beta.2 (abc 2026-01-01 profile=release)").pre);
-        assert_eq!(b("0.10.0").version, (0, 10, 0));
+        assert!(b("tunlion 0.9.5-beta.2 (abc 2026-01-01 profile=release)").version.is_pre());
+        assert_eq!(b("0.10.0").version.core, (0, 10, 0));
         assert_eq!(Build::parse("tunlion-desktop 1.0"), None);
         assert_eq!(Build::parse(""), None);
         assert_eq!(Build::parse("sh: not found"), None);
@@ -422,7 +404,7 @@ mod tests {
         let same_day = b("tunlion 0.9.4 (ffff000 2026-11-28 profile=release)");
         assert_eq!(compare(&same_day, &side), Order::Unordered);
         // The daemon record has no date.
-        let rec = Build { version: (0, 9, 4), pre: false, sha: "9eca779".into(), date: None };
+        let rec = Build { version: crate::version_order::Version::parse("0.9.4").unwrap(), sha: "9eca779".into(), date: None };
         assert_eq!(compare(&rec, &side), Order::Unordered);
     }
 

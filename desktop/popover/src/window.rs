@@ -379,25 +379,19 @@ fn fact((label, value): &(String, String)) -> Fact {
 }
 
 fn device_item(d: &wm::Device, now: u64) -> DeviceItem {
-    let status = wm::status_line(d, now);
-    let line = wm::row_line(d);
+    // One row builder (`window_model::side_row`); this only converts types.
+    let r = wm::side_row(d, now);
     DeviceItem {
-        // The key addresses the device by its whole name; the drawn name is
-        // cleaned, and a marked row says why it may look like another.
-        key: d.name.clone().into(),
-        name: d.shown().into(),
-        online: match d.online {
-            Some(true) => 1,
-            Some(false) => 0,
-            None => -1,
-        },
-        person: !wm::is_mine(d),
-        kind: if wm::is_mine(d) { 0 } else { 1 },
-        warn: d.lockdown == Some(true),
-        spoken: format!("{}, {status}, {line}", d.shown()).into(),
-        line: d.mark.clone().unwrap_or(line).into(),
-        right: wm::short_status(d, now).into(),
-        chip: wm::end_chip(d, now).into(),
+        key: r.key.into(),
+        name: r.name.into(),
+        online: r.online,
+        person: r.kind == 1,
+        kind: r.kind,
+        warn: r.warn,
+        spoken: r.spoken.into(),
+        line: r.line.into(),
+        right: r.right.into(),
+        chip: r.chip.into(),
     }
 }
 
