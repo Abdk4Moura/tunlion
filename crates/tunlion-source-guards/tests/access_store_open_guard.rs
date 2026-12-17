@@ -61,6 +61,7 @@ const MAY_OPEN: &[(&str, &str)] = &[
     ("cli/src/auth_keys.rs", "writes departed_at and auth keys"),
     ("cli/src/lockdown_off.rs", "opens with the owner-proof verifier"),
     ("cli/src/owner_proof.rs", "opens with the owner-proof verifier and writes"),
+    ("crates/filament-peerloop/src/own_enrol.rs", "a runner box adopts its owner's mesh into its own store (a write, run from the join, outside the receive path)"),
 ];
 
 fn opens_in(text: &str) -> usize {
