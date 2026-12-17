@@ -11,13 +11,16 @@ pub struct InterfaceInfo {
     pub group: String,
 }
 
-fn classify_interface(name: &str) -> &'static str {
+fn classify_interface(name: &str, flags: &tunlion_lan::iface::Flags) -> &'static str {
+    // The loopback is a flag, not a name (`lo`, `lo0`, `Loopback Pseudo-Interface 1`).
+    if flags.loopback {
+        return "loopback";
+    }
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("wl") || lower.starts_with("wlan") { "wifi" }
+    if lower.starts_with("wl") || lower.starts_with("wlan") || lower.starts_with("wi-fi") { "wifi" }
     else if lower.starts_with("eth") || lower.starts_with("en") || lower.starts_with("ens") { "ethernet" }
     else if lower.contains("tailscale") || lower == "ts0" { "tailscale" }
     else if lower.contains("docker") || lower.starts_with("br-") { "docker" }
-    else if lower == "lo" { "loopback" }
     else { "other" }
 }
 
@@ -27,7 +30,7 @@ pub fn enumerate_interfaces() -> Vec<InterfaceInfo> {
         .filter_map(|i| {
             let ips: Vec<IpAddr> = i.addrs.iter().map(|a| a.ip).filter(IpAddr::is_ipv4).collect();
             (!ips.is_empty()).then(|| {
-                let group = classify_interface(&i.name).to_string();
+                let group = classify_interface(&i.name, &i.flags).to_string();
                 InterfaceInfo { name: i.name, ips, group }
             })
         })
@@ -58,9 +61,6 @@ mod tests {
         }
     }
 
-    // `lan::interfaces` reads getifaddrs; Windows has no enumeration yet (the
-    // `ip` program this replaced never ran there either), so it lists nothing.
-    #[cfg(unix)]
     #[test]
     fn the_loopback_is_listed_with_its_address() {
         let ifs = super::enumerate_interfaces();

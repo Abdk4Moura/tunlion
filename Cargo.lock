@@ -4538,6 +4538,7 @@ dependencies = [
  "tunlion-signal",
  "tunlion-source-scan",
  "webrtc",
+ "windows",
 ]
 
 [[package]]
