@@ -1443,9 +1443,13 @@ async fn pair_with_purpose(
     // A browser partner proves its device key on this link (`0x03`): the
     // challenge we sent it, and why its proof was refused, if it was.
     let mut browser_key = BrowserKeyChallenge::default();
-    // OFFER SIDE: this device holds no certificate, so it offers its key (and
-    // re-sends it until answered) and waits, bounded, for the answer.
-    let certless_at_start = local_device_cert().is_none_or(|c| c.is_self_cert()) || !existing_owner_authority_here();
+    // OFFER SIDE: this device does not hold the owner key, so it offers its
+    // key (and re-sends it until answered) and waits, bounded, for the answer.
+    // A device that holds the owner key is one of the owner's devices by its
+    // own signed Enrol, certificate or not: it never offers itself to the
+    // device it is adding (a fresh joiner would be asked whether the owner is
+    // one of ITS devices, and the owner would wait on that answer).
+    let certless_at_start = !existing_owner_authority_here();
     let mut offer_resend_at: Option<Instant> = None;
     let mut enrol_declined = false;
     // OWNER SIDE: the operator asked for one of its devices, so a certless
@@ -1629,6 +1633,14 @@ async fn pair_with_purpose(
                     sio.emit("signal", json!({ "to": to, "data": payload.clone() })).await.ok();
                     offer_answer = Some(payload);
                     issued_mesh_enrol = Some((dpub, caps.clone()));
+                    // The record goes by the name the signed Enrol gave the
+                    // device (made distinct from every other device's), never
+                    // the name it calls itself: a re-joined device whose old key
+                    // still holds that name would otherwise be listed, exposed
+                    // and placed under the OLD key's name.
+                    if let Some(signed) = crate::device_names::given_names_here().get(&dpub) {
+                        petname = Some(signed.clone());
+                    }
                     if wait_ack {
                         ack_deadline = Some(Instant::now() + ENROL_ACK_WAIT);
                     }
@@ -2645,7 +2657,11 @@ async fn pair_with_purpose(
                                 .or_else(|| conn.link(&from).map(|l| l.name.clone()))
                                 .unwrap_or_else(|| "this device".to_string());
                             let me = crate::overlay::overlay_pubkey_bytes()?;
-                            let object = crate::device_names::enrol_named(dpub, None, &who);
+                            // The end the operator gave (`--expires`) is part of
+                            // what is queued: confirmed later, the device is still
+                            // admitted only until then, never for good.
+                            let until = enrol_ttl.map(|ttl| filament_peerloop::access_store::now_utc_secs().saturating_add(ttl));
+                            let object = crate::device_names::enrol_named(dpub, until, &who);
                             let (added, count, _) = crate::owner_ceremony::Ceremony::queue_only(std::slice::from_ref(&object), me)?;
                             let decline = json!({"type": "enrol-decline", "v": 1});
                             sio.emit("signal", json!({ "to": from, "data": decline.clone() })).await.ok();

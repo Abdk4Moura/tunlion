@@ -2319,6 +2319,13 @@ pub(crate) async fn setup_cmd(
     if window_secs == 0 {
         bail_usage!("--window-secs must be greater than zero");
     }
+    // No inbox can be chosen: refuse before any key is written.
+    if crate::config_get("dir").is_none() {
+        crate::identity_flow::setup_inbox(
+            crate::platform::Paths::home_dir_known().is_some(),
+            std::env::var_os("HOME").is_none().then(|| config_dir.clone()),
+        )?;
+    }
 
     if let Some(ref out) = phrase_out {
         if out == Path::new("-") {
@@ -2447,6 +2454,17 @@ pub(crate) async fn setup_cmd(
 
     if let Some(ref n) = name {
         crate::config_set("name", n)?;
+    }
+    // The inbox is recorded, absolute, once: the daemon started from any
+    // directory, with or without HOME, saves where setup said.
+    if crate::config_get("dir").is_none() {
+        let inbox = crate::identity_flow::setup_inbox(
+            crate::platform::Paths::home_dir_known().is_some(),
+            std::env::var_os("HOME").is_none().then(|| config_dir.clone()),
+        )?;
+        crate::config_set("dir", &inbox.display().to_string())?;
+        crate::platform::create_inbox_dir(&inbox)
+            .with_context(|| format!("create the inbox {}", inbox.display()))?;
     }
 
     let overlay_id = crate::overlay::load_identity()

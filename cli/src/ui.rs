@@ -236,6 +236,25 @@ pub fn ascii_glyphs(line: &str) -> String {
 //   errors and anything a person or a gate counts stay one line per event.
 
 static DAEMON_LOG: AtomicBool = AtomicBool::new(false);
+/// This process is the daemon (`up`): its output IS the device's log.
+static DAEMON_PROCESS: AtomicBool = AtomicBool::new(false);
+
+/// From here this process is the daemon: log notes are its log's lines.
+pub fn set_daemon_process() {
+    DAEMON_PROCESS.store(true, Ordering::Relaxed);
+}
+
+/// A log note ([`filament_peerloop::host::LogSink::note`]): a line of the
+/// daemon's log at the default level, and in a foreground command (`receive`,
+/// `send`, `exec`...) a line of its verbose log only (`-v`), never one of the
+/// sentences its terminal shows a person. The one place this is decided.
+pub fn note(line: &str) {
+    if DAEMON_PROCESS.load(Ordering::Relaxed) {
+        say(line);
+    } else {
+        debug(line);
+    }
+}
 const DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 /// Bounds the memory the fold uses; a daemon prints far fewer distinct lines.
 const DEDUP_MAX: usize = 512;
