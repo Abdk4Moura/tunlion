@@ -5,8 +5,8 @@
 #
 #   TUNLION_BIN=/path/to/tunlion ./sibling-shell-refusal-gates.sh
 #
-# Owner report: a fleet sibling (Windows, so no daemon control socket and no
-# brokered rendezvous) ran `tunlion shell ci-worker-N` against a CI worker
+# Owner report: a fleet sibling (Windows, then with no daemon control socket)
+# ran `tunlion shell ci-worker-N` against a CI worker
 # serving shell to its owner, saw "waiting for known
 # device..." and then "can't reach ... couldn't establish a link in 45s",
 # although the worker was online.
@@ -26,13 +26,13 @@
 #   B   brokered: bravo's daemon is reachable, so the dial meets charlie on a
 #       private brokered rendezvous; shell is refused within the bound, names
 #       the missing grant, and prints the command that asks for it
-#   W   Windows-shaped: bravo's control socket is hidden (the daemon keeps
-#       running, as on Windows), so the dial falls back to the fleet secret
-#       and meets every fleet device on the shared channel; same expectations,
-#       repeated because which device answers first is a race
+#   W   repeated: the same refusal on every attempt, each one carried by the
+#       link bravo's daemon holds to charlie (a member is reached over that
+#       link, never by a cold dial: there is no fleet-secret fallback to a
+#       member any more), so no attempt can pass by reaching another device
 #   G   no authorization was weakened: no attempt produced a shell, and after
 #       the owner grants bravo shell on charlie (owner proof, lib/access.sh)
-#       bravo's shell runs, brokered and over the fleet secret
+#       bravo's shell runs, on every repeat, over the daemon's link
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -110,24 +110,25 @@ say "B: brokered dial (bravo's daemon answers its control socket)"
 try_shell B SHELL-MARK-B
 assert_refused B SHELL-MARK-B
 
-# Which fleet device answers the fleet channel first is a race (the owner's
-# daemon and the dialer's own daemon sit on it too), so one attempt can pass by
-# luck. Several attempts, each asserted.
+# Several attempts, each asserted: each must be refused by name, and each must
+# have arrived at charlie on the link the fleet admitted bravo on (the link the
+# two daemons hold): charlie logs every pty-open with the link it came on.
 W_REPS=${W_REPS:-4}
-# The daemon moves its socket out of a config dir whose path is too long for a
-# unix socket (platform::control_socket_path), and then there is nothing here
-# to hide: the "Windows-shaped" dial would quietly take the warm daemon path
-# and W/GW would pass without dialing the fleet secret at all. Refuse that.
-hide_sock() {
-  [ -S "$WORK/bravo/control.sock" ] && mv "$WORK/bravo/control.sock" "$WORK/bravo-control.sock.hidden" && return 0
-  fixture_die "setup: no control socket at $WORK/bravo/control.sock to hide (moved for a long path? use a short TMPDIR), so the fleet-secret dial cannot be forced"
+bravo_link() {
+  grep -E 'fhello-verdict pid=[^ ]+ .*outcome=admitted .*name="bravo"' "$WORK/up-charlie.log" | tail -1 | sed -E 's/.*fhello-verdict pid=([^ ]+).*/\1/'
 }
-show_sock() { [ -S "$WORK/bravo-control.sock.hidden" ] && mv "$WORK/bravo-control.sock.hidden" "$WORK/bravo/control.sock"; }
+on_daemon_link() { # $1 = charlie log line count before the attempt
+  local pid; pid=$(bravo_link)
+  [ -n "$pid" ] && tail -n +"$(( $1 + 1 ))" "$WORK/up-charlie.log" | grep -qF "ctl rx pty-open <- $pid"
+}
 
-say "W: Windows-shaped dial (no control socket: fleet-secret fallback), x$W_REPS"
-hide_sock
-for i in $(seq 1 "$W_REPS"); do try_shell "W$i" SHELL-MARK-W; assert_refused "W$i" SHELL-MARK-W; done
-show_sock
+say "W: repeated through bravo's daemon link, x$W_REPS"
+for i in $(seq 1 "$W_REPS"); do
+  mark=$(wc -l <"$WORK/up-charlie.log")
+  try_shell "W$i" SHELL-MARK-W
+  if on_daemon_link "$mark"; then assert_refused "W$i" SHELL-MARK-W
+  else bad "gateW$i-1: the attempt did not reach charlie on the daemons' link"; bad "gateW$i-2: not asserted, the attempt did not reach charlie on the daemons' link"; fi
+done
 
 say "G: the refusal is the grant decision, not a broken link"
 { access_grant "$DA" "$WORK/bravo" "$WORK/charlie" shell && access_store_reached "$DA" "$WORK/charlie" 60; } >"$WORK/grant-G.log" 2>&1 \
@@ -135,13 +136,12 @@ say "G: the refusal is the grant decision, not a broken link"
 try_shell G SHELL-MARK-G
 if [ "$(fs_rc)" = 0 ] && grep -q SHELL-MARK-G "$WORK/G.out"; then ok "gateG1: shell runs once charlie granted it"
 else bad "gateG1: granted shell rc=$(fs_rc): $(tail -4 "$WORK/G.out" | tr '\n' ' ')"; fi
-hide_sock
 for i in $(seq 1 "$W_REPS"); do
+  mark=$(wc -l <"$WORK/up-charlie.log")
   try_shell "GW$i" SHELL-MARK-GW
-  if [ "$(fs_rc)" = 0 ] && grep -q SHELL-MARK-GW "$WORK/GW$i.out"; then ok "gateGW$i: granted shell over the fleet-secret dial"
-  else bad "gateGW$i: granted fleet-secret shell rc=$(fs_rc): $(tail -4 "$WORK/GW$i.out" | tr '\n' ' ')"; fi
+  if [ "$(fs_rc)" = 0 ] && grep -q SHELL-MARK-GW "$WORK/GW$i.out" && on_daemon_link "$mark"; then ok "gateGW$i: granted shell over bravo's daemon link"
+  else bad "gateGW$i: granted shell rc=$(fs_rc) on the daemon link: $(tail -4 "$WORK/GW$i.out" | tr '\n' ' ')"; fi
 done
-show_sock
 
 declare_known_red_summary
 echo
