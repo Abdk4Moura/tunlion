@@ -125,6 +125,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           TUNLION_TEST_VENV: python3
+          KD_DEBUG: "1"
         run: bash cli/tests/known-device-gates.sh
 
       - name: Temporary access E1 evidence
