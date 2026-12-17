@@ -98,6 +98,13 @@ def separated(s: State, a, b) -> bool:
     return (a in s.partition) != (b in s.partition)
 
 
+def told_of_removal(s: State, remover, d) -> bool:
+    """Whether `d` hears of its removal by `remover` as it happens (over
+    their live link), before s applies it. Otherwise it is told when it
+    returns. Pure."""
+    return s.d(d).online and not separated(s, remover, d)
+
+
 # --------------------------------------------------------------------- rules
 # Each rule: name -> (who-args generator, precondition, effect, invariants it can break)
 
