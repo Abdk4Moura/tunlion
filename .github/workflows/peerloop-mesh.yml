@@ -46,14 +46,17 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop_mesh != 'false') }}
     name: peerloop (${{ matrix.profile }})
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    # Hosted, not HEAVY_LINUX_RUNS_ON: measured on the CI-speed runs (d367c3f
+    # and its after-run), the eight heavy runners are shared with every other
+    # branch and this job queued 9 to 22 minutes for one, while hosted Linux
+    # jobs started in about a minute. It needs no sudo and no warm cache.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         profile: [minimal, default, dispatch, mesh-nofleet]
     env:
-      CARGO_BUILD_JOBS: "2"
       # Separate jobs and target directories prevent workspace/CLI feature
       # unification from hiding a broken mesh-disabled build.
       CARGO_TARGET_DIR: target/peerloop-${{ matrix.profile }}

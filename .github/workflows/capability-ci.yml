@@ -290,7 +290,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: macos-latest, shards: 2}
+          - {os: macos-latest, shards: 1}
     steps: *smoke_build_steps
 
   capability-smoke-build-windows:
@@ -943,8 +943,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: macos-latest, shard: 1, shards: 2}
-          - {os: macos-latest, shard: 2, shards: 2}
+          - {os: macos-latest, shard: 1, shards: 1}
     steps: *smoke_shard_steps
 
   capability-smoke-windows:
