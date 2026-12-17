@@ -478,7 +478,7 @@ impl EnrollmentService {
                 self.log.say(&format!(
                     "  {} {kind} {stored_name} joined (caps: {}{until})",
                     self.log.paint(Tone::Ok, self.log.glyph_ok()),
-                    capability_summary(&ak.caps)
+                    crate::owner_words::capability_summary(&ak.caps)
                 ));
                 // The owner's own device: the join made it a fleet device, not
                 // a member of the mesh. That takes owner proof, which only a
@@ -769,16 +769,6 @@ pub fn enrollment_refusal(prior: &Value) -> Option<String> {
          ('tunlion devices forget <name>') and enrol it again ('tunlion add --for <name>')"
             .to_string()
     })
-}
-
-fn capability_summary(caps: &[String]) -> String {
-    caps.iter()
-        .map(|cap| match cap.as_str() {
-            "shell" => "OWNER-EQUIVALENT shell (can act as you)".to_string(),
-            other => other.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 #[cfg(test)]

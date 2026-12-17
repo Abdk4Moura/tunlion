@@ -96,7 +96,7 @@ pub fn render_inter_user_form(peer_name: &str) -> String {
         send = "   [ ] send me files",
         port = "[ ] reach my port [ 8080 ]",
         read = "   [ ] read-only ~/share",
-         shell = format!("[ ] OWNER-EQUIVALENT shell (can act as you) {}", ui::paint(Tone::Warn, ui::glyph_warn())),
+         shell = format!("[ ] {} {}", filament_peerloop::owner_words::capability_name("shell"), ui::paint(Tone::Warn, ui::glyph_warn())),
         dir_out = ui::paint(Tone::Dim, "(o)"),
         dir_both = format!("{} both ways", ui::paint(Tone::Dim, "( )")),
         rule = super::rule(),

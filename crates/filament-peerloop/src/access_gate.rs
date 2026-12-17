@@ -723,7 +723,9 @@ pub fn with_decider<R>(
             .flatten()
             .filter(|t| *t != tunlion_access::FOREVER)
             .map(|t| t.max(0) as u64);
-        let ended = (!allowed && reason == Reason::NoGrant)
+        // An owner device with no shell grant is refused as `OwnerShell`: a
+        // grant it held that ended is an end for it too.
+        let ended = (!allowed && matches!(reason, Reason::NoGrant | Reason::OwnerShell))
             .then(|| engine.ended_at(&me, &them, ask))
             .flatten()
             .map(|t| t.max(0) as u64);

@@ -703,7 +703,7 @@ pub async fn serve_exec(
                     let reason = end.reason.clone();
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired) {
                         log.critical("exec: peer access expired, closing live session");
-                    } else if reason.starts_with("access ended at") {
+                    } else if end.ended_at.is_some() {
                         log.critical("exec: the owner's grant for this peer ended, closing live session");
                         if let Some(line) = authz.dev_name.as_deref().and_then(|n| {
                             crate::refusal::ended_log_for(n, &reason, host.now_secs())
@@ -729,9 +729,7 @@ pub async fn serve_exec(
                     // the link BEFORE the cut message, the order a racing close
                     // produces, so the initiator's handling of that order is gated
                     // deterministically (cli/tests/expiry-race-gates.sh).
-                    if process.test_expiry_close_first()
-                        && matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired)
-                    {
+                    if process.test_expiry_close_first() && end.is_expiry() {
                         log.critical("test hook: expiry closes the link before the cut message");
                         t.force_close();
                         mux.drop_stream(sid).await;

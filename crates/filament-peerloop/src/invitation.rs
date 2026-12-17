@@ -221,14 +221,7 @@ pub fn preview_request(request: &InvitationRequest, now: u64) -> Result<Invitati
     }
 
     let wants_route = caps.iter().any(|c| c == CAP_ROUTE);
-    if wants_route && request.routes.is_empty() {
-        bail!(
-            "a 'route' invitation must name the prefixes it allows, e.g. --allow route:10.0.0.0/24"
-        );
-    }
-    if !request.routes.is_empty() && !wants_route {
-        bail!("route prefixes were given without the 'route' capability");
-    }
+    filament_cap::capability::check_route_scope(wants_route, !request.routes.is_empty())?;
     let mut routes = Vec::with_capacity(request.routes.len());
     for route in &request.routes {
         let normalized = normalize_cidr(route)?;

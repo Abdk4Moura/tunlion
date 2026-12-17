@@ -51,7 +51,7 @@ impl RecvLoop<'_> {
                     StoreDone::LanLearned { pid, name, paired, learned }
                 });
             }
-            _ => log.debug(&format!("lan: hello from {pid} ignored (identity not proven)")),
+            _ => log.debug(&crate::liveness::lan_hello_ignored_line(&pid)),
         }
     }
 

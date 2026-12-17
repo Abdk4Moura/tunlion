@@ -490,7 +490,8 @@ async fn exec_once(
         },
     };
     // The acceptor names an end within its warning window (#881).
-    if let Some(end) = ack["ends"].as_u64() {
+    let ends_at = ack["ends"].as_u64();
+    if let Some(end) = ends_at {
         crate::render::exec_ends_soon(peer, end, crate::capability::now_secs());
     }
     // Heartbeats, on their own task so a pump blocked on a slow local
@@ -566,7 +567,7 @@ async fn exec_once(
                         // a peer that can never send again means waiting is pointless, even though the
                         // connection is otherwise usable.
                         if mux.transport().is_dead() {
-                            return Err(crate::identity_flow::link_died_error(peer, "during exec (the output stream ended and the connection is closed)"));
+                            return Err(crate::identity_flow::link_died_error(peer, "during exec (the output stream ended and the connection is closed)", ends_at));
                         }
                         // TERMINAL AND NAMED, with no timeout involved: the session's stream ended
                         // and no `exec-close` carrying a status will follow, so waiting longer can
@@ -610,7 +611,7 @@ async fn exec_once(
                             }
                         }
                         if failed {
-                            return Err(crate::identity_flow::link_died_error(peer, "mid-send"));
+                            return Err(crate::identity_flow::link_died_error(peer, "mid-send", ends_at));
                         }
                     }
                     None => { stdin_done = true; }
@@ -674,7 +675,7 @@ async fn exec_once(
                     // anything else is ignored, with the 2s ticker as backstop.
                     Some(_) => {}
                     None => {
-                        return Err(crate::identity_flow::link_died_error(peer, "during exec (the link's event channel closed)"));
+                        return Err(crate::identity_flow::link_died_error(peer, "during exec (the link's event channel closed)", ends_at));
                     }
                 },
                 _ = ticker.tick() => {
@@ -682,7 +683,7 @@ async fn exec_once(
                     // a peer that can never send again means waiting is pointless, even though the
                     // connection is otherwise usable.
                     if mux.transport().is_dead() {
-                        return Err(crate::identity_flow::link_died_error(peer, "during exec (the connection is closed)"));
+                        return Err(crate::identity_flow::link_died_error(peer, "during exec (the connection is closed)", ends_at));
                     }
                 }
             }

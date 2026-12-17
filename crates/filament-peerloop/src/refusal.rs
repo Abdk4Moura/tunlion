@@ -340,6 +340,9 @@ pub struct Refusal {
     /// capability, when it asked (`ask` on the open) or is waiting on one.
     /// Never filed without an ask: a refusal alone queues nothing.
     pub request: Option<crate::consent::AskState>,
+    /// When a grant the device held ended (UTC seconds), for a refusal that is
+    /// the end of one: the fact the words say, as a value.
+    pub ended_at: Option<u64>,
 }
 
 /// Refusal codes an owner's approval can lift, so an ask is worth offering:
@@ -434,6 +437,7 @@ impl Refusal {
             as_name,
             reinvite: None,
             request: None,
+            ended_at: None,
         }
     }
 
@@ -454,6 +458,7 @@ impl Refusal {
             as_name,
             reinvite,
             request: None,
+            ended_at: Some(at),
         }
     }
 
@@ -482,9 +487,10 @@ impl Refusal {
         // A refusal for want of a grant whose grant reached its own end says
         // so, with when: it is not a revoke, and the remedy is asking again
         // (#881). The engine names the end (`Engine::ended_at`).
-        if let (false, tunlion_access::Reason::NoGrant, Some(at)) = (v.allowed, v.reason, v.ended) {
+        if let (false, tunlion_access::Reason::NoGrant | tunlion_access::Reason::OwnerShell, Some(at)) = (v.allowed, v.reason, v.ended) {
             let mut r = Refusal::new(Code::NotGranted, as_name);
             r.reason = owner_grant_ended_reason(what, at);
+            r.ended_at = Some(at);
             return r;
         }
         let code = code_for_engine_reason(v.reason);
@@ -860,6 +866,14 @@ mod ended_verdict_tests {
             let r = Refusal::from_verdict(crate::access_gate::Verdict::refused(why), "shell", None);
             assert_eq!(grant_ended_from_reason(&r.reason), None, "{}", r.reason);
         }
+        // An owner device with no shell grant is refused as `OwnerShell`; when
+        // the grant it held ended, that is an end too, with its time, and not
+        // "a primary device opens a shell only by grant" (which says it never
+        // had one). The shell refusal of a time-limited grant read that way.
+        let v = crate::access_gate::Verdict { ended: Some(at), ..crate::access_gate::Verdict::refused(Reason::OwnerShell) };
+        let r = Refusal::from_verdict(v, "shell", Some("bravo".into()));
+        assert_eq!(grant_ended_from_reason(&r.reason), Some(("shell".to_string(), at)), "{}", r.reason);
+        assert_eq!(r.code, Code::NotGranted);
         // A non-NoGrant refusal ignores a stray end.
         let v = crate::access_gate::Verdict { ended: Some(at), ..crate::access_gate::Verdict::refused(Reason::Freeze) };
         assert_eq!(grant_ended_from_reason(&Refusal::from_verdict(v, "shell", None).reason), None);

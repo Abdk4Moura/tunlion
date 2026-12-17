@@ -1277,12 +1277,7 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
                     None => None,
                 };
                 if let Some(end) = crate::liveness::session_end(mux.host.as_ref(), idev.as_ref(), withdrawn) {
-                    match end.cut.as_ref().map(|c| c.cause) {
-                        Some(LiveCutCause::Revoked) => hooks::critical("l2: peer revoked, closing the live stream"),
-                        Some(LiveCutCause::Expired) => hooks::critical("l2: peer access expired, closing the live stream"),
-                        Some(LiveCutCause::Forgotten) => hooks::critical("l2: peer forgotten, closing the live stream"),
-                        None => hooks::critical("l2: the peer's access for this stream ended, closing it"),
-                    }
+                    hooks::critical(&crate::liveness::stream_cut_line(end.cut.as_ref().map(|c| c.cause), &end.reason));
                     revoked_reason = Some(end);
                     if let Some(r) = reader.take() { r.abort(); }
                     writer.abort();

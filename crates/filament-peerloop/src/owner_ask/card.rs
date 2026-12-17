@@ -377,11 +377,7 @@ impl Words<'_, '_> {
     /// of requests-ux-spec 2.3.
     fn let_line(&self, who: &DeviceKey, verb: Verb, on: &DeviceKey, until: Time) -> Result<Shown, NotShown> {
         let (g, t) = (self.name(who), self.name(on));
-        let words = match verb {
-            Verb::Shell => "open a shell",
-            Verb::Folders => "open folders",
-            Verb::Files => "send files",
-        };
+        let words = crate::owner_words::verb_action(&verb);
         let line = format!("Until {}", self.end(until)?);
         Ok(Shown {
             title: format!("Let {g} {words} on {t}"),
