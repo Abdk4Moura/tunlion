@@ -945,7 +945,7 @@ mod tests {
         socket.write_all(payload).await.unwrap();
     }
 
-    async fn local_client(
+    pub(crate) async fn local_client(
         server_action: impl FnOnce(
                 tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
             ) -> tokio::task::JoinHandle<()>
@@ -1177,5 +1177,54 @@ mod write_stall_tests {
             "five emits on a stalled socket took {:?}",
             started.elapsed()
         );
+    }
+
+    /// The server closes the connection on us, and clones of the client live
+    /// on (every link of the daemon holds one). Our end of the socket must
+    /// close anyway, with or without a `disconnect()`: a half that stayed
+    /// open sat in CLOSE-WAIT for the life of the daemon (eleven of them on
+    /// dovm after 27 hours of signaling reconnects). The server half-closes
+    /// and reads; end of file is our close arriving.
+    #[tokio::test]
+    async fn a_connection_the_server_closed_releases_its_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for disconnect in [false, true] {
+            let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+            let (client, mut rx, server) = crate::tests::local_client(move |ws| {
+                tokio::spawn(async move {
+                    let mut socket = ws.into_inner();
+                    socket.shutdown().await.unwrap();
+                    let mut buf = [0u8; 256];
+                    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        loop {
+                            match socket.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => continue,
+                            }
+                        }
+                    })
+                    .await
+                    .is_ok();
+                    let _ = seen_tx.send(closed);
+                })
+            })
+            .await;
+            let held = client.clone();
+            let down = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await;
+            assert!(
+                matches!(down, Ok(Some(Incoming::Down { .. }))),
+                "the closed connection was not reported down"
+            );
+            if disconnect {
+                client.disconnect().await.unwrap();
+            }
+            drop(client);
+            assert!(
+                seen_rx.await.unwrap(),
+                "our end stayed open after the server closed (disconnect called: {disconnect})"
+            );
+            server.await.unwrap();
+            drop(held);
+        }
     }
 }
