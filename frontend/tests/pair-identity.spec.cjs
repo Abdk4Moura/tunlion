@@ -137,6 +137,27 @@ async function device(browser, ctxOpts, name, route, seedRecords) {
   }, [name, KEY, seedRecords || null]);
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log(`[${name} page-error]`, String(e).slice(0, 300)));
+  // What this page's signalling connection carried, for the phase timeline: the
+  // socket.io event names and the peer-less shape of each frame, never a payload.
+  const who = name === "Alice's iPad" ? 'A' : 'B';
+  const frameEvent = (payload) => {
+    const text = typeof payload === 'string' ? payload : String(payload);
+    const m = /^(\d+)(?:\/[^,]*,)?(\[.*)$/s.exec(text);
+    if (!m) return text.slice(0, 8);
+    try {
+      const arr = JSON.parse(m[2]);
+      const inner = arr[1] && typeof arr[1] === 'object' && arr[1].data && arr[1].data.type;
+      return `${arr[0]}${inner ? ':' + inner : ''}`;
+    } catch { return text.slice(0, 24); }
+  };
+  page.on('websocket', (ws) => {
+    mark(who, 'ws open', new URL(ws.url()).pathname);
+    ws.on('framesent', (f) => mark(who, 'ws sent', frameEvent(f.payload)));
+    ws.on('framereceived', (f) => mark(who, 'ws recv', frameEvent(f.payload)));
+    ws.on('close', () => mark(who, 'ws closed'));
+  });
+  page.on('requestfailed', (r) => { if (!r.url().includes('/api/telemetry')) mark(who, 'request failed', `${r.url().replace(/^https?:\/\/[^/]+/, '').slice(0, 60)} ${r.failure() && r.failure().errorText}`); });
+  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') mark(who, `console ${m.type()}`, m.text().slice(0, 140)); });
   await page.goto(`${BASE}${route}`, { waitUntil: 'domcontentloaded' });
   return { ctx, page };
 }
