@@ -318,9 +318,19 @@ jobs:
       # the new one is stored as "<name> 2" (the old one was deleted), a
       # one-sided Remember reads online with "not remembered on their side"
       # (it read offline), and renames are by record. Chromium + WebKit iPad.
+      # A TURN relay on loopback, as the relay upgrade gate runs one: two pages
+      # on one runner have only host candidates, and WebKit hides those behind
+      # mDNS names, so without a relay whether they connect is the runner's
+      # multicast, not the product. The browser's link escalates to the relay
+      # when direct does not come up; chromium still pairs direct first.
+      - name: Install coturn for pair identity
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" coturn
+          sudo systemctl stop coturn >/dev/null 2>&1 || true
       - name: pair identity
         env:
           TUNLION_TEST_VENV: python3
+          PID_TURN: "1"
         run: node frontend/tests/pair-identity.spec.cjs
 
       # Pairing two browsers already in one room (same network), by a typed
