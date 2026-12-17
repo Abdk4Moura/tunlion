@@ -71,7 +71,7 @@ curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat
 
 # $1 config dir, $2 name, $3 drop dir, $4 log.
 start_daemon() {
-  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$1" TUNLION_NAME="$2" TUNLION_TRANSPORTS=direct,relay \
+  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$1" TUNLION_NAME="$2" TUNLION_TRANSPORTS="${GATE_TRANSPORTS:-direct,relay}" \
     "$BIN" up --dir "$3" --server "$SERVER" >"$4" 2>&1 &
   case "$2" in boxa) a_pid=$! ;; boxb) b_pid=$! ;; esac
 }
