@@ -986,9 +986,13 @@ impl RecvLoop<'_> {
                 // Also try to re-arm direct proactively: if we still
                 // know this peer's (name,secret), create the pending
                 // now so the buffered offer is replayed immediately.
-                let known = host.known_by_secret().into_iter().find(|(n, _)| {
-                    conn.links.get(&from).map(|l| l.name == *n).unwrap_or(false)
-                });
+                // The link's own key finds the pairing, not the name it shows.
+                let known = conn
+                    .links
+                    .get(&from)
+                    .and_then(|l| l.identity_device_pub.or(l.announced_device_pub))
+                    .and_then(|k| host.pairing_for_key(&k))
+                    .map(|p| (p.label, p.secret));
                 // The re-arm below can take this peer's arm slot and
                 // still start nothing: `start_direct` declines a peer it
                 // already holds a live transport to. A one-shot fleet
