@@ -180,6 +180,43 @@ mod tests {
         assert_eq!(parse(&json!({"ok": false})), None, "no grants command: not available");
     }
 
+    /// The grant buttons read `grants --json` fields and never the sentence:
+    /// no desktop source matches words of a grant's summary. The scan cuts
+    /// this test module out of this file, so its own needles do not count.
+    #[test]
+    fn no_desktop_source_parses_a_grant_sentence() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let needles = [".summary.contains(", ".summary.starts_with(", ".summary.find(", ".summary.split", " may {", "\" may \"", "from {device} may"];
+        let mut hits = Vec::new();
+        let mut stack = vec![root.clone()];
+        let mut seen = 0;
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = e.path();
+                let skip = p.file_name().is_some_and(|n| n == "target" || n == "node_modules" || n.to_string_lossy().starts_with('.'));
+                if skip {
+                    continue;
+                }
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let mut src = std::fs::read_to_string(&p).unwrap();
+                    if p.ends_with("common/src/grants.rs") {
+                        src.truncate(src.find("#[cfg(test)]").expect("this file has its test module"));
+                    }
+                    seen += 1;
+                    for n in needles {
+                        if src.contains(n) {
+                            hits.push(format!("{}: {n}", p.display()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen > 10, "the scan read {seen} files under {}", root.display());
+        assert!(hits.is_empty(), "grant sentences parsed: {hits:#?}");
+    }
+
     /// A grant's own end, for Undo: a time, no end (null), or not said
     /// (absent), which is never read as no end.
     #[test]
