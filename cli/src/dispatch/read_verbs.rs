@@ -246,8 +246,9 @@ mod tests {
     /// devices" where `devices` lists three and `status` says three.
     #[test]
     fn the_first_screen_counts_the_rows_devices_lists() {
-        let src = include_str!("../dispatch.rs");
-        let production = src;
+        let src = tunlion_source_scan::source!("../dispatch.rs");
+        let production = tunlion_source_scan::production(&src);
+        let production = production.as_str();
         assert!(!production.contains("devices_load().len()"), "the first screen counts the pairing list itself");
         assert!(production.contains("read_verbs::device_count()"));
     }
@@ -259,8 +260,8 @@ mod tests {
     #[test]
     fn the_first_screen_and_tour_ask_the_one_daemon_state() {
         for (what, src, start) in [
-            ("first screen", include_str!("../dispatch.rs"), "let header = "),
-            ("tour", include_str!("../status_cmd.rs"), "async fn tour_cmd"),
+            ("first screen", tunlion_source_scan::source!("../dispatch.rs"), "let header = "),
+            ("tour", tunlion_source_scan::source!("../status_cmd.rs"), "async fn tour_cmd"),
         ] {
             let body = src.split(start).nth(1).unwrap_or_else(|| panic!("{what}: {start} not found"));
             let body: String = body.lines().take(40).collect::<Vec<_>>().join("\n");

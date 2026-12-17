@@ -28,17 +28,23 @@ pub(crate) struct AgentToken(());
 
 impl AgentToken {
     pub(crate) fn new() -> Self {
+        crate::hooks::debug("tunlion: peer connection built");
         #[cfg(any(test, feature = "test-hooks"))]
         AGENTS.fetch_add(1, Ordering::SeqCst);
         AgentToken(())
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for AgentToken {
     fn drop(&mut self) {
-        AGENTS.fetch_sub(1, Ordering::SeqCst);
-        agents_changed().notify_waiters();
+        // The line a gate waits on: the peer connection, with its ICE agent
+        // and sockets, is freed (the token drops with the connection's internals).
+        crate::hooks::debug("tunlion: peer connection freed");
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            AGENTS.fetch_sub(1, Ordering::SeqCst);
+            agents_changed().notify_waiters();
+        }
     }
 }
 

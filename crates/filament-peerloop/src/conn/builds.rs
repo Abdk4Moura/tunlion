@@ -2046,7 +2046,7 @@ impl Conn {
                  it left signaling, not rebuilding",
                 l.attempts + 1
             ));
-            self.end_stuck_ladder(pid, false);
+            self.end_stuck_ladder(pid, false, "left");
             return Ok(was_active);
         }
         // An answering (polite) link makes no offer of its own: it can only
@@ -2111,7 +2111,7 @@ impl Conn {
                     "tunlion: STALL-NO-OFFER peer={pid} attempts={rung} reason={why}: \
                      no offer to answer and no direct attempt for its dial, not rebuilding"
                 ));
-                self.end_stuck_ladder(pid, false);
+                self.end_stuck_ladder(pid, false, "no-offer");
                 return Ok(was_active);
             }
             if !self.builds.no_offer_once.insert(pid.to_string()) {
@@ -2119,7 +2119,7 @@ impl Conn {
                     "tunlion: STALL-NO-OFFER peer={pid} attempts={rung} reason={why}: \
                      the answering end heard no offer from it in two verdicts, not rebuilding"
                 ));
-                self.end_stuck_ladder(pid, false);
+                self.end_stuck_ladder(pid, false, "no-offer");
                 return Ok(was_active);
             }
         }
@@ -2133,7 +2133,7 @@ impl Conn {
                 Tone::Dim,
                 &format!("dropping peer (connection {why} after {attempts} attempts)"),
             ));
-            self.end_stuck_ladder(pid, true);
+            self.end_stuck_ladder(pid, true, "gave-up");
             return Ok(was_active);
         }
         // DEBUG, resilience internal (link retry).
@@ -2150,6 +2150,9 @@ impl Conn {
         let backoff = stuck_backoff(attempts);
         // The next rung has to earn its rebuild with fresh SDP from the peer.
         self.builds.sdp_heard.remove(pid);
+        if attempts == 1 {
+            self.log.debug(&format!("tunlion: ladder started sid={pid}"));
+        }
         self.builds.stuck_retry.insert(
             pid.to_string(),
             StuckRetry {
@@ -2166,7 +2169,8 @@ impl Conn {
     /// `escalate` doubles the retirement window as #892 does for a ladder
     /// that ran out; a stop for a departure or a missing offer says nothing
     /// about the path, so it keeps the sid's current level.
-    fn end_stuck_ladder(&mut self, pid: &str, escalate: bool) {
+    fn end_stuck_ladder(&mut self, pid: &str, escalate: bool, reason: &str) {
+        self.log.debug(&format!("tunlion: ladder ended sid={pid} reason={reason}"));
         // A link the manager holds Up is not stuck, whatever an attempt
         // around it did: never retire or drop it for a ladder's sake.
         if matches!(
@@ -2225,12 +2229,15 @@ impl Conn {
         let attempts = pending.attempts;
         self.builds.stuck_retry.remove(pid);
         let Some(l) = self.links.get(pid) else {
+            self.log.debug(&format!("tunlion: ladder ended sid={pid} reason=dropped"));
             return Ok(false); // dropped meanwhile (peer-left, reap): nothing to retry
         };
         if l.generation != generation {
+            self.log.debug(&format!("tunlion: ladder ended sid={pid} reason=replaced"));
             return Ok(false); // replaced meanwhile (direct adopt, supersede)
         }
         if l.peer.as_ref().map(|p| p.is_connected()).unwrap_or(true) {
+            self.log.debug(&format!("tunlion: ladder ended sid={pid} reason=recovered"));
             return Ok(false); // recovered on its own during the backoff
         }
         // It left signaling during the backoff: nothing to rebuild toward.
@@ -2240,7 +2247,7 @@ impl Conn {
                 "tunlion: STALL-LADDER-DEPARTED peer={pid} attempts={attempts}: \
                  it left signaling during the backoff, not rebuilding"
             ));
-            self.end_stuck_ladder(pid, false);
+            self.end_stuck_ladder(pid, false, "left");
             return Ok(was_active);
         }
         // The device restarted: a newer sid of it is up, so this sid's process
@@ -2253,7 +2260,7 @@ impl Conn {
                 "tunlion: STALL-LADDER-SUPERSEDED peer={pid} attempts={attempts}: \
                  a newer sid of the same device is up, not rebuilding"
             ));
-            self.end_stuck_ladder(pid, false);
+            self.end_stuck_ladder(pid, false, "superseded");
             return Ok(was_active);
         }
         let info = l.info.clone();

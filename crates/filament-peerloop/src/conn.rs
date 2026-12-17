@@ -2664,7 +2664,9 @@ impl Conn {
         self.digest.clear_peer(pid);
         self.direct.buffered_offers.remove(pid);
         self.direct.held_signals.remove(pid);
-        self.builds.stuck_retry.remove(pid);
+        if self.builds.stuck_retry.remove(pid).is_some() {
+            self.log.debug(&format!("tunlion: ladder ended sid={pid} reason=link-dropped"));
+        }
         // A promotion dies with its link: nothing will adopt the standby, and a
         // barrier still waiting on the peer must release onto the old path. One
         // already handed over is the exception: its adoption is queued and needs

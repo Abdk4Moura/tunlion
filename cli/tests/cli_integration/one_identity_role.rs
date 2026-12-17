@@ -16,8 +16,8 @@ fn only_identity_role_decides_and_spells_the_role() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut hits = Vec::new();
     for rel in ["dispatch.rs", "status_cmd.rs", "doctor.rs", "identity_flow.rs", "first_screen.rs"] {
-        let text = std::fs::read_to_string(root.join(rel)).unwrap();
-        let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let text = tunlion_source_scan::read_to_string(root.join(rel)).unwrap();
+        let code = tunlion_source_scan::production(&text);
         for (n, line) in code.lines().enumerate() {
             let l = line.trim_start();
             if l.starts_with("//") {

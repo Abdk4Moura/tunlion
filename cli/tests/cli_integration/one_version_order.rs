@@ -36,10 +36,10 @@ fn only_version_order_parses_and_orders_versions() {
         if f.ends_with("version_order.rs") {
             continue;
         }
-        let text = std::fs::read_to_string(&f).unwrap();
+        let text = tunlion_source_scan::read_to_string(&f).unwrap();
         // The test modules of a file may build version strings; only code that
         // parses is the subject.
-        let code = text.split("#[cfg(test)]").next().unwrap();
+        let code = tunlion_source_scan::production(&text);
         for (n, line) in code.lines().enumerate() {
             let l = line.trim_start();
             if l.starts_with("//") {

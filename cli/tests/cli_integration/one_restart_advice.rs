@@ -31,8 +31,8 @@ fn only_update_cmd_spells_a_restart_as_down_then_up() {
         if rel == "update_cmd.rs" || rel.ends_with("tests.rs") {
             continue;
         }
-        let text = std::fs::read_to_string(&f).unwrap();
-        let code = text.split("#[cfg(test)]").next().unwrap();
+        let text = tunlion_source_scan::read_to_string(&f).unwrap();
+        let code = tunlion_source_scan::production(&text);
         for (n, line) in code.lines().enumerate() {
             let l = line.trim_start();
             if l.starts_with("//") {
