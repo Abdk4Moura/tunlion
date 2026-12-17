@@ -269,6 +269,26 @@ pub fn set_mesh_dns(domains: &[&str]) -> Result<()> {
     utun_helper::apply_dns(d)
 }
 
+/// [`set_mesh_dns`] for a caller on the runtime (the names rebuild): the
+/// helper request is awaited; as root the dynamic-store write runs on the
+/// blocking pool.
+pub async fn set_mesh_dns_async(domains: &[&str]) -> Result<()> {
+    let d = (!domains.is_empty())
+        .then(|| utun_helper::DnsDomains::new(domains))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    if !is_root() {
+        return utun_helper::client_request_async(&match d {
+            Some(_) => format!("dns set {}", domains.join(" ")),
+            None => "dns clear".to_string(),
+        })
+        .await;
+    }
+    tokio::task::spawn_blocking(move || utun_helper::apply_dns(d))
+        .await
+        .map_err(|e| anyhow::anyhow!("dns task failed: {e}"))?
+}
+
 /// Withdraw a route previously installed by `add_route`.
 pub fn del_route(cidr: &str, dev: &str) -> Result<()> {
     if !is_root() {

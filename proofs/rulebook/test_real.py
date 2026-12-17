@@ -39,5 +39,15 @@ class TerminalCommandEnds(unittest.TestCase):
             os.close(fd)
 
 
+
+class Classify(unittest.TestCase):
+    def test_a_primary_refusing_a_shell_it_did_not_grant_is_not_granted(self):
+        # mesh-matrix fleet_mixed step 6, exec b>a: the model says not-granted
+        # and the product refused with its owner-shell refusal (no shell
+        # grant on the primary a), which the driver left unnamed.
+        out = ("Error: 'dev-a' is a primary device: it opens a shell only to a device granted one on "
+               "'dev-a' itself. Its owner can grant 'dev-b' a shell there; nothing on this device needs to change.")
+        self.assertEqual(LocalMesh._classify(None, 3, out), "not-granted")
+
 if __name__ == "__main__":
     unittest.main()

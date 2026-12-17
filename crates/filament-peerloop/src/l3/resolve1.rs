@@ -36,23 +36,16 @@ pub fn plan(server: Ipv6Addr, domains: &[String]) -> Option<LinkPlan> {
 #[cfg(all(target_os = "linux", feature = "l3"))]
 mod bus {
     use super::*;
-    use zbus::blocking::{Connection, Proxy};
+    use zbus::{Connection, Proxy};
 
-    /// The one door to the bus. zbus's blocking API (on tokio) runs its own
-    /// runtime, which panics when entered from a thread already inside one
-    /// (`tunlion status` asks from code under the CLI's runtime; the daemon from
-    /// its blocking pool). Every call runs on a short-lived thread of its own,
-    /// outside any runtime, and the caller waits for its answer.
-    fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-        std::thread::scope(|scope| match scope.spawn(f).join() {
-            Ok(v) => v,
-            Err(panic) => std::panic::resume_unwind(panic),
-        })
-    }
+    // The bus calls are async (zbus on tokio) and run on the caller's
+    // runtime: no runtime of their own, no thread per call. A sync caller
+    // awaits them from its own async code.
 
-    fn manager() -> Result<Proxy<'static>, String> {
-        let c = Connection::system().map_err(|e| format!("the system bus: {e}"))?;
+    async fn manager() -> Result<Proxy<'static>, String> {
+        let c = Connection::system().await.map_err(|e| format!("the system bus: {e}"))?;
         Proxy::new(&c, "org.freedesktop.resolve1", "/org/freedesktop/resolve1", "org.freedesktop.resolve1.Manager")
+            .await
             .map_err(|e| format!("systemd-resolved: {e}"))
     }
 
@@ -64,44 +57,39 @@ mod bus {
         }
     }
 
-    fn call<B: serde::Serialize + zbus::zvariant::DynamicType>(m: &Proxy<'_>, name: &str, what: &str, body: &B) -> Result<(), String> {
-        m.call_method(name, body).map(|_| ()).map_err(|e| format!("systemd-resolved {what}: {e}"))
+    async fn call<B: serde::Serialize + zbus::zvariant::DynamicType>(m: &Proxy<'_>, name: &str, body: &B) -> Result<(), String> {
+        m.call_method(name, body).await.map(|_| ()).map_err(|e| format!("systemd-resolved {name}: {e}"))
     }
 
     /// Apply (`Some`) or revert (`None`) one link.
-    pub fn apply(dev: &str, plan: Option<&LinkPlan>) -> Result<(), String> {
-        off_runtime(|| apply_here(dev, plan))
-    }
-
-    fn apply_here(dev: &str, plan: Option<&LinkPlan>) -> Result<(), String> {
-        let m = manager()?;
+    pub async fn apply(dev: &str, plan: Option<&LinkPlan>) -> Result<(), String> {
+        let m = manager().await?;
         let i = ifindex(dev)?;
-        let Some(p) = plan else { return call(&m, "RevertLink", "RevertLink", &(i,)) };
-        let r = (|| {
+        let Some(p) = plan else { return call(&m, "RevertLink", &(i,)).await };
+        let r = async {
             // Default route false FIRST, so the link is never a default DNS
             // route in between.
-            call(&m, "SetLinkDefaultRoute", "SetLinkDefaultRoute", &(i, p.default_route))?;
-            call(&m, "SetLinkDNS", "SetLinkDNS", &(i, p.dns.clone()))?;
-            call(&m, "SetLinkDomains", "SetLinkDomains", &(i, p.domains.clone()))
-        })();
+            call(&m, "SetLinkDefaultRoute", &(i, p.default_route)).await?;
+            call(&m, "SetLinkDNS", &(i, p.dns.clone())).await?;
+            call(&m, "SetLinkDomains", &(i, p.domains.clone())).await
+        }
+        .await;
         if r.is_err() {
-            let _ = call(&m, "RevertLink", "RevertLink", &(i,));
+            let _ = call(&m, "RevertLink", &(i,)).await;
         }
         r
     }
 
     /// Every domain resolved holds, as `(ifindex, domain, routing_only)`.
-    pub fn domains() -> Result<Vec<(i32, String, bool)>, String> {
-        off_runtime(|| manager()?.get_property("Domains").map_err(|e| format!("systemd-resolved Domains: {e}")))
+    pub async fn domains() -> Result<Vec<(i32, String, bool)>, String> {
+        manager().await?.get_property("Domains").await.map_err(|e| format!("systemd-resolved Domains: {e}"))
     }
 
     /// Does `dev` have `server` as a DNS server?
-    pub fn has_dns(dev: &str, server: Ipv6Addr) -> bool {
-        off_runtime(|| {
-            let (Ok(m), Ok(i)) = (manager(), ifindex(dev)) else { return false };
-            let rows: Vec<(i32, i32, Vec<u8>)> = m.get_property("DNS").unwrap_or_default();
-            rows.iter().any(|(l, f, a)| *l == i && *f == AF_INET6 && a[..] == server.octets()[..])
-        })
+    pub async fn has_dns(dev: &str, server: Ipv6Addr) -> bool {
+        let (Ok(m), Ok(i)) = (manager().await, ifindex(dev)) else { return false };
+        let rows: Vec<(i32, i32, Vec<u8>)> = m.get_property("DNS").await.unwrap_or_default();
+        rows.iter().any(|(l, f, a)| *l == i && *f == AF_INET6 && a[..] == server.octets()[..])
     }
 }
 
@@ -121,33 +109,32 @@ mod tests {
         assert_eq!(plan(crate::dns::RESPONDER_V6, &[]), None, "no domains is a revert");
     }
 
-    /// `tunlion status` asks has_dns from code that runs inside a tokio runtime
-    /// (names_doctor): the bus call must not start a runtime there. Both
-    /// runtime flavours; without a system bus it answers false, never panics.
+    /// `tunlion status` asks has_dns from its async code, and the daemon's
+    /// names rebuild from its runtime: the bus calls run on the caller's
+    /// runtime, either flavour. Without a system bus it answers false, never
+    /// panics.
     #[cfg(all(target_os = "linux", feature = "l3"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn has_dns_answers_inside_a_multi_thread_runtime() {
-        assert!(!has_dns("lo", crate::dns::RESPONDER_V6));
-        let _ = domains();
+        assert!(!has_dns("lo", crate::dns::RESPONDER_V6).await);
+        let _ = domains().await;
     }
 
     #[cfg(all(target_os = "linux", feature = "l3"))]
     #[tokio::test(flavor = "current_thread")]
     async fn has_dns_answers_inside_a_current_thread_runtime() {
-        assert!(!has_dns("lo", crate::dns::RESPONDER_V6));
-        let _ = domains();
+        assert!(!has_dns("lo", crate::dns::RESPONDER_V6).await);
+        let _ = domains().await;
     }
 
-    /// The blocking bus calls work where the daemon makes them: on a tokio
-    /// blocking-pool thread (zbus on tokio, no async-io). Needs a system bus
-    /// with systemd-resolved, so it runs only when asked (`--ignored`).
+    /// The bus calls reach systemd-resolved from the runtime. Needs a system
+    /// bus with systemd-resolved, so it runs only when asked (`--ignored`).
     #[cfg(all(target_os = "linux", feature = "l3"))]
-    #[test]
+    #[tokio::test]
     #[ignore]
-    fn resolved_answers_from_a_blocking_pool_thread() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let got = rt.block_on(async { tokio::task::spawn_blocking(domains).await.unwrap() });
+    async fn resolved_answers_on_the_runtime() {
+        let got = domains().await;
         assert!(got.is_ok(), "{got:?}");
-        assert!(!has_dns("lo", crate::dns::RESPONDER_V6));
+        assert!(!has_dns("lo", crate::dns::RESPONDER_V6).await);
     }
 }

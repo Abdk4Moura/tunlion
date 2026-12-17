@@ -618,11 +618,11 @@ impl HelperClient {
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
     }
 
+    /// Blocking: from a thread outside the runtime or a blocking-pool thread.
+    /// A runtime worker is refused (`refuse_on_runtime_worker`) before the
+    /// request is sent.
     pub fn request_blocking(&self, req: impl Into<String>) -> anyhow::Result<()> {
-        assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "HelperClient::request_blocking must not be called from a Tokio runtime; use request().await"
-        );
+        refuse_on_runtime_worker("HelperClient::request_blocking", "request().await");
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(HelperOp::Request {
@@ -634,11 +634,9 @@ impl HelperClient {
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
     }
 
+    /// Blocking, as [`Self::request_blocking`].
     pub fn open_blocking(&self, cidr: &str, mtu: u32) -> anyhow::Result<(std::os::fd::OwnedFd, String)> {
-        assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "HelperClient::open_blocking must not be called from a Tokio runtime; use open().await"
-        );
+        refuse_on_runtime_worker("HelperClient::open_blocking", "open().await");
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(HelperOp::Open {
@@ -649,6 +647,20 @@ impl HelperClient {
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker exited"))?;
         rx.blocking_recv()
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
+    }
+}
+
+/// Refuse a blocking helper call on a thread where blocking is not allowed (a
+/// runtime worker, or a `block_on` thread), and permit it everywhere else: a
+/// plain thread, or the blocking pool, which is where waiting belongs. A
+/// reachable handle (`Handle::try_current`) cannot tell those apart (the
+/// blocking pool has one too), so the question goes to tokio's own blocking
+/// check, on a receiver that is already answered, before anything is sent.
+fn refuse_on_runtime_worker(what: &str, instead: &str) {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let _ = tx.send(());
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || rx.blocking_recv())).is_err() {
+        panic!("{what} must not be called from a Tokio runtime; use {instead}");
     }
 }
 
@@ -1050,6 +1062,51 @@ mod shell {
 
 #[cfg(test)]
 mod tests {
+    /// A blocking request from a blocking-pool thread is legal and answered:
+    /// that thread has a runtime handle but is not one of its workers. (A
+    /// macOS names rebuild made this call there and the client asserted no
+    /// handle, panicking every kernel-mode daemon.)
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocking_request_is_answered_on_the_blocking_pool() {
+        let client = HelperClient::spawn_with(|op| {
+            if let HelperOp::Request { reply, .. } = op {
+                let _ = reply.send(Ok(()));
+            }
+        });
+        let got = tokio::task::spawn_blocking(move || client.request_blocking("dns clear")).await;
+        assert!(matches!(got, Ok(Ok(()))), "{:?}", got.map(|r| r.map_err(|e| e.to_string())));
+    }
+
+    /// `open_blocking` is permitted on the blocking pool (a handle is
+    /// reachable there, but it is not a runtime worker) and answered.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocking_open_is_answered_on_the_blocking_pool() {
+        let client = HelperClient::spawn_with(|op| {
+            if let HelperOp::Open { reply, .. } = op {
+                let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+                let _ = reply.send(Ok((sock.into(), "utun99".to_string())));
+            }
+        });
+        let got = tokio::task::spawn_blocking(move || client.open_blocking("fd00::1/128", 1280).map(|(_, n)| n)).await;
+        assert!(matches!(&got, Ok(Ok(n)) if n == "utun99"), "{:?}", got.map(|r| r.map_err(|e| e.to_string())));
+    }
+
+    /// On a runtime worker the blocking request is refused with its own
+    /// message, before it reaches the worker.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[should_panic(expected = "HelperClient::request_blocking must not be called from a Tokio runtime")]
+    async fn a_blocking_request_on_a_runtime_worker_is_refused() {
+        let client = HelperClient::spawn_with(|op| {
+            if let HelperOp::Request { .. } = op {
+                panic!("the request reached the worker");
+            }
+        });
+        let _ = client.request_blocking("dns clear");
+    }
+
     use super::*;
 
     fn p(s: &str) -> Prefix {
