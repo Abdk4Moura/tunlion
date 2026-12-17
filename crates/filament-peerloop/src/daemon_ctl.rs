@@ -523,6 +523,50 @@ pub fn warm_pty_ended_by_exit(reason_recorded: bool, link_alive: bool) -> bool {
     !reason_recorded && link_alive
 }
 
+/// Warm PTY bridges that have not yet recorded how they ended, by session.
+/// The client learns its stream ended (EOF) from the bridge's writer, BEFORE
+/// the bridge records the peer's reason: a one-shot that asked in that gap
+/// read "nothing recorded" as a clean exit, exit 0 for a session lockdown or
+/// a revoke had cut (the 20 ms watcher only narrowed the gap).
+static WARM_PTY_BRIDGES: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
+> = std::sync::OnceLock::new();
+
+fn warm_pty_bridges() -> std::sync::MutexGuard<'static, HashMap<String, tokio::sync::watch::Receiver<bool>>> {
+    WARM_PTY_BRIDGES
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// A bridge for `session` starts: until it ends, its end is unsettled.
+pub fn begin_warm_pty_bridge(session: &str) -> tokio::sync::watch::Sender<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    warm_pty_bridges().insert(session.to_string(), rx);
+    tx
+}
+
+/// The bridge recorded its end: answer every question waiting on it, and
+/// drop the slot unless a newer bridge for the session owns it.
+pub fn end_warm_pty_bridge(session: &str, bridge: tokio::sync::watch::Sender<bool>) {
+    let _ = bridge.send(true);
+    let mut m = warm_pty_bridges();
+    if m.get(session).is_some_and(|rx| rx.same_channel(&bridge.subscribe())) {
+        m.remove(session);
+    }
+}
+
+/// How `session` ended, once its bridge has recorded it. A bridge whose task
+/// ended without saying (its sender dropped) settles too: nothing is waited
+/// on forever.
+pub async fn settled_warm_pty_end(session: &str) -> Option<crate::refusal::Refused> {
+    let pending = warm_pty_bridges().get(session).cloned();
+    if let Some(mut rx) = pending {
+        let _ = rx.wait_for(|done| *done).await;
+    }
+    take_warm_pty_end(session)
+}
+
 pub fn take_warm_pty_end(session: &str) -> Option<crate::refusal::Refused> {
     let reasons = WARM_PTY_END_REASONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     reasons
@@ -861,6 +905,10 @@ pub async fn handle_warm_pty(
                 // A new bridge owns this session's reason slot: never let a
                 // previous run's scoped close answer a later clean exit.
                 let _ = take_warm_pty_end(&session);
+                // Until this bridge has recorded how it ended, a question
+                // about this session waits for that answer (see
+                // `settled_warm_pty_end`).
+                let bridge = begin_warm_pty_bridge(&session);
                 if let Ok(mut m) = warm_ptys.lock() {
                     m.insert(session.clone(), (pid, sid));
                 }
@@ -953,9 +1001,6 @@ pub async fn handle_warm_pty(
                         send_pty_hangup(&ended, &session, &log, &peer).await;
                     }
                 }
-                if let Some(close) = &end.close {
-                    let _ = ended.transport().send_control(close).await;
-                }
                 watcher.abort();
                 let reason = ended.take_close_err(sid).await;
                 let recorded = reason.is_some();
@@ -966,6 +1011,14 @@ pub async fn handle_warm_pty(
                 }
                 if !hung_up && warm_pty_ended_by_exit(recorded, ended.transport().is_alive()) {
                     record_warm_pty_exit(&session);
+                }
+                // The end is recorded: a client that saw its EOF and asked how
+                // the session ended gets this answer now, never the empty one
+                // it got when it asked before the bridge recorded. Our own
+                // l2-close goes after, since it can stall on a dying link.
+                end_warm_pty_bridge(&session, bridge);
+                if let Some(close) = &end.close {
+                    let _ = ended.transport().send_control(close).await;
                 }
                 // Bridge ended (shell exit / client gone / link drop): drop our
                 // entry, but only if it is still ours (a reconnect may have
@@ -1079,16 +1132,54 @@ pub async fn handle_warm_pty_reason(req: control::Req) {
     let control::ReqKind::WarmPtyReason { session } = &req.kind else {
         return;
     };
-    match take_warm_pty_end(session) {
-        Some(reason) if reason.reason == WARM_PTY_EXITED => {
-            req.reply(&json!({ "ok": true, "exited": true })).await
+    let session = session.clone();
+    // Answered off the event loop: the answer may wait for the bridge to
+    // record its end, and the bridge needs the loop to get there.
+    tokio::spawn(async move {
+        match settled_warm_pty_end(&session).await {
+            Some(reason) if reason.reason == WARM_PTY_EXITED => {
+                req.reply(&json!({ "ok": true, "exited": true })).await
+            }
+            Some(reason) => {
+                let mut reply = json!({ "ok": true, "reason": reason.reason });
+                reason.annotate(&mut reply);
+                req.reply(&reply).await
+            }
+            None => req.reply(&json!({ "ok": true })).await,
         }
-        Some(reason) => {
-            let mut reply = json!({ "ok": true, "reason": reason.reason });
-            reason.annotate(&mut reply);
-            req.reply(&reply).await
-        }
-        None => req.reply(&json!({ "ok": true })).await,
+    });
+}
+
+#[cfg(test)]
+mod warm_pty_end_tests {
+    use super::*;
+
+    /// The 1-in-6 lockdown false success: the one-shot client saw its EOF
+    /// and asked how the session ended before the bridge recorded the
+    /// peer's reason, read "nothing" as a clean exit and exited 0. A
+    /// question asked in that gap now waits for the bridge's record.
+    #[tokio::test]
+    async fn a_question_asked_before_the_bridge_recorded_gets_the_reason() {
+        let session = "f1b-gap";
+        let bridge = begin_warm_pty_bridge(session);
+        let asked = tokio::spawn(async move { settled_warm_pty_end(session).await });
+        // The client asked first; the bridge records after.
+        tokio::task::yield_now().await;
+        assert!(!asked.is_finished(), "answered before the bridge recorded anything");
+        record_warm_pty_end(session, crate::refusal::Refused::plain("lockdown is on"));
+        end_warm_pty_bridge(session, bridge);
+        let got = asked.await.expect("the question ends");
+        assert_eq!(got.map(|r| r.reason).as_deref(), Some("lockdown is on"));
+        // Settled: a later question waits on nothing.
+        assert!(settled_warm_pty_end(session).await.is_none());
+    }
+
+    /// A bridge whose task is gone without recording settles the question.
+    #[tokio::test]
+    async fn a_bridge_that_vanished_does_not_hold_the_question() {
+        let session = "f1b-vanished";
+        drop(begin_warm_pty_bridge(session));
+        assert!(settled_warm_pty_end(session).await.is_none());
     }
 }
 
