@@ -359,7 +359,7 @@ async fn run_warm_exec(
                         }
                     }
                     if failed {
-                        terminal = Some(warm_error(&crate::link_end::warm_link_died("while sending stdin", None)));
+                        terminal = Some(crate::link_end::link_died_frame("while sending stdin", None));
                         break;
                     }
                 }
@@ -419,8 +419,9 @@ async fn run_warm_exec(
                     last_heard = tokio::time::Instant::now();
                 }
                 None => {
-                    terminal = Some(warm_error(
-                        "the warm exec control channel closed without an exit status",
+                    terminal = Some(crate::link_end::link_died_frame(
+                        "before an exit status",
+                        Some("the control channel closed"),
                     ));
                     break;
                 }
@@ -482,14 +483,14 @@ async fn run_warm_exec(
             },
             _ = ticker.tick() => {
                 if t.is_dead() {
-                    terminal = Some(warm_error(&crate::link_end::warm_link_died("during exec", None)));
+                    terminal = Some(crate::link_end::link_died_frame("during exec", None));
                     break;
                 }
                 if last_heard.elapsed() >= EXEC_PEER_SILENT {
-                    terminal = Some(warm_error(&crate::link_end::warm_link_died(
+                    terminal = Some(crate::link_end::link_died_frame(
                         "during exec",
                         Some(&format!("no answer from the peer for {}s", EXEC_PEER_SILENT.as_secs())),
-                    )));
+                    ));
                     break;
                 }
             }

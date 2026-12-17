@@ -13,9 +13,28 @@ pub fn warm_link_died(when: &str, why: Option<&str>) -> String {
     }
 }
 
-/// Is `msg` a link-ended error composed by [`warm_link_died`]?
-pub fn is_warm_link_died(msg: &str) -> bool {
-    msg.contains(WARM_LINK_DIED)
+/// The `end` field of a `warm-error` frame whose session ended because the
+/// link did. The reader decides on this field, never on the sentence.
+pub const END_LINK_DIED: &str = "link-died";
+
+/// The `warm-error` frame for a link that ended: the sentence for a person
+/// (`err`), the typed reason (`end`) and, when known, the cause (`cause`).
+pub fn link_died_frame(when: &str, why: Option<&str>) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "type": "warm-error",
+        "err": warm_link_died(when, why),
+        "end": END_LINK_DIED,
+    });
+    if let Some(why) = why {
+        v["cause"] = serde_json::Value::from(why);
+    }
+    v
+}
+
+/// `Some(cause)` when `frame` says the link ended (the cause, if the daemon
+/// knew one), `None` for any other frame. Text is never consulted.
+pub fn link_died_in(frame: &serde_json::Value) -> Option<Option<&str>> {
+    (frame["end"].as_str() == Some(END_LINK_DIED)).then(|| frame["cause"].as_str())
 }
 
 #[cfg(test)]
@@ -29,8 +48,35 @@ mod tests {
             warm_link_died("during exec", Some("no answer from the peer for 6s")),
             "the warm link died during exec: no answer from the peer for 6s"
         );
-        assert!(is_warm_link_died(&warm_link_died("while sending stdin", None)));
-        assert!(!is_warm_link_died("the exec was refused"));
+    }
+
+    #[test]
+    fn a_link_end_travels_as_a_typed_field_with_its_cause() {
+        let f = link_died_frame("during exec", Some("no answer from the peer for 6s"));
+        assert_eq!(link_died_in(&f), Some(Some("no answer from the peer for 6s")));
+        assert_eq!(link_died_in(&link_died_frame("during exec", None)), Some(None));
+        // The same words with no typed end are not a link end: text is not read.
+        let text_only = serde_json::json!({ "type": "warm-error", "err": warm_link_died("during exec", None) });
+        assert_eq!(link_died_in(&text_only), None);
+    }
+
+    /// Nobody learns that a link ended by reading a sentence: the readers
+    /// use the typed `end` field (`link_died_in`), not a substring test.
+    #[test]
+    fn no_reader_recognises_a_link_end_by_its_words() {
+        let mut stray = Vec::new();
+        for (rel, path) in tunlion_source_scan::workspace_files(&["crates/filament-peerloop/src", "cli/src", "crates/tunlion-core/src"]) {
+            let name = rel.rsplit('/').next().unwrap_or("");
+            if name == "link_end.rs" || name.contains("test") {
+                continue;
+            }
+            let src = tunlion_source_scan::read(path);
+            let prod = tunlion_source_scan::production(&src);
+            if prod.lines().any(|l| !l.trim_start().starts_with("//") && (l.contains("is_warm_link_died") || l.contains(".contains(\"control channel closed\")") || l.contains(".contains(link_end::WARM_LINK_DIED)") || l.contains(".contains(WARM_LINK_DIED)"))) {
+                stray.push(rel);
+            }
+        }
+        assert!(stray.is_empty(), "these read a link end from its words: {stray:?}");
     }
 
     /// No other file builds the words: the daemon's exec and send and the
