@@ -5602,6 +5602,28 @@ async fn an_offer_from_a_new_peer_connection_gets_a_fresh_responder() {
     assert_eq!(local.sdp_type.to_string(), "answer");
 }
 
+/// A peer may rebuild its peer connection a few ms after its first offer (a
+/// browser closing and re-creating a link). The responder built for the newer
+/// offer stands in for the one it replaces, so what the first one was bound to
+/// (the pair secret a `send --to` dialled it with) is carried over; without it
+/// the new link never proves the device and the pending send waits for ever.
+#[tokio::test]
+async fn a_replaced_responder_keeps_the_binding_of_the_one_it_replaces() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rebuilt-quickly";
+    let first = offer_from(&conn, pid, 1).await;
+    conn.ensure_responder(pid, &first["data"]).await.expect("responder");
+    conn.apply_signal(pid, first["data"].clone()).await;
+    let bound = ("pwdev".to_string(), "secret-a".to_string());
+    conn.links.get_mut(pid).expect("first link").expected_secret = Some(bound.clone());
+
+    let second = offer_from(&conn, pid, 2).await;
+    conn.apply_signal(pid, second["data"].clone()).await;
+    let link = &conn.links[pid];
+    assert_eq!(link.peer.as_ref().expect("fresh responder").remote_pc().await, Some(2));
+    assert_eq!(link.expected_secret.as_ref(), Some(&bound), "the replacing link lost the binding");
+}
+
 /// The DoS guard: a link that is SERVING bytes is never torn down for an
 /// offer that merely claims a new peer connection; it keeps the old
 /// renegotiation path and its transport.

@@ -3520,8 +3520,7 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: FRESH-RESPONDER peer={from}: offer from a new peer connection, rebuilding the responder"
             ));
-            self.drop_link(from, DropReason::Replaced);
-            if let Err(e) = self.ensure_responder(from, &data).await {
+            if let Err(e) = self.replace_responder(from, &data).await {
                 self.log.trace(&format!("signal: fresh responder failed: {e} (recovering)"));
                 return;
             }
@@ -3540,8 +3539,7 @@ impl Conn {
         match peer.handle_signal(data).await {
             Ok(net::SignalOutcome::Handled) => {}
             Ok(net::SignalOutcome::Glare(offer)) => {
-                self.drop_link(from, DropReason::Replaced);
-                if let Err(e) = self.ensure_responder(from, &offer).await {
+                if let Err(e) = self.replace_responder(from, &offer).await {
                     self.log.trace(&format!("signal: glare rebuild failed: {e} (recovering)"));
                     return;
                 }
@@ -3553,6 +3551,24 @@ impl Conn {
             }
             Err(e) => self.log.trace(&format!("signal failed to apply: {e} (recovering)")),
         }
+    }
+
+    /// Drop `from`'s link and build a responder for `offer` in its place. The
+    /// replacement stands for the link it replaces: what that one was bound to
+    /// (the pair secret a dial for a known device gave it) is carried over, or
+    /// the new link would never prove the device and whatever waited on the
+    /// device would wait for ever. Trust is never carried: the new link proves
+    /// itself.
+    async fn replace_responder(&mut self, from: &str, offer: &Value) -> Result<()> {
+        let bound = self.links.get(from).and_then(|l| l.expected_secret.clone());
+        self.drop_link(from, DropReason::Replaced);
+        self.ensure_responder(from, offer).await?;
+        if let (Some(bound), Some(link)) = (bound, self.links.get_mut(from)) {
+            if link.expected_secret.is_none() {
+                link.expected_secret = Some(bound);
+            }
+        }
+        Ok(())
     }
 
     /// The SDP tail every driver loop runs after `ensure_responder`: stage the
