@@ -653,7 +653,7 @@ pub(crate) fn enrol(
     let _ = ps.insert_signed(&own);
     let path = public_path(dir);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| CoreError::Io(e.to_string()))?;
+        secret_write::create_private_dir_all(parent).map_err(|e| CoreError::Io(e.to_string()))?;
     }
     std::fs::write(&path, format!("{}\n", hex::encode(public))).map_err(|e| CoreError::Io(e.to_string()))?;
     Ok(OwnerKeyReceipt {

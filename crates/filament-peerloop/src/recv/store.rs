@@ -1779,7 +1779,7 @@ mod port_impl {
 /// itself does. For fixtures that need a store with given records already in it.
 pub fn write_devices_json(dir: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std::io::Result<()> {
     let dir = dir.as_ref();
-    std::fs::create_dir_all(dir)?;
+    create_private_dir_all(dir)?;
     std::fs::write(dir.join(FORMAT_FILE), FORMAT_CURRENT)?;
     std::fs::write(dir.join(DEVICES_FILE), data)
 }

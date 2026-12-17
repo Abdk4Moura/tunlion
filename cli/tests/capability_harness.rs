@@ -1356,6 +1356,22 @@ fn a_renamed_paired_device_still_receives_a_send() {
         sent.stderr,
         h.daemon_a_log.lock().unwrap().join("\n")
     );
+
+    // A control request by the new name lands on the daemon too: `reach` asks
+    // B's daemon, over its control socket, about the link it holds with A.
+    let reach = Command::new(&bin)
+        .env("TUNLION_CONFIG_DIR", &h.b_dir)
+        .args(["--server", &server, "reach", "renamed-a", "--json", "--timeout", "30"])
+        .output()
+        .expect("reach");
+    assert!(
+        reach.status.success(),
+        "a control request by the new name (reach renamed-a) did not land: exit {:?}\n{}{}\nB's daemon log:\n{}",
+        reach.status.code(),
+        String::from_utf8_lossy(&reach.stdout),
+        String::from_utf8_lossy(&reach.stderr),
+        h.daemon_b_log.lock().unwrap().join("\n")
+    );
 }
 
 /// A `join` claimer must end up in the creator's room and stay there: nothing
