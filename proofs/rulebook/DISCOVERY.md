@@ -34,7 +34,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | owner_authority | mapped | 0 | 1 | yes | 25 |
 | link_verdict | mapped | 0 | 1 | yes | 0 |
 | device_ref | mapped | 0 | 1 | yes | 2 |
-| state_store | mapped | 0 | 1 | yes | 2 |
+| state_store | mapped | 0 | 1 | yes | 3 |
 | access_decision | mapped | 0 | 1 | yes | 0 |
 | async_loop | mapped | 0 | 1 | yes | 0 |
 | link_sync | mapped | 1 | 3 | yes | 0 |
@@ -53,7 +53,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | capability_ceiling | mapped | 0 | 2 | yes | 0 |
 | device_may | mapped | 0 | 1 | yes | 0 |
 
-## OPEN violations: 102
+## OPEN violations: 103
 
 ### android (owner: claude-build-1-93b02bd8 (work/android-one-interface))
 
@@ -71,8 +71,8 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `cli/src/recv_ports.rs:353`
   - `cli/src/recv_ports.rs:354`
 - **membership**: a tier (FLEET/KEY/other) of a device decided by the CLI beside the engine's standing: 7 site(s)
-  - `cli/src/device_names.rs:100`
-  - `cli/src/device_names.rs:387`
+  - `cli/src/device_names.rs:61`
+  - `cli/src/device_names.rs:345`
   - `cli/src/device_view.rs:328`
   - `cli/src/device_view.rs:347`
   - `cli/src/dispatch/devices_view.rs:454`
@@ -98,8 +98,9 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 - **device_ref**: a second name resolver (grants, freeze, remove) beside device_names::resolve: `HomeBox` resolves in exec and not in freeze: 2 site(s)
   - `cli/src/access_target.rs:94`
   - `cli/src/access_target.rs:153`
-- **state_store**: a verb-path reader that opens the access store itself: each open reads the whole object log and verifies every signature, 22 to 32 times in one `exec dev -- true` (about a second); ask crate::access_book::read instead: 2 site(s)
-  - `cli/src/device_names.rs:431`
+- **state_store**: a verb-path reader that opens the access store itself: each open reads the whole object log and verifies every signature, 22 to 32 times in one `exec dev -- true` (about a second); ask crate::access_book::read instead: 3 site(s)
+  - `cli/src/device_names.rs:389`
+  - `cli/src/enrollment.rs:116`
   - `cli/src/lan_pair_faults.rs:380`
 - **device_role**: a second reader or spelling of the device's role (identity_flow:422 reads the key to sign, not to name a role: review): 8 site(s)
   - `cli/src/device_view.rs:240`
@@ -111,7 +112,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `cli/src/pair_cmd.rs:1822`
   - `cli/src/status_cmd.rs:108`
 - **daemon_state**: 'up' decided from a bare pid (review: asking the live daemon for its own data is fine): 3 site(s)
-  - `cli/src/pair_cmd.rs:3457`
+  - `cli/src/pair_cmd.rs:3466`
   - `cli/src/ping.rs:442`
   - `cli/src/shell_support.rs:27`
 
@@ -124,11 +125,11 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/access_store.rs:908`
   - `crates/filament-peerloop/src/access_store.rs:956`
   - `crates/filament-peerloop/src/access_store.rs:1062`
-  - `crates/filament-peerloop/src/access_store.rs:2311`
-  - `crates/filament-peerloop/src/access_store.rs:3576`
+  - `crates/filament-peerloop/src/access_store.rs:2316`
+  - `crates/filament-peerloop/src/access_store.rs:3581`
   - `crates/filament-peerloop/src/authkey_access.rs:1275`
   - `crates/filament-peerloop/src/authkey_access.rs:1293`
-  - `crates/filament-peerloop/src/recv/store.rs:1131`
+  - `crates/filament-peerloop/src/recv/store.rs:1163`
 - **membership**: core's own relationship of a device (Fleet), decided from the certificate and the record: 3 site(s)
   - `crates/tunlion-core/src/devices.rs:13`
   - `crates/tunlion-core/src/devices.rs:481`
@@ -136,7 +137,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 - **membership**: a revoked/removed verdict read from a pairing record instead of standing_of: 23 site(s)
   - `crates/filament-peerloop/src/consent.rs:413`
   - `crates/filament-peerloop/src/device_verdict.rs:74`
-  - `crates/filament-peerloop/src/recv/enrollment.rs:766`
+  - `crates/filament-peerloop/src/recv/enrollment.rs:802`
   - `crates/filament-peerloop/src/recv/identity.rs:429`
   - `crates/filament-peerloop/src/recv/identity.rs:577`
   - `crates/filament-peerloop/src/recv/ports.rs:215`
@@ -145,7 +146,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/recv/store/records.rs:209`
   - `crates/filament-peerloop/src/recv/store/records.rs:238`
   - `crates/filament-peerloop/src/recv/store/records.rs:252`
-  - `crates/filament-peerloop/src/recv/store.rs:1001`
+  - `crates/filament-peerloop/src/recv/store.rs:1033`
   - ... and 11 more
 - **owner_ceremony**: a record-based way to cut or forget a device beside the owner's signed remove/freeze: 4 site(s)
   - `crates/tunlion-core/src/ffi.rs:245`
@@ -160,21 +161,21 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/recv/identity.rs:581`
   - `crates/filament-peerloop/src/recv/ports.rs:225`
   - `crates/filament-peerloop/src/recv/ports.rs:667`
-  - `crates/filament-peerloop/src/recv/store.rs:1675`
-  - `crates/filament-peerloop/src/recv/store.rs:1685`
+  - `crates/filament-peerloop/src/recv/store.rs:1740`
+  - `crates/filament-peerloop/src/recv/store.rs:1750`
   - `crates/filament-peerloop/src/sim/fleet.rs:206`
   - `crates/filament-peerloop/src/sim/world.rs:757`
   - `crates/tunlion-core/src/host.rs:285`
   - ... and 1 more
 - **cut_notice**: a second place that builds the refusal of a cut device without the notice (store_done keeps the unrecognized-device refusal, which is not a cut): 4 site(s)
-  - `crates/filament-peerloop/src/conn/direct.rs:2391`
-  - `crates/filament-peerloop/src/conn/direct.rs:2472`
+  - `crates/filament-peerloop/src/conn/direct.rs:2406`
+  - `crates/filament-peerloop/src/conn/direct.rs:2487`
   - `crates/filament-peerloop/src/recv/dispatch/handlers/control.rs:29`
   - `crates/filament-peerloop/src/recv/enrollment.rs:250`
 
 ## Generic forms (candidates: review each, then map the real ones)
 
-### same sentence in 2+ files: 68
+### same sentence in 2+ files: 69
 
 - ` => config_dir = Some(PathBuf::from(value(` in `crates/tunlion-core/src/bin/join-invitation.rs`, `crates/tunlion-core/src/bin/join-key.rs`, `crates/tunlion-core/src/bin/receive-code.rs`, `crates/tunlion-core/src/bin/send-code.rs`
 - `  saved here; the other device has not confirmed it saved` in `cli/src/lan_pair.rs`, `cli/src/lan_pair_faults.rs`, `cli/src/pair_cmd.rs`
