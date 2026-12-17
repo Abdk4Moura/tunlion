@@ -114,3 +114,54 @@ fn transport_resources_return_to_baseline_after_each_flap() {
     let base = held[0];
     assert!(held.iter().all(|h| *h <= base), "transports grew with each flap: {held:?}");
 }
+
+/// A device of another owner, on the fleet's channel, that keeps reconnecting
+/// to a member: the member refuses it, holds nothing extra, and the retries
+/// back off.
+fn stranger(seed: u64, cycles: u64) -> SimConfig {
+    let mut cfg = slow_flap(seed, cycles);
+    cfg.nodes.push(node("s"));
+    cfg.foreign_owner = vec!["s".to_string()];
+    cfg.enrolled = Some(vec!["a".to_string(), "b".to_string()]);
+    cfg
+}
+
+fn stranger_run() -> filament_peerloop::sim::SimOutcome {
+    SimWorld::run(stranger(3, 8))
+}
+
+#[test]
+fn a_member_refuses_a_device_of_another_owner_and_holds_nothing_for_it() {
+    let out = stranger_run();
+    let verdicts: Vec<&str> = out
+        .events
+        .iter()
+        .filter(|e| e.node == "a" && e.message.contains("fhello-verdict") && e.message.contains("claimed=\"s\""))
+        .filter_map(|e| e.message.split("outcome=").nth(1)?.split_whitespace().next())
+        .collect();
+    assert!(!verdicts.is_empty(), "the stranger never reached a member");
+    assert!(verdicts.iter().all(|v| *v == "rejected"), "a stranger was not refused: {verdicts:?}");
+    // The stranger is no member: no route to it, and the members keep theirs.
+    for r in out.l3_routes.iter().filter(|r| r.node == "a") {
+        assert_eq!(r.peers, vec!["b".to_string()], "a at {}ms", r.at_ms);
+    }
+    let held: Vec<usize> = out.l3_routes.iter().map(|r| r.transports).collect();
+    assert!(held.iter().all(|h| *h <= held[0]), "transports grew: {held:?}");
+    let hashes: Vec<u64> = out.l3_routes.iter().map(|r| r.hashes).collect();
+    assert!(hashes.windows(2).all(|w| w[0] == w[1]), "a refused stranger made the members re-hash: {hashes:?}");
+}
+
+/// The stranger's redials back off: a device that is refused every time asks
+/// less often as it goes. Its dial attempts in a late window are fewer than in
+/// an early one.
+#[test]
+fn a_refused_stranger_redials_less_often_as_it_goes() {
+    let out = stranger_run();
+    let mut at: Vec<u64> = out.events.iter().filter(|e| e.node == "s" && e.message.contains("ADOPT")).map(|e| e.at_ms).collect();
+    at.dedup();
+    let window = |from: u64, to: u64| at.iter().filter(|t| (from..to).contains(t)).count();
+    let early = window(30_000, 150_000);
+    let late = window(390_000, 510_000);
+    assert!(early > 0, "the stranger never dialled");
+    assert!(late * 2 <= early, "no backoff: {early} dials in the first two minutes, {late} in the last two");
+}

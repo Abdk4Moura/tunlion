@@ -160,6 +160,9 @@ pub struct SimConfig {
     /// With `fleet`: members that hold no certificate the owner signed (they
     /// joined by a code or a key), so their fleet hello never verifies.
     pub uncertified: Vec<String>,
+    /// With `fleet`: devices another owner certified. They share the fleet's
+    /// channel and secret but are no members of this mesh.
+    pub foreign_owner: Vec<String>,
     /// With `fleet`: fleet members that are not started (an offline device
     /// still has its key, and the others still enrol it).
     pub fleet_extra: Vec<String>,
@@ -1616,6 +1619,7 @@ impl SimWorld {
                             config.fleet_primary.as_deref(),
                             &config.renewal_due,
                             &config.uncertified,
+                            &config.foreign_owner,
                         )
                         .expect("sim fleet keys"),
                     )
