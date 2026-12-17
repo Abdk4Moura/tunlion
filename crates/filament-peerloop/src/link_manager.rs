@@ -210,8 +210,8 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
 /// authenticated LAN reservation, or by a key name of the key it
 /// authenticated? Routing only. Pure.
 pub fn reaches_peer(l: &LinkObs<'_>, peer: &str) -> bool {
-    (l.identity_known && l.verified_name.is_some_and(|n| n.eq_ignore_ascii_case(peer)))
-        || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer))
+    (l.identity_known && l.verified_name.is_some_and(|n| crate::device_name::name_matches(n, peer)))
+        || l.lan_device_name.is_some_and(|n| crate::device_name::name_matches(n, peer))
         || l.device_key.is_some_and(|k| crate::device_ref::DeviceRef::matches_key(peer, &k))
 }
 
@@ -345,7 +345,7 @@ pub fn warm_decide(
     roster: &[WarmRosterView<'_>],
     rotation: usize,
 ) -> WarmDecision {
-    let is_peer = |s: &str| s.eq_ignore_ascii_case(peer);
+    let is_peer = |s: &str| crate::device_name::name_matches(s, peer);
     let mut sids: Vec<&str> = roster
         .iter()
         .filter(|r| match channel {
@@ -574,6 +574,21 @@ pub use crate::resilience::{StallAction, decide_stall_action};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Placement and the listing name a device by one rule: whatever
+    /// `key_named` takes for a device's name, a link that proved that name is
+    /// placed for it (and the reverse), whatever the case or stray escape
+    /// codes in either.
+    #[test]
+    fn placement_names_a_device_as_the_resolver_does() {
+        use crate::device_name::{key_named, Known};
+        for (proved, typed) in [("homebox", "HomeBox"), ("HomeBox", "homebox"), ("home\u{1b}[0mbox", "homebox"), ("homebox", "home-box")] {
+            let l = obs("p1", Some(proved));
+            let known = [Known { name: proved.into(), key: Some([9; 32]), addr: None, is_self: false }];
+            let by_key = key_named(&known, &std::collections::HashMap::new(), typed).is_some();
+            assert_eq!(reaches_peer(&l, typed), by_key, "proved {proved:?}, typed {typed:?}");
+        }
+    }
 
     fn obs<'a>(pid: &'a str, name: Option<&'a str>) -> LinkObs<'a> {
         LinkObs {

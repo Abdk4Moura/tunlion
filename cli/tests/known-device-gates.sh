@@ -85,6 +85,12 @@ if [ $G16 -eq 0 ] && grep -q "SECRET STORED" "$WORK/g16-pw.log" \
   ok "consent-gated store; --to found it cross-room as the one known device; decline purged the sender's half"
 else
   bad "known-device"; tail -n 6 "$WORK/g16-s1.log" "$WORK/g16-s2.log" "$WORK/g16-s3.log"
+  # The second send found no connection to the remembered browser: what that
+  # sender saw (debug on, KD_DEBUG=1), and what the signalling server logged.
+  echo "-- g16-s2.log (the --to send) --"; tail -n 120 "$WORK/g16-s2.log"
+  for f in "$WORK"/backend*.log "$WORK"/server*.log; do
+    [ -f "$f" ] && { echo "-- $f --"; grep -iE "known|subscribe|channel|signal|pair" "$f" | tail -n 60; }
+  done
 fi
 echo
 echo "== known-device gate: $PASS passed, $FAIL failed =="

@@ -148,7 +148,7 @@ pub fn fleet_overlay_name(proven_name: Option<&str>) -> Option<String> {
 /// answer is `None`, so the dial refuses it.
 pub fn resolve_dial_peer(name: &str, peers: &[(Option<String>, [u8; 32])]) -> Option<[u8; 32]> {
     let fold = |n: &str| sanitize_host(n).to_ascii_lowercase();
-    let mut known: Vec<crate::device_name::Known> = peers
+    let known: Vec<crate::device_name::Known> = peers
         .iter()
         .map(|(proved, key)| crate::device_name::Known {
             name: proved.as_deref().map(fold).unwrap_or_default(),
@@ -157,20 +157,7 @@ pub fn resolve_dial_peer(name: &str, peers: &[(Option<String>, [u8; 32])]) -> Op
             is_self: false,
         })
         .collect();
-    // A name two different devices carry names neither: the resolver takes
-    // the first match, so the clash is removed from its input.
-    let clashing: Vec<String> = known
-        .iter()
-        .filter(|k| !k.name.is_empty() && known.iter().any(|o| o.name == k.name && o.key != k.key))
-        .map(|k| k.name.clone())
-        .collect();
-    for k in known.iter_mut().filter(|k| clashing.contains(&k.name)) {
-        k.key = None;
-    }
     let want = fold(name);
-    if clashing.contains(&want) {
-        return None;
-    }
     crate::device_name::key_named(&known, &std::collections::HashMap::new(), &want)
 }
 

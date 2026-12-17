@@ -21,46 +21,7 @@ use crate::ui;
 use anyhow::Result;
 
 
-/// The comparison key for the forgiving lookup: the label with its dashes
-/// dropped, so `home-box`, `homebox`, `HomeBox` and `home box` share one key. Pure.
-pub(crate) fn match_key(name: &str) -> String {
-    filament_peerloop::device_name::match_key(name)
-}
-
-/// What a typed device name resolves to among the known names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Resolution {
-    /// Typed exactly as stored.
-    Exact(String),
-    /// Not exact, but exactly one known name has the same key.
-    Unique(String),
-    /// Several known names share the key: the person must say which.
-    Ambiguous(Vec<String>),
-    /// Nothing matches; the verb's own unknown-device answer applies.
-    NoMatch,
-}
-
-/// Resolve `input` against `known`. Pure.
-pub(crate) fn resolve(input: &str, known: &[String]) -> Resolution {
-    if let Some(n) = known.iter().find(|n| n.as_str() == input) {
-        return Resolution::Exact(n.clone());
-    }
-    let key = match_key(input);
-    if key.is_empty() {
-        return Resolution::NoMatch;
-    }
-    let mut hits: Vec<String> = Vec::new();
-    for n in known {
-        if match_key(n) == key && !hits.contains(n) {
-            hits.push(n.clone());
-        }
-    }
-    match hits.len() {
-        0 => Resolution::NoMatch,
-        1 => Resolution::Unique(hits.remove(0)),
-        _ => Resolution::Ambiguous(hits),
-    }
-}
+pub(crate) use filament_peerloop::device_name::{match_key, resolve, Resolution};
 
 /// The refusal for an ambiguous name. Pure.
 pub(crate) fn ambiguous_msg(input: &str, hits: &[String]) -> String {
@@ -151,10 +112,7 @@ pub(crate) fn owner_device_here(key: &[u8; 32]) -> bool {
 /// The key of the device a person calls `name` (as the CLI resolves names: the
 /// paired name, the owner's given name, a key name).
 fn key_called(name: &str) -> Option<[u8; 32]> {
-    known_devices()
-        .iter()
-        .find(|k| k.name.eq_ignore_ascii_case(name) || k.addr.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name)))
-        .and_then(|k| k.key)
+    key_named(&known_devices(), &given_names_here(), name)
 }
 
 /// [`owner_device_here`] for the device a person calls `name`.
@@ -573,7 +531,7 @@ fn known_labelled(warm: Option<&serde_json::Value>) -> Vec<Known> {
 pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
     let names: Vec<String> = known.iter().map(|k| k.name.clone()).collect();
     if matches!(input.trim().to_ascii_lowercase().as_str(), "self" | "this")
-        && !known.iter().any(|k| k.name.eq_ignore_ascii_case(input.trim()))
+        && !known.iter().any(|k| filament_peerloop::device_name::name_matches(&k.name, input.trim()))
     {
         if let Some(me) = known.iter().find(|k| k.is_self) {
             return Resolution::Unique(me.addr.clone().unwrap_or_else(|| me.name.clone()));
@@ -639,15 +597,7 @@ pub(crate) fn record_key(r: &serde_json::Value) -> Option<[u8; 32]> {
     filament_peerloop::recv::store::record_key(r)
 }
 
-/// Do two known devices with different keys go by `name`? (Two key members
-/// whose keys share their first 80 bits.) Pure.
-fn names_two_keys(name: &str, known: &[Known]) -> bool {
-    let mut keys = known.iter().filter(|k| k.name == name).filter_map(|k| k.key);
-    match keys.next() {
-        Some(first) => keys.any(|k| k != first),
-        None => false,
-    }
-}
+use filament_peerloop::device_name::names_two_keys;
 
 /// An `expose --peer` value, resolved ONCE to the device key it names and
 /// carried as that key from here on: a grant is written for the key and never
@@ -730,7 +680,7 @@ pub(crate) fn member_only_in(
     members: &[[u8; 32]],
     name: &str,
 ) -> bool {
-    if paired.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+    if paired.iter().any(|n| filament_peerloop::device_name::name_matches(n, name)) {
         return false;
     }
     key_named(known, given, name).is_some_and(|k| members.contains(&k))
@@ -760,7 +710,7 @@ pub(crate) fn pairing_in(
     // A record whose key no link has proven yet has no key to resolve to: the
     // first dial reaches it by its label and its secret, and the link that
     // proves the key binds it.
-    pending.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).cloned()
+    pending.iter().find(|(n, _)| filament_peerloop::device_name::name_matches(n, name)).cloned()
 }
 
 /// Does `name` reach a device here: a pairing of that name, or a member the

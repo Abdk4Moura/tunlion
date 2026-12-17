@@ -3,7 +3,7 @@
 // node frontend/src/net/app/__tests__/recovery.test.mjs
 // Pins the onStall escalation, onStuck retry/second-wind, and link-rebuild
 // predicate extracted 1:1 from useTunlion.js, so the rewire is behavior-faithful.
-import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest, decideRemotePc, decideRotation, applyRotation } from '../recovery.js'
+import { decideStallEscalation, decideStuckRecovery, hasRelayServer, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest, decideRemotePc, decideRotation, applyRotation } from '../recovery.js'
 
 let ok = true
 const eq = (label, got, want) => {
@@ -61,6 +61,21 @@ eq('attempt 3 visible but second-wind spent → fail',
   decideStuckRecovery({ attempts: 3, visible: true, secondWindUsed: true }), { action: 'fail' })
 eq('custom maxRetries respected',
   decideStuckRecovery({ attempts: 4, visible: true, secondWindUsed: false, maxRetries: 4 }), { action: 'retry' })
+
+// --- the ladder for a link that never connects: direct for its bound (one
+// watchdog), then the relay, decided here and nowhere else ---
+eq('first stuck on a direct link, a relay exists → retry-relay',
+  decideStuckRecovery({ attempts: 1, visible: true, secondWindUsed: false, relayAvailable: true, onRelay: false }), { action: 'retry-relay' })
+eq('first stuck, no relay configured → retry direct',
+  decideStuckRecovery({ attempts: 1, visible: true, secondWindUsed: false, relayAvailable: false, onRelay: false }), { action: 'retry' })
+eq('stuck again on the relay → retry (stays on the relay)',
+  decideStuckRecovery({ attempts: 2, visible: true, secondWindUsed: false, relayAvailable: true, onRelay: true }), { action: 'retry' })
+eq('a relay that is exhausted fails like any other link',
+  decideStuckRecovery({ attempts: 3, visible: false, secondWindUsed: false, relayAvailable: true, onRelay: true }), { action: 'fail' })
+eq('no relay: a stun-only config', hasRelayServer([{ urls: 'stun:stun.example:3478' }]), false)
+eq('a turn server', hasRelayServer([{ urls: 'stun:x' }, { urls: ['turn:t.example:3478'], username: 'u', credential: 'c' }]), true)
+eq('a turns server', hasRelayServer([{ urls: 'turns:t.example:5349' }]), true)
+eq('no servers', hasRelayServer(undefined), false)
 
 // --- shouldRebuildLink: dead ICE states ---
 eq('rebuild states', REBUILD_STATES, ['failed', 'closed', 'disconnected'])
