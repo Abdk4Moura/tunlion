@@ -48,11 +48,24 @@ ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED="$FAILED|$1"; }
 
 a_pid= b_pid=
+# `up` leaves a daemon of its own behind the process this script started, so
+# the daemons are found by the config dir they run with, not by $!.
+stop_daemons() {  # $@ config dirs
+  local p d
+  for p in $(pgrep -u "$(id -u)" -x tunlion 2>/dev/null) ${a_pid:-} ${b_pid:-}; do
+    for d in "$@"; do
+      tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qxF "TUNLION_CONFIG_DIR=$d" && kill "$p" 2>/dev/null
+    done
+  done
+  return 0
+}
 cleanup() {
-  for p in "$a_pid" "$b_pid"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
+  stop_daemons "$WORK/A" "$WORK/B"
   backend_stop "${BACKEND_PID:-}"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 [ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build)"; exit 2; }
 if ! [ -r /proc/self/stat ]; then
@@ -148,7 +161,7 @@ CHURN=${CHURN:-8}
 FD_SLACK=6
 socks() { local n=0 f; for f in /proc/"$1"/fd/*; do case "$(readlink "$f" 2>/dev/null)" in socket:*) n=$((n+1)) ;; esac; done; echo "$n"; }
 churn_once() {
-  kill "$b_pid" 2>/dev/null; wait "$b_pid" 2>/dev/null; b_pid=
+  stop_daemons "$WORK/B"; wait "$b_pid" 2>/dev/null; b_pid=
   rm -f "$WORK/B/control.sock"
   local mark; mark=$(wc -l <"$WORK/upA.log")
   start_daemon "$WORK/B" boxb "$WORK/Bdrop" "$WORK/upB.log"
