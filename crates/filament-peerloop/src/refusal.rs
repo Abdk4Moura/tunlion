@@ -356,8 +356,11 @@ pub fn files_a_request(reason: Option<tunlion_access::Reason>) -> bool {
     reason != Some(tunlion_access::Reason::Lockdown)
 }
 
+/// Could an approval lift this refusal? A missing grant could, on any
+/// device: an owner device's `OwnerShell` is that refusal on a primary
+/// device, and the grant an approved ask makes there lifts it.
 pub fn askable(code: Code) -> bool {
-    matches!(code, Code::ShellOff | Code::NotGranted | Code::Revoked)
+    matches!(code, Code::ShellOff | Code::NotGranted | Code::Revoked | Code::OwnerShell)
 }
 
 /// What an open frame asks for (`"ask": <seconds>` or `"ask": "never"`),
@@ -811,6 +814,10 @@ mod owner_grant_ended_tests {
         assert_eq!(r(Reason::NoChain).code, Code::NotGranted);
         assert_eq!(r(Reason::Never).code, Code::Revoked);
         assert_eq!(r(Reason::OwnerShell).code, Code::OwnerShell);
+        // A primary device with no shell grant is lifted by the grant an
+        // approval makes there, so its refusal is askable, as it was while it
+        // traveled as `NotGranted`.
+        assert!(askable(Code::OwnerShell));
         assert_eq!(r(Reason::Lockdown).code, Code::Lockdown);
         // Lockdown files no request, by either path: no card, no request.
         assert!(!askable(Code::Lockdown));
