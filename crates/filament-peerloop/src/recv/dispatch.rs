@@ -127,7 +127,7 @@ pub use outcome::{
 };
 pub(crate) use park::SweepArm;
 pub use park::{
-    deny_is_proof_attributable, hold_expired, park_budget_ok, park_on_deny, policy_decline_msg, settle_timeout_reason,
+    deny_is_proof_attributable, hold_expired, park_budget_ok, park_on_deny, refused_decline_msg, settle_timeout_reason,
     sweep_arm, ParkKind, ParkedOpen,
 };
 pub use state::{

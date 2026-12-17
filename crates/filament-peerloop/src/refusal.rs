@@ -138,6 +138,9 @@ pub enum Code {
     Revoked,
     /// The acceptor revoked this device's certificate.
     CertRevoked,
+    /// A primary (owner) device opens a shell only to a device granted one on
+    /// that device itself: nothing on the asking device changes it.
+    OwnerShell,
     /// The enrolment ceiling excludes shell; a grant cannot widen it.
     Ceiling,
     /// The acceptor is configured to drop shells to another account
@@ -265,6 +268,7 @@ impl Code {
             Code::NotGranted => "not-granted",
             Code::Revoked => "revoked",
             Code::CertRevoked => "cert-revoked",
+            Code::OwnerShell => "owner-shell",
             Code::Ceiling => "ceiling",
             Code::UserDropUnavailable => "user-drop-unavailable",
             Code::Account => "account",
@@ -283,6 +287,7 @@ impl Code {
             "not-granted" => Code::NotGranted,
             "revoked" => Code::Revoked,
             "cert-revoked" => Code::CertRevoked,
+            "owner-shell" => Code::OwnerShell,
             "ceiling" => Code::Ceiling,
             "user-drop-unavailable" => Code::UserDropUnavailable,
             "account" => Code::Account,
@@ -408,6 +413,7 @@ impl Refusal {
             Code::NotGranted => not_granted_reason(as_name.as_deref()),
             Code::Revoked => revoked_reason(as_name.as_deref()),
             Code::CertRevoked => "device revoked".to_string(),
+            Code::OwnerShell => crate::access_gate::Verdict::refused(tunlion_access::Reason::OwnerShell).text("shell"),
             Code::Ceiling => CEILING_REASON.to_string(),
             Code::UserDropUnavailable => USER_DROP_REASON.to_string(),
             // Worded by `Refusal::account`.
@@ -493,7 +499,7 @@ impl Refusal {
             Code::Expired => format!("{EXPIRED_PREFIX}: {}", v.text(what)),
             Code::MembershipEnded => format!("{}: {}", r.reason, v.text(what)),
             Code::NotGranted | Code::Revoked if what == "shell" => format!("{}: {}", r.reason, v.text(what)),
-            Code::NotGranted | Code::Revoked | Code::Lockdown => v.text(what),
+            Code::NotGranted | Code::Revoked | Code::Lockdown | Code::OwnerShell => v.text(what),
             _ => r.reason,
         };
         r
@@ -530,6 +536,7 @@ pub fn code_for_engine_reason(reason: tunlion_access::Reason) -> Code {
         Reason::Cascade => Code::Expired,
         Reason::Never => Code::Revoked,
         Reason::Lockdown => Code::Lockdown,
+        Reason::OwnerShell => Code::OwnerShell,
         _ => Code::NotGranted,
     }
 }
@@ -627,6 +634,78 @@ pub fn name_from_reason(reason: &str) -> Option<String> {
     let len = reason[start..].find('\'')?;
     let n = &reason[start..start + len];
     (!n.is_empty()).then(|| n.to_string())
+}
+
+/// A refusal as the peer sent it: its words, and the typed code and name the
+/// frame carried. The code is never read back out of the words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub reason: String,
+    pub code: Option<Code>,
+    pub as_name: Option<String>,
+}
+
+impl Refused {
+    /// Words with no typed code (a close that carried none).
+    pub fn plain(reason: impl Into<String>) -> Refused {
+        Refused { reason: reason.into(), code: None, as_name: None }
+    }
+
+    /// From a link-revoked frame (`reason` is the words); `None` for a frame
+    /// without words.
+    pub fn from_revoked(frame: &Value) -> Refused {
+        Refused {
+            reason: frame["reason"].as_str().unwrap_or("this device was cut off").to_string(),
+            code: frame["code"].as_str().and_then(Code::from_wire),
+            as_name: frame["as"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        }
+    }
+
+    /// Words and their typed code, as a sender that knows the cause makes them.
+    pub fn coded(reason: impl Into<String>, code: Code) -> Refused {
+        Refused { reason: reason.into(), code: Some(code), as_name: None }
+    }
+
+    /// From a close/refusal frame: `err` is the words, `code` and `as` the typed
+    /// parts. `None` when the frame has no words.
+    pub fn from_close(frame: &Value) -> Option<Refused> {
+        let reason = frame["err"].as_str()?;
+        Some(Refused {
+            reason: reason.to_string(),
+            code: frame["code"].as_str().and_then(Code::from_wire),
+            as_name: frame["as"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        })
+    }
+}
+
+impl Refused {
+    /// The `l2-close` frame for `sid` carrying these words and their code.
+    pub fn close_frame(&self, sid: u32) -> Value {
+        let mut f = json!({ "type": "l2-close", "sid": sid, "err": self.reason });
+        if let Some(c) = self.code {
+            f["code"] = json!(c.as_wire());
+        }
+        if let Some(n) = &self.as_name {
+            f["as"] = json!(n);
+        }
+        f
+    }
+
+    /// The typed parts as fields to merge into a control reply.
+    pub fn annotate(&self, reply: &mut Value) {
+        if let Some(c) = self.code {
+            reply["code"] = json!(c.as_wire());
+        }
+        if let Some(n) = &self.as_name {
+            reply["as"] = json!(n);
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
 }
 
 /// The code and name from a refusal frame, falling back to its reason string.
@@ -826,7 +905,7 @@ mod owner_grant_ended_tests {
         // so the open may wait for that proof.
         assert_eq!(r(Reason::NoChain).code, Code::NotGranted);
         assert_eq!(r(Reason::Never).code, Code::Revoked);
-        assert_eq!(r(Reason::OwnerShell).code, Code::NotGranted);
+        assert_eq!(r(Reason::OwnerShell).code, Code::OwnerShell);
         assert_eq!(r(Reason::Lockdown).code, Code::Lockdown);
         // Lockdown files no request, by either path: no card, no request.
         assert!(!askable(Code::Lockdown));

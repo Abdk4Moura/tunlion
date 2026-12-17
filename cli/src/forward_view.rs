@@ -133,7 +133,7 @@ impl RefusalTally {
 
 /// The one-line meaning of a refusal reason, and what to do about it.
 pub(crate) fn refusal_meaning(peer: &str, rport: u16, reason: &str) -> String {
-    match crate::l2::classify_forward_refusal(reason) {
+    match crate::l2::classify_forward_words(reason) {
         crate::l2::ForwardRefusal::NothingListening => format!(
             "nothing is listening on {peer} port {rport}. Start the service there, or check the port."
         ),
@@ -144,7 +144,7 @@ pub(crate) fn refusal_meaning(peer: &str, rport: u16, reason: &str) -> String {
 
 /// The short form of a refusal for the panel's Status row. Pure.
 pub(crate) fn refusal_short(reason: &str) -> String {
-    match crate::l2::classify_forward_refusal(reason) {
+    match crate::l2::classify_forward_words(reason) {
         crate::l2::ForwardRefusal::NothingListening => "nothing listening".to_string(),
         _ => reason.trim().to_string(),
     }
@@ -392,7 +392,7 @@ pub(crate) fn status_of(link: &LinkState, port: &PortState) -> (crate::ui::Tone,
 pub(crate) fn hint_of(peer: &str, rport: u16, link: &LinkState, port: &PortState) -> Option<String> {
     match (port, link) {
         (PortState::Unreachable(_), _) => Some(format!("check that {peer} is online: tunlion reach {peer}")),
-        (PortState::Refused(r), LinkState::Up) => Some(match crate::l2::classify_forward_refusal(r) {
+        (PortState::Refused(r), LinkState::Up) => Some(match crate::l2::classify_forward_words(r) {
             crate::l2::ForwardRefusal::NothingListening => {
                 format!("nothing listens on {peer}:{rport}; start it there")
             }

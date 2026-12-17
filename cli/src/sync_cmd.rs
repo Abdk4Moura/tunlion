@@ -117,21 +117,22 @@ async fn wait_open_ack(
     source: Option<crate::net::SourceId>,
     mux: &l2::Mux,
     sid: u32,
-) -> std::result::Result<Option<String>, String> {
+) -> std::result::Result<Option<String>, filament_peerloop::refusal::Refused> {
     loop {
         match l2::recv_selected_event(rx, source).await {
             Some(Ev::Control(_, v)) if v["sid"].as_u64() == Some(sid as u64) => {
                 match v["type"].as_str() {
                     Some("sync-open-ack") => return Ok(v["dest"].as_str().map(str::to_string)),
                     Some("l2-close") => {
-                        return Err(v["err"].as_str().unwrap_or("closed").to_string())
+                        return Err(filament_peerloop::refusal::Refused::from_close(&v)
+                            .unwrap_or_else(|| filament_peerloop::refusal::Refused::plain("closed")))
                     }
                     _ => {}
                 }
             }
             Some(Ev::Chunk(_, got, _, data)) => mux.on_frame(got, data).await,
             Some(_) => {}
-            None => return Err("closed the link before answering".into()),
+            None => return Err(filament_peerloop::refusal::Refused::plain("closed the link before answering")),
         }
     }
 }
@@ -470,7 +471,7 @@ async fn sync_inner(
                         "denied",
                         match crate::refusal::lockdown_refusal(peer, &reason) {
                             Some([first, files]) => format!("{first}\n  {files}"),
-                            None => crate::refusal::head(peer, "sync", &reason),
+                            None => crate::refusal::head(peer, "sync", &reason.reason),
                         },
                     ));
                 }
@@ -531,7 +532,7 @@ async fn sync_inner(
                     "denied",
                     match crate::refusal::lockdown_refusal(peer, &reason) {
                         Some([first, files]) => format!("{first}\n  {files}"),
-                        None => crate::refusal::head(peer, "sync", &reason),
+                        None => crate::refusal::head(peer, "sync", &reason.reason),
                     },
                 ));
             }

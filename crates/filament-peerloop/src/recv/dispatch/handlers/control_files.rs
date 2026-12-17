@@ -431,7 +431,7 @@ impl RecvLoop<'_> {
                 let reason =
                     "the sender's identity could not be established; a fresh code is required";
                 let r = t
-                    .send_control(&policy_decline_msg(&id, Some(reason)))
+                    .send_control(&protocol::decline_msg(&id))
                     .await;
                 peer_step(daemon, &pid, "identity-timeout decline", r, log.as_ref())?;
                 return Ok(Step::NextPass);
@@ -477,9 +477,10 @@ impl RecvLoop<'_> {
                 &format!("declined {name} from {sender_name} (device access revoked or frozen)"),
                 RefusalClass::Denied,
             );
-            let mut decline = policy_decline_msg(&id, Some("device access revoked or frozen"));
-            crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None)
-                .annotate(&mut decline);
+            let mut decline = refused_decline_msg(
+                &id,
+                &crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None),
+            );
             let r = t.send_control(&decline).await;
             peer_step(daemon, &pid, "decline", r, log.as_ref())?;
             if let Some(dk) = peer_dk {
@@ -547,8 +548,7 @@ impl RecvLoop<'_> {
                 &format!("declined {name} from {sender_name} ({reason})"),
                 RefusalClass::Denied,
             );
-            let mut decline = policy_decline_msg(&id, Some(reason.as_str()));
-            refusal.annotate(&mut decline);
+            let decline = refused_decline_msg(&id, &refusal);
             let r = t.send_control(&decline).await;
             peer_step(daemon, &pid, "decline", r, log.as_ref())?;
             if let Some(dk) = peer_dk {
@@ -633,7 +633,7 @@ impl RecvLoop<'_> {
                 ),
             }
             let r = t
-                .send_control(&policy_decline_msg(&id, xfer_deny_reason.as_deref()))
+                .send_control(&protocol::decline_msg(&id))
                 .await;
             peer_step(daemon, &pid, "decline", r, log.as_ref())?;
             return Ok(Step::NextPass);

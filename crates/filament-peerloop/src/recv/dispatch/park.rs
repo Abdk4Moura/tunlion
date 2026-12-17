@@ -112,16 +112,14 @@ pub(super) async fn deny_unsettled(
         .await;
 }
 
-/// The decline for an offer the gate refused. A refusal with a known cause
-/// (access expired, device revoked, outside the ceiling) travels as a TYPED
-/// refusal carrying the reason, so the sender prints why ("access expired at
-/// ...") instead of a bare "declined" that reads as a person saying no. A
-/// plain no stays a plain decline. Pure.
-pub fn policy_decline_msg(id: &str, reason: Option<&str>) -> Value {
-    match reason.and_then(|r| crate::refusal::code_from_reason(r).map(|c| (c, r))) {
-        Some((code, r)) => protocol::refuse_msg(id, code.as_wire(), r),
-        None => protocol::decline_msg(id),
-    }
+/// The decline for an offer the gate refused, as a TYPED refusal carrying the
+/// reason (access expired, device revoked, outside the ceiling), so the sender
+/// prints why ("access expired at ...") instead of a bare "declined" that
+/// reads as a person saying no. A person's plain no is `decline_msg`. Pure.
+pub fn refused_decline_msg(id: &str, refusal: &crate::refusal::Refusal) -> Value {
+    let mut m = protocol::refuse_msg(id, refusal.code.as_wire(), &refusal.reason);
+    refusal.annotate(&mut m);
+    m
 }
 
 /// May a parked open's re-drive overturn this deny once the peer proves its

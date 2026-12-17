@@ -171,6 +171,21 @@ pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
     )
 }
 
+/// The peer's refusal as the daemon relayed it, as a typed [`Refused`]: its
+/// words and the code and name its frame carried.
+pub(crate) fn from_client(said: tunlion_client::PeerRefusal) -> filament_peerloop::refusal::Refused {
+    filament_peerloop::refusal::Refused {
+        reason: said.reason,
+        code: said.code.as_deref().and_then(Code::from_wire),
+        as_name: said.as_name,
+    }
+}
+
+/// [`explain`] for a refusal the peer sent: its own code and name.
+pub(crate) fn explain_refused(verb: &str, peer: &str, refused: &filament_peerloop::refusal::Refused) -> String {
+    explain(verb, peer, &refused.reason, refused.code, refused.as_name.as_deref().or(name_from_reason(&refused.reason).as_deref()))
+}
+
 /// The refusal heads: the only place the words "refused" and "denied by" are
 /// put in front of a reason. `'peer' refused verb: why`, as printed when a
 /// peer said no; `verb refused by 'peer'`, the title of a problem block; and
@@ -211,23 +226,7 @@ pub(crate) fn remedy(code: Code, peer: &str, me: &str) -> (String, Option<String
 /// [`remedy`], with the re-invite read from the refusal's reason string: the
 /// one form every path has, so every path gives the same remedy.
 pub(crate) fn remedy_from_reason(code: Code, peer: &str, me: &str, reason: &str) -> (String, Option<String>) {
-    if let Some(text) = owner_device_shell_text(reason, peer, me) {
-        return (text, None);
-    }
     remedy_with(code, peer, me, reinvite_from_reason(reason).as_ref())
-}
-
-/// The remedy for a shell an owner device refused for want of a grant: in
-/// prose, naming both devices, with no command (the grant is made on that
-/// device, by its owner). `None` for any other reason. Pure.
-pub(crate) fn owner_device_shell_text(reason: &str, peer: &str, me: &str) -> Option<String> {
-    let text = filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::OwnerShell).text("x");
-    let why = text.strip_prefix("x refused: ")?;
-    reason.trim().ends_with(why).then(|| {
-        format!(
-            "'{peer}' is a primary device: it opens a shell only to a device granted one on '{peer}' itself. Its owner can grant '{me}' a shell there; nothing on this device needs to change."
-        )
-    })
 }
 
 /// [`remedy`], with what the acceptor said about an ended invitation.
@@ -366,6 +365,12 @@ pub(crate) fn remedy_for(
         // `add --for <me> --allow shell` alone dead-ended on this device. The
         // steps that work are the full re-enrolment, each on the machine that
         // runs it (cli/tests/reenrol-advice-gates.sh follows them).
+        Code::OwnerShell => (
+            format!(
+                "'{peer}' is a primary device: it opens a shell only to a device granted one on '{peer}' itself. Its owner can grant '{me}' a shell there; nothing on this device needs to change."
+            ),
+            None,
+        ),
         Code::Ceiling => (
             format!(
                 "shell is outside this device's invitation ceiling, and a grant cannot widen one. \
@@ -422,8 +427,8 @@ pub(crate) fn lockdown_lines(peer: &str) -> [String; 2] {
 }
 
 /// The lockdown text when `reason` is a lockdown refusal, else `None`.
-pub(crate) fn lockdown_refusal(peer: &str, reason: &str) -> Option<[String; 2]> {
-    (code_from_reason(reason) == Some(Code::Lockdown)).then(|| lockdown_lines(peer))
+pub(crate) fn lockdown_refusal(peer: &str, refused: &filament_peerloop::refusal::Refused) -> Option<[String; 2]> {
+    (refused.code == Some(Code::Lockdown)).then(|| lockdown_lines(peer))
 }
 
 fn lockdown_text_raw(peer: &str) -> String {
@@ -594,9 +599,6 @@ pub(crate) fn explain_with(
     // The frame's fields when it had them, else what the reason carries:
     // the same acceptor record either way.
     let reinvite = reinvite.cloned().or_else(|| reinvite_from_reason(&reason));
-    if let Some(text) = owner_device_shell_text(&reason, peer, &me) {
-        return format!("{head}\n  {text}");
-    }
     match remedy_with(code, peer, &me, reinvite.as_ref()) {
         (text, Some(cmd)) => format!("{head}\n  {text}\n    {cmd}"),
         (text, None) => format!("{head}\n  {text}"),
@@ -607,12 +609,13 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 13] = [
+    const ALL: [Code; 14] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
         Code::Revoked,
         Code::CertRevoked,
+        Code::OwnerShell,
         Code::Ceiling,
         Code::UserDropUnavailable,
         Code::Account,
@@ -707,7 +710,7 @@ mod tests {
         let _cfg = crate::tests::scratch_config_dir("an_owner_device_refusal_names_devices_an");
         let v = filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::OwnerShell);
         let r = filament_peerloop::refusal::Refusal::from_verdict(v, "shell", Some("laptop".into()));
-        assert_eq!(r.code, Code::NotGranted);
+        assert_eq!(r.code, Code::OwnerShell);
         let text = explain("exec", "desk", &r.reason, Some(r.code), Some("laptop"));
         let want = "'desk' is a primary device: it opens a shell only to a device granted one on 'desk' itself. Its owner can grant 'laptop' a shell there; nothing on this device needs to change.";
         assert_eq!(text.lines().nth(1).map(str::trim), Some(want), "{text}");
@@ -720,7 +723,8 @@ mod tests {
             "shell",
             Some("laptop".into()),
         );
-        assert_eq!(owner_device_shell_text(&none.reason, "desk", "laptop"), None);
+        assert_eq!(none.code, Code::NotGranted);
+        assert_ne!(remedy_from_reason(none.code, "desk", "laptop", &none.reason).0, want);
     }
 
     #[test]

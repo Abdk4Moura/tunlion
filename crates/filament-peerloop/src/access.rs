@@ -1943,7 +1943,7 @@ mod tests {
                     let _=self.controls.send(v.clone());
                     if v["type"]=="l2-close" {
                         let peer=self.peer.lock().unwrap().upgrade();
-                        if let (Some(peer),Some(sid))=(peer,crate::l2::wire_sid(v)) { peer.on_close(sid,v["err"].as_str()).await; }
+                        if let (Some(peer),Some(sid))=(peer,crate::l2::wire_sid(v)) { peer.on_close(sid,crate::refusal::Refused::from_close(v)).await; }
                     }Ok(())
                 }
                 async fn send_frame(&self,sid:u32,_:u64,payload:&[u8])->anyhow::Result<()> {
