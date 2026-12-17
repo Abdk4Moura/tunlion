@@ -123,7 +123,8 @@ on_daemon_link() { # $1 = charlie log line count before the attempt
 }
 
 say "W: repeated through bravo's daemon link, x$W_REPS"
-for i in $(seq 1 "$W_REPS"); do
+# W_REPS attempts, each asserted: the repetition is the test, not a retry.
+for ((i = 1; i <= W_REPS; i++)); do
   mark=$(wc -l <"$WORK/up-charlie.log")
   try_shell "W$i" SHELL-MARK-W
   if on_daemon_link "$mark"; then assert_refused "W$i" SHELL-MARK-W
@@ -136,7 +137,8 @@ say "G: the refusal is the grant decision, not a broken link"
 try_shell G SHELL-MARK-G
 if [ "$(fs_rc)" = 0 ] && grep -q SHELL-MARK-G "$WORK/G.out"; then ok "gateG1: shell runs once charlie granted it"
 else bad "gateG1: granted shell rc=$(fs_rc): $(tail -4 "$WORK/G.out" | tr '\n' ' ')"; fi
-for i in $(seq 1 "$W_REPS"); do
+# W_REPS attempts, each asserted: the repetition is the test, not a retry.
+for ((i = 1; i <= W_REPS; i++)); do
   mark=$(wc -l <"$WORK/up-charlie.log")
   try_shell "GW$i" SHELL-MARK-GW
   if [ "$(fs_rc)" = 0 ] && grep -q SHELL-MARK-GW "$WORK/GW$i.out" && on_daemon_link "$mark"; then ok "gateGW$i: granted shell over bravo's daemon link"

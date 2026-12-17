@@ -87,8 +87,14 @@ start_runner() {
 # $1 = box config dir, $2 = its log: wait until the box has joined and says
 # what it gives the owner's devices (the one line the join prints).
 runner_grant() {
-  local i
-  for i in $(seq 1 30); do grep -qs "devices may use this box for: files, shell" "$2" && return 0; sleep 1; done
+  local fd tailpid
+  # The log from its first line, followed as it grows, under one deadline.
+  exec {fd}< <(exec timeout 30 tail -n +1 -F "$2" 2>/dev/null)
+  tailpid=$!
+  if grep -qm1 -F "devices may use this box for: files, shell" <&"$fd"; then
+    kill "$tailpid" 2>/dev/null; exec {fd}<&-; return 0
+  fi
+  exec {fd}<&-
   bad "setup: $(basename "$1") never said it serves the owner's devices: $(tail -3 "$2" | tr '\n' ' ')"
 }
 
