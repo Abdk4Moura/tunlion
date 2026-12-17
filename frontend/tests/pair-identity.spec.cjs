@@ -146,8 +146,19 @@ async function device(browser, ctxOpts, name, route, seedRecords) {
     if (!m) return text.slice(0, 8);
     try {
       const arr = JSON.parse(m[2]);
-      const inner = arr[1] && typeof arr[1] === 'object' && arr[1].data && arr[1].data.type;
-      return `${arr[0]}${inner ? ':' + inner : ''}`;
+      const data = arr[1] && typeof arr[1] === 'object' && arr[1].data;
+      const inner = data && data.type;
+      // A candidate's kind and whether its address is an mDNS name or an IP,
+      // never the address itself.
+      let cand = '';
+      const line = data && data.candidate && (data.candidate.candidate || '');
+      if (line) {
+        const f = line.split(' ');
+        const typ = (line.match(/ typ (\w+)/) || [])[1] || '?';
+        const addr = f[4] || '';
+        cand = ` ${f[2] || '?'} ${typ} ${/\.local$/.test(addr) ? 'mdns' : addr.includes(':') ? 'ip6' : 'ip4'}`;
+      }
+      return `${arr[0]}${inner ? ':' + inner : ''}${cand}`;
     } catch { return text.slice(0, 24); }
   };
   page.on('websocket', (ws) => {
