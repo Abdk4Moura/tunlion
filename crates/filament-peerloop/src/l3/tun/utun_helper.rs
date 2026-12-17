@@ -618,11 +618,11 @@ impl HelperClient {
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
     }
 
+    /// Blocking: from a thread outside the runtime or a blocking-pool thread.
+    /// A runtime worker is refused by `blocking_recv` itself (it panics there),
+    /// and nowhere else: a handle being reachable (`Handle::try_current`) is
+    /// also true on the blocking pool, where waiting is what it is for.
     pub fn request_blocking(&self, req: impl Into<String>) -> anyhow::Result<()> {
-        assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "HelperClient::request_blocking must not be called from a Tokio runtime; use request().await"
-        );
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(HelperOp::Request {
@@ -635,10 +635,6 @@ impl HelperClient {
     }
 
     pub fn open_blocking(&self, cidr: &str, mtu: u32) -> anyhow::Result<(std::os::fd::OwnedFd, String)> {
-        assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "HelperClient::open_blocking must not be called from a Tokio runtime; use open().await"
-        );
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(HelperOp::Open {
@@ -1050,6 +1046,22 @@ mod shell {
 
 #[cfg(test)]
 mod tests {
+    /// A blocking request from a blocking-pool thread is legal and answered:
+    /// that thread has a runtime handle but is not one of its workers. (A
+    /// macOS names rebuild made this call there and the client asserted no
+    /// handle, panicking every kernel-mode daemon.)
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocking_request_is_answered_on_the_blocking_pool() {
+        let client = HelperClient::spawn_with(|op| {
+            if let HelperOp::Request { reply, .. } = op {
+                let _ = reply.send(Ok(()));
+            }
+        });
+        let got = tokio::task::spawn_blocking(move || client.request_blocking("dns clear")).await;
+        assert!(matches!(got, Ok(Ok(()))), "{:?}", got.map(|r| r.map_err(|e| e.to_string())));
+    }
+
     use super::*;
 
     fn p(s: &str) -> Prefix {
