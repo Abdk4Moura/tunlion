@@ -636,6 +636,9 @@ mod imp {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        // The unix `sun_path` bound: a named pipe's name is a hash of the
+        // path, so Windows has no path length to keep under.
+        #[cfg(unix)]
         #[test]
         fn control_sock_path_ends_with_socket_name() {
             let _cfg = crate::tests::scratch_config_dir("control_sock_path_ends_with_socket_name");
@@ -652,6 +655,9 @@ mod imp {
             );
         }
 
+        // The unix `sun_path` bound: a named pipe's name is a hash of the
+        // path, so Windows has no path length to keep under.
+        #[cfg(unix)]
         #[test]
         fn an_overlong_config_dir_gets_a_short_private_socket_path() {
             // The first-time-user sandbox that found this was 110 bytes deep.

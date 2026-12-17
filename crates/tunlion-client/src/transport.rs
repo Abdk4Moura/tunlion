@@ -875,6 +875,14 @@ mod tests {
         theirs.shutdown().await.unwrap();
         assert!(!probe.peer_hung_up(), "a half-close is stdin EOF, not a hangup");
         drop(theirs);
+        // The probe is a poll (the daemon asks every 500 ms). On Windows the
+        // far end's handle closes when its cancelled overlapped read completes
+        // on the reactor, a moment after the drop, so the closed peer shows by
+        // a later poll; on unix it shows at once.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !probe.peer_hung_up() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert!(probe.peer_hung_up(), "a closed peer is a hangup");
         drop(ours);
     }
