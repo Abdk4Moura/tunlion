@@ -1488,6 +1488,13 @@ pub(crate) fn warm_route_kind(value: Option<&Value>, key: Option<[u8; 32]>) -> O
     filament_peerloop::warm_view::WarmView::parse(value?).route_kind(&key?)
 }
 
+/// The words for [`warm_route_kind`]'s route ("local network", "direct",
+/// "relayed"), for `devices --json`: the desktop shows these and computes
+/// none of its own.
+pub(crate) fn warm_route_shown(value: Option<&Value>, key: Option<[u8; 32]>) -> Option<&'static str> {
+    filament_peerloop::warm_view::WarmView::parse(value?).route_shown(&key?)
+}
+
 fn pending_request_count(value: Option<&Value>) -> usize {
     value
         .and_then(|v| v.get("requests"))

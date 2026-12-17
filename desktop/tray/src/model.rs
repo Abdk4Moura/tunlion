@@ -68,6 +68,9 @@ pub struct Dev {
     /// None: the daemon did not say (never coerced to offline).
     pub online: Option<bool>,
     pub route: Option<String>,
+    /// The route in words, as the CLI says it ("local network", "direct",
+    /// "relayed"); shown, never computed here.
+    pub route_shown: Option<String>,
     pub last_seen: Option<u64>,
 }
 
@@ -136,13 +139,11 @@ fn seen(now: u64, t: Option<u64>) -> String {
     format!("last seen {ago}")
 }
 
-/// "local network" or "online, relayed" or "online": the route in the one
-/// words (`api_types::route_shown`), with the tray's "online" in front of all
-/// but the local network.
-fn route_word(r: &Option<String>) -> String {
-    match r.as_deref().and_then(tunlion_desktop_common::api_types::route_shown) {
-        Some("local network") => "local network".to_string(),
-        Some(shown) => format!("online, {shown}"),
+/// "online, relayed" or "online": the words the CLI said for the route
+/// (`routeShown` in `devices --json`), after the tray's "online".
+fn route_word(shown: &Option<String>) -> String {
+    match shown {
+        Some(w) => format!("online, {w}"),
         None => "online".to_string(),
     }
 }
@@ -261,7 +262,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         .devices
         .iter()
         .map(|d| Item::Action {
-            label: format!("{} · {}", d.name, match d.online { Some(true) => route_word(&d.route), Some(false) => seen(c.snap.now, d.last_seen), None => "status unknown".to_string() }),
+            label: format!("{} · {}", d.name, match d.online { Some(true) => route_word(&d.route_shown), Some(false) => seen(c.snap.now, d.last_seen), None => "status unknown".to_string() }),
             cmd: Cmd::Open(View::Window(format!("device={}", d.name))),
         })
         .collect();
@@ -387,7 +388,7 @@ mod tests {
                 phone_available: false,
                 verb: "requests".into(),
             }),
-            devices: vec![Dev { name: "phone".into(), online: Some(true), route: Some("lan".into()), last_seen: None }],
+            devices: vec![Dev { name: "phone".into(), online: Some(true), route: Some("lan".into()), route_shown: Some("local network".into()), last_seen: None }],
             me: Some("laptop".into()),
             now: 100,
             ..Default::default()

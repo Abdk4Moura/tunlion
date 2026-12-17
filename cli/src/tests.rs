@@ -5834,6 +5834,11 @@ fn the_cli_reads_one_link_per_key_never_per_name() {
     assert_eq!(warm_route_kind(v, Some(key(2))), Some("lan"));
     assert_eq!(warm_route_kind(v, Some(key(3))), None);
     assert_eq!(warm_route_kind(v, None), None, "no key matches no link");
+    // The words travel with the kind in `devices --json` (`routeShown`): the
+    // desktop shows them and makes none.
+    assert_eq!(warm_route_shown(v, Some(key(1))), Some("relayed"));
+    assert_eq!(warm_route_shown(v, Some(key(2))), Some("local network"));
+    assert_eq!(warm_route_shown(v, Some(key(3))), None);
     assert_eq!(warm_device_route(v, Some(key(2))).as_deref(), Some("lan"));
     assert_eq!(warm_device_route(v, Some(key(1))), None, "the human row calls out only lan");
     assert_eq!(crate::device_view::presence(v, Some(key(1))), Some(true));

@@ -37,6 +37,9 @@ pub struct Device {
     pub online: Option<bool>,
     /// `lan`, `direct` or `relay` while a link is held.
     pub route: Option<String>,
+    /// The route in words, as the CLI says it ("local network", "direct",
+    /// "relayed"): shown, never computed here.
+    pub route_shown: Option<String>,
     /// FLEET, MESH, NEEDS REVIEW, PAIRED, EXTERNAL, EPHEMERAL.
     pub tier: String,
     /// What it may do on this device now (the gate's effective set).
@@ -121,6 +124,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 mark: (!removed.is_empty()).then(|| format!("Its name has hidden characters ({removed}).")),
                 online: d["online"].as_bool(),
                 route: d["route"].as_str().map(str::to_string),
+                route_shown: d["routeShown"].as_str().map(str::to_string),
                 tier: d["tier"].as_str().unwrap_or_default().to_string(),
                 caps: d["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect(),
                 last_seen: d["lastSeen"].as_u64(),
@@ -185,20 +189,14 @@ pub fn span_words(secs: u64) -> String {
     }
 }
 
-/// The route as people read it ("local network", "direct", "relayed"): the
-/// one words, `api_types::route_shown`; a word it does not know is shown as is.
-pub fn route_word(r: &str) -> &str {
-    tunlion_desktop_common::api_types::route_shown(r).unwrap_or(r)
-}
-
 /// The status in words, always beside the dot: "online · direct", "online
 /// · relayed", "offline · last seen 3 hours ago", "not reached from here
 /// yet".
 pub fn status_line(d: &Device, now: u64) -> String {
     let lock = if d.lockdown == Some(true) { " · locked down" } else { "" };
     let s = match d.online {
-        Some(true) => match d.route.as_deref() {
-            Some(r) => format!("online · {}", route_word(r)),
+        Some(true) => match d.route_shown.as_deref() {
+            Some(w) => format!("online · {w}"),
             None => "online".into(),
         },
         Some(false) => match d.last_seen {
@@ -217,7 +215,7 @@ pub fn short_status(d: &Device, now: u64) -> String {
         return "locked down".into();
     }
     match d.online {
-        Some(true) => d.route.as_deref().map(route_word).unwrap_or("online").to_string(),
+        Some(true) => d.route_shown.clone().unwrap_or_else(|| "online".to_string()),
         Some(false) => d.last_seen.map(|t| ago(now.saturating_sub(t))).unwrap_or_else(|| "offline".into()),
         None => "not reached yet".into(),
     }
@@ -422,8 +420,8 @@ pub fn glance(d: &Device, rtt_ms: Option<u64>, now: u64) -> Vec<(String, String)
     let mut f = vec![];
     match d.online {
         Some(true) => {
-            if let Some(r) = d.route.as_deref() {
-                f.push(("Route".into(), crate::upper_first(route_word(r))));
+            if let Some(w) = d.route_shown.as_deref() {
+                f.push(("Route".into(), crate::upper_first(w)));
             }
             if let Some(ms) = rtt_ms {
                 f.push(("Latency".into(), format!("{ms} ms")));
@@ -1727,11 +1725,11 @@ mod tests {
 
     fn devs() -> Vec<Device> {
         devices(&json!({"data": {"devices": [
-            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "caps": ["shell", "transfer"], "state": "active", "lastSeen": 9990, "capEnds": {}, "accessUntil": null, "address": "fd00::1", "mesh": "studio.lion", "ephemeral": false},
-            {"name": "nas", "tier": "FLEET", "online": true, "route": "lan", "caps": ["transfer", "mount"], "state": "active", "capEnds": {"mount": 5000}},
+            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "routeShown": "direct", "caps": ["shell", "transfer"], "state": "active", "lastSeen": 9990, "capEnds": {}, "accessUntil": null, "address": "fd00::1", "mesh": "studio.lion", "ephemeral": false},
+            {"name": "nas", "tier": "FLEET", "online": true, "route": "lan", "routeShown": "local network", "caps": ["transfer", "mount"], "state": "active", "capEnds": {"mount": 5000}},
             {"name": "jane", "tier": "PAIRED", "online": false, "route": null, "caps": ["transfer"], "state": "active", "lastSeen": 2800},
             {"name": "ci-1", "tier": "EPHEMERAL", "online": false, "caps": [], "state": "expired", "ephemeral": true},
-            {"name": "dvps", "tier": "FLEET", "online": true, "route": "relay", "caps": [], "state": "active"},
+            {"name": "dvps", "tier": "FLEET", "online": true, "route": "relay", "routeShown": "relayed", "caps": [], "state": "active"},
             {"tier": "FLEET"}
         ]}}))
     }
@@ -1835,17 +1833,15 @@ mod tests {
         assert_eq!(span_words(3601), "2 hours");
         assert_eq!(span_words(86_400), "1 day");
         assert_eq!(span_words(86_401), "2 days");
-        assert_eq!(route_word("lan"), "local network");
-        assert_eq!(route_word("relay"), "relayed");
     }
 
     fn fleet_json() -> Vec<Device> {
         devices(&json!({"data": {"devices": [
-            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "lockdown": true},
+            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "routeShown": "direct", "lockdown": true},
             {"name": "laptop", "tier": "FLEET", "online": false, "lastSeen": 1000},
             {"name": "mini", "tier": "MESH", "online": null},
             {"name": "guest-box", "tier": "EPHEMERAL", "online": true, "ephemeral": true},
-            {"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "route": "relay"},
+            {"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "route": "relay", "routeShown": "relayed"},
             {"name": "phone", "tier": "PAIRED", "online": false},
             {"name": "devbox", "tier": "NEEDS REVIEW", "online": false},
             {"name": "0c4f1a9e2b7d8a3c5e61", "tier": "KEY", "online": true, "ephemeral": true, "membership": {"groups": ["ci"]}},

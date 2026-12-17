@@ -24,20 +24,6 @@ use serde::{Deserialize, Serialize};
 /// does not understand instead of misreading it.
 pub const API_VERSION: u32 = 1;
 
-/// The route of a link as people read it, from its kind word (`lan`, `direct`,
-/// `relay`, as `devices --json` carries it): "local network", "direct",
-/// "relayed". `None` for a word it does not know, so a caller says only that
-/// the device is online. The one place these words are made: the tray, the
-/// popover and the window all ask here.
-pub fn route_shown(kind: &str) -> Option<&'static str> {
-    match kind {
-        "lan" | "local" | "local network" => Some("local network"),
-        "relay" | "relayed" => Some("relayed"),
-        "direct" => Some("direct"),
-        _ => None,
-    }
-}
-
 /// One ask that waits on this device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ask {

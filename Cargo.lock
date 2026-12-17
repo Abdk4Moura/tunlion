@@ -4503,8 +4503,6 @@ version = "0.0.0"
 dependencies = [
  "filament-pair",
  "proc-macro2",
- "serde",
- "tunlion-peerloop",
  "tunlion-source-scan",
 ]
 

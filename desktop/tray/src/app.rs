@@ -110,6 +110,7 @@ pub fn parse_devices(v: &serde_json::Value) -> Vec<Dev> {
                         // null stays unknown: the CLI says offline only when the daemon answered.
                         online: x.get("online").and_then(|o| o.as_bool()),
                         route: x.get("route").and_then(|r| r.as_str()).map(str::to_string),
+                        route_shown: x.get("routeShown").and_then(|r| r.as_str()).map(str::to_string),
                         last_seen: x.get("lastSeen").and_then(|t| t.as_u64()),
                     })
                 })
