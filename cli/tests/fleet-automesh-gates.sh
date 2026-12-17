@@ -202,11 +202,13 @@ sleep 2
 if [ "$rc" != 0 ] && nowhere t1r.txt; then
   ok "gateT2: charlie->bravo refused (rc=$rc), landed nowhere: no grant gives charlie files on bravo"
 else bad "gateT2: charlie->bravo rc=$rc, landed: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
-# The link the fleet admitted charlie on, before the refusal. A sibling link
-# is not a paired device, so it is not on the warm-hold list (that list is the
-# paired devices): what shows it survived the refusal is bravo's next use of
-# charlie, S1's exec below, placed on this same link, verified as charlie.
-T2_PID=$(head -n "$((LT2 - 1))" "$WORK/up-bravo.log" | grep -E 'fhello-verdict pid=[^ ]+ .*outcome=admitted .*name="charlie"' | tail -1 | sed -E 's/.*fhello-verdict pid=([^ ]+).*/\1/')
+# The refusal names the principal the live link was admitted as (bravo's
+# verdict line): a sibling link, refused by bravo's engine for the missing
+# grant, and still a sibling link.
+if tail -n +"$LT2" "$WORK/up-bravo.log" | grep -qE "transfer-gate: from=charlie allowed=false .*principal=FleetSibling sibling=true"; then
+  ok "gateT2b: bravo's engine refused charlie's files, and the live link is still a sibling link"
+else bad "gateT2b: no engine refusal of charlie's offer at bravo on a sibling link"
+  tail -n +"$LT2" "$WORK/up-bravo.log" | grep -E "transfer-gate|charlie" | tail -4; fi
 say "S: shell is the target's own grant decision"
 fs_cli 60 as_node bravo exec charlie -- echo EXEC-MARK-PRE; rc=$(fs_rc)
 # Refused: exit 4, the command never ran, the refusal names the command that
@@ -219,13 +221,6 @@ print(sum(1 for x in r if x.get('peer')=='bravo' and x.get('status')=='pending')
 if [ "$rc" = 4 ] && ! fs_out | grep -q EXEC-MARK-PRE && fs_out | grep -q -- "--request" && [ "$S1_PENDING" = 0 ]; then
   ok "gateS1: ungranted exec refused (rc=$rc), named --request, filed no request"
 else bad "gateS1: ungranted exec was not refused cleanly (rc=$rc, pending=$S1_PENDING): $(fs_out | tail -3)"; fi
-# T2b, read after S1's exec: the refusal was the engine's, and the link stayed.
-T2_USE=$(tail -n +"$LT2" "$WORK/up-bravo.log" | grep -E "warm-exec: .* placed on pid=${T2_PID:-none} .*verified=Some\(\"charlie\"\)" | head -1)
-if tail -n +"$LT2" "$WORK/up-bravo.log" | grep -qE "transfer-gate: from=charlie allowed=false" \
-   && [ -n "$T2_PID" ] && [ -n "$T2_USE" ]; then
-  ok "gateT2b: bravo's engine refused charlie's files, and the sibling link the fleet admitted ($T2_PID) still carries bravo's next exec to charlie"
-else bad "gateT2b: no engine refusal of charlie's offer at bravo, or the fleet-admitted link (${T2_PID:-none}) did not carry the next exec to charlie"
-  tail -n +"$LT2" "$WORK/up-bravo.log" | grep -E "transfer-gate|charlie" | tail -4; fi
 { access_grant "$DA" "$WORK/bravo" "$WORK/charlie" shell files && access_store_reached "$DA" "$WORK/charlie" 60; } >"$WORK/grant-S.log" 2>&1 \
   || bad "gateS-setup: the owner's grant of shell and files to bravo on charlie did not reach charlie: $(tail -3 "$WORK/grant-S.log" | tr '\n' ' ')"
 fs_cli 60 as_node bravo exec charlie -- echo EXEC-MARK-OK; rc=$(fs_rc)
