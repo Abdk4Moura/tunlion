@@ -31,6 +31,8 @@ start_backend
 init_owner "$DA"
 start_acceptor "$DA"
 enroll_delegate bravo --allow shell
+# bravo is one of alpha's devices: its verbs ride its own daemon's link (a member is never dialed cold).
+start_member "$WORK/bravo" bravo
 
 # A counter server on the acceptor host (127.0.0.1:$COUNTER_PORT): each fresh
 # TICK-N proves continuous data-plane liveness, not a buffer replay.
