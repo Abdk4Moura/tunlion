@@ -895,7 +895,13 @@ fn code_ceremony(bin: &Path, server: &str, owner: &Path, subject: &Path, expect_
     let mut offer = Command::new(bin);
     offer
         .env("TUNLION_CONFIG_DIR", owner)
-        .args(["--server", server, "--json", "add", "--for", "device", "--via", "code"]);
+        .args(["--server", server, "--json", "add", "--for", "device", "--via", "code"])
+        // `add --json` is a program showing the code: its stdin is held by the
+        // program, and a stdin that ends withdraws the code. This harness is that
+        // program, so it holds the pipe open until the child is dropped (a CI
+        // runner hands its children an already-closed pipe, which ended every code
+        // the moment it was minted).
+        .stdin(Stdio::piped());
     if let Some(k) = expect_key {
         offer.args(["--expect-key", k]);
     }
