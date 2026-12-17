@@ -702,6 +702,8 @@ fi
 # ================================================================== GATE RESTART-B
 # A second spoke granted files only: exec must be refused with the engine's
 # no-grant reason, proving the grant (not mere membership) is what authorizes.
+# alpha is a primary device, so the engine's no-grant reason is OwnerShell
+# (access_gate: "it opens a shell only to a device granted one on it").
 SPOKE2=spoke2
 DS2="$WORK/$SPOKE2"
 enroll_delegate "$SPOKE2" --allow transfer
@@ -713,7 +715,7 @@ rcAB=$?
 echo "## (authoritative uncovered exec) rc=$rcAB out='$OUTAB'"
 if [ "$rcAB" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTAB" \
-   && grep -q "shell refused: no grant allows it" "$WORK/up-auth.log"; then
+   && grep -q "shell refused: this is a primary device, and it opens a shell only to a device granted one on it" "$WORK/up-auth.log"; then
   ok "gateRESTART-B: exec without a shell grant refused (no-grant reason, no output)"
 else
   echo "-- AB.err --"; cat "$WORK/AB.err"
