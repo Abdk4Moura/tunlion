@@ -111,6 +111,12 @@ def scan_diff(diff_text: str) -> list[dict]:
             new_lineno = int(m.group(1)) if m else 0
             window = []
             current_step = None
+            # A hunk that starts below `jobs:` carries no such line, but git
+            # names the enclosing top-level key in its header. Without this the
+            # job of every line in it is unknown, and a new job's timeout read
+            # as a raise over any step timeout removed from another hunk.
+            in_jobs = raw.rsplit("@@", 1)[-1].strip() == "jobs:"
+            current_job = None
             continue
         if current_file is None or raw.startswith(("---", "diff --git", "index ", "\\")):
             continue

@@ -80,4 +80,23 @@ check("try-finally wording without a loop is allowed",
       diff_of("cli/tests/cli_integration/x_tests.rs", ["    assert!(result.is_ok());"]),
       False)
 
+
+def two_hunk_diff():
+    """A step's timeout leaves one hunk and a new job lands in the next. Git
+    names the enclosing top-level key in each hunk header, which is all a hunk
+    that starts below `jobs:` says about where it is."""
+    path = ".github/workflows/x.yml"
+    return "\n".join([
+        f"diff --git a/{path} b/{path}", f"+++ b/{path}",
+        "@@ -10,3 +10,1 @@ jobs:",
+        "-        timeout-minutes: 25",
+        "@@ -50,1 +40,3 @@ jobs:",
+        "+  moved-job:",
+        "+    timeout-minutes: 30",
+    ]) + "\n"
+
+
+check("a new job's timeout below a hunk header is not compared to a step's",
+      two_hunk_diff(), False)
+
 print("test_check_test_allowances: all fixtures pass")
