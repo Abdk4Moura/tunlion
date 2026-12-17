@@ -408,8 +408,8 @@ pub fn intro_hub_is_same_owner(records: &[serde_json::Value], hub: &str, owner: 
     let Some(owner) = owner else { return false };
     let want = hex::encode(owner);
     records.iter().any(|r| {
-        r["name"].as_str() == Some(hub)
-            && r["deviceCert"]["userPub"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(&want))
+        crate::recv::store::record_label(&r) == Some(hub)
+            && crate::recv::store::record_user_key_hex(r).is_some_and(|u| u.eq_ignore_ascii_case(&want))
             && !crate::recv::store::record_is_revoked(r)
     })
 }
@@ -425,10 +425,10 @@ mod tests {
         let owner = [7u8; 32];
         let cert = |u: [u8; 32]| json!({"userPub": hex::encode(u), "devicePub": hex::encode([1u8; 32])});
         let records = vec![
-            json!({"name": "laptop", "deviceCert": cert(owner)}),
-            json!({"name": "carol", "deviceCert": cert([8u8; 32])}),
-            json!({"name": "plain"}),
-            json!({"name": "cut", "deviceCert": cert(owner), "certRevoked": true}),
+            json!({"label": "laptop", "deviceCert": cert(owner)}),
+            json!({"label": "carol", "deviceCert": cert([8u8; 32])}),
+            json!({"label": "plain"}),
+            json!({"label": "cut", "deviceCert": cert(owner), "certRevoked": true}),
         ];
         assert!(intro_hub_is_same_owner(&records, "laptop", Some(owner)));
         assert!(!intro_hub_is_same_owner(&records, "carol", Some(owner)), "someone else's device");

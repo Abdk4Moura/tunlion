@@ -63,7 +63,8 @@ timeout 30 env TUNLION_CONFIG_DIR="$DN" "$BIN" --server "$SERVER" up --dir "$WOR
 # Control: only a code-paired device, no identity. This is the receive-only
 # daemon every pair-secret gate runs, and it must still start.
 DP="$WORK/np"; mkdir -p "$DP"
-printf '[{"name":"peer","secret":"%s"}]\n' "$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$DP/devices.json"
+printf pairings-by-key-1 > "$DP/devices.format"
+printf '[{"label":"peer","secret":"%s"}]\n' "$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$DP/devices.json"
 timeout 40 env TUNLION_CONFIG_DIR="$DP" "$BIN" --server "$SERVER" up --detach --dir "$WORK/np-drop" >"$WORK/n3.log" 2>&1; rn3=$?
 PPID3=$(cat "$DP/up.pid" 2>/dev/null)
 env TUNLION_CONFIG_DIR="$DP" "$BIN" down -y >/dev/null 2>&1

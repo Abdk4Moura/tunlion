@@ -709,19 +709,9 @@ async fn mesh_peer_for(host: &str) -> Option<String> {
 /// True when `peer` names a paired device, by name or by the DNS spelling
 /// of it (lowercase, anything but letters, digits, '-' and '.' as '-').
 fn mesh_peer_known(peer: &str) -> bool {
-    let norm = |s: &str| -> String {
-        s.chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c.to_ascii_lowercase() } else { '-' })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_string()
-    };
-    let want = norm(peer);
-    crate::devices_load()
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case(peer) || norm(n.as_str()) == want)
-        // A member the owner made is reached over the daemon's link.
-        || crate::device_names::is_key_member_only(peer)
+    // The one resolver reads a name the way the proxy spells it (sanitized,
+    // case-folded); a member the owner made is reached over the daemon's link.
+    crate::device_names::is_reachable_name(peer)
 }
 
 /// Which proxy protocol is waiting for the CONNECT answer.

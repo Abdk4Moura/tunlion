@@ -12,7 +12,7 @@
 //! here and re-exported from the crate root in one unconditional group. The stray
 //! #[test] fn that sat between mint_capability and mark_lapsed_now stayed in main.rs.
 use crate::device_view::device_cert_revoked;
-use crate::devices_store::{devices_load, with_devices_mut};
+use crate::devices_store::with_devices_mut;
 use crate::{
     DeadlineClock, PRINCIPAL_STATE_LAPSED, fleet_ui, identity, ui,
 };
@@ -140,7 +140,7 @@ pub(crate) fn gate_settle_ms() -> u64 {
 /// consult this marker before granting fleet trust; expiry remains separate.
 pub(crate) fn set_device_cert_revoked(name: &str, revoked: bool) -> Result<()> {
     with_devices_mut(|arr| {
-        let Some(device) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) else {
+        let Some(device) = arr.iter_mut().find(|d| filament_peerloop::recv::store::record_label(&d) == Some(name)) else {
             bail!("device '{name}' is not in the device store");
         };
         device["certRevoked"] = json!(revoked);
@@ -158,10 +158,10 @@ pub(crate) fn set_device_revoked(name: &str, revoked: bool) -> Result<()> {
     let record = store
         .devices_records()
         .into_iter()
-        .find(|record| record["name"].as_str() == Some(name));
+        .find(|record| filament_peerloop::recv::store::record_label(&record) == Some(name));
     let cert = record
         .as_ref()
-        .and_then(|record| identity::DeviceCert::from_json(&record["deviceCert"]));
+        .and_then(|record| filament_peerloop::recv::store::record_cert(&record));
     let now = crate::identity::now_secs();
     let plan = match (record.as_ref(), revoked) {
         (Some(record), true) => filament_peerloop::removal::plan_removal(
@@ -257,7 +257,7 @@ pub(crate) fn principal_ceiling_for(name: &str) -> Option<Vec<String>> {
     let arr = crate::devices_store::store().devices_records();
     let record = arr
         .iter()
-        .find(|d| d["name"].as_str() == Some(name))?;
+        .find(|d| filament_peerloop::recv::store::record_label(&d) == Some(name))?;
     filament_peerloop::recv::store::delegated_ceiling(record)
 }
 
@@ -287,7 +287,7 @@ impl DelegatedAccess {
 /// has already ended: fail closed.
 pub(crate) fn delegated_access_from_record(record: &Value) -> Option<DelegatedAccess> {
     let ceiling: Vec<String> = filament_peerloop::recv::store::delegated_ceiling(record)?;
-    let cert_expires = identity::DeviceCert::from_json(&record["deviceCert"])
+    let cert_expires = filament_peerloop::recv::store::record_cert(&record)
         .map(|c| c.expires)
         .unwrap_or(0);
     let (mut deadline, mut clock) = effective_principal_deadline(
@@ -406,7 +406,7 @@ fn enrol_lapsed(end: Option<u64>, now: u64) -> Option<LiveCut> {
 pub(crate) fn peer_liveness_alive(idev: Option<&[u8; 32]>) -> Option<bool> {
     let idev = idev?;
     let record = crate::devices_store::store().devices_find_by_device_pub(idev)?;
-    let cert = identity::DeviceCert::from_json(&record["deviceCert"])?;
+    let cert = filament_peerloop::recv::store::record_cert(&record)?;
     let now = crate::identity::now_secs();
     if cert.verify(now).is_err() {
         return Some(false);
@@ -530,7 +530,7 @@ mod delegated_access_tests {
     #[test]
     fn the_invitation_end_binds_even_past_a_renewed_cert() {
         let r = record(1_000 + 394, 1_000 + 240);
-        if crate::identity::DeviceCert::from_json(&r["deviceCert"]).is_none() {
+        if filament_peerloop::recv::store::record_cert(&r).is_none() {
             // The fixture must parse, or the test proves nothing.
             panic!("fixture certificate does not parse");
         }
@@ -633,7 +633,7 @@ mod forgotten_admission_tests {
         std::fs::write(
             &devices_file,
             serde_json::to_string(&serde_json::json!([
-                {"name": "guest", "deviceCert": {"devicePub": hex}, "caps": []},
+                {"name": "guest", "deviceKey": hex, "deviceCert": {"devicePub": hex}, "caps": []},
             ]))
             .unwrap(),
         )
@@ -661,7 +661,7 @@ mod forgotten_admission_tests {
             serde_json::to_string(&serde_json::json!([
                 {
                     "name": "guest",
-                    "deviceCert": {"devicePub": hex},
+                    "deviceKey": hex, "deviceCert": {"devicePub": hex},
                     "certRevoked": true,
                     "caps": [],
                 },

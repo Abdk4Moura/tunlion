@@ -44,16 +44,18 @@ fn serving_loops_ask_the_composed_session_end() {
 /// handlers typed the hello line.
 #[test]
 fn the_stream_end_and_lan_hello_lines_are_spelled_in_liveness_only() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut files = Vec::new();
-    walk(&root.join("crates"), &mut files);
+    let root = tunlion_source_scan::workspace_root();
+    let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["crates"]).into_iter()
+        .filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs"))
+        .map(|(_, p)| p)
+        .collect();
     let mut hits = Vec::new();
     for f in files {
         let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
         if rel == "crates/filament-peerloop/src/liveness.rs" {
             continue;
         }
-        let text = std::fs::read_to_string(&f).unwrap();
+        let text = tunlion_source_scan::read_to_string(&f).unwrap();
         let body = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (i, l) in body.lines().enumerate() {
             let t = l.trim_start();

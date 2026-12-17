@@ -2595,25 +2595,6 @@ mod tests {
     }
 
     #[test]
-    fn member_names_resolve_by_a_unique_key_prefix_only() {
-        let (_, a) = gen_ed25519();
-        let (_, b) = gen_ed25519();
-        let mesh = Mesh::new(&[a]);
-        let d = TempDir::new("names");
-        let ps = mesh.store(&d.0);
-        let members = crate::access_store::member_keys(ps.store(), Some(&a), ps.local_state(), 1000);
-        assert_eq!(members, vec![a]);
-        let ha = device_id(&a);
-        assert_eq!(crate::access_store::member_by_key_name(&members, &ha[..20]), Some(a));
-        assert_eq!(crate::access_store::member_by_key_name(&members, &ha.to_uppercase()), Some(a));
-        assert_eq!(crate::access_store::member_by_key_name(&members, &ha[..16]), None, "too short");
-        assert_eq!(crate::access_store::member_by_key_name(&members, &device_id(&b)[..20]), None, "not a member");
-        assert_eq!(crate::access_store::member_by_key_name(&members, "nas"), None);
-        let same = [a, { let mut x = a; x[31] ^= 1; x }];
-        assert_eq!(crate::access_store::member_by_key_name(&same, &ha[..20]), None, "ambiguous");
-    }
-
-    #[test]
     fn a_key_joined_device_holds_only_the_record_of_the_key_it_redeemed() {
         let (adm_kp, adm) = gen_ed25519();
         let (j_kp, j) = gen_ed25519();

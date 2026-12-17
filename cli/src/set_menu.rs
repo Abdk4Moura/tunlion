@@ -265,7 +265,7 @@ fn erase(n: usize) {
 }
 
 fn device_names() -> Vec<String> {
-    let mut names: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
+    let mut names: Vec<String> = crate::devices_store::paired_labels();
     names.sort();
     names.dedup();
     names

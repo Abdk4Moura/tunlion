@@ -67,7 +67,7 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
     let owner_name = filament_peerloop::own_enrol::claimed_name(grant["owner_name"].as_str().unwrap_or("owner"));
     crate::platform::SecretFile::write_str(
         &local_device_cert_path(),
-        &serde_json::to_string_pretty(&json!({ "name": owner_name, "cert": cert.to_json() }))?,
+        &serde_json::to_string_pretty(&json!({ "label": owner_name, "cert": cert.to_json() }))?,
     )?;
     // The meeting point.
     if let Some(rv) = grant["fleet_rv"].as_str() {
@@ -1278,7 +1278,7 @@ async fn pair_with_purpose(
     sess.emit(
         &sio,
         "join",
-        json!({ "room": solo, "name": display_name(), "uid": my_uid }),
+        json!({ "room": solo, "label": display_name(), "uid": my_uid }),
     )
     .await;
     // A code that looks like a one-time TRANSFER code (word-word-NNN, 2-3 digit
@@ -1494,7 +1494,7 @@ async fn pair_with_purpose(
     // A joining client waits for the host's first element so the authenticated
     // purpose can choose temporary access without ever entering permanent pairing.
     let mut host_element_received = creator;
-    let deadline = Instant::now() + Duration::from_secs(600); // code TTL
+    let deadline = Instant::now() + Duration::from_secs(filament_peerloop::recv::store::PAIR_CEREMONY_SECS); // code TTL
     // The pairing peer left before the ceremony finished. Give a short grace
     // for a transient reconnect, then FAIL FAST, don't orphan in the room
     // for the full 10-min TTL (the D3/D5 divergence the monitor kept
@@ -1984,7 +1984,7 @@ async fn pair_with_purpose(
                                     ),
                                 }
                             }
-                            if crate::device_view::device_record_revoked(&n) {
+                            if crate::device_names::revoked_named(&n) {
                                 bail!(
                                     "{n} paired, but it is REVOKED on this device, so it stays refused. \
                                      To let it back in, forget it and pair again:  tunlion devices forget {}",
@@ -2078,7 +2078,7 @@ async fn pair_with_purpose(
                         // pairing became, in the result line.
                         if for_program && failed.is_none() {
                             if let Some(w) = outcome_word(&outcome, owner_asked_own, certified_here, same_person || same_identity_member) {
-                                ui::json_out(&json!({ "ok": true, "verb": "add", "name": n, "outcome": w }));
+                                ui::json_out(&json!({ "ok": true, "verb": "add", "label": n, "outcome": w }));
                             }
                         }
                         if expose_x.should_linger() && issued_mesh_enrol.is_none() {
@@ -2409,7 +2409,7 @@ async fn pair_with_purpose(
                 sess.emit(
                     &sio,
                     "join",
-                    json!({ "room": room, "name": display_name(), "uid": my_uid }),
+                    json!({ "room": room, "label": display_name(), "uid": my_uid }),
                 )
                 .await;
             }

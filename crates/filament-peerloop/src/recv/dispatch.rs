@@ -500,7 +500,7 @@ async fn recv_run(
         recv_deadlines: HashMap::new(),
         parking: Vec::new(),
     });
-    let devices = host.devices_load(); // channel -> identity lookup for proofs
+    let devices = host.secret_holders(); // channel -> identity lookup for proofs
                                            // C30: the convergent session repairs whatever the one-shot emits below
                                            // lose, room membership, channel subscriptions, the lease. The emits
                                            // stay as the fast path (and old-server compat); the session is truth.
@@ -526,7 +526,7 @@ async fn recv_run(
         sess.channels = crate::session::subscription_order(
             None,
             fleet,
-            devices.iter().map(|(_, s)| host.channel_of(s)),
+            devices.iter().map(|(_, s)| s).map(|s| host.channel_of(s)),
         );
     }
     // L1-a: the ephemeral SPAKE2 ceremony for a `recv <code>` claim. The typed
@@ -715,7 +715,7 @@ async fn recv_run(
             let mut c = crate::session::subscription_order(
                 enroll,
                 fleet,
-                devices.iter().map(|(_, s)| host.channel_of(s)),
+                devices.iter().map(|(_, s)| s).map(|s| host.channel_of(s)),
             );
             let cfg_dir = host.config_dir();
             if !cfg_dir.as_os_str().is_empty()
@@ -790,7 +790,7 @@ async fn recv_run(
             .await;
             // C12: announce on every known device's presence channel
             if !devices.is_empty() {
-                let chans: Vec<String> = devices.iter().map(|(_, s)| host.channel_of(s)).collect();
+                let chans: Vec<String> = devices.iter().map(|(_, s)| s).map(|s| host.channel_of(s)).collect();
                 log.say(&format!("watching for {} known device(s)", devices.len()));
                 sess.emit(&sio, "subscribe", json!({ "channels": chans }))
                     .await;
@@ -1198,7 +1198,7 @@ async fn recv_run(
     // session digest (which includes `sess.channels`) repairs a lost subscribe
     // on the next tick. Existing channels and live links are untouched.
     let mut known_channels: std::collections::HashSet<String> =
-        devices.iter().map(|(_, s)| host.channel_of(s)).collect();
+        devices.iter().map(|(_, s)| s).map(|s| host.channel_of(s)).collect();
     if cfg!(feature = "fleet") {
         known_channels.extend(ports.identity.fleet_channel());
     }
@@ -1991,7 +1991,7 @@ fn lan_dial_plan(
             None => Vec::new(),
         };
         crate::sim_rt::run_blocking(move || {
-            let devices = host.devices_load();
+            let devices = host.secret_holders();
             let stored: Vec<(String, Option<String>, Option<String>)> = devices
                 .iter()
                 .map(|(n, _)| {
@@ -2004,19 +2004,15 @@ fn lan_dial_plan(
                 Some((name, addr)) => (Some(name.as_str()), vec![*addr]),
                 None => (None, Vec::new()),
             };
-            let revoked_records: std::collections::HashSet<String> = devices
-                .iter()
-                .filter(|(n, _)| host.device_record_revoked(n))
-                .map(|(n, _)| n.clone())
-                .collect();
+            let revoked_secrets = host.revoked_secrets();
             let remembered: Vec<String> = lan_store.load().into_keys().collect();
-            let siblings = store.sibling_dial_names(host.now_secs());
+            let siblings = store.sibling_dial_targets(host.now_secs());
             let targets = crate::lan_glue::dial_targets(
                 &devices,
                 &remembered,
                 &siblings,
                 fleet_rv.as_deref(),
-                &|n: &str| host.device_record_revoked(n),
+                &|k: &[u8; 32]| host.pairing_revoked(k),
                 only,
             )
             .into_iter()
@@ -2025,7 +2021,7 @@ fn lan_dial_plan(
                 crate::lan_glue::DialTarget { name, secret, fleet, addrs }
             })
             .collect();
-            crate::lan_glue::DialPlan { devices, revoked_records, targets }
+            crate::lan_glue::DialPlan { devices, revoked_secrets, targets }
         })
         .await
         .unwrap_or_default()

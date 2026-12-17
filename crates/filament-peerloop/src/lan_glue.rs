@@ -98,15 +98,15 @@ impl Conn {
     /// is this device. This is identity for DEDUP only and grants no capability.
     pub fn has_link_to(&self, name: &str) -> bool {
         let devices = self.store_devices();
-        crate::conn::link_reaches_in(self, name, &devices, &|n: &str| self.store_record_revoked(n))
+        crate::conn::link_reaches_in(self, name, &devices, &|secret: &str| self.store_secret_revoked(secret))
             || self.has_lan_link_to(name)
     }
 
     /// [`Conn::has_link_to`] against a device store snapshot (see
     /// [`crate::conn::warm_link_for_in`]): no store read, for a loop applying
     /// a plan read off the loop.
-    pub fn has_link_to_in(&self, name: &str, devices: &[(String, String)], revoked_records: &std::collections::HashSet<String>) -> bool {
-        crate::conn::link_reaches_in(self, name, devices, &|n: &str| revoked_records.contains(n))
+    pub fn has_link_to_in(&self, name: &str, devices: &[(String, String)], revoked_secrets: &std::collections::HashSet<String>) -> bool {
+        crate::conn::link_reaches_in(self, name, devices, &|secret: &str| revoked_secrets.contains(secret))
             || self.has_lan_link_to(name)
     }
 
@@ -172,7 +172,7 @@ pub fn dial_addrs(store: &lan::LanStore, name: &str, extra: &[SocketAddr], owner
 #[derive(Debug, Clone, Default)]
 pub struct DialPlan {
     pub devices: Vec<(String, String)>,
-    pub revoked_records: std::collections::HashSet<String>,
+    pub revoked_secrets: std::collections::HashSet<String>,
     pub targets: Vec<DialTarget>,
 }
 
@@ -191,7 +191,7 @@ pub struct DialTarget {
 /// Who a local discovery round may dial, and with which secret (#932). Every
 /// paired device by its pair secret; and, while this device holds the fleet
 /// secret, every sibling we still hold a record for (`siblings`, see
-/// `RecvStore::sibling_dial_names`) AND whose addresses we hold (`remembered`, only
+/// `RecvStore::sibling_dial_targets`) AND whose addresses we hold (`remembered`, only
 /// ever learned from a link its fleet-hello proved, [`hello_identity`]). A
 /// sibling whose record was removed (cut) or revoked is not dialed: its
 /// remembered addresses outlive the record, and dialing it would only end in
@@ -201,9 +201,9 @@ pub struct DialTarget {
 pub fn dial_targets(
     devices: &[(String, String)],
     remembered: &[String],
-    siblings: &[String],
+    siblings: &[(String, [u8; 32])],
     fleet_rv: Option<&str>,
-    record_revoked: &dyn Fn(&str) -> bool,
+    key_revoked: &dyn Fn(&[u8; 32]) -> bool,
     only: Option<&str>,
 ) -> Vec<(String, String, bool)> {
     let wanted = |n: &str| only.is_none_or(|o| o.eq_ignore_ascii_case(n));
@@ -215,9 +215,11 @@ pub fn dial_targets(
     if let Some(rv) = fleet_rv {
         for name in remembered {
             let paired = devices.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
-            let held = siblings.iter().any(|n| n.eq_ignore_ascii_case(name));
-            if held && !paired && wanted(name) && !record_revoked(name) {
-                out.push((name.clone(), rv.to_string(), true));
+            let held = siblings.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+            if let Some((_, key)) = held {
+                if !paired && wanted(name) && !key_revoked(key) {
+                    out.push((name.clone(), rv.to_string(), true));
+                }
             }
         }
     }
@@ -485,9 +487,10 @@ pub async fn far_ips(paths: Vec<(String, FarEnd)>) -> Vec<(String, IpAddr)> {
 /// server is. Its name is the one no petname can be, so it never keys the
 /// capability store.
 pub fn keys(host: &dyn crate::host::HostServices, fleet_rv: Option<String>) -> Vec<LanKey> {
-    host.devices_load()
+    let revoked = host.revoked_secrets();
+    host.secret_holders()
         .into_iter()
-        .filter(|(name, _)| !host.device_record_revoked(name))
+        .filter(|(_, secret)| !revoked.contains(secret))
         .map(|(name, secret)| LanKey { name, secret, fleet: false })
         .chain(fleet_rv.map(|secret| LanKey { name: crate::limits::FLEET_LINK_NAME.to_string(), secret, fleet: true }))
         .collect()
@@ -551,8 +554,8 @@ mod tests {
         let devices = vec![("owner".to_string(), "pair-s".to_string())];
         let remembered = vec!["owner".to_string(), "sib".to_string(), "gone".to_string(), "cut".to_string()];
         // "cut" was removed from the store: its addresses outlive its record.
-        let siblings = vec!["sib".to_string(), "gone".to_string()];
-        let revoked = |n: &str| n == "gone";
+        let siblings = vec![("sib".to_string(), [1u8; 32]), ("gone".to_string(), [2u8; 32])];
+        let revoked = |k: &[u8; 32]| *k == [2u8; 32];
         assert_eq!(
             dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, None),
             vec![

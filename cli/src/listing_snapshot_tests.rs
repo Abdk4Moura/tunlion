@@ -90,10 +90,7 @@ pub(crate) fn fixture_with(
     // Heard from the mesh just now, so outsiders are not paused.
     ps.record_heard(now).unwrap();
     ps.mark_setup_complete_and_activate(&me).unwrap();
-    std::fs::write(
-        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string_pretty(&records).unwrap(),
-    )
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string_pretty(&records).unwrap())
     .unwrap();
 }
 
@@ -107,21 +104,20 @@ fn a_listing_reads_the_stores_once_and_says_the_same() {
     let _cfg = crate::tests::scratch_config_dir("listing-snapshot");
     let dir = crate::settings::config_dir();
     fixture(&dir);
-    let all = crate::devices_store::devices_load();
-    let plain = crate::dispatch::devices_json_rows_from(&all, None);
+    let plain = crate::dispatch::devices_json_rows_from(None);
     assert_eq!(plain.len(), DEVICES + 2, "every record and both runners: {plain:#?}");
     assert!(plain.iter().any(|r| r["caps"] == json!(["transfer", "shell"])), "{plain:#?}");
     assert!(plain.iter().any(|r| r["capEnds"]["shell"].is_u64()), "{plain:#?}");
     let (first, second) = Listing::new().run(|| {
-        let first = crate::dispatch::devices_json_rows_from(&all, None);
+        let first = crate::dispatch::devices_json_rows_from(None);
         std::fs::remove_dir_all(dir.join("access")).unwrap();
         std::fs::remove_file(dir.join(filament_peerloop::recv::store::DEVICES_FILE)).unwrap();
-        (first, crate::dispatch::devices_json_rows_from(&all, None))
+        (first, crate::dispatch::devices_json_rows_from(None))
     });
     assert_eq!(first, plain, "the snapshot answers as the stores do");
     assert_eq!(second, plain, "no row read a store again inside the scope");
     // Outside the scope every reader goes to disk again.
-    assert!(crate::dispatch::devices_json_rows_from(&all, None).is_empty());
+    assert!(crate::dispatch::devices_json_rows_from(None).is_empty());
 }
 
 /// A verb that names one device reads the access store ONCE, however many

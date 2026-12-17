@@ -117,7 +117,7 @@ fn trusted_owner_pub(store: &DeviceStore, overlay: &OverlayKey) -> Option<[u8; 3
 fn delegated_access_for(store: &DeviceStore, device_pub: &[u8; 32]) -> Option<DelegatedAccess> {
     let record = store.devices_find_by_device_pub(device_pub)?;
     let ceiling = filament_peerloop::recv::store::delegated_ceiling(&record)?;
-    let cert_expires = DeviceCert::from_json(&record["deviceCert"])
+    let cert_expires = filament_peerloop::recv::store::record_cert(&record)
         .map(|c| c.expires)
         .unwrap_or(0);
     let (mut deadline, _) = effective_principal_deadline(
@@ -218,21 +218,28 @@ impl HostServices for CoreHost {
         now_secs()
     }
 
-    fn device_cert_for(&self, name: &str) -> Option<DeviceCert> {
-        self.store.device_cert_for(name)
+    fn cert_for_key(&self, key: &[u8; 32]) -> Option<DeviceCert> {
+        self.store.cert_for_key(key)
     }
 
-    fn device_proves_key(&self, name: &str) -> bool {
-        self.store.device_proves_key(name)
+    fn principal_ceiling_for_key(&self, key: &[u8; 32]) -> Option<Vec<String>> {
+        self.store.ceiling_for_key(key)
     }
 
-    fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
-        let record = self
-            .store
-            .devices_records()
-            .into_iter()
-            .find(|d| d["name"].as_str() == Some(name))?;
-        filament_peerloop::recv::store::delegated_ceiling(&record)
+    fn proves_key_for_secret(&self, secret: &str) -> bool {
+        self.store.proves_key_for_secret(secret)
+    }
+
+    fn pairing_proves_key(&self, key: &[u8; 32]) -> bool {
+        self.store.pairing_proves_key(key)
+    }
+
+    fn pairing_revoked(&self, key: &[u8; 32]) -> bool {
+        self.store.pairing_revoked(key, filament_peerloop::access_store::now_utc_secs())
+    }
+
+    fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
+        self.store.revoked_keys()
     }
 
 
@@ -283,8 +290,12 @@ impl HostServices for CoreHost {
         std::fs::create_dir_all(dir)
     }
 
-    fn devices_load(&self) -> Vec<(String, String)> {
-        self.store.devices_load()
+    fn pairings(&self) -> Vec<filament_peerloop::host::Pairing> {
+        self.store.pairings()
+    }
+
+    fn pending_records(&self) -> Vec<(String, String)> {
+        self.store.pending_records()
     }
 
     fn record_received_file(&self, record: &filament_peerloop::recv::store::ReceivedFileRecord) {
@@ -297,12 +308,8 @@ impl HostServices for CoreHost {
         }
     }
 
-    fn device_record_revoked(&self, name: &str) -> bool {
-        self.store.device_record_revoked(name, filament_peerloop::access_store::now_utc_secs())
-    }
-
-    fn revoked_record_names(&self, _devices: &[(String, String)]) -> std::collections::HashSet<String> {
-        self.store.revoked_record_names()
+    fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        self.store.revoked_secrets()
     }
 
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
@@ -1041,10 +1048,7 @@ mod tests {
     fn the_core_daemon_reports_the_real_store_snapshot_and_prunes_held_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        std::fs::write(
-            root.join(filament_peerloop::recv::store::DEVICES_FILE),
-            r#"[{"name":"a","secret":"s-a"}]"#,
-        )
+        filament_peerloop::recv::store::write_devices_json(&root, r#"[{"name":"a","secret":"s-a"}]"#)
         .unwrap();
         let daemon = CoreDaemon::new(
             root.clone(),

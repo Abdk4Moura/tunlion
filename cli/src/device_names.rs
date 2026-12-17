@@ -70,25 +70,7 @@ pub(crate) fn ambiguous_msg(input: &str, hits: &[String]) -> String {
     )
 }
 
-/// A device this machine can address: the name it goes by here and, when
-/// known, its device key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Known {
-    pub(crate) name: String,
-    pub(crate) key: Option<[u8; 32]>,
-    /// The name a request for this device is sent under, when it is not
-    /// `name`: the key name of a member through a join key that a local
-    /// record names but no pairing proves (the daemon places it by its key).
-    pub(crate) addr: Option<String>,
-    /// This device itself: addressable by its name, key, key name and `self`.
-    pub(crate) is_self: bool,
-}
-
-impl Known {
-    pub(crate) fn named(name: &str) -> Known {
-        Known { name: name.to_string(), key: None, addr: None, is_self: false }
-    }
-}
+pub(crate) use filament_peerloop::device_name::Known;
 
 /// The access store's members through a join key, other than this device;
 /// empty when this device holds no access store.
@@ -166,26 +148,28 @@ pub(crate) fn owner_device_here(key: &[u8; 32]) -> bool {
     crate::access_book::read_active(read).unwrap_or(false)
 }
 
-/// [`owner_device_here`] for the device a person calls `name` (as the CLI
-/// resolves names: the paired name, the owner's given name, a key name).
-pub(crate) fn owner_device_named(name: &str) -> bool {
+/// The key of the device a person calls `name` (as the CLI resolves names: the
+/// paired name, the owner's given name, a key name).
+fn key_called(name: &str) -> Option<[u8; 32]> {
     known_devices()
         .iter()
         .find(|k| k.name.eq_ignore_ascii_case(name) || k.addr.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name)))
         .and_then(|k| k.key)
-        .is_some_and(|key| owner_device_here(&key))
+}
+
+/// [`owner_device_here`] for the device a person calls `name`.
+pub(crate) fn owner_device_named(name: &str) -> bool {
+    key_called(name).is_some_and(|key| owner_device_here(&key))
 }
 
 /// How a picker labels a device: one of the owner's own (`MY DEVICE`, by the
 /// store), one that carries another owner's certificate (`EXTERNAL`), or one
 /// only paired with (`PAIRED`).
 pub(crate) fn device_relation(name: &str) -> &'static str {
-    if owner_device_named(name) {
-        "MY DEVICE"
-    } else if crate::device_view::device_cert_for(name).is_some() {
-        "EXTERNAL"
-    } else {
-        "PAIRED"
+    match key_called(name) {
+        Some(key) if owner_device_here(&key) => "MY DEVICE",
+        Some(key) if crate::device_view::cert_for_key(&key).is_some() => "EXTERNAL",
+        _ => "PAIRED",
     }
 }
 
@@ -210,11 +194,11 @@ pub(crate) fn name_in_use_by_a_member(name: &str, by_owner_key: bool) -> String 
     }
 }
 
-/// The key of the device a warm link calls `name`, when the link proved one.
-/// A device that joined with a group key has no owner-given name: the name it
-/// goes by is the one it announced on its link. Pure.
-pub(crate) fn warm_link_key_named(name: &str, warm: Option<&serde_json::Value>) -> Option<[u8; 32]> {
-    filament_peerloop::warm_view::WarmView::parse(warm?).key_named(name)
+/// What the daemon's held links add to the known devices: a device that
+/// joined with a group key has no owner-given name, so the name it goes by is
+/// the one it announced on its link. Read by the one resolver, [`key_named`].
+fn warm_link_known(warm: Option<&serde_json::Value>) -> Vec<Known> {
+    warm.map(|w| filament_peerloop::warm_view::WarmView::parse(w).as_known()).unwrap_or_default()
 }
 
 /// [`name_in_use_by_a_member`] for `name` typed on the command line: Some when
@@ -225,7 +209,9 @@ pub(crate) fn warm_link_key_named(name: &str, warm: Option<&serde_json::Value>) 
 pub(crate) fn member_named_refusal(name: &str, warm: Option<&serde_json::Value>) -> Option<String> {
     use filament_peerloop::access_store::Standing;
     let given = given_names_here();
-    let key = key_named(&known_devices(), &given, name).or_else(|| warm_link_key_named(name, warm))?;
+    let mut known = known_devices();
+    known.extend(warm_link_known(warm));
+    let key = key_named(&known, &given, name)?;
     // A member in good standing: the owner's own device, or one that joined
     // with a group key (its standing reads Outside: no owner enrolment).
     let member = !standing_here(&key).is_cut()
@@ -286,7 +272,7 @@ pub(crate) fn enrolled_unlisted(enrolled: &[[u8; 32]], records: &[serde_json::Va
         .iter()
         .filter(|d| {
             let hex = hex::encode(d);
-            !records.iter().any(|r| r["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
+            !records.iter().any(|r| filament_peerloop::recv::store::record_key_hex(r) == Some(hex.as_str()))
         })
         .copied()
         .collect()
@@ -303,7 +289,7 @@ pub(crate) fn known_from(
     let mut known: Vec<Known> = records
         .iter()
         .filter_map(|r| {
-            let name = r["name"].as_str()?.to_string();
+            let name = filament_peerloop::recv::store::record_label(&r)?.to_string();
             Some(Known { name, key: record_key(r), addr: None, is_self: false })
         })
         .collect();
@@ -403,39 +389,27 @@ fn member_keys_here() -> Vec<[u8; 32]> {
     union_member_keys(&enrolled_members_here(), &keys)
 }
 
-/// The device key `name` addresses: a name the owner gave, or a
-/// known device's own name or key name. A name that is not a known device's is
-/// None. Pure over the two lists, so `expose --peer`, owner commands and every
-/// verb turn a name into a key the same way.
-pub(crate) fn key_named(
-    known: &[Known],
-    given: &std::collections::HashMap<[u8; 32], String>,
-    name: &str,
-) -> Option<[u8; 32]> {
-    let norm = crate::sanitize_device_name(name);
-    let same = |n: &str| n == name || crate::sanitize_device_name(n) == norm;
-    let mut named: Vec<([u8; 32], &String)> = given.iter().map(|(k, n)| (*k, n)).collect();
-    named.sort();
-    named
-        .into_iter()
-        .find(|(_, n)| same(n))
-        .map(|(k, _)| k)
-        .or_else(|| {
-            known
-                .iter()
-                .find(|k| same(&k.name) || k.addr.as_deref().is_some_and(|a| same(a)))
-                .and_then(|k| k.key)
-        })
-        .or_else(|| {
-            // Every form the listing prints for a device resolves back to it:
-            // its key name, the spaced label, any hex prefix (one device only).
-            let mut hits = known
-                .iter()
-                .filter_map(|k| k.key)
-                .filter(|key| filament_peerloop::device_ref::DeviceRef::typed_matches_key(name, key));
-            let first = hits.next()?;
-            hits.all(|k| k == first).then_some(first)
-        })
+pub(crate) use filament_peerloop::device_name::key_named;
+
+/// The certificate stored for the device `name` addresses (a name the owner
+/// gave, a label, a key name): the one name step ([`key_named`]), then the
+/// store read by key. Valid or not; callers that need validity verify it.
+pub(crate) fn cert_named(name: &str) -> Option<filament_id::DeviceCert> {
+    let key = key_named(&known_devices(), &given_names_here(), name)?;
+    crate::device_view::cert_for_key(&key)
+}
+
+/// Is the record of the device `name` addresses revoked? False when no device
+/// answers to the name.
+pub(crate) fn revoked_named(name: &str) -> bool {
+    let Some(key) = key_named(&known_devices(), &given_names_here(), name) else { return false };
+    crate::devices_store::store().pairing_revoked(&key, filament_peerloop::access_store::now_utc_secs())
+}
+
+/// The key of the paired device `name` addresses: the name its owner gave it, or
+/// the label it was paired under. The one step from a typed name to a pairing.
+pub(crate) fn pairing_key_for(name: &str) -> Option<[u8; 32]> {
+    filament_peerloop::device_name::pairing_key_named(&crate::devices_store::store().pairings(), &given_names_here(), name)
 }
 
 /// When the engine ends an owner device's `Enrol` here: the active listing
@@ -467,7 +441,7 @@ pub(crate) fn known_devices() -> Vec<Known> {
     let paired: Vec<String> = records
         .iter()
         .filter(|d| d["secret"].as_str().is_some())
-        .filter_map(|d| d["name"].as_str().map(str::to_string))
+        .filter_map(|d| filament_peerloop::recv::store::record_label(&d).map(str::to_string))
         .collect();
     let known = known_from(&records, &paired, &member_keys_here());
     let given = given_names_here();
@@ -501,11 +475,8 @@ pub(crate) fn given_over_record_names(
 ) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
     for r in records {
-        let Some(name) = r["name"].as_str() else { continue };
-        let key = r["deviceCert"]["devicePub"]
-            .as_str()
-            .and_then(|h| hex::decode(h).ok())
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+        let Some(name) = filament_peerloop::recv::store::record_label(&r) else { continue };
+        let key = filament_peerloop::recv::store::record_key(r);
         let signed = key.and_then(|k| given.get(&k)).map(String::as_str);
         let shown = filament_peerloop::device_name::signed_over_record(name, signed);
         if shown != name {
@@ -665,10 +636,7 @@ pub(crate) fn address_shown(address: &str) -> String {
 /// is a device's own: its key is read from it, never looked up by its name
 /// (two devices can go by one name). Pure.
 pub(crate) fn record_key(r: &serde_json::Value) -> Option<[u8; 32]> {
-    r["deviceCert"]["devicePub"]
-        .as_str()
-        .and_then(|h| hex::decode(h).ok())
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+    filament_peerloop::recv::store::record_key(r)
 }
 
 /// Do two known devices with different keys go by `name`? (Two key members
@@ -727,7 +695,7 @@ pub(crate) fn resolve_arg_in(input: &str, known: &[Known]) -> Result<String> {
 /// join key: no pair secret, no roster entry? Such a device is reached only
 /// over the link the daemon holds with it.
 pub(crate) fn is_key_member_only(name: &str) -> bool {
-    let paired: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
+    let paired: Vec<String> = crate::devices_store::paired_labels();
     member_only_in(&paired, &known_devices(), &given_names_here(), &member_keys_here(), name)
 }
 
@@ -753,24 +721,26 @@ pub(crate) fn member_only_in(
 /// owner made has none (it is reached over the daemon's link). Pure over the
 /// store.
 pub(crate) fn pairing_of(name: &str) -> Option<(String, String)> {
-    pairing_in(&crate::devices_load(), &known_devices(), &given_names_here(), name)
+    let store = crate::devices_store::store();
+    pairing_in(&store.pairings(), &store.pending_records(), &given_names_here(), name)
 }
 
 /// [`pairing_of`] over its facts. The name may be the pairing's own or the key
 /// name every verb now addresses the device by (the resolver turns a paired
 /// device's name into its key name): both reach the same pairing. Pure.
 pub(crate) fn pairing_in(
-    paired: &[(String, String)],
-    known: &[Known],
+    pairings: &[filament_peerloop::recv::store::Pairing],
+    pending: &[(String, String)],
     given: &std::collections::HashMap<[u8; 32], String>,
     name: &str,
 ) -> Option<(String, String)> {
-    if let Some(p) = paired.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-        return Some(p.clone());
+    if let Some(key) = filament_peerloop::device_name::pairing_key_named(pairings, given, name) {
+        return pairings.iter().find(|p| p.key() == key).map(|p| (p.label.clone(), p.secret.clone()));
     }
-    let key = key_named(known, given, name)?;
-    let own = known.iter().find(|k| k.key == Some(key))?;
-    paired.iter().find(|(n, _)| n.eq_ignore_ascii_case(&own.name)).cloned()
+    // A record whose key no link has proven yet has no key to resolve to: the
+    // first dial reaches it by its label and its secret, and the link that
+    // proves the key binds it.
+    pending.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).cloned()
 }
 
 /// Does `name` reach a device here: a pairing of that name, or a member the
@@ -1096,7 +1066,7 @@ mod tests {
     }
 
     fn rec(name: &str, key: [u8; 32]) -> serde_json::Value {
-        serde_json::json!({ "name": name, "deviceCert": { "devicePub": hex::encode(key) } })
+        serde_json::json!({ "label": name, "deviceKey": hex::encode(key), "deviceCert": { "devicePub": hex::encode(key) } })
     }
 
     /// A key-joined device is known by its key name, or by the petname of a
@@ -1219,9 +1189,9 @@ mod tests {
     #[test]
     fn a_record_holds_its_own_key() {
         let key = [0x33; 32];
-        let r = serde_json::json!({"name": "b", "deviceCert": {"devicePub": hex::encode(key)}});
+        let r = serde_json::json!({"label": "b", "deviceKey": hex::encode(key), "deviceCert": {"devicePub": hex::encode(key)}});
         assert_eq!(record_key(&r), Some(key));
-        assert_eq!(record_key(&serde_json::json!({"name": "b"})), None);
+        assert_eq!(record_key(&serde_json::json!({"label": "b"})), None);
     }
 
     #[test]
@@ -1281,12 +1251,13 @@ mod pairing_lookup_tests {
     fn a_pairing_is_found_by_the_key_name_the_resolver_hands_out() {
         let key = [9u8; 32];
         let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
-        let known = vec![Known { name: "alpha".into(), key: Some(key), addr: Some(key_name.clone()), is_self: false }];
-        let paired = vec![("alpha".to_string(), "sec".to_string())];
+        let paired = vec![filament_peerloop::recv::store::Pairing::bind(key, "sec".to_string(), "alpha".to_string())];
+        let pending = vec![("fresh".to_string(), "psec".to_string())];
         let given = std::collections::HashMap::new();
-        assert_eq!(pairing_in(&paired, &known, &given, "alpha").unwrap().1, "sec");
-        assert_eq!(pairing_in(&paired, &known, &given, &key_name).unwrap().1, "sec");
-        assert!(pairing_in(&[], &known, &given, &key_name).is_none());
+        assert_eq!(pairing_in(&paired, &pending, &given, "alpha").unwrap().1, "sec");
+        assert_eq!(pairing_in(&paired, &pending, &given, &key_name).unwrap().1, "sec");
+        assert!(pairing_in(&[], &[], &given, &key_name).is_none());
+        assert_eq!(pairing_in(&paired, &pending, &given, "fresh").unwrap().1, "psec", "a pending record is dialed by its label");
     }
 }
 

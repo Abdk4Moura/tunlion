@@ -53,48 +53,19 @@ pub(crate) fn devices_store_v2(name: &str, secret: &str, caps: &[String]) -> Res
     Ok(())
 }
 
-/// Read the device cert (if any) for a named device.
-/// The certificate STORED for `name`, valid or not.
+/// The certificate STORED for the pairing bound to `key`, valid or not.
 ///
 /// #266: this deliberately does NOT check expiry, and most of its callers want
 /// exactly that, because they are asking "is there a record" or are about to run
-/// their own `verify`. The name does not say so, which is the trap: a gate
-/// written as `device_cert_for(..).is_none()` closes when the first certificate
-/// is stored and never reopens when that certificate dies. Use
-/// [`device_cert_valid_for`] for any decision that should reopen on expiry.
-pub(crate) fn device_cert_for(name: &str) -> Option<identity::DeviceCert> {
-    if let Some(record) = crate::listing_snapshot::record(name) {
-        return record.and_then(|d| identity::DeviceCert::from_json(&d["deviceCert"]));
+/// their own `verify`. A gate written as `cert_for_key(..).is_none()` closes
+/// when the first certificate is stored and never reopens when that
+/// certificate dies, so a decision that should reopen on expiry verifies the
+/// certificate itself.
+pub(crate) fn cert_for_key(key: &[u8; 32]) -> Option<identity::DeviceCert> {
+    if let Some(record) = crate::listing_snapshot::record_for_key(key) {
+        return record.and_then(|d| filament_peerloop::recv::store::record_cert(&d));
     }
-    crate::devices_store::store().device_cert_for(name)
-}
-
-/// The certificate stored for `name` IF it is still valid right now.
-///
-/// #266: the expiry-aware half of [`device_cert_for`]. A gate meaning "do we
-/// already have a usable identity for this device" must ask this one, or an
-/// expired certificate wedges the record: unusable everywhere that verifies,
-/// still present to anything that only checks existence, with `devices forget`
-/// as the sole exit.
-pub(crate) fn device_cert_valid_for(name: &str) -> Option<identity::DeviceCert> {
-    crate::devices_store::store().device_cert_valid_for(name)
-}
-
-/// Is `name` a device we hold an INDEX entry for but no pair secret?
-///
-/// That is exactly a fleet sibling: recorded so `tunlion devices` can show the
-/// fleet, deliberately without a secret so it never becomes a dial target. The
-/// distinction matters for error copy, because such a name is simultaneously
-/// "listed" and "not reachable by this verb".
-/// Does a device record exist at all, secret or not?
-///
-/// `devices_load()` filter-maps on `secret`, so every check written against it
-/// silently means "devices I can DIAL", not "devices I know". A fleet sibling is
-/// indexed without a secret, so those checks answer "no device named X" while
-/// `tunlion devices` is listing X on the next line. For `revoke` that is worse
-/// than confusing: a device you can SEE but cannot revoke.
-pub(crate) fn device_record_exists(name: &str) -> bool {
-    crate::devices_store::store().device_record_exists(name)
+    crate::devices_store::store().cert_for_key(key)
 }
 
 pub(crate) fn device_name_for_pub(device_pub: &[u8; 32]) -> Option<String> {
@@ -105,11 +76,6 @@ pub(crate) fn device_name_for_pub(device_pub: &[u8; 32]) -> Option<String> {
 /// revoke)? The one test `devices`, `send` and `forget` share. Pure.
 pub(crate) fn record_is_revoked(record: &Value) -> bool {
     filament_peerloop::recv::store::record_is_revoked(record)
-}
-
-/// Is the stored record named `name` revoked? False when there is no record.
-pub(crate) fn device_record_revoked(name: &str) -> bool {
-    crate::devices_store::store().device_record_revoked(name, filament_peerloop::access_store::now_utc_secs())
 }
 
 pub(crate) fn device_cert_revoked(device_pub: &[u8; 32]) -> bool {
@@ -437,7 +403,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     let mut first: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
     let mut revoked_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for r in &records {
-        if let Some(n) = r["name"].as_str() {
+        if let Some(n) = filament_peerloop::recv::store::record_label(&r) {
             first.entry(n).or_insert(r);
             if record_is_revoked(r) {
                 revoked_names.insert(n);
@@ -450,9 +416,9 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     // would hide exactly the devices this surface exists to show.
     records
         .iter()
-        .filter_map(|r| r["name"].as_str().map(str::to_string))
-        .map(|name| {
-            let cert = device_cert_for(&name);
+        .filter_map(|r| filament_peerloop::recv::store::record_label(&r).map(|n| (n.to_string(), r)))
+        .map(|(name, own_record)| {
+            let cert = filament_peerloop::recv::store::record_cert(own_record);
             let record = first.get(name.as_str()).copied();
             let invited_as_person = record.is_some_and(|r| r["invitedAs"].as_str() == Some("person"));
             let ephemeral = record.is_some_and(filament_peerloop::recv::store::record_is_ephemeral);

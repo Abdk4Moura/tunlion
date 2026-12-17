@@ -637,7 +637,7 @@
       "model": null,
       "model_gap": "names are display in the model; the observable is `names` and the exec/send outcomes",
       "code": [
-        "cli/src/device_names.rs::key_named",
+        "crates/filament-peerloop/src/device_name.rs::key_named",
         "cli/src/device_names.rs::member_only_in"
       ],
       "guard": "cli/src/device_names.rs::a_member_is_known_by_the_name_the_owner_gave_it",
@@ -686,6 +686,38 @@
           "why": "a verb deciding by itself how to reach a member (review each site: does it open through member_stream?)"
         }
       ]
+    },
+    "pairing_binding": {
+      "says": "Which device key a pair secret belongs to, and when: bound once, by the store, never from a name; a pending record grants nothing and ends with its ceremony. The key is one fact with one reader: only the store reads a record's key and certificate.",
+      "model": null,
+      "model_gap": "the model starts from joined devices, not from a pairing record's key",
+      "code": [
+        "crates/filament-peerloop/src/recv/store.rs::devices_set_remembered_cert",
+        "crates/filament-peerloop/src/recv/store.rs::pairing_for_key",
+        "crates/filament-peerloop/src/recv/store.rs::pending_expired",
+        "crates/filament-peerloop/src/recv/store/records.rs::record_key"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/pairing_binding_guard.rs",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "\\[\"deviceKey\"\\]",
+          "allow": [
+            "crates/filament-peerloop/src/recv/store.rs",
+            "crates/filament-peerloop/src/recv/store/records.rs"
+          ],
+          "why": "a record's key read outside the store"
+        }
+      ]
+    },
+    "pairing_ceremony_lifetime": {
+      "says": "How long one pairing ceremony lasts (a pair code and a pending record): one constant, PAIR_CEREMONY_SECS.",
+      "model": null,
+      "model_gap": "time is not in the model",
+      "code": [
+        "crates/filament-peerloop/src/recv/store.rs::pending_expired"
+      ],
+      "guard": "crates/filament-peerloop/src/recv/store/tests.rs::a_pending_record_expires_with_its_ceremony_and_cannot_bind"
     },
     "owner_actions": {
       "says": "Which owner actions apply to a device (rename, freeze, unfreeze, remove) is decided once, from the device's standing; the terminal, the core and the app refuse and offer by it.",

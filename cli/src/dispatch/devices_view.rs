@@ -21,20 +21,19 @@ pub(crate) fn devices_json_envelope(rows: Vec<Value>, l3: Value) -> Value {
 /// address. Shared by `devices --json` and `requests --json` so both say the
 /// same. Read through `listing`'s snapshot of the stores.
 pub(crate) async fn devices_json_rows_in(
-    all: &[(String, String)],
     listing: &crate::listing_snapshot::Listing,
 ) -> Vec<Value> {
     // list-warm lists only the links the registry holds Up (a peer daemon
     // that answered within the window): that is the whole of "online".
     let warm = ctl::try_list_warm().await;
-    listing.run(|| devices_json_rows_from(all, warm.as_ref()))
+    listing.run(|| devices_json_rows_from(warm.as_ref()))
 }
 
 /// [`devices_json_rows_in`] once the daemon's answering links are known.
 /// Every device's row reads the stores through one snapshot
 /// (`listing_snapshot`): a store open and an engine per answer made the
 /// listing take seconds to minutes on a mesh with many devices.
-pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Value>) -> Vec<Value> {
+pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
     let entries = device_entries(warm);
     // A row is about a KEY: two devices can go by one name (a reset device
     // and its replacement), so liveness, the record and every fix-up below
@@ -46,24 +45,29 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
     let records: Vec<Value> = crate::listing_snapshot::device_records();
     let record_keys: std::collections::HashSet<[u8; 32]> = records
         .iter()
-        .filter_map(|r| r["deviceCert"]["devicePub"].as_str())
-        .filter_map(|h| hex::decode(h).ok())
-        .filter_map(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .filter_map(filament_peerloop::recv::store::record_key)
         .collect();
     let now = identity::now_secs();
     let mesh_name = crate::l3::mesh_name();
-    // The first pair secret and the first record under each name, as a
-    // lookup by name finds them, indexed once rather than scanned per row.
-    let mut secrets: std::collections::HashMap<&str, &String> = std::collections::HashMap::new();
-    for (n, s) in all {
-        secrets.entry(n.as_str()).or_insert(s);
-    }
+    // The record each row is about: by its key when the row has one; an
+    // entry with no key (a record no link has proven yet) is found by the
+    // label it was paired under. Indexed once rather than scanned per row.
+    let mut by_key: std::collections::HashMap<[u8; 32], &Value> = std::collections::HashMap::new();
     let mut by_name: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
     for r in &records {
-        if let Some(n) = r["name"].as_str() {
+        if let Some(k) = filament_peerloop::recv::store::record_key(r) {
+            by_key.entry(k).or_insert(r);
+        }
+        if let Some(n) = filament_peerloop::recv::store::record_label(&r) {
             by_name.entry(n).or_insert(r);
         }
     }
+    let record_of = |name: &str, key: Option<[u8; 32]>| -> Option<&Value> {
+        match key {
+            Some(k) => by_key.get(&k).copied(),
+            None => by_name.get(name).copied(),
+        }
+    };
     // Every device the human list shows, not only the ones holding a pair
     // secret: a fleet sibling is indexed without one, and one known only from
     // the owner's roster has no record here at all. Listing `all` alone made a
@@ -72,8 +76,10 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
         .iter()
         .map(|e| {
             // Only a row about a stored record reads that record's secret.
-            let is_record = e.key.is_none_or(|k| record_keys.contains(&k));
-            let secret = is_record.then(|| secrets.get(e.name.as_str()).map(|s| (*s).clone())).flatten();
+            let secret = record_of(e.name.as_str(), e.key)
+                .and_then(|r| r["secret"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             (e.name.clone(), secret, e.tier, e.key)
         })
         .collect();
@@ -89,7 +95,7 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
             let mesh = crate::l3::device_host(n, mesh_name.as_deref());
             // What the gate enforces now: state, effective
             // caps, cert expiry and the access deadline.
-            let record = if is_record { by_name.get(n.as_str()).copied() } else { None };
+            let record = if is_record { record_of(n.as_str(), *key) } else { None };
             let access = record
                 .map(|r| crate::device_access::device_access_json(r, now))
                 .unwrap_or_else(|| json!({ "state": "active", "effectiveCaps": effective_device_caps(n) }));
@@ -341,7 +347,7 @@ fn key_member_rows(
         .into_iter()
         .filter(|m| {
             let hex = hex::encode(m.device);
-            !records.iter().any(|r| r["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
+            !records.iter().any(|r| filament_peerloop::recv::store::record_key_hex(r) == Some(hex.as_str()))
         })
         .collect();
     members

@@ -141,25 +141,37 @@ pub fn fleet_overlay_name(proven_name: Option<&str>) -> Option<String> {
 }
 
 /// Which verified overlay peer a device-name dial means, from each verified
-/// peer's proved link name (if any) and overlay key: a proved name equal to
-/// `name`, or, for a key name, a key starting with it. A presence name never
-/// matches. `None` when nothing matches or more than one device does.
+/// peer's proved link name (if any) and overlay key. The name is met with the
+/// key by the one resolver ([`crate::device_name::key_named`]) over these
+/// peers: a proved name equal to `name` (DNS names are case-insensitive), or a
+/// key name or prefix. A presence name is never a source. A name two devices
+/// answer is `None`, so the dial refuses it.
 pub fn resolve_dial_peer(name: &str, peers: &[(Option<String>, [u8; 32])]) -> Option<[u8; 32]> {
-    let want = sanitize_host(name);
-    let mut hit: Option<[u8; 32]> = None;
-    for (proved, key) in peers {
-        // DNS names are case-insensitive: `NAS` and `nas` are one name.
-        let by_name = proved.as_deref().is_some_and(|n| sanitize_host(n).eq_ignore_ascii_case(&want));
-        let by_key = crate::device_ref::DeviceRef::matches_key(name, key);
-        if !(by_name || by_key) {
-            continue;
-        }
-        match hit {
-            Some(k) if k != *key => return None,
-            _ => hit = Some(*key),
-        }
+    let fold = |n: &str| sanitize_host(n).to_ascii_lowercase();
+    let mut known: Vec<crate::device_name::Known> = peers
+        .iter()
+        .map(|(proved, key)| crate::device_name::Known {
+            name: proved.as_deref().map(fold).unwrap_or_default(),
+            key: Some(*key),
+            addr: None,
+            is_self: false,
+        })
+        .collect();
+    // A name two different devices carry names neither: the resolver takes
+    // the first match, so the clash is removed from its input.
+    let clashing: Vec<String> = known
+        .iter()
+        .filter(|k| !k.name.is_empty() && known.iter().any(|o| o.name == k.name && o.key != k.key))
+        .map(|k| k.name.clone())
+        .collect();
+    for k in known.iter_mut().filter(|k| clashing.contains(&k.name)) {
+        k.key = None;
     }
-    hit
+    let want = fold(name);
+    if clashing.contains(&want) {
+        return None;
+    }
+    crate::device_name::key_named(&known, &std::collections::HashMap::new(), &want)
 }
 
 /// Device-name sanitizer: keep [a-z0-9.-], strip `user@`, trim dashes.
@@ -378,9 +390,11 @@ mod dial_name_tests {
         assert_eq!(l3_peer_name(None, &b), "bbbbbbbbbbbbbbbbbbbb");
         assert_eq!(resolve_dial_peer("bbbbbbbbbbbbbbbbbbbb", &[(None, b)]), Some(b));
         assert_eq!(resolve_dial_peer(&hex::encode(b), &[(None, b)]), Some(b));
-        // Too short a prefix is not a key name (64 bits is not enough).
-        assert_eq!(resolve_dial_peer("bbbb", &[(None, b)]), None);
-        assert_eq!(resolve_dial_peer("bbbbbbbbbbbbbbbb", &[(None, b)]), None);
+        // A typed prefix resolves as it does for every verb, to one device only.
+        assert_eq!(resolve_dial_peer("bbbb", &[(None, b)]), Some(b));
+        let mut b2 = b;
+        b2[2] = 0xcc;
+        assert_eq!(resolve_dial_peer("bbbb", &[(None, b), (None, b2)]), None);
         // Two devices answering one name: refused.
         assert_eq!(resolve_dial_peer("nas", &[(Some("nas".into()), a), (Some("NAS".into()), b)]), None);
         // The same device over two links is not ambiguous.

@@ -88,13 +88,6 @@ pub struct ResilienceState {
     /// Sids that left signaling while a direct link to them was up
     /// (`Conn::note_sid_departed`): the link's end is not counted as a strike.
     pub departed: SimHashSet<String>,
-    /// The device key a link proved, by the presence name its peer announced.
-    /// A HINT for choosing WebRTC over direct when a dial has no proved key
-    /// yet (a restarted peer: a new session id and install uid, the same
-    /// name). Written only from a proved key, read only to cool the dial to
-    /// that session: a peer announcing someone else's name can only steer
-    /// its own dial, never another device's.
-    pub name_devices: SimHashMap<String, [u8; 32]>,
 }
 
 /// The flap memory's tunables: `FlapParams::DEFAULT`. A `--features
@@ -712,7 +705,7 @@ impl Conn {
             let was_active = self.is_active(pid);
             self.retire_link(pid, DropReason::StallTeardown); // gate-refused while verdict Up: candidate then builds alongside
             if let Some((name, secret)) = known {
-                self.start_direct(pid, &name, &secret).await;
+                self.start_direct(pid, &secret).await;
                 if was_active {
                     // start_direct creates no Link yet; keep the slot pointed here
                     // so adopt_direct's ChannelReady re-offers to the right target.
@@ -1032,7 +1025,7 @@ impl Conn {
             // Pre-set the NEXT backoff deadline so a probe that silently makes no
             // progress still re-schedules (expired_direct also calls
             // mark_probe_failed on budget expiry; whichever fires first wins).
-            self.start_upgrade_probe(&pid, &name, &secret).await;
+            self.start_upgrade_probe(&pid, &secret).await;
         }
     }
 
@@ -1721,32 +1714,25 @@ fn release_retiring(retiring: RetiringLink) {
 impl Conn {
     /// The flap-memory key of the device behind `pid` (`link_manager::flap_keys`):
     /// the device key the link to `pid` resolved to; for a dial that has no
-    /// link yet, the key the record named `name` holds (its certificate's
-    /// device key). Never the name or the uid itself.
-    pub(super) fn flap_keys_for(&self, pid: &str, name: Option<&str>) -> Vec<String> {
+    /// link yet, the key of the pairing that holds pair secret `secret`.
+    /// Never the name or the uid itself.
+    pub(super) fn flap_keys_for(&self, pid: &str, secret: Option<&str>) -> Vec<String> {
         let link = self.links.get(pid);
         let device = link
             .and_then(|l| l.identity_device_pub.or(l.announced_device_pub))
             .or_else(|| {
-                let shown = self.roster.get(pid).and_then(|v| v["name"].as_str().map(str::to_string)).or_else(|| link.map(|l| l.name.clone()))?;
-                self.resil.name_devices.get(&shown.to_ascii_lowercase()).copied()
-            })
-            .or_else(|| {
-            let record = name
-                .map(str::to_string)
-                .or_else(|| link.and_then(|l| l.verified_name.clone()))
-                .or_else(|| link.and_then(|l| l.expected_secret.as_ref().map(|(n, _)| n.clone())))?;
-            self.host.device_cert_for(&record).map(|c| c.device_pub)
+            let secret = secret.or_else(|| link.and_then(|l| l.pair_secret()))?;
+            self.host.pairing_by_secret(secret).map(|p| p.key())
         });
         crate::link_manager::flap_keys(device.as_ref())
     }
 
     /// If the device behind `pid` is cooling down after direct flaps (under
     /// any of its keys), when its cooldown ends.
-    pub(super) fn direct_cooldown_for(&self, pid: &str, name: Option<&str>) -> Option<Instant> {
+    pub(super) fn direct_cooldown_for(&self, pid: &str, secret: Option<&str>) -> Option<Instant> {
         let now = filament_transport::clock::now_ms();
         let until = self
-            .flap_keys_for(pid, name)
+            .flap_keys_for(pid, secret)
             .iter()
             .filter_map(|k| self.resil.direct_flap.get(k))
             .filter(|st| crate::link_manager::prefers_webrtc(st, now))
@@ -1794,13 +1780,6 @@ impl Conn {
             end = DirectEnd::Neutral;
         }
         let now = filament_transport::clock::now_ms();
-        if let Some(device) = l.identity_device_pub.or(l.announced_device_pub) {
-            let shown = self.roster.get(pid).and_then(|v| v["name"].as_str().map(str::to_string)).unwrap_or_else(|| l.name.clone()).to_ascii_lowercase();
-            if self.resil.name_devices.len() >= 512 && !self.resil.name_devices.contains_key(&shown) {
-                self.resil.name_devices.clear();
-            }
-            self.resil.name_devices.insert(shown, device);
-        }
         for key in self.flap_keys_for(pid, None) {
             let st = self.resil.direct_flap.get(&key).copied().unwrap_or_default();
             let (next, entered) = note_direct_end(st, end, now, &p);

@@ -171,8 +171,12 @@ impl HostServices for CliHost {
     fn storage_failure(&self, e: &std::io::Error) -> Option<StorageFailure> {
         crate::platform::storage_failure(e)
     }
-    fn devices_load(&self) -> Vec<(String, String)> {
-        crate::devices_load()
+    fn pairings(&self) -> Vec<filament_peerloop::host::Pairing> {
+        crate::devices_store::store().pairings()
+    }
+
+    fn pending_records(&self) -> Vec<(String, String)> {
+        crate::devices_store::store().pending_records()
     }
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
         crate::is_self_uid(my_uid, peer_uid)
@@ -313,11 +317,8 @@ impl HostServices for CliHost {
             deadline: a.deadline,
         })
     }
-    fn device_record_revoked(&self, name: &str) -> bool {
-        crate::device_view::device_record_revoked(name)
-    }
-    fn revoked_record_names(&self, _devices: &[(String, String)]) -> std::collections::HashSet<String> {
-        crate::devices_store::store().revoked_record_names()
+    fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        crate::devices_store::store().revoked_secrets()
     }
     fn device_key_known(&self, device_pub: &[u8; 32]) -> bool {
         crate::device_view::devices_find_by_device_pub(device_pub).is_some()
@@ -331,14 +332,23 @@ impl HostServices for CliHost {
     fn now_secs(&self) -> u64 {
         crate::identity::now_secs()
     }
-    fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
-        crate::device_cert_for(name)
+    fn cert_for_key(&self, key: &[u8; 32]) -> Option<filament_id::DeviceCert> {
+        crate::devices_store::store().cert_for_key(key)
     }
-    fn device_proves_key(&self, name: &str) -> bool {
-        crate::devices_store::store().device_proves_key(name)
+    fn principal_ceiling_for_key(&self, key: &[u8; 32]) -> Option<Vec<String>> {
+        crate::devices_store::store().ceiling_for_key(key)
     }
-    fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
-        crate::principal_ceiling_for(name)
+    fn proves_key_for_secret(&self, secret: &str) -> bool {
+        crate::devices_store::store().proves_key_for_secret(secret)
+    }
+    fn pairing_proves_key(&self, key: &[u8; 32]) -> bool {
+        crate::devices_store::store().pairing_proves_key(key)
+    }
+    fn pairing_revoked(&self, key: &[u8; 32]) -> bool {
+        crate::devices_store::store().pairing_revoked(key, filament_peerloop::access_store::now_utc_secs())
+    }
+    fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
+        crate::devices_store::store().revoked_keys()
     }
     fn persisted_principal_for_cert(&self, cert: &filament_id::DeviceCert) -> PersistedPrincipal {
         let (kind, not_after, max_offline, last_seen) = crate::persisted_principal_for_cert(cert);

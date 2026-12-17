@@ -70,7 +70,7 @@ pub(crate) fn prune_to_store(held: &mut Vec<(String, String)>) -> HashSet<String
     if store_snapshot().is_none() {
         return HashSet::new();
     }
-    prune_held(held, &crate::devices_load())
+    prune_held(held, &crate::devices_store::secret_holders())
 }
 
 /// The daemon's revocation reads against the store on disk (see

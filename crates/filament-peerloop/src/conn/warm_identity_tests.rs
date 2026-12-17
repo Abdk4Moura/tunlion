@@ -228,6 +228,15 @@ fn linked_direct(pid: &str, petname: &str, uid: &str, t: Arc<dyn Transport>) -> 
 /// Everything else is the host-free default. This replaces the old
 /// `TUNLION_CONFIG_DIR` + `devices.json` setup, so the tests need no process
 /// global and can run in parallel.
+/// The device key these tests give the peer labelled `name`.
+fn key_of(name: &str) -> [u8; 32] {
+    let mut k = [0u8; 32];
+    for (i, b) in name.bytes().enumerate() {
+        k[i % 32] ^= b.wrapping_add(i as u8);
+    }
+    k
+}
+
 #[derive(Default)]
 struct TestHost {
     devices: Vec<(String, String)>,
@@ -254,22 +263,36 @@ impl HostServices for TestHost {
     fn settings_get_str(&self, _key: &str) -> Option<String> {
         None
     }
-    fn devices_load(&self) -> Vec<(String, String)> {
-        self.devices.clone()
-    }
-    fn device_record_revoked(&self, name: &str) -> bool {
-        self.revoked_records
+    fn pairings(&self) -> Vec<crate::host::Pairing> {
+        self.devices
             .iter()
-            .any(|n| n.eq_ignore_ascii_case(name))
+            .map(|(label, secret)| {
+                // A record that holds a certificate is bound to that
+                // certificate's key, as the store binds it.
+                let key = self.certs.iter().find(|(n, _)| n == label).map(|(_, c)| c.device_pub).unwrap_or_else(|| key_of(label));
+                crate::host::Pairing::bind(key, secret.clone(), label.clone())
+            })
+            .collect()
     }
-    fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
-        self.certs.iter().find(|(n, _)| n == name).map(|(_, c)| c.clone())
+    fn pairing_revoked(&self, key: &[u8; 32]) -> bool {
+        self.pairings()
+            .into_iter()
+            .find(|p| p.key() == *key)
+            .is_some_and(|p| self.revoked_records.iter().any(|n| n.eq_ignore_ascii_case(&p.label)))
     }
-    fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
-        self.principal_ceilings
+    fn cert_for_key(&self, key: &[u8; 32]) -> Option<filament_id::DeviceCert> {
+        self.certs.iter().find(|(_, c)| c.device_pub == *key).map(|(_, c)| c.clone())
+    }
+    fn principal_ceiling_for_key(&self, key: &[u8; 32]) -> Option<Vec<String>> {
+        let label = self.pairings().into_iter().find(|p| p.key() == *key)?.label;
+        self.principal_ceilings.iter().find(|(n, _)| n.eq_ignore_ascii_case(&label)).map(|(_, caps)| caps.clone())
+    }
+    fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        self.devices
             .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, caps)| caps.clone())
+            .filter(|(n, _)| self.revoked_records.iter().any(|r| r.eq_ignore_ascii_case(n)))
+            .map(|(_, secret)| secret.clone())
+            .collect()
     }
     fn is_self_uid(&self, _my_uid: &str, _peer_uid: Option<&str>) -> bool {
         false
@@ -352,7 +375,10 @@ async fn a_known_peer_dial_never_waits_for_candidate_gathering() {
             socks.push(sock);
         }
     });
-    let (mut conn, _far, _rx) = test_conn().await;
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into()), ("peer2".into(), "pair-secret-2".into())],
+        ..TestHost::default()
+    })).await;
     conn.direct_ok = true;
     conn.server = format!("http://{addr}");
     let pid = "sid-alpha";
@@ -360,7 +386,7 @@ async fn a_known_peer_dial_never_waits_for_candidate_gathering() {
         .insert(pid.into(), json!({ "id": pid, "uid": "uid-alpha" }));
 
     let started = Instant::now();
-    conn.start_direct(pid, "alpha", "pair-secret").await;
+    conn.start_direct(pid, "pair-secret").await;
     let waited = started.elapsed();
     assert!(
         waited < Duration::from_millis(200),
@@ -370,7 +396,7 @@ async fn a_known_peer_dial_never_waits_for_candidate_gathering() {
     assert!(conn.direct_gathering_for(pid), "the attempt is not marked as gathering");
     // Still idempotent while gathering: a repeat KnownPeer arms nothing new.
     let attempt = conn.direct_pending[pid].attempt;
-    conn.start_direct(pid, "alpha", "pair-secret").await;
+    conn.start_direct(pid, "pair-secret").await;
     assert_eq!(conn.direct_pending[pid].attempt, attempt, "a repeat contact re-armed");
 
     // The peer's offer lands before our candidates: it waits for them.
@@ -1800,7 +1826,10 @@ async fn a_dead_webrtc_transport_reaches_the_stall_ladder() {
 /// ChannelReady re-offers with resume.
 #[tokio::test]
 async fn the_repair_rung_rebuilds_a_dead_webrtc_link() {
-    let (mut conn, _far, _rx) = test_conn().await;
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("bravo".into(), "s3cret".into())],
+        ..TestHost::default()
+    })).await;
     conn.direct_ok = true;
     let pid = "sid-dc";
     conn.links
@@ -2380,7 +2409,7 @@ async fn a_browser_transport_hint_establishes_without_the_direct_wait() {
     );
 
     // A later KnownPeer / warm-hold tick must not re-arm the wait.
-    conn.start_direct(pid, "web", "00").await;
+    conn.start_direct(pid, "00").await;
     assert!(
         conn.direct_pending.is_empty(),
         "a re-announce re-armed the direct wait for a browser peer"
@@ -3904,7 +3933,10 @@ async fn an_offer_resets_the_no_offer_count() {
 /// link for the sid continues the ladder's count.
 #[tokio::test(flavor = "current_thread")]
 async fn an_answering_link_with_a_buffered_direct_offer_dials_direct() {
-    let (mut conn, _far, _rx) = test_conn().await;
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("mac".into(), "ab".repeat(32))],
+        ..TestHost::default()
+    })).await;
     conn.direct_ok = true;
     let pid = "sid-direct-dialer";
     let g = answering_link(&mut conn, pid).await;
@@ -6497,7 +6529,10 @@ async fn retired_lan_attempt_cannot_resurrect() {
 /// relay re-establish whenever the drain was full, and stayed disconnected.
 #[tokio::test]
 async fn a_full_drain_still_re_establishes_a_relay_committed_peer() {
-    let (mut conn, _far, _rx) = test_conn().await;
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into()), ("peer2".into(), "pair-secret-2".into())],
+        ..TestHost::default()
+    })).await;
     conn.direct_ok = true;
     let log = Arc::new(crate::host::VecLog::new());
     conn.log = log.clone() as Arc<dyn LogSink>;
@@ -6508,7 +6543,7 @@ async fn a_full_drain_still_re_establishes_a_relay_committed_peer() {
     }
     let pid = "sid-relay";
     conn.resil.relay_committed.insert(pid.into());
-    conn.start_direct(pid, "peer", "pair-secret").await;
+    conn.start_direct(pid, "pair-secret").await;
     assert!(
         conn.links.contains_key(pid),
         "the relay re-establish was refused by a full drain"
@@ -6523,7 +6558,7 @@ async fn a_full_drain_still_re_establishes_a_relay_committed_peer() {
     // A peer that is NOT relay-committed is still refused, before any
     // pending exists: the drain bound itself is unchanged.
     let other = "sid-direct";
-    conn.start_direct(other, "peer2", "pair-secret-2").await;
+    conn.start_direct(other, "pair-secret-2").await;
     assert!(!conn.direct_pending.contains_key(other), "a full drain armed a direct attempt");
     assert!(
         log.take().iter().any(|(_, l)| l.contains(&format!(
@@ -8843,12 +8878,12 @@ async fn a_store_view_never_outlives_its_handler() {
         let _scope = conn.scope_store_view((pass == 0).then(|| view.clone()));
         if pass == 0 {
             assert_eq!(conn.store_devices(), vec![("then".to_string(), "s-then".to_string())]);
-            assert!(!conn.store_record_revoked("now"), "the handler answers from its view");
+            assert!(!conn.store_secret_revoked("s-now"), "the handler answers from its view");
             continue;
         }
         assert!(conn.store_view().is_none(), "the previous handler's view leaked");
         assert_eq!(conn.store_devices(), vec![("now".to_string(), "s-now".to_string())]);
-        assert!(conn.store_record_revoked("now"), "read the store as it is now");
+        assert!(conn.store_secret_revoked("s-now"), "read the store as it is now");
     }
     let scope = conn.scope_store_view(Some(view));
     drop(scope);
@@ -8971,11 +9006,11 @@ impl Transport for FlapQuic {
 
 const MAC_DEVICE: [u8; 32] = [0x3a; 32];
 const OTHER_DEVICE: [u8; 32] = [0x3b; 32];
-fn key_of(device: [u8; 32]) -> String {
+fn flap_key_of(device: [u8; 32]) -> String {
     crate::link_manager::flap_keys(Some(&device)).remove(0)
 }
 fn mac_key() -> String {
-    key_of(MAC_DEVICE)
+    flap_key_of(MAC_DEVICE)
 }
 
 fn mac_entry(pid: &str) -> Value {
@@ -9035,7 +9070,7 @@ async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
     conn.links.insert("sid-d1".into(), mac_direct("sid-d1", FlapQuic::lost_after(23_000)));
     conn.drop_link("sid-d1", DropReason::VerdictDown);
     conn.roster.insert("sid-d2".into(), mac_entry("sid-d2"));
-    conn.start_direct("sid-d2", "mac", "s-mac").await;
+    conn.start_direct("sid-d2", "s-mac").await;
     assert!(
         conn.direct_pending.contains_key("sid-d2"),
         "one early death must not take direct away"
@@ -9049,7 +9084,7 @@ async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
     assert_eq!(st.level, 1, "the second early death did not start a cooldown");
 
     conn.roster.insert("sid-d3".into(), mac_entry("sid-d3"));
-    conn.start_direct("sid-d3", "mac", "s-mac").await;
+    conn.start_direct("sid-d3", "s-mac").await;
     assert!(!conn.direct_pending.contains_key("sid-d3"), "direct was raced during the cooldown");
     assert!(conn.resil.relay_committed.contains("sid-d3"), "the dial was not committed to WebRTC");
     assert!(
@@ -9073,7 +9108,7 @@ async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
         "sid-o".into(),
         json!({ "id": "sid-o", "name": "user@other", "uid": "uid-other", "channel": "channel-of-s-other" }),
     );
-    conn.start_direct("sid-o", "other", "s-other").await;
+    conn.start_direct("sid-o", "s-other").await;
     assert!(conn.direct_pending.contains_key("sid-o"), "a stable device lost direct");
     assert!(!conn.resil.relay_committed.contains("sid-o"));
 }
@@ -9095,7 +9130,7 @@ async fn command_links_and_chosen_closes_never_cool_a_device() {
     }
     assert!(conn.resil.direct_flap.get(&mac_key()).is_none(), "a neutral end left a record");
     conn.roster.insert("sid-n".into(), mac_entry("sid-n"));
-    conn.start_direct("sid-n", "mac", "s-mac").await;
+    conn.start_direct("sid-n", "s-mac").await;
     assert!(conn.direct_pending.contains_key("sid-n"));
 }
 
@@ -9117,7 +9152,7 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
     l.peer_daemon = true;
     conn.links.insert(pid.into(), l);
-    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("the device is not cooling down");
+    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("the device is not cooling down");
     conn.commit_flap_cooldown(pid, until);
 
     // Inside the cooldown: a network-change re-probe does not dial direct.
@@ -9210,7 +9245,7 @@ async fn upgrade_holds_relay_and_reoffer_until_direct_proves_up() {
     l.identity_binding = BindingStrength::Proven;
     l.trusted = false;
     conn.links.insert(pid.into(), l);
-    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("the device is not cooling down");
+    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("the device is not cooling down");
     conn.commit_flap_cooldown(pid, until);
     for st in conn.resil.direct_flap.values_mut() {
         st.cooled_until_ms = Some(filament_transport::clock::now_ms());
@@ -9433,9 +9468,9 @@ async fn no_prober_no_cooldown_commitment() {
     let (mut conn, _far, _rx) = flap_conn().await;
     conn.resil.warm_standby = false;
     two_early_deaths(&mut conn);
-    assert!(conn.direct_cooldown_for("sid-x", Some("mac")).is_some(), "the device should be cooling");
+    assert!(conn.direct_cooldown_for("sid-x", Some("s-mac")).is_some(), "the device should be cooling");
     conn.roster.insert("sid-x".into(), mac_entry("sid-x"));
-    conn.start_direct("sid-x", "mac", "s-mac").await;
+    conn.start_direct("sid-x", "s-mac").await;
     assert!(conn.direct_pending.contains_key("sid-x"), "direct was withheld with no way back");
     assert!(!conn.resil.relay_committed.contains("sid-x"));
     assert!(!conn.resil.flap_committed.contains("sid-x"));
@@ -9448,7 +9483,7 @@ async fn an_expired_cooldown_commitment_without_a_prober_is_lifted() {
     let (mut conn, _far, _rx) = flap_conn().await;
     two_early_deaths(&mut conn);
     conn.roster.insert("sid-c".into(), mac_entry("sid-c"));
-    conn.start_direct("sid-c", "mac", "s-mac").await;
+    conn.start_direct("sid-c", "s-mac").await;
     assert!(conn.resil.flap_committed.contains("sid-c"));
     conn.resil.relay_committed.insert("sid-esc".into());
     // Inside the cooldown nothing is lifted, prober or not.
@@ -9465,7 +9500,7 @@ async fn an_expired_cooldown_commitment_without_a_prober_is_lifted() {
     assert!(!conn.resil.flap_committed.contains("sid-c"));
     assert!(conn.resil.relay_committed.contains("sid-esc"), "an escalation was lifted");
     conn.links.remove("sid-c");
-    conn.start_direct("sid-c", "mac", "s-mac").await;
+    conn.start_direct("sid-c", "s-mac").await;
     assert!(conn.direct_pending.contains_key("sid-c"), "the device did not go back to direct-first");
 }
 
@@ -9478,7 +9513,7 @@ async fn a_link_rebuilt_during_the_cooldown_gets_its_prober_back() {
     two_early_deaths(&mut conn);
     let pid = "sid-r";
     conn.roster.insert(pid.into(), mac_entry(pid));
-    conn.start_direct(pid, "mac", "s-mac").await;
+    conn.start_direct(pid, "s-mac").await;
     assert!(conn.resil.upgrade_probe.contains_key(pid));
     // The WebRTC link dies; the tick finds no link and no build and drops
     // the prober.
@@ -9487,8 +9522,8 @@ async fn a_link_rebuilt_during_the_cooldown_gets_its_prober_back() {
     conn.tick_upgrade_prober().await;
     assert!(!conn.resil.upgrade_probe.contains_key(pid), "precondition: the tick dropped the prober");
     // Re-dialled during the cooldown.
-    conn.start_direct(pid, "mac", "s-mac").await;
-    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("still cooling");
+    conn.start_direct(pid, "s-mac").await;
+    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("still cooling");
     let next_at = conn.resil.upgrade_probe.get(pid).and_then(|u| u.next_at);
     assert!(
         next_at.is_some_and(|at| at + Duration::from_secs(1) >= until),
@@ -9519,7 +9554,7 @@ async fn a_responder_link_for_a_committed_pid_gets_its_prober() {
     two_early_deaths(&mut conn);
     let pid = "sid-resp";
     conn.roster.insert(pid.into(), mac_entry(pid));
-    conn.start_direct(pid, "mac", "s-mac").await;
+    conn.start_direct(pid, "s-mac").await;
     assert!(conn.resil.flap_committed.contains(pid));
     // The link dies; the tick drops the prober with it.
     conn.drop_link(pid, DropReason::VerdictDown);
@@ -9537,7 +9572,7 @@ async fn a_responder_link_for_a_committed_pid_gets_its_prober() {
     // The responder link learns the device's name at pair-proof; until the
     // cooldown ends the prober still holds off, then it fires.
     conn.links.get_mut(pid).unwrap().verified_name = Some("mac".into());
-    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("still cooling");
+    let until = conn.direct_cooldown_for(pid, Some("s-mac")).expect("still cooling");
     conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
     let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
@@ -9578,7 +9613,7 @@ async fn only_a_cooldown_hint_lets_an_upgrade_probe_through() {
         assert!(conn.direct.webrtc_only.contains(pid));
         conn.resil.relay_committed.insert(pid.into());
         conn.resil.upgrade_probe.insert(pid.into(), UpgradeProbe::armed());
-        conn.start_upgrade_probe(pid, "mac", "s-mac").await;
+        conn.start_upgrade_probe(pid, "s-mac").await;
         assert_eq!(
             conn.direct_pending.get(pid).is_some_and(|p| p.probe),
             probes,

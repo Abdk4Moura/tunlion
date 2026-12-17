@@ -10,7 +10,7 @@
 //! SystemRandom};`, which travels with it.
 use crate::net::{self, Ev};
 use crate::{
-    AdoptSource, Conn, channel_of, device_cert_for, devices_load, direct, display_name,
+    AdoptSource, Conn, channel_of, direct, display_name,
     fresh_secret, is_self_uid, joined_owner_record, mk_uid, overlay, proof_for, session, ui,
 };
 use anyhow::{Result, anyhow, bail};
@@ -230,7 +230,7 @@ pub(crate) fn vouch_decision(a: Option<&VouchSide>, b: Option<&VouchSide>) -> Vo
 /// The vouch side for a known device name, or `None` when the name is not
 /// known here.
 fn vouch_side(name: &str) -> Option<VouchSide> {
-    let key = crate::device_cert_for(name).map(|c| c.device_pub)?;
+    let key = crate::device_names::cert_named(name).map(|c| c.device_pub)?;
     let me = crate::overlay::overlay_pubkey_bytes().ok();
     let enrolled = crate::access_book::read_active(|ps| {
         filament_peerloop::access_store::is_owner_enrolled(
@@ -282,13 +282,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
             ));
         }
     }
-    let store = devices_load();
-    let find = |n: &str| {
-        store
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(n))
-            .cloned()
-    };
+    let find = |n: &str| crate::device_names::pairing_of(n);
     let (a_name, a_sec) =
         find(a).ok_or_else(|| anyhow!("'{a}' is not a known device (see: tunlion devices)"))?;
     let (b_name, b_sec) = find(b).ok_or_else(|| anyhow!("'{b}' is not a known device"))?;
@@ -513,12 +507,12 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
                             // TURN relay is fine (DTLS-blind, still E2E), hub-bridging is NOT (introducer would see cleartext and property breaks).
                             // This comment guards future refactors from silently opening a hub-bridged path.
                             // Sealing with HKDF(fresh_secret) would make introducer able to read (since it minted secret), while direct DTLS keeps introducer BLIND (stronger).
-                            let a_device_pub = device_cert_for(&a_name)
+                            let a_device_pub = crate::device_names::cert_named(&a_name)
                                 .map(|c| c.device_pub)
                                 .unwrap_or_else(|| {
                                     overlay::overlay_pubkey_bytes().unwrap_or([0u8; 32])
                                 });
-                            let b_device_pub = device_cert_for(&b_name)
+                            let b_device_pub = crate::device_names::cert_named(&b_name)
                                 .map(|c| c.device_pub)
                                 .unwrap_or_else(|| {
                                     overlay::overlay_pubkey_bytes().unwrap_or([0u8; 32])

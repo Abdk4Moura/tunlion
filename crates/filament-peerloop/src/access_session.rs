@@ -638,7 +638,7 @@ mod tests {
     impl HostServices for Host{
         fn now_secs(&self)->u64{10}
         fn settings_get_str(&self,k:&str)->Option<String>{NoHost.settings_get_str(k)}
-        fn devices_load(&self)->Vec<(String,String)>{vec![]}
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
         fn is_self_uid(&self,a:&str,b:Option<&str>)->bool{NoHost.is_self_uid(a,b)}
         fn rejoin_unwarned(&self)->Duration{NoHost.rejoin_unwarned()}
         fn relay_banner(&self)->String{String::new()}fn relay_forbidden(&self)->bool{false}

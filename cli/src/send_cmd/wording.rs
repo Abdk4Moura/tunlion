@@ -254,7 +254,7 @@ mod unrecognized_tests {
 pub(crate) fn revoked_send_refusal(name: &str, records: &[serde_json::Value]) -> Option<String> {
     let record = records
         .iter()
-        .find(|d| d["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+        .find(|d| filament_peerloop::recv::store::record_label(&d).is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
     let revoked = crate::device_view::record_is_revoked(record);
     revoked.then(|| {
         let w = crate::refusal::word(name);
@@ -272,9 +272,9 @@ mod revoked_send_tests {
     #[test]
     fn a_send_to_a_revoked_device_is_refused_as_revoked() {
         let records = vec![
-            json!({"name": "p9-b", "certRevoked": true}),
-            json!({"name": "laptop", "principalState": "revoked"}),
-            json!({"name": "desk", "certRevoked": false}),
+            json!({"label": "p9-b", "certRevoked": true}),
+            json!({"label": "laptop", "principalState": "revoked"}),
+            json!({"label": "desk", "certRevoked": false}),
         ];
         let r = revoked_send_refusal("p9-b", &records).expect("revoked is refused");
         assert!(r.contains("revoked") && !r.contains("offline"), "{r}");

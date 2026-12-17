@@ -896,7 +896,7 @@ impl RecvLoop<'_> {
                     fleet_arm_at.insert(pid.clone(), now);
                     log.debug(&format!("fleet: owed arm for {pid} fired after the cooldown"));
                     match arm {
-                        OwedArm::Pair { name, secret } => conn.start_direct(&pid, &name, &secret).await,
+                        OwedArm::Pair { name, secret } => conn.start_direct(&pid, &secret).await,
                         OwedArm::Fleet { rv } => conn.start_direct_fleet(&pid, &rv).await,
                     }
                 }

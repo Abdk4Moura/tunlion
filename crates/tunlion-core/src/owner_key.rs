@@ -799,8 +799,8 @@ pub(crate) fn record_name(dir: &Path, key: &DeviceKey) -> Option<String> {
         .ok()
         .and_then(|records| {
             records.iter().find_map(|r| {
-                let cert = filament_id::DeviceCert::from_json(&r["deviceCert"])?;
-                (cert.device_pub == *key).then(|| r["name"].as_str().map(filament_peerloop::own_enrol::claimed_name))?
+                let cert = filament_peerloop::recv::store::record_cert(&r)?;
+                (cert.device_pub == *key).then(|| filament_peerloop::recv::store::record_label(&r).map(filament_peerloop::own_enrol::claimed_name))?
             })
         })
 }
@@ -1737,10 +1737,7 @@ mod tests {
         // The name comes from this phone's own record for the key.
         let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
         let cert = filament_id::DeviceCert::certify_with(&owner, laptop, filament_id::now_secs(), 86_400).unwrap();
-        std::fs::write(
-            dir.path().join(filament_peerloop::recv::store::DEVICES_FILE),
-            serde_json::json!([{"name": "laptop\u{202E}", "deviceCert": cert.to_json()}]).to_string(),
-        )
+        filament_peerloop::recv::store::write_devices_json(&dir.path(), serde_json::json!([{"name": "laptop\u{202E}", "deviceCert": cert.to_json()}]).to_string())
         .unwrap();
         let before = chip.prompts.lock().unwrap().len();
         let r = enrol_device(dir.path(), &laptop, &chip).unwrap();

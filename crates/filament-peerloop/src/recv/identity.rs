@@ -423,10 +423,7 @@ impl IdentityService {
         let Some(record) = self.store.devices_find_by_device_pub(device_pub) else {
             return renewal::Standing::default();
         };
-        let stored = record["deviceCert"]["devicePub"]
-            .as_str()
-            .and_then(|h| hex::decode(h).ok())
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+        let stored = crate::recv::store::record_key(&record);
         renewal::Standing {
             known: true,
             revoked: crate::recv::store::record_is_revoked(&record),
@@ -465,7 +462,7 @@ impl IdentityService {
                     .store
                     .devices_find_by_device_pub(&device_pub)
                     .as_ref()
-                    .and_then(|r| DeviceCert::from_json(&r["deviceCert"]))
+                    .and_then(|r| crate::recv::store::record_cert(&r))
                 else {
                     self.log
                         .debug("  cert renewal refused: no stored certificate to extend");
@@ -485,7 +482,7 @@ impl IdentityService {
                     return CertRenewal::Unsigned;
                 };
                 if let Some(record) = self.store.devices_find_by_device_pub(&device_pub) {
-                    if let Some(name) = record["name"].as_str() {
+                    if let Some(name) = crate::recv::store::record_label(&record) {
                         let _ = self.store.devices_upsert_atomic(
                             name,
                             None,
@@ -535,7 +532,7 @@ impl IdentityService {
             .store
             .local_device_cert_record()
             .as_ref()
-            .and_then(|r| r["name"].as_str().map(str::to_string))
+            .and_then(|local| local["name"].as_str().map(str::to_string))
             .unwrap_or_default();
         let body = json!({ "name": name, "cert": fresh.to_json() });
         match self.store.write_local_device_cert_record(&body) {
@@ -794,9 +791,10 @@ pub fn proves_another_device(conn: &Conn, pid: &str, cert: &DeviceCert) -> Optio
     if matches!(l.principal_kind, PrincipalKind::FleetSibling) {
         return None;
     }
-    let name = l.verified_name.as_deref()?;
+    l.verified_name.as_deref()?;
+    let secret = l.pair_secret()?;
     let view = conn.store_view();
-    match crate::identity::record_device_key(l, name, view.as_deref()) {
+    match crate::identity::record_device_key(l, secret, view.as_deref()) {
         Some(k) if k == cert.device_pub => None,
         Some(_) => Some("the certificate names a different device than the record this link is paired as"),
         None => Some("this link's paired record holds no certificate; pair again to give it one"),
@@ -1418,7 +1416,9 @@ mod tests {
 
         impl HostServices for RecordHost {
             fn settings_get_str(&self, key: &str) -> Option<String> { NoHost.settings_get_str(key) }
-            fn devices_load(&self) -> Vec<(String, String)> { NoHost.devices_load() }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { self.records.pairings() }
+            fn cert_for_key(&self, key: &[u8; 32]) -> Option<DeviceCert> { self.records.cert_for_key(key) }
+            fn pairing_proves_key(&self, key: &[u8; 32]) -> bool { self.records.pairing_proves_key(key) }
             fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { NoHost.is_self_uid(a, b) }
             fn rejoin_unwarned(&self) -> std::time::Duration { NoHost.rejoin_unwarned() }
             fn relay_banner(&self) -> String { NoHost.relay_banner() }
@@ -1428,7 +1428,6 @@ mod tests {
             fn config_dir(&self) -> std::path::PathBuf { self.access.clone() }
             fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.me) }
             fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
-            fn device_cert_for(&self, name: &str) -> Option<DeviceCert> { self.records.device_cert_for(name) }
         }
 
         /// One instance on its own store: the identity service, and the store

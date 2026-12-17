@@ -81,8 +81,8 @@ pub(crate) fn petname_of(dk: &DeviceKey) -> Option<String> {
     crate::devices_store::store()
         .devices_records()
         .iter()
-        .find(|d| d["deviceCert"]["devicePub"].as_str().or_else(|| d["devicePub"].as_str()) == Some(id.as_str()))
-        .and_then(|d| d["name"].as_str().map(shown))
+        .find(|d| filament_peerloop::recv::store::record_key_hex(d) == Some(id.as_str()))
+        .and_then(|d| filament_peerloop::recv::store::record_label(&d).map(shown))
 }
 
 /// Resolve a device argument against the store's keys and the owner-given names.

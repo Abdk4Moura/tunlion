@@ -34,9 +34,7 @@ use crate::daemon_alive;
 use crate::device_access::effective_device_caps;
 use crate::device_countdown;
 use crate::device_entries;
-use crate::device_record_exists;
 use crate::devices_info;
-use crate::devices_store::devices_load;
 use crate::doctor;
 use crate::down_cmd;
 use crate::drop_dir;
@@ -220,7 +218,7 @@ pub(crate) async fn async_main() -> Result<()> {
             match classify_bare_token(
                 &first,
                 &|t| std::path::Path::new(t).exists(),
-                &|t| devices_load().iter().any(|(n, _)| n == t),
+                &|t| crate::device_names::pairing_key_for(t).is_some(),
                 crate::l3::mesh_name().as_deref(),
             ) {
                 BareTarget::Help => {
@@ -241,7 +239,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     let to_device = argv.len() == 3
                         && !argv[2].starts_with('-')
                         && !std::path::Path::new(&argv[2]).exists()
-                        && devices_load().iter().any(|(n, _)| *n == argv[2]);
+                        && crate::device_names::pairing_key_for(&argv[2]).is_some();
                     if to_device {
                         let device = argv.remove(2);
                         argv.insert(1, "send".into());
@@ -340,7 +338,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         return Err(crate::exit_codes::exit_with(2));
                     }
                     let mut cands: Vec<String> = cmd_names.iter().cloned().collect();
-                    cands.extend(devices_load().into_iter().map(|(n, _)| n));
+                    cands.extend(crate::devices_store::paired_labels());
                     let hint = cands
                         .iter()
                         .map(|c| (settings::levenshtein(&first, c), c))
@@ -374,7 +372,7 @@ pub(crate) async fn async_main() -> Result<()> {
         return Err(crate::exit_codes::exit_with(2));
     }
     if argv.len() == 1 && std::io::stdin().is_terminal() {
-        let device_count = devices_load().len();
+        let device_count = crate::devices_store::paired_labels().len();
         // Say the state in words. "PAUSED" on a fresh install read as an error
         // when it only meant "not running in the background", which is normal.
         let devices = match device_count {
@@ -395,7 +393,7 @@ pub(crate) async fn async_main() -> Result<()> {
         // ONE list: everyday actions first, the rarer ones after; the picker
         // scrolls it in place. The last interactive shell, if its device is
         // still known, leads it: Enter repeats it.
-        let recent = crate::first_screen::recent_action(&devices_load().into_iter().map(|(n, _)| n).collect::<Vec<_>>());
+        let recent = crate::first_screen::recent_action(&crate::devices_store::paired_labels());
         let chosen = {
             let mut actions: Vec<(String, String)> = first_screen_actions(owner, joined, device_count)
                 .into_iter()
@@ -1629,7 +1627,6 @@ pub(crate) async fn async_main() -> Result<()> {
                     ui::json_out(&envelope);
                 }
                 None => {
-                    let all = devices_load();
                     let listing = crate::listing_snapshot::Listing::new();
                     let nothing_to_list = listing.run(|| {
                         crate::identity_flow::devices_has_nothing_to_list(
@@ -1727,7 +1724,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // Destructive, so it asks like `down`, `reset` and `devices
                     // revoke` do: a prompt at a terminal, `-y` from a script.
                     // It was the one destructive verb that did neither.
-                    if !device_record_exists(&name) {
+                    if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), &name).is_none() {
                         bail!("no device named '{name}', see `tunlion devices`");
                     }
                     ui_caps.confirm(&format!(
@@ -1808,17 +1805,13 @@ pub(crate) async fn async_main() -> Result<()> {
             let peer = match peer {
                 Some(peer) => peer,
                 None if ui_caps.interactive => {
-                    let devices = devices_load();
-                    if devices.is_empty() {
+                    let labels = crate::devices_store::paired_labels();
+                    if labels.is_empty() {
                         bail!("no devices are connected; start with `tunlion add`");
                     }
-                    let labels = devices
-                        .iter()
-                        .map(|(name, _)| name.clone())
-                        .collect::<Vec<_>>();
                     let selected = codeentry::pick("OPEN A TERMINAL ON", &labels)?
                         .ok_or_else(|| anyhow!("cancelled"))?;
-                    devices[selected].0.clone()
+                    labels[selected].clone()
                 }
                 None => {
                     crate::bail_usage!("shell needs a device in non-interactive mode: name one after `tunlion shell` (`tunlion devices` lists them)")
@@ -1891,17 +1884,13 @@ pub(crate) async fn async_main() -> Result<()> {
             let peer = match peer {
                 Some(peer) => peer,
                 None if ui_caps.interactive => {
-                    let devices = devices_load();
-                    if devices.is_empty() {
+                    let labels = crate::devices_store::paired_labels();
+                    if labels.is_empty() {
                         bail!("no devices are connected; start with `tunlion add`");
                     }
-                    let labels = devices
-                        .iter()
-                        .map(|(name, _)| name.clone())
-                        .collect::<Vec<_>>();
                     let selected = codeentry::pick("RUN COMMAND ON", &labels)?
                         .ok_or_else(|| anyhow!("cancelled"))?;
-                    devices[selected].0.clone()
+                    labels[selected].clone()
                 }
                 None => {
                     crate::bail_usage!(
@@ -2013,7 +2002,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // one the daemon formed on the fleet channel, admitted on
                     // its certificate. So reach asks the daemon about THAT link
                     // instead of attempting a cold dial that cannot work.
-                    let sibling = !devices_load().iter().any(|(n, _)| n == &d)
+                    let sibling = crate::device_names::pairing_key_for(&d).is_none()
                         && crate::fleet_indexed_name(&d);
                     if sibling && !until_direct {
                         // `--until-direct` already watches the daemon's link,

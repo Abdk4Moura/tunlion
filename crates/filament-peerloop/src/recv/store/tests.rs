@@ -10,14 +10,14 @@ fn stale_provisional_identities_are_collected_and_fresh_ones_kept() {
     let write = |name: &str, at: u64| {
         std::fs::write(
             dir.join(format!("provisional_{name}.json")),
-            serde_json::json!({"name": name, "storedAt": at}).to_string(),
+            serde_json::json!({"label": name, "storedAt": at}).to_string(),
         )
         .unwrap();
     };
     write("peer-old", now - PROVISIONAL_TTL_SECS - 1);
     write("peer-older", 1);
     write("peer-fresh", now - 5);
-    std::fs::write(dir.join(DEVICES_FILE), b"[]").unwrap();
+    crate::recv::store::write_devices_json(&dir, b"[]").unwrap();
     assert_eq!(sweep_stale_provisional(&dir, now), 2);
     assert!(
         dir.join("provisional_peer-fresh.json").exists(),
@@ -147,10 +147,7 @@ mod receive_history_tests {
         assert_eq!(store.prune_held(&mut held).len(), 2);
         assert!(held.is_empty());
 
-        std::fs::write(
-            root.path().join(DEVICES_FILE),
-            r#"[{"name":"a","secret":"s-a"}]"#,
-        )
+        crate::recv::store::write_devices_json(&root.path(), r#"[{"label":"a","secret":"s-a"}]"#)
         .unwrap();
         let mut held = vec![("a".into(), "s-a".into()), ("b".into(), "s-b".into())];
         assert_eq!(
@@ -163,16 +160,13 @@ mod receive_history_tests {
 
         // A rename of the same secret follows the current name; it is not a
         // removal and must not leave the old name authorizing the new record.
-        std::fs::write(
-            root.path().join(DEVICES_FILE),
-            r#"[{"name":"renamed","secret":"s-a"}]"#,
-        )
+        crate::recv::store::write_devices_json(&root.path(), r#"[{"label":"renamed","secret":"s-a"}]"#)
         .unwrap();
         let mut held = vec![("a".into(), "s-a".into())];
         assert!(store.prune_held(&mut held).is_empty());
         assert_eq!(held, vec![("renamed".to_string(), "s-a".to_string())]);
 
-        std::fs::write(root.path().join(DEVICES_FILE), "not-json").unwrap();
+        crate::recv::store::write_devices_json(&root.path(), "not-json").unwrap();
         let mut held = vec![("a".into(), "s-a".into())];
         assert_eq!(store.revocation_snapshot(), None);
         assert!(store.prune_held(&mut held).is_empty());
@@ -209,7 +203,7 @@ mod store_guards {
         let store = DeviceStore::open(&root);
         store
             .with_devices_mut(|arr| {
-                arr.push(json!({"name": "base", "secret": "s0"}));
+                arr.push(json!({"label": "base", "secret": "s0"}));
                 Ok(())
             })
             .unwrap();
@@ -223,7 +217,7 @@ mod store_guards {
                 barrier.wait();
                 store
                     .with_devices_mut(|arr| {
-                        arr.push(json!({"name": format!("w{i}"), "secret": format!("s{i}")}));
+                        arr.push(json!({"label": format!("w{i}"), "secret": format!("s{i}")}));
                         Ok(())
                     })
                     .unwrap();
@@ -235,7 +229,7 @@ mod store_guards {
         let names: Vec<String> = store
             .devices_records()
             .iter()
-            .filter_map(|d| d["name"].as_str().map(str::to_string))
+            .filter_map(|d| d["label"].as_str().map(str::to_string))
             .collect();
         assert!(names.contains(&"base".to_string()));
         assert!(names.contains(&"w0".to_string()));
@@ -273,7 +267,7 @@ mod store_guards {
             if role == "verb" {
                 store
                     .with_devices_mut(|arr| {
-                        let d = arr.iter_mut().find(|d| d["name"] == "bravo").unwrap();
+                        let d = arr.iter_mut().find(|d| d["label"] == "bravo").unwrap();
                         d["writes"] = json!(d["writes"].as_u64().unwrap() + 1);
                         Ok(())
                     })
@@ -300,8 +294,8 @@ mod store_guards {
         let store = DeviceStore::open(&root);
         store
             .with_devices_mut(|arr| {
-                arr.push(json!({"name": "bravo", "secret": "sb", "writes": 0}));
-                arr.push(json!({"name": "charlie", "secret": "sc"}));
+                arr.push(json!({"label": "bravo", "secret": "sb", "writes": 0}));
+                arr.push(json!({"label": "charlie", "secret": "sc"}));
                 Ok(())
             })
             .unwrap();
@@ -358,7 +352,7 @@ mod store_guards {
         let writes = store
             .devices_records()
             .iter()
-            .find(|d| d["name"] == "bravo")
+            .find(|d| d["label"] == "bravo")
             .and_then(|d| d["writes"].as_u64());
         assert_eq!(
             writes,
@@ -374,7 +368,7 @@ mod store_guards {
         std::fs::create_dir_all(&root).unwrap();
         let p = root.join(DEVICES_FILE);
         let garbage = b"{garbage";
-        std::fs::write(&p, garbage).unwrap();
+        crate::recv::store::write_devices_json(p.parent().unwrap(), garbage).unwrap();
         let store = DeviceStore::open(&root);
         let error = store.devices_remove("alpha").unwrap_err();
         assert!(error.downcast_ref::<CorruptStore>().is_some());
@@ -392,17 +386,17 @@ mod store_guards {
         let store = DeviceStore::open(&root);
         let p = store.devices_path();
         let (gone, kept) = ("ab".repeat(32), "cd".repeat(32));
-        std::fs::write(&p, serde_json::to_string(&json!([
-            {"name": "declinedev", "secret": gone},
-            {"name": "laptop", "secret": kept},
-            {"name": "browser-only"},
+        crate::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&json!([
+            {"label": "declinedev", "secret": gone},
+            {"label": "laptop", "secret": kept},
+            {"label": "browser-only"},
         ])).unwrap()).unwrap();
         store.devices_remove("declinedev").unwrap();
         let bak = std::fs::read_to_string(backup_path(&p)).unwrap();
         assert!(!bak.contains(&gone) && !bak.contains("declinedev"), "{bak}");
         assert!(bak.contains(&kept) && bak.contains("browser-only"), "the rest is still the last good copy: {bak}");
         // A rename keeps the secret, so the record stays restorable.
-        store.with_devices_mut(|arr| { arr[0]["name"] = json!("laptop-2"); Ok(()) }).unwrap();
+        store.with_devices_mut(|arr| { arr[0]["label"] = json!("laptop-2"); Ok(()) }).unwrap();
         let bak = std::fs::read_to_string(backup_path(&p)).unwrap();
         assert!(bak.contains(&kept) && bak.contains("\"laptop\""), "{bak}");
         let _ = std::fs::remove_dir_all(&root);
@@ -453,7 +447,7 @@ mod store_guards {
         let user = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
         let cert = DeviceCert::certify_with(&user, [7u8; 32], now_secs(), 60).unwrap();
         store
-            .write_local_device_cert_record(&json!({"name": "joined", "cert": cert.to_json()}))
+            .write_local_device_cert_record(&json!({"label": "joined", "cert": cert.to_json()}))
             .unwrap();
         assert_eq!(
             store.owner_pub_for_resources(None),
@@ -1229,14 +1223,12 @@ mod sibling_mesh_standing {
         let now = now_secs();
         let me = DeviceCert::certify_with(&owner, [1u8; 32], now, 3600).unwrap();
         store
-            .write_local_device_cert_record(&json!({"name": "me", "cert": me.to_json()}))
+            .write_local_device_cert_record(&json!({"label": "me", "cert": me.to_json()}))
             .unwrap();
         let sib = [2u8; 32];
         let sib_cert = DeviceCert::certify_with(&owner, sib, now, 3600).unwrap();
-        std::fs::write(
-            store.devices_path(),
-            serde_json::to_string(&json!([
-                {"name": "sib", "deviceCert": sib_cert.to_json(), "caps": []},
+        crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
+                {"label": "sib", "deviceCert": sib_cert.to_json(), "caps": []},
             ]))
             .unwrap(),
         )
@@ -1266,7 +1258,7 @@ mod sibling_mesh_standing {
         store
             .devices_records()
             .iter()
-            .filter_map(|r| r["name"].as_str().map(str::to_string))
+            .filter_map(|r| r["label"].as_str().map(str::to_string))
             .collect()
     }
 
@@ -1295,7 +1287,7 @@ mod sibling_mesh_standing {
     #[test]
     fn no_membership_function_reads_a_clock() {
         let src = tunlion_source_scan::source!("../store.rs");
-        for name in ["mesh_standing", "mesh_reader", "sibling_admissible", "sibling_recognized", "sibling_dial_names", "device_cert_revoked", "device_record_revoked", "devices_records_at", "listed", "sibling_record_delisted"] {
+        for name in ["mesh_standing", "mesh_reader", "sibling_admissible", "sibling_recognized", "sibling_dial_targets", "device_cert_revoked", "device_record_revoked", "devices_records_at", "listed", "sibling_record_delisted"] {
             let at = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name}"));
             let sig_end = src[at..].find('{').unwrap() + at;
             assert!(src[at..sig_end].contains("now: u64"), "{name} takes the caller's now");
@@ -1314,7 +1306,7 @@ mod sibling_mesh_standing {
         let j = joined("enrolled");
         assert!(j.store.sibling_admissible(&j.sib, now_secs()));
         assert!(j.store.sibling_recognized(&j.sib, now_secs()));
-        assert_eq!(j.store.sibling_dial_names(now_secs()), vec!["sib".to_string()]);
+        assert_eq!(j.store.sibling_dial_targets(now_secs()), vec![("sib".to_string(), j.sib)]);
         assert!(!j.store.device_cert_revoked(&j.sib, now_secs()));
         let _ = std::fs::remove_dir_all(&j.root);
     }
@@ -1350,7 +1342,7 @@ mod sibling_mesh_standing {
         remove_sibling(&j);
         assert!(!j.store.sibling_admissible(&j.sib, now_secs()), "the store cut it; its certificate is still valid");
         assert!(j.store.device_cert_revoked(&j.sib, now_secs()));
-        assert!(j.store.sibling_dial_names(now_secs()).is_empty(), "a removed sibling is not dialed");
+        assert!(j.store.sibling_dial_targets(now_secs()).is_empty(), "a removed sibling is not dialed");
         let _ = std::fs::remove_dir_all(&j.root);
     }
 
@@ -1424,8 +1416,8 @@ mod sibling_mesh_standing {
         std::fs::write(
             j.store.devices_path(),
             serde_json::to_string(&json!([
-                {"name": "paired", "secret": "ab".repeat(32), "deviceCert": paired.to_json()},
-                {"name": "revoked", "deviceCert": revoked.to_json(), "certRevoked": true},
+                {"label": "paired", "secret": "ab".repeat(32), "deviceCert": paired.to_json()},
+                {"label": "revoked", "deviceCert": revoked.to_json(), "certRevoked": true},
             ]))
             .unwrap(),
         )
@@ -1537,7 +1529,7 @@ mod ephemeral_records {
         store
             .devices_records()
             .iter()
-            .filter_map(|r| r["name"].as_str().map(str::to_string))
+            .filter_map(|r| r["label"].as_str().map(str::to_string))
             .collect()
     }
 
@@ -1635,10 +1627,8 @@ mod forget_admission_precedence {
         let store = DeviceStore::open(&root);
         let key = [0x5au8; 32];
         let now = now_secs();
-        std::fs::write(
-            store.devices_path(),
-            serde_json::to_string(&json!([
-                {"name": "guest", "deviceCert": {"devicePub": hex::encode(key)}, "caps": []},
+        crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
+                {"label": "guest", "deviceCert": {"devicePub": hex::encode(key)}, "caps": []},
             ]))
             .unwrap(),
         )
@@ -1647,7 +1637,7 @@ mod forget_admission_precedence {
         std::fs::write(
             revocations.path(),
             serde_json::to_string(&json!([
-                {"devicePub": hex::encode(key), "certExpires": now + 3600, "revokedAt": now, "name": "guest"},
+                {"devicePub": hex::encode(key), "certExpires": now + 3600, "revokedAt": now, "label": "guest"},
             ]))
             .unwrap(),
         )
@@ -1664,11 +1654,9 @@ mod forget_admission_precedence {
         // A device revoked in place: the record stays, marked
         // certRevoked, and no block is written. That is still a revocation.
         std::fs::remove_file(revocations.path()).unwrap();
-        std::fs::write(
-            store.devices_path(),
-            serde_json::to_string(&json!([
+        crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
                 {
-                    "name": "guest",
+                    "label": "guest",
                     "deviceCert": {"devicePub": hex::encode(key)},
                     "certRevoked": true,
                     "caps": [],
@@ -1881,5 +1869,187 @@ fn concurrent_overlay_mints_converge_on_one_persistent_key() {
         let persisted = OverlayKey::new(&path).public_key_bytes().unwrap();
         assert_eq!(persisted, keys[0], "round {round}: enrolled key is the persisted key");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+mod pairing_by_key {
+    use super::*;
+
+    fn paired(store: &DeviceStore, name: &str, key: u8, secret: &str) -> [u8; 32] {
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let device_pub = [key; 32];
+        let cert = DeviceCert::certify_with(&owner, device_pub, 1_000, 10_000).unwrap();
+        store
+            .devices_upsert_atomic(name, Some(secret), Some(&cert), Some(&["transfer".to_string()]), Some(0x01), None, None, false)
+            .unwrap();
+        device_pub
+    }
+
+    /// A pairing is found by the peer's device key and carries the secret, so
+    /// a device whose name changes is still the same pairing.
+    #[test]
+    fn a_pairing_is_found_by_the_device_key_not_by_its_label() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let key = paired(&store, "laptop", 0x11, &"ab".repeat(32));
+        let p = store.pairing_for_key(&key).expect("the key finds its pairing");
+        assert_eq!(p.secret, "ab".repeat(32));
+        assert_eq!(p.label, "laptop");
+        assert!(store.pairing_for_key(&[0x22; 32]).is_none(), "another key finds nothing");
+        assert_eq!(store.pairings().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pending record becomes a pairing when a ceremony proves its key, and
+    /// that key may belong to one record only.
+    #[test]
+    fn proving_a_key_promotes_a_pending_record_once() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-promote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000).unwrap();
+        let (s1, s2) = ("ab".repeat(32), "cd".repeat(32));
+        store.devices_store_new("page", &s1, None).unwrap();
+        store.devices_store_new("other", &s2, None).unwrap();
+        assert!(store.pairings().is_empty(), "no key proven yet");
+        assert_eq!(store.pending_records().len(), 2);
+        store.devices_set_remembered_cert("page", &s1, &cert(0x11)).unwrap();
+        assert_eq!(store.pairing_for_key(&[0x11; 32]).map(|p| p.label), Some("page".to_string()));
+        assert_eq!(store.pending_records(), vec![("other".to_string(), s2.clone())]);
+        // The same key may not become a second record's key.
+        assert!(
+            store.devices_set_remembered_cert("other", &s2, &cert(0x11)).is_err(),
+            "one key, one pairing"
+        );
+        assert!(store.pairing_for_key(&[0x11; 32]).is_some_and(|p| p.label == "page"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Binding happens once. A second key that knows the pair secret cannot take
+    /// a record that is already bound; the first key keeps it.
+    #[test]
+    fn a_bound_pairing_is_not_rebound_by_another_key_that_knows_the_secret() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-rebind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000).unwrap();
+        let secret = "ab".repeat(32);
+        store.devices_store_new("page", &secret, None).unwrap();
+        store.devices_set_remembered_cert("page", &secret, &cert(0x11)).unwrap();
+        assert!(store.devices_set_remembered_cert("page", &secret, &cert(0x22)).is_err(), "another key knows the secret");
+        assert_eq!(store.pairing_for_key(&[0x11; 32]).map(|p| p.label), Some("page".to_string()));
+        assert!(store.pairing_for_key(&[0x22; 32]).is_none(), "the second key holds nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pending_json(name: &str, secret: &str, since: u64) -> serde_json::Value {
+        json!({"label": name, "secret": secret, "pendingSince": since})
+    }
+
+    /// A pending record lives for the pairing ceremony's one lifetime. Past it,
+    /// the sweep removes it and a key cannot bind to it; a bound record is not
+    /// touched, and a record newer than the lifetime is kept.
+    #[test]
+    fn a_pending_record_expires_with_its_ceremony_and_cannot_bind() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-expire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let now = 5_000_000u64;
+        let (old, fresh, bound) = ("ab".repeat(32), "cd".repeat(32), "ef".repeat(32));
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000_000).unwrap();
+        write_devices_json(
+            &dir,
+            serde_json::to_string(&json!([
+                pending_json("old", &old, now - PAIR_CEREMONY_SECS - 1),
+                pending_json("fresh", &fresh, now - 5),
+                {"label": "bound", "secret": bound, "deviceCert": cert(0x33).to_json(), "pendingSince": 1},
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            store.devices_set_remembered_cert("old", &old, &cert(0x11)).is_err(),
+            "an expired ceremony binds nothing"
+        );
+        assert_eq!(store.devices_sweep_lapsed(now), 1, "one expired pending record");
+        let names: Vec<String> = store.devices_load().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["fresh".to_string(), "bound".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record with no proven device key (a browser pairing, or a secret
+    /// written before its certificate) is not a pairing yet: it is not listed
+    /// and no key finds it.
+    #[test]
+    fn a_record_without_a_proven_key_is_not_visible_as_a_pairing() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-nokey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        store
+            .devices_upsert_atomic("page", Some(&"cd".repeat(32)), None, Some(&["transfer".to_string()]), None, None, None, false)
+            .unwrap();
+        assert!(store.pairings().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+mod store_format {
+    use super::*;
+
+    fn old_store(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        // Written by hand, without the marker a current store carries.
+        std::fs::write(
+            dir.join(DEVICES_FILE),
+            serde_json::json!([{"label": "laptop", "secret": "ab".repeat(32), "caps": ["transfer"]}]).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// A `devices.json` written before pairings were keyed by device key is
+    /// not read: no record of it is visible, and the refusal is one sentence
+    /// that names `tunlion add`.
+    #[test]
+    fn an_old_store_is_refused_in_one_sentence_naming_tunlion_add() {
+        let dir = std::env::temp_dir().join(format!("fil-fmt-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        old_store(&dir);
+        let store = DeviceStore::open(&dir);
+        let why = store.format_refusal().expect("an old store is refused");
+        assert!(why.contains("tunlion add"), "{why}");
+        assert_eq!(why.matches('.').count(), 1, "one sentence: {why}");
+        assert!(store.devices_records().is_empty(), "no reader for the old shape");
+        assert!(store.pairings().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pairing again starts a new store. The old file is moved aside, not
+    /// deleted, and the new record is the only one visible.
+    #[test]
+    fn pairing_again_starts_a_new_store_and_keeps_the_old_file_aside() {
+        let dir = std::env::temp_dir().join(format!("fil-fmt-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        old_store(&dir);
+        let store = DeviceStore::open(&dir);
+        store
+            .devices_upsert_atomic("new", Some(&"cd".repeat(32)), None, Some(&["transfer".to_string()]), None, None, None, false)
+            .unwrap();
+        assert!(store.format_refusal().is_none());
+        assert_eq!(store.devices_load(), vec![("new".to_string(), "cd".repeat(32))]);
+        assert!(dir.join(OLD_FORMAT_ASIDE).exists(), "the old store is kept aside");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_or_current_store_is_not_refused() {
+        let dir = std::env::temp_dir().join(format!("fil-fmt-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        assert!(store.format_refusal().is_none(), "no file, nothing to refuse");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

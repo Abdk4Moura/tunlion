@@ -182,7 +182,7 @@ impl Conn {
                     self.log.debug(&format!(
                         "heartbeat: link {pid} suspect; building a direct candidate alongside"
                     ));
-                    self.start_upgrade_probe(pid, &name, &secret).await;
+                    self.start_upgrade_probe(pid, &secret).await;
                 }
             }
             Liveness::Down => {
@@ -191,7 +191,7 @@ impl Conn {
                 ));
                 self.drop_link(pid, DropReason::VerdictDown);
                 if let Some((name, secret)) = binding {
-                    self.start_direct(pid, &name, &secret).await;
+                    self.start_direct(pid, &secret).await;
                 }
             }
             _ => {}
@@ -246,7 +246,7 @@ fn verified_identity(
             .authenticated_device_name(
                 lan_devices,
                 &conn.builds.revoked_bindings,
-                &|name| conn.store_record_revoked(name),
+                &|secret| conn.store_secret_revoked(secret),
             )
             .is_some()
 }

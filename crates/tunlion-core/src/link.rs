@@ -64,14 +64,14 @@ impl Core {
     pub fn device_facts(&self, name: &str) -> Result<Option<DeviceFacts>, CoreError> {
         let store = DeviceStore::open(&self.dir);
         let Some(entry) = crate::devices::device_entries(&self.dir, &store, &self.live_links().said)?.into_iter().find(|e| {
-            e.record["name"].as_str() == Some(name) || e.record["recordName"].as_str() == Some(name)
+            filament_peerloop::recv::store::record_label(&e.record) == Some(name) || e.record["recordName"].as_str() == Some(name)
         }) else {
             return Ok(None);
         };
         let record_name = entry.record["recordName"].as_str().unwrap_or(name).to_string();
         let (last_seen, v6, v4) = store.devices_info(&record_name).unwrap_or((0, None, None));
         let mesh = filament_peerloop::access_store::mesh_names_in(&self.dir, filament_id::now_secs()).pop();
-        let key = DeviceCert::from_json(&entry.record["deviceCert"]).map(|c| c.device_pub).or(entry.member_key).map(hex::encode);
+        let key = filament_peerloop::recv::store::record_key(&entry.record).or(entry.member_key).map(hex::encode);
         Ok(Some(DeviceFacts {
             mesh_ipv4: v4,
             mesh_ipv6: v6,
@@ -366,9 +366,7 @@ mod tests {
             issued: 0,
             sig: [0; 64],
         };
-        std::fs::write(
-            root.path().join(filament_peerloop::recv::store::DEVICES_FILE),
-            json!([
+        filament_peerloop::recv::store::write_devices_json(&root.path(), json!([
                 {
                     "name": "beta",
                     "secret": "s".repeat(64),
@@ -379,8 +377,7 @@ mod tests {
                 },
                 {"name": "gamma", "secret": "t".repeat(64)},
             ])
-            .to_string(),
-        )
+            .to_string())
         .unwrap();
 
         assert_eq!(

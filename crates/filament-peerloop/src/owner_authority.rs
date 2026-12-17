@@ -81,8 +81,8 @@ fn device_label(dir: &Path, key: &DeviceKey) -> String {
         .ok()
         .and_then(|records| {
             records.iter().find_map(|r| {
-                let cert = filament_id::DeviceCert::from_json(&r["deviceCert"])?;
-                (cert.device_pub == *key).then(|| r["name"].as_str().map(claimed_name))?
+                let cert = crate::recv::store::record_cert(&r)?;
+                (cert.device_pub == *key).then(|| crate::recv::store::record_label(&r).map(claimed_name))?
             })
         });
     format!("{} ({})", named.unwrap_or_else(|| "a device".into()), short(key))
