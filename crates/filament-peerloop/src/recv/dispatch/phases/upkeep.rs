@@ -13,6 +13,11 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref sync_tasks,
             ref mut loop_budget,
+            fleet: FleetLinks {
+                ref mut fleet_unlisted_hellos,
+                ref fleet_verified,
+                ..
+            },
             #[cfg(feature = "pty-server")]
             ref mut l2_muxes,
             #[cfg(feature = "pty-server")]
@@ -56,8 +61,17 @@ impl RecvLoop<'_> {
                 log.debug(&format!(
                     "tunlion: link to '{pid}' died, dropping so it can re-connect"
                 ));
+                // A link that died while its fleet-hello was held as "not a
+                // member" belonged to a device the access store does not know.
+                // Its sid is retired, for much longer each time it comes back, so
+                // the re-announced contact is not redialled every sync tick.
+                let held = fleet_unlisted_hellos.remove(&pid).is_some();
+                let unadmitted = held || (conn.ended_unadmitted(&pid) && !fleet_verified.contains(&pid));
                 // Drop first: its close releases a sync task parked in a write.
                 conn.retire_link(&pid, crate::conn::DropReason::VerdictDown);
+                if unadmitted {
+                    conn.retire_sid_unadmitted(&pid);
+                }
                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                 // Removing the mux is not ending its streams: every served
                 // session holds its own Arc, so a bare remove left a remote
