@@ -1600,6 +1600,8 @@ impl Conn {
             promote: PromotionController::default(),
             resil: ResilienceState {
                 stall_repairs: SimHashMap::default(),
+                rescue_hold: SimHashMap::default(),
+                rescue_parked: SimHashMap::default(),
                 relay_committed: SimHashSet::default(),
                 warm_standby: net::warm_standby_override().unwrap_or(warm_standby_default),
                 warm_cutover: SimHashSet::default(),
@@ -1746,11 +1748,21 @@ impl Conn {
     /// (TUNLION_ADOPT_ACTIVE_MS); the 3 s default sits well above a healthy
     /// sub-100 ms inter-frame gap so a transient ICE blip can't masquerade as
     /// idle and let a spurious supersede through.
-    fn link_flowing(&self, pid: &str) -> bool {
-        let threshold = std::env::var("TUNLION_ADOPT_ACTIVE_MS")
+    /// A link whose data last moved within this bound is flowing. One rule
+    /// with the stall watchdog: the bound is the configured stall threshold,
+    /// so a link the watchdog has fired on is never also read as flowing.
+    /// (A fixed 3 s sat above `TUNLION_STALL_MS` values under it, and an end
+    /// whose ladder had fired discarded its own relay rescue as "the incumbent
+    /// is up".) `TUNLION_ADOPT_ACTIVE_MS` still overrides, for gates.
+    pub(super) fn flowing_bound_ms() -> u64 {
+        std::env::var("TUNLION_ADOPT_ACTIVE_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(3000);
+            .unwrap_or_else(net::stall_ms)
+    }
+
+    fn link_flowing(&self, pid: &str) -> bool {
+        let threshold = Self::flowing_bound_ms();
         self.transport_of(pid)
             .map(|t| t.idle_ms() < threshold)
             .unwrap_or(false)
@@ -2632,6 +2644,15 @@ impl Conn {
         // NEWER in-flight build: a build ends only by its own failure or by
         // a proven replacement installing, not by an unrelated teardown.
         if cancel_builds {
+            // A real teardown ends any relay-rescue hold or standby for this
+            // pid: the displaced direct link closes with it (an install
+            // replaces through `cancel_builds = false` and sets its own).
+            if let Some(held) = self.resil.rescue_hold.remove(pid) {
+                close_dropped_link(held.link);
+            }
+            if let Some((parked, _)) = self.resil.rescue_parked.remove(pid) {
+                builds::discard_built(parked);
+            }
             let link_gen = self.links.get(pid).map(|l| l.generation);
             let newer_in_flight = link_gen.is_some_and(|g| {
                 self.builds
@@ -3508,7 +3529,10 @@ impl Conn {
     pub async fn apply_signal(&mut self, from: &str, data: Value) {
         let peer = match self.link(from).and_then(|l| l.peer.clone()) {
             Some(p) => p,
-            None => return,
+            None => {
+                self.log.debug(&format!("tunlion: SIGNAL-DROPPED peer={from}: no WebRTC peer on the link (offer={})", is_offer_data(&data)));
+                return;
+            }
         };
         // The initiator rebuilt its peer connection on the same sid (a
         // rotation): its offer carries a new `pc` tag. Applying it to the
@@ -3605,7 +3629,31 @@ impl Conn {
                     .insert(from.to_string(), json!({ "id": from, "uid": uid }));
             }
         }
-        if self.links.contains_key(from) {
+        let is_offer = data["type"].as_str() == Some("description")
+            && data["description"]["type"].as_str() == Some("offer");
+        if let Some(link) = self.links.get(from) {
+            // The peer is building the relay beside a direct link of ours that
+            // has no WebRTC peer to answer with (its stall ladder fired before
+            // ours). Dropping the offer strands its relay: the offer is sent
+            // once per connection. Build the answering side beside the
+            // incumbent, the same make-before-break the escalating end runs;
+            // `deliver_sdp_signal` stages the offer into that build.
+            if is_offer && link.direct && link.peer.is_none() && !self.build_pending(from) {
+                let info = self
+                    .roster
+                    .get(from)
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "id": from }));
+                self.log.debug(&format!(
+                    "tunlion: RELAY-OFFER-BESIDE-DIRECT peer={from}: building the answering relay link beside the direct link"
+                ));
+                // The peer committed to the relay for this pair: this end is
+                // committed too, so the install arms its upgrade prober and the
+                // pair can return to direct together (the escalating end does
+                // the same in `escalate_to_relay`).
+                self.resil.relay_committed.insert(from.to_string());
+                self.establish_relay_rescue(info, Some(true)).await?;
+            }
             return Ok(());
         }
         if data["type"].as_str() == Some("description")

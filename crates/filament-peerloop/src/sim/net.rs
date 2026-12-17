@@ -138,6 +138,17 @@ pub enum Fault {
         node: String,
         active: bool,
     },
+    /// While active, data frames on the direct (UDP) transports between `a`
+    /// and `b` are dropped on the wire, while heartbeats and control frames
+    /// are delivered: the "open channel, zero data bytes" black hole (a NAT
+    /// rebind that strands the data 5-tuple, a frozen data path). The link's
+    /// heartbeat verdict stays Up, so only the stall ladder can see it. Other
+    /// transports (the relay) are unaffected.
+    BlackholeData {
+        a: String,
+        b: String,
+        active: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -220,6 +231,9 @@ struct NetInner {
     peer_left_lost: BTreeSet<String>,
     impair: BTreeMap<String, ImpairConfig>,
     partitions: BTreeMap<(String, String), Proto>,
+    /// Pairs whose direct (UDP) data frames are silently dropped while
+    /// heartbeats and control keep flowing (`Fault::BlackholeData`).
+    data_blackholes: BTreeSet<(String, String)>,
     hangs: BTreeMap<(String, HangSite), u64>,
     direct_waiters: Vec<DirectWaiter>,
     /// WebRTC peer connections made and not yet paired with the far end's.
@@ -377,6 +391,10 @@ impl NetInner {
         }
     }
 
+    fn data_blackholed(&self, a: &str, b: &str, udp: bool) -> bool {
+        udp && self.data_blackholes.contains(&Self::pair_key(a, b))
+    }
+
     fn is_partitioned(&self, a: &str, b: &str, udp: bool) -> bool {
         let key = Self::pair_key(a, b);
         match self.partitions.get(&key) {
@@ -443,6 +461,7 @@ impl SimNetwork {
                 peer_left_lost: BTreeSet::new(),
                 impair: BTreeMap::new(),
                 partitions: BTreeMap::new(),
+                data_blackholes: BTreeSet::new(),
                 hangs: BTreeMap::new(),
                 direct_waiters: Vec::new(),
                 webrtc_waiters: Vec::new(),
@@ -606,6 +625,15 @@ impl SimNetwork {
             Fault::ClearSlowDisk { node } => {
                 g.record(format!("fault:clear_slow_disk:{node}"));
                 g.disks.entry(node).or_default().set_write_ms(0);
+            }
+            Fault::BlackholeData { a, b, active } => {
+                g.record(format!("fault:blackhole_data:{a}:{b}:{active}"));
+                let key = NetInner::pair_key(&a, &b);
+                if active {
+                    g.data_blackholes.insert(key);
+                } else {
+                    g.data_blackholes.remove(&key);
+                }
             }
             Fault::LosePeerLeft { node, active } => {
                 g.record(format!("fault:lose_peer_left:{node}:{active}"));
@@ -1281,7 +1309,7 @@ impl DirectBackend for SimDirectBackend {
                     answerer,
                     dead: dead.clone(),
                     last_heard_ms: last_heard_ms.clone(),
-                    last_idle_ms,
+                    last_idle_ms: last_idle_ms.clone(),
                     out_tx: tx,
                     beat_acks: beat_acks.clone(),
                     progress: progress.clone(),
@@ -1305,6 +1333,7 @@ impl DirectBackend for SimDirectBackend {
                         source,
                         dead,
                         last_heard_ms,
+                        last_idle_ms,
                         rx_chan,
                         ev_tx.into(),
                         true,
@@ -1344,6 +1373,7 @@ async fn sim_transport_reader(
     source: SourceId,
     dead: Arc<AtomicBool>,
     last_heard_ms: Arc<AtomicU64>,
+    last_idle_ms: Arc<AtomicU64>,
     mut rx: mpsc::Receiver<SimWireMsg>,
     ev_tx: EvSink,
     udp: bool,
@@ -1391,6 +1421,9 @@ async fn sim_transport_reader(
                 offset,
                 payload,
             } => {
+                // Data moving is what idle_ms measures, as on the real
+                // transports: a delivered data frame, never a heartbeat.
+                last_idle_ms.store(clock::now_ms(), Ordering::Release);
                 let _ = ev_tx.send(Ev::Sourced {
                     pid: pid.clone(),
                     source,
@@ -1468,6 +1501,13 @@ async fn sim_transport_reader(
             break;
         }
         last_heard_ms.store(clock::now_ms(), Ordering::Release);
+        if matches!(msg, SimWireMsg::Frame { .. }) && {
+            let g = net.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.data_blackholed(&my_node, &peer_node, udp)
+        } {
+            // The black hole: the frame left the sender and never arrives.
+            continue;
+        }
         if deliver(msg, &ev_tx) {
             break;
         }
@@ -1518,7 +1558,6 @@ impl Transport for SimTransport {
         if self.dead.load(Ordering::Acquire) {
             anyhow::bail!("sim transport closed");
         }
-        self.last_idle_ms.store(clock::now_ms(), Ordering::Release);
         self.out_tx
             .send(SimWireMsg::Control(msg.clone()))
             .await
@@ -1568,7 +1607,6 @@ impl Transport for SimTransport {
         if self.dead.load(Ordering::Acquire) {
             anyhow::bail!("sim transport closed");
         }
-        self.last_idle_ms.store(clock::now_ms(), Ordering::Release);
         // Over the wire like a real transport: the far end echoes it back
         // through its reader, subject to the same partition/delay as data.
         // Bounded inbox full drops this beat; the next probe retries.
@@ -1651,13 +1689,14 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
         let progress = filament_transport::heartbeat::LoopProgress::default();
         let beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>> =
             Arc::new(std::sync::Mutex::new(None));
+        let last_idle_ms = Arc::new(AtomicU64::new(clock::now_ms()));
         let transport = Arc::new(SimTransport {
             source: me.source,
             attempt: None,
             answerer: me.polite,
             dead: dead.clone(),
             last_heard_ms: last_heard_ms.clone(),
-            last_idle_ms: Arc::new(AtomicU64::new(clock::now_ms())),
+            last_idle_ms: last_idle_ms.clone(),
             out_tx,
             beat_acks: beat_acks.clone(),
             progress: progress.clone(),
@@ -1682,6 +1721,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             me.source,
             dead,
             last_heard_ms,
+            last_idle_ms,
             rx,
             me.tx.clone(),
             false,

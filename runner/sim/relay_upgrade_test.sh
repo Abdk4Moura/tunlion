@@ -88,7 +88,11 @@ UPGRADE_FIRST_MS="${UPGRADE_FIRST_MS:-1500}"   # first re-probe after falling to
 UPGRADE_STEADY_MS="${UPGRADE_STEADY_MS:-4000}" # steady cadence cap
 UPGRADE_VERIFY_MS="${UPGRADE_VERIFY_MS:-1200}" # sustained-progress window before cutover
 UPGRADE_VERIFY_IDLE_MS="${UPGRADE_VERIFY_IDLE_MS:-900}"  # idle guard during verify
-BIG_BYTES="${BIG_BYTES:-80000000}"        # 80MB — spans the relay phase + the upgrade
+# 240MB: the file must span the relay phase AND the upgrade. The relay is now
+# built at the first stall (about 2 s in, on both ends), so 80MB finished before
+# the heal (UNBLOCK_MS) and the prober's verify window and the upgrade was not
+# observable (2 of 8 U runs). The assertions are unchanged.
+BIG_BYTES="${BIG_BYTES:-240000000}"
 RUNS="${RUNS:-2}"                          # determinism: repeat the whole gate
 RETRIES="${RETRIES:-10}"                   # re-seats for the independently-flaky initial dial
 
