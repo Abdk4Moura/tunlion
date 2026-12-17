@@ -700,4 +700,16 @@ mod person_tier_tests {
         assert_eq!(list_tier(Some(&cert), true, false, false), DeviceTier::External);
         assert_eq!(list_tier(Some(&cert), true, true, true), DeviceTier::External);
     }
+
+    /// A member that holds no owner identity of its own (it joined with a
+    /// group key) lists the owner's device FLEET when its store holds that
+    /// device's Enrol; a legacy invitation-file record (an owner certificate,
+    /// no Enrol) is never FLEET on the owner's own list.
+    #[test]
+    fn a_key_joined_member_lists_the_owners_enrolled_device_as_fleet() {
+        let owner = [7u8; 32];
+        let cert = crate::identity::DeviceCert { device_pub: [1u8; 32], user_pub: owner, expires: u64::MAX, issued: 0, sig: [0u8; 64] };
+        assert_eq!(list_tier(Some(&cert), false, true, false), DeviceTier::Fleet);
+        assert_ne!(list_tier(Some(&cert), true, false, false), DeviceTier::Fleet);
+    }
 }

@@ -1633,6 +1633,14 @@ async fn pair_with_purpose(
                     sio.emit("signal", json!({ "to": to, "data": payload.clone() })).await.ok();
                     offer_answer = Some(payload);
                     issued_mesh_enrol = Some((dpub, caps.clone()));
+                    // The record goes by the name the signed Enrol gave the
+                    // device (made distinct from every other device's), never
+                    // the name it calls itself: a re-joined device whose old key
+                    // still holds that name would otherwise be listed, exposed
+                    // and placed under the OLD key's name.
+                    if let Some(signed) = crate::device_names::given_names_here().get(&dpub) {
+                        petname = Some(signed.clone());
+                    }
                     if wait_ack {
                         ack_deadline = Some(Instant::now() + ENROL_ACK_WAIT);
                     }
