@@ -62,9 +62,9 @@ pub(crate) fn refusal_text(v: &Value) -> Option<String> {
 /// The remedy for a refusal no retry changes (an expiry or a revoked
 /// device), worded exactly as exec, forward and mount word it. None for every
 /// other refusal. Pure but for this device's display name.
-pub(crate) fn final_refusal_remedy(peer: &str, reason: &str) -> Option<String> {
+pub(crate) fn final_refusal_remedy(peer: &str, code: Option<crate::refusal::Code>, reason: &str) -> Option<String> {
     use crate::refusal::Code;
-    let code = crate::refusal::code_from_reason(reason)?;
+    let code = code?;
     if !matches!(code, Code::Expired | Code::MembershipEnded | Code::CertRevoked) {
         return None;
     }
@@ -305,7 +305,7 @@ mod membership_ended_tests {
             "files",
             None,
         );
-        let sent = super::final_refusal_remedy("e6d8ea7639d488fdb004", &r.reason).expect("a final refusal");
+        let sent = super::final_refusal_remedy("e6d8ea7639d488fdb004", Some(r.code), &r.reason).expect("a final refusal");
         assert!(sent.contains("has ended"), "{sent}");
         let me = crate::refusal::name_from_reason(&r.reason).unwrap_or_else(crate::display_name);
         let (text, cmd) = crate::refusal::remedy_for_device(crate::refusal::Code::Expired, "e6d8ea7639d488fdb004", &me, None, false);

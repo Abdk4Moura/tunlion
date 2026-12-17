@@ -83,6 +83,11 @@ pub enum MountResult {
 pub struct MountError {
     pub code: i32,
     pub msg: String,
+    /// The wire name of the refusal code when the host refused this session
+    /// (revoked, expired, lockdown): the client reads the cause from it, never
+    /// from `msg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -706,7 +711,7 @@ pub fn path_encode(path: &std::path::Path) -> String {
 /// On Windows, raw bytes → UTF-8 string → PathBuf.
 pub fn path_decode(encoded: &str) -> Result<PathBuf, MountError> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
-        .map_err(|e| MountError { code: EINVAL, msg: format!("bad base64 path: {e}") })?;
+        .map_err(|e| MountError { code: EINVAL, msg: format!("bad base64 path: {e}"), refusal: None })?;
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
@@ -1024,7 +1029,7 @@ fn spawn_mount_server_root(
                 let req: MountRequest = match serde_json::from_slice(hdr) {
                     Ok(r) => r,
                     Err(e) => {
-                        let resp = MountResponse { id: 0, bin: None, result: MountResult::Err(MountError { code: EINVAL, msg: format!("parse: {e}") }) };
+                        let resp = MountResponse { id: 0, bin: None, result: MountResult::Err(MountError { code: EINVAL, msg: format!("parse: {e}"), refusal: None }) };
                         let mut p = serde_json::to_vec(&resp).unwrap_or_default();
                         p.push(b'\n');
                         let _ = transport.send_frame(sid, 0, &p).await;
@@ -1034,7 +1039,7 @@ fn spawn_mount_server_root(
                 if let Some(reason) = admission.as_ref().and_then(|gate| gate().err()) {
                     let resp = MountResponse {
                         id: req.id, bin: None,
-                        result: MountResult::Err(MountError { code: EACCES, msg: reason.clone() }),
+                        result: MountResult::Err(MountError { code: EACCES, msg: reason.clone(), refusal: None }),
                     };
                     let mut header = serde_json::to_vec(&resp).unwrap_or_default();
                     header.push(b'\n');
@@ -1063,12 +1068,12 @@ fn spawn_mount_server_root(
                                 None => "access ended",
                             }
                         ));
-                        end.reason
+                        end
                     })
                 } else {
                     None
                 };
-                if let Some(cut_reason) = ended {
+                if let Some(cut) = ended {
                     // Answer the in-flight request before tearing the stream
                     // down, and then say so on the control channel. Returning
                     // silently is NOT enough: the client is a FUSE filesystem
@@ -1084,7 +1089,8 @@ fn spawn_mount_server_root(
                         bin: None,
                         result: MountResult::Err(MountError {
                             code: EACCES,
-                            msg: cut_reason.clone(),
+                            msg: cut.reason.clone(),
+                            refusal: Some(cut.code.as_wire().to_string()),
                         }),
                     };
                     let mut p = serde_json::to_vec(&resp).unwrap_or_default();
@@ -1092,11 +1098,7 @@ fn spawn_mount_server_root(
                     let payload = if v2 { encode_frame(&p, None) } else { p };
                     let _ = transport.send_frame(sid, 0, &payload).await;
                     let _ = transport
-                        .send_control(&serde_json::json!({
-                            "type": "l2-close",
-                            "sid": sid,
-                            "err": cut_reason,
-                        }))
+                        .send_control(&cut.close_frame(sid))
                         .await;
                     return;
                 }
@@ -1131,11 +1133,9 @@ fn spawn_mount_server_root(
                 next = rx.recv() => next,
                 _ = served.lockdown_began() => {
                     let v = crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown);
-                    let reason = crate::refusal::Refusal::from_verdict(v, "mount", None).reason;
+                    let refusal = crate::refusal::Refusal::from_verdict(v, "mount", None);
                     log.critical(&format!("mount: lockdown, closing the live session (sid {sid})"));
-                    let _ = transport
-                        .send_control(&serde_json::json!({ "type": "l2-close", "sid": sid, "err": reason }))
-                        .await;
+                    let _ = transport.send_control(&refusal.close_frame(sid)).await;
                     return;
                 }
             };
@@ -1188,7 +1188,7 @@ async fn handle_mount_request(
                 MountResponse {
                     id: req.id,
                     bin: None,
-                    result: MountResult::Err(MountError { code: EROFS, msg: "read-only fleet share".into() }),
+                    result: MountResult::Err(MountError { code: EROFS, msg: "read-only fleet share".into(), refusal: None }),
                 },
                 None,
             );
@@ -1207,7 +1207,7 @@ async fn handle_mount_request(
             let r = if let Some(data) = write_data {
                 do_write(open_files, *fh, *offset, data)
             } else {
-                Err(MountError { code: EINVAL, msg: "Write missing data payload".into() })
+                Err(MountError { code: EINVAL, msg: "Write missing data payload".into(), refusal: None })
             };
             (r, None)
         }
@@ -1251,7 +1251,7 @@ fn resolve(root: &PathBuf, encoded_path: &str) -> Result<PathBuf, MountError> {
     }
     // Path traversal guard
     if !resolved.starts_with(root) {
-        return Err(MountError { code: EACCES, msg: "path escapes root".into() });
+        return Err(MountError { code: EACCES, msg: "path escapes root".into(), refusal: None });
     }
     Ok(resolved)
 }
@@ -1260,7 +1260,7 @@ fn do_getattr(root: &PathBuf, path: &str) -> Result<Value, MountError> {
     let resolved = resolve(root, path)?;
     let rel = resolved
         .strip_prefix(root)
-        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into() })?;
+        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into(), refusal: None })?;
     // resolve() is lexical, so stat-by-path followed a symlinked DIRECTORY in
     // the share out of it (`sub -> /etc` made `sub/shadow` stat-able). Stat the
     // final name relative to a parent dirfd the kernel keeps beneath root, not
@@ -1272,13 +1272,13 @@ fn do_getattr(root: &PathBuf, path: &str) -> Result<Value, MountError> {
             .and_then(|(parent, name)| crate::fs_at::lstat_at(&parent, &name))
     };
     let meta = looked_up
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     Ok(serde_json::to_value(file_stat(&meta)).unwrap_or_default())
 }
 
 fn too_many_open(open_files: &HashMap<u64, (std::fs::File, PathBuf)>) -> Result<(), MountError> {
     if open_files.len() >= MAX_OPEN_FILES_PER_STREAM {
-        return Err(MountError { code: EMFILE, msg: format!("too many open files on this mount (max {MAX_OPEN_FILES_PER_STREAM})") });
+        return Err(MountError { code: EMFILE, msg: format!("too many open files on this mount (max {MAX_OPEN_FILES_PER_STREAM})"), refusal: None });
     }
     Ok(())
 }
@@ -1289,10 +1289,10 @@ fn do_open(root: &PathBuf, path: &str, flags: i32, open_files: &mut HashMap<u64,
     // Use safe_open_beneath to prevent symlink traversal out of the share root
     let rel = match resolved.strip_prefix(root) {
         Ok(r) => r.to_path_buf(),
-        Err(_) => return Err(MountError { code: EACCES, msg: "path not beneath root".into() }),
+        Err(_) => return Err(MountError { code: EACCES, msg: "path not beneath root".into(), refusal: None }),
     };
     let file = safe_open_beneath(root, &rel, flags, false, 0o644)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     let fh = *next_fh;
     *next_fh += 1;
     open_files.insert(fh, (file, resolved));
@@ -1305,14 +1305,14 @@ fn do_create(root: &PathBuf, path: &str, mode: u32, flags: i32, open_files: &mut
     // Use safe_open_beneath with O_CREAT to prevent symlink traversal
     let rel = match resolved.strip_prefix(root) {
         Ok(r) => r.to_path_buf(),
-        Err(_) => return Err(MountError { code: EACCES, msg: "path not beneath root".into() }),
+        Err(_) => return Err(MountError { code: EACCES, msg: "path not beneath root".into(), refusal: None }),
     };
     // O_CREAT|O_EXCL are POSIX (libc) flags; the platform adapter supplies them
     // (on non-Unix, safe_open_beneath's fallback does not consume POSIX creation
     // flags: Windows mounts go through WinFsp, where this is not the create surface).
     let create_flags = crate::fs_at::create_excl_flags(flags);
     let file = safe_open_beneath(root, &rel, create_flags, false, 0o644)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     // The mode is applied through the handle we just created (a path could
     // have been swapped for a symlink since), and only its permission bits:
     // a peer never gets to create a setuid/setgid/sticky file on this host.
@@ -1325,33 +1325,33 @@ fn do_create(root: &PathBuf, path: &str, mode: u32, flags: i32, open_files: &mut
 
 fn do_read(open_files: &HashMap<u64, (std::fs::File, PathBuf)>, fh: u64, offset: u64, size: u32) -> Result<(Value, Vec<u8>), MountError> {
     use std::io::{Read, Seek, SeekFrom};
-    let (file, _) = open_files.get(&fh).ok_or_else(|| MountError { code: EBADF, msg: "bad fh".into() })?;
-    let mut file = file.try_clone().map_err(|e| MountError { code: EIO, msg: e.to_string() })?;
-    file.seek(SeekFrom::Start(offset)).map_err(|e| MountError { code: EIO, msg: e.to_string() })?;
+    let (file, _) = open_files.get(&fh).ok_or_else(|| MountError { code: EBADF, msg: "bad fh".into(), refusal: None })?;
+    let mut file = file.try_clone().map_err(|e| MountError { code: EIO, msg: e.to_string(), refusal: None })?;
+    file.seek(SeekFrom::Start(offset)).map_err(|e| MountError { code: EIO, msg: e.to_string(), refusal: None })?;
     // The peer picks `size`; allocating it verbatim was a 4 GiB allocation per
     // request. Clamp to the read size this server advertises.
     let mut buf = vec![0u8; size.min(DEFAULT_MOUNT_MAX_SIZE) as usize];
-    let n = file.read(&mut buf).map_err(|e| MountError { code: EIO, msg: e.to_string() })?;
+    let n = file.read(&mut buf).map_err(|e| MountError { code: EIO, msg: e.to_string(), refusal: None })?;
     buf.truncate(n);
     Ok((serde_json::json!({ "n": n }), buf))
 }
 
 fn do_write(open_files: &HashMap<u64, (std::fs::File, PathBuf)>, fh: u64, offset: u64, data: &[u8]) -> Result<Value, MountError> {
     use std::io::{Seek, SeekFrom, Write};
-    let (file, _) = open_files.get(&fh).ok_or_else(|| MountError { code: EBADF, msg: "bad fh".into() })?;
-    let mut file = file.try_clone().map_err(|e| MountError { code: EIO, msg: e.to_string() })?;
-    file.seek(SeekFrom::Start(offset)).map_err(|e| MountError { code: EIO, msg: e.to_string() })?;
-    let n = file.write(data).map_err(|e| MountError { code: EIO, msg: e.to_string() })?;
+    let (file, _) = open_files.get(&fh).ok_or_else(|| MountError { code: EBADF, msg: "bad fh".into(), refusal: None })?;
+    let mut file = file.try_clone().map_err(|e| MountError { code: EIO, msg: e.to_string(), refusal: None })?;
+    file.seek(SeekFrom::Start(offset)).map_err(|e| MountError { code: EIO, msg: e.to_string(), refusal: None })?;
+    let n = file.write(data).map_err(|e| MountError { code: EIO, msg: e.to_string(), refusal: None })?;
     Ok(serde_json::json!({ "size": n }))
 }
 
 fn do_readdir(_root: &PathBuf, open_files: &HashMap<u64, (std::fs::File, PathBuf)>, fh: u64, _offset: i64) -> Result<Value, MountError> {
-    let (dir, dir_path) = open_files.get(&fh).ok_or_else(|| MountError { code: EBADF, msg: "bad fh".into() })?;
+    let (dir, dir_path) = open_files.get(&fh).ok_or_else(|| MountError { code: EBADF, msg: "bad fh".into(), refusal: None })?;
     // List through the HANDLE, which was opened beneath the root. Listing by
     // the stored path re-resolved it, so a directory swapped for a symlink
     // after the open (or reached through one) listed whatever it pointed at.
     let listed = crate::fs_at::read_dir_handle(dir, dir_path)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     let entries: Vec<DirEntry> = listed
         .into_iter()
         .map(|(name_os, meta)| {
@@ -1370,15 +1370,15 @@ fn do_unlink(root: &PathBuf, path: &str) -> Result<Value, MountError> {
     let resolved = resolve(root, path)?;
     let rel = resolved
         .strip_prefix(root)
-        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into() })?;
+        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into(), refusal: None })?;
     // #148: resolve() is lexical and cannot see a symlink, so the parent must
     // be resolved to a dirfd the kernel guarantees is inside root and the
     // mutation applied to the bare name relative to it. The final component is
     // never followed by unlinkat, so containment is purely a parent question.
     let (parent, name) = resolve_parent_beneath(root, rel)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     beneath_unlink(&parent, &name)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     Ok(Value::Null)
 }
 
@@ -1392,11 +1392,11 @@ fn do_mkdir(root: &PathBuf, path: &str, mode: u32) -> Result<Value, MountError> 
     let resolved = resolve(root, path)?;
     let rel = resolved
         .strip_prefix(root)
-        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into() })?;
+        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into(), refusal: None })?;
     let (parent, name) = resolve_parent_beneath(root, rel)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     beneath_mkdir(&parent, &name, mode)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     Ok(Value::Null)
 }
 
@@ -1404,11 +1404,11 @@ fn do_rmdir(root: &PathBuf, path: &str) -> Result<Value, MountError> {
     let resolved = resolve(root, path)?;
     let rel = resolved
         .strip_prefix(root)
-        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into() })?;
+        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into(), refusal: None })?;
     let (parent, name) = resolve_parent_beneath(root, rel)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     beneath_rmdir(&parent, &name)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     Ok(Value::Null)
 }
 
@@ -1417,19 +1417,19 @@ fn do_rename(root: &PathBuf, from: &str, to: &str) -> Result<Value, MountError> 
     let to_resolved = resolve(root, to)?;
     let from_rel = from_resolved
         .strip_prefix(root)
-        .map_err(|_| MountError { code: EACCES, msg: "from path not beneath root".into() })?;
+        .map_err(|_| MountError { code: EACCES, msg: "from path not beneath root".into(), refusal: None })?;
     let to_rel = to_resolved
         .strip_prefix(root)
-        .map_err(|_| MountError { code: EACCES, msg: "to path not beneath root".into() })?;
+        .map_err(|_| MountError { code: EACCES, msg: "to path not beneath root".into(), refusal: None })?;
     // Both sides of the rename must be contained; they may be in different
     // directories, so each parent is resolved beneath root independently and
     // renameat ties the two contained names together.
     let (from_parent, from_name) = resolve_parent_beneath(root, from_rel)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     let (to_parent, to_name) = resolve_parent_beneath(root, to_rel)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     beneath_rename(&from_parent, &from_name, &to_parent, &to_name)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     Ok(Value::Null)
 }
 
@@ -1437,19 +1437,19 @@ fn do_truncate(root: &PathBuf, path: &str, size: u64) -> Result<Value, MountErro
     let resolved = resolve(root, path)?;
     let rel = resolved
         .strip_prefix(root)
-        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into() })?;
+        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into(), refusal: None })?;
     // #148: truncate FOLLOWS its target, so unlike the four name-ops it is an
     // open. Reuse safe_open_beneath unchanged: on Linux RESOLVE_BENEATH
     // refuses (EXDEV) any component that resolves outside the root.
     let file = safe_open_beneath(root, rel, O_WRONLY, false, 0o644)
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
-    file.set_len(size).map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
+    file.set_len(size).map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     Ok(Value::Null)
 }
 
 fn do_fsync(open_files: &HashMap<u64, (std::fs::File, PathBuf)>, fh: u64) -> Result<Value, MountError> {
-    let (file, _) = open_files.get(&fh).ok_or_else(|| MountError { code: EBADF, msg: "bad fh".into() })?;
-    file.sync_all().map_err(|e| MountError { code: EIO, msg: e.to_string() })?;
+    let (file, _) = open_files.get(&fh).ok_or_else(|| MountError { code: EBADF, msg: "bad fh".into(), refusal: None })?;
+    file.sync_all().map_err(|e| MountError { code: EIO, msg: e.to_string(), refusal: None })?;
     Ok(Value::Null)
 }
 
@@ -1457,12 +1457,12 @@ fn do_readlink(root: &PathBuf, path: &str) -> Result<Value, MountError> {
     let resolved = resolve(root, path)?;
     let rel = resolved
         .strip_prefix(root)
-        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into() })?;
+        .map_err(|_| MountError { code: EACCES, msg: "path not beneath root".into(), refusal: None })?;
     // Same containment as getattr: read the link named relative to a parent
     // dirfd beneath root, so a symlinked directory cannot redirect it.
     let target = resolve_parent_beneath(root, rel)
         .and_then(|(parent, name)| crate::fs_at::readlink_at(&parent, &name))
-        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string() })?;
+        .map_err(|e| MountError { code: e.raw_os_error().unwrap_or(EIO), msg: e.to_string(), refusal: None })?;
     Ok(serde_json::Value::String(path_encode(&target)))
 }
 
@@ -2861,6 +2861,7 @@ mod win_at {
         super::MountError {
             code: error.raw_os_error().unwrap_or(super::EIO),
             msg: error.to_string(),
+            refusal: None,
         }
     }
 
@@ -2895,7 +2896,7 @@ mod win_at {
                 msg: format!(
                     "too many open files on this mount (max {})",
                     super::MAX_OPEN_FILES_PER_STREAM
-                ),
+                ), refusal: None
             })
         } else {
             Ok(())
@@ -2941,7 +2942,7 @@ mod win_at {
                         bin: None,
                         result: MountResult::Err(MountError {
                             code: EROFS,
-                            msg: "read-only fleet share".into(),
+                            msg: "read-only fleet share".into(), refusal: None
                         }),
                     },
                     None,
@@ -2966,7 +2967,7 @@ mod win_at {
                     if write && read_only {
                         return Err(MountError {
                             code: EROFS,
-                            msg: "read-only fleet share".into(),
+                            msg: "read-only fleet share".into(), refusal: None
                         });
                     }
                     let (access, disposition) = open_mode(*flags);
@@ -2976,7 +2977,7 @@ mod win_at {
                     if write && meta.is_dir {
                         return Err(MountError {
                             code: EACCES,
-                            msg: "refusing to open a directory for writing".into(),
+                            msg: "refusing to open a directory for writing".into(), refusal: None
                         });
                     }
                     let fh = *next_fh;
@@ -2993,7 +2994,7 @@ mod win_at {
                     let Some(data) = write_data else {
                         return Err(MountError {
                             code: EINVAL,
-                            msg: "Write missing data payload".into(),
+                            msg: "Write missing data payload".into(), refusal: None
                         });
                     };
                     do_write(open_files, *fh, *offset, data)
@@ -3002,7 +3003,7 @@ mod win_at {
                 MountOp::ReadDir { fh, .. } => {
                     let (dir, _) = open_files.get(fh).ok_or(MountError {
                         code: EBADF,
-                        msg: "bad fh".into(),
+                        msg: "bad fh".into(), refusal: None
                     })?;
                     let entries = list_open_dir(dir).map_err(mount_error)?;
                     let entries: Vec<DirEntry> = entries
@@ -3073,7 +3074,7 @@ mod win_at {
                 MountOp::FSync { fh, .. } => {
                     let (file, _) = open_files.get(fh).ok_or(MountError {
                         code: EBADF,
-                        msg: "bad fh".into(),
+                        msg: "bad fh".into(), refusal: None
                     })?;
                     flush_handle(file).map_err(mount_error)?;
                     Ok((serde_json::Value::Null, None))
@@ -3081,7 +3082,7 @@ mod win_at {
                 MountOp::ReadLink { .. } => Err(MountError {
                     code: EINVAL,
                     msg: "symbolic links are not supported by the Windows folder endpoint"
-                        .into(),
+                        .into(), refusal: None
                 }),
             }
         })();
@@ -4437,7 +4438,7 @@ pub(crate) mod tests {
         assert_eq!(resp["value"]["code"].as_i64(), Some(EACCES as i64));
         assert_eq!(
             *transport.controls.lock().unwrap(),
-            vec![serde_json::json!({"type": "l2-close", "sid": 9, "err": "device revoked"})]
+            vec![serde_json::json!({"type": "l2-close", "sid": 9, "err": "device revoked", "code": "cert-revoked"})]
         );
     }
 

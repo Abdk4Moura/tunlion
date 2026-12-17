@@ -541,93 +541,6 @@ pub fn code_for_engine_reason(reason: tunlion_access::Reason) -> Code {
     }
 }
 
-/// Every engine refusal reason, for reading one back from its sentence.
-const ENGINE_REFUSALS: [tunlion_access::Reason; 10] = [
-    tunlion_access::Reason::NoGrant,
-    tunlion_access::Reason::Freeze,
-    tunlion_access::Reason::Never,
-    tunlion_access::Reason::Cascade,
-    tunlion_access::Reason::NoChain,
-    tunlion_access::Reason::FailClosed,
-    tunlion_access::Reason::Outsider,
-    tunlion_access::Reason::Expose,
-    tunlion_access::Reason::OwnerShell,
-    tunlion_access::Reason::Lockdown,
-];
-
-/// Recover the code from a reason string alone (older peers, and paths whose
-/// plumbing carries only the string).
-pub fn code_from_reason(reason: &str) -> Option<Code> {
-    let r = reason.trim();
-    // An engine refusal ("<what> refused: <why>"), on any verb: the sentence
-    // names its reason, so the initiator reads a policy refusal, never a
-    // transport one ("nothing is listening").
-    for why in ENGINE_REFUSALS {
-        let text = crate::access_gate::Verdict::refused(why).text("x");
-        if let Some(tail) = text.strip_prefix("x refused: ") {
-            if r.contains(" refused: ") && r.ends_with(tail) {
-                return Some(code_for_engine_reason(why));
-            }
-        }
-    }
-    // By prefix: older peers send the same cause with a different tail (the
-    // retired "run `tunlion up --shell`" advice), and it is the same cause.
-    if r.starts_with(SHELL_OFF_PREFIX) {
-        return Some(Code::ShellOff);
-    }
-    if r.starts_with(TUNNEL_OFF_PREFIX) {
-        return Some(Code::TunnelOff);
-    }
-    if r == CEILING_REASON {
-        return Some(Code::Ceiling);
-    }
-    if r.starts_with(EXPIRED_PREFIX) {
-        return Some(Code::Expired);
-    }
-    if r.starts_with(MEMBERSHIP_ENDED_REASON)
-        || r == crate::authkey_access::KEY_MEMBERSHIP_ENDED
-        || r == crate::authkey_access::KEY_USED_UP
-        || r == crate::authkey_access::KEY_LEFT
-    {
-        return Some(Code::MembershipEnded);
-    }
-    // An owner grant held on the acceptor reached its end: the device holds
-    // no grant there now, and the remedy is the owner granting it again.
-    if r.starts_with(OWNER_GRANT_ENDED_PREFIX) {
-        return Some(Code::NotGranted);
-    }
-    if r.starts_with("shell revoked for") {
-        return Some(Code::Revoked);
-    }
-    // A revoked certificate is "device revoked", on every path (the live
-    // cut says it since the two words were made one). REVOKED_REASON is the
-    // mid-session close for a WITHDRAWN grant (a revoke of the capability, a
-    // narrowed ceiling), never a certificate: reading it as one told a device
-    // whose grant had simply ended that its certificate was revoked (#881).
-    if r == "device revoked" {
-        return Some(Code::CertRevoked);
-    }
-    if r == REVOKED_REASON {
-        return Some(Code::Revoked);
-    }
-    if r == USER_DROP_REASON {
-        return Some(Code::UserDropUnavailable);
-    }
-    if r == UNRECOGNIZED_REASON {
-        return Some(Code::Unrecognized);
-    }
-    if r.contains("certificate not signed by the current owner authority") {
-        return Some(Code::StaleCert);
-    }
-    if r.starts_with("shell not granted to")
-        || r.starts_with("shell capability not granted")
-        || r.starts_with("not authorized: device lacks shell grant")
-    {
-        return Some(Code::NotGranted);
-    }
-    None
-}
-
 /// The quoted name inside a canonical reason (`... to 'NAME' here`).
 pub fn name_from_reason(reason: &str) -> Option<String> {
     let start = reason.find('\'')? + 1;
@@ -708,18 +621,12 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// The code and name from a refusal frame, falling back to its reason string.
+/// The code and name a refusal frame carries. The code is the frame's own: it
+/// is never read back out of the reason's words.
 pub fn from_frame(v: &Value, reason_key: &str) -> (Option<Code>, Option<String>) {
-    let reason = v[reason_key].as_str().unwrap_or("");
-    let code = v["code"]
-        .as_str()
-        .and_then(Code::from_wire)
-        .or_else(|| code_from_reason(reason));
-    let as_name = v["as"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| name_from_reason(reason));
+    let _ = reason_key;
+    let code = v["code"].as_str().and_then(Code::from_wire);
+    let as_name = v["as"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
     (code, as_name)
 }
 
@@ -751,16 +658,17 @@ mod tests {
         assert_eq!(Code::from_wire("nonsense"), None);
     }
 
-    /// Every canonical reason maps back to its own code, so a peer whose
-    /// plumbing carries only the string still gets the right remedy.
+    /// Every code survives the wire as its own name, and a refusal built for it
+    /// carries it: the code is read from the frame, never from the words.
     #[test]
-    fn canonical_reasons_map_back_to_their_code() {
-        // `Account`'s reason is a sentence about the lock that refused: the
-        // frame's code carries it, there is no fixed string to map back.
-        for c in ALL.into_iter().filter(|c| *c != Code::Account) {
+    fn every_code_travels_as_its_wire_name() {
+        for c in ALL {
+            assert_eq!(Code::from_wire(c.as_wire()), Some(c), "{c:?}");
             for n in [None, Some("p1-b".to_string())] {
                 let r = Refusal::new(c, n.clone());
-                assert_eq!(code_from_reason(&r.reason), Some(c), "{c:?} {:?}", r.reason);
+                assert_eq!(r.code, c);
+                let frame = r.close_frame(3);
+                assert_eq!(from_frame(&frame, "err"), (Some(c), n.clone()), "{c:?}");
                 if matches!(c, Code::NotGranted | Code::Revoked) {
                     assert_eq!(name_from_reason(&r.reason), n, "{c:?}");
                 }
@@ -790,9 +698,9 @@ mod tests {
         assert_eq!(f["code"], "not-granted");
         assert_eq!(f["as"], "laptop");
         assert_eq!(from_frame(&f, "err"), (Some(Code::NotGranted), Some("laptop".into())));
-        // An older acceptor: only the string. Still classified.
-        let old = json!({"type": "l2-close", "sid": 7, "err": SHELL_OFF_REASON});
-        assert_eq!(from_frame(&old, "err").0, Some(Code::ShellOff));
+        // A frame with only words has no code: the words are never read for one.
+        let bare = json!({"type": "l2-close", "sid": 7, "err": SHELL_OFF_REASON});
+        assert_eq!(from_frame(&bare, "err"), (None, None));
     }
 
     #[test]
@@ -845,7 +753,6 @@ mod tests {
         let a = crate::consent::AskState { id: 12, status: "denied".into() };
         let reason = format!("{}{}", SHELL_OFF_REASON, request_suffix(&a));
         assert_eq!(request_from_reason(&reason), Some(a));
-        assert_eq!(code_from_reason(&reason), Some(Code::ShellOff));
         assert_eq!(strip_request_suffix(&reason), SHELL_OFF_REASON);
         assert_eq!(request_from_frame(&json!({"err": reason})).unwrap().id, 12);
         assert!(request_from_reason("shell not granted to 'x' here").is_none());
@@ -873,7 +780,6 @@ mod owner_grant_ended_tests {
         assert_eq!(r, "access ended at 1970-01-01 00:00:00 UTC: the owner's grant for shell on this device has ended");
         assert!(!r.starts_with(EXPIRED_PREFIX), "not the invitation's expiry, whose remedy is a re-invite");
         assert_ne!(r, REVOKED_REASON);
-        assert_eq!(code_from_reason(&r), Some(Code::NotGranted), "a refusal (exit 4) whose remedy is a new grant");
         assert_eq!(grant_ended_from_reason(&r), Some(("shell".to_string(), 0)));
         assert_eq!(grant_ended_from_reason(&owner_grant_ended_reason("mount", 1_796_032_800)), Some(("mount".to_string(), 1_796_032_800)));
         assert_eq!(grant_ended_from_reason(REVOKED_REASON), None);
@@ -894,13 +800,6 @@ mod owner_grant_ended_tests {
         let ended = r(Reason::Cascade);
         assert_eq!(ended.code, Code::Expired);
         assert!(ended.reason.starts_with(EXPIRED_PREFIX), "{}", ended.reason);
-        assert_eq!(code_from_reason(&ended.reason), Some(Code::Expired));
-        // A key member evicted when its membership lapsed or its key was used
-        // up hears the same cause on every live stream.
-        assert_eq!(code_from_reason(crate::authkey_access::KEY_MEMBERSHIP_ENDED), Some(Code::MembershipEnded));
-        assert_eq!(code_from_reason(crate::authkey_access::KEY_USED_UP), Some(Code::MembershipEnded));
-        // A recorded departure is the same membership end, and says so.
-        assert_eq!(code_from_reason(crate::authkey_access::KEY_LEFT), Some(Code::MembershipEnded));
         // No authenticated key yet is a "not granted" a later proof can lift,
         // so the open may wait for that proof.
         assert_eq!(r(Reason::NoChain).code, Code::NotGranted);
@@ -914,7 +813,6 @@ mod owner_grant_ended_tests {
         let none = r(Reason::NoGrant);
         assert_eq!(none.code, Code::NotGranted);
         assert!(none.reason.starts_with("shell not granted to 'dvps' here"), "{}", none.reason);
-        assert_eq!(code_from_reason(&none.reason), Some(Code::NotGranted));
     }
 }
 
@@ -922,20 +820,23 @@ mod owner_grant_ended_tests {
 mod engine_reason_tests {
     use super::*;
 
-    /// Every engine refusal on any verb is read back as a policy refusal with
-    /// the code its verdict carries, so a forward the engine refuses is never
-    /// reported as "nothing is listening".
+    /// Every engine refusal on any verb is a refusal with the code its
+    /// verdict names, so a forward the engine refuses is never reported as
+    /// "nothing is listening".
     #[test]
-    fn an_engine_refusal_reads_back_as_its_code() {
-        for why in ENGINE_REFUSALS {
+    fn an_engine_refusal_carries_its_code_on_every_verb() {
+        use tunlion_access::Reason;
+        for why in [
+            Reason::NoGrant, Reason::Freeze, Reason::Never, Reason::Cascade, Reason::NoChain,
+            Reason::FailClosed, Reason::Outsider, Reason::Expose, Reason::OwnerShell, Reason::Lockdown,
+        ] {
             for what in ["forward", "files", "folders", "shell"] {
                 let v = crate::access_gate::Verdict::refused(why);
                 let r = Refusal::from_verdict(v, what, None);
-                assert_eq!(code_from_reason(&r.reason), Some(code_for_engine_reason(why)), "{}", r.reason);
+                assert_eq!(r.code, code_for_engine_reason(why), "{why:?} {what}");
+                assert_eq!(from_frame(&r.close_frame(1), "err").0, Some(r.code), "{why:?} {what}");
             }
         }
-        // A transport refusal is not one of them.
-        assert_eq!(code_from_reason("connection refused"), None);
     }
 }
 
@@ -953,7 +854,6 @@ mod ended_verdict_tests {
             let v = crate::access_gate::Verdict { ended: Some(at), ..crate::access_gate::Verdict::refused(Reason::NoGrant) };
             let r = Refusal::from_verdict(v, what, Some("bravo".into()));
             assert_eq!(grant_ended_from_reason(&r.reason), Some((what.to_string(), at)), "{}", r.reason);
-            assert_eq!(code_from_reason(&r.reason), Some(Code::NotGranted));
             assert_eq!(ended_log_for("bravo", &r.reason, at + 5).as_deref().map(|l| l.starts_with(&format!("bravo {what} ended at "))), Some(true));
         }
         for why in [Reason::NoGrant, Reason::Freeze, Reason::Never, Reason::Cascade] {

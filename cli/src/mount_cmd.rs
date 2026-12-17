@@ -304,7 +304,7 @@ pub(crate) async fn mount_fuse_cmd(
             MountResult::Err(e) => {
                 // An expiry or a revoke reads, and is remedied, exactly as
                 // exec, forward and send say it.
-                if let Some(code) = crate::refusal::code_from_reason(&e.msg) {
+                if let Some(code) = e.refusal.as_deref().and_then(crate::refusal::Code::from_wire) {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,
                         crate::refusal::explain("mount", peer, &e.msg, Some(code), None),

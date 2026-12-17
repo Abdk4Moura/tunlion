@@ -343,7 +343,7 @@ pub(crate) enum LiveCut {
 
 impl LiveCut {
     /// The reason the acceptor sends with the close, which the initiator maps
-    /// to its exit code and remedy (`refusal::code_from_reason`).
+    /// to its exit code and remedy (the close frame carries the code of the cause).
     pub(crate) fn reason(self) -> String {
         match self {
             // The words the gate refuses a revoked device with at open
@@ -597,16 +597,12 @@ mod live_cut_wording_tests {
             crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None).reason
         );
         assert!(reason.contains("not recognized"), "{reason}");
-        assert_eq!(
-            crate::refusal::code_from_reason(&reason),
-            Some(crate::refusal::Code::Unrecognized),
-            "{reason}"
+        // The cause is the typed code, not the words: a forget is the one
+        // cut that is neither a revoke nor an expiry.
+        let end = filament_peerloop::liveness::session_end(
+            &crate::host_impl::CliHost, None, Some(crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None)),
         );
-        assert_ne!(
-            crate::refusal::code_from_reason(&reason),
-            Some(crate::refusal::Code::CertRevoked),
-            "{reason}"
-        );
+        assert_eq!(end.map(|e| e.code), Some(crate::refusal::Code::Unrecognized));
     }
 }
 

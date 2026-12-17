@@ -98,7 +98,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 
 - **membership**: a separate expression of 'counts as a member': each is a function over the engine, none is standing_of (KeepForMesh reads mesh_vouches_now, the announce reads peer_overlay_in): 11 site(s)
   - `crates/filament-peerloop/src/access_gate.rs:846`
-  - `crates/filament-peerloop/src/access_gate.rs:874`
+  - `crates/filament-peerloop/src/access_gate.rs:866`
   - `crates/filament-peerloop/src/access_store.rs:875`
   - `crates/filament-peerloop/src/access_store.rs:916`
   - `crates/filament-peerloop/src/access_store.rs:964`
@@ -107,19 +107,19 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/access_store.rs:3572`
   - `crates/filament-peerloop/src/authkey_access.rs:1275`
   - `crates/filament-peerloop/src/authkey_access.rs:1293`
-  - `crates/filament-peerloop/src/recv/store.rs:972`
+  - `crates/filament-peerloop/src/recv/store.rs:965`
 - **membership**: membership or 'one of your devices' decided from a certificate's issuer, not from the engine's standing: 7 site(s)
   - `crates/filament-fleet/src/lib.rs:149`
   - `crates/filament-id/src/lib.rs:244`
   - `crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs:268`
   - `crates/filament-peerloop/src/recv/store/records.rs:247`
-  - `crates/filament-peerloop/src/recv/store.rs:1026`
-  - `crates/filament-peerloop/src/recv/store.rs:1067`
+  - `crates/filament-peerloop/src/recv/store.rs:1019`
+  - `crates/filament-peerloop/src/recv/store.rs:1060`
   - `crates/filament-peerloop/src/removal.rs:185`
 - **membership**: core's own relationship of a device (Fleet), decided from the certificate and the record: 3 site(s)
   - `crates/tunlion-core/src/devices.rs:13`
-  - `crates/tunlion-core/src/devices.rs:490`
-  - `crates/tunlion-core/src/devices.rs:673`
+  - `crates/tunlion-core/src/devices.rs:485`
+  - `crates/tunlion-core/src/devices.rs:668`
 - **membership**: a revoked/removed verdict read from a pairing record instead of standing_of: 14 site(s)
   - `crates/filament-peerloop/src/device_verdict.rs:74`
   - `crates/filament-peerloop/src/recv/identity.rs:581`
@@ -131,7 +131,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/recv/store.rs:894`
   - `crates/filament-peerloop/src/recv/store.rs:902`
   - `crates/filament-peerloop/src/recv/store.rs:910`
-  - `crates/filament-peerloop/src/recv/store.rs:1091`
+  - `crates/filament-peerloop/src/recv/store.rs:1084`
   - `crates/filament-peerloop/src/removal.rs:223`
   - ... and 2 more
 - **owner_ceremony**: a record-based way to cut or forget a device beside the owner's signed remove/freeze: 4 site(s)
@@ -147,10 +147,10 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/recv/identity.rs:585`
   - `crates/filament-peerloop/src/recv/ports.rs:225`
   - `crates/filament-peerloop/src/recv/ports.rs:666`
-  - `crates/filament-peerloop/src/recv/store.rs:1486`
-  - `crates/filament-peerloop/src/recv/store.rs:1496`
+  - `crates/filament-peerloop/src/recv/store.rs:1479`
+  - `crates/filament-peerloop/src/recv/store.rs:1489`
   - `crates/filament-peerloop/src/sim/fleet.rs:200`
-  - `crates/filament-peerloop/src/sim/world.rs:741`
+  - `crates/filament-peerloop/src/sim/world.rs:740`
   - `crates/tunlion-core/src/host.rs:278`
   - ... and 1 more
 - **cut_notice**: a second place that builds the refusal of a cut device without the notice (store_done keeps the unrecognized-device refusal, which is not a cut): 4 site(s)

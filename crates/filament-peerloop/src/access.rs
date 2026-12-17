@@ -471,7 +471,8 @@ pub(crate) fn request_admission(
     if host.delegated_access_for(peer).is_some() {
         return Err(AccessError::Unsupported);
     }
-    let withdrawn = agreement_veto(host, access, peer, verb).map(|_| AccessError::Ended.to_string());
+    let withdrawn = agreement_veto(host, access, peer, verb)
+        .map(|_| crate::refusal::Refusal::new(crate::refusal::Code::Revoked, None));
     match crate::liveness::session_end(host, Some(peer), withdrawn) {
         Some(_) => Err(AccessError::Ended),
         None => Ok(()),

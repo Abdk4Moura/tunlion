@@ -504,7 +504,7 @@ pub async fn spawn_pty_session(
         // can wait for it; the recheck below wakes at once when lockdown
         // begins and closes with the lockdown reason.
         let mut served = filament_peerloop::access_gate::ServedSession::begin();
-        let mut revoked_reason: Option<String> = None;
+        let mut revoked_reason: Option<filament_peerloop::liveness::SessionEnd> = None;
 
         loop {
             // `biased`: a command is applied before output produced after it
@@ -582,7 +582,10 @@ pub async fn spawn_pty_session(
                     });
                     // The engine's half: a cut in the access store, or a withdrawn grant.
                     let withdrawn = if store_cut {
-                        Some(crate::capability::REVOKED_REASON.to_string())
+                        Some(filament_peerloop::refusal::Refusal {
+                            reason: crate::capability::REVOKED_REASON.to_string(),
+                            ..filament_peerloop::refusal::Refusal::new(crate::refusal::Code::Revoked, None)
+                        })
                     } else if grant_gone {
                         terminal_scope.as_ref().map(|scope| scope.withdrawn_reason(&crate::host_impl::CliHost))
                     } else {
@@ -590,7 +593,7 @@ pub async fn spawn_pty_session(
                     };
                     if let Some(end) = filament_peerloop::liveness::session_end(&crate::host_impl::CliHost, idev.as_ref(), withdrawn) {
                         let cut = end.cut.as_ref().map(|c| c.cause);
-                        let reason = end.reason;
+                        let reason = end.reason.clone();
                         if cut == Some(filament_peerloop::host::LiveCutCause::Expired) {
                             crate::ui::critical("pty: peer access expired, closing the live session");
                         } else if reason.starts_with("access ended at") {
@@ -602,7 +605,7 @@ pub async fn spawn_pty_session(
                         } else {
                             crate::ui::critical("pty: peer revoked, closing the live session");
                         }
-                        revoked_reason = Some(reason.clone());
+                        revoked_reason = Some(end);
                         if let Some(b) = &bind {
                             let msg = format!("\r\n[tunlion: {}]\r\n", reason);
                             let _ = b.transport.send_frame(b.sid, 0, msg.as_bytes()).await;
@@ -649,7 +652,7 @@ pub async fn spawn_pty_session(
         }
         if let Some(b) = &bind {
             let close = match revoked_reason {
-                Some(reason) => json!({ "type": "l2-close", "sid": b.sid, "err": reason }),
+                Some(end) => end.close_frame(b.sid),
                 None => json!({ "type": "l2-close", "sid": b.sid }),
             };
             let _ = b.transport.send_control(&close).await;

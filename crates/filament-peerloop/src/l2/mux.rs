@@ -1100,16 +1100,16 @@ impl StreamRecheck {
     /// The close reason when the engine no longer allows this stream. A busy
     /// store is no answer: the stream stays, and the next recheck asks again
     /// (`decide_for_recheck`).
-    pub fn withdrawn(&self, host: &dyn HostServices, idev: Option<[u8; 32]>) -> Option<String> {
+    pub fn withdrawn(&self, host: &dyn HostServices, idev: Option<[u8; 32]>) -> Option<crate::refusal::Refusal> {
         let v = crate::access_gate::decide_for_recheck(host, &self.cache, idev, &self.ask)?;
-        (!v.allowed).then(|| crate::refusal::Refusal::from_verdict(v, self.what, None).reason)
+        (!v.allowed).then(|| crate::refusal::Refusal::from_verdict(v, self.what, None))
     }
 
     /// [`withdrawn`](Self::withdrawn), asked on a blocking thread: a recheck
     /// waits for the access store (up to `DECISION_WAIT` while another
     /// process holds it), and that wait must not hold an async worker. A
     /// recheck that cannot run is no answer, like a busy store.
-    pub async fn withdrawn_off_thread(&self, host: Arc<dyn HostServices>, idev: Option<[u8; 32]>) -> Option<String> {
+    pub async fn withdrawn_off_thread(&self, host: Arc<dyn HostServices>, idev: Option<[u8; 32]>) -> Option<crate::refusal::Refusal> {
         let me = self.clone();
         crate::sim_rt::run_blocking(move || me.withdrawn(host.as_ref(), idev)).await.ok().flatten()
     }
@@ -1226,7 +1226,7 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
     // A served stream counts until it ends, so turning lockdown on can wait
     // for it; its recheck also wakes at once when lockdown begins.
     let mut served = recheck.as_ref().map(|_| crate::access_gate::ServedSession::begin());
-    let mut revoked_reason: Option<String> = None;
+    let mut revoked_reason: Option<crate::liveness::SessionEnd> = None;
     loop {
         tokio::select! {
             r = async { reader.as_mut().unwrap().await }, if !reader_done => {
@@ -1283,7 +1283,7 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
                         Some(LiveCutCause::Forgotten) => hooks::critical("l2: peer forgotten, closing the live stream"),
                         None => hooks::critical("l2: the peer's access for this stream ended, closing it"),
                     }
-                    revoked_reason = Some(end.reason);
+                    revoked_reason = Some(end);
                     if let Some(r) = reader.take() { r.abort(); }
                     writer.abort();
                     read_result = None;
@@ -1295,8 +1295,8 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
     // The stream may already be gone (teardown, or the peer's close). Remove
     // if still present: whether it was is who ended it.
     let ended_here = mux.streams.lock().await.remove(&sid).is_some();
-    let close = if let Some(reason) = revoked_reason {
-        Some(json!({ "type": "l2-close", "sid": sid, "err": reason }))
+    let close = if let Some(end) = revoked_reason {
+        Some(end.close_frame(sid))
     } else {
         match read_result {
             Some(Ok(Ok(()))) => Some(json!({ "type": "l2-close", "sid": sid })), // clean FIN

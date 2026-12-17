@@ -332,20 +332,20 @@ pub struct SyncRecheck {
 impl SyncRecheck {
     /// The reason the sync ends now, or `None` while it may go on (including
     /// while the recheck interval runs).
-    pub async fn ended(&mut self) -> Option<String> {
+    pub async fn ended(&mut self) -> Option<crate::liveness::SessionEnd> {
         if !self.tick.due() {
             return None;
         }
         // Lockdown ends a live sync too, even one that asked only "files".
         let lockdown = crate::access_gate::lockdown_refuses(Some(tunlion_access::Verb::Folders)).then(|| {
             let v = crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown);
-            crate::refusal::Refusal::from_verdict(v, self.access.what, None).reason
+            crate::refusal::Refusal::from_verdict(v, self.access.what, None)
         });
         let withdrawn = match lockdown {
             Some(r) => Some(r),
             None => self.access.withdrawn_off_thread(self.host.clone(), self.device_pub).await,
         };
-        crate::liveness::session_end(self.host.as_ref(), self.device_pub.as_ref(), withdrawn).map(|e| e.reason)
+        crate::liveness::session_end(self.host.as_ref(), self.device_pub.as_ref(), withdrawn)
     }
 }
 
@@ -358,6 +358,18 @@ pub struct SyncRefusal {
     pub close: Value,
     pub transport: Arc<dyn Transport>,
 }
+
+/// A running sync the live re-check ended: the typed cause its close carries.
+#[derive(Debug)]
+pub(crate) struct SyncCut(pub(crate) crate::refusal::Refused);
+
+impl std::fmt::Display for SyncCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.reason)
+    }
+}
+
+impl std::error::Error for SyncCut {}
 
 impl SyncRefusal {
     fn new(sid: u32, reason: String, transport: Arc<dyn Transport>) -> Self {
@@ -906,9 +918,12 @@ pub mod serving {
     ) -> Result<()> {
         let result = serve_protocol(&mut cfg, &mut cancel, &commit_state).await;
         if let Err(error) = &result {
-            let _ = cfg.transport.send_control(&json!({
-                "type": "l2-close", "sid": cfg.sid, "err": error.to_string()
-            })).await;
+            // A live cut carries its typed code; any other failure is words only.
+            let close = match error.downcast_ref::<super::SyncCut>() {
+                Some(cut) => cut.0.close_frame(cfg.sid),
+                None => json!({ "type": "l2-close", "sid": cfg.sid, "err": error.to_string() }),
+            };
+            let _ = cfg.transport.send_control(&close).await;
         }
         cfg.mux.drop_stream(cfg.sid).await;
         result
@@ -942,8 +957,8 @@ pub mod serving {
                 Some(r) => r.ended().await,
                 None => None,
             };
-            if let Some(reason) = ended {
-                bail!("{reason}");
+            if let Some(end) = ended {
+                return Err(super::SyncCut(end.refused()).into());
             }
             match record["type"].as_str() {
                 Some("done") => return Ok(()),
@@ -1471,7 +1486,13 @@ pub mod serving {
         /// The sync closed with `why`, wrote nothing, and sent exactly that close.
         fn assert_closed(why: String, landed: bool, controls: Vec<Value>) {
             assert!(!landed, "nothing lands after the access ended");
-            assert_eq!(controls, vec![json!({"type":"l2-close", "sid":SID, "err":why})]);
+            // The close carries the words and the code of the cause: the other
+            // side reads the cause from the code, never from the words.
+            assert_eq!(controls.len(), 1, "{controls:?}");
+            assert_eq!(controls[0]["type"], "l2-close");
+            assert_eq!(controls[0]["sid"], SID);
+            assert_eq!(controls[0]["err"], why);
+            assert!(controls[0]["code"].as_str().and_then(crate::refusal::Code::from_wire).is_some(), "{controls:?}");
         }
 
         #[tokio::test]

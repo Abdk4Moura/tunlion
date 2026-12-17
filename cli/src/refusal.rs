@@ -25,7 +25,7 @@ use serde_json::Value;
 // old path through this re-export; the remedy/explain text below stays here,
 // because it names commands only the CLI accepts.
 pub(crate) use filament_peerloop::refusal::{
-    Code, Refusal, Reinvite, UNRECOGNIZED_REASON, code_from_reason, expires_text, from_frame,
+    Code, Refusal, Reinvite, UNRECOGNIZED_REASON, expires_text, from_frame,
     name_from_reason, reinvite_from_frame, reinvite_from_reason, reinvite_suffix,
 };
 
@@ -567,7 +567,7 @@ pub(crate) fn explain_with(
     // Requests go by key; the sentence names the device.
     let shown = crate::device_names::address_shown(peer);
     let peer = shown.as_str();
-    let Some(code) = code.or_else(|| code_from_reason(reason)) else {
+    let Some(code) = code else {
         return head(peer, verb, &reason);
     };
     // Lockdown: the spec's sentence replaces the wire's "this device is in
@@ -654,7 +654,6 @@ mod tests {
             None,
         );
         assert_eq!(wire.code, Code::Lockdown);
-        assert_eq!(code_from_reason(&wire.reason), Some(Code::Lockdown), "{}", wire.reason);
     }
 
     #[test]
@@ -666,7 +665,6 @@ mod tests {
             Some("dvps".into()),
         );
         assert_eq!(r.code, Code::Expired);
-        assert_eq!(code_from_reason(&r.reason), Some(Code::Expired));
         let (text, cmd) =
             remedy_for_device(r.code, "e6d8ea7639d488fdb004", "dvps", reinvite_from_reason(&r.reason).as_ref(), true);
         assert!(cmd.is_none());
@@ -771,14 +769,14 @@ mod tests {
             "'mac' refused exec: your shell access on 'mac' ended at 09:55 UTC"
         );
         // The live close for a withdrawn grant: a revoke of the grant.
-        let withdrawn = explain("exec", "mac", crate::capability::REVOKED_REASON, None, Some("dvps"));
+        let withdrawn = explain("exec", "mac", crate::capability::REVOKED_REASON, Some(Code::Revoked), Some("dvps"));
         assert!(withdrawn.contains("shell for this device was revoked on 'mac'"), "{withdrawn}");
         assert!(!withdrawn.contains("froze"), "{withdrawn}");
         // A freeze or revoked certificate, and only that, says so.
-        let cert = explain("exec", "mac", "device revoked", None, Some("dvps"));
+        let cert = explain("exec", "mac", "device revoked", Some(Code::CertRevoked), Some("dvps"));
         assert!(cert.contains("froze or revoked this device") && cert.contains("owner proof"), "{cert}");
         // Never granted: the plain missing grant.
-        let never = explain("exec", "mac", "shell not granted to 'dvps' here", None, None);
+        let never = explain("exec", "mac", "shell not granted to 'dvps' here", Some(Code::NotGranted), None);
         assert!(!never.contains("ended at") && !never.contains("froze"), "{never}");
         // The heads-up a command prints before an end.
         let note = crate::exec_send::ends_soon_line("mac", now + 8 * 60, now);
@@ -811,16 +809,6 @@ mod tests {
             } else {
                 assert!(msg.contains("share that port"), "{msg}");
             }
-        }
-        // What older peers send is still the same cause.
-        for legacy in [
-            "shell serving is off there; run `tunlion up --shell` on that device",
-            "tunnelling is off there; run `tunlion up --shell` (or set TUNLION_L2=1) on that device",
-        ] {
-            assert!(code_from_reason(legacy).is_some(), "{legacy}");
-            let msg = explain("exec", "beta", legacy, None, Some("alpha"));
-            assert!(!msg.contains(" --on "), "no owner-proof grant for a device outside the mesh: {msg}");
-            assert!(!msg.contains("up --shell"), "{msg}");
         }
     }
 
@@ -901,9 +889,9 @@ mod tests {
         let _cfg = crate::tests::scratch_config_dir("an_expiry_has_one_remedy_with_or_without");
         use clap::Parser;
         let reason = crate::capability::expired_reason(1_760_384_363);
-        let with = explain_with("exec", "owner-a", &reason, None, Some("guest-b"),
+        let with = explain_with("exec", "owner-a", &reason, Some(Code::Expired), Some("guest-b"),
             Some(&Reinvite { ceiling: vec!["transfer".into()], lifetime: 240 }));
-        let without = explain("forward", "owner-a", &reason, None, Some("guest-b"));
+        let without = explain("forward", "owner-a", &reason, Some(Code::Expired), Some("guest-b"));
         let cmds = |m: &str| -> Vec<String> {
             m.lines().filter_map(|l| l.find("tunlion ").map(|i| l[i..].to_string())).collect()
         };
@@ -934,13 +922,12 @@ mod tests {
         let inv = Reinvite { ceiling: vec!["transfer".into(), "shell".into()], lifetime: 120 };
         let reason = format!("{}{}", crate::capability::expired_reason(1_760_384_363), reinvite_suffix(&inv));
         assert_eq!(reinvite_from_reason(&reason), Some(inv.clone()));
-        assert_eq!(code_from_reason(&reason), Some(Code::Expired));
         assert_eq!(crate::capability::expired_at_from_reason(&reason), Some(1_760_384_363));
         // exec: the frame's fields. send/forward/mount: the reason alone.
         let mut f = Refusal::expired(1_760_384_363, Some("guest".into()), Some(inv.clone())).close_frame(3);
         f["err"] = serde_json::json!(reason.clone());
         let by_frame = explain_frame("exec", "owner", &f, "err");
-        let by_reason = explain("send", "owner", &reason, None, Some("guest"));
+        let by_reason = explain("send", "owner", &reason, Some(Code::Expired), Some("guest"));
         let adds = |m: &str| m.lines().find(|l| l.contains("tunlion add ")).map(|l| l.trim().to_string());
         assert_eq!(adds(&by_frame), adds(&by_reason), "{by_frame}\n---\n{by_reason}");
         assert!(adds(&by_reason).unwrap().contains("--allow transfer,shell --expires 2m"), "{by_reason}");

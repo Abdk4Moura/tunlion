@@ -699,8 +699,8 @@ pub async fn serve_exec(
                 // schedule; a narrowed ceiling or a lapsed certificate keeps
                 // the revoked reason (#881 review).
                 if let Some(end) = crate::liveness::session_end(host.as_ref(), authz.idev.as_ref(), withdrawn) {
-                    let cut = end.cut;
-                    let reason = end.reason;
+                    let cut = end.cut.clone();
+                    let reason = end.reason.clone();
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired) {
                         log.critical("exec: peer access expired, closing live session");
                     } else if reason.starts_with("access ended at") {
@@ -738,14 +738,13 @@ pub async fn serve_exec(
                         mux.drop_stream(err_sid).await;
                         return;
                     }
-                    let mut close = json!({
-                        "type": "l2-close",
-                        "sid": sid,
-                        "err": reason,
-                    });
+                    // Typed, so the initiator prints the cause and its remedy
+                    // without reading the sentence: the code is the end's own.
+                    let mut close = end.close_frame(sid);
+                    if let Some(name) = authz.dev_name.as_deref() {
+                        close["as"] = json!(name);
+                    }
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Forgotten) {
-                        // Typed, so the initiator prints "not recognized" and
-                        // its remedy without parsing the sentence.
                         let r = Refusal::new(Code::Unrecognized, authz.dev_name.clone());
                         r.annotate(&mut close);
                     }
