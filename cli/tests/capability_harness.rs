@@ -3013,10 +3013,11 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
 /// line by line; on the banner line the test connects at once, and again to ask
 /// `status` over it.
 #[test]
-#[cfg(unix)]
 fn the_up_banner_means_the_control_socket_accepts() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixStream;
+    // The control channel's own transport: a unix socket, or the named pipe
+    // that up serves on Windows.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let h = Harness::new();
     let bin = h.filament_bin().to_path_buf();
     let server = h.server_url();
@@ -3052,7 +3053,7 @@ fn the_up_banner_means_the_control_socket_accepts() {
             eprintln!("[banner{round}] {line}");
             if line.contains("tunlion up,") {
                 seen_banner = true;
-                connected = Some(UnixStream::connect(&sock).map(|_| ()));
+                connected = Some(rt.block_on(tunlion_client::ControlStream::connect(&sock)).map(|_| ()));
                 break;
             }
             if std::time::Instant::now() > deadline {
