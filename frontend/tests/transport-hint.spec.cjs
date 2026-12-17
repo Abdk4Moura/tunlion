@@ -62,7 +62,8 @@ function startServer(bundlePath) {
 
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage();
-  page.on('pageerror', (e) => console.log('[page-error]', String(e).slice(0, 400)));
+  const pageErrors = [];
+  page.on('pageerror', (e) => { pageErrors.push(String(e).slice(0, 400)); console.log('[page-error]', String(e).slice(0, 400)); });
   await page.goto(`http://127.0.0.1:${HARNESS_PORT}/`, { waitUntil: 'load' });
   await page.waitForFunction(() => !!window.__HINT, null, { timeout: 15000 });
   const out = await page.evaluate(() => window.__HINT);
@@ -71,6 +72,9 @@ function startServer(bundlePath) {
   await browser.close();
   cleanup();
 
+  // A link closed from its own status callback must not touch what close()
+  // released: any uncaught page error here is a use of a freed object.
+  if (pageErrors.length) fail(`the page raised ${pageErrors.length} uncaught error(s): ${pageErrors[0]}`);
   if (!out || !Array.isArray(out.sent) || out.sent.length === 0) fail('PeerLink emitted no signals');
   const first = out.first || {};
   if (first.type !== 'transport-hint') fail(`first signal was ${JSON.stringify(first.type)}, expected transport-hint`);
