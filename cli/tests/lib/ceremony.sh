@@ -10,15 +10,23 @@
 # Logs are $WORK/TAG.owner.log and $WORK/TAG.join.log; returns 0 when the owner
 # said the device is one of its own. Needs $BIN, $SERVER and $WORK.
 _ceremony_wait() {  # $1 file, $2 regex, $3 seconds
-  # Returns when the text is in the file, a prompt's last line included. A
-  # prompt ends without a newline, so a line reader on `tail -F` matched it
-  # only when the timeout closed the pipe: the gate answered "Add it?" at the
-  # full timeout (60 s), exactly the pairing budget, and the ceremony raced it.
-  local end=$((SECONDS + $3))
-  until grep -qE "$2" "$1" 2>/dev/null; do
-    [ "$SECONDS" -ge "$end" ] && return 1
-    sleep 0.1
+  # Returns when the text is in the file, a prompt's last line included. The
+  # bytes are read one at a time as `tail` hands them over, so a prompt that
+  # ends without a newline matches the moment it is printed. (A line reader
+  # matched it only when the timeout closed the pipe: every gate answered
+  # "Add it?" at the full 60 s, exactly the pairing budget.) The read blocks
+  # until a byte or the deadline; nothing polls.
+  local end=$((SECONDS + $3)) text="" c left rc=1 tfd tpid
+  exec {tfd}< <(exec tail -c +1 -F "$1" 2>/dev/null)
+  tpid=$!
+  while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
+    IFS= read -r -N1 -t "$left" -u "$tfd" c || break
+    text+=$c
+    if [[ $text =~ $2 ]]; then rc=0; break; fi
   done
+  kill "$tpid" 2>/dev/null
+  exec {tfd}<&-
+  return $rc
 }
 own_device_by_code() {
   local od=$1 jd=$2 tag=$3 ofd jfd code="" ocmd jcmd p; local -a cpids=()
