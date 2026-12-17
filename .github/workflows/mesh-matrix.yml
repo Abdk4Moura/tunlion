@@ -32,12 +32,16 @@ on:
       previous_ref:
         description: "The previous build for the fleet journeys (a tag or commit; default: the last release)"
         default: ""
+      journey_shards:
+        description: Shards per journeys lane (every journey still runs once per lane)
+        default: "3"
   workflow_call:
     inputs:
       previous_ref: {type: string, default: ""}
       shards: {type: string, default: "5"}
       seqs_per_shard: {type: string, default: "20"}
       sim_seqs: {type: string, default: "10000"}
+      journey_shards: {type: string, default: "3"}
 
 permissions:
   contents: read
@@ -50,15 +54,36 @@ env:
   SHARDS: ${{ inputs.shards || '5' }}
   SEQS_PER_SHARD: ${{ inputs.seqs_per_shard || '20' }}
   SIM_SEQS: ${{ inputs.sim_seqs || '10000' }}
+  JOURNEY_SHARDS: ${{ inputs.journey_shards || '3' }}
 
 jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
       shards: ${{ steps.p.outputs.shards }}
+      journeys: ${{ steps.p.outputs.journeys }}
     steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ github.sha }}", persist-credentials: false}
+      # SHARDS. The fixed journeys of a lane are split over JOURNEY_SHARDS jobs
+      # and the random sequences over SHARDS jobs per service. The split never
+      # drops a cell: scripts/ci_shards.py plans it (each journey in exactly one
+      # shard, checked here and again in each shard), and the gate job below
+      # fails unless every lane ran every journey once and every fuzz shard
+      # reported its full sequence count.
       - id: p
-        run: echo "shards=$(python3 -c "print(list(range(1, $SHARDS + 1)))")" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "shards=$(python3 -c "print(list(range(1, $SHARDS + 1)))")" >> "$GITHUB_OUTPUT"
+          python3 scripts/ci_shards.py journeys --shards "$JOURNEY_SHARDS" --out "$RUNNER_TEMP/plan.json"
+          python3 scripts/ci_shards.py check-plan "$RUNNER_TEMP/plan.json"
+          python3 - "$JOURNEY_SHARDS" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          lanes = [{"lane": "root", "service": "root", "l3": "kernel"},
+                   {"lane": "user", "service": "user", "l3": "kernel"},
+                   {"lane": "userspace", "service": "root", "l3": "userspace"}]
+          inc = [dict(l, shard=k) for l in lanes for k in range(1, int(sys.argv[1]) + 1)]
+          print("journeys=" + json.dumps({"include": inc}))
+          PY
 
   build:
     runs-on: ubuntu-latest
@@ -113,16 +138,12 @@ jobs:
   # user holding an ambient CAP_NET_ADMIN, as the system unit gives it), and the
   # zero-privilege userspace overlay.
   journeys:
-    needs: [build, build-previous]
+    needs: [build, build-previous, plan]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - {lane: root, service: root, l3: kernel}
-          - {lane: user, service: user, l3: kernel}
-          - {lane: userspace, service: root, l3: userspace}
+      matrix: ${{ fromJSON(needs.plan.outputs.journeys) }}
     env:
       RULEBOOK_L3: ${{ matrix.l3 }}
     steps:
@@ -130,11 +151,11 @@ jobs:
         with: {ref: "${{ github.sha }}", persist-credentials: false}
       - uses: ./.github/actions/mesh-env
         with: {previous: "true"}
-      - name: Journeys on a real mesh (${{ matrix.lane }})
-        run: scripts/mesh-matrix-run.sh journeys ${{ matrix.service }} 1 ${{ matrix.lane }}
+      - name: Journeys on a real mesh (${{ matrix.lane }}, shard ${{ matrix.shard }})
+        run: scripts/ci_mesh_journeys.sh ${{ matrix.service }} ${{ matrix.lane }} ${{ matrix.shard }} "$JOURNEY_SHARDS"
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: "journeys-${{ matrix.lane }}", path: mesh-out}
+        with: {name: "journeys-${{ matrix.lane }}-${{ matrix.shard }}", path: mesh-out}
 
   fuzz:
     needs: [build, plan]
@@ -198,8 +219,13 @@ jobs:
           echo "commit ${{ github.sha }}"
           echo "jobs: $RESULTS"
           set +e
+          python3 scripts/ci_shards.py check-journeys reports --lanes root,user,userspace | tee shards.txt
+          sh_rc=${PIPESTATUS[0]}
+          python3 scripts/ci_shards.py check-fuzz reports --shards "$SHARDS" --seqs "$SEQS_PER_SHARD" --lanes root,user | tee -a shards.txt
+          [ "${PIPESTATUS[0]}" -eq 0 ] || sh_rc=1
           python3 scripts/mesh_gate_report.py reports --min-sim-seqs "$SIM_SEQS" --min-real-seqs "$((SHARDS * SEQS_PER_SHARD * 2))" | tee gate.txt
           rc=${PIPESTATUS[0]}
-          { echo '```'; cat gate.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; cat shards.txt gate.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$sh_rc" -eq 0 ] || { echo "the shards did not cover the suite"; rc=1; }
           if echo "$RESULTS" | grep -qv '^\["success"\(,"success"\)*\]$'; then echo "a job did not succeed"; rc=1; fi
           exit $rc

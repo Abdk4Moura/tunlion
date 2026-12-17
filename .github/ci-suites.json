@@ -1,0 +1,35 @@
+{
+  "_doc": "Suites that may be reused instead of re-run (scripts/ci_suite_reuse.py). Each suite declares its inputs: `crates` (crate dirs; their path-dependency closure and every path they reach, per scripts/ci_impact.py, are inputs; an open crate disables reuse), `paths` (more repo paths or prefixes) and `toolchain` (rust: the rustc that ran must be the current stable, none: pinned in the workflow). Cargo.lock, the root Cargo.toml, .cargo/, rust-toolchain files, this file and the reuse scripts are inputs of every suite. A suite is skipped only when a run of this repository PASSED it with the same fingerprint.",
+  "suites": {
+    "test-crates-peerloop": {
+      "crates": ["crates/filament-peerloop"],
+      "paths": [".github/workflows/test.yml", ".github/workflows/changes.yml", "scripts/check_crate_test_loop.py", "scripts/crate_test_counts.json"],
+      "toolchain": "rust"
+    },
+    "test-crates-rest": {
+      "crates": "@crate-loop-minus-peerloop",
+      "paths": [".github/workflows/test.yml", ".github/workflows/changes.yml", "scripts/check_crate_test_loop.py", "scripts/crate_test_counts.json"],
+      "toolchain": "rust"
+    },
+    "test-windows-crates": {
+      "crates": ["crates/filament-transfer", "crates/filament-peerloop", "crates/filament-signal", "crates/tunlion-client", "crates/filament-transport"],
+      "paths": [".github/workflows/test.yml", ".github/workflows/changes.yml"],
+      "toolchain": "rust"
+    },
+    "test-l3": {
+      "crates": ["crates/filament-peerloop"],
+      "paths": [".github/workflows/test.yml", ".github/workflows/changes.yml"],
+      "toolchain": "rust"
+    },
+    "peerloop-mesh": {
+      "crates": ["crates/filament-peerloop"],
+      "paths": [".github/workflows/peerloop-mesh.yml", ".github/workflows/changes.yml", "scripts/check_peerloop_mesh_graph.py", "scripts/test_check_peerloop_mesh_graph.py"],
+      "toolchain": "rust"
+    },
+    "formal-ivy": {
+      "crates": [],
+      "paths": ["proofs/formal", "crates/tunlion-access/src/engine.rs", "crates/filament-peerloop/src/access_store.rs", "crates/filament-peerloop/src/authkey_access.rs", "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs", ".github/workflows/formal-membership.yml"],
+      "toolchain": "none"
+    }
+  }
+}

@@ -28,6 +28,8 @@ on:
       - "crates/filament-peerloop/src/authkey_access.rs"
       - "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs"
       - ".github/workflows/formal-membership.yml"
+      - ".github/ci-suites.json"
+      - "scripts/ci_suite_reuse.py"
   workflow_dispatch:
     inputs:
       hosted_baseline:
@@ -49,17 +51,36 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # REUSE (scripts/ci_suite_reuse.py, suite formal-ivy): the proof's
+      # inputs are exactly this workflow's path list (plus the pinned tool
+      # versions below, which live in this file). When a run of this
+      # repository already PASSED on the same input fingerprint, the proof is
+      # not re-run and the summary names that run. Any doubt runs it.
+      - name: Reuse a passing proof on identical inputs
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_suite_reuse.py decide-one formal-ivy
       - uses: actions/setup-python@v5
+        if: steps.reuse.outputs.reused_from == ''
         with:
           # ms-ivy ships no wheel for 3.12 or later.
           python-version: "3.10"
       - name: Install Ivy
+        if: steps.reuse.outputs.reused_from == ''
         # Pinned to the versions the proof was checked with.
         run: python3 -m pip install --quiet "ms-ivy==1.8.26" "z3-solver==5.5.0.0"
       - name: Prove the fixed design, kill the mutants, find the current-design traces
+        if: steps.reuse.outputs.reused_from == ''
         run: bash proofs/formal/check.sh "$RUNNER_TEMP/formal-out"
+      - name: Record the pass for reuse
+        if: success() && steps.reuse.outputs.reused_from == ''
+        uses: ./.github/actions/suite-pass
+        with:
+          suite: formal-ivy
+          fingerprints: ${{ steps.reuse.outputs.fingerprints }}
       - name: Keep the tool output
-        if: always()
+        if: always() && steps.reuse.outputs.reused_from == ''
         uses: actions/upload-artifact@v4
         with:
           name: formal-membership-out

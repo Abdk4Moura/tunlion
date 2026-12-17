@@ -249,8 +249,22 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false')) }}
     name: gate suite (build)
-    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
+    # FETCH, OR BUILD. Test's `cargo test (linux, cli)` builds this exact
+    # binary set for the same commit and stores it under a key of its inputs
+    # (scripts/ci_build_store.py: commit, target, profile, features, command,
+    # RUSTFLAGS, rustc, cargo, Cargo.lock). This job computes the same key,
+    # and while that producer job is queued or running it waits for the
+    # artifact instead of compiling a second copy. The stored manifest must
+    # match this job's inputs and every digest, or it builds here as before.
+    #
+    # Hosted, not HEAVY_LINUX_RUNS_ON: on the measured run (d367c3f) this job
+    # queued 21 minutes for a heavy runner while hosted runners started in
+    # under 2, and the hosted image is also what the producer runs on, so
+    # the toolchain in the key matches.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -274,8 +288,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Run sccache
+        if: steps.fetch.outputs.ok != 'true'
         uses: mozilla-actions/sccache-action@v0.0.9
       - name: Fall back to uncached builds if the cache backend is down
+        if: steps.fetch.outputs.ok != 'true'
         run: |
           # The Actions cache backend can refuse service ("Egress is over the
           # account limit"), and with RUSTC_WRAPPER=sccache every compile then
@@ -298,11 +314,47 @@ jobs:
           command -v mold >/dev/null && command -v clang >/dev/null || { bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
+      - name: Build store key (gate binaries)
+        id: key
+        run: >-
+          python3 scripts/ci_build_store.py key --variant gate-bins
+          --target x86_64-unknown-linux-gnu --profile ci-test
+          --cmd "cli: cargo build --profile ci-test --locked; cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation --bin join-key"
+      - name: Find the stored build
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/ci_build_store.py find --variant gate-bins
+          --name "${{ steps.key.outputs.name }}"
+          --producer-workflow test.yml --producer-job "cargo test (linux, cli)"
+          --wait-minutes ${{ needs.changes.outputs.rust != 'false' && '20' || '0' }}
+      - name: Fetch the stored build
+        id: fetch_dl
+        if: steps.find.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.key.outputs.name }}
+          path: gate-bins
+          run-id: ${{ steps.find.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify the stored build
+        id: fetch
+        if: steps.find.outputs.run_id != '' && steps.fetch_dl.outcome == 'success'
+        run: |
+          if python3 scripts/ci_build_store.py verify --variant gate-bins --dir gate-bins; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "gate binaries reused from run ${{ steps.find.outputs.run_id }}" >> "$GITHUB_STEP_SUMMARY"
+          else
+            rm -rf gate-bins
+          fi
+
       # Only main saves this cache: a PR-scoped entry can be read by no other
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
-        if: github.event_name != 'pull_request'
+        if: steps.fetch.outputs.ok != 'true' && (github.event_name != 'pull_request')
         uses: actions/cache@v4
         with:
           path: |
@@ -313,7 +365,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
       - name: Cache cargo registry (restore only on PRs)
-        if: github.event_name == 'pull_request'
+        if: steps.fetch.outputs.ok != 'true' && (github.event_name == 'pull_request')
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -328,7 +380,7 @@ jobs:
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
-        if: github.event_name != 'pull_request'
+        if: steps.fetch.outputs.ok != 'true' && (github.event_name != 'pull_request')
         uses: actions/cache@v4
         with:
           path: |
@@ -339,7 +391,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-target-ci-test-
       - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
-        if: github.event_name == 'pull_request'
+        if: steps.fetch.outputs.ok != 'true' && (github.event_name == 'pull_request')
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -351,6 +403,7 @@ jobs:
             ${{ runner.os }}-target-ci-test-
 
       - name: Build tunlion
+        if: steps.fetch.outputs.ok != 'true'
         working-directory: cli
         run: cargo build --profile ci-test --locked
 
@@ -358,9 +411,11 @@ jobs:
       # drive real `Core` paths (`receive-code`, `send-code`, `join-invitation`);
       # the core-web shard runs them.
       - name: Build Core E2E helpers
+        if: steps.fetch.outputs.ok != 'true'
         run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation --bin join-key
 
       - name: Stage
+        if: steps.fetch.outputs.ok != 'true'
         run: |
           mkdir -p gate-bins
           for b in tunlion receive-code send-code join-invitation join-key; do

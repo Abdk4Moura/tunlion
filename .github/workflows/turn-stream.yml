@@ -58,19 +58,29 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
-  # Build half on the warm heavy runner: bridge unit tests, the CLI
-  # binary, and the frontend dist, handed to the hosted netns job below
-  # by artifact. The netns gates need passwordless sudo, which the
-  # self-hosted runner user does not have.
+  # Build half: bridge unit tests, the CLI binary, and the frontend dist,
+  # handed to the hosted netns job below by artifact. The netns gates need
+  # passwordless sudo, which the self-hosted runner user does not have.
+  #
+  # The CLI binary is the plain release build, which Capability CI's
+  # `release build (no test-hooks)` builds for the same commit and stores
+  # under a key of its inputs (scripts/ci_build_store.py). This job computes
+  # the same key and fetches that binary (waiting while the producer job is
+  # queued or running) instead of compiling it a second time; a missing or
+  # mismatched build means it builds here exactly as before.
+  # Hosted, not HEAVY_LINUX_RUNS_ON: on the measured run (d367c3f) it queued
+  # 27.6 minutes for a heavy runner while hosted runners started in under 2.
   turn-build:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     name: turn stream build
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     # sccache env kept identical to the netns job's former block (see the
     # token-scope comment that was here): per-job, never workflow-wide.
     env:
-      CARGO_BUILD_JOBS: "2"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
@@ -109,7 +119,44 @@ jobs:
       - name: Bridge unit tests
         run: cargo test -p tunlion-transport --lib turn_bridge
 
+      - name: Build store key (plain release binary)
+        id: key
+        run: >-
+          python3 scripts/ci_build_store.py key --variant release-linux
+          --target x86_64-unknown-linux-gnu --profile release
+          --cmd "cargo build --release -p tunlion --bin tunlion"
+      - name: Find the stored build
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/ci_build_store.py find --variant release-linux
+          --name "${{ steps.key.outputs.name }}"
+          --producer-workflow capability-ci.yml --producer-job "release build (no test-hooks)"
+          --wait-minutes 25
+      - name: Fetch the stored build
+        id: fetch_dl
+        if: steps.find.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.key.outputs.name }}
+          path: ${{ runner.temp }}/release-in
+          run-id: ${{ steps.find.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify the stored build
+        id: fetch
+        if: steps.find.outputs.run_id != '' && steps.fetch_dl.outcome == 'success'
+        run: |
+          if python3 scripts/ci_build_store.py verify --variant release-linux --dir "$RUNNER_TEMP/release-in"; then
+            mkdir -p target/release
+            cp "$RUNNER_TEMP/release-in/tunlion" target/release/tunlion
+            chmod +x target/release/tunlion
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "release binary reused from run ${{ steps.find.outputs.run_id }}" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Build the CLI
+        if: steps.fetch.outputs.ok != 'true'
         run: cargo build --release -p tunlion --bin tunlion
 
       # The browser cells run this tree's frontend (served under the
