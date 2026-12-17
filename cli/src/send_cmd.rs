@@ -1888,6 +1888,16 @@ pub(crate) async fn send_cmd(
         let Some(ev) = ev else { continue };
 
         let ev = match conn.stage_event(ev) { Some((ev, _)) => ev, None => continue };
+        // The one place the send loop receives a control frame from a link:
+        // say what arrived, so a send that logs "no answer" can be told apart
+        // from one whose answers never reached the loop.
+        if let Ev::Control(pid, v) = &ev {
+            ui::debug(&format!(
+                "send: control frame from {pid}: type={} active={}",
+                v["type"].as_str().unwrap_or("?"),
+                conn.active.as_deref() == Some(pid.as_str())
+            ));
+        }
         // A frame from the receiver on the active link: it is talking.
         if let Ev::Control(pid, _) | Ev::Chunk(pid, ..) = &ev {
             if conn.active.as_deref() == Some(pid.as_str()) {

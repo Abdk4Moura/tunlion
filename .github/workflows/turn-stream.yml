@@ -44,6 +44,11 @@ on:
         required: false
         default: false
         type: boolean
+      cells:
+        description: "Dispatch only: run just these gate cells (space-separated, e.g. 'C9')"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: turn-stream-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
@@ -175,6 +180,7 @@ jobs:
           TUNLION_BIN: ${{ runner.temp }}/turn-bin/tunlion
           TURN_GATE_APP_DIST: ${{ runner.temp }}/turn-dist
           TURN_GATE_EVIDENCE: ${{ runner.temp }}/turn-stream-evidence
+          TURN_GATE_CELLS: ${{ github.event.inputs.cells }}
         run: bash cli/tests/turn-stream-gates.sh
 
       - name: Upload evidence
