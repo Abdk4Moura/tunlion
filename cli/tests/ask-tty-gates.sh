@@ -32,7 +32,16 @@ PORT=8262
 SERVER="http://127.0.0.1:$PORT"
 PYV="${TUNLION_TEST_VENV:-python3}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/wt-ask-tty.XXXXXX")"
-SOCK="ask-tty-$$"
+SOCK="ask-tty-$$-0"
+ARM=0
+# fresh_server: end this arm's tmux server and use a new socket for the next.
+# A `new-session` on the socket of a server that `kill-server` is still taking
+# down can reach the dying server ("server exited unexpectedly") and leave the
+# arm with no pane at all.
+fresh_server() {
+  tmux -L "$SOCK" kill-server 2>/dev/null
+  ARM=$((ARM + 1)); SOCK="ask-tty-$$-$ARM"
+}
 PASS=0; FAIL=0; FAILED=""
 say() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
 ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
@@ -104,7 +113,8 @@ pane() { tmux -L "$SOCK" capture-pane -p -t t; }
 wait_for() {
   local p
   for _ in $(seq 1 $((${2:-20} * 4))); do
-    p=$(pane)
+    # No pane (its server is gone): nothing more can appear either.
+    p=$(pane 2>/dev/null) || return 1
     grep -qE "$1" <<<"$p" && return 0
     grep -q "RC=" <<<"$p" && return 1
     sleep 0.25
@@ -112,7 +122,7 @@ wait_for() {
   return 1
 }
 run_a() { # run_a ROWS CMD...: a fresh pane running CMD as boxa (AS_DIR/AS_NAME), then `rc=$?` printed
-  tmux -L "$SOCK" kill-server 2>/dev/null
+  fresh_server
   tmux -L "$SOCK" new-session -d -s t -x 110 -y "$1" \
     "env TUNLION_CONFIG_DIR=${AS_DIR:-$DA} TUNLION_NAME=${AS_NAME:-boxa} TUNLION_ASK_WAIT_SECS=${WAITS:-60} $BIN --server $SERVER ${*:2}; echo RC=\$?; sleep 600"
 }
@@ -207,7 +217,7 @@ WAITS=3 run_a 30 shell boxb
 wait_for "Ask for:" 30; key n
 wait_for "RC=" 30; ID=$(newest_id)
 B requests >"$WORK/T6-list.out" 2>&1
-tmux -L "$SOCK" kill-server 2>/dev/null
+fresh_server
 tmux -L "$SOCK" new-session -d -s t -x 110 -y 30 "env TUNLION_CONFIG_DIR=$DB $BIN requests approve $ID; echo RC=\$?; sleep 600"
 if wait_for "Grant with no end" 15; then
   key y
@@ -234,7 +244,7 @@ DC="$WORK/C"; mkdir -p "$DC"
 env TUNLION_CONFIG_DIR="$DC" "$BIN" setup --posture files --primary-device --name boxc --phrase-out "$DC.rec.txt" --yes >/dev/null 2>&1 </dev/null \
   || echo "## init failed"
 for rows in 10 30; do
-  tmux -L "$SOCK" kill-server 2>/dev/null
+  fresh_server
   # A bare `tunlion` (no arguments) is what shows the home list.
   tmux -L "$SOCK" new-session -d -s t -x 100 -y "$rows" "env TUNLION_CONFIG_DIR=$DC TUNLION_SERVER=$SERVER $BIN; echo RC=\$?; sleep 600"
   if wait_for "choose" 20; then
