@@ -34,6 +34,15 @@ WINDOW_SECS=20
 # uses about 5; the dovm spin (a release build) was about 60.
 BUDGET_PCT=25
 
+# Returns when REGEX is in FILE, by blocking on the file's own writes; fails
+# after SECS. No polling, no sleep: the condition is the line.
+wait_line() {  # $1 file, $2 regex, $3 seconds
+  grep -qE "$2" < <(timeout "$3" tail -n +1 -F "$1" 2>/dev/null)
+}
+# A measurement interval, not a readiness wait: the CPU used over exactly this
+# long is what the gate reads.
+interval() { timeout "$1" tail -f /dev/null; return 0; }
+
 PASS=0; FAIL=0; FAILED=""
 ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED="$FAILED|$1"; }
@@ -57,16 +66,14 @@ fi
 backend_start "$CLI_DIR/../backend" "$PYV" "$WORK/backend.log" \
   PORT=$PORT FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 \
   FIL_CLAIM_LIMIT=1000000 FIL_PING_TIMEOUT=120 FIL_PING_INTERVAL=25
-for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
+wait_line "$WORK/backend.log" "wsgi starting up|Running on|Listening" 30
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
 
 # $1 config dir, $2 name, $3 drop dir, $4 log.
 start_daemon() {
-  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$1" TUNLION_NAME="$2" TUNLION_TRANSPORTS=direct,relay \
+  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$1" TUNLION_NAME="$2" TUNLION_TRANSPORTS="${GATE_TRANSPORTS:-direct,relay}" \
     "$BIN" up --dir "$3" --server "$SERVER" >"$4" 2>&1 &
   case "$2" in boxa) a_pid=$! ;; boxb) b_pid=$! ;; esac
-  local i
-  for i in $(seq 1 20); do [ -S "$1/control.sock" ] && break; sleep 0.5; done
 }
 
 # Cumulative CPU ticks (utime + stime, all threads) of a process.
@@ -81,17 +88,13 @@ start_daemon "$WORK/A" boxa "$WORK/Adrop" "$WORK/upA.log"
 
 # Wait (bounded) until A's link to boxb is Up (the daemon's own verdict line),
 # then leave both alone.
-linked=0
-for _ in $(seq 1 60); do
-  if grep -q 'link verdict .* -> Up .*name="boxb"' "$WORK/upA.log" 2>/dev/null; then linked=1; break; fi
-  sleep 1
-done
+wait_line "$WORK/upA.log" 'link verdict .* -> Up .*name="boxb"' 60 && linked=1 || linked=0
 [ "$linked" = 1 ] || { echo "setup: A's link to boxb never came Up"; tail -20 "$WORK/upA.log"; exit 2; }
-sleep "$SETTLE_SECS"
+interval "$SETTLE_SECS"
 
 hz=$(getconf CLK_TCK)
 a0=$(cpu_ticks "$a_pid"); b0=$(cpu_ticks "$b_pid"); t0=$(date +%s.%N)
-sleep "$WINDOW_SECS"
+interval "$WINDOW_SECS"
 a1=$(cpu_ticks "$a_pid"); b1=$(cpu_ticks "$b_pid"); t1=$(date +%s.%N)
 pct() { python3 -c "print(round(($2 - $1) / $hz / ($4 - $3) * 100, 1))" "$1" "$2" "$3" "$4"; }
 pa=$(pct "$a0" "$a1" "$t0" "$t1"); pb=$(pct "$b0" "$b1" "$t0" "$t1")
@@ -105,7 +108,7 @@ fi
 
 # I2: a client polling the control socket, as the owner's tools do.
 cat >"$WORK/poll.py" <<'PY'
-import socket, sys, time
+import socket, sys, threading, time
 sock_path, secs = sys.argv[1], float(sys.argv[2])
 end = time.time() + secs
 n = 0
@@ -122,7 +125,7 @@ while time.time() < end:
         buf += chunk
     s.close()
     n += 1
-    time.sleep(0.4)
+    threading.Event().wait(0.4)
 print(n)
 PY
 a0=$(cpu_ticks "$a_pid"); t0=$(date +%s.%N)
@@ -134,6 +137,44 @@ if python3 -c "import sys; sys.exit(0 if $pp < $BUDGET_PCT else 1)"; then
   ok "I2 polled: boxa ${pp}% of a core over ${WINDOW_SECS}s of ${polls} link reads, under ${BUDGET_PCT}%"
 else
   bad "I2 polled: boxa ${pp}% of a core over ${WINDOW_SECS}s of ${polls} link reads, budget ${BUDGET_PCT}%"
+fi
+
+# I3: a peer that comes and goes. dovm saw its Mac link rebuilt every 1-2
+# minutes (2900 rebuilds in 27 h) and ended with 202 UDP sockets: a link that
+# ends must give back what it held. B is stopped and started CHURN times; A's
+# open sockets afterwards may not exceed what it held after the first
+# reconnect by more than FD_SLACK, and A stays under the CPU budget.
+CHURN=${CHURN:-8}
+FD_SLACK=6
+socks() { local n=0 f; for f in /proc/"$1"/fd/*; do case "$(readlink "$f" 2>/dev/null)" in socket:*) n=$((n+1)) ;; esac; done; echo "$n"; }
+churn_once() {
+  kill "$b_pid" 2>/dev/null; wait "$b_pid" 2>/dev/null; b_pid=
+  rm -f "$WORK/B/control.sock"
+  local mark; mark=$(wc -l <"$WORK/upA.log")
+  start_daemon "$WORK/B" boxb "$WORK/Bdrop" "$WORK/upB.log"
+  # The next Up verdict for boxb after the restart: read only what A logged since.
+  grep -qE 'link verdict .* -> Up .*name="boxb"' < <(timeout 60 tail -n +"$((mark + 1))" -F "$WORK/upA.log" 2>/dev/null)
+}
+churn_once || echo "setup: A did not relink to boxb after the first restart"
+s_first=$(socks "$a_pid")
+for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink within 60 s"; done
+s_last=$(socks "$a_pid")
+echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
+if [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
+  ok "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb (${s_first} after the first)"
+else
+  ss -anpH 2>/dev/null | grep "pid=$a_pid," | awk '{print $1, $2}' | sort | uniq -c | sed 's/^/  held: /'
+  ss -uanpH 2>/dev/null | grep "pid=$a_pid," | awk '{print $5, $6}' | sort | uniq -c | sort -rn | head -12 | sed 's/^/  udp: /'
+  bad "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb, ${s_first} after the first (slack ${FD_SLACK})"
+fi
+a0=$(cpu_ticks "$a_pid"); t0=$(date +%s.%N)
+interval "$WINDOW_SECS"
+a1=$(cpu_ticks "$a_pid"); t1=$(date +%s.%N)
+pc=$(pct "$a0" "$a1" "$t0" "$t1")
+if python3 -c "import sys; sys.exit(0 if $pc < $BUDGET_PCT else 1)"; then
+  ok "I4 after churn: boxa ${pc}% of a core over ${WINDOW_SECS}s, under ${BUDGET_PCT}%"
+else
+  bad "I4 after churn: boxa ${pc}% of a core over ${WINDOW_SECS}s, budget ${BUDGET_PCT}%"
 fi
 
 echo
