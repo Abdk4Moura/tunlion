@@ -196,6 +196,13 @@ class LocalMesh:
         """Stop the device's daemon: `down`, and by its pid when it did not go
         (an oracle that leaks daemons starves the next run of ports)."""
         pid = (self.j(d, ["status"]).get("daemon") or {}).get("pid")
+        if not pid:
+            # status may not name it (a joined or key member, a wedged
+            # control socket): the daemon's own up.pid in its config dir does.
+            try:
+                pid = int(open(os.path.join(d.dir, "up.pid")).read().split()[0])
+            except (OSError, ValueError, IndexError):
+                pid = None
         self.run(d, ["down"], timeout=30)
         if pid:
             for _ in range(20):
