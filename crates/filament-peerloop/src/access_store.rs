@@ -2238,13 +2238,18 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
 
 /// A key-joined device sees the mesh objects it needs, but never history, and
 /// of the auth-key records only the ones it redeemed: a record's public key
-/// is what finds the members answering for that key.
+/// is what finds the members answering for that key. A redemption goes with
+/// its key's record: its proof is checked against that record, so a member
+/// shown one without the other can never hold it, and what a member is shown
+/// must be what it can hold (its fingerprint confirms a change by equalling
+/// ours).
 fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
+    let redeemed_by_peer = |key_id: &KeyId| {
+        store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| matches!(&r.object, Object::Redeem { device, .. } if device == peer))
+    };
     match &s.object {
         Object::History { .. } | Object::OwnerAsk { .. } => false,
-        Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } => store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| {
-            matches!(&r.object, Object::Redeem { device, .. } if device == peer)
-        }),
+        Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } | Object::Redeem { key_id, .. } => redeemed_by_peer(key_id),
         _ => true,
     }
 }
@@ -6493,6 +6498,73 @@ mod tests {
         let [GossipMsg::Fingerprint { want_fp: false, .. }] = answered.outgoing.as_slice() else {
             panic!("one plain fingerprint expected: {:?}", answered.outgoing);
         };
+    }
+
+    /// A key-joined member confirms a membership change like any other: what a
+    /// member shows it is exactly what it can hold. Another device's
+    /// redemption needs that key's record to be held (the store checks its
+    /// proof against it), and a key-joined member sees only the records of
+    /// the keys it redeemed itself. Shown the redemption without its record,
+    /// it refused it for ever: the two fingerprints never met, the gossip
+    /// went round every few seconds, and an `access-sync` (every `expose`
+    /// with a share) waited on the member's link for as long as it was up.
+    #[test]
+    fn a_key_joined_member_confirms_with_another_keys_redemption_held() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (mac_kp, mac) = gen_ed25519();
+        let (_out_kp, out) = gen_ed25519();
+        let (own_kp, own_pub) = gen_ed25519();
+        let (grp_kp, grp_pub) = gen_ed25519();
+        let (own_id, grp_id): (KeyId, KeyId) = ([0x31; 8], [0x32; 8]);
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        let key = |key_id, public| {
+            sign_phrase(&phrase, Object::AuthKey { key_id, public, uses: None, expires: 10_000, ephemeral: false, groups: vec!["g".into()] })
+        };
+        let redeem = |kp: &Ed25519KeyPair, key_id: KeyId, device: DeviceKey| {
+            let proof: [u8; 64] = kp.sign(&redeem_bytes(&key_id, &device, 1, 50)).as_ref().try_into().unwrap();
+            sign_ed(&mac_kp, Object::Redeem { key_id, device, nonce: 1, at: 50, proof })
+        };
+        // This Mac joined with the owner's key and recorded the member's join
+        // with the group key; the member holds its own key and redemption.
+        let (own_key, grp_key) = (key(own_id, own_pub), key(grp_id, grp_pub));
+        let (mac_joined, out_joined) = (redeem(&own_kp, own_id, mac), redeem(&grp_kp, grp_id, out));
+        let enrol_mac = sign_phrase(&phrase, Object::Enrol { device: mac, until: None, name: None });
+        let dir_m = TempDir::new("kj-confirm-mac");
+        let dir_o = TempDir::new("kj-confirm-member");
+        let mut m = PersistentAccessStore::open(&dir_m.0).unwrap();
+        m.set_root(root).unwrap();
+        for o in [&genesis, &mesh, &enrol_mac, &own_key, &grp_key, &mac_joined, &out_joined] {
+            m.insert_signed(o).unwrap();
+        }
+        let mut o = PersistentAccessStore::open(&dir_o.0).unwrap();
+        o.set_root(root).unwrap();
+        for x in [&genesis, &mesh, &enrol_mac, &grp_key, &out_joined] {
+            o.insert_signed(x).unwrap();
+        }
+        let now = 100;
+        let to_member = classify_peer_scope(m.store(), Some(&mac), m.local_state(), &out, now);
+        assert_eq!(to_member, GossipPeerScope::KeyJoined(out));
+        let to_mac = classify_peer_scope(o.store(), Some(&out), o.local_state(), &mac, now);
+        assert_eq!(to_mac, GossipPeerScope::OwnerEnrolled);
+        exchange_until_settled(&mut m, &mac, &mut o, &out, to_member, to_mac, now);
+
+        // The `access-sync` ask, and the member's answer read as the wait reads it.
+        let ask = make_fingerprint_asking_msg(m.store(), Some(&mac), to_member, now);
+        let (asked, _) = o.apply_gossip(Some(&out), Some(&mac), to_mac, ask, now).unwrap();
+        let answer = asked
+            .outgoing
+            .into_iter()
+            .find(|x| matches!(x, GossipMsg::Fingerprint { .. }))
+            .expect("the member answers the ask with its fingerprint");
+        let (read, _) = m.apply_gossip(Some(&mac), Some(&out), to_member, answer, now).unwrap();
+        assert!(read.peer_covers.converged, "the key-joined member's fingerprint equals what it was shown");
+        assert!(read.outgoing.is_empty(), "nothing is left to send it: {:?}", read.outgoing);
     }
 
     #[test]

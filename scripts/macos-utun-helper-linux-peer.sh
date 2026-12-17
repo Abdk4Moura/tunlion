@@ -36,7 +36,7 @@ PEER_NAME="${PEER_NAME:-ci-linux-owner}"; MAC_NAME="${MAC_NAME:-mac-utun}"
 # The non-owner: a group-key member in its own namespace (its own kernel TUN
 # and routes), with its own config dir.
 NS=tlout; OUT_NAME="${OUT_NAME:-ci-outsider}"; CFG2="$WORK/config-outsider"
-T2() { sudo ip netns exec "$NS" env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$CFG2" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 "$BIN" "$@"; }
+T2() { sudo ip netns exec "$NS" env TUNLION_CONFIG_DIR="$CFG2" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 "$BIN" "$@"; }
 REPO="${GITHUB_REPOSITORY:?}"; RUN="${GITHUB_RUN_ID:?}"
 log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$EV/peer.log"; }
 die() { log "FAIL: $*"; tail -60 "$EV/daemon.log" 2>/dev/null; exit 1; }
@@ -45,7 +45,7 @@ T --version | tee -a "$EV/peer.log"
 if [ "$MODE" = start ]; then
 T setup --posture files --primary-device --name "$PEER_NAME" --phrase-out "$WORK/rec.txt" --yes >>"$EV/peer.log" 2>&1 || die "init"
 T set l3-mode kernel >>"$EV/peer.log" 2>&1 || die "set l3-mode kernel"
-nohup sudo env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" up --dir "$WORK/drop" \
+nohup sudo env TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" up --dir "$WORK/drop" \
   >"$EV/daemon.log" 2>&1 </dev/null &
 ready=""
 for _ in $(seq 1 90); do

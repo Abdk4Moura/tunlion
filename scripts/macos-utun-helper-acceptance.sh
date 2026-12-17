@@ -85,7 +85,6 @@ stop() { T down --yes >>"$EV/mac.log" 2>&1; sleep 2; }
 TUNLION_JOIN_KEY="$(cat "$INV/mac.key")" T up --detach >>"$EV/mac.log" 2>&1 || { rec join FAIL "up with the owned join key"; exit 1; }
 stop
 T set explicit-only on >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only on"
-T set verbosity debug >>"$EV/mac.log" 2>&1  # DIAG: gossip traces in daemon.log
 
 # ---- fallback: no helper ----------------------------------------------------
 [ ! -e "$PLIST" ] && [ ! -e "$SOCK" ] || rec fallback FAIL "a helper is already installed"
@@ -157,17 +156,9 @@ python3 -m http.server 8082 --bind :: >"$EV/srv-8082.log" 2>&1 & S2=$!
 sleep 1
 # Bounded (macOS has no timeout(1)): a command that hangs fails its check and
 # the run goes on, instead of sitting until the job's 90 minutes run out.
-# A hung expose leaves its stack and the daemon's in the evidence.
-T expose 8081 --to 127.0.0.1:9081 --peer mine >>"$EV/mac.log" 2>&1 & EXP=$!
-for _ in $(seq 1 120); do kill -0 "$EXP" 2>/dev/null || break; sleep 1; done
-if kill -0 "$EXP" 2>/dev/null; then
-  sample "$EXP" 3 -file "$EV/expose-hung-sample.txt" >/dev/null 2>&1
-  sample "$(daemon_pid)" 3 -file "$EV/daemon-at-hung-expose-sample.txt" >/dev/null 2>&1
-  kill "$EXP"; wait "$EXP" 2>/dev/null
-  rec expose-bounded FAIL "expose 8081 did not return in 120 s (stacks: expose-hung-sample.txt)"
-else
-  wait "$EXP"
-fi
+bounded() { local s=$1; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
+bounded 120 env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 "$BIN" expose 8081 --to 127.0.0.1:9081 --peer mine </dev/null >>"$EV/mac.log" 2>&1
+erc=$?; [ "$erc" -ge 128 ] && rec expose-bounded FAIL "expose 8081 did not return in 120 s (rc $erc)"
 sleep 4
 rc=$(probe 8081); [ "$rc" = 0 ] && rec inbound-allowed PASS "peer reaches exposed :8081 (curl rc 0)" || rec inbound-allowed FAIL "curl rc $rc"
 # Diagnostic only: whether a local app reaches this Mac's own overlay address.
