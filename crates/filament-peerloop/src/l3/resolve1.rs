@@ -102,4 +102,17 @@ mod tests {
         assert_eq!(p.domains, vec![("lion".into(), true), ("home".into(), true), ("b.lion".into(), false)]);
         assert_eq!(plan(crate::dns::RESPONDER_V6, &[]), None, "no domains is a revert");
     }
+
+    /// The blocking bus calls work where the daemon makes them: on a tokio
+    /// blocking-pool thread (zbus on tokio, no async-io). Needs a system bus
+    /// with systemd-resolved, so it runs only when asked (`--ignored`).
+    #[cfg(all(target_os = "linux", feature = "l3"))]
+    #[test]
+    #[ignore]
+    fn resolved_answers_from_a_blocking_pool_thread() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let got = rt.block_on(async { tokio::task::spawn_blocking(domains).await.unwrap() });
+        assert!(got.is_ok(), "{got:?}");
+        assert!(!has_dns("lo", crate::dns::RESPONDER_V6));
+    }
 }

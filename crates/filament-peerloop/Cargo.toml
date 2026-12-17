@@ -144,7 +144,9 @@ libc = "0.2"
 # resolve1) over the system bus. No subprocess, so no dependence on which
 # flags the installed resolvectl knows. Pure Rust, blocking calls.
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"], optional = true }
+# On the tokio the daemon already runs: no async-io executor stack (34 crates,
+# about 1.4 MB of the Linux CLI) for five blocking resolve1 calls.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"], optional = true }
 
 # The receive `.part` open refuses a reparse point (symlink/junction) by reading
 # the handle's attributes, exactly as the CLI's copy did. Same pinned version and
