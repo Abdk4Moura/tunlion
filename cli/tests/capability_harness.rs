@@ -871,13 +871,21 @@ fn access_root(bin: &Path, config_dir: &Path) -> PathBuf {
 }
 
 fn access_confirm(bin: &Path, config_dir: &Path, phrase: &Path) {
+    access_confirm_after(bin, config_dir, phrase, "");
+}
+
+/// [`access_confirm`], naming what ran before it when nothing was queued: the
+/// ceremony transcripts say why (an offer that ended, a refused enrolment).
+fn access_confirm_after(bin: &Path, config_dir: &Path, phrase: &Path, before: &str) {
     let words = std::fs::read(phrase).expect("read phrase");
-    access_cli(
+    let (code, out) = access_cli_ok(
         bin,
         config_dir,
         &["pending", "confirm", "--phrase-file", "-", "--yes", "--json"],
         Some(&words),
+        &[0, 2],
     );
+    assert!(code == 0, "nothing was queued to confirm on {}: {out}\n--ceremony before it--\n{before}", config_dir.display());
 }
 
 /// One code ceremony: the owner offers `add --for device --via code --json`
@@ -932,7 +940,7 @@ fn access_allow(bin: &Path, server: &str, config_dir: &Path, subject_dir: &Path,
     let first = code_ceremony(bin, server, config_dir, subject_dir, None);
     let subject = device_key_hex(subject_dir);
     let queued = code_ceremony(bin, server, config_dir, subject_dir, Some(&subject));
-    access_confirm(bin, config_dir, &phrase);
+    access_confirm_after(bin, config_dir, &phrase, &format!("--first--\n{first}\n--queued--\n{queued}"));
     let last = code_ceremony(bin, server, config_dir, subject_dir, Some(&subject));
     let o = Command::new(bin).env("TUNLION_CONFIG_DIR", config_dir).args(["devices", "--json"]).output().expect("devices");
     let v: Value = serde_json::from_slice(&o.stdout).expect("devices json");
