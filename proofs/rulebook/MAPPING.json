@@ -576,7 +576,7 @@
       "second_sources": [
         {
           "surface": "crates",
-          "pattern": "queue_gossip_hello\\(",
+          "pattern": "queue_gossip_hello(_with)?\\(",
           "allow": [
             "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs",
             "crates/filament-peerloop/src/recv/dispatch/handlers/control_links.rs"
