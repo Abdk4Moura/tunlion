@@ -50,6 +50,9 @@ def main():
             continue
         mk = lambda: build(a.mesh, a.tunlion, a.backend_py, a.backend_dir, a.port, a.service)
         r = oracle.run_sequence(mk(), labels, actions, previous)
+        if r is not None and previous and n in previous_build.known_red():
+            # Not a new failure: the one this previous build is known to give.
+            r = {"known_red": f"KNOWN RED against previous build {previous_build.commit()[:8]}: {previous_build.known_red()[n]}", **r}
         print(json.dumps({"journey": n, "result": "PASS" if r is None else "FAIL", "detail": r}, default=str))
         results.append({"journey": n, "steps": len(actions), "pass": r is None, "detail": r})
         rc |= r is not None

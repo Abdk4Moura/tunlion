@@ -12,3 +12,7 @@
 #
 # Move it forward with each fleet deploy: the commit the fleet now runs.
 commit cae57b8f4bdfad73b983ee8877a926ec136ac8ca
+#
+# A journey that cannot pass against THIS previous build, and why. Remove the
+# line in the same change that moves `commit` to a build with the fix.
+known-red fleet_upgrade the previous build cae57b8f predates the devices-tier fix (cef5945c, 13eb6d99: FLEET is the store's Enrol, not a certificate), so before its upgrade step the fleet still lists the legacy invitation-file device FLEET; this stays red until the fleet runs a build with that fix and PREVIOUS_BUILD moves to it

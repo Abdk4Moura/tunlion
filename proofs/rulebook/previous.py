@@ -18,6 +18,18 @@ def commit(path: str = FILE) -> str:
     return found[0]
 
 
+def known_red(path: str = FILE) -> dict:
+    """journey -> why it cannot pass against the recorded previous build
+    (the file's `known-red <journey> <why>` lines)."""
+    out = {}
+    with open(path) as f:
+        for l in f:
+            if l.startswith("known-red "):
+                _, journey, why = l.rstrip("\n").split(" ", 2)
+                out[journey] = why
+    return out
+
+
 def binary_commit(binary: str) -> str | None:
     """The short commit a tunlion binary says it was built from (`--version`)."""
     out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30).stdout

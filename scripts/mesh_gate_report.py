@@ -44,7 +44,9 @@ def main():
             continue
         ok = [j for j in js if j["pass"]]
         print(f"  journeys, lane={svc}: {len(ok)} of {len(js)} pass ({', '.join(j['journey'] for j in js)})")
-        bad += [f"journey {j['journey']} failed in lane {svc}" for j in js if not j["pass"]]
+        bad += [f"journey {j['journey']} failed in lane {svc}"
+                + (f" ({j['detail']['known_red']})" if isinstance(j.get("detail"), dict) and j["detail"].get("known_red") else "")
+                for j in js if not j["pass"]]
     fuzz = load("fuzz-*.json")
     seqs = sum(r["sequences"] for r in fuzz)
     steps = sum(r["steps"] for r in fuzz)
