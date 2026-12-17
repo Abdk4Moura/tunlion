@@ -79,8 +79,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: {name: tunlion-bin, path: target/fuzz/tunlion, retention-days: 3}
 
-  # The previous build: what the owner's fleet runs before the upgrade. A tag or a
-  # commit (the parent of a push, the base of a pull request, else the last release).
+  # The previous build: what the owner's fleet runs before the upgrade, the one
+  # commit proofs/rulebook/PREVIOUS_BUILD records (why it is not main: see there).
+  # previous_ref overrides it for a manual run.
   build-previous:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -89,10 +90,10 @@ jobs:
         with: {fetch-depth: 0, persist-credentials: false}
       - id: ref
         env:
-          WANT: ${{ inputs.previous_ref || github.event.pull_request.base.sha || github.event.before }}
+          WANT: ${{ inputs.previous_ref }}
         run: |
-          ref="$WANT"
-          if [ -z "$ref" ] || ! git cat-file -e "$ref^{commit}" 2>/dev/null; then ref="$(git describe --tags --abbrev=0 --match 'v*' HEAD)"; fi
+          ref="${WANT:-$(python3 -c 'import sys; sys.path.insert(0, "proofs/rulebook"); import previous; print(previous.commit())')}"
+          git cat-file -e "$ref^{commit}" || { echo "previous build $ref is not in this repository"; exit 1; }
           echo "previous build: $ref ($(git rev-parse --short "$ref^{commit}"))"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - run: git checkout --detach "${{ steps.ref.outputs.ref }}"

@@ -20,7 +20,7 @@ import sys
 import time
 
 from . import model as m
-from . import oracle
+from . import oracle, previous
 from .coverage import Coverage
 from .netns import build
 
@@ -81,7 +81,7 @@ def main():
             failures.append({"seq": i, "failure": r, "sequence": seq, "minimal": minimal})
             print(json.dumps({"failure": r, "minimal": minimal}, default=str), flush=True)
     rep = cov.report()
-    report = {"mesh": a.mesh, "service": a.service, "lane": a.lane or a.service, "seed": a.seed, "devices": labels, "sequences": a.seqs,
+    report = {"mesh": a.mesh, "service": a.service, "lane": a.lane or a.service, "seed": a.seed, "previous": previous.commit(), "devices": labels, "sequences": a.seqs,
               "steps": steps, "failed": len(failures), "seconds": round(time.time() - t0),
               "covered": rep["covered"], "total": rep["total"], "edges": rep["edges"], "histories": rep["histories"],
               "failures": failures}

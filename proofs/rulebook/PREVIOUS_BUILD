@@ -1,0 +1,14 @@
+# The previous build for the rule book's fleet journeys: the build the owner's
+# fleet runs now, which a device of the build under test meets during a rolling
+# deploy. One value, read by the mesh-matrix workflow (it builds this commit),
+# by `proofs.rulebook.run` (it checks the --previous-tunlion binary is this
+# commit) and by `proofs.rulebook.fuzz` (it records it in its report).
+#
+# It is NOT main and not the base of a pull request. The fleet runs the
+# work/fresh-mesh lineage (reset 2026-12-15, fleet at 0da0a781 and later);
+# main 3c3eca9d is a pre-reset build that cannot even enrol an invitation-file
+# device main to main (bisected: fixed by 77388f58 on fresh-mesh only), so a
+# journey against it tests a fleet that does not exist.
+#
+# Move it forward with each fleet deploy: the commit the fleet now runs.
+commit cae57b8f4bdfad73b983ee8877a926ec136ac8ca
