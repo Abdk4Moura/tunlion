@@ -757,7 +757,7 @@ pub(crate) fn setup_inbox(home_known: bool, config_fallback: Option<std::path::P
         Some(dir) => Ok(absolute_path(&dir)?.join("inbox")),
         None if home_known => Ok(crate::default_drop_dir()),
         None => Err(anyhow::anyhow!(
-            "cannot choose an inbox: HOME is not set and no config directory was given. Set HOME or TUNLION_CONFIG_DIR, or `tunlion set drop-dir <absolute dir>` first",
+            "cannot choose an inbox: HOME is not set and no config directory was given. Set HOME or TUNLION_CONFIG_DIR, or first choose where received files go with `tunlion set drop-dir` and an absolute directory",
         )),
     }
 }
