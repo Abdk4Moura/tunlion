@@ -3,7 +3,7 @@
 # other with no pairing between them. Standalone, hermetic, fixture port 8125.
 #
 #   TUNLION_BIN=/path/to/tunlion ./fleet-automesh-gates.sh
-#   CHARLIE_BIN=/path/to/tunlion-0.9.1 ...   mixed versions: charlie runs 0.9.1
+#   CHARLIE_BIN=/path/to/previous/tunlion ...   mixed: charlie runs the previous build
 #
 # Topology, every node with its OWN HOME, config dir and receive dir (a shared
 # inbox cannot say WHICH node accepted a file, and once produced a false
@@ -47,17 +47,28 @@
 #       siblings unknown to it), and a code pairing is not authority beyond
 #       what the pairing grants
 #
-# Mixed mode (CHARLIE_BIN set): charlie is a released 0.9.1. Its OWN policy
-# decisions are 0.9.1's (it admits an ungranted sibling transfer, its `reach`
-# prints the 0.9.1 line), so those two assertions are made only against the
-# new binary; everything bravo decides is asserted in full, and charlie's
-# daemon must still be alive and unconfused at the end.
+# Mixed mode (CHARLIE_BIN set): charlie runs the previous build, the one the
+# fleet runs now (proofs/rulebook/PREVIOUS_BUILD, one source: the gate refuses
+# a CHARLIE_BIN built from any other commit). Its OWN policy decisions are the
+# previous build's, so R3 (charlie's own reach) is made only against the new
+# binary; everything bravo decides is asserted in full, and charlie's daemon
+# must still be alive and unconfused at the end.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 CBIN="${CHARLIE_BIN:-$BIN}"
 MIXED=0; [ "$CBIN" != "$BIN" ] && MIXED=1
+if [ "$MIXED" = 1 ]; then
+  # The previous build is the one PREVIOUS_BUILD records, checked the way the
+  # rule book checks --previous-tunlion (proofs/rulebook/previous.py).
+  why=$(python3 -I -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("previous", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+print(m.check_binary(sys.argv[2]) or "")' "$(dirname "$CLI_DIR")/proofs/rulebook/previous.py" "$CBIN" 2>&1)
+  if [ -n "$why" ]; then echo "REFUSED: CHARLIE_BIN is not the recorded previous build: $why"; exit 2; fi
+fi
 PORT=${PORT:-8125}
 SERVER="http://127.0.0.1:$PORT"
 PYV="${TUNLION_TEST_VENV:-python3}"
@@ -107,7 +118,7 @@ enroll_delegate bravo
 # echo: a second sibling, never frozen. Setup only (no gate of its own, so the
 # gate count is unchanged); it is V's positive control on a live sibling link.
 enroll_delegate echo
-# charlie joins with ITS binary (0.9.1 in mixed mode).
+# charlie joins with ITS binary (the previous build in mixed mode).
 CEREMONY_JOIN_BIN="$CBIN" enroll_delegate charlie
 
 say "E: enrolment"
@@ -161,7 +172,7 @@ import json,sys,time
 for path, name in ((sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])):
     deadline = time.time() + 15
     while True:
-        recs = [d for d in json.load(open(path)) if d.get("name") == name]
+        recs = [d for d in json.load(open(path)) if d.get("label", d.get("name")) == name]
         if recs or time.time() >= deadline:
             break
         time.sleep(0.25)
