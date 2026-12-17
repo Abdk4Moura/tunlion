@@ -1530,6 +1530,12 @@ impl DeviceStore {
     /// Record what the owner invited this device as (`person` or `device`).
     /// It grants nothing: the signed ceiling bounds what the device may do.
     /// `device` is what the owner-proof offer for your own devices reads.
+    /// Bind the record an enrolling ceremony stored to the key it enrolled
+    /// (`records::bind_enrolled_key`).
+    pub fn devices_bind_enrolled_key(&self, name: &str, secret: &str, key: &[u8; 32]) -> Result<()> {
+        self.with_devices_mut(|arr| records::bind_enrolled_key(arr, name, secret, key))
+    }
+
     pub fn devices_mark_invited_as(&self, name: &str, kind: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
             if let Some(rec) = arr.iter_mut().find(|d| record_label(&d) == Some(name)) {
