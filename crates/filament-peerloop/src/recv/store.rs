@@ -1386,14 +1386,27 @@ impl DeviceStore {
         })
     }
 
-    /// Retire the pairing records bound to `key`, a revoked one excepted (its
-    /// revocation must keep holding). One key, one relationship: a device the
-    /// owner has enrolled is a member, and a pair secret for the same key is
-    /// a second, weaker way to reach it. Returns how many records went.
-    pub fn retire_pairings_for_key(&self, key: &[u8; 32]) -> Result<usize> {
+    /// Retire the pairing records bound to any of `keys`, a revoked one
+    /// excepted (its revocation must keep holding). One key, one relationship:
+    /// a device the owner has enrolled is a member, and a pair secret for the
+    /// same key is a second, weaker way to reach it. Writes nothing when no
+    /// record holds one of the keys. Returns how many records went.
+    pub fn retire_pairings_for_keys(&self, keys: &[[u8; 32]]) -> Result<usize> {
+        // A pairing is a record that holds a pair secret; a record without one
+        // is a fleet index entry (a sibling), which stays.
+        let held = |d: &Value| {
+            record_key(d).is_some_and(|k| keys.contains(&k))
+                && d["secret"].as_str().is_some_and(|s| !s.is_empty())
+                && !record_is_revoked(d)
+        };
+        // Read without the access store: this runs while that store's lock is
+        // held, and opening it here would wait on that lock.
+        if !self.devices_records_in(None, now_secs()).iter().any(held) {
+            return Ok(0);
+        }
         self.with_devices_mut(|arr| {
             let before = arr.len();
-            arr.retain(|d| record_key(d).as_ref() != Some(key) || record_is_revoked(d));
+            arr.retain(|d| !held(d));
             Ok(before - arr.len())
         })
     }

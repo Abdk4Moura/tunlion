@@ -4320,6 +4320,7 @@ impl PersistentAccessStore {
             self.cached_store = Arc::new(self.store.clone());
             self.revision = self.revision.saturating_add(1);
             self.note_redeem_sights(&[h])?;
+            self.retire_pairings_of_new_enrols(&[h])?;
         }
         Ok(ins)
     }
@@ -4347,8 +4348,30 @@ impl PersistentAccessStore {
             self.cached_store = Arc::new(self.store.clone());
             self.revision = self.revision.saturating_add(1);
             self.note_redeem_sights(&inserted)?;
+            self.retire_pairings_of_new_enrols(&inserted)?;
         }
         Ok((inserted, refused))
+    }
+
+    /// One key, one relationship, at the one place an accepted object becomes
+    /// effective here: a device whose `Enrol` was just applied is a member, so
+    /// the pairing this device held for its key is retired (the device store
+    /// beside this one; a revoked record stays). Every write path that
+    /// appends objects calls it; a guard keeps a new one from skipping it.
+    fn retire_pairings_of_new_enrols(&self, hashes: &[Hash]) -> Result<()> {
+        let keys: Vec<[u8; 32]> = hashes
+            .iter()
+            .filter_map(|h| match self.store.get(h).map(|s| &s.object) {
+                Some(Object::Enrol { device, .. }) => Some(*device),
+                _ => None,
+            })
+            .collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let Some(config_dir) = self.dir.parent() else { return Ok(()) };
+        crate::recv::store::DeviceStore::open(config_dir).retire_pairings_for_keys(&keys)?;
+        Ok(())
     }
 
     /// FIRST-SIGHT: stamp when this device first held each newly inserted
@@ -4728,6 +4751,7 @@ impl PersistentAccessStore {
             self.revision = self.revision.saturating_add(1);
             let inserted = step.inserted.clone();
             self.note_redeem_sights(&inserted)?;
+            self.retire_pairings_of_new_enrols(&inserted)?;
         }
 
         let mut audit = None;
@@ -6511,6 +6535,64 @@ mod tests {
         let answer = held.outgoing.into_iter().find(|m| matches!(m, GossipMsg::Fingerprint { .. })).expect("an already-held membership object is answered with the fingerprint");
         let (step, _) = owner.apply_gossip(Some(&a_dev), Some(&b_dev), scope, answer, 500).unwrap();
         assert!(step.peer_covers.holds(&h_c));
+    }
+
+    /// One key, one relationship, for every way an `Enrol` becomes effective
+    /// here: signed on this device (enrol by key, a confirmed pending change),
+    /// stored with a join bundle, or applied from a peer's gossip. Each leaves
+    /// no pairing for the enrolled key; another device's pairing stays.
+    #[test]
+    fn an_enrol_retires_the_pairing_for_its_key_whichever_way_it_arrives() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let (_c_kp, c_dev) = gen_ed25519();
+        let (_d_kp, d_dev) = gen_ed25519();
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        let enrol_a = sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None });
+        let enrol_b = sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None });
+        let enrol_c = sign_phrase(&phrase, Object::Enrol { device: c_dev, until: None, name: None });
+        let paired = |dir: &TempDir| {
+            let rec = |k: &DeviceKey, l: &str| serde_json::json!({"label": l, "secret": format!("s-{l}"), "deviceKey": hex::encode(k)});
+            crate::recv::store::write_devices_json(&dir.0, serde_json::to_vec(&vec![rec(&c_dev, "c"), rec(&d_dev, "d")]).unwrap()).unwrap();
+        };
+        let held = |dir: &TempDir| {
+            let store = crate::recv::store::DeviceStore::open(&dir.0);
+            (store.pairing_for_key(&c_dev).is_some(), store.pairing_for_key(&d_dev).is_some())
+        };
+        let open = |tag: &str, objs: &[&Signed]| {
+            let dir = TempDir::new(tag);
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in objs {
+                ps.insert_signed(o).unwrap();
+            }
+            paired(&dir);
+            (dir, ps)
+        };
+
+        // Signed here (the owner side of enrol by key or of a confirmed pending change).
+        let (dir, mut ps) = open("retire-signed", &[&genesis, &mesh, &enrol_a]);
+        assert_eq!(held(&dir), (true, true), "the fixture holds both pairings");
+        ps.insert_signed(&enrol_c).unwrap();
+        assert_eq!(held(&dir), (false, true), "insert_signed");
+
+        // Stored in a batch (a join bundle, an adoption).
+        let (dir, mut ps) = open("retire-batch", &[&genesis, &mesh, &enrol_a]);
+        ps.insert_many_raw(&[enrol_c.encode()]).unwrap();
+        assert_eq!(held(&dir), (false, true), "insert_many_raw");
+
+        // Applied from a peer's gossip.
+        let (dir, mut ps) = open("retire-gossip", &[&genesis, &mesh, &enrol_a, &enrol_b]);
+        let push = GossipMsg::Objects { root, objects: vec![enrol_c.encode()] };
+        ps.apply_gossip(Some(&b_dev), Some(&a_dev), GossipPeerScope::OwnerEnrolled, push, 500).unwrap();
+        assert_eq!(held(&dir), (false, true), "apply_gossip");
     }
 
     /// A fingerprint that ASKS for the receiver's own is answered even when
