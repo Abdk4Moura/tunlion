@@ -329,19 +329,21 @@ jobs:
           --name "${{ steps.key.outputs.name }}"
           --producer-workflow test.yml --producer-job "cargo test (linux, cli)"
           --wait-minutes ${{ needs.changes.outputs.rust != 'false' && '20' || '0' }}
+      # A failed download is not an error: the job then builds the binary.
       - name: Fetch the stored build
         id: fetch_dl
         if: steps.find.outputs.run_id != ''
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ steps.key.outputs.name }}
-          path: gate-bins
-          run-id: ${{ steps.find.outputs.run_id }}
-          github-token: ${{ github.token }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh run download "${{ steps.find.outputs.run_id }}" -R "$GITHUB_REPOSITORY" -n "${{ steps.key.outputs.name }}" -D "gate-bins"; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::download failed: building here"
+          fi
       - name: Verify the stored build
         id: fetch
-        if: steps.find.outputs.run_id != '' && steps.fetch_dl.outcome == 'success'
+        if: steps.find.outputs.run_id != '' && steps.fetch_dl.outputs.ok == 'true'
         run: |
           if python3 scripts/ci_build_store.py verify --variant gate-bins --dir gate-bins; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
