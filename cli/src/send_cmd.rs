@@ -17,7 +17,7 @@ use crate::conn::Conn;
 use crate::conn::{AdoptSource, Presence, Rung};
 use crate::ctl;
 
-use crate::device_cert_for;
+use crate::device_names::cert_named;
 use crate::device_name_for_pub;
 use crate::devices_store::devices_load;
 use crate::display_name;
@@ -304,7 +304,7 @@ pub(crate) async fn send_cmd(
             let mut items = names
                 .iter()
                 .map(|name| {
-                    let relation = device_cert_for(name)
+                    let relation = cert_named(name)
                         .and_then(|cert| {
                             filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
                                 .map(|owner| cert.user_pub == owner)

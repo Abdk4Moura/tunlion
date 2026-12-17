@@ -401,7 +401,7 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     let owner = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
         .or_else(|| crate::identity_flow::local_device_cert().map(|c| c.user_pub));
     let recorded = verified_record_key(
-        crate::device_view::device_cert_for(device).as_ref(),
+        crate::device_names::cert_named(device).as_ref(),
         owner.as_ref(),
         crate::identity::now_secs(),
     );

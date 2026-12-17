@@ -143,7 +143,7 @@ async fn addr(device: Option<&str>) -> Result<Value> {
     let known = crate::device_names::known_devices();
     let given = crate::device_names::given_names_here();
     let key = crate::device_names::key_named(&known, &given, name);
-    if entry.is_none() && key.is_none() && !crate::device_record_exists(name) {
+    if entry.is_none() && key.is_none() {
         bail!("no device named '{name}', see `tunlion devices`");
     }
     let shown = key.and_then(|k| given.get(&k).cloned()).unwrap_or_else(|| name.to_string());

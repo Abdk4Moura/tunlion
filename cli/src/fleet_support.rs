@@ -11,7 +11,7 @@
 use crate::config_get;
 use crate::conn::Conn;
 use crate::default_drop_dir;
-use crate::device_view::device_cert_for;
+use crate::device_names::cert_named;
 use crate::devices_store;
 use crate::display_name;
 use crate::fleet;
@@ -201,7 +201,7 @@ mod key_revocation_lift_tests {
 /// failure to record it leaves the record (and with it the revocation or the
 /// live certificate) exactly where it was. Returns the facts to print.
 pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
-    if !crate::device_record_exists(name) {
+    if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), name).is_none() {
         anyhow::bail!("no device named '{name}', see `tunlion devices`");
     }
     // Read the record once: its name is presentation, its certificate's device

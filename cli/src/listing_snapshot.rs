@@ -98,6 +98,11 @@ impl Snapshot {
         index.get(name).map(|&i| &records[i])
     }
 
+    fn record_for_key(&self, key: &[u8; 32]) -> Option<&Value> {
+        let (records, _) = self.records();
+        records.iter().find(|r| filament_peerloop::recv::store::record_key(r).as_ref() == Some(key))
+    }
+
     fn me(&self) -> Option<[u8; 32]> {
         *self.me.get_or_init(|| crate::overlay::existing_pubkey_bytes())
     }
@@ -127,6 +132,13 @@ impl Snapshot {
 pub(crate) fn record(name: &str) -> Option<Option<Value>> {
     let snap = current()?;
     Some(snap.record(name).cloned())
+}
+
+/// The record bound to `key`. `None` outside a scope: the caller reads the
+/// store.
+pub(crate) fn record_for_key(key: &[u8; 32]) -> Option<Option<Value>> {
+    let snap = current()?;
+    Some(snap.record_for_key(key).cloned())
 }
 
 /// The raw device records, tolerating a missing or malformed store: from

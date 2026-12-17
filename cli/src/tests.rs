@@ -4104,12 +4104,12 @@ fn the_relink_chain_runs_against_a_store_and_keeps_the_old_key_revoked() {
         result.unwrap_or_else(|e| panic!("`{step}` failed: {e}"));
     }
 
-    let named = crate::device_view::device_cert_for("p9-b").expect("p9-b exists again");
+    let named = crate::device_names::cert_named("p9-b").expect("p9-b exists again");
     assert_eq!(
         named.device_pub, new.device_pub,
         "the name now belongs to the re-joined key"
     );
-    assert!(crate::device_view::device_cert_for("p9-b-2").is_none());
+    assert!(crate::device_names::cert_named("p9-b-2").is_none());
     assert!(
         device_cert_revoked(&old.device_pub),
         "the forgotten live key stays refused"
@@ -4882,12 +4882,12 @@ fn every_printed_relink_chain_runs_against_a_store() {
         run(step, now).unwrap_or_else(|e| panic!("`{step}` from \"{hint}\" failed: {e}"));
     }
     assert_eq!(
-        crate::device_view::device_cert_for("p9-b")
+        crate::device_names::cert_named("p9-b")
             .unwrap()
             .device_pub,
         new.device_pub
     );
-    assert!(crate::device_view::device_cert_for("p9-b-2").is_none());
+    assert!(crate::device_names::cert_named("p9-b-2").is_none());
     assert!(
         device_cert_revoked(&old.device_pub),
         "the forgotten live key stays refused"
@@ -4905,7 +4905,7 @@ fn every_printed_relink_chain_runs_against_a_store() {
             run(&step, now).unwrap_or_else(|e| panic!("`{step}` from \"{hint}\" failed: {e}"));
         }
         assert!(
-            crate::device_view::device_cert_for("p9-b").is_none(),
+            crate::device_names::cert_named("p9-b").is_none(),
             "the name is free: {hint}"
         );
         assert!(device_cert_revoked(&old.device_pub));
@@ -4918,7 +4918,7 @@ fn every_printed_relink_chain_runs_against_a_store() {
     let first = crate::refusal::ceiling_steps("alpha", "p9-b")[0].clone();
     let cmd = &first[first.find("tunlion").unwrap()..];
     run(cmd, now).unwrap_or_else(|e| panic!("`{cmd}` failed: {e}"));
-    assert!(crate::device_view::device_cert_for("p9-b").is_none());
+    assert!(crate::device_names::cert_named("p9-b").is_none());
     unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5029,7 +5029,7 @@ fn every_reenrolment_recipe_runs_as_printed_in_a_script() {
             _ => panic!("{what}: the recipe does not open with a forget: `{forget}`"),
         }
         assert!(
-            crate::device_view::device_cert_for("p9-b").is_none(),
+            crate::device_names::cert_named("p9-b").is_none(),
             "{what}: the name is still held"
         );
         unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };

@@ -272,7 +272,7 @@ pub(crate) fn reachers() -> Vec<Reacher> {
             if Some(key) == me {
                 return None;
             }
-            let own_cert = crate::device_view::device_cert_for(&name).is_some_and(|c| Some(c.user_pub) == owner);
+            let own_cert = filament_peerloop::recv::store::record_cert(r).is_some_and(|c| Some(c.user_pub) == owner);
             let kind = classify(
                 own_cert,
                 r["invitedAs"].as_str(),

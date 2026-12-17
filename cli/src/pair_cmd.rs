@@ -2002,7 +2002,7 @@ async fn pair_with_purpose(
                                     ),
                                 }
                             }
-                            if crate::device_view::device_record_revoked(&n) {
+                            if crate::device_names::revoked_named(&n) {
                                 bail!(
                                     "{n} paired, but it is REVOKED on this device, so it stays refused. \
                                      To let it back in, forget it and pair again:  tunlion devices forget {}",

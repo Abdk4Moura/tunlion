@@ -72,7 +72,7 @@ pub(crate) fn peer_facts(peer: &str) -> PeerFacts {
     use filament_peerloop::access_store::member_keys;
     let member = key_member(peer);
     let key_groups = member.as_ref().map(|m| m.groups.clone());
-    let theirs = crate::device_view::device_cert_for(peer).map(|c| c.device_pub).or(member.map(|m| m.device));
+    let theirs = crate::device_names::cert_named(peer).map(|c| c.device_pub).or(member.map(|m| m.device));
     let (Some(theirs), Ok(mine)) = (theirs, crate::overlay::overlay_pubkey_bytes()) else {
         return PeerFacts { in_mesh: false, key_groups };
     };
@@ -419,7 +419,7 @@ pub(crate) fn lockdown_text_for(peer: &str, own: bool) -> String {
 /// certificate names the owner this device belongs to.
 #[cfg(not(test))]
 fn is_own_device(peer: &str) -> bool {
-    match (crate::device_view::device_cert_for(peer), crate::device_view::same_owner_key()) {
+    match (crate::device_names::cert_named(peer), crate::device_view::same_owner_key()) {
         (Some(cert), Some(owner)) => cert.user_pub == owner,
         _ => false,
     }

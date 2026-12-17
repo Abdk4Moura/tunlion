@@ -34,7 +34,6 @@ use crate::daemon_alive;
 use crate::device_access::effective_device_caps;
 use crate::device_countdown;
 use crate::device_entries;
-use crate::device_record_exists;
 use crate::devices_info;
 use crate::devices_store::devices_load;
 use crate::doctor;
@@ -1727,7 +1726,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // Destructive, so it asks like `down`, `reset` and `devices
                     // revoke` do: a prompt at a terminal, `-y` from a script.
                     // It was the one destructive verb that did neither.
-                    if !device_record_exists(&name) {
+                    if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), &name).is_none() {
                         bail!("no device named '{name}', see `tunlion devices`");
                     }
                     ui_caps.confirm(&format!(

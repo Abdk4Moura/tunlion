@@ -189,7 +189,7 @@ mod touchid_digest;
 mod fido_digest;
 /// Device lookups and views.
 mod device_view;
-pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
+pub(crate) use device_view::{devices_store, devices_store_v2, cert_for_key, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
 #[cfg(test)]
 pub(crate) use device_view::devices_touch_at;
 /// Mount planning/implementation and reset.
@@ -1297,7 +1297,7 @@ pub(crate) fn request_covered(r: &PendingRequest, now: u64) -> bool {
 /// queue's word) right now, as the access engine answers it: `None` when
 /// nothing allows it, `Some(None)` with no end, `Some(Some(t))` until `t`.
 pub(crate) fn access_held_until(name: &str, capability: &str, now: u64) -> Option<Option<u64>> {
-    let subject = device_cert_for(name)?.device_pub;
+    let subject = crate::device_names::cert_named(name)?.device_pub;
     let verb = filament_peerloop::access_gate::verb_of_request(capability)?;
     // A listing answers every device from one read of the access store.
     if let Some(held) = crate::listing_snapshot::held_until(subject, verb, now) {

@@ -357,6 +357,21 @@ fn member_keys_here() -> Vec<[u8; 32]> {
 
 pub(crate) use filament_peerloop::device_name::key_named;
 
+/// The certificate stored for the device `name` addresses (a name the owner
+/// gave, a label, a key name): the one name step ([`key_named`]), then the
+/// store read by key. Valid or not; callers that need validity verify it.
+pub(crate) fn cert_named(name: &str) -> Option<filament_id::DeviceCert> {
+    let key = key_named(&known_devices(), &given_names_here(), name)?;
+    crate::device_view::cert_for_key(&key)
+}
+
+/// Is the record of the device `name` addresses revoked? False when no device
+/// answers to the name.
+pub(crate) fn revoked_named(name: &str) -> bool {
+    let Some(key) = key_named(&known_devices(), &given_names_here(), name) else { return false };
+    crate::devices_store::store().pairing_revoked(&key, filament_peerloop::access_store::now_utc_secs())
+}
+
 /// The key of the paired device `name` addresses: the name its owner gave it, or
 /// the label it was paired under. The one step from a typed name to a pairing.
 pub(crate) fn pairing_key_for(name: &str) -> Option<[u8; 32]> {

@@ -425,7 +425,7 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
     let records: Vec<Value> = crate::devices_store::store()
         .devices_snapshot()
         .map_err(crate::devices_store::map_error)?;
-    if records.iter().any(|d| filament_peerloop::recv::store::record_label(&d) == Some(&requested)) && crate::device_view::device_record_revoked(&requested) {
+    if crate::device_names::revoked_named(&requested) {
         bail!("{requested} paired, but it is REVOKED on this device, so it stays refused. To let it back in, on your primary device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
     }
     if outcome.cert.is_none() {

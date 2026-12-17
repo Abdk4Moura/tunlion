@@ -11,7 +11,7 @@ use crate::codeentry;
 use crate::command_arg;
 use crate::daemon_alive;
 use crate::default_mount_point;
-use crate::device_view::device_cert_for;
+use crate::device_names::cert_named;
 use crate::devices_store::devices_load;
 use crate::interactive_requested;
 use crate::mount_proto;
@@ -178,7 +178,7 @@ pub(crate) fn resolve_mount_plan(
         let labels = devices
             .iter()
             .map(|(name, _)| {
-                let relation = device_cert_for(name)
+                let relation = cert_named(name)
                     .and_then(|cert| {
                         filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
                             .map(|owner| cert.user_pub == owner)
