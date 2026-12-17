@@ -237,6 +237,22 @@ impl HostServices for CoreHost {
         self.store.device_proves_key(name)
     }
 
+    fn cert_for_key(&self, key: &[u8; 32]) -> Option<DeviceCert> {
+        self.store.cert_for_key(key)
+    }
+
+    fn pairing_proves_key(&self, key: &[u8; 32]) -> bool {
+        self.store.pairing_proves_key(key)
+    }
+
+    fn pairing_revoked(&self, key: &[u8; 32]) -> bool {
+        self.store.pairing_revoked(key, filament_peerloop::access_store::now_utc_secs())
+    }
+
+    fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
+        self.store.revoked_keys()
+    }
+
     fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
         let record = self
             .store
@@ -329,8 +345,8 @@ impl HostServices for CoreHost {
         self.store.device_record_revoked(name, filament_peerloop::access_store::now_utc_secs())
     }
 
-    fn revoked_record_names(&self, _devices: &[(String, String)]) -> std::collections::HashSet<String> {
-        self.store.revoked_record_names()
+    fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        self.store.revoked_secrets()
     }
 
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {

@@ -2009,11 +2009,7 @@ fn lan_dial_plan(
                 Some((name, addr)) => (Some(name.as_str()), vec![*addr]),
                 None => (None, Vec::new()),
             };
-            let revoked_records: std::collections::HashSet<String> = devices
-                .iter()
-                .filter(|(n, _)| host.device_record_revoked(n))
-                .map(|(n, _)| n.clone())
-                .collect();
+            let revoked_secrets = host.revoked_secrets();
             let remembered: Vec<String> = lan_store.load().into_keys().collect();
             let siblings = store.sibling_dial_names(host.now_secs());
             let targets = crate::lan_glue::dial_targets(
@@ -2030,7 +2026,7 @@ fn lan_dial_plan(
                 crate::lan_glue::DialTarget { name, secret, fleet, addrs }
             })
             .collect();
-            crate::lan_glue::DialPlan { devices, revoked_records, targets }
+            crate::lan_glue::DialPlan { devices, revoked_secrets, targets }
         })
         .await
         .unwrap_or_default()

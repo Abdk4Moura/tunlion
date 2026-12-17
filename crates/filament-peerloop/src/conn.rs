@@ -239,7 +239,7 @@ pub struct LanBinding {
 ///   case-insensitively, secret exactly) — a forgotten or re-paired device
 ///   matches nothing;
 /// * the secret must not be in the session's revoked set;
-/// * `record_revoked` must say the matching record is live. `devices_load`
+/// * `secret_revoked` must say the matching record is live. `devices_load`
 ///   deliberately KEEPS revoked rows with their secret, so this is the
 ///   authoritative check that fails closed before the next revocation sweep.
 ///
@@ -249,7 +249,7 @@ pub fn authenticated_lan_device_name<'a, S: std::hash::BuildHasher>(
     binding: Option<&LanBinding>,
     devices: &'a [(String, String)],
     revoked: &HashSet<String, S>,
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> Option<&'a str> {
     let (bound_name, secret) = binding?.device.as_ref()?;
     if secret.is_empty() || revoked.contains(secret) {
@@ -264,7 +264,7 @@ pub fn authenticated_lan_device_name<'a, S: std::hash::BuildHasher>(
                 // can be displayed/re-enabled. A revoked record is not a live
                 // authority: resolution and consent fail closed NOW, not at the
                 // next sweep.
-                && !record_revoked(entry.0.as_str())
+                && !secret_revoked(entry.1.as_str())
         })
         .map(|entry| entry.0.as_str())
 }
@@ -353,7 +353,7 @@ mod lan_resolution_tests {
     #[test]
     fn a_revoked_record_with_a_retained_secret_resolves_nothing() {
         let devices = store(&[("laptop", "s1")]);
-        let revoked_record = |name: &str| name.eq_ignore_ascii_case("Laptop");
+        let revoked_record = |secret: &str| secret == "s1";
         assert_eq!(
             authenticated_lan_device_name(
                 Some(&device_binding("laptop", "s1")),
@@ -639,9 +639,9 @@ impl Link {
         &self,
         devices: &'a [(String, String)],
         revoked: &HashSet<String, S>,
-        record_revoked: &dyn Fn(&str) -> bool,
+        secret_revoked: &dyn Fn(&str) -> bool,
     ) -> Option<&'a str> {
-        authenticated_lan_device_name(self.lan_binding.as_ref(), devices, revoked, record_revoked)
+        authenticated_lan_device_name(self.lan_binding.as_ref(), devices, revoked, secret_revoked)
     }
 
     /// The exact device secret this link is bound to: a pair-secret hypothesis,
@@ -1142,7 +1142,7 @@ impl Drop for StoreViewScope {
 #[derive(Debug, Clone, Default)]
 pub struct StoreView {
     pub devices: Vec<(String, String)>,
-    pub revoked_records: HashSet<String>,
+    pub revoked_secrets: HashSet<String>,
     pub fleet_rv_present: bool,
     /// What identity resolution reads, per paired device name, when the read
     /// was made for an event that adopts a link (`read_with_identity`).
@@ -1169,10 +1169,10 @@ impl StoreView {
     /// Read the view. Blocking: a store read per fact.
     pub fn read(host: &dyn HostServices) -> Self {
         let devices = host.known_by_secret();
-        let revoked_records = host.revoked_record_names(&devices);
+        let revoked_secrets = host.revoked_secrets();
         StoreView {
             devices,
-            revoked_records,
+            revoked_secrets,
             fleet_rv_present: host.fleet_rv_present(),
             identity: None,
             files: None,
@@ -1227,10 +1227,10 @@ impl Conn {
     /// when one is set (a name it does not hold as paired has no revoked
     /// record there, which every caller also requires of a binding), else
     /// read now.
-    pub fn store_record_revoked(&self, name: &str) -> bool {
+    pub fn store_secret_revoked(&self, secret: &str) -> bool {
         match &self.store_view() {
-            Some(v) => v.revoked_records.contains(name),
-            None => self.host.device_record_revoked(name),
+            Some(v) => v.revoked_secrets.contains(secret),
+            None => self.host.revoked_secrets().contains(secret),
         }
     }
 
@@ -1285,7 +1285,7 @@ pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
 
 pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transport>)> {
     let devices = conn.store_devices();
-    warm_link_for_in(conn, peer, &devices, &|name: &str| conn.store_record_revoked(name))
+    warm_link_for_in(conn, peer, &devices, &|secret: &str| conn.store_secret_revoked(secret))
 }
 
 impl Conn {
@@ -1421,16 +1421,16 @@ pub fn same_fps(x: (&str, &str), y: (&str, &str)) -> bool {
 }
 
 /// [`warm_link_for`] against a snapshot of the device store: `devices` as
-/// `devices_load` returned it and `record_revoked` answering from the same
+/// `devices_load` returned it and `secret_revoked` answering from the same
 /// read. Touches no store file, so a daemon loop that planned the snapshot
 /// off the loop can ask it inline.
 pub fn warm_link_for_in(
     conn: &Conn,
     peer: &str,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> Option<(String, Arc<dyn Transport>)> {
-    with_link_observations(conn, devices, record_revoked, |links| {
+    with_link_observations(conn, devices, secret_revoked, |links| {
         match place(Work::Interactive, peer, links) {
             Placement::Reuse { pid } => {
                 let t = conn.links.get(&pid)?.transport.clone()?;
@@ -1450,9 +1450,9 @@ pub fn link_reaches_in(
     conn: &Conn,
     peer: &str,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> bool {
-    with_link_observations(conn, devices, record_revoked, |links| {
+    with_link_observations(conn, devices, secret_revoked, |links| {
         links.iter().any(|l| crate::link_manager::eligible(l, peer))
     })
 }
@@ -1462,7 +1462,7 @@ pub fn link_reaches_in(
 fn with_link_observations<R>(
     conn: &Conn,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
     f: impl FnOnce(&[LinkObs<'_>]) -> R,
 ) -> R {
     // Eligibility is "do I know WHO this link reaches", because the caller is
@@ -1487,7 +1487,7 @@ fn with_link_observations<R>(
             (
                 pid.as_str(),
                 l,
-                l.authenticated_device_name(devices, &conn.builds.revoked_bindings, record_revoked)
+                l.authenticated_device_name(devices, &conn.builds.revoked_bindings, secret_revoked)
                     .map(str::to_string),
             )
         })

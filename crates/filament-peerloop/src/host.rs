@@ -277,6 +277,22 @@ pub trait HostServices: Send + Sync + 'static {
     fn device_proves_key(&self, _name: &str) -> bool {
         false
     }
+    /// The stored certificate of the pairing bound to `key`, valid or not.
+    fn cert_for_key(&self, _key: &[u8; 32]) -> Option<DeviceCert> {
+        None
+    }
+    /// Whether the pairing bound to `key` proves its key on every link.
+    fn pairing_proves_key(&self, _key: &[u8; 32]) -> bool {
+        false
+    }
+    /// Is the pairing bound to `key` revoked (see `device_record_revoked`)?
+    fn pairing_revoked(&self, _key: &[u8; 32]) -> bool {
+        false
+    }
+    /// The keys of the revoked pairings, from one read.
+    fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
+        std::collections::HashSet::new()
+    }
     /// The persisted auth-key ceiling for `name`, when that record is a
     /// delegated (joined) device.
     fn principal_ceiling_for(&self, _name: &str) -> Option<Vec<String>> {
@@ -596,16 +612,10 @@ pub trait HostServices: Send + Sync + 'static {
     fn device_record_revoked(&self, _name: &str) -> bool {
         false
     }
-    /// The names of the revoked device records, what `device_record_revoked`
-    /// answers name by name, for a read made once (`conn::StoreView`). The
-    /// default asks it for each of `devices`; a host with a store answers
-    /// from one read of it.
-    fn revoked_record_names(&self, devices: &[(String, String)]) -> std::collections::HashSet<String> {
-        devices
-            .iter()
-            .filter(|(n, _)| self.device_record_revoked(n))
-            .map(|(n, _)| n.clone())
-            .collect()
+    /// The pair secrets of the revoked device records, for a read made once
+    /// (`conn::StoreView`): a secret in it authorizes nothing.
+    fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        std::collections::HashSet::new()
     }
     /// Is this device key present in the host's device store at all? Used by
     /// the settle-then-evaluate park: a key with no record can never become

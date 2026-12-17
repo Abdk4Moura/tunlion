@@ -317,8 +317,8 @@ impl HostServices for CliHost {
     fn device_record_revoked(&self, name: &str) -> bool {
         crate::device_view::device_record_revoked(name)
     }
-    fn revoked_record_names(&self, _devices: &[(String, String)]) -> std::collections::HashSet<String> {
-        crate::devices_store::store().revoked_record_names()
+    fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        crate::devices_store::store().revoked_secrets()
     }
     fn device_key_known(&self, device_pub: &[u8; 32]) -> bool {
         crate::device_view::devices_find_by_device_pub(device_pub).is_some()
@@ -337,6 +337,18 @@ impl HostServices for CliHost {
     }
     fn device_proves_key(&self, name: &str) -> bool {
         crate::devices_store::store().device_proves_key(name)
+    }
+    fn cert_for_key(&self, key: &[u8; 32]) -> Option<filament_id::DeviceCert> {
+        crate::devices_store::store().cert_for_key(key)
+    }
+    fn pairing_proves_key(&self, key: &[u8; 32]) -> bool {
+        crate::devices_store::store().pairing_proves_key(key)
+    }
+    fn pairing_revoked(&self, key: &[u8; 32]) -> bool {
+        crate::devices_store::store().pairing_revoked(key, filament_peerloop::access_store::now_utc_secs())
+    }
+    fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
+        crate::devices_store::store().revoked_keys()
     }
     fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
         crate::principal_ceiling_for(name)

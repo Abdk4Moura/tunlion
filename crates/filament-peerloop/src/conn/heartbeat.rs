@@ -246,7 +246,7 @@ fn verified_identity(
             .authenticated_device_name(
                 lan_devices,
                 &conn.builds.revoked_bindings,
-                &|name| conn.store_record_revoked(name),
+                &|secret| conn.store_secret_revoked(secret),
             )
             .is_some()
 }

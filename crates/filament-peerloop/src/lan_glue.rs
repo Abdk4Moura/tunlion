@@ -98,15 +98,15 @@ impl Conn {
     /// is this device. This is identity for DEDUP only and grants no capability.
     pub fn has_link_to(&self, name: &str) -> bool {
         let devices = self.store_devices();
-        crate::conn::link_reaches_in(self, name, &devices, &|n: &str| self.store_record_revoked(n))
+        crate::conn::link_reaches_in(self, name, &devices, &|secret: &str| self.store_secret_revoked(secret))
             || self.has_lan_link_to(name)
     }
 
     /// [`Conn::has_link_to`] against a device store snapshot (see
     /// [`crate::conn::warm_link_for_in`]): no store read, for a loop applying
     /// a plan read off the loop.
-    pub fn has_link_to_in(&self, name: &str, devices: &[(String, String)], revoked_records: &std::collections::HashSet<String>) -> bool {
-        crate::conn::link_reaches_in(self, name, devices, &|n: &str| revoked_records.contains(n))
+    pub fn has_link_to_in(&self, name: &str, devices: &[(String, String)], revoked_secrets: &std::collections::HashSet<String>) -> bool {
+        crate::conn::link_reaches_in(self, name, devices, &|secret: &str| revoked_secrets.contains(secret))
             || self.has_lan_link_to(name)
     }
 
@@ -172,7 +172,7 @@ pub fn dial_addrs(store: &lan::LanStore, name: &str, extra: &[SocketAddr], owner
 #[derive(Debug, Clone, Default)]
 pub struct DialPlan {
     pub devices: Vec<(String, String)>,
-    pub revoked_records: std::collections::HashSet<String>,
+    pub revoked_secrets: std::collections::HashSet<String>,
     pub targets: Vec<DialTarget>,
 }
 
@@ -485,9 +485,10 @@ pub async fn far_ips(paths: Vec<(String, FarEnd)>) -> Vec<(String, IpAddr)> {
 /// server is. Its name is the one no petname can be, so it never keys the
 /// capability store.
 pub fn keys(host: &dyn crate::host::HostServices, fleet_rv: Option<String>) -> Vec<LanKey> {
+    let revoked = host.revoked_secrets();
     host.known_by_secret()
         .into_iter()
-        .filter(|(name, _)| !host.device_record_revoked(name))
+        .filter(|(_, secret)| !revoked.contains(secret))
         .map(|(name, secret)| LanKey { name, secret, fleet: false })
         .chain(fleet_rv.map(|secret| LanKey { name: crate::limits::FLEET_LINK_NAME.to_string(), secret, fleet: true }))
         .collect()

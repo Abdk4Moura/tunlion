@@ -2135,7 +2135,7 @@ impl Conn {
                     && self.store_fleet_rv_present()
                     && !p.auth.device_binding.as_ref().is_some_and(|(name, secret)| {
                         !secret.is_empty()
-                            && !self.store_record_revoked(name)
+                            && !self.store_secret_revoked(secret)
                             && self.store_devices().iter().any(|(n, held)| {
                                 n.eq_ignore_ascii_case(name) && held == secret
                             })
@@ -2149,10 +2149,9 @@ impl Conn {
                     .and_then(|v| v["name"].as_str().map(str::to_string))
                     .unwrap_or_default();
                 let paired = !claimed.is_empty()
-                    && !self.store_record_revoked(&claimed)
-                    && self.store_devices()
-                        .iter()
-                        .any(|(n, secret)| !secret.is_empty() && n.eq_ignore_ascii_case(&claimed));
+                    && self.store_devices().iter().any(|(n, secret)| {
+                        !secret.is_empty() && n.eq_ignore_ascii_case(&claimed) && !self.store_secret_revoked(secret)
+                    });
                 self.store_fleet_rv_present() && !paired
             }
         };
@@ -2203,7 +2202,7 @@ impl Conn {
                 lan_binding.as_ref(),
                 &devices,
                 &self.builds.revoked_bindings,
-                &|n: &str| self.store_record_revoked(n),
+                &|secret: &str| self.store_secret_revoked(secret),
             )
             .map(str::to_string)
         } else {

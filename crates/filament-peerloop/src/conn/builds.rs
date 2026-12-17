@@ -1520,7 +1520,7 @@ impl Conn {
         let Some((name, new)) = incoming else {
             return false;
         };
-        if !self.binding_authorized(name, new) {
+        if !self.binding_authorized(new) {
             return false;
         }
         match current {
@@ -1534,10 +1534,10 @@ impl Conn {
     /// forgotten secret never authorizes anything (it stays fail-closed). The
     /// durable record revocation is checked too: `devices_load` deliberately
     /// retains revoked rows with their pair secret until the next sweep.
-    pub(super) fn binding_authorized(&self, name: &str, secret: &str) -> bool {
+    pub(super) fn binding_authorized(&self, secret: &str) -> bool {
         !secret.is_empty()
             && !self.builds.revoked_bindings.contains(secret)
-            && !self.store_record_revoked(name)
+            && !self.store_secret_revoked(secret)
             && self.store_holds_binding(secret)
     }
 
@@ -1553,7 +1553,7 @@ impl Conn {
         peer_id: &str,
         carried: Option<(String, String)>,
     ) {
-        let Some(binding) = carried.filter(|(name, secret)| self.binding_authorized(name, secret)) else {
+        let Some(binding) = carried.filter(|(_, secret)| self.binding_authorized(secret)) else {
             return;
         };
         if self
@@ -1586,7 +1586,7 @@ impl Conn {
     /// steady roster ticks never re-offer), and a direct link's binding stays
     /// owned by its attempt, never claimed here.
     pub(super) fn claim_live_unbound_link(&mut self, peer_id: &str, carried: Option<(String, String)>) {
-        let Some(binding) = carried.filter(|(name, secret)| self.binding_authorized(name, secret)) else {
+        let Some(binding) = carried.filter(|(_, secret)| self.binding_authorized(secret)) else {
             return;
         };
         let Some(link) = self.links.get(peer_id) else {
@@ -1677,7 +1677,7 @@ impl Conn {
         link.authenticated_device_name(
             &devices,
             &self.builds.revoked_bindings,
-            &|name: &str| self.store_record_revoked(name),
+            &|secret: &str| self.store_secret_revoked(secret),
         )
         .is_some_and(|held| held.eq_ignore_ascii_case(name))
     }
@@ -1698,12 +1698,9 @@ impl Conn {
             .authenticated_device_name(
                 &devices,
                 &self.builds.revoked_bindings,
-                &|name: &str| self.store_record_revoked(name),
+                &|secret: &str| self.store_secret_revoked(secret),
             )?
             .to_string();
-        if self.store_record_revoked(&name) {
-            return None;
-        }
         Some(name)
     }
 

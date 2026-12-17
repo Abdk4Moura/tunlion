@@ -274,6 +274,13 @@ impl HostServices for TestHost {
             .iter()
             .any(|n| n.eq_ignore_ascii_case(name))
     }
+    fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        self.devices
+            .iter()
+            .filter(|(n, _)| self.revoked_records.iter().any(|r| r.eq_ignore_ascii_case(n)))
+            .map(|(_, secret)| secret.clone())
+            .collect()
+    }
     fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
         self.certs.iter().find(|(n, _)| n == name).map(|(_, c)| c.clone())
     }
@@ -8855,12 +8862,12 @@ async fn a_store_view_never_outlives_its_handler() {
         let _scope = conn.scope_store_view((pass == 0).then(|| view.clone()));
         if pass == 0 {
             assert_eq!(conn.store_devices(), vec![("then".to_string(), "s-then".to_string())]);
-            assert!(!conn.store_record_revoked("now"), "the handler answers from its view");
+            assert!(!conn.store_secret_revoked("s-now"), "the handler answers from its view");
             continue;
         }
         assert!(conn.store_view().is_none(), "the previous handler's view leaked");
         assert_eq!(conn.store_devices(), vec![("now".to_string(), "s-now".to_string())]);
-        assert!(conn.store_record_revoked("now"), "read the store as it is now");
+        assert!(conn.store_secret_revoked("s-now"), "read the store as it is now");
     }
     let scope = conn.scope_store_view(Some(view));
     drop(scope);

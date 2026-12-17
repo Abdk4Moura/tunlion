@@ -918,6 +918,26 @@ impl DeviceStore {
         self.pairings().into_iter().find(|p| &p.key() == key)
     }
 
+    /// The certificate the record bound to `key` holds, valid or not.
+    pub fn cert_for_key(&self, key: &[u8; 32]) -> Option<DeviceCert> {
+        self.devices_records().into_iter().find(|d| record_key(d).as_ref() == Some(key)).and_then(|d| record_cert(&d))
+    }
+
+    /// Whether the record bound to `key` must have the key proven on each link.
+    pub fn pairing_proves_key(&self, key: &[u8; 32]) -> bool {
+        self.devices_records().iter().any(|d| record_key(d).as_ref() == Some(key) && d["provesKey"].as_bool() == Some(true))
+    }
+
+    /// Is the record bound to `key` revoked? False when no record holds it.
+    pub fn pairing_revoked(&self, key: &[u8; 32], now: u64) -> bool {
+        self.devices_records_at(now).iter().any(|d| record_key(d).as_ref() == Some(key) && record_is_revoked(d))
+    }
+
+    /// The keys of every revoked record, from one read.
+    pub fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
+        self.devices_records().iter().filter(|d| record_is_revoked(d)).filter_map(record_key).collect()
+    }
+
     pub fn device_cert_for(&self, name: &str) -> Option<DeviceCert> {
         self.devices_records()
             .into_iter()
@@ -962,6 +982,16 @@ impl DeviceStore {
             .iter()
             .filter(|d| record_is_revoked(d))
             .filter_map(|d| record_label(&d).map(str::to_string))
+            .collect()
+    }
+
+    /// The pair secret of every revoked record, from one read: a secret in it
+    /// authorizes nothing, whatever the record is called.
+    pub fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        self.devices_records()
+            .iter()
+            .filter(|d| record_is_revoked(d))
+            .filter_map(|d| d["secret"].as_str().map(str::to_string))
             .collect()
     }
 
