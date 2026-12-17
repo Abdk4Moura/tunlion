@@ -27,7 +27,7 @@ export const versionStatus = (which) => (which === 'newer'
   ? 'the other side runs a newer tunlion; update this one'
   : 'the other side runs an older tunlion; update it')
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
-import { decideStallEscalation, decideStuckRecovery, hasRelayServer, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
+import { decideStallEscalation, decideStuckRecovery, hasRelayServer, decideRoomSwitchLinks, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
@@ -1197,9 +1197,13 @@ export function useTunlion() {
   // waiting for it), so a missing one is a bug that throws, never a no-op.
   const rejoin = useCallback((newRoomId, scope) => {
     const sig = sigRef.current
-    linksRef.current.forEach((l) => l.close())
-    linksRef.current.clear()
-    setPeers([])
+    // Room peers go; a remembered device's link does not depend on the room.
+    const { close, keep } = decideRoomSwitchLinks({ linkIds: [...linksRef.current.keys()], knownIds: [...expectedSecretRef.current.keys()] })
+    for (const id of close) {
+      linksRef.current.get(id)?.close()
+      linksRef.current.delete(id)
+    }
+    setPeers((ps) => ps.filter((p) => keep.includes(p.id)))
     setConnected(false)
     sig.leave()
     setRoomId(newRoomId)

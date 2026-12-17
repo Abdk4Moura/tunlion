@@ -152,3 +152,16 @@ export function reconcileDigest({ peers, present, links, channelPids, misses, th
   }
   return { adopt, drops, misses: next }
 }
+
+// Which links a room switch closes. A link to a REMEMBERED device (one the
+// server introduced through its secret-derived channel) does not depend on the
+// room, so it stays: closing it only made the next `known-peer` build a second
+// link a few ms later, which the far end saw as a new peer connection replacing
+// the one it was answering. Room peers (and the pairing partner) close.
+//   linkIds   the ids of the live links
+//   knownIds  the ids of the remembered devices currently introduced
+// Returns { close: [ids], keep: [ids] }.
+export function decideRoomSwitchLinks({ linkIds, knownIds }) {
+  const known = new Set(knownIds)
+  return { close: linkIds.filter((id) => !known.has(id)), keep: linkIds.filter((id) => known.has(id)) }
+}
