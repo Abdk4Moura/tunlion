@@ -19,7 +19,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 
 | decision | status | model | code | guard | second makers (OPEN) |
 |---|---|---|---|---|---|
-| membership | mapped | 1 | 2 | yes | 51 |
+| membership | mapped | 1 | 2 | yes | 52 |
 | link_online | mapped | 2 | 3 | yes | 0 |
 | dialable_peer | mapped | 1 | 3 | yes | 0 |
 | exec_send_outcome | mapped | 2 | 2 | yes | 0 |
@@ -37,7 +37,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | state_store | mapped | 0 | 1 | yes | 2 |
 | access_decision | mapped | 0 | 1 | yes | 0 |
 | async_loop | mapped | 0 | 1 | yes | 0 |
-| link_sync | mapped | 0 | 3 | yes | 0 |
+| link_sync | mapped | 1 | 3 | yes | 0 |
 | cut_notice | mapped | 0 | 2 | yes | 4 |
 | login_account | mapped | 1 | 1 | yes | 0 |
 | target_name | mapped | 0 | 2 | yes | 0 |
@@ -53,7 +53,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | capability_ceiling | mapped | 0 | 2 | yes | 0 |
 | device_may | mapped | 0 | 1 | yes | 0 |
 
-## OPEN violations: 101
+## OPEN violations: 102
 
 ### android (owner: claude-build-1-93b02bd8 (work/android-one-interface))
 
@@ -133,7 +133,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/tunlion-core/src/devices.rs:13`
   - `crates/tunlion-core/src/devices.rs:481`
   - `crates/tunlion-core/src/devices.rs:664`
-- **membership**: a revoked/removed verdict read from a pairing record instead of standing_of: 22 site(s)
+- **membership**: a revoked/removed verdict read from a pairing record instead of standing_of: 23 site(s)
   - `crates/filament-peerloop/src/consent.rs:413`
   - `crates/filament-peerloop/src/device_verdict.rs:74`
   - `crates/filament-peerloop/src/recv/enrollment.rs:766`
@@ -146,7 +146,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/recv/store/records.rs:238`
   - `crates/filament-peerloop/src/recv/store/records.rs:252`
   - `crates/filament-peerloop/src/recv/store.rs:1001`
-  - ... and 10 more
+  - ... and 11 more
 - **owner_ceremony**: a record-based way to cut or forget a device beside the owner's signed remove/freeze: 4 site(s)
   - `crates/tunlion-core/src/ffi.rs:245`
   - `crates/tunlion-core/src/ffi.rs:251`
@@ -160,8 +160,8 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/recv/identity.rs:581`
   - `crates/filament-peerloop/src/recv/ports.rs:225`
   - `crates/filament-peerloop/src/recv/ports.rs:667`
-  - `crates/filament-peerloop/src/recv/store.rs:1650`
-  - `crates/filament-peerloop/src/recv/store.rs:1660`
+  - `crates/filament-peerloop/src/recv/store.rs:1675`
+  - `crates/filament-peerloop/src/recv/store.rs:1685`
   - `crates/filament-peerloop/src/sim/fleet.rs:206`
   - `crates/filament-peerloop/src/sim/world.rs:757`
   - `crates/tunlion-core/src/host.rs:285`
