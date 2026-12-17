@@ -365,9 +365,11 @@ pub(crate) fn tier_for(
     invited_as_person: bool,
 ) -> fleet_ui::devices::DeviceTier {
     match cert {
+        // The store's Enrol decides, certificate or not: a device a code
+        // ceremony enrolled holds no certificate in its record.
+        _ if owner_enrolled && !invited_as_person => fleet_ui::devices::DeviceTier::Fleet,
         None => fleet_ui::devices::DeviceTier::NeedsReview,
         Some(_) if invited_as_person => fleet_ui::devices::DeviceTier::External,
-        Some(_) if owner_enrolled => fleet_ui::devices::DeviceTier::Fleet,
         Some(_) => fleet_ui::devices::DeviceTier::External,
     }
 }
@@ -431,6 +433,12 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     let access_store = crate::access_book::current();
     let self_dev = crate::overlay::existing_pubkey_bytes();
     let records: Vec<Value> = crate::listing_snapshot::device_records();
+    // The device key each record names, by the one resolver: a record made
+    // by a code ceremony holds no certificate, so the key is not read from one.
+    let key_of: std::collections::HashMap<String, [u8; 32]> = crate::device_names::known_devices()
+        .into_iter()
+        .filter_map(|k| k.key.map(|key| (k.name, key)))
+        .collect();
     // The first record under each name (what a by-name lookup finds), and
     // the names any record of which is revoked: one pass, not a scan of
     // every record for every row.
@@ -456,13 +464,14 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             let record = first.get(name.as_str()).copied();
             let invited_as_person = record.is_some_and(|r| r["invitedAs"].as_str() == Some("person"));
             let ephemeral = record.is_some_and(filament_peerloop::recv::store::record_is_ephemeral);
-            let owner_enrolled = cert.as_ref().is_some_and(|c| {
+            let device_key = cert.as_ref().map(|c| c.device_pub).or_else(|| key_of.get(&name).copied());
+            let owner_enrolled = device_key.is_some_and(|k| {
                 access_store.as_ref().is_some_and(|ps| {
                     filament_peerloop::access_store::is_owner_enrolled(
                         ps.store(),
                         self_dev.as_ref(),
                         ps.local_state(),
-                        &c.device_pub,
+                        &k,
                         now,
                     )
                 })
@@ -710,6 +719,9 @@ mod person_tier_tests {
         let owner = [7u8; 32];
         let cert = crate::identity::DeviceCert { device_pub: [1u8; 32], user_pub: owner, expires: u64::MAX, issued: 0, sig: [0u8; 64] };
         assert_eq!(list_tier(Some(&cert), false, true, false), DeviceTier::Fleet);
+        // A device a code ceremony enrolled: no certificate in its record.
+        assert_eq!(list_tier(None, true, true, false), DeviceTier::Fleet);
+        assert_eq!(list_tier(None, true, false, false), DeviceTier::NeedsReview);
         assert_ne!(list_tier(Some(&cert), true, false, false), DeviceTier::Fleet);
     }
 }
