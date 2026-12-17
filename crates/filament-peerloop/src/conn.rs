@@ -601,6 +601,18 @@ impl Link {
         self.is_proven().then_some(self.identity_device_pub).flatten()
     }
 
+    /// The pair secret this link is paired by: the one it expects (a dial, or
+    /// a verified pair proof), else the one its authenticated LAN device
+    /// binding holds. The record behind it is found by this secret, never by
+    /// the name the link shows.
+    pub fn pair_secret(&self) -> Option<&str> {
+        self.expected_secret
+            .as_ref()
+            .map(|(_, s)| s.as_str())
+            .or_else(|| self.lan_binding.as_ref().and_then(|b| b.device.as_ref()).map(|(_, s)| s.as_str()))
+            .filter(|s| !s.is_empty())
+    }
+
     /// The name to SHOW for this peer. A known device proves into its local
     /// petname (`verified_name`); show that, so one device reads consistently as
     /// (e.g.) `dvps` everywhere instead of flipping between the petname and the
@@ -1144,8 +1156,8 @@ pub struct StoreView {
     pub devices: Vec<(String, String)>,
     pub revoked_secrets: HashSet<String>,
     pub fleet_rv_present: bool,
-    /// What identity resolution reads, per paired device name, when the read
-    /// was made for an event that adopts a link (`read_with_identity`).
+    /// What identity resolution reads, per pair secret, when the read was made
+    /// for an event that adopts a link (`read_with_identity`).
     pub identity: Option<HashMap<String, IdentityFacts>>,
     /// The store files themselves, when the read was made for an event whose
     /// handler decides through host reads too (a file offer's transfer gate):
@@ -1183,14 +1195,15 @@ impl StoreView {
     /// event that adopts a link. Blocking.
     pub fn read_with_identity(host: &dyn HostServices) -> Self {
         let mut view = Self::read(host);
-        let identity = view
-            .devices
-            .iter()
-            .map(|(name, _)| {
-                let cert = host.device_cert_for(name);
+        let identity = host
+            .pairings()
+            .into_iter()
+            .map(|p| {
+                let key = p.key();
+                let cert = host.cert_for_key(&key);
                 let principal = cert.as_ref().map(|c| host.persisted_principal_for_cert(c));
-                let proves_key = host.device_proves_key(name);
-                (name.clone(), IdentityFacts { cert, ceiling: host.principal_ceiling_for(name), principal, proves_key })
+                let proves_key = host.pairing_proves_key(&key);
+                (p.secret, IdentityFacts { cert, ceiling: host.principal_ceiling_for_key(&key), principal, proves_key })
             })
             .collect();
         view.identity = Some(identity);
@@ -1325,7 +1338,7 @@ impl Conn {
         // A record whose pair secret its own page can read (a browser,
         // `provesKey`) is proved only by the key-possession gate; a pair-secret
         // proof says nothing about the device there.
-        if self.host.device_proves_key(name.as_str()) {
+        if self.host.proves_key_for_secret(secret.as_str()) {
             return false;
         }
         if !self.link_matches_device(pid, name.as_str(), secret.as_str()) {
@@ -1335,7 +1348,7 @@ impl Conn {
         // When the store holds the target's key, the proved key must BE that
         // key. Hosts that expose no certificate fall back to "an authenticated
         // key over the target's secret", which is the binding the proof made.
-        match self.host.device_cert_for(name.as_str()) {
+        match self.host.pairing_by_secret(secret.as_str()).and_then(|p| self.host.cert_for_key(&p.key())) {
             Some(cert) => proven == Some(cert.device_pub),
             None => proven.is_some(),
         }
@@ -1390,20 +1403,23 @@ impl Conn {
     }
 }
 
-/// Whether `link` may carry what is meant for the device recorded as `name`:
-/// always, unless that record's key proves itself (`provesKey`, a browser),
+/// Whether `link` may carry what is meant for the device its pair secret
+/// names: always, unless that record's key proves itself (`provesKey`, a browser),
 /// in which case only a link that proved exactly that key by possession, on
 /// the DTLS fingerprints it has now (`current`: ours, theirs).
 pub fn link_proves_recorded_key(
     host: &dyn HostServices,
     link: &Link,
-    name: &str,
     current: Option<(&str, &str)>,
 ) -> bool {
-    if !host.device_proves_key(name) {
+    let Some(secret) = link.pair_secret() else { return true };
+    if !host.proves_key_for_secret(secret) {
         return true;
     }
-    let Some(key) = host.device_cert_for(name).map(|c| c.device_pub) else { return false };
+    // Fail closed: a provesKey record with no bound key gates every link shut.
+    let Some(key) = host.pairing_by_secret(secret).and_then(|p| host.cert_for_key(&p.key())).map(|c| c.device_pub) else {
+        return false;
+    };
     let same_link = match (&link.identity_proven_fps, current) {
         (Some((a, b)), Some((c, d))) => same_fps((a, b), (c, d)),
         _ => false,

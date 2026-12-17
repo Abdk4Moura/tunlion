@@ -2261,9 +2261,9 @@ impl Conn {
             // "shell not granted".
             if !ephemeral && !fleet {
                 existing.trusted = true;
-                if let Some((n, _)) = &expected_secret {
+                if let Some((n, s)) = &expected_secret {
                     let view = crate::conn::slot_view(&self.store_view);
-                    crate::identity::name_paired_link(existing, n, view.as_deref());
+                    crate::identity::name_paired_link(existing, n, s, view.as_deref());
                 }
             }
             if lan {
@@ -2312,7 +2312,8 @@ impl Conn {
                 // delegated record gets its ceiling.
                 existing.trusted = true;
                 let view = crate::conn::slot_view(&self.store_view);
-                crate::identity::name_paired_link(existing, n, view.as_deref());
+                let lan_secret = lan_binding.as_ref().and_then(|b| b.device.as_ref()).map(|(_, s)| s.clone()).unwrap_or_default();
+                crate::identity::name_paired_link(existing, n, &lan_secret, view.as_deref());
                 existing.principal_kind = PrincipalKind::OwnerDevice;
             } else if lan_untrusted {
                 // A fleet reservation, or a binding the store no longer holds:
@@ -2321,6 +2322,12 @@ impl Conn {
                 existing.verified_name = None;
                 existing.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
             }
+            // The secret and the reservation this link is paired by are in
+            // place before its identity resolves: the record is found by them.
+            if expected_secret.is_some() {
+                existing.expected_secret = expected_secret.clone();
+            }
+            existing.lan_binding = lan_binding.clone();
             crate::identity::resolve_peer_identity_in(existing, crate::conn::slot_view(&self.store_view).as_deref());
             if existing
                 .identity_device_pub
@@ -2335,13 +2342,10 @@ impl Conn {
                 self.discard_held(pid, "peer is frozen or removed");
                 return DirectAdoption::Rejected;
             }
-            if expected_secret.is_some() {
-                existing.expected_secret = expected_secret;
-            }
-            // Unconditional: a non-LAN replacement must not inherit a stale LAN
-            // reservation, and a LAN replacement keeps (or clears, for fleet)
-            // its exact device binding.
-            existing.lan_binding = lan_binding.clone();
+            // (`expected_secret` and `lan_binding` were set above, before the
+            // identity resolved. Unconditional for the reservation: a non-LAN
+            // replacement must not inherit a stale LAN one, and a LAN
+            // replacement keeps, or clears for fleet, its exact device binding.)
         } else {
             // Mesh reuse: spawn accept loop before t moves into Link.
             direct::spawn_mesh_accept(pid.to_string(), &t, self.tx.clone());

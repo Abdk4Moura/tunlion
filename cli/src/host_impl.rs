@@ -341,6 +341,12 @@ impl HostServices for CliHost {
     fn cert_for_key(&self, key: &[u8; 32]) -> Option<filament_id::DeviceCert> {
         crate::devices_store::store().cert_for_key(key)
     }
+    fn principal_ceiling_for_key(&self, key: &[u8; 32]) -> Option<Vec<String>> {
+        crate::devices_store::store().ceiling_for_key(key)
+    }
+    fn proves_key_for_secret(&self, secret: &str) -> bool {
+        crate::devices_store::store().proves_key_for_secret(secret)
+    }
     fn pairing_proves_key(&self, key: &[u8; 32]) -> bool {
         crate::devices_store::store().pairing_proves_key(key)
     }

@@ -1198,8 +1198,8 @@ pub(crate) async fn send_cmd(
     // A known device whose key proves itself (a browser) is sent to only on a
     // link that proved that key: the pair secret that finds it is readable by
     // its page, the key is not.
-    let mut key_gate = known_target.as_ref().and_then(|(n, _)| {
-        filament_peerloop::send::engine::KeyGate::for_record(crate::host_impl::cli_host().as_ref(), n)
+    let mut key_gate = known_target.as_ref().and_then(|(_, secret)| {
+        filament_peerloop::send::engine::KeyGate::for_secret(crate::host_impl::cli_host().as_ref(), secret)
     });
 
     loop {
@@ -3139,7 +3139,6 @@ pub(crate) async fn send_cmd(
                     if !filament_peerloop::conn::link_proves_recorded_key(
                         host.as_ref(),
                         l,
-                        &target_name,
                         Some((my_fp.as_str(), their_fp.as_str())),
                     ) {
                         continue;

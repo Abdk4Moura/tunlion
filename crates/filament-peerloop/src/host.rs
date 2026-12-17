@@ -281,6 +281,12 @@ pub trait HostServices: Send + Sync + 'static {
     fn cert_for_key(&self, _key: &[u8; 32]) -> Option<DeviceCert> {
         None
     }
+    /// Whether the record holding pair secret `secret` proves its key on every
+    /// link (a browser), bound to a key yet or not. A link on such a record
+    /// is gated shut until its key is proved.
+    fn proves_key_for_secret(&self, _secret: &str) -> bool {
+        false
+    }
     /// Whether the pairing bound to `key` proves its key on every link.
     fn pairing_proves_key(&self, _key: &[u8; 32]) -> bool {
         false
@@ -292,6 +298,17 @@ pub trait HostServices: Send + Sync + 'static {
     /// The keys of the revoked pairings, from one read.
     fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
         std::collections::HashSet::new()
+    }
+    /// The persisted ceiling of the pairing bound to `key`, when it is a
+    /// delegated (joined) device.
+    fn principal_ceiling_for_key(&self, _key: &[u8; 32]) -> Option<Vec<String>> {
+        None
+    }
+    /// The pairing that holds pair secret `secret`: what a link that proved
+    /// the secret is paired as. A record whose key no link has proven is not
+    /// a pairing, so a link on it has no key to infer.
+    fn pairing_by_secret(&self, secret: &str) -> Option<Pairing> {
+        self.pairings().into_iter().find(|p| p.secret == secret)
     }
     /// The persisted auth-key ceiling for `name`, when that record is a
     /// delegated (joined) device.

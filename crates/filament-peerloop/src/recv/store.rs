@@ -923,6 +923,29 @@ impl DeviceStore {
         self.devices_records().into_iter().find(|d| record_key(d).as_ref() == Some(key)).and_then(|d| record_cert(&d))
     }
 
+    /// The persisted capability ceiling of the record bound to `key`, when that
+    /// record is a delegated (joined) device; None for an owner device or a plain
+    /// pair, which are not ceiling-restricted.
+    pub fn ceiling_for_key(&self, key: &[u8; 32]) -> Option<Vec<String>> {
+        let record = self.devices_records().into_iter().find(|d| record_key(d).as_ref() == Some(key))?;
+        if record["principalKind"].as_str() != Some("delegated") {
+            return None;
+        }
+        Some(
+            record["principalCeiling"]
+                .as_array()
+                .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Whether the record that holds pair secret `secret` must have its key
+    /// proven on each link, bound yet or not: a record whose page can read its
+    /// pair secret (a browser) is never proved by the secret alone.
+    pub fn proves_key_for_secret(&self, secret: &str) -> bool {
+        self.devices_records().iter().any(|d| d["secret"].as_str() == Some(secret) && d["provesKey"].as_bool() == Some(true))
+    }
+
     /// Whether the record bound to `key` must have the key proven on each link.
     pub fn pairing_proves_key(&self, key: &[u8; 32]) -> bool {
         self.devices_records().iter().any(|d| record_key(d).as_ref() == Some(key) && d["provesKey"].as_bool() == Some(true))

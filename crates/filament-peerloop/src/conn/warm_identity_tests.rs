@@ -266,13 +266,25 @@ impl HostServices for TestHost {
     fn pairings(&self) -> Vec<crate::host::Pairing> {
         self.devices
             .iter()
-            .map(|(label, secret)| crate::host::Pairing::bind(key_of(label), secret.clone(), label.clone()))
+            .map(|(label, secret)| {
+                // A record that holds a certificate is bound to that
+                // certificate's key, as the store binds it.
+                let key = self.certs.iter().find(|(n, _)| n == label).map(|(_, c)| c.device_pub).unwrap_or_else(|| key_of(label));
+                crate::host::Pairing::bind(key, secret.clone(), label.clone())
+            })
             .collect()
     }
     fn device_record_revoked(&self, name: &str) -> bool {
         self.revoked_records
             .iter()
             .any(|n| n.eq_ignore_ascii_case(name))
+    }
+    fn cert_for_key(&self, key: &[u8; 32]) -> Option<filament_id::DeviceCert> {
+        self.certs.iter().find(|(_, c)| c.device_pub == *key).map(|(_, c)| c.clone())
+    }
+    fn principal_ceiling_for_key(&self, key: &[u8; 32]) -> Option<Vec<String>> {
+        let label = self.pairings().into_iter().find(|p| p.key() == *key)?.label;
+        self.principal_ceilings.iter().find(|(n, _)| n.eq_ignore_ascii_case(&label)).map(|(_, caps)| caps.clone())
     }
     fn revoked_secrets(&self) -> std::collections::HashSet<String> {
         self.devices

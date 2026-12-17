@@ -241,6 +241,14 @@ impl HostServices for CoreHost {
         self.store.cert_for_key(key)
     }
 
+    fn principal_ceiling_for_key(&self, key: &[u8; 32]) -> Option<Vec<String>> {
+        self.store.ceiling_for_key(key)
+    }
+
+    fn proves_key_for_secret(&self, secret: &str) -> bool {
+        self.store.proves_key_for_secret(secret)
+    }
+
     fn pairing_proves_key(&self, key: &[u8; 32]) -> bool {
         self.store.pairing_proves_key(key)
     }

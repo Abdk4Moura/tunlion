@@ -792,9 +792,10 @@ pub fn proves_another_device(conn: &Conn, pid: &str, cert: &DeviceCert) -> Optio
     if matches!(l.principal_kind, PrincipalKind::FleetSibling) {
         return None;
     }
-    let name = l.verified_name.as_deref()?;
+    l.verified_name.as_deref()?;
+    let secret = l.pair_secret()?;
     let view = conn.store_view();
-    match crate::identity::record_device_key(l, name, view.as_deref()) {
+    match crate::identity::record_device_key(l, secret, view.as_deref()) {
         Some(k) if k == cert.device_pub => None,
         Some(_) => Some("the certificate names a different device than the record this link is paired as"),
         None => Some("this link's paired record holds no certificate; pair again to give it one"),
@@ -1416,7 +1417,9 @@ mod tests {
 
         impl HostServices for RecordHost {
             fn settings_get_str(&self, key: &str) -> Option<String> { NoHost.settings_get_str(key) }
-            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { NoHost.pairings() }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { self.records.pairings() }
+            fn cert_for_key(&self, key: &[u8; 32]) -> Option<DeviceCert> { self.records.cert_for_key(key) }
+            fn pairing_proves_key(&self, key: &[u8; 32]) -> bool { self.records.pairing_proves_key(key) }
             fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { NoHost.is_self_uid(a, b) }
             fn rejoin_unwarned(&self) -> std::time::Duration { NoHost.rejoin_unwarned() }
             fn relay_banner(&self) -> String { NoHost.relay_banner() }

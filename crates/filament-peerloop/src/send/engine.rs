@@ -515,7 +515,7 @@ async fn drive_over(
     // its page, the key is not.
     let mut key_gate = known_target
         .as_ref()
-        .and_then(|(name, _)| KeyGate::for_record(ports.host.as_ref(), name));
+        .and_then(|(_, secret)| KeyGate::for_secret(ports.host.as_ref(), secret));
     let mut code_info: Option<CodeInfo> = None;
     let mut code_deadline: Option<Instant> = None;
     let mut code_sent_to_caller = false;
@@ -1388,7 +1388,6 @@ async fn drive_over(
                     if !crate::conn::link_proves_recorded_key(
                         ports.host.as_ref(),
                         l,
-                        &target_name,
                         Some((my_fp.as_str(), their_fp.as_str())),
                     ) {
                         continue;
@@ -1545,14 +1544,15 @@ pub enum KeyAnswer {
 }
 
 impl KeyGate {
-    /// The gate for the device recorded as `name`, when its key must be proven.
-    pub fn for_record(host: &dyn HostServices, name: &str) -> Option<KeyGate> {
-        if !host.device_proves_key(name) {
+    /// The gate for the device whose record holds pair secret `secret`, when
+    /// its key must be proven.
+    pub fn for_secret(host: &dyn HostServices, secret: &str) -> Option<KeyGate> {
+        if !host.proves_key_for_secret(secret) {
             return None;
         }
         // Fail closed: a provesKey record without a key, or a sender without
         // one, gates every link shut.
-        let key = host.device_cert_for(name).map(|c| c.device_pub).unwrap_or([0; 32]);
+        let key = host.pairing_by_secret(secret).and_then(|p| host.cert_for_key(&p.key())).map(|c| c.device_pub).unwrap_or([0; 32]);
         let own = host.device_pubkey_bytes().unwrap_or([0; 32]);
         Some(KeyGate { key, own, nonces: HashMap::new(), proven: None })
     }
@@ -1628,7 +1628,6 @@ mod key_gate_tests {
 
     impl HostServices for Records {
         fn settings_get_str(&self, key: &str) -> Option<String> { crate::host::NoHost.settings_get_str(key) }
-        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
         fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
         fn rejoin_unwarned(&self) -> Duration { crate::host::NoHost.rejoin_unwarned() }
         fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
@@ -1640,6 +1639,11 @@ mod key_gate_tests {
             (name == "browser").then(|| self.cert.clone())
         }
         fn device_proves_key(&self, name: &str) -> bool { name == "browser" && self.proves_key }
+        fn proves_key_for_secret(&self, secret: &str) -> bool { secret == "browser-secret" && self.proves_key }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> {
+            vec![crate::recv::store::Pairing::bind(self.cert.device_pub, "browser-secret".into(), "browser".into())]
+        }
+        fn cert_for_key(&self, key: &[u8; 32]) -> Option<filament_id::DeviceCert> { (*key == self.cert.device_pub).then(|| self.cert.clone()) }
         fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.own) }
     }
 
@@ -1664,7 +1668,7 @@ mod key_gate_tests {
     fn only_a_link_that_proved_the_recorded_key_is_sent_to() {
         let (d, kp, host) = vector();
         let fps = (d["fp_daemon"].as_str().unwrap(), d["fp_browser"].as_str().unwrap());
-        let mut gate = KeyGate::for_record(&host, "browser").expect("a provesKey record is gated");
+        let mut gate = KeyGate::for_secret(&host, "browser-secret").expect("a provesKey record is gated");
         assert!(!gate.proven_on("l1", Some(fps)), "nothing is proven before a challenge");
         assert!(gate.challenge("l1", None).is_none(), "no challenge while the fingerprints are unknown");
         let ch = gate.challenge("l1", Some(fps)).expect("one challenge per link and fingerprints");
@@ -1714,7 +1718,7 @@ mod key_gate_tests {
     fn a_record_that_does_not_prove_its_key_is_not_gated() {
         let (_, _, mut host) = vector();
         host.proves_key = false;
-        assert!(KeyGate::for_record(&host, "browser").is_none());
+        assert!(KeyGate::for_secret(&host, "browser-secret").is_none());
     }
 }
 
