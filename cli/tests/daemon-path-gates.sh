@@ -20,6 +20,10 @@
 #       against it alone; on the unfixed build both wait 60 s and exit 6. Both
 #       first PROVE the ghost was there (the sender saw two sessions for b), so
 #       a run that did not reproduce it cannot pass silently.
+#       The sender is boxp, a device only paired with b: a send from one of
+#       the owner's devices rides its daemon's link and opens no signaling
+#       session of its own, so only a device outside the mesh still meets b
+#       cold on the server, where a ghost can take the active slot.
 #   E1  exec b -> a works (positive control for E2-F1).
 #   E2  exec running when a's daemon is kill -9'd: exits 6 within 16 s.
 #   E3  exec to a's dead daemon: exits 6 within 20 s (was 45 s).
@@ -125,6 +129,11 @@ access_allow "$DA" "$DB" shell >"$WORK/grant.log" 2>&1 \
 # boxa's mesh, and no store of its own to grant from).
 access_grant "$DA" "$DA" "$DB" files >>"$WORK/grant.log" 2>&1 \
   || { echo "setup: files grant on boxb failed"; cat "$WORK/grant.log"; exit 2; }
+# boxp: only paired with boxb (a person pairing, files both ways), so its
+# sends to boxb are cold one-shots through the server (P1, P2).
+DP="$WORK/cfg-P"; mkdir -p "$DP"
+access_pair "$DB" boxb "$DP" boxp >"$WORK/pair-p.log" 2>&1 \
+  || { echo "setup: pairing boxp with boxb failed"; cat "$WORK/pair-p.log"; exit 2; }
 TINY="$WORK/tiny"; mkdir -p "$TINY"
 sudo -n mount -t tmpfs -o "size=2m,uid=$(id -u),gid=$(id -g),mode=0700" tmpfs "$TINY" \
   || { echo "REFUSED: cannot mount a tmpfs at $TINY"; exit 2; }
@@ -168,7 +177,7 @@ saw_ghost() { [ "$(grep -oE 'ADOPT peer=[^ ]+' "$1" | sort -u | wc -l)" -ge 2 ];
 # Sets rc and took (seconds from B's return to the sender's exit).
 send_behind_ghost() {
   ghost_b
-  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$DA" timeout 90 "$BIN" --server "$SERVER" send "$2" --to boxb --json >"$WORK/$1.json" 2>"$WORK/$1.err" &
+  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$DP" timeout 90 "$BIN" --server "$SERVER" send "$2" --to boxb --json >"$WORK/$1.json" 2>"$WORK/$1.err" &
   local sp=$!
   sleep 2
   start_b; local t0; t0=$(ts)

@@ -65,6 +65,13 @@ env TUNLION_L2=1 TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb \
   "$BIN" up --dir "$WORK/Bdrop" --server "$SERVER" >"$WORK/upB.log" 2>&1 &
 pids+=($!)
 sleep 3
+# boxa and boxd are boxb's devices: each reaches boxb over the link its own
+# daemon holds (a member has no cold dial), so those daemons are part of the
+# fixture, as in shell-gates.
+access_daemon_up "$DA" boxa "$WORK/upA.log" || { echo "setup: boxa's daemon did not come up"; exit 2; }
+pids+=("$ACCESS_DAEMON_PID")
+access_daemon_up "$DD" boxd "$WORK/upD.log" || { echo "setup: boxd's daemon did not come up"; exit 2; }
+pids+=("$ACCESS_DAEMON_PID")
 B() { env TUNLION_CONFIG_DIR="$DB" "$BIN" "$@" </dev/null; }
 
 newest_id() {
