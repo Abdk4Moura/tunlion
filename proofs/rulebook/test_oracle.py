@@ -19,6 +19,39 @@ class Settled(unittest.TestCase):
         self.assertTrue(oracle.settled(want, l3, fresh))
 
 
+class CutOff(unittest.TestCase):
+    """A partition cuts a device off from every other; only the signaling
+    server stays reachable, and it carries no access objects."""
+
+    def joined_while_c_was_cut_off(self):
+        # mesh-matrix fuzz (root, 1) seq 4, as shrunk.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("code_join", {"d": "c"}), ("partition", {"d": "c"}),
+                           ("offline", {"d": "a"}), ("online", {"d": "a"}), ("owned_join", {"d": "b"})]:
+            s = m.apply(s, name, args)
+        return s
+
+    def test_a_device_cut_off_while_another_joined_neither_lists_nor_names_it(self):
+        want = m.expect(self.joined_while_c_was_cut_off())
+        self.assertFalse(want["listing"]["c>b"], "b's enrolment has no live link to reach c by")
+        self.assertTrue(want["listing"]["b>c"], "b's store came from a, which holds c's enrolment")
+        self.assertFalse(want["dns"]["b>c"], "b has never had a link to c, so it remembers no name for it")
+        self.assertFalse(want["dns"]["c>b"])
+        self.assertTrue(want["dns"]["a>c"], "a remembers c from before the partition")
+
+    def test_the_heal_carries_the_enrolment_and_the_names(self):
+        want = m.expect(m.apply(self.joined_while_c_was_cut_off(), "heal", {}))
+        self.assertTrue(want["listing"]["c>b"])
+        self.assertTrue(want["dns"]["b>c"])
+        self.assertTrue(want["dns"]["c>b"])
+
+    def test_a_reset_device_is_known_to_no_one_and_has_met_no_one(self):
+        s = self.joined_while_c_was_cut_off()
+        s = m.apply(m.apply(s, "heal", {}), "reset_device", {"d": "c"})
+        self.assertFalse(any("c" in k for k in s.knows))
+        self.assertFalse(any("c" in p for p in s.met))
+
+
 class FleetHistories(unittest.TestCase):
     """The starting states of the real fleet: a build mix and a legacy join."""
 
