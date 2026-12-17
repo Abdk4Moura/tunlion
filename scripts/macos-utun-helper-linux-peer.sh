@@ -83,7 +83,13 @@ mkdir -p "$WORK/www" && cp "$WORK/token.txt" "$WORK/www/token.txt"
 # The owner is explicit-only by default: share the port, as a person would.
 T expose 8766 --to 127.0.0.1:9766 --peer mine >>"$EV/peer.log" 2>&1 || die "expose 8766"
 
-T add --for device --name "$MAC_NAME" --expires 2h --out "$INV/mac.key" --yes >>"$EV/peer.log" 2>&1 || die "add --for device"
+# The Mac becomes one of the owner's devices (a member, so it gets the overlay
+# route and the names) with an owned join key, signed with the recovery phrase;
+# a legacy invitation file would make it a delegated pairing, never a member.
+sudo cat "$WORK/rec.txt" | T join-key create --own-devices --name "$MAC_NAME" --expires 2h --phrase-file - --json >"$WORK/mac-key.json" 2>>"$EV/peer.log" \
+  || die "join-key create --own-devices"
+python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$WORK/mac-key.json" > "$INV/mac.key" || die "join key token"
+chmod 600 "$INV/mac.key"
 printf '%s\n' "$V4" > "$INV/peer-v4.txt"; printf '%s\n' "$V6" > "$INV/peer-v6.txt"
 printf '%s\n' "$PEER_NAME" > "$INV/peer-name.txt"
 sha256sum "$WORK/token.txt" | cut -d' ' -f1 > "$INV/token.sha256"
