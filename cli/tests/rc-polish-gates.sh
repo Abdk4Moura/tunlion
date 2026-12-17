@@ -71,7 +71,7 @@ env TUNLION_CONFIG_DIR="$DP" "$BIN" down -y >/dev/null 2>&1
 echo "## up --detach rc=$rn1, up rc=$rn2, control (paired, no identity) rc=$rn3 pid=${PPID3:-none}"
 if [ "$rn1" = 9 ] && [ "$rn2" = 9 ] && grep -q "tunlion setup" "$WORK/n1.log" && grep -q "tunlion setup" "$WORK/n2.log" \
    && [ ! -e "$DN/up.pid" ] && [ "$rn3" = 0 ] && [ -n "$PPID3" ]; then
-  ok "N: up and up --detach with no identity and nothing paired exit 9 naming init; a code-paired device's up --detach still runs"
+  ok "N: up and up --detach with no identity and nothing paired exit 9 naming setup; a code-paired device's up --detach still runs"
 else
   bad "N up without identity (rc $rn1/$rn2, control $rn3)"; cat "$WORK/n1.log" "$WORK/n2.log"; tail -n 5 "$WORK/n3.log"
 fi
@@ -154,38 +154,52 @@ else
 fi
 
 # ---------------------------------------------------------------------- O --
-say "O: add enrolling a device with no owner records the certificate it issued, and --expires its end"
-# The owner certifies the device (add --for device, an explicit owner decision). The
-# device shows a self-certificate in the pairing exchange; the record must hold
-# the certificate the owner ISSUED (userPub = the owner key), and with
-# --expires the delegated end. Read from devices.json, not from output.
+say "O: a scripted add --for device queues the Enrol (with its --expires end) and signs nothing"
+# One consent (F35): without a person at the owner device nothing is signed.
+# A script that names the device's key (--expect-key) gets the Enrol QUEUED
+# for `pending confirm`, with the end --expires gave it; the device stays a
+# pairing, and the owner's store holds no Enrol for it. Read from the
+# owner's pending queue and listing, not inferred from the exit code alone.
 DO="$WORK/o-owner"; mkdir -p "$DO"
 env TUNLION_CONFIG_DIR="$DO" "$BIN" setup --posture files --primary-device --name owner --phrase-out "$WORK/o.rec" --yes >/dev/null 2>&1
-OPUB=$(env TUNLION_CONFIG_DIR="$DO" "$BIN" id --json 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("fingerprint",""))')
-enrol() { # NAME WORD [ADD ARGS...] -> prints the record's userPub, devicePub, principalExpires
+queued() { # NAME WORD [ADD ARGS...] -> prints: KEY QUEUED_LINE JOINER_PAIRED
   local name=$1 word=$2; shift 2
   local dd="$WORK/o-$name"; mkdir -p "$dd"
-  timeout 90 env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for device --name "$name" --word "$word" "$@" </dev/null >"$WORK/o-add-$name.log" 2>&1 &
+  env TUNLION_CONFIG_DIR="$dd" "$BIN" set name "$name" >/dev/null 2>&1
+  local key; key=$(env TUNLION_CONFIG_DIR="$dd" "$BIN" status --json 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)["device"]["key"])')
+  timeout 90 env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for device --name "$name" --word "$word" --expect-key "$key" "$@" </dev/null >"$WORK/o-add-$name.log" 2>&1 &
   local ap=$! code=""
   for _ in $(seq 1 60); do code=$(grep -oiE "$word-[0-9]{3,5}" "$WORK/o-add-$name.log" | head -1); [ -n "$code" ] && break; sleep 0.3; done
   [ -n "$code" ] && timeout 90 env TUNLION_CONFIG_DIR="$dd" "$BIN" --server "$SERVER" join "$code" --name owner </dev/null >"$WORK/o-join-$name.log" 2>&1
   wait $ap
-  python3 - "$DO/devices.json" "$name" <<'PY'
-import json,sys
-recs=[r for r in json.load(open(sys.argv[1])) if r.get("name")==sys.argv[2]]
-c=(recs[0].get("deviceCert") or {}) if recs else {}
-print(c.get("userPub",""), c.get("devicePub",""), recs[0].get("principalExpires") if recs else None)
-PY
+  local q=no p=no
+  grep -q "$name (key .*) queued, not signed\. queued for owner confirmation" "$WORK/o-add-$name.log" && q=yes
+  grep -q "this device is paired with owner, not one of its owner's devices" "$WORK/o-join-$name.log" && p=yes
+  echo "$key $q $p"
 }
-read -r U1 D1 E1 <<<"$(enrol odev plain-harbor)"
-read -r U2 D2 E2 <<<"$(enrol odev2 still-harbor --expires 1h)"
-echo "## owner=${OPUB} plain: user=${U1:0:16} dev=${D1:0:16} end=$E1; --expires: user=${U2:0:16} dev=${D2:0:16} end=$E2"
-if [ -n "$U1" ] && [ "$U1" != "$D1" ] && [ -n "$U2" ] && [ "$U2" != "$D2" ] \
-   && [ -n "$OPUB" ] && [ "${U1:0:8}" = "$OPUB" ] && [ "${U2:0:8}" = "$OPUB" ] \
-   && [ "$E1" = "None" ] && [ "$E2" != "None" ] && [ -n "$E2" ]; then
-  ok "O: the owner's records hold the certificates it issued (not self-certificates), and --expires recorded its end"
+read -r K1 Q1 P1 <<<"$(queued odev plain-harbor)"
+read -r K2 Q2 P2 <<<"$(queued odev2 still-harbor --expires 1h)"
+env TUNLION_CONFIG_DIR="$DO" "$BIN" pending --json >"$WORK/o-pending.json" 2>/dev/null
+env TUNLION_CONFIG_DIR="$DO" "$BIN" devices --json >"$WORK/o-devices.json" 2>/dev/null
+OV=$(python3 - "$WORK/o-pending.json" "$WORK/o-devices.json" "$K1" "$K2" <<'PY'
+import json,sys
+pend=json.load(open(sys.argv[1])).get("items",[]); devs=json.load(open(sys.argv[2])).get("data",{}).get("devices",[])
+k1,k2=sys.argv[3],sys.argv[4]
+def enrol(k):
+    m=[i for i in pend if i.get("kind")=="enrol" and k and k in i.get("summary","")]
+    return m[0]["summary"] if len(m)==1 else None
+e1,e2=enrol(k1),enrol(k2)
+plain_ok = e1 is not None and e1.endswith("(until revoked)")
+exp_ok = e2 is not None and "until revoked" not in e2 and "(until " in e2
+unsigned = not any(r.get("tier")=="FLEET" and r.get("key") in (k1,k2) for r in devs)
+print("ok" if plain_ok and exp_ok and unsigned and len(pend)==2 else f"bad plain={e1!r} expires={e2!r} unsigned={unsigned} pending={len(pend)}")
+PY
+)
+echo "## plain: key=${K1:0:16} queued=$Q1 paired=$P1; --expires: key=${K2:0:16} queued=$Q2 paired=$P2; pending/listing: $OV"
+if [ "$Q1" = yes ] && [ "$P1" = yes ] && [ "$Q2" = yes ] && [ "$P2" = yes ] && [ "$OV" = ok ]; then
+  ok "O: a scripted add queued each Enrol (the --expires one with its end), signed nothing, and the devices stayed pairings"
 else
-  bad "O enrolment record (plain: $U1/$D1/$E1, --expires: $U2/$D2/$E2)"; tail -n 4 "$WORK/o-add-odev.log" "$WORK/o-join-odev.log"
+  bad "O queued enrolment (plain: $Q1/$P1, --expires: $Q2/$P2, $OV)"; tail -n 4 "$WORK/o-add-odev.log" "$WORK/o-join-odev.log"
 fi
 
 # ---------------------------------------------------------------------- S --

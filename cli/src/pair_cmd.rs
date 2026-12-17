@@ -2657,7 +2657,11 @@ async fn pair_with_purpose(
                                 .or_else(|| conn.link(&from).map(|l| l.name.clone()))
                                 .unwrap_or_else(|| "this device".to_string());
                             let me = crate::overlay::overlay_pubkey_bytes()?;
-                            let object = crate::device_names::enrol_named(dpub, None, &who);
+                            // The end the operator gave (`--expires`) is part of
+                            // what is queued: confirmed later, the device is still
+                            // admitted only until then, never for good.
+                            let until = enrol_ttl.map(|ttl| filament_peerloop::access_store::now_utc_secs().saturating_add(ttl));
+                            let object = crate::device_names::enrol_named(dpub, until, &who);
                             let (added, count, _) = crate::owner_ceremony::Ceremony::queue_only(std::slice::from_ref(&object), me)?;
                             let decline = json!({"type": "enrol-decline", "v": 1});
                             sio.emit("signal", json!({ "to": from, "data": decline.clone() })).await.ok();
