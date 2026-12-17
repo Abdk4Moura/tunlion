@@ -534,6 +534,7 @@ pub(crate) async fn up_cmd(
     // (daemon.log, the journal, a gate's redirect) every line carries an ISO
     // timestamp: a log with no times cannot be read against anything else.
     ui::set_daemon_log(!std::io::IsTerminal::is_terminal(&std::io::stderr()));
+    ui::set_daemon_process();
     // The daemon serves many senders and ends with none of them, so its
     // report is never emitted; it still owns its own instance rather than
     // sharing a process-global list with any embedded receive.

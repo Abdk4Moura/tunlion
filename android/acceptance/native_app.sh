@@ -61,8 +61,8 @@ for _ in $(seq 1 30); do
 done
 [ "$healthy" = true ] || { echo 'Signaling fixture failed bounded health check'; exit 1; }
 mkdir -p "$WORK/sender"
-timeout -k 5 45 env TUNLION_CONFIG_DIR="$WORK/sender" "$BIN" init --name desktop-native-proof \
-    --recovery-file "$WORK/sender/recovery.txt" --yes >/dev/null
+timeout -k 5 45 env TUNLION_CONFIG_DIR="$WORK/sender" "$BIN" setup --posture files --primary-device --name desktop-native-proof \
+    --phrase-out "$WORK/recovery.txt" --yes >/dev/null
 PAY="$WORK/android-core-payload.bin"
 python3 - "$PAY" <<'PY'
 import sys

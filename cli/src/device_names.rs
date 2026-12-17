@@ -131,17 +131,54 @@ pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::
     crate::access_book::read_active(read).unwrap_or(Standing::Outside)
 }
 
+/// Is the device `key` one of this device's own owner's devices: enrolled with
+/// owner proof and not cut, by the access store ([`GossipPeerScope::OwnerEnrolled`]),
+/// whatever certificate or pairing record it does or does not carry. `false`
+/// when this device holds no access store: it has no opinion.
+pub(crate) fn owner_device_here(key: &[u8; 32]) -> bool {
+    use filament_peerloop::access_store::{classify_peer_scope, GossipPeerScope, PersistentAccessStore};
+    let now = crate::identity::now_secs();
+    let me = crate::overlay::existing_pubkey_bytes();
+    let read = |ps: &PersistentAccessStore| {
+        classify_peer_scope(ps.store(), me.as_ref(), ps.local_state(), key, now) == GossipPeerScope::OwnerEnrolled
+    };
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.unwrap_or(false);
+    }
+    crate::access_book::read_active(read).unwrap_or(false)
+}
+
+/// The key of the device a person calls `name` (as the CLI resolves names: the
+/// paired name, the owner's given name, a key name).
+fn key_called(name: &str) -> Option<[u8; 32]> {
+    known_devices()
+        .iter()
+        .find(|k| k.name.eq_ignore_ascii_case(name) || k.addr.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name)))
+        .and_then(|k| k.key)
+}
+
+/// [`owner_device_here`] for the device a person calls `name`.
+pub(crate) fn owner_device_named(name: &str) -> bool {
+    key_called(name).is_some_and(|key| owner_device_here(&key))
+}
+
+/// How a picker labels a device: one of the owner's own (`MY DEVICE`, by the
+/// store), one that carries another owner's certificate (`EXTERNAL`), or one
+/// only paired with (`PAIRED`).
+pub(crate) fn device_relation(name: &str) -> &'static str {
+    match key_called(name) {
+        Some(key) if owner_device_here(&key) => "MY DEVICE",
+        Some(key) if crate::device_view::cert_for_key(&key).is_some() => "EXTERNAL",
+        _ => "PAIRED",
+    }
+}
+
 /// The refusal for a command aimed at a device the owner removed or froze, in
 /// the cause's own words, before anything is dialled: the device would answer
 /// "not granted" about a mesh it no longer belongs to. None for any other
 /// standing. Pure.
 pub(crate) fn standing_refusal(name: &str, standing: filament_peerloop::access_store::Standing) -> Option<String> {
-    use filament_peerloop::access_store::Standing;
-    match standing {
-        Standing::Removed => Some(format!("{name} was removed from this mesh by its owner; it comes back only as a new device")),
-        Standing::Frozen => Some(format!("{name} is frozen by its owner; nothing reaches it until it is unfrozen")),
-        Standing::InMesh | Standing::Outside => None,
-    }
+    standing.said_of(name)
 }
 
 /// Why an invitation cannot be made under `name`: a device of this mesh
@@ -177,8 +214,7 @@ pub(crate) fn member_named_refusal(name: &str, warm: Option<&serde_json::Value>)
     let key = key_named(&known, &given, name)?;
     // A member in good standing: the owner's own device, or one that joined
     // with a group key (its standing reads Outside: no owner enrolment).
-    let member = standing_here(&key) != Standing::Removed
-        && standing_here(&key) != Standing::Frozen
+    let member = !standing_here(&key).is_cut()
         && member_keys_here().contains(&key);
     member.then(|| name_in_use_by_a_member(name, given.contains_key(&key)))
 }
@@ -197,11 +233,7 @@ pub(crate) fn own_standing_here() -> Option<(&'static str, String)> {
     // A read never makes a key: a directory with no key has no standing.
     let me = crate::overlay::existing_pubkey_bytes()?;
     let standing = standing_here(&me);
-    let state = match standing {
-        Standing::Removed => "removed",
-        Standing::Frozen => "frozen",
-        Standing::InMesh | Standing::Outside => return None,
-    };
+    let state = standing.word()?;
     own_standing_sentence(standing).map(|text| (state, text))
 }
 
@@ -378,6 +410,25 @@ pub(crate) fn revoked_named(name: &str) -> bool {
 /// the label it was paired under. The one step from a typed name to a pairing.
 pub(crate) fn pairing_key_for(name: &str) -> Option<[u8; 32]> {
     filament_peerloop::device_name::pairing_key_named(&crate::devices_store::store().pairings(), &given_names_here(), name)
+}
+
+/// When the engine ends an owner device's `Enrol` here: the active listing
+/// snapshot's store, else the one on disk; `None` when it has no end, no
+/// enrolment, or this device holds no access store. The same reader the core's
+/// device list uses (`access_store::owner_enrol_end`).
+pub(crate) fn owner_enrol_end_here(peer: &[u8; 32]) -> Option<u64> {
+    use filament_peerloop::access_store::{owner_enrol_end, PersistentAccessStore};
+    let now = crate::identity::now_secs();
+    let me = crate::overlay::existing_pubkey_bytes();
+    let read = |ps: &PersistentAccessStore| owner_enrol_end(ps.store(), me.as_ref(), ps.local_state(), peer, now);
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.flatten();
+    }
+    let dir = crate::platform::Paths::config_dir();
+    if !PersistentAccessStore::exists(&dir) {
+        return None;
+    }
+    PersistentAccessStore::open(&dir).ok().and_then(|ps| read(&ps))
 }
 
 /// Every device this machine knows: each stored record (with or without a

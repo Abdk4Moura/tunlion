@@ -410,7 +410,7 @@ pub fn intro_hub_is_same_owner(records: &[serde_json::Value], hub: &str, owner: 
     records.iter().any(|r| {
         crate::recv::store::record_label(&r) == Some(hub)
             && crate::recv::store::record_user_key_hex(r).is_some_and(|u| u.eq_ignore_ascii_case(&want))
-            && !r["certRevoked"].as_bool().unwrap_or(false)
+            && !crate::recv::store::record_is_revoked(r)
     })
 }
 
@@ -435,6 +435,10 @@ mod tests {
         assert!(!intro_hub_is_same_owner(&records, "plain", Some(owner)), "a plain pairing");
         assert!(!intro_hub_is_same_owner(&records, "cut", Some(owner)), "a cut-off device");
         assert!(!intro_hub_is_same_owner(&records, "nobody", Some(owner)));
+        // A durable device revoke (principalState) cuts it as surely as the
+        // certificate marker does: one reading of "revoked".
+        let durable = vec![json!({"name": "durable", "deviceCert": cert(owner), "principalState": crate::recv::store::PRINCIPAL_STATE_REVOKED})];
+        assert!(!intro_hub_is_same_owner(&durable, "durable", Some(owner)), "a device revoked by its principal state");
         // A device with no identity of its own accepts introductions from nobody.
         assert!(!intro_hub_is_same_owner(&records, "laptop", None));
     }

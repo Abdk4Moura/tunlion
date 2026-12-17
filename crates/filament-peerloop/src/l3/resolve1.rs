@@ -38,6 +38,18 @@ mod bus {
     use super::*;
     use zbus::blocking::{Connection, Proxy};
 
+    /// The one door to the bus. zbus's blocking API (on tokio) runs its own
+    /// runtime, which panics when entered from a thread already inside one
+    /// (`tunlion status` asks from code under the CLI's runtime; the daemon from
+    /// its blocking pool). Every call runs on a short-lived thread of its own,
+    /// outside any runtime, and the caller waits for its answer.
+    fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| match scope.spawn(f).join() {
+            Ok(v) => v,
+            Err(panic) => std::panic::resume_unwind(panic),
+        })
+    }
+
     fn manager() -> Result<Proxy<'static>, String> {
         let c = Connection::system().map_err(|e| format!("the system bus: {e}"))?;
         Proxy::new(&c, "org.freedesktop.resolve1", "/org/freedesktop/resolve1", "org.freedesktop.resolve1.Manager")
@@ -58,6 +70,10 @@ mod bus {
 
     /// Apply (`Some`) or revert (`None`) one link.
     pub fn apply(dev: &str, plan: Option<&LinkPlan>) -> Result<(), String> {
+        off_runtime(|| apply_here(dev, plan))
+    }
+
+    fn apply_here(dev: &str, plan: Option<&LinkPlan>) -> Result<(), String> {
         let m = manager()?;
         let i = ifindex(dev)?;
         let Some(p) = plan else { return call(&m, "RevertLink", "RevertLink", &(i,)) };
@@ -76,14 +92,16 @@ mod bus {
 
     /// Every domain resolved holds, as `(ifindex, domain, routing_only)`.
     pub fn domains() -> Result<Vec<(i32, String, bool)>, String> {
-        manager()?.get_property("Domains").map_err(|e| format!("systemd-resolved Domains: {e}"))
+        off_runtime(|| manager()?.get_property("Domains").map_err(|e| format!("systemd-resolved Domains: {e}")))
     }
 
     /// Does `dev` have `server` as a DNS server?
     pub fn has_dns(dev: &str, server: Ipv6Addr) -> bool {
-        let (Ok(m), Ok(i)) = (manager(), ifindex(dev)) else { return false };
-        let rows: Vec<(i32, i32, Vec<u8>)> = m.get_property("DNS").unwrap_or_default();
-        rows.iter().any(|(l, f, a)| *l == i && *f == AF_INET6 && a[..] == server.octets()[..])
+        off_runtime(|| {
+            let (Ok(m), Ok(i)) = (manager(), ifindex(dev)) else { return false };
+            let rows: Vec<(i32, i32, Vec<u8>)> = m.get_property("DNS").unwrap_or_default();
+            rows.iter().any(|(l, f, a)| *l == i && *f == AF_INET6 && a[..] == server.octets()[..])
+        })
     }
 }
 
@@ -101,5 +119,35 @@ mod tests {
         assert_eq!(p.dns, vec![(10, crate::dns::RESPONDER_V6.octets().to_vec())]);
         assert_eq!(p.domains, vec![("lion".into(), true), ("home".into(), true), ("b.lion".into(), false)]);
         assert_eq!(plan(crate::dns::RESPONDER_V6, &[]), None, "no domains is a revert");
+    }
+
+    /// `tunlion status` asks has_dns from code that runs inside a tokio runtime
+    /// (names_doctor): the bus call must not start a runtime there. Both
+    /// runtime flavours; without a system bus it answers false, never panics.
+    #[cfg(all(target_os = "linux", feature = "l3"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn has_dns_answers_inside_a_multi_thread_runtime() {
+        assert!(!has_dns("lo", crate::dns::RESPONDER_V6));
+        let _ = domains();
+    }
+
+    #[cfg(all(target_os = "linux", feature = "l3"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn has_dns_answers_inside_a_current_thread_runtime() {
+        assert!(!has_dns("lo", crate::dns::RESPONDER_V6));
+        let _ = domains();
+    }
+
+    /// The blocking bus calls work where the daemon makes them: on a tokio
+    /// blocking-pool thread (zbus on tokio, no async-io). Needs a system bus
+    /// with systemd-resolved, so it runs only when asked (`--ignored`).
+    #[cfg(all(target_os = "linux", feature = "l3"))]
+    #[test]
+    #[ignore]
+    fn resolved_answers_from_a_blocking_pool_thread() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let got = rt.block_on(async { tokio::task::spawn_blocking(domains).await.unwrap() });
+        assert!(got.is_ok(), "{got:?}");
+        assert!(!has_dns("lo", crate::dns::RESPONDER_V6));
     }
 }

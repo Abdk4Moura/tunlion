@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::net::UnixStream;
+use crate::control::ControlStream;
 use tokio::sync::mpsc;
 
 use crate::control::{Req, ReqKind};
@@ -126,7 +126,7 @@ async fn session(
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .ok_or("no-control-socket")?;
-    let (client, server) = UnixStream::pair().map_err(|_| "socketpair")?;
+    let (client, server) = ControlStream::pair().await.map_err(|_| "socketpair")?;
     tx.send(Req {
         kind: ReqKind::SendLink { peer: s.to.clone(), ids: vec![id.clone()], any: true },
         sock: server,

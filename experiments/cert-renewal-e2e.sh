@@ -130,7 +130,7 @@ RNET=$(rsh "ip netns exec srp getent hosts api.tunlion.autumated.com >/dev/null 
 [ "$RNET" = "OK" ] && ok "joined-device namespace has internet" || { echo "SETUP: no internet in peer ns"; exit 2; }
 
 say "2. owner identity and daemon"
-own init --yes --name "$MYNAME" --recovery-file "$W/rec.txt" 2>&1 | tail -1
+own setup --posture files --primary-device --yes --name "$MYNAME" --phrase-out "$W/rec.txt" 2>&1 | tail -1
 own id >/dev/null 2>&1 || { echo "SETUP: no owner identity"; exit 2; }
 ip netns exec srr env TUNLION_CONFIG_DIR="$W/o" TUNLION_LOG="${FLOG:-info}" setsid nohup "$BIN" up --name-as "$MYNAME" >"$W/o.log" 2>&1 &
 for i in $(seq 1 45); do grep -q "L3 overlay" "$W/o.log" 2>/dev/null && break; sleep 2; done

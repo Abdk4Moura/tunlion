@@ -714,11 +714,7 @@ async fn await_ack(
                         return Ack::Refused(v);
                     }
                     return match mux.take_close_err(sid).await {
-                        Some(reason) => Ack::Refused(json!({
-                            "type": "l2-close",
-                            "sid": sid,
-                            "err": reason,
-                        })),
+                        Some(reason) => Ack::Refused(reason.close_frame(sid)),
                         None => Ack::Failed(format!(
                             "'{peer}' closed the exec stream before answering"
                         )),
@@ -748,7 +744,7 @@ async fn stream_ended(mux: &Arc<Mux>, peer: &str, sid: u32) -> Value {
         return v;
     }
     match mux.take_close_err(sid).await {
-        Some(reason) => json!({ "type": "l2-close", "sid": sid, "err": reason }),
+        Some(reason) => reason.close_frame(sid),
         None => json!({
             "type": "warm-error",
             "err": format!(

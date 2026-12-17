@@ -25,7 +25,6 @@ pub(crate) enum WarmExec {
     Done(anyhow::Result<i32>),
 }
 
-#[cfg(unix)]
 mod imp {
     use super::WarmExec;
     use crate::exec_send::{
@@ -40,12 +39,12 @@ mod imp {
     use serde_json::{Value, json};
     use std::path::Path;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixStream;
+    use tunlion_client::ControlStream;
     use tokio::sync::mpsc;
 
     /// Read the one JSON reply line, byte at a time, so the binary frames that
     /// follow are never consumed by the line reader.
-    async fn read_line(s: &mut UnixStream, max: usize) -> Result<String> {
+    async fn read_line(s: &mut ControlStream, max: usize) -> Result<String> {
         let mut buf = Vec::with_capacity(64);
         let mut byte = [0u8; 1];
         loop {
@@ -68,8 +67,8 @@ mod imp {
     /// cold path classifies through `link_died_error`: if THIS device's own
     /// access ended (an invitation expiring mid-exec), that is a refusal
     /// (exit 4 naming the expiry), not an unreachable peer (exit 6).
-    fn warm_link_died(peer: &str) -> anyhow::Error {
-        crate::identity_flow::link_died_error(peer, &format!("during exec ({})", filament_peerloop::link_end::WARM_LINK_DIED))
+    fn warm_link_died(peer: &str, ends_at: Option<u64>) -> anyhow::Error {
+        crate::identity_flow::link_died_error(peer, &format!("during exec ({})", filament_peerloop::link_end::WARM_LINK_DIED), ends_at)
     }
 
     /// Does the RUNNING daemon understand the `exec` op? A stale daemon from
@@ -77,7 +76,7 @@ mod imp {
     /// be a cold fallback, not the "reply lost after the open" failure. One
     /// short local round trip is cheap next to a cold establish.
     async fn supports_warm_exec_at(path: &Path) -> bool {
-        let Ok(mut sock) = UnixStream::connect(path).await else {
+        let Ok(mut sock) = ControlStream::connect(&path).await else {
             return false;
         };
         if sock.write_all(b"{\"op\":\"exec-cap\"}\n").await.is_err() || sock.flush().await.is_err()
@@ -163,7 +162,7 @@ mod imp {
         if crate::ctl::reuse_disabled() || !supports_warm_exec_at(path).await {
             return WarmExec::NoPath;
         }
-        let mut sock = match UnixStream::connect(path).await {
+        let mut sock = match ControlStream::connect(&path).await {
             Ok(s) => s,
             Err(_) => return WarmExec::NoPath,
         };
@@ -214,7 +213,7 @@ mod imp {
         .await
         {
             Ok(Ok(line)) => line,
-            Ok(Err(_)) => return WarmExec::Done(Err(warm_link_died(peer))),
+            Ok(Err(_)) => return WarmExec::Done(Err(warm_link_died(peer, None))),
             Err(_) => {
                 return WarmExec::Done(Err(anyhow::anyhow!(
                     "the local daemon did not answer the warm exec request in 15s"
@@ -230,10 +229,11 @@ mod imp {
                 "exec: riding the local daemon's warm link to '{peer}'"
             ));
             // The acceptor named an end within its warning window (#881).
-            if let Some(end) = v["ends"].as_u64() {
+            let ends_at = v["ends"].as_u64();
+            if let Some(end) = ends_at {
                 crate::render::exec_ends_soon(peer, end, crate::capability::now_secs());
             }
-            return WarmExec::Done(serve(sock, peer, opts, interrupted).await);
+            return WarmExec::Done(serve(sock, peer, opts, interrupted, ends_at).await);
         }
         let err = v["err"].as_str().unwrap_or("rejected").to_string();
         if err.starts_with("no warm path") {
@@ -242,7 +242,7 @@ mod imp {
         }
         if let Some(frame) = err.strip_prefix("refused-frame: ") {
             if let Ok(v) = serde_json::from_str::<Value>(frame) {
-                return WarmExec::Done(close_result(peer, opts, &v));
+                return WarmExec::Done(close_result(peer, opts, &v, None));
             }
             return WarmExec::Done(Err(anyhow::anyhow!(
                 "the local daemon sent a malformed warm exec refusal"
@@ -266,16 +266,17 @@ mod imp {
         if err.starts_with("failed: ") {
             // Rejected after `exec-open` was sent: the link may have died with
             // the local access expiring. Same classification as the cold path.
-            return WarmExec::Done(Err(warm_link_died(peer)));
+            return WarmExec::Done(Err(warm_link_died(peer, None)));
         }
         WarmExec::Done(Err(anyhow::anyhow!("{msg}")))
     }
 
     async fn serve(
-        sock: UnixStream,
+        sock: ControlStream,
         peer: &str,
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
+        ends_at: Option<u64>,
     ) -> Result<i32> {
         let (read_half, mut write_half) = sock.into_split();
         let (tx, mut frames) = mpsc::channel::<(u8, Vec<u8>)>(32);
@@ -328,12 +329,12 @@ mod imp {
                     }
                     Some((FRAME_CLOSE, payload)) => {
                         match serde_json::from_slice::<Value>(&payload) {
-                            Ok(v) => break close_result(peer, opts, &v),
+                            Ok(v) => break close_result(peer, opts, &v, ends_at),
                             Err(e) => break Err(e.into()),
                         }
                     }
                     Some(_) => {}
-                    None => break Err(warm_link_died(peer)),
+                    None => break Err(warm_link_died(peer, ends_at)),
                 },
                 chunk = stdin_rx.recv(), if !stdin_done => match chunk {
                     // A write that fails means the daemon stopped reading:
@@ -371,14 +372,14 @@ mod imp {
         result
     }
 
-    fn close_result(peer: &str, opts: &ExecOpts, v: &Value) -> Result<i32> {
+    fn close_result(peer: &str, opts: &ExecOpts, v: &Value, ends_at: Option<u64>) -> Result<i32> {
         if v["type"].as_str() == Some("link-revoked") {
             bail!("{}", revoked_mid_session(peer, v));
         }
         if v["type"].as_str() == Some("warm-error") {
             let msg = v["err"].as_str().unwrap_or("warm exec failed");
             if filament_peerloop::link_end::is_warm_link_died(&msg) || msg.contains("control channel closed") {
-                return Err(warm_link_died(peer));
+                return Err(warm_link_died(peer, ends_at));
             }
             bail!("{msg}");
         }
@@ -398,8 +399,7 @@ mod imp {
         bail!("'{peer}' closed the exec stream: {err}")
     }
 
-    /// The proving retry, against a fake daemon. Inside the Unix adapter
-    /// (`imp`): the fake daemon is a Unix control socket.
+    /// The proving retry, against a fake daemon.
     #[cfg(test)]
     mod proving_tests {
         use super::super::WarmExec;
@@ -409,12 +409,11 @@ mod imp {
         /// exec requests it saw.
         async fn proving_daemon(path: std::path::PathBuf, proving: usize, last: serde_json::Value) -> (tokio::task::JoinHandle<usize>, std::path::PathBuf) {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            use tokio::net::UnixListener;
-            let listener = UnixListener::bind(&path).unwrap();
+                        let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
             let server = tokio::spawn(async move {
                 let mut execs = 0usize;
                 loop {
-                    let Ok(Ok((mut s, _))) = tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await else {
+                    let Ok(Ok(mut s)) = tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await else {
                         return execs;
                     };
                     let mut buf = Vec::new();
@@ -492,23 +491,6 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
-mod imp {
-    use super::WarmExec;
-    use crate::exec_send::{ExecOpts, Interrupted};
-
-    /// Windows has no control socket yet, so there is never a warm path: the
-    /// caller uses the cold establish. This is a NAMED absence, not a silent
-    /// success and not a pretend named-pipe implementation.
-    pub(crate) async fn try_exec(
-        _peer: &str,
-        _opts: &ExecOpts,
-        _interrupted: &mut Interrupted,
-    ) -> WarmExec {
-        WarmExec::NoPath
-    }
-}
-
 pub(crate) use imp::try_exec;
 
 #[cfg(test)]
@@ -523,16 +505,14 @@ mod tests {
     /// must be FINAL. This fake daemon speaks the probe + exec op and answers
     /// exactly what a failed `send_control` produces; the client must not turn
     /// that into `NoPath` (which would cold-run the command a second time).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_after_open_reply_never_falls_back_to_cold() {
         let _cfg = crate::tests::scratch_config_dir("a_failed_after_open_reply_never_falls_ba");
         use crate::exec_send::ExecOpts;
         use serde_json::{Value, json};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::{UnixListener, UnixStream};
-
-        async fn read_line(s: &mut UnixStream) -> String {
+        
+        async fn read_line(s: &mut tunlion_client::ControlStream) -> String {
             let mut buf = Vec::new();
             let mut byte = [0u8; 1];
             loop {
@@ -559,10 +539,10 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("control.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
         let server = tokio::spawn(async move {
             for _ in 0..2 {
-                let (mut s, _) = listener.accept().await.unwrap();
+                let mut s = listener.accept().await.unwrap();
                 let line = read_line(&mut s).await;
                 let v: Value = serde_json::from_str(&line).unwrap();
                 let reply = if v["op"].as_str() == Some("exec-cap") {

@@ -558,6 +558,20 @@ jobs:
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
           [ "$got" -eq 7 ] || { echo "::error::direct-flap-gates passed $got of 7"; exit 1; }
 
+      # An idle daemon is idle: two linked daemons, then the same with a client
+      # reading the links 2.5 times a second, each under a CPU budget (the
+      # dovm daemon spent 12 h of CPU in 20 h with a silent log).
+      - name: Idle CPU gates
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          work_root="$RUNNER_TEMP/idle"
+          mkdir -p "$work_root"
+          out="$(TMPDIR="$work_root" TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 300 bash cli/tests/idle-cpu-gates.sh 2>&1)" || { echo "$out"; exit 1; }
+          echo "$out"
+          got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
+          [ "$got" -eq 4 ] || { echo "::error::idle-cpu-gates passed $got of 4"; exit 1; }
+
       - name: Loop budget verdict
         if: ${{ !cancelled() }}
         shell: bash

@@ -3,7 +3,10 @@
 use crate::{Core, CoreError};
 use filament_cap::capability::{CAP_MOUNT, CAP_SHELL, CAP_TRANSFER};
 use filament_id::DeviceCert;
-use filament_peerloop::recv::store::{effective_principal_deadline, record_is_revoked, DeviceStore};
+use filament_peerloop::access_gate::Verdict;
+use filament_peerloop::device_verdict::{decide, By, RecordFacts, Why};
+use filament_peerloop::recv::store::DeviceStore;
+use filament_peerloop::refusal::Refusal;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -224,7 +227,7 @@ impl Core {
         let store = DeviceStore::open(&self.dir);
         let live = self.live_links();
         let entries = device_entries(&self.dir, &store, &live.said)?;
-        let (granted, enrolled, cut) = engine_access(&self.dir);
+        let (granted, enrolled, cut, enrol_end) = engine_access(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         let now = filament_id::now_secs();
         let profile = ProfileFacts::reduced();
@@ -234,7 +237,7 @@ impl Core {
         entries
             .iter()
             .map(|entry| {
-                project_with(&entry.record, &store, owner, &granted, &enrolled, &cut, now, &profile, entry.member_key)
+                project_with(&entry.record, &store, owner, &granted, &enrolled, &cut, &enrol_end, now, &profile, entry.member_key)
                     .map(access_from_policy)
                     .map(|mut access| {
                         if is_live(&access, &live) {
@@ -258,7 +261,7 @@ impl Core {
             .find(|entry| filament_peerloop::recv::store::record_label(&entry.record) == Some(name))
             .or_else(|| entries.iter().find(|entry| entry.record["recordName"].as_str() == Some(name)))
             .ok_or_else(|| CoreError::Usage(format!("no known device named '{name}'")))?;
-        let (granted, enrolled, cut) = engine_access(&self.dir);
+        let (granted, enrolled, cut, enrol_end) = engine_access(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         project_with(
             &entry.record,
@@ -267,6 +270,7 @@ impl Core {
             &granted,
             &enrolled,
             &cut,
+            &enrol_end,
             filament_id::now_secs(),
             &ProfileFacts::reduced(),
             entry.member_key,
@@ -421,14 +425,14 @@ pub(crate) fn device_entries(
 
 #[cfg(test)]
 fn project(record: &Value, store: &DeviceStore, now: u64) -> Result<DeviceAccess, CoreError> {
-    let owner = store.owner_pub_for_resources(None);
     project_with(
         record,
         store,
-        owner,
-        &|_: &[u8; 32], _: &str| false,
+        None,
+        &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
         &|_: &[u8; 32]| false,
         &|_: &[u8; 32]| false,
+        &|_: &[u8; 32]| None,
         now,
         &ProfileFacts::reduced(),
         None,
@@ -440,10 +444,12 @@ fn project_with(
     record: &Value,
     store: &DeviceStore,
     owner: Option<[u8; 32]>,
-    granted: &dyn Fn(&[u8; 32], &str) -> bool,
+    granted: &dyn Fn(&[u8; 32], &str) -> Verdict,
     enrolled: &dyn Fn(&[u8; 32]) -> bool,
     // The access engine cuts this device now (frozen, or cut for good): the list says so.
     cut: &dyn Fn(&[u8; 32]) -> bool,
+    // When the engine ends this owner device's Enrol (None: no end, or none).
+    enrol_end: &dyn Fn(&[u8; 32]) -> Option<u64>,
     now: u64,
     profile: &ProfileFacts,
     member_key: Option<[u8; 32]>,
@@ -453,25 +459,25 @@ fn project_with(
         .ok_or_else(|| CoreError::Config("device record has no name".into()))?;
     let cert = filament_peerloop::recv::store::record_cert(&record);
     let key = cert.as_ref().map(|cert| cert.device_pub).or(member_key);
-    let record_revoked = record_is_revoked(record);
     let key_blocked = key
         .as_ref()
         .is_some_and(|key| store.device_cert_revoked(key, filament_peerloop::access_store::now_utc_secs()));
     let engine_cut = key.as_ref().is_some_and(|key| cut(key));
-    let revoked = record_revoked || key_blocked || engine_cut;
+    // The record's facts, read once (`device_verdict`), and composed with the
+    // engine's verdict for each action by the one `decide`.
+    let enrol_until = key.as_ref().and_then(|k| enrol_end(k));
+    let facts = RecordFacts::from_record(record, cert.as_ref().map(|c| c.expires), key_blocked, engine_cut, enrol_until, now);
+    let revoked = facts.revoked || facts.engine_cut;
     let revoked_source = if key_blocked || engine_cut { PolicySource::KeyBlock } else { PolicySource::Record };
     let temporary = record["ephemeral"].as_bool() == Some(true)
         || record["invitedAs"].as_str() == Some("runner");
     let relationship = if temporary {
         DeviceRelationship::Temporary
-    // Verify historical issuer provenance separately from current permission:
-    // an expired personal device remains personal, but access below is blocked.
-    } else if (cert
-        .as_ref()
-        .is_some_and(|cert| cert.verify(0).is_ok() && Some(cert.user_pub) == owner)
-        || key.as_ref().is_some_and(enrolled))
-        && record["invitedAs"].as_str() != Some("person")
-    {
+    // Whose device this is, is the access store's answer: the owner enrolled
+    // its key. A certificate naming the owner says who signed it, not who the
+    // device belongs to. An expired personal device stays enrolled, so it
+    // remains personal while access below is blocked.
+    } else if key.as_ref().is_some_and(enrolled) && record["invitedAs"].as_str() != Some("person") {
         DeviceRelationship::Fleet
     } else if record["secret"].as_str().is_some_and(|secret| !secret.is_empty()) {
         // A pair secret alone never proves fleet membership.
@@ -479,35 +485,67 @@ fn project_with(
     } else {
         DeviceRelationship::Unknown
     };
-    let expires_at = cert
-        .as_ref()
-        .map(|cert| {
-            effective_principal_deadline(
-                cert.expires,
-                record["principalExpires"].as_u64(),
-                record["lastSeen"].as_u64(),
-                record["principalMaxOffline"].as_u64(),
-            )
-            .0
-        })
-        .or_else(|| record["principalExpires"].as_u64());
-    let expired = expires_at.is_some_and(|at| at <= now);
-    let delegated = record["principalKind"].as_str() == Some("delegated");
-    let ceiling = delegated_ceiling(record);
-    let ceiling_covers =
-        |capability: &str| ceiling.iter().any(|entry| entry.eq_ignore_ascii_case(capability));
-    let denied = |capability: &str| {
-        record["deniedCaps"].as_array().is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry.as_str() == Some(capability))
-        })
+    // What the access engine says about this device's key for `cap` here.
+    let engine_says = |capability: &str| match key.as_ref() {
+        Some(k) => granted(k, capability),
+        None => Verdict::refused(tunlion_access::Reason::NoGrant),
     };
-    // What the access engine allows this device's key here. A delegated
-    // device is also bounded by its enrolment ceiling.
-    let held = |capability: &str| {
-        key.as_ref().is_some_and(|k| granted(k, capability))
-            && (!delegated || ceiling_covers(capability))
+    let gated = |kind: ActionKind, capability: &str, label: &str, what: &str| -> ActionPolicy {
+        // A receive question is not the engine's (the receiver's gate asks
+        // authenticated link facts): only the record's facts apply to it.
+        let engine = if kind == ActionKind::ReceiveInbox {
+            Verdict { allowed: true, reason: tunlion_access::Reason::Grant, until: None, ended: None }
+        } else {
+            engine_says(capability)
+        };
+        match decide(&facts, &engine, capability) {
+            Err(Why::Revoked) | Err(Why::Cut) => {
+                action(kind, AccessState::Blocked, revoked_source, "Device access is revoked on this receiver")
+            }
+            Err(Why::Expired) => action(kind, AccessState::Blocked, PolicySource::Record, "Device access has expired"),
+            Err(Why::Denied) => action(
+                kind,
+                AccessState::Blocked,
+                PolicySource::Denied,
+                &format!("{label} is explicitly denied on this receiver"),
+            ),
+            Err(Why::OutsideCeiling) => action(
+                kind,
+                AccessState::Blocked,
+                PolicySource::EnrollmentCeiling,
+                &format!("The enrollment ceiling for this device does not include {capability}"),
+            ),
+            Err(Why::Engine(reason)) => action(
+                kind,
+                AccessState::Blocked,
+                PolicySource::GrantStore,
+                &Refusal::from_verdict(Verdict::refused(reason), what, None).reason,
+            ),
+            Ok(By::Ceiling) if kind == ActionKind::ReceiveInbox => action(
+                kind,
+                AccessState::Unknown,
+                PolicySource::LinkFacts,
+                "Stored relationship only; the receive gate requires authenticated link facts",
+            ),
+            Ok(By::Grant) if kind == ActionKind::ReceiveInbox => action(
+                kind,
+                AccessState::Unknown,
+                PolicySource::LinkFacts,
+                "Stored relationship only; the receive gate requires authenticated link facts",
+            ),
+            Ok(By::Ceiling) => action(
+                kind,
+                AccessState::Pending,
+                PolicySource::EnrollmentCeiling,
+                "Admitted by the invitation ceiling; delivery to the device is not confirmed",
+            ),
+            Ok(By::Grant) => action(
+                kind,
+                AccessState::Pending,
+                PolicySource::GrantStore,
+                "Granted on this phone; the peer has not acknowledged delivery",
+            ),
+        }
     };
 
     let send = if revoked {
@@ -525,42 +563,18 @@ fn project_with(
             "Remote receiver authorization and reachability are not observed",
         )
     };
-    let receive = if revoked {
-        action(
-            ActionKind::ReceiveInbox,
-            AccessState::Blocked,
-            revoked_source,
-            "Device access is revoked on this receiver",
-        )
-    } else if expired {
-        action(
-            ActionKind::ReceiveInbox,
-            AccessState::Blocked,
-            PolicySource::Record,
-            "Device access has expired",
-        )
-    } else if denied(CAP_TRANSFER) {
-        action(
-            ActionKind::ReceiveInbox,
-            AccessState::Blocked,
-            PolicySource::Denied,
-            "Transfer is explicitly denied on this receiver",
-        )
-    } else if delegated && !ceiling_covers(CAP_TRANSFER) {
-        action(
-            ActionKind::ReceiveInbox,
-            AccessState::Blocked,
-            PolicySource::EnrollmentCeiling,
-            "The enrollment ceiling for this device does not include transfer",
-        )
-    } else {
-        action(
-            ActionKind::ReceiveInbox,
-            AccessState::Unknown,
-            PolicySource::LinkFacts,
-            "Stored relationship only; the receive gate requires authenticated link facts",
-        )
-    };
+    // When access actually ends: the earlier of the device's own end (its
+    // principal deadline, or its Enrol's) and the end of the grant the engine
+    // allows each action by.
+    let grant_ends = [CAP_SHELL, CAP_MOUNT]
+        .into_iter()
+        .filter_map(|c| {
+            let v = engine_says(c);
+            (decide(&facts, &v, c) == Ok(By::Grant)).then_some(v.until).flatten()
+        })
+        .min();
+    let expires_at = [facts.ends_at, grant_ends].into_iter().flatten().min();
+    let receive = gated(ActionKind::ReceiveInbox, CAP_TRANSFER, "Transfer", "files");
     let terminal = if !profile.serves_terminal {
         action(
             ActionKind::Terminal,
@@ -568,57 +582,8 @@ fn project_with(
             PolicySource::Profile,
             "This core profile does not serve terminals",
         )
-    } else if revoked {
-        action(
-            ActionKind::Terminal,
-            AccessState::Blocked,
-            revoked_source,
-            "Device access is revoked on this receiver",
-        )
-    } else if expired {
-        action(
-            ActionKind::Terminal,
-            AccessState::Blocked,
-            PolicySource::Record,
-            "Device access has expired",
-        )
-    } else if denied(CAP_SHELL) {
-        action(
-            ActionKind::Terminal,
-            AccessState::Blocked,
-            PolicySource::Denied,
-            "Terminal is explicitly denied on this receiver",
-        )
-    } else if delegated {
-        if ceiling_covers(CAP_SHELL) {
-            action(
-                ActionKind::Terminal,
-                AccessState::Pending,
-                PolicySource::EnrollmentCeiling,
-                "Admitted by the invitation ceiling; delivery to the device is not confirmed",
-            )
-        } else {
-            action(
-                ActionKind::Terminal,
-                AccessState::Blocked,
-                PolicySource::EnrollmentCeiling,
-                "The enrollment ceiling for this device does not include shell",
-            )
-        }
-    } else if held(CAP_SHELL) {
-        action(
-            ActionKind::Terminal,
-            AccessState::Pending,
-            PolicySource::GrantStore,
-            "Granted on this phone; the peer has not acknowledged delivery",
-        )
     } else {
-        action(
-            ActionKind::Terminal,
-            AccessState::Blocked,
-            PolicySource::GrantStore,
-            "Terminal is not granted to this device on this phone",
-        )
+        gated(ActionKind::Terminal, CAP_SHELL, "Terminal", "shell")
     };
     let folder = if !profile.serves_folder {
         action(
@@ -627,57 +592,8 @@ fn project_with(
             PolicySource::Profile,
             "This core profile does not serve folder mounts",
         )
-    } else if revoked {
-        action(
-            ActionKind::Folder,
-            AccessState::Blocked,
-            revoked_source,
-            "Device access is revoked on this receiver",
-        )
-    } else if expired {
-        action(
-            ActionKind::Folder,
-            AccessState::Blocked,
-            PolicySource::Record,
-            "Device access has expired",
-        )
-    } else if denied(CAP_MOUNT) {
-        action(
-            ActionKind::Folder,
-            AccessState::Blocked,
-            PolicySource::Denied,
-            "Folder access is explicitly denied on this receiver",
-        )
-    } else if delegated {
-        if ceiling_covers(CAP_MOUNT) {
-            action(
-                ActionKind::Folder,
-                AccessState::Pending,
-                PolicySource::EnrollmentCeiling,
-                "Admitted by the invitation ceiling; delivery to the device is not confirmed",
-            )
-        } else {
-            action(
-                ActionKind::Folder,
-                AccessState::Blocked,
-                PolicySource::EnrollmentCeiling,
-                "The enrollment ceiling for this device does not include mount",
-            )
-        }
-    } else if held(CAP_MOUNT) {
-        action(
-            ActionKind::Folder,
-            AccessState::Pending,
-            PolicySource::GrantStore,
-            "Granted on this phone; the peer has not acknowledged delivery",
-        )
     } else {
-        action(
-            ActionKind::Folder,
-            AccessState::Blocked,
-            PolicySource::GrantStore,
-            "Folder access is not granted to this device on this phone",
-        )
+        gated(ActionKind::Folder, CAP_MOUNT, "Folder access", "folders")
     };
 
     Ok(DevicePolicy {
@@ -757,18 +673,7 @@ fn enrollment_state(record: &Value, relationship: DeviceRelationship) -> Enrollm
 /// other record shape. A delegated record with no readable ceiling is empty,
 /// which fails closed for every capability.
 pub(crate) fn delegated_ceiling(record: &Value) -> Vec<String> {
-    if record["principalKind"].as_str() != Some("delegated") {
-        return Vec::new();
-    }
-    record["principalCeiling"]
-        .as_array()
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| entry.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    filament_peerloop::recv::store::delegated_ceiling(record).unwrap_or_default()
 }
 
 /// The record's stored caps at `now`: the `caps` list (a v1 record with no
@@ -779,7 +684,7 @@ pub(crate) fn delegated_ceiling(record: &Value) -> Vec<String> {
 /// No store, no device key, or an unreadable store: nothing is held.
 fn engine_access(
     dir: &std::path::Path,
-) -> (impl Fn(&[u8; 32], &str) -> bool, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> bool) {
+) -> (impl Fn(&[u8; 32], &str) -> Verdict, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> Option<u64>) {
     use filament_peerloop::access_store::PersistentAccessStore;
     use std::sync::Arc;
     let opened = Arc::new(
@@ -795,15 +700,16 @@ fn engine_access(
         .and_then(|_| crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path()))
         .and_then(|k| k.public_key_bytes().ok());
     let opened_for_cut = Arc::clone(&opened);
+    let opened_for_end = Arc::clone(&opened);
     let self_for_cut = self_key;
     let opened_for_grants = Arc::clone(&opened);
-    let grants = move |subject: &[u8; 32], capability: &str| {
+    let grants = move |subject: &[u8; 32], capability: &str| -> Verdict {
         let (Some(ps), Some(me), Some(verb)) = (
             opened_for_grants.as_ref().as_ref(),
             self_key.as_ref(),
             filament_peerloop::access_gate::verb_of_request(capability),
         ) else {
-            return false;
+            return Verdict::refused(tunlion_access::Reason::NoGrant);
         };
         filament_peerloop::access_gate::decide_in(
             ps.store(),
@@ -813,7 +719,6 @@ fn engine_access(
             &filament_peerloop::access_gate::use_ask(verb),
             filament_id::now_secs(),
         )
-        .allowed
     };
     let enrolled = move |subject: &[u8; 32]| {
         let Some(ps) = opened.as_ref().as_ref() else {
@@ -838,7 +743,13 @@ fn engine_access(
         let id = filament_peerloop::access_store::device_id(subject);
         engine.is_frozen(&id) || engine.is_cut_final(&id)
     };
-    (grants, enrolled, cut)
+    let enrol_end = move |subject: &[u8; 32]| {
+        let (Some(ps), Some(me)) = (opened_for_end.as_ref().as_ref(), self_key.as_ref()) else {
+            return None;
+        };
+        filament_peerloop::access_store::owner_enrol_end(ps.store(), Some(me), ps.local_state(), subject, filament_id::now_secs())
+    };
+    (grants, enrolled, cut, enrol_end)
 }
 
 
@@ -906,23 +817,70 @@ mod tests {
         assert!(core.devices().is_err());
     }
 
+    /// Whose device this is, is the access store's answer: a certificate
+    /// naming the owner does not make a device the owner's.
+    fn access_with(record: &Value, store: &DeviceStore, enrolled: bool, member_key: Option<[u8; 32]>) -> DeviceAccess {
+        project_with(
+            record,
+            store,
+            None,
+            &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
+            &move |_: &[u8; 32]| enrolled,
+            &|_: &[u8; 32]| false,
+            &|_: &[u8; 32]| None,
+            3,
+            &ProfileFacts::reduced(),
+            member_key,
+        )
+        .map(access_from_policy)
+        .unwrap()
+    }
+
+    fn relationship_with(record: &Value, store: &DeviceStore, enrolled: bool) -> DeviceRelationship {
+        access_with(record, store, enrolled, None).relationship
+    }
+
     #[test]
-    fn expired_personal_device_keeps_relationship_but_not_access() {
+    fn a_lapsed_certificate_blocks_an_invited_device_but_never_an_owner_device() {
         let root = tempfile::tempdir().unwrap();
         let store = DeviceStore::open(root.path());
         crate::owner_key::bootstrap_registry(root.path()).unwrap();
         let owner = filament_peerloop::owner_authority::load_owner_device_signer(root.path()).unwrap();
         let cert = DeviceCert::certify_with(&owner, [7; 32], 1, 1).unwrap();
         let record = json!({"label":"old-laptop", "deviceCert":cert.to_json()});
-        let device = project(&record, &store, 3).unwrap();
+        let device = access_with(&record, &store, true, None);
         assert_eq!(device.relationship, DeviceRelationship::Fleet);
-        assert_eq!(device.actions[1].state, AccessState::Blocked);
+        // An owner device is not expired by a certificate lapse (its Enrol decides,
+        // and owner devices may hold no certificate): the receive question stays
+        // the receiver's gate's.
+        assert_eq!(device.actions[1].state, AccessState::Unknown);
+        assert!(device.expires_at.is_none());
         // Personal and external invitations both have delegated bounds; those
         // bounds are not a relationship classification.
         let personal = json!({"label":"personal", "deviceCert":cert.to_json(), "principalKind":"delegated", "secret":"pair"});
-        assert_eq!(project(&personal, &store, 3).unwrap().relationship, DeviceRelationship::Fleet);
+        assert_eq!(relationship_with(&personal, &store, true), DeviceRelationship::Fleet);
+        // ...while an invited (delegated) device does expire with its certificate.
+        assert_eq!(project(&personal, &store, 3).unwrap().actions[1].state, AccessState::Blocked);
         let external = json!({"label":"external", "deviceCert":cert.to_json(), "principalKind":"delegated", "invitedAs":"person", "secret":"pair"});
-        assert_eq!(project(&external, &store, 3).unwrap().relationship, DeviceRelationship::Paired);
+        assert_eq!(relationship_with(&external, &store, true), DeviceRelationship::Paired);
+    }
+
+    #[test]
+    fn a_certificate_naming_the_owner_does_not_make_a_device_the_owners() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DeviceStore::open(root.path());
+        crate::owner_key::bootstrap_registry(root.path()).unwrap();
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(root.path()).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [7; 32], 1, 1).unwrap();
+        let certified = json!({"label":"laptop", "deviceCert":cert.to_json(), "secret":"pair"});
+        // The owner signed its certificate and the store never enrolled it.
+        assert_eq!(relationship_with(&certified, &store, false), DeviceRelationship::Paired);
+        // The store enrolled it: it is the owner's.
+        assert_eq!(relationship_with(&certified, &store, true), DeviceRelationship::Fleet);
+        // A key the owner enrolled with no certificate at all is the owner's too.
+        let keyed = json!({"label":"keyless", "secret":"pair"});
+        assert_eq!(access_with(&keyed, &store, true, Some([9; 32])).relationship, DeviceRelationship::Fleet);
+        assert_eq!(access_with(&keyed, &store, false, Some([9; 32])).relationship, DeviceRelationship::Paired);
     }
 
     #[test]
@@ -939,8 +897,14 @@ mod tests {
             delivery: DeliveryState { kind: DeliveryKind::NotTracked, at: None },
         };
         // The access engine allows this key a shell here.
-        let granted = |k: &[u8; 32], c: &str| *k == [7u8; 32] && c == "shell";
-        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| false, 10, &profile, None).unwrap();
+        let granted = |k: &[u8; 32], c: &str| {
+            if *k == [7u8; 32] && c == "shell" {
+                Verdict { allowed: true, reason: tunlion_access::Reason::Grant, until: None, ended: None }
+            } else {
+                Verdict::refused(tunlion_access::Reason::NoGrant)
+            }
+        };
+        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| false, &|_: &[u8; 32]| None, 10, &profile, None).unwrap();
         let terminal = &policy.actions[2];
         assert_eq!(terminal.action, ActionKind::Terminal);
         assert_eq!(terminal.state, AccessState::Pending);
@@ -966,9 +930,10 @@ mod tests {
             &record,
             &store,
             None,
-            &|_: &[u8; 32], _: &str| false,
+            &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
             &|_: &[u8; 32]| false,
             &|_: &[u8; 32]| false,
+            &|_: &[u8; 32]| None,
             10,
             &ProfileFacts::reduced(),
             None,
@@ -985,6 +950,45 @@ mod tests {
         assert_eq!(policy.actions[1].state, AccessState::Blocked);
         assert_eq!(policy.actions[1].source, PolicySource::EnrollmentCeiling);
         assert_eq!(policy.delivery.kind, DeliveryKind::NotTracked);
+    }
+
+    /// The list said "Admitted by the invitation ceiling" for a delegated
+    /// device whose ceiling covers shell even while the engine refused it (lockdown,
+    /// a `never`, a freeze). The engine's ending reasons win now, in the engine's
+    /// words; a missing grant is still no refusal for an invited device.
+    #[test]
+    fn a_delegated_device_the_engine_refuses_outright_is_not_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DeviceStore::open(root.path());
+        let record = json!({
+            "label":"guest",
+            "secret":"s".repeat(64),
+            "principalKind":"delegated",
+            "principalCeiling":["shell","mount"],
+            "principalExpires": 1_000_000u64,
+        });
+        let serving = ProfileFacts { serves_terminal: true, serves_folder: true, ..ProfileFacts::reduced() };
+        let with = |reason: tunlion_access::Reason| {
+            project_with(
+                &record,
+                &store,
+                None,
+                &move |_: &[u8; 32], _: &str| Verdict::refused(reason),
+                &|_: &[u8; 32]| false,
+                &|_: &[u8; 32]| false,
+                &|_: &[u8; 32]| None,
+                10,
+                &serving,
+                Some([7u8; 32]),
+            )
+            .unwrap()
+        };
+        let locked = with(tunlion_access::Reason::Lockdown);
+        assert_eq!(locked.actions[2].state, AccessState::Blocked, "{:?}", locked.actions[2]);
+        assert!(locked.actions[2].reason.to_lowercase().contains("lockdown"), "{}", locked.actions[2].reason);
+        let no_grant = with(tunlion_access::Reason::NoGrant);
+        assert_eq!(no_grant.actions[2].state, AccessState::Pending, "admitted by the ceiling, not a grant");
+        assert_eq!(no_grant.actions[2].source, PolicySource::EnrollmentCeiling);
     }
 
     #[test]
@@ -1093,6 +1097,73 @@ mod tests {
             Err(CoreError::Usage(m)) => assert!(m.contains("owner") && m.contains("dovm"), "{m}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A joined spoke holds a certified sibling's record before its synced
+    /// store enrols that sibling. Until the enrolment arrives the sibling is
+    /// the pairing it was (not one of the owner's devices); once the store
+    /// holds the `Enrol` it reads Fleet, with no change to the record. The
+    /// enrolment reaching a spoke is the sync's work (dst_l3
+    /// `an_announce_before_membership_is_judged_again_and_a_removed_device_never_routes`
+    /// runs it through the simulator); this is the label reading it.
+    #[test]
+    fn a_certified_sibling_reads_fleet_once_the_synced_store_enrols_it() {
+        use tunlion_objects::{CredKind, Credential, Object, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        let dir = tempfile::tempdir().unwrap();
+        let me = filament_peerloop::recv::store::OverlayKey::new(
+            dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE),
+        )
+        .public_key_bytes()
+        .unwrap();
+        let sibling = [0x5bu8; 32];
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+        let insert = |objects: Vec<Object>| {
+            let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(dir.path()).unwrap();
+            for o in objects {
+                ps.insert_signed(&by_owner(o)).unwrap();
+            }
+            ps.record_heard(filament_peerloop::access_store::now_utc_secs()).unwrap();
+        };
+        {
+            let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(dir.path()).unwrap();
+            ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        }
+        let cred = Credential { kind: CredKind::Phrase, key: pk.clone(), label: "phrase".into(), held_on: None };
+        insert(vec![
+            Object::Genesis { cred },
+            Object::Mesh { window: 7 * 24 * 3600, until: None },
+            Object::Enrol { device: me, until: None, name: Some("spoke".into()) },
+        ]);
+        {
+            let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(dir.path()).unwrap();
+            ps.mark_setup_complete_and_activate(&me).unwrap();
+        }
+        // The spoke holds the sibling's record and the owner's certificate on it.
+        let cert = DeviceCert { device_pub: sibling, user_pub: [1; 32], expires: u64::MAX / 2, issued: 1, sig: [0; 64] };
+        DeviceStore::open(dir.path())
+            .with_devices_mut(|records| {
+                records.push(json!({"label": "sibling", "secret": "pair", "deviceKey": hex::encode(sibling), "deviceCert": cert.to_json()}));
+                Ok(())
+            })
+            .unwrap();
+        let core = Core::open(dir.path()).unwrap();
+        let key = hex::encode(sibling);
+        let relationship = |core: &Core| {
+            core.devices()
+                .unwrap()
+                .into_iter()
+                .find(|d| d.device_key.as_deref() == Some(key.as_str()))
+                .map(|d| d.relationship)
+        };
+        // Before the sync: certified, not enrolled, so not the owner's device.
+        assert_eq!(relationship(&core), Some(DeviceRelationship::Paired));
+        // The sync brings the enrolment into the store.
+        insert(vec![Object::Enrol { device: sibling, until: None, name: Some("sibling".into()) }]);
+        assert_eq!(relationship(&core), Some(DeviceRelationship::Fleet));
     }
 
     /// An owner's Freeze cuts a device in the access engine; the list says

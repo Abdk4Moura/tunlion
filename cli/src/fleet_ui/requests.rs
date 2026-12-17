@@ -154,11 +154,7 @@ pub fn render_empty() -> String {
 
 /// Render the approve guard for deliberate access.
 pub fn render_approve_guard(request_id: u64, cap: &str) -> String {
-    let label = if cap == "shell" {
-        "OWNER-EQUIVALENT shell (can act as you)"
-    } else {
-        cap
-    };
+    let label = filament_peerloop::owner_words::capability_name(cap);
     format!(
         "{err} request {request_id} asks for {label}, which is deliberate access. Name it and bound it:\n  {fix}",
         err = ui::paint(Tone::Err, ui::glyph_err()),

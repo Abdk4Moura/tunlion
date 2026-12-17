@@ -69,8 +69,10 @@ start() { T up --detach >>"$EV/mac.log" 2>&1; }
 stop() { T down --yes >>"$EV/mac.log" 2>&1; sleep 2; }
 
 # ---- join ------------------------------------------------------------------
-chmod 600 "$INV/mac.key"   # an artifact download is world-readable; join refuses that
-T join --invite-file "$INV/mac.key" --name "$MAC_NAME" >>"$EV/mac.log" 2>&1 || { rec join FAIL "join"; exit 1; }
+# The owner's owned join key: the daemon redeems it on `up` and this Mac is one
+# of the owner's devices, under the name the key carries.
+TUNLION_JOIN_KEY="$(cat "$INV/mac.key")" T up --detach >>"$EV/mac.log" 2>&1 || { rec join FAIL "up with the owned join key"; exit 1; }
+stop
 T set explicit-only on >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only on"
 
 # ---- fallback: no helper ----------------------------------------------------
@@ -141,7 +143,7 @@ probe() { curl -fsS --max-time 20 -g "http://[$PEER_V6]:8766/probe/$MY_V6/$1" | 
 python3 -m http.server 9081 --bind 127.0.0.1 >"$EV/srv-9081.log" 2>&1 & S1=$!
 python3 -m http.server 8082 --bind :: >"$EV/srv-8082.log" 2>&1 & S2=$!
 sleep 1
-T expose 8081 --to 127.0.0.1:9081 >>"$EV/mac.log" 2>&1
+T expose 8081 --to 127.0.0.1:9081 --peer mine >>"$EV/mac.log" 2>&1
 sleep 4
 rc=$(probe 8081); [ "$rc" = 0 ] && rec inbound-allowed PASS "peer reaches exposed :8081 (curl rc 0)" || rec inbound-allowed FAIL "curl rc $rc"
 # Diagnostic only: whether a local app reaches this Mac's own overlay address.

@@ -25,7 +25,7 @@ use filament_peerloop::recv::ports::{
     CertRenewal, RawMode, RecvDaemon, RecvIdentity, RecvPrompt, RecvServers,
 };
 use filament_peerloop::recv::store::{
-    effective_principal_deadline, DeviceStore, OverlayKey, PRINCIPAL_STATE_LAPSED,
+    effective_principal_deadline, principal_revoked, DeviceStore, OverlayKey, PRINCIPAL_STATE_LAPSED,
     PRINCIPAL_STATE_REVOKED,
 };
 use filament_peerloop::recv::MeshTunnel;
@@ -116,18 +116,7 @@ fn trusted_owner_pub(store: &DeviceStore, overlay: &OverlayKey) -> Option<[u8; 3
 
 fn delegated_access_for(store: &DeviceStore, device_pub: &[u8; 32]) -> Option<DelegatedAccess> {
     let record = store.devices_find_by_device_pub(device_pub)?;
-    if record["principalKind"].as_str() != Some("delegated") {
-        return None;
-    }
-    let ceiling = record["principalCeiling"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let ceiling = filament_peerloop::recv::store::delegated_ceiling(&record)?;
     let cert_expires = filament_peerloop::recv::store::record_cert(&record)
         .map(|c| c.expires)
         .unwrap_or(0);
@@ -137,7 +126,7 @@ fn delegated_access_for(store: &DeviceStore, device_pub: &[u8; 32]) -> Option<De
         record["lastSeen"].as_u64(),
         record["principalMaxOffline"].as_u64(),
     );
-    if record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED) {
+    if principal_revoked(&record) {
         deadline = 0;
     } else if record["principalState"].as_str() == Some(PRINCIPAL_STATE_LAPSED) {
         let at = record["lapsedAt"].as_u64().unwrap_or(0);
@@ -862,27 +851,16 @@ impl RecvDaemon for CoreDaemon {
         // A `Ping` only reads the link this engine already holds, the same
         // answer `tunlion reach` gets from a CLI daemon. Every stream-opening
         // request stays refused.
-        #[cfg(unix)]
-        {
-            if matches!(req.kind, filament_peerloop::control::ReqKind::Ping { .. }) {
-                filament_peerloop::daemon_ctl::handle_warm_ping(conn, req).await;
-                return;
-            }
+        if matches!(req.kind, filament_peerloop::control::ReqKind::Ping { .. }) {
+            filament_peerloop::daemon_ctl::handle_warm_ping(conn, req).await;
+            return;
         }
-        #[cfg(not(unix))]
-        let _ = conn;
         Self::reject(req, "warm-link reuse");
     }
     /// The engine's passive snapshot of links whose peer is present now (the
     /// one `tunlion devices` reads for "online"); it probes nothing.
     async fn list_warm(&mut self, req: filament_peerloop::control::Req, conn: &Conn) {
-        #[cfg(unix)]
         filament_peerloop::daemon_ctl::handle_list_warm(conn, req).await;
-        #[cfg(not(unix))]
-        {
-            let _ = conn;
-            Self::reject(req, "warm-link listing");
-        }
     }
     async fn mount(&mut self, req: filament_peerloop::control::Req, _server: &str, _relay: bool) {
         Self::reject(req, "mount");

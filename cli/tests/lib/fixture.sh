@@ -97,9 +97,21 @@ declare_known_red_summary() {
 }
 
 FIX_PIDS=()
+# A signal ends the gate through its EXIT trap (fixture_cleanup), never around it.
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 fixture_cleanup() {
-  local rc=$? p
+  local rc=$? p f
   backend_stop "${BACKEND_PID:-}"
+  # Every daemon the gate started, detached ones included (`up --detach` is not
+  # in FIX_PIDS): each config dir under $WORK holds its daemon's up.pid. On a
+  # pass, a failure or a signal alike, none outlives the gate.
+  if [ -n "${WORK:-}" ] && [ -d "$WORK" ]; then
+    while IFS= read -r f; do
+      p=$(cat "$f" 2>/dev/null)
+      [ -n "$p" ] && kill "$p" 2>/dev/null && FIX_PIDS+=("$p")
+    done < <(find "$WORK" -maxdepth 4 -name up.pid 2>/dev/null)
+  fi
   for p in "${FIX_PIDS[@]:-}"; do kill "$p" 2>/dev/null; done
   for p in "${FIX_PIDS[@]:-}"; do
     for _ in $(seq 1 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.25; done
@@ -169,9 +181,14 @@ enroll_delegate() {
     || fixture_die "setup: naming $name failed"
   local verbs=() prev=""
   for a in "$@"; do
-    case "$prev" in --allow) IFS=, read -r -a verbs <<<"$a" ;; esac
-    case "$a" in --allow=*) IFS=, read -r -a verbs <<<"${a#--allow=}" ;; esac
-    prev=$a
+    case "$prev" in
+      --allow) IFS=, read -r -a verbs <<<"$a"; prev=""; continue ;;
+    esac
+    case "$a" in
+      --allow) prev=$a ;;
+      --allow=*) IFS=, read -r -a verbs <<<"${a#--allow=}" ;;
+      *) fixture_die "setup: enroll_delegate takes --allow only (got '$a'); a time limit is ACCESS_UNTIL=<unix secs> on the owner's grant" ;;
+    esac
   done
   access_allow "$DA" "$ddir" "${verbs[@]}" >"$WORK/$name-access.log" 2>&1 \
     || fixture_die "setup: access for $name failed: $(tail -3 "$WORK/$name-access.log" | tr '\n' ' ')"

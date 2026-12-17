@@ -17,7 +17,16 @@ pub(crate) fn not_told_words(members: &[([u8; 32], String)], confirmed: &[[u8; 3
         .collect();
     names.sort_unstable();
     names.dedup();
-    (!names.is_empty()).then(|| format!("not told yet: {} (they hear it when they next reach this mesh)", names.join(", ")))
+    let n = names.len();
+    (n > 0).then(|| {
+        format!(
+            "{n} device{} will get the change when {} reconnect{}: {}",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "it" } else { "they" },
+            if n == 1 { "s" } else { "" },
+            names.join(", ")
+        )
+    })
 }
 
 fn keys_of(reply: &serde_json::Value, field: &str) -> Vec<[u8; 32]> {
@@ -68,7 +77,8 @@ mod tests {
         let members = vec![(a, "boxa".to_string()), (b, "boxb".to_string()), (c, "boxc".to_string())];
         assert_eq!(not_told_words(&members, &[a, b, c]), None);
         let words = not_told_words(&members, &[b]).unwrap();
-        assert!(words.starts_with("not told yet: boxa, boxc"), "{words}");
+        assert_eq!(words, "2 devices will get the change when they reconnect: boxa, boxc");
+        assert_eq!(not_told_words(&members, &[a, b]).unwrap(), "1 device will get the change when it reconnects: boxc");
         assert!(!words.contains("boxb"), "{words}");
     }
 }

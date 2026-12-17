@@ -31,7 +31,7 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::ui;
@@ -321,17 +321,6 @@ pub fn registry() -> &'static [Setting] {
             help: "Peers to keep connected (comma-separated names). These stay warm for instant ssh/ping. Recently-used peers are also kept warm automatically (last 5).",
         },
         Setting {
-            key: "auto-warm",
-            aliases: &["warm-all"],
-            store: "auto-warm",
-            kind: Kind::Bool,
-            default: "on",
-            scope: ScopeKind::GlobalOnly,
-            env: Some("TUNLION_AUTO_WARM"),
-            daemon: true,
-            help: "Keep a live link to every online paired peer so ssh/pty/ping are instant (Tailscale-style). Turn off to connect on demand only (while the overlay is on it keeps links warm whatever this says). Capped by warm-max.",
-        },
-        Setting {
             key: "warm-max",
             aliases: &[],
             store: "warm-max",
@@ -340,7 +329,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: Some("TUNLION_WARM_MAX"),
             daemon: true,
-            help: "Auto-warm at most this many online peers (most recently used win). Others stay discoverable via signaling and connect on demand.",
+            help: "Keep at most this many online peers warm (most recently used win). Others stay discoverable via signaling and connect on demand.",
         },
         Setting {
             key: "auto-proxy",
@@ -789,7 +778,15 @@ fn canonicalize(s: &Setting, raw: &str) -> Result<String> {
             if !writable {
                 bail!("{} is not writable (or its parent does not exist)", probe.display());
             }
-            Ok(raw.to_string()) // store as given (keep ~ portable)
+            // Stored absolute: a relative value is resolved against the
+            // directory `set` ran in, never left for the daemon's own working
+            // directory to reinterpret. `~/` stays as given (portable, and
+            // already anchored at the home directory).
+            if raw.starts_with("~/") || Path::new(raw).is_absolute() {
+                Ok(raw.to_string())
+            } else {
+                Ok(crate::identity_flow::absolute_path(Path::new(raw))?.display().to_string())
+            }
         }
         Kind::Str if s.key == "shell-user" => validate_lend(raw),
         Kind::Str => {
@@ -995,6 +992,13 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
             peer_save(&m)?;
         }
         None => global_put(s.store, &stored)?,
+    }
+    // The inbox a person names exists from the moment it is set, as the one
+    // setup records does: a send that lands before the daemon restarts
+    // never finds it missing.
+    if s.key == "drop-dir" {
+        let dir = expand_tilde(&new);
+        crate::platform::create_inbox_dir(&dir).with_context(|| format!("create the inbox {}", dir.display()))?;
     }
     Ok(Change { key: s.key, old, new, scope: scope_str, daemon: s.daemon })
 }

@@ -175,12 +175,38 @@ pub fn accounts_words(a: &Option<tunlion_objects::Accounts>) -> String {
     }
 }
 
-pub fn verb_words(v: &Verb) -> &'static str {
+/// What a verb lets its holder do, as an action ("send files"). The one place
+/// these three are spelled: the sentences that follow ("... to", "... on") and
+/// the cards and grant lines all build on it.
+pub fn verb_action(v: &Verb) -> &'static str {
     match v {
-        Verb::Files => "send files to",
-        Verb::Folders => "open folders on",
-        Verb::Shell => "open a shell on",
+        Verb::Files => "send files",
+        Verb::Folders => "open folders",
+        Verb::Shell => "open a shell",
     }
+}
+
+/// The action with the word that joins it to a device: "send files to".
+pub fn verb_words(v: &Verb) -> String {
+    let joint = match v {
+        Verb::Files => "to",
+        Verb::Folders | Verb::Shell => "on",
+    };
+    format!("{} {joint}", verb_action(v))
+}
+
+/// A capability named for a person: `shell` is owner-equivalent and says so;
+/// every other one is its own name.
+pub fn capability_name(cap: &str) -> String {
+    match cap {
+        "shell" => "OWNER-EQUIVALENT shell (can act as you)".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The capabilities an enrolment carries, as one line.
+pub fn capability_summary(caps: &[String]) -> String {
+    caps.iter().map(|c| capability_name(c)).collect::<Vec<_>>().join(", ")
 }
 
 /// Who a grant is from, in words. Pure apart from `names`.

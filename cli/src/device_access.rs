@@ -25,16 +25,13 @@ pub(crate) fn device_access_json(record: &Value, now: u64) -> Value {
     let name = filament_peerloop::recv::store::record_label(&record).unwrap_or("");
     let cert = filament_peerloop::recv::store::record_cert(&record);
     let delegated = crate::identity_state::delegated_access_from_record(record);
-    let revoked = record["certRevoked"].as_bool() == Some(true)
-        || record["principalState"].as_str() == Some(crate::PRINCIPAL_STATE_REVOKED);
+    let revoked = crate::device_view::record_is_revoked(record);
     let lapsed = record["principalState"].as_str() == Some(crate::PRINCIPAL_STATE_LAPSED);
     // The owner's signed objects first: a device they removed or froze is that,
     // whatever its pairing record still says.
     let standing = cert.as_ref().map(|c| crate::device_names::standing_here(&c.device_pub));
-    let state = if standing == Some(filament_peerloop::access_store::Standing::Removed) {
-        "removed"
-    } else if standing == Some(filament_peerloop::access_store::Standing::Frozen) {
-        "frozen"
+    let state = if let Some(word) = standing.and_then(|s| s.word()) {
+        word
     } else if revoked {
         "revoked"
     } else if delegated.as_ref().is_some_and(|a| a.expired(now)) {

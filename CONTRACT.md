@@ -1005,7 +1005,7 @@ stream kinds are refused, never misinterpreted.
   named-pipe claim.
 - WARM EXEC STANDBY: the daemon, not each CLI, owns warm-link lifetime. A warm
   exec feeds the daemon's existing warm-hold LRU (`note_warm_use`); the
-  default `auto-warm` tier and `warm-max` cap remain the only pool, so exec
+  auto tier and `warm-max` cap remain the only pool, so exec
   never creates an unbounded background fleet. A per-exec idle TTL/drop is a
   follow-up, not part of this rule.
 - WARM SEND (sender side, Unix): `send --to <paired device>` first asks the

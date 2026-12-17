@@ -8,7 +8,6 @@ use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-#[cfg(unix)]
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -20,9 +19,8 @@ use tokio::sync::mpsc;
 /// `spawn_stdin_reader`). `pending` preserves an input chunk pulled just as the
 /// warm socket died so the cold reattach re-sends it. Returns when the socket's
 /// remote half closes (warm session over: a drop OR a clean shell exit).
-#[cfg(unix)]
 async fn pump_warm_pty_stdio(
-    sock: tokio::net::UnixStream,
+    sock: tunlion_client::ControlStream,
     stdin_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     pending: &mut Option<Vec<u8>>,
     received: &mut u64,
@@ -64,9 +62,8 @@ async fn pump_warm_pty_stdio(
 /// Pump a one-shot warm pty: stream output to stdout until the command exits.
 /// No raw mode, no SIGWINCH, no interactive features. Forwards stdin to match
 /// cold path parity (supports `echo hi | tunlion shell peer -- cat`).
-#[cfg(unix)]
 async fn pump_warm_pty_one_shot(
-    sock: tokio::net::UnixStream,
+    sock: tunlion_client::ControlStream,
     stdin_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     pending: &mut Option<Vec<u8>>,
 ) -> Result<()> {
@@ -379,7 +376,7 @@ enum PtyOutcome {
     Dropped,
     /// The acceptor refused the open with an explicit reason (no shell cap,
     /// acceptor off, stream cap, ...). Nonzero, print the reason.
-    Refused(String),
+    Refused(filament_peerloop::refusal::Refused),
     /// The stream closed (or never answered) before we could confirm the peer
     /// opened a shell. Nonzero, with a weaker sentence rather than a confident
     /// wrong one.
@@ -755,7 +752,7 @@ async fn pty_attach_once(
     ticker.tick().await; // consume the immediate tick
     let mut stdin_done = false; // fd0 hit EOF: stop reading it, keep pumping stdout
     let dropped;
-    let mut close_reason: Option<String> = None;
+    let mut close_reason: Option<filament_peerloop::refusal::Refused> = None;
     let mut hangup_req = hangup.req.clone();
     // Cleared on every way out of this attach, `?` included.
     let _attached = AttachedMark::set(&hangup.attached);
@@ -830,17 +827,14 @@ async fn pty_attach_once(
     pump.abort();
     // A link the peer cut ends every stream on it: that is a refusal with the
     // peer's reason, never a clean exit or a drop to reattach.
-    let close_reason = close_reason.or_else(|| {
-        mux.link_revoked()
-            .map(|v| v["reason"].as_str().unwrap_or("this device was cut off").to_string())
-    });
+    let close_reason = close_reason.or_else(|| mux.link_revoked().map(|v| filament_peerloop::refusal::Refused::from_revoked(&v)));
     match close_reason {
         // A resume that finds no session is the shell having exited: the
         // common case is `exit` in a shell opened over the warm link, which
         // hands off to this resume-only attach. Reported as a refusal it
         // printed "shell refused ... no such session", exited 1, and left the
         // terminal raw. It is a clean end.
-        Some(reason) if resume && reason.trim() == NO_SUCH_SESSION => Ok(PtyOutcome::Exited),
+        Some(reason) if resume && reason.reason.trim() == NO_SUCH_SESSION => Ok(PtyOutcome::Exited),
         // A mid-session denial (revoke): nonzero with the reason, never a clean
         // exit that would carry a `&&` pipeline forward (#223).
         Some(reason) => Ok(PtyOutcome::Refused(reason)),
@@ -863,7 +857,7 @@ enum WarmEnd {
 /// is the error the user sees; nothing recorded is treated as a drop.
 fn warm_end_from(end: Option<crate::ctl::WarmPtyEnd>) -> Result<WarmEnd> {
     match end {
-        Some(crate::ctl::WarmPtyEnd::Reason(reason)) => Err(anyhow!("{reason}")),
+        Some(crate::ctl::WarmPtyEnd::Reason(reason)) => Err(anyhow!("{}", reason.reason)),
         Some(crate::ctl::WarmPtyEnd::Exited) => Ok(WarmEnd::Exited),
         None => Ok(WarmEnd::Ended),
     }
@@ -900,8 +894,7 @@ impl ReconnectWindow {
 /// stdio to it - raw mode + SIGWINCH forwarded as a `resize` op. Returns
 /// `Some(result)` once it has handled the session (stdio EOF = shell exit or a
 /// warm-link drop -> we exit), or `None` when there is no warm link, so the caller
-/// falls through to the cold resumable path. Unix-only (the control socket is unix).
-#[cfg(unix)]
+/// falls through to the cold resumable path.
 async fn try_warm_pty(
     peer: &str,
     session: &str,
@@ -923,9 +916,9 @@ async fn try_warm_pty(
     let keep = named_session();
     let sock = match crate::ctl::try_pty_reason(peer, session, cols, rows, term, cmd, keep).await {
         Ok(sock) => sock,
-        Err(Some(reason)) if reason.starts_with("refused:") => {
-            let why = reason.trim_start_matches("refused:").trim();
-            return Some(Err(crate::access_ask::refused_from_reason("a shell", peer, why)));
+        Err(Some(tunlion_client::DaemonNo::Peer(said))) => {
+            let refused = crate::refusal::from_client(said);
+            return Some(Err(crate::access_ask::refused_from("a shell", peer, &refused)));
         }
         Err(_) => return None, // no warm path; the cold path is the right answer
     };
@@ -941,22 +934,31 @@ async fn try_warm_pty(
             }
             cooked.store(false, Ordering::Release);
         }
-        // Forward SIGWINCH as a `resize` control op (a fresh short connection each time).
-        let session_owned = session.to_string();
-        let winch = tokio::spawn(async move {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sig = match signal(SignalKind::window_change()) {
-                Ok(s) => s,
-                Err(_) => return,
-            };
-            while sig.recv().await.is_some() {
-                if let Ok((c, r)) = crossterm::terminal::size() {
-                    crate::ctl::try_resize(&session_owned, c, r).await;
+        // Forward SIGWINCH as a `resize` control op (a fresh short connection
+        // each time). Windows has no SIGWINCH, and its cold path forwards no
+        // resize either.
+        #[cfg(unix)]
+        let winch = {
+            let session_owned = session.to_string();
+            Some(tokio::spawn(async move {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sig = match signal(SignalKind::window_change()) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                while sig.recv().await.is_some() {
+                    if let Ok((c, r)) = crossterm::terminal::size() {
+                        crate::ctl::try_resize(&session_owned, c, r).await;
+                    }
                 }
-            }
-        });
+            }))
+        };
+        #[cfg(not(unix))]
+        let winch: Option<tokio::task::JoinHandle<()>> = None;
         let r = pump_warm_pty_stdio(sock, stdin_rx.get(), pending, received).await;
-        winch.abort();
+        if let Some(w) = winch {
+            w.abort();
+        }
         let r = match r {
             Ok(()) => warm_end_from(crate::ctl::warm_pty_end_reason(session).await),
             Err(error) => Err(error),
@@ -974,7 +976,7 @@ async fn try_warm_pty(
         let result = pump_warm_pty_one_shot(sock, stdin_rx.get(), pending).await;
         match result {
             Ok(()) => match crate::ctl::warm_pty_end_reason(session).await {
-                Some(crate::ctl::WarmPtyEnd::Reason(reason)) => Some(Err(anyhow::anyhow!("{reason}"))),
+                Some(crate::ctl::WarmPtyEnd::Reason(reason)) => Some(Err(anyhow::anyhow!("{}", reason.reason))),
                 // A one-shot is over whichever way its stream ended.
                 _ => Some(Ok(WarmEnd::Exited)),
             },
@@ -1110,7 +1112,6 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
     // only what this terminal has not shown yet.
     let mut received: u64 = 0;
 
-    #[cfg(unix)]
     if !relay {
         match try_warm_pty(
             peer,
@@ -1180,8 +1181,8 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // offers to ask on a terminal, or fails with the command that
                 // asks). Only before anything opened: a refusal of a REattach
                 // is the session ending, not a question to ask.
-                if !ever_connected && !warm_ended && crate::access_ask::is_askable_reason(&reason) {
-                    return Err(crate::access_ask::refused_from_reason("a shell", peer, &reason));
+                if !ever_connected && !warm_ended && crate::access_ask::is_askable(&reason) {
+                    return Err(crate::access_ask::refused_from("a shell", peer, &reason));
                 }
                 // The peer is up and said no. Nonzero with the reason; never a
                 // false success that would carry a `&&` pipeline forward.
@@ -1191,16 +1192,19 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // Lockdown: the spec's two lines replace the wire's, no list
                 // of fixes (requests spec 2.6), exit 4.
                 if let Some([first, files]) = crate::refusal::lockdown_refusal(peer, &reason) {
-                    crate::ui::problem(&format!("shell refused by '{peer}'"), &format!("{first}\n  {files}"), &[]);
+                    crate::ui::problem(&crate::refusal::refused_by("shell", peer), &format!("{first}\n  {files}"), &[]);
                     return Err(crate::exit_codes::exit_with(4));
                 }
                 // "serving is off". `refusal` maps each to its one fix, naming
                 // this device the way the peer knows it.
-                let hint = match crate::refusal::code_from_reason(&reason) {
+                let hint = match reason.code {
                     Some(code) => {
-                        let me = crate::refusal::name_from_reason(&reason)
+                        let me = reason
+                            .as_name
+                            .clone()
+                            .or_else(|| crate::refusal::name_from_reason(&reason.reason))
                             .unwrap_or_else(crate::display_name);
-                        let (text, cmd) = crate::refusal::remedy_from_reason(code, peer, &me, &reason);
+                        let (text, cmd) = crate::refusal::remedy_from_reason(code, peer, &me, &reason.reason);
                         match cmd {
                             Some(c) => format!(
                                 "{text} {}",
@@ -1217,8 +1221,8 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // A capacity refusal is not a missing grant: its reason already
                 // says what to do, and the grant hint would send the user to fix
                 // a permission they have (#927).
-                let steps = if is_capacity_refusal(&reason) { Vec::new() } else { vec![hint] };
-                crate::ui::problem(&format!("shell refused by '{peer}'"), &reason, &steps);
+                let steps = if is_capacity_refusal(&reason.reason) { Vec::new() } else { vec![hint] };
+                crate::ui::problem(&crate::refusal::refused_by("shell", peer), &reason.reason, &steps);
                 return Err(crate::exit_codes::exit_with(1));
             }
             Ok(PtyOutcome::Unconfirmed(reason)) => {
@@ -1279,7 +1283,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                         // answers an ask on the other side.
                         let facts = crate::refusal::peer_facts(peer);
                         crate::ui::problem(
-                            &format!("tunlion shell: '{peer}' refused the shell"),
+                            &format!("tunlion shell: {}", crate::refusal::refused_what(peer, "the shell")),
                             &reason,
                             &[
                                 format!(
@@ -1425,7 +1429,7 @@ mod reconnect_window_tests {
     fn warm_end_maps_exit_reason_and_unknown() {
         assert_eq!(warm_end_from(Some(WarmPtyEnd::Exited)).unwrap(), WarmEnd::Exited);
         assert_eq!(warm_end_from(None).unwrap(), WarmEnd::Ended, "unknown is a drop, resumed");
-        let err = warm_end_from(Some(WarmPtyEnd::Reason("revoked".into()))).unwrap_err();
+        let err = warm_end_from(Some(WarmPtyEnd::Reason(tunlion_client::PeerRefusal::plain("revoked")))).unwrap_err();
         assert_eq!(err.to_string(), "revoked");
     }
 }

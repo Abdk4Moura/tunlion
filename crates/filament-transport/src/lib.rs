@@ -30,5 +30,6 @@ pub mod heartbeat;
 pub mod hooks;
 pub mod http;
 pub mod lan;
+pub mod live;
 pub mod net;
 pub mod turn_bridge;

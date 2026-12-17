@@ -55,16 +55,28 @@ pub(crate) fn own_access_ended(cert: &identity::DeviceCert, ours: &[u8; 32], now
     (cert.device_pub == *ours && cert.expires != 0 && cert.expires <= now.saturating_add(1)).then_some(cert.expires)
 }
 
+/// The end the serving side named, once it is at or past `now` (one second of
+/// grace, as for a certificate's end).
+pub(crate) fn told_end_reached(told_end: Option<u64>, now: u64) -> Option<u64> {
+    told_end.filter(|e| *e != 0 && *e <= now.saturating_add(1))
+}
+
 /// The error for a link to `peer` that died while this device's own access had
 /// just ended. The serving side cuts the session and closes the link at its
 /// deadline; when the close outruns the cut message, the link loss is that cut,
 /// so it reads as the expiry (exit 4), never as an unreachable peer (exit 6).
-pub(crate) fn link_died_error(peer: &str, detail: &str) -> anyhow::Error {
-    match own_access_ended_at(identity::now_secs()) {
-        Some(at) => anyhow::anyhow!(
-            "'{peer}' refused to continue: {}",
-            crate::capability::expired_reason_for(at, None)
-        ),
+///
+/// `told_end` is the end the serving side named when it accepted the session
+/// (its `ends`): a grant of the owner's has no certificate end to read, so the
+/// end it was told is the one that counts, with the same second of grace.
+pub(crate) fn link_died_error(peer: &str, detail: &str, told_end: Option<u64>) -> anyhow::Error {
+    let now = identity::now_secs();
+    if let Some(at) = own_access_ended_at(now) {
+        return anyhow::anyhow!(crate::refusal::head(peer, "to continue", &crate::capability::expired_reason_for(at, None)));
+    }
+    // Only an exec asks this: the end it was told is its shell grant's.
+    match told_end_reached(told_end, now) {
+        Some(at) => anyhow::anyhow!(crate::refusal::head(peer, "to continue", &filament_peerloop::refusal::owner_grant_ended_reason("shell", at))),
         None => anyhow::anyhow!("link to '{peer}' died {detail}"),
     }
 }
@@ -184,30 +196,14 @@ pub(crate) fn no_identity(json: bool) -> anyhow::Error {
     reported(ExitKind::NoIdentity)
 }
 
-/// The identity, minted on first use (U1). A keypair is not a ceremony: the
-/// bails that read "no identity. Run `tunlion setup` first" route through here
-/// and proceed instead. Prints one past-tense line the ONE time the key is
-/// created, to stderr via `ui::say`, and nothing under `--json` (the envelope
-/// that could carry it as a data field is audit ticket 1; until then a prose
-/// line on a `--json` run is the defect `docs/agent-output-audit.md` names).
-///
-/// WHERE IT IS CALLED, and the rule behind the list: a verb mints only when it
-/// needs the key to do the job it was asked to do. `add --for` and both `grant`
-/// paths sign with it. `id` used to mint too, on the theory that the identity
-/// is its whole subject; that made `tunlion id` on a fresh machine create a key
-/// and then `tunlion join` refuse the machine for having one. A command that
-/// only looks never mints: `id` answers `no_identity` (exit 9) instead.
-/// The bare tour screen (`status_cmd::tour_cmd`) does NOT call this and must
-/// not: it is an inspect screen that renders whatever state it finds, so
-/// minting there would make `tunlion` with no arguments write a private key
-/// as a side effect of being looked at, and would make the screen FAIL on the
-/// two devices that cannot mint (a joined one, and one with the opt-out set).
-///
-/// What it deliberately does NOT do, because those ARE ceremonies and
-/// `tunlion setup` still owns them: name the device, choose the inbox, write
-/// a stored device cert, install the service, or touch anything outside the
-/// config dir. `local_device_cert()` mints the self-cert on demand, so an
-/// implicit identity pairs the same as an `setup`ed one.
+/// The owner-device signing key this device holds, for a verb that signs with
+/// it (`add --for`, both `grant` paths). It NEVER mints one: the owner key is
+/// made by `tunlion setup` and nowhere else (registry-only owner authority,
+/// a8e60322), because an owner key minted on the side would have no recovery
+/// phrase anyone saw. On a device with no identity (`Bootstrap`) it refuses
+/// with "no identity. Run `tunlion setup` first" (rc-polish gate A holds the
+/// sentence); a device holding only a passkey, or no owner authority, is told
+/// what it holds instead. A command that only looks never calls this.
 pub(crate) fn ensure_owner_device_signer(_json: bool) -> Result<ring::signature::Ed25519KeyPair> {
     let dir = settings::config_dir();
     match filament_peerloop::owner_authority::owner_authority(&dir) {
@@ -750,6 +746,22 @@ mod own_access_tests {
     /// link in the same moment. With our access ended, the link loss must read as
     /// the expiry (exit 4), not as an unreachable peer (exit 6).
     #[test]
+    fn a_link_lost_at_a_grants_told_end_is_denied_in_the_grants_words() {
+        let msg = format!("'laptop' refused to continue: {}", filament_peerloop::refusal::owner_grant_ended_reason("shell", 1000));
+        assert_eq!(crate::exit_codes::classify_text(&msg), crate::exit_codes::ExitKind::Denied, "{msg}");
+        assert!(!msg.contains("invitation"), "{msg}");
+    }
+
+    #[test]
+    fn the_end_we_were_told_counts_once_reached() {
+        assert_eq!(told_end_reached(Some(1000), 1000), Some(1000));
+        assert_eq!(told_end_reached(Some(1000), 999), Some(1000), "one second of grace");
+        assert_eq!(told_end_reached(Some(1000), 990), None, "not yet");
+        assert_eq!(told_end_reached(None, 2000), None);
+        assert_eq!(told_end_reached(Some(0), 2000), None);
+    }
+
+    #[test]
     fn a_link_lost_after_our_access_ended_is_denied_not_unreachable() {
         let msg = format!(
             "'laptop' refused to continue: {}",
@@ -758,5 +770,55 @@ mod own_access_tests {
         assert_eq!(crate::exit_codes::classify_text(&msg), crate::exit_codes::ExitKind::Denied);
         let plain = "link to 'laptop' died during exec (the connection is closed)";
         assert_eq!(crate::exit_codes::classify_text(plain), crate::exit_codes::ExitKind::Unreachable);
+    }
+}
+
+/// The inbox `setup` records: always absolute. With HOME set (and no other
+/// choice) it is `~/Tunlion`. With HOME unset, an explicit config dir is a
+/// complete location this invocation owns, so the inbox goes under it
+/// (`<config dir>/inbox`) and the password database is not consulted. With
+/// neither there is no right default: refuse and say how to choose. Pure over
+/// its inputs and the current directory (a relative config dir is made
+/// absolute against it).
+pub(crate) fn setup_inbox(home_known: bool, config_fallback: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
+    match config_fallback {
+        Some(dir) => Ok(absolute_path(&dir)?.join("inbox")),
+        None if home_known => Ok(crate::default_drop_dir()),
+        None => Err(anyhow::anyhow!(
+            "cannot choose an inbox: HOME is not set and no config directory was given. Set HOME or TUNLION_CONFIG_DIR, or first choose where received files go with `tunlion set drop-dir` and an absolute directory",
+        )),
+    }
+}
+
+/// `p` made absolute against the current directory (what a person typing a
+/// relative path meant). A stored relative path would name a different
+/// directory from every directory the daemon is started in.
+pub(crate) fn absolute_path(p: &std::path::Path) -> Result<std::path::PathBuf> {
+    if p.is_absolute() {
+        return Ok(p.to_path_buf());
+    }
+    Ok(std::env::current_dir()
+        .map_err(|e| anyhow::anyhow!("cannot resolve the relative path {}: the current directory is unreadable: {e}", p.display()))?
+        .join(p))
+}
+
+#[cfg(test)]
+mod setup_inbox_tests {
+    use super::{absolute_path, setup_inbox};
+    use std::path::PathBuf;
+
+    /// `env -u HOME tunlion setup` with a config dir puts the inbox under it;
+    /// with no home anywhere it refuses; whatever it records is absolute.
+    #[test]
+    fn setup_never_records_a_relative_inbox() {
+        let cfg = std::env::temp_dir().join("cfg-fallback");
+        assert_eq!(setup_inbox(false, Some(cfg.clone())).unwrap(), cfg.join("inbox"));
+        assert_eq!(setup_inbox(true, Some(cfg.clone())).unwrap(), cfg.join("inbox"), "HOME unset: the config dir, not the password database");
+        let rel = setup_inbox(false, Some(PathBuf::from("rel-cfg"))).unwrap();
+        assert_eq!(rel, std::env::current_dir().unwrap().join("rel-cfg").join("inbox"));
+        let err = setup_inbox(false, None).unwrap_err().to_string();
+        assert!(err.contains("HOME is not set"), "{err}");
+        assert!(setup_inbox(true, None).unwrap().is_absolute());
+        assert_eq!(absolute_path(&PathBuf::from("x")).unwrap(), std::env::current_dir().unwrap().join("x"));
     }
 }

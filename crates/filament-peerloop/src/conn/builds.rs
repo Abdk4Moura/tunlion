@@ -2190,6 +2190,22 @@ impl Conn {
         self.builds.detour_attempts.remove(pid);
     }
 
+    /// Is another sid of `pid`'s device (the same uid) up now? Then `pid`
+    /// is the device's earlier process, and nothing will answer on it.
+    fn restarted_as_another_sid(&self, pid: &str) -> bool {
+        let Some(uid) = self.links.get(pid).and_then(|l| l.uid.as_deref()) else {
+            return false;
+        };
+        self.links.iter().any(|(sid, other)| {
+            sid != pid
+                && other.uid.as_deref() == Some(uid)
+                && matches!(
+                    self.link_liveness(sid),
+                    crate::link_manager::liveness::Liveness::Up { .. }
+                )
+        })
+    }
+
     /// `Ev::RetryLink`: the backoff `on_stuck` scheduled has elapsed. Re-check
     /// that the stuck attempt is still the link's CURRENT one (nothing
     /// replaced, dropped or recovered it meanwhile), then rebuild it. Returns
@@ -2223,6 +2239,19 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: STALL-LADDER-DEPARTED peer={pid} attempts={attempts}: \
                  it left signaling during the backoff, not rebuilding"
+            ));
+            self.end_stuck_ladder(pid, false);
+            return Ok(was_active);
+        }
+        // The device restarted: a newer sid of it is up, so this sid's process
+        // is gone and a rung toward it only gathers ICE candidates (sockets)
+        // for nothing. Supersession by the device ends the ladder, where a
+        // departure notice (above) may come much later.
+        if self.restarted_as_another_sid(pid) {
+            let was_active = self.is_active(pid);
+            self.log.debug(&format!(
+                "tunlion: STALL-LADDER-SUPERSEDED peer={pid} attempts={attempts}: \
+                 a newer sid of the same device is up, not rebuilding"
             ));
             self.end_stuck_ladder(pid, false);
             return Ok(was_active);

@@ -914,13 +914,21 @@ fn access_root(bin: &Path, config_dir: &Path) -> PathBuf {
 }
 
 fn access_confirm(bin: &Path, config_dir: &Path, phrase: &Path) {
+    access_confirm_after(bin, config_dir, phrase, "");
+}
+
+/// [`access_confirm`], naming what ran before it when nothing was queued: the
+/// ceremony transcripts say why (an offer that ended, a refused enrolment).
+fn access_confirm_after(bin: &Path, config_dir: &Path, phrase: &Path, before: &str) {
     let words = std::fs::read(phrase).expect("read phrase");
-    access_cli(
+    let (code, out) = access_cli_ok(
         bin,
         config_dir,
         &["pending", "confirm", "--phrase-file", "-", "--yes", "--json"],
         Some(&words),
+        &[0, 2],
     );
+    assert!(code == 0, "nothing was queued to confirm on {}: {out}\n--ceremony before it--\n{before}", config_dir.display());
 }
 
 /// One code ceremony: the owner offers `add --for device --via code --json`
@@ -930,7 +938,13 @@ fn code_ceremony(bin: &Path, server: &str, owner: &Path, subject: &Path, expect_
     let mut offer = Command::new(bin);
     offer
         .env("TUNLION_CONFIG_DIR", owner)
-        .args(["--server", server, "--json", "add", "--for", "device", "--via", "code"]);
+        .args(["--server", server, "--json", "add", "--for", "device", "--via", "code"])
+        // `add --json` is a program showing the code: its stdin is held by the
+        // program, and a stdin that ends withdraws the code. This harness is that
+        // program, so it holds the pipe open until the child is dropped (a CI
+        // runner hands its children an already-closed pipe, which ended every code
+        // the moment it was minted).
+        .stdin(Stdio::piped());
     if let Some(k) = expect_key {
         offer.args(["--expect-key", k]);
     }
@@ -975,7 +989,7 @@ fn access_allow(bin: &Path, server: &str, config_dir: &Path, subject_dir: &Path,
     let first = code_ceremony(bin, server, config_dir, subject_dir, None);
     let subject = device_key_hex(subject_dir);
     let queued = code_ceremony(bin, server, config_dir, subject_dir, Some(&subject));
-    access_confirm(bin, config_dir, &phrase);
+    access_confirm_after(bin, config_dir, &phrase, &format!("--first--\n{first}\n--queued--\n{queued}"));
     let last = code_ceremony(bin, server, config_dir, subject_dir, Some(&subject));
     let o = Command::new(bin).env("TUNLION_CONFIG_DIR", config_dir).args(["devices", "--json"]).output().expect("devices");
     let v: Value = serde_json::from_slice(&o.stdout).expect("devices json");
@@ -1258,6 +1272,191 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
          fail-open hole.\nsend:\n{rev_out}\ndaemon log:\n{daemon_log}"
     );
     // Otherwise: FAIL-CLOSED-LOUD, the correct behaviour, and the test passes.
+}
+
+/// A: a member of B's mesh holding `verbs` on B (the owner's ceremony, as
+/// `revoked_device_direct_blocked_gets_no_fallback_access` sets it up), both
+/// daemons up, and A's daemon holding its link to B. `before_b` runs on B's
+/// config dir before its access store is made and before its daemon starts. Both control channels are the
+/// platform's own transport (a named pipe on Windows), which is what the warm
+/// cells below cross.
+fn daemons_with_a_held_link(h: &mut Harness, env: &[(&str, &str)], word: &str, verbs: &[&str], before_b: impl FnOnce(&Path)) {
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    live_pair(&bin, &server, env, &h.a_dir, &h.b_dir, &format!("{word}-p{:x}", std::process::id()));
+    h.stop_daemons();
+    // Before the access store is made: it reads B's saved shares.
+    before_b(&h.b_dir);
+    access_allow(&bin, &server, &h.b_dir, &h.a_dir, verbs);
+    let (daemon_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
+    h.daemon_a = Some(daemon_a);
+    h.daemon_a_log = log_a;
+    let (daemon_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
+    h.daemon_b = Some(daemon_b);
+    h.daemon_b_log = log_b;
+    assert!(
+        wait_for_line(&h.daemon_a_log, "warm-hold: established connection to 'test-b'", Duration::from_secs(90))
+            || wait_for_line(&h.daemon_a_log, "warm-hold: skip 'test-b'", Duration::from_secs(0)),
+        "A's daemon held no link to 'test-b' within 90s"
+    );
+}
+
+fn warm_cell_env() -> Vec<(&'static str, String)> {
+    vec![
+        ("TUNLION_DIRECT", "0".to_string()),
+        ("TUNLION_DIRECT_LOOPBACK_ONLY", std::env::var("TUNLION_DIRECT_LOOPBACK_ONLY").unwrap_or_else(|_| "1".into())),
+        ("TUNLION_L3_USERSPACE", "1".to_string()),
+    ]
+}
+
+/// `tunlion exec` rides the local daemon's held link: the request crosses the
+/// control channel (a named pipe on Windows), the daemon places it on its link
+/// to B, and the command's output and exit status come back byte-exact over
+/// the exec framing. Proven by A's daemon naming the placement, not inferred
+/// from the command having worked (a cold establish would also work).
+#[test]
+fn warm_exec_rides_the_daemon_link_over_the_control_channel() {
+    let mut h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    let owned = warm_cell_env();
+    let env: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    daemons_with_a_held_link(&mut h, &env, "warm-exec", &["shell"], |_| {});
+
+    // The binary itself is the command: it exists on every platform, at an
+    // absolute path, and prints a known line.
+    let mut exec = Command::new(&bin);
+    exec.envs(env.iter().map(|(k, v)| (*k, *v)))
+        .env("TUNLION_CONFIG_DIR", &h.a_dir)
+        .args(["--server", &server, "exec", "test-b", "--"])
+        .arg(&bin)
+        .arg("--version")
+        .stdin(Stdio::null());
+    let out = run_captured(exec, Duration::from_secs(90));
+    let daemon_log = h.daemon_a_log.lock().unwrap().join("\n");
+    assert!(
+        matches!(out.outcome, ChildOutcome::ExitedSuccess(_)),
+        "exec over the warm link failed ({:?}):\nstdout:\n{}\nstderr:\n{}\nA daemon log:\n{daemon_log}",
+        out.outcome,
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("tunlion"), "the remote command's stdout did not come back: {:?}", out.stdout);
+    // A member is placed by its key name; the line names the link's device.
+    let placed = daemon_log.lines().any(|l| l.contains("warm-exec: '") && l.contains(" placed on ") && l.contains("name=\"test-b\""));
+    assert!(
+        placed,
+        "the exec did not cross A's control channel onto its held link (a cold path also works, so the output alone proves nothing):\nA daemon log:\n{daemon_log}"
+    );
+}
+
+/// `tunlion forward` rides the local daemon's held link: each accepted
+/// connection is a control-channel request (a named pipe on Windows) the
+/// daemon bridges to an L2 stream to B's localhost. B shares the port with its
+/// members (`expose --peer mine`). The target speaks first, as sshd does, and
+/// then echoes, so bytes are proven in both directions.
+#[test]
+fn warm_forward_rides_the_daemon_link_over_the_control_channel() {
+    use std::net::{TcpListener, TcpStream};
+    let mut h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    let owned = warm_cell_env();
+    let env: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // The service on B's localhost (one host, so B's localhost is this test's).
+    let target = TcpListener::bind("127.0.0.1:0").expect("bind the target");
+    let rport = target.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for conn in target.incoming() {
+            let Ok(mut c) = conn else { return };
+            std::thread::spawn(move || {
+                let _ = c.write_all(b"hello from b\n");
+                let mut buf = [0u8; 256];
+                while let Ok(n) = c.read(&mut buf) {
+                    if n == 0 || c.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let lport = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+
+    let share = |dir: &Path| {
+        let saved = Command::new(&bin)
+            .env("TUNLION_CONFIG_DIR", dir)
+            .args(["expose", &rport.to_string(), "--peer", "mine"])
+            .output()
+            .expect("expose");
+        // With no daemon up yet `expose` exits nonzero by design; the share
+        // is saved either way, and that is what the store's setup reads.
+        let json = std::fs::read_to_string(dir.join("expose.json")).unwrap_or_default();
+        assert!(
+            json.contains(&rport.to_string()),
+            "B did not save the share of {rport}: {}{}",
+            String::from_utf8_lossy(&saved.stdout),
+            String::from_utf8_lossy(&saved.stderr)
+        );
+        access_cli(&bin, dir, &["set", "explicit-only", "off"], None);
+    };
+    daemons_with_a_held_link(&mut h, &env, "warm-fwd", &[], share);
+
+    let mut fwd = Command::new(&bin);
+    fwd.envs(env.iter().map(|(k, v)| (*k, *v)))
+        .env("TUNLION_CONFIG_DIR", &h.a_dir)
+        .args(["--server", &server, "forward", &format!("test-b:{rport}"), "--lport", &lport.to_string()])
+        .stdin(Stdio::null());
+    let live = spawn_captured(fwd).expect("spawn forward");
+    // Listening is what it says before anything connects: the ready line.
+    let ready = format!("localhost:{lport}");
+    let listening = (|| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            let (o, e) = live.snapshot();
+            if o.contains(&ready) || e.contains(&ready) {
+                return true;
+            }
+            if live.wait_stdout(Duration::from_millis(200), |t| t.contains(&ready).then_some(())).is_some() {
+                return true;
+            }
+        }
+        false
+    })();
+    let (fo, fe) = live.snapshot();
+    assert!(listening, "the forward never said it listens on {lport}:\nstdout:\n{fo}\nstderr:\n{fe}");
+
+    let mut c = TcpStream::connect(("127.0.0.1", lport)).expect("connect to the forward");
+    c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut got = Vec::new();
+    let mut byte = [0u8; 1];
+    while !got.ends_with(b"\n") {
+        match c.read(&mut byte) {
+            Ok(1) => got.push(byte[0]),
+            _ => break,
+        }
+    }
+    c.write_all(b"ping through the pipe\n").unwrap();
+    let mut echo = vec![0u8; "ping through the pipe\n".len()];
+    let echoed = c.read_exact(&mut echo).is_ok();
+    drop(c);
+    let out = live.wait_until(Duration::from_millis(0));
+    let daemon_log = h.daemon_a_log.lock().unwrap().join("\n");
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        "hello from b\n",
+        "B's service did not reach the forwarded connection:\nforward stderr:\n{}\nA daemon log:\n{daemon_log}",
+        out.stderr
+    );
+    assert!(echoed && echo == b"ping through the pipe\n", "bytes did not come back through the forward: {:?}", String::from_utf8_lossy(&echo));
+    let placed = daemon_log
+        .lines()
+        .any(|l| l.contains("warm-open: '") && l.contains(&format!(" port {rport} placed on ")) && l.contains("name=\"test-b\""));
+    assert!(
+        placed,
+        "the forward did not cross A's control channel onto its held link:\nforward stderr:\n{}\nA daemon log:\n{daemon_log}",
+        out.stderr
+    );
 }
 
 /// The backend's `TEL {...}` events, parsed, in the order it printed them.
@@ -1833,7 +2032,6 @@ fn set_with_piped_streams_keeps_the_scripted_contract() {
             "TUNLION_SERVER",
             "TUNLION_SHELL",
             "TUNLION_WARM_PEERS",
-            "TUNLION_AUTO_WARM",
             "TUNLION_WARM_MAX",
             "TUNLION_AUTO_PROXY",
             "TUNLION_LOG",
@@ -2077,7 +2275,7 @@ fn warm_all_makes_first_contact_warm() {
     access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"]);
 
     // Phase 2: Restart daemons so they come up with each other as known devices.
-    // Stock config: no tun-addr, no warm-peers, no TUNLION_AUTO_WARM override.
+    // Stock config: no tun-addr, no warm-peers.
     eprintln!("warm_all: restarting daemons with stock config");
     if let Some(ref mut c) = h.daemon_a { let _ = c.kill(); let _ = c.wait(); }
     if let Some(ref mut c) = h.daemon_b { let _ = c.kill(); let _ = c.wait(); }
@@ -2113,7 +2311,7 @@ fn warm_all_makes_first_contact_warm() {
     assert!(
         link_held,
         "warm-hold did not establish a link to 'test-b' within 60s — \
-         the auto-warm setting may not be defaulting to ON"
+         every online paired peer is meant to be held"
     );
 
     // Wait for BOTH sides to have discovered each other before running ping.
@@ -2179,71 +2377,6 @@ fn warm_all_makes_first_contact_warm() {
     let ping_json2: serde_json::Value = serde_json::from_str(&ping_stdout2)
         .expect("ping 2 --json output is not valid JSON");
     assert_eq!(ping_json2["warm"], true, "second ping should still be warm, got: {ping_json2}");
-
-    // Phase 3: NEGATIVE CONTROL — auto-warm OFF
-    eprintln!("warm_all: testing negative control (auto-warm off)");
-    if let Some(ref mut c) = h.daemon_a { let _ = c.kill(); let _ = c.wait(); }
-    h.daemon_a = None;
-
-    // Spawn auto-warm-OFF daemon via custom Command (spawn_daemon_inner doesn't
-    // support TUNLION_AUTO_WARM override).
-    // No L3 overlay on this daemon: the overlay forces warm-all on (the
-    // routes ride those links, upkeep.rs), so the opt-out only holds without it.
-    let mut daemon_a_off = Command::new(&bin)
-        .env("TUNLION_CONFIG_DIR", &h.a_dir)
-        .env("TUNLION_LOG", "trace")
-        .env("TUNLION_AUTO_WARM", "0")
-        .env(
-            "TUNLION_DIRECT_LOOPBACK_ONLY",
-            std::env::var("TUNLION_DIRECT_LOOPBACK_ONLY")
-                .unwrap_or_else(|_| "1".into()),
-        )
-        .env("TUNLION_NAME", "test-a")
-        .arg("up")
-        .arg("--server")
-        .arg(&server)
-        .arg("--relay")
-        .arg("--dir")
-        .arg(h.a_dir.join("drops").to_str().unwrap())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn daemon a (auto-warm off)");
-    let log_a_off: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let log_a_off_clone = log_a_off.clone();
-    if let Some(stderr) = daemon_a_off.stderr.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                if let Ok(l) = line {
-                    eprintln!("[daemon-a-off stderr] {l}");
-                    if let Ok(mut log) = log_a_off_clone.lock() {
-                        log.push(l);
-                    }
-                }
-            }
-        });
-    }
-    if let Some(stdout) = daemon_a_off.stdout.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if let Ok(l) = line { eprintln!("[daemon-a-off] {l}"); }
-            }
-        });
-    }
-    h.daemon_a = Some(daemon_a_off);
-
-    // A device of a mesh runs the overlay (default: kernel TUN when available,
-    // else userspace), and the overlay routes over live links, so it keeps
-    // peers warm whatever `auto-warm` says. The product says so once, in the
-    // daemon's log, rather than silently ignoring the setting.
-    assert!(
-        wait_for_line(
-            &log_a_off,
-            "auto-warm is off, but the overlay is on",
-            Duration::from_secs(60),
-        ),
-        "auto-warm off on a mesh member: the daemon says the overlay keeps links warm"
-    );
 
     eprintln!("warm_all: all assertions passed ✓");
 }
@@ -3184,6 +3317,69 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
     assert!(join_objects_ok(&off, &off, local, peer, &["files"]).is_err(), "a grant on another device");
 }
 
+/// #211: the ready banner means the control socket ACCEPTS. A client that
+/// connects the instant the banner line appears (a mint arming the enrollment
+/// room, the desktop app, a test) is never refused. The daemon's stdout is read
+/// line by line; on the banner line the test connects at once, and again to ask
+/// `status` over it.
+#[test]
+fn the_up_banner_means_the_control_socket_accepts() {
+    use std::io::{BufRead, BufReader};
+    // The control channel's own transport: a unix socket, or the named pipe
+    // that up serves on Windows.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    // Each round is a fresh, set-up config dir: a daemon needs an identity.
+    for round in 0..3 {
+        let dir = h.work_dir.join(format!("banner{round}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let setup = Command::new(&bin)
+            .env("TUNLION_CONFIG_DIR", &dir)
+            .args(["setup", "--name", &format!("banner{round}"), "--posture", "files", "--phrase-out"])
+            .arg(h.work_dir.join(format!("banner{round}-recovery.txt")))
+            .arg("--yes")
+            .output()
+            .expect("setup");
+        assert!(setup.status.success(), "setup: {}", String::from_utf8_lossy(&setup.stderr));
+        let mut child = Command::new(&bin)
+            .env("TUNLION_CONFIG_DIR", &dir)
+            .env("TUNLION_L3_USERSPACE", "1")
+            .env("TUNLION_NAME", format!("banner{round}"))
+            .args(["up", "--userspace", "--server", &server, "--dir"])
+            .arg(dir.join("drops"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn daemon");
+        let sock = dir.join("control.sock");
+        let mut seen_banner = false;
+        let mut connected = None;
+        let stdout = child.stderr.take().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            eprintln!("[banner{round}] {line}");
+            if line.contains("tunlion up,") {
+                seen_banner = true;
+                connected = Some(rt.block_on(tunlion_client::ControlStream::connect(&sock)).map(|_| ()));
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                break;
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(seen_banner, "round {round}: the daemon never printed its banner");
+        assert!(
+            matches!(connected, Some(Ok(()))),
+            "round {round}: a client that connected the instant the banner appeared was refused: {connected:?}"
+        );
+    }
+}
+
 /// #210/advisor invariant, restated. It was: "a full join writes nothing into
 /// either access store" (both stores byte-identical). A join now records its
 /// introduction, so it is: a join adds only locally signed objects; the
@@ -3223,12 +3419,9 @@ fn join_does_not_change_the_access_store() {
     h.daemon_a = Some(child_a);
     h.daemon_a_log = log_a;
 
-    // #211: `up` prints its ready banner BEFORE its control socket accepts, and
-    // the mint's try_arm swallows a connect failure as None. A mint that races
-    // the socket produces an invitation nobody can ever claim. The PRODUCT bug
-    // is #211 (filed); this wait only keeps the test from tripping over it. The
-    // arm-success assertion below still fails loudly if the socket never came
-    // up, so the test cannot silently pass while the product cannot arm.
+    // #211 is fixed (the banner waits for the control socket; see
+    // `the_up_banner_means_the_control_socket_accepts`). This wait only keeps the
+    // cell from racing the file before the first check below.
     let ctl_sock = h.a_dir.join("control.sock");
     assert!(
         wait_for_file(&ctl_sock, Duration::from_secs(30)),

@@ -21,7 +21,6 @@ use crate::l2::mux::{serve_stream, Mux, PipeItem};
 /// which the peer sends UNPROMPTED, so the wait overlaps work we needed anyway.
 /// Only a black-holed link burns the whole window. Override with
 /// TUNLION_WARM_VERIFY_MS.
-#[cfg(unix)]
 pub fn warm_verify_window() -> std::time::Duration {
     let ms = std::env::var("TUNLION_WARM_VERIFY_MS")
         .ok()
@@ -124,7 +123,7 @@ async fn verify_first_frame(
 /// first inbound frame lands. `Err` on a zombie link (see `verify_first_frame`).
 /// Production goes through `open_stream_verified_reason` (the daemon must tell a
 /// refusal from a zombie); this flattening of it is what the zombie tests pin.
-#[cfg(all(unix, test))]
+#[doc(hidden)]
 pub async fn open_stream_verified(
     mux: &Arc<Mux>,
     rport: u16,
@@ -132,7 +131,7 @@ pub async fn open_stream_verified(
 ) -> Result<(u32, PipeItem, mpsc::Receiver<PipeItem>)> {
     match open_stream_verified_reason(mux, rport, verify).await {
         WarmOpen::Opened(sid, first, rx) => Ok((sid, first, rx)),
-        WarmOpen::Refused(reason) => Err(anyhow!("warm stream refused: {reason}")),
+        WarmOpen::Refused(reason) => Err(anyhow!("warm stream refused: {}", reason.reason)),
         WarmOpen::Unavailable(why) => Err(anyhow!("warm stream unavailable: {why}")),
         WarmOpen::Dead(e) => Err(e),
     }
@@ -148,7 +147,7 @@ pub async fn open_stream_verified(
 /// a caller must NOT drop the link for it; it may fall back to another path.
 pub enum WarmOpen {
     Opened(u32, PipeItem, mpsc::Receiver<PipeItem>),
-    Refused(String),
+    Refused(crate::refusal::Refused),
     Unavailable(String),
     Dead(anyhow::Error),
 }
@@ -170,10 +169,10 @@ pub async fn open_stream_verified_reason(
         // on_close records the reason BEFORE it closes the pipe the verify
         // reads, so a refusal is always visible here.
         Err(e) => match mux.take_close_err(sid).await {
-            Some(reason) if reason == crate::l2::mux::SID_IN_USE => {
+            Some(r) if r.reason == crate::l2::mux::SID_IN_USE => {
                 WarmOpen::Unavailable(sid_in_use_on_peer(sid))
             }
-            Some(reason) => WarmOpen::Refused(reason),
+            Some(r) => WarmOpen::Refused(r),
             None => WarmOpen::Dead(e),
         },
     }
@@ -184,7 +183,7 @@ pub enum MemberOpen {
     /// The peer acked: the sid, the inbound pipe and the ack frame.
     Opened(u32, mpsc::Receiver<PipeItem>, serde_json::Value),
     /// The peer answered with a refusal; the link is healthy.
-    Refused(String),
+    Refused(crate::refusal::Refused),
     /// This end could not use the link for it (its own sid table).
     Unavailable(String),
     /// The open never left, or the peer said nothing in `wait`: the link does
@@ -216,7 +215,7 @@ pub async fn open_member_stream(mux: &Arc<Mux>, mut open: serde_json::Value, wai
         }
         Ok(Ok(crate::l2::mux::OpenOutcome::ClosedWithoutAck)) => {
             mux.drop_stream(sid).await;
-            MemberOpen::Refused("connection closed by the peer".into())
+            MemberOpen::Refused(crate::refusal::Refused::plain("connection closed by the peer"))
         }
         Ok(Err(_)) | Err(_) => {
             mux.drop_stream(sid).await;
@@ -227,7 +226,6 @@ pub async fn open_member_stream(mux: &Arc<Mux>, mut open: serde_json::Value, wai
 
 /// Bridge a verified warm stream to the client `sock`, replaying the already-read
 /// `first` frame so no peer bytes are lost.
-#[cfg(unix)]
 pub async fn serve_verified_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mux: Arc<Mux>,
     sid: u32,
@@ -240,7 +238,6 @@ pub async fn serve_verified_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 's
 
 /// [`serve_verified_stream`] that returns the trailing close instead of
 /// sending it (see [`crate::l2::mux::serve_stream_until_close`]).
-#[cfg(unix)]
 pub async fn serve_verified_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mux: Arc<Mux>,
     sid: u32,
@@ -310,16 +307,14 @@ enum PtyOpenError {
 ///   carries err, so this is a CLEAN session end with no output (fast
 ///   `true`), never a denial: the caller accepts and closes at once so
 ///   the client reads EOF as a clean exit, mirroring the cold path.
-#[cfg(unix)]
 pub enum WarmPtyVerdict {
     Opened(u32, PipeItem, mpsc::Receiver<PipeItem>),
-    Refused(String),
+    Refused(crate::refusal::Refused),
     LinkDead,
     Unavailable(String),
     Silent,
 }
 
-#[cfg(unix)]
 pub async fn open_pty_stream_verified(
     mux: &Arc<Mux>,
     session: &str,
@@ -349,7 +344,7 @@ pub async fn open_pty_stream_verified(
             // flap (the mux entry dies with the link) -- fall back. Silent
             // close on a live link stays the legacy refusal.
             if let Some(reason) = mux.take_close_err(sid).await {
-                if reason == crate::l2::mux::SID_IN_USE {
+                if reason.reason == crate::l2::mux::SID_IN_USE {
                     WarmPtyVerdict::Unavailable(sid_in_use_on_peer(sid))
                 } else {
                     WarmPtyVerdict::Refused(reason)
@@ -375,9 +370,8 @@ pub async fn open_pty_stream_verified(
 }
 
 /// Bridge an already-opened L2 stream (`sid` + its inbound `rx`) to a local
-/// `stream` (the warm pty client's unix socket), running to completion (stream
+/// `stream` (the warm pty client's control stream), running to completion (stream
 /// EOF or peer FIN). The daemon's warm-pty path uses this after a verified open.
-#[cfg(unix)]
 pub async fn serve_opened_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mux: Arc<Mux>,
     sid: u32,
@@ -386,8 +380,3 @@ pub async fn serve_opened_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'sta
 ) {
     serve_stream(mux, sid, stream, rx, true, None, None, None).await;
 }
-
-// Keep the Duration import meaningful on non-unix builds, where the verify
-// window (and therefore the only public use) is cfg'd out.
-#[allow(dead_code)]
-fn _duration(_: Duration) {}

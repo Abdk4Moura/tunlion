@@ -13,6 +13,11 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref sync_tasks,
             ref mut loop_budget,
+            fleet: FleetLinks {
+                ref mut fleet_unlisted_hellos,
+                ref fleet_verified,
+                ..
+            },
             #[cfg(feature = "pty-server")]
             ref mut l2_muxes,
             #[cfg(feature = "pty-server")]
@@ -56,8 +61,17 @@ impl RecvLoop<'_> {
                 log.debug(&format!(
                     "tunlion: link to '{pid}' died, dropping so it can re-connect"
                 ));
+                // A link that died while its fleet-hello was held as "not a
+                // member" belonged to a device the access store does not know.
+                // Its sid is retired, for much longer each time it comes back, so
+                // the re-announced contact is not redialled every sync tick.
+                let held = fleet_unlisted_hellos.remove(&pid).is_some();
+                let unadmitted = held || (conn.ended_unadmitted(&pid) && !fleet_verified.contains(&pid));
                 // Drop first: its close releases a sync task parked in a write.
                 conn.retire_link(&pid, crate::conn::DropReason::VerdictDown);
+                if unadmitted {
+                    conn.retire_sid_unadmitted(&pid);
+                }
                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                 // Removing the mux is not ending its streams: every served
                 // session holds its own Arc, so a bare remove left a remote
@@ -816,14 +830,10 @@ impl RecvLoop<'_> {
         // read on the read lane; the tick runs on the pass that applies the
         // read (StoreDone::WarmRead), against that read and nothing else.
         if let Some((_, view, settings)) = warm_ready.take() {
-            // Warm-all is the DEFAULT (auto-warm setting, opt-out). L3 forces it on:
-            // the overlay routes over these links, opting out must not break L3.
-            let auto_warm = l3.is_some() || settings.auto_warm;
-            if let Some(said) = conn.warm_hold.overlay_override_notice(settings.auto_warm, l3.is_some()) {
-                log.say(&format!("  {said}"));
-            }
+            // Every online paired peer is kept warm (capped by warm-max); the
+            // overlay routes over these links.
             let warm_scope = conn.scope_store_view(Some(Arc::new(view)));
-            let _ = conn.warm_hold_tick_with(&settings, auto_warm).await;
+            let _ = conn.warm_hold_tick_with(&settings).await;
             // Members the registry vouches for have no pairing record, so the
             // tick above cannot see them: it asks the same function the registry
             // does when it learns members.
@@ -1024,7 +1034,6 @@ impl RecvLoop<'_> {
     pub(in crate::recv::dispatch) fn reap(&mut self) {
         let RecvLoop {
             ref log,
-            #[cfg(unix)]
             ref mut ports,
             ref mut conn,
             ref tx,
@@ -1060,7 +1069,6 @@ impl RecvLoop<'_> {
         }
         // Drop warm-bootstrap waiters whose peer never acked; the client's read
         // hits EOF and falls back to the cold establish.
-        #[cfg(unix)]
         ports.daemon.reap_warm_bootstraps();
     }
 

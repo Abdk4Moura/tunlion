@@ -10,7 +10,7 @@ use filament_transport::clock;
 use filament_transport::net::Transport;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use crate::control::ControlStream;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::conn::Conn;
@@ -303,7 +303,6 @@ impl HostServices for SimHost {
         match key {
             "network.transports" => Some("direct,relay".to_string()),
             "lan" => Some("0".to_string()),
-            "auto-warm" => Some("1".to_string()),
             "tun-addr" if self.meshes.is_some() => Some("auto".to_string()),
             _ => None,
         }
@@ -341,8 +340,8 @@ impl HostServices for SimHost {
         })
     }
 
-    fn settings_get_bool(&self, key: &str) -> bool {
-        key == "auto-warm"
+    fn settings_get_bool(&self, _key: &str) -> bool {
+        false
     }
 
     fn pairings(&self) -> Vec<crate::host::Pairing> {
@@ -834,12 +833,10 @@ impl RecvDaemon for SimDaemon {
     ) {
         // A sim sender rides the daemon's held link, as `tunlion send --to`
         // does (see sim::sender). Everything else stays unserved.
-        #[cfg(unix)]
         if matches!(req.kind, ReqKind::SendLink { .. }) {
             crate::l2::warm_send::handle_warm_send(conn, req).await;
             return;
         }
-        #[cfg(unix)]
         if matches!(req.kind, ReqKind::Ping { .. }) {
             crate::daemon_ctl::handle_warm_ping(conn, req).await;
             return;
@@ -848,13 +845,7 @@ impl RecvDaemon for SimDaemon {
     }
 
     async fn list_warm(&mut self, req: Req, conn: &Conn) {
-        #[cfg(unix)]
-        {
-            crate::daemon_ctl::handle_list_warm(conn, req).await;
-            return;
-        }
-        #[cfg(not(unix))]
-        self.inner.list_warm(req, conn).await;
+        crate::daemon_ctl::handle_list_warm(conn, req).await;
     }
 
     async fn mount(&mut self, req: Req, server: &str, relay: bool) {
@@ -1341,7 +1332,7 @@ async fn send_ctl_req(
     kind: ReqKind,
 ) -> Option<CapStatusResult> {
     let tx = ctl_slot.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    let (client, server) = UnixStream::pair().ok()?;
+    let (client, server) = ControlStream::pair().await.ok()?;
     let req = Req { kind, sock: server };
     let start_ms = clock::now_ms();
     if tx.send(req).is_err() {

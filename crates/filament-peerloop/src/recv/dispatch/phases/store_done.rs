@@ -313,7 +313,7 @@ impl RecvLoop<'_> {
                 }
                 StoreDone::LanLearned { pid, name, paired, learned } => {
                     if !paired {
-                        log.debug(&format!("lan: hello from {pid} ignored (identity not proven)"));
+                        log.debug(&crate::liveness::lan_hello_ignored_line(&pid));
                     } else if learned {
                         log.debug(&format!("lan: learned {name}'s addresses from {pid}"));
                     }
@@ -1544,14 +1544,18 @@ async fn teardown_doomed_links(
         // finding its link gone.
         if let (Some(mux), Some(reason)) = (l2_muxes.get(pid), frame["reason"].as_str()) {
             for sid in mux.live_sids().await {
-                let close = json!({ "type": "l2-close", "sid": sid, "err": reason });
+                // The refusal's own code and name ride every stream's close:
+                // the other side reads the cause from them, not the words.
+                let mut close = json!({ "type": "l2-close", "sid": sid, "err": reason });
+                for key in ["code", "as"] {
+                    if let Some(v) = frame.get(key) {
+                        close[key] = v.clone();
+                    }
+                }
                 let _ = tokio::time::timeout(Duration::from_secs(2), mux.transport().send_control(&close)).await;
                 mux.drop_stream(sid).await;
-                if frame["type"].as_str() == Some("link-revoked") {
-                    log.say("l2: peer revoked, closing the live stream");
-                } else {
-                    log.say(&format!("l2: access ended, closing the live stream ({reason})"));
-                }
+                let cause = (frame["type"].as_str() == Some("link-revoked")).then_some(crate::host::LiveCutCause::Revoked);
+                log.say(&crate::liveness::stream_cut_line(cause, &reason));
             }
         }
         if conn.drop_link_after_refusal(pid, frame.clone())

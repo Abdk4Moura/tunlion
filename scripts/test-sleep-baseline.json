@@ -1,5 +1,5 @@
 {
- "total": 579,
+ "total": 578,
  "files": {
   ".github/workflows/android.yml": 4,
   ".github/workflows/ci-dogfood.yml": 3,
@@ -37,7 +37,7 @@
   "cli/tests/ephemeral-runner-gates.sh": 4,
   "cli/tests/exec-gates.sh": 11,
   "cli/tests/exec-stream-gates.sh": 5,
-  "cli/tests/expiry-race-gates.sh": 3,
+  "cli/tests/expiry-race-gates.sh": 2,
   "cli/tests/fixture-cleanup-gates.sh": 8,
   "cli/tests/fleet-automesh-gates.sh": 14,
   "cli/tests/fleet-cert-gates.sh": 14,

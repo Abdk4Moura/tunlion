@@ -165,20 +165,21 @@ else
   bad "gateP: a closed pipe changed status's exit code (unpiped $rcPU, piped $rcPP, head -1 $rcPH; json $rcPUJ vs $rcPPJ)"
 fi
 # ===================================================================== GATE H ==
-say "H: with HOME unset, init puts the inbox under the explicit config dir"
+say "H: with HOME unset, setup puts the inbox under the explicit config dir"
 DH="$WORK/cfg-nohome"
 # No HOME but an explicit config dir: that dir is a complete location, so the
 # inbox defaults under it (never a relative ./Tunlion). The password database
 # is NOT consulted here; automation chose the config dir deliberately.
-( cd "$WORK" && env -u HOME TUNLION_CONFIG_DIR="$DH" "$BIN" init --yes --name charlie \
+( cd "$WORK" && env -u HOME TUNLION_CONFIG_DIR="$DH" "$BIN" setup --posture files --primary-device --yes --name charlie \
     --phrase-out "$WORK/charlie-rec.txt" >"$WORK/nohome-init.log" 2>&1 ); rcH=$?
 DIRH=$(grep '^dir ' "$DH/config" 2>/dev/null | cut -d' ' -f2-)
 DR="$WORK/cfg-relinbox"
-( cd "$WORK" && env TUNLION_CONFIG_DIR="$DR" "$BIN" init --yes --name delta --inbox rel-inbox \
-    --phrase-out "$WORK/delta-rec.txt" >"$WORK/relinbox-init.log" 2>&1 ); rcR=$?
+( cd "$WORK" && env TUNLION_CONFIG_DIR="$DR" "$BIN" setup --posture files --primary-device --yes --name delta \
+    --phrase-out "$WORK/delta-rec.txt" >"$WORK/relinbox-init.log" 2>&1 \
+    && env TUNLION_CONFIG_DIR="$DR" "$BIN" set drop-dir rel-inbox >>"$WORK/relinbox-init.log" 2>&1 ); rcR=$?
 DIRR=$(grep '^dir ' "$DR/config" 2>/dev/null | cut -d' ' -f2-)
-echo "## env -u HOME init rc=$rcH, dir=[$DIRH] (expected $DH/inbox)"
-echo "## --inbox rel-inbox init rc=$rcR, dir=[$DIRR]"
+echo "## env -u HOME setup rc=$rcH, dir=[$DIRH] (expected $DH/inbox)"
+echo "## set drop-dir rel-inbox rc=$rcR, dir=[$DIRR]"
 grep -i "inbox" "$WORK/nohome-init.log" | head -2 | sed 's/^/    /'
 if [ "$rcH" = "0" ] && [ "$DIRH" = "$DH/inbox" ] && [ -d "$DH/inbox" ] \
    && ! grep -q "inbox: \./" "$WORK/nohome-init.log" \

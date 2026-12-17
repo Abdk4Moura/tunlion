@@ -166,6 +166,17 @@
       ]
     },
     {
+      "path": "cli/tests/idle-cpu-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/debug/tunlion bash cli/tests/idle-cpu-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/direct-flap-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/debug/tunlion bash cli/tests/direct-flap-gates.sh",

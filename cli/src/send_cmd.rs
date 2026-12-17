@@ -303,13 +303,7 @@ pub(crate) async fn send_cmd(
             let mut items = names
                 .iter()
                 .map(|name| {
-                    let relation = cert_named(name)
-                        .and_then(|cert| {
-                            filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
-                                .map(|owner| cert.user_pub == owner)
-                        })
-                        .map(|mine| if mine { "MY DEVICE" } else { "EXTERNAL" })
-                        .unwrap_or("PAIRED");
+                    let relation = crate::device_names::device_relation(name);
                     format!("{name:<20} {relation}")
                 })
                 .collect::<Vec<_>>();
@@ -2269,7 +2263,7 @@ pub(crate) async fn send_cmd(
                     // winner posts DirectUpgradeReady (verify-before-upgrade), never
                     // clobbering the serving relay link.
                     if data["probe"].as_bool() == Some(true) {
-                        conn.answer_upgrade_probe(&from).await;
+                        conn.answer_upgrade_probe(&from, None).await;
                     }
                     // Bug 2: same buffer-and-replay as the recv-side handler.
                     // The receiver's re-dial transport-offer may arrive before
@@ -3652,7 +3646,7 @@ pub(crate) async fn send_cmd(
                                 // for this cause, once per send.
                                 if !remedy_said {
                                     if let Some(peer) = known_target.as_ref().map(|(n, _)| n.clone()) {
-                                        if let Some(text) = final_refusal_remedy(&peer, &why) {
+                                        if let Some(text) = final_refusal_remedy(&peer, v["reason"].as_str().and_then(crate::refusal::Code::from_wire), &why) {
                                             ui::critical(&text);
                                             remedy_said = true;
                                         }

@@ -314,7 +314,3 @@ pub async fn finish_swept_stdout(
     Ok(())
 }
 
-/// The inbox marker the daemon writes beside its pidfile.
-pub fn daemon_inbox_marker() -> PathBuf {
-    PathBuf::from("up.inbox")
-}

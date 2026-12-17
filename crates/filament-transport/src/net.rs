@@ -1699,11 +1699,20 @@ enum PcOp {
 
 /// What the peer's negotiation task needs: shared handles only, so no
 /// operation borrows the `Peer` and none runs on its caller's task.
+///
+/// The peer connection is held weakly. The task lives as long as a sender of
+/// its queue does, and the peer connection's own callbacks hold senders (the
+/// answering side's `on_data_channel`, every wired channel). A strong
+/// reference here closed that loop: the peer connection kept the task alive
+/// and the task kept the peer connection alive, so a link's peer connection
+/// outlived its `close()`, and with it the ICE agent and every UDP socket it
+/// bound (its DTLS transport still reaches the selected candidate pair). A
+/// daemon answering a peer that reconnected all day held hundreds of them.
 #[derive(Clone)]
 struct PcWorker {
     id: String,
     polite: bool,
-    pc: Arc<RTCPeerConnection>,
+    pc: std::sync::Weak<RTCPeerConnection>,
     state: Arc<Mutex<PeerSignalState>>,
     fps: Arc<Mutex<(Option<String>, Option<String>)>>,
     sio: Client,
@@ -1886,7 +1895,11 @@ impl Peer {
 
         // P2P ICE diagnostic: log gathering state changes to see when/if
         // complete fires vs stalls (used for CI capability-harness debugging).
+        // Counted for as long as the peer connection exists (`live`); its
+        // handlers go when it does.
+        let census = crate::live::AgentToken::new();
         pc.on_ice_gathering_state_change(Box::new(move |s| {
+            let _ = &census;
             crate::hooks::trace(&format!("[ice-gathering] state={}", s));
             Box::pin(async {})
         }));
@@ -1977,7 +1990,7 @@ impl Peer {
         let worker = PcWorker {
             id: peer_id.clone(),
             polite,
-            pc: pc.clone(),
+            pc: Arc::downgrade(&pc),
             state: state.clone(),
             fps: fps.clone(),
             sio: sio.clone(),
@@ -2051,13 +2064,16 @@ impl Peer {
         // once is out of its scope: a remote ICE restart in progress at the
         // deadline reads Connecting, and dropping it killed a healthy link.
         {
-            let pc = pc.clone();
+            // Weak: a timer must not keep an ended link's peer connection (and
+            // its sockets) for the rest of its sleep.
+            let pc = Arc::downgrade(&pc);
             let tx = tx.clone();
             let pid = peer_id.clone();
             let closed = closed.clone();
             let established = established.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(WATCHDOG_SECS)).await;
+                let Some(pc) = pc.upgrade() else { return };
                 if !closed.load(std::sync::atomic::Ordering::Relaxed)
                     && !established.ever()
                     && c3_needs_handoff_grace(pc.connection_state(), pc.ice_connection_state())
@@ -2467,17 +2483,23 @@ impl Peer {
 }
 
 impl PcWorker {
-    /// Start the negotiation task. It ends when the `Peer` (the only sender)
-    /// is dropped and the queue is drained.
+    /// Start the negotiation task. It ends when its peer connection is gone,
+    /// or when every sender is dropped and the queue is drained. An operation
+    /// holds the peer connection only while it runs.
     fn spawn(self, busy: Arc<std::sync::atomic::AtomicUsize>) -> mpsc::UnboundedSender<PcOp> {
         let (tx, mut rx) = mpsc::unbounded_channel::<PcOp>();
         tokio::spawn(async move {
             while let Some(op) = rx.recv().await {
                 #[cfg(test)]
                 drop(self.hold.lock().await);
+                let Some(pc) = self.pc.upgrade() else {
+                    // Its reply drops unanswered: the caller reads `Handled`.
+                    busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                };
                 match op {
                     PcOp::Signal(data, reply) => {
-                        let outcome = self.handle_signal(data).await;
+                        let outcome = self.handle_signal(&pc, data).await;
                         let unheard = match reply {
                             Some(reply) => reply.send(outcome).err(),
                             None => Some(outcome),
@@ -2495,10 +2517,10 @@ impl PcWorker {
                             _ => {}
                         }
                     }
-                    PcOp::RestartIce => self.restart_ice().await,
+                    PcOp::RestartIce => self.restart_ice(&pc).await,
                     PcOp::HeartbeatChannel(sidecar) => {
-                        sidecar.create(self.pc.clone()).await;
-                        self.emit_offer().await;
+                        sidecar.create(pc.clone()).await;
+                        self.emit_offer(&pc).await;
                     }
                 }
                 busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -2507,18 +2529,18 @@ impl PcWorker {
         tx
     }
 
-    async fn restart_ice(&self) {
-        let _ = self.pc.restart_ice().await;
-        self.emit_offer().await;
+    async fn restart_ice(&self, pc: &RTCPeerConnection) {
+        let _ = pc.restart_ice().await;
+        self.emit_offer(pc).await;
     }
 
     /// Drive one offer ourselves and emit it: restart_ice and a late
     /// data-channel creation both mark negotiation needed, and webrtc-rs
     /// has no negotiationneeded auto-loop in this setup.
-    async fn emit_offer(&self) {
-        if let Ok(offer) = self.pc.create_offer(None).await {
-            if self.pc.set_local_description(offer).await.is_ok() {
-                if let Some(ld) = self.pc.local_description().await {
+    async fn emit_offer(&self, pc: &RTCPeerConnection) {
+        if let Ok(offer) = pc.create_offer(None).await {
+            if pc.set_local_description(offer).await.is_ok() {
+                if let Some(ld) = pc.local_description().await {
                     let _ = self
                         .sio
                         .emit(
@@ -2531,14 +2553,14 @@ impl PcWorker {
         }
     }
 
-    async fn handle_signal(&self, data: Value) -> Result<SignalOutcome> {
+    async fn handle_signal(&self, pc: &RTCPeerConnection, data: Value) -> Result<SignalOutcome> {
         match data["type"].as_str() {
             Some("description") => {
                 let desc: RTCSessionDescription =
                     serde_json::from_value(data["description"].clone())
                         .context("parse remote description")?;
                 let is_offer = desc.sdp_type.to_string() == "offer";
-                let state = self.pc.signaling_state();
+                let state = pc.signaling_state();
                 if desc.sdp_type == RTCSdpType::Offer && state != RTCSignalingState::Stable {
                     if !self.polite {
                         return Ok(SignalOutcome::Handled); // their polite side yields
@@ -2561,10 +2583,10 @@ impl PcWorker {
                 // renegotiation offer until our gathering is done (this is the
                 // peer's negotiation task, off the event loop; bounded).
                 let renegotiation = self.state.lock().await.has_remote;
-                if hold_offer_for_gathering(desc.sdp_type, renegotiation, self.pc.ice_gathering_state()) {
+                if hold_offer_for_gathering(desc.sdp_type, renegotiation, pc.ice_gathering_state()) {
                     let t0 = std::time::Instant::now();
-                    while self.pc.ice_gathering_state() == RTCIceGatheringState::Gathering
-                        && self.pc.connection_state() != RTCPeerConnectionState::Closed
+                    while pc.ice_gathering_state() == RTCIceGatheringState::Gathering
+                        && pc.connection_state() != RTCPeerConnectionState::Closed
                         && t0.elapsed() < OFFER_GATHER_HOLD
                     {
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2575,7 +2597,7 @@ impl PcWorker {
                         t0.elapsed().as_millis()
                     ));
                 }
-                self.pc.set_remote_description(desc).await?;
+                pc.set_remote_description(desc).await?;
                 // Recorded only once the description is in force.
                 self.fps.lock().await.1 = remote_fp;
                 let pending = {
@@ -2585,15 +2607,14 @@ impl PcWorker {
                     std::mem::take(&mut st.pending_candidates)
                 };
                 for c in pending {
-                    if let Err(e) = self.pc.add_ice_candidate(c).await {
+                    if let Err(e) = pc.add_ice_candidate(c).await {
                         crate::hooks::trace(&format!("tunlion: queued candidate failed: {e}"));
                     }
                 }
                 if is_offer {
-                    let answer = self.pc.create_answer(None).await?;
-                    self.pc.set_local_description(answer).await?;
-                    let ld = self
-                        .pc
+                    let answer = pc.create_answer(None).await?;
+                    pc.set_local_description(answer).await?;
+                    let ld = pc
                         .local_description()
                         .await
                         .ok_or_else(|| anyhow!("no local description"))?;
@@ -2620,7 +2641,7 @@ impl PcWorker {
                     }
                 };
                 if !buffered {
-                    if let Err(e) = self.pc.add_ice_candidate(init).await {
+                    if let Err(e) = pc.add_ice_candidate(init).await {
                         crate::hooks::trace(&format!("tunlion: addIceCandidate failed: {e}"));
                     }
                 }

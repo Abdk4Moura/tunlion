@@ -787,11 +787,11 @@ mod status_exit_tests {
         let said = |s| crate::device_names::own_standing_sentence(s);
         assert_eq!(
             said(Standing::Removed).as_deref(),
-            Some("this device was removed from this mesh by its owner; it comes back only as a new device")
+            Standing::Removed.said_of("this device").as_deref()
         );
         assert_eq!(
             said(Standing::Frozen).as_deref(),
-            Some("this device is frozen by its owner; nothing reaches it until it is unfrozen")
+            Standing::Frozen.said_of("this device").as_deref()
         );
         assert_eq!(said(Standing::InMesh), None);
         assert_eq!(said(Standing::Outside), None, "a device that never joined has no standing to state");
@@ -952,9 +952,7 @@ pub(crate) fn delegated_device_state(
     // this behind "delegated" meant `demote <sibling> --to cut` succeeded, wrote
     // certRevoked, correctly denied the device on reconnect, and then listed it
     // as perfectly healthy. A revocation you cannot see is one you cannot trust.
-    if record["certRevoked"].as_bool() == Some(true)
-        || record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED)
-    {
+    if crate::device_view::record_is_revoked(record) {
         return Some(("revoked".to_string(), ui::Tone::Err));
     }
     if record["principalKind"].as_str() != Some("delegated") {

@@ -39,6 +39,9 @@ impl LogSink for CliLog {
     fn say(&self, line: &str) {
         crate::render::line(line);
     }
+    fn note(&self, line: &str) {
+        crate::ui::note(line);
+    }
     fn say_folded(&self, line: &str) {
         crate::render::line_folded(line);
     }
@@ -273,7 +276,7 @@ impl HostServices for CliHost {
         crate::mount::is_mount_point(local)
     }
     fn remove_mount(&self, local: &str) -> Result<(), String> {
-        crate::mount::remove_mount(local).map_err(|e| e.to_string())
+        filament_peerloop::mount::store::remove_mount(&crate::host_impl::CliHost, local).map_err(|e| e.to_string())
     }
     async fn prepare_mount_transport(
         &self,

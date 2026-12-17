@@ -236,8 +236,7 @@ fn mounts_json_has_one_owner() {
     check_state_file_ownership(
         "mounts.json",
         &[
-            "cli/src/mount.rs",
-            "crates/filament-peerloop/src/mount/daemon.rs",
+            "crates/filament-peerloop/src/mount/store.rs",
             "cli/src/mount_cmd.rs",
         ],
     );

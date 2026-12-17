@@ -62,6 +62,7 @@ pub mod access;
 #[cfg(feature = "dispatch")]
 pub mod access_session;
 pub mod access_gate;
+pub mod device_verdict;
 pub mod access_store;
 pub mod authkey_access;
 pub mod own_enrol;

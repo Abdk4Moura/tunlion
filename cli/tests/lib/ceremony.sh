@@ -34,8 +34,14 @@ own_device_by_code() {
     script -qec "$jcmd" /dev/null <&"$jfd" >"$WORK/$tag.join.log" 2>&1 &
     cpids+=($!)
     _ceremony_wait "$WORK/$tag.owner.log" "Add it\\? \\[y/N\\]" 60 && printf 'y\r' >&"$ofd"
-    _ceremony_wait "$WORK/$tag.join.log" "reachable when this window is closed" 60 && printf 'n\r' >&"$jfd"
+    _ceremony_wait "$WORK/$tag.join.log" "reachable when this window is closed" 60 && printf 'n' >&"$jfd"
     _ceremony_wait "$WORK/$tag.owner.log" "is one of your devices" 60 && rc=0
+  fi
+  # A gate never installs a background service (a CI runner, or a shared build
+  # host, must not get one): the device answered "n", Not now.
+  if grep -q "installed as a user service\|installed as a system service" "$WORK/$tag.join.log" 2>/dev/null; then
+    echo "ceremony: the device installed a background service; a gate must answer Not now" >&2
+    rc=1
   fi
   exec {ofd}>&- {jfd}>&-
   for p in "${cpids[@]}"; do timeout 10 tail --pid="$p" -f /dev/null 2>/dev/null; kill "$p" 2>/dev/null; done

@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# An idle daemon is idle. Two paired daemons on loopback, linked and left
+# alone (nobody polls them), may not spend more than a few percent of a core
+# between them. Hermetic, fixture port 8198 ONLY.
+#
+#   TUNLION_BIN=/path/to/tunlion ./idle-cpu-gates.sh   (the `--features test-hooks` binary: TUNLION_NAME)
+#
+# The field shape (dovm, 2026-12-17): `tunlion up` had used 12 h of CPU in 20 h
+# with two tokio workers spinning in userspace and a silent log, and spawned
+# `ip` about 2.5 times a second. The slow terminal link was that daemon.
+#
+# Gates:
+#   I1  idle    after the link is up and settled, the CPU time (user + system)
+#               each daemon uses over a 20 s window is under the budget
+#   I2  polled  the same while a client asks A for its links (`list-warm`, what
+#               `devices`, the tray and the window do) 2.5 times a second: a
+#               status read is cheap, it does not run programs or rebuild state
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CLI_DIR="$(dirname "$HERE")"
+# shellcheck source=cli/tests/lib/backend.sh
+source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
+BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
+case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
+PORT=8198
+SERVER="http://127.0.0.1:$PORT"
+PYV="${TUNLION_TEST_VENV:-python3}"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/wt-idle-cpu.XXXXXX")"
+SETTLE_SECS=15
+WINDOW_SECS=20
+# Percent of one core per daemon. A debug build of a daemon doing nothing
+# uses about 5; the dovm spin (a release build) was about 60.
+BUDGET_PCT=25
+
+# Returns when REGEX is in FILE, by blocking on the file's own writes; fails
+# after SECS. No polling, no sleep: the condition is the line.
+wait_line() {  # $1 file, $2 regex, $3 seconds
+  grep -qE "$2" < <(timeout "$3" tail -n +1 -F "$1" 2>/dev/null)
+}
+# A measurement interval, not a readiness wait: the CPU used over exactly this
+# long is what the gate reads.
+interval() { timeout "$1" tail -f /dev/null; return 0; }
+
+PASS=0; FAIL=0; FAILED=""
+ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
+bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED="$FAILED|$1"; }
+
+a_pid= b_pid=
+# `up` leaves a daemon of its own behind the process this script started, so
+# the daemons are found by the config dir they run with, not by $!.
+stop_daemons() {  # $@ config dirs
+  local p d
+  for p in $(pgrep -u "$(id -u)" -x tunlion 2>/dev/null) ${a_pid:-} ${b_pid:-}; do
+    for d in "$@"; do
+      tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qxF "TUNLION_CONFIG_DIR=$d" && kill "$p" 2>/dev/null
+    done
+  done
+  return 0
+}
+cleanup() {
+  stop_daemons "$WORK/A" "$WORK/B"
+  backend_stop "${BACKEND_PID:-}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+[ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build)"; exit 2; }
+if ! [ -r /proc/self/stat ]; then
+  echo "SKIP: the gate reads /proc"; exit 0
+fi
+
+# Never kill what is on the port: it is not ours to stop.
+if ss -tln 2>/dev/null | grep -q ":$PORT "; then
+  echo "setup: port $PORT is in use by another process; refusing to start"; exit 2
+fi
+backend_start "$CLI_DIR/../backend" "$PYV" "$WORK/backend.log" \
+  PORT=$PORT FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 \
+  FIL_CLAIM_LIMIT=1000000 FIL_PING_TIMEOUT=120 FIL_PING_INTERVAL=25
+wait_line "$WORK/backend.log" "wsgi starting up|Running on|Listening" 30
+curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
+
+# $1 config dir, $2 name, $3 drop dir, $4 log.
+start_daemon() {
+  env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$1" TUNLION_NAME="$2" TUNLION_TRANSPORTS="${GATE_TRANSPORTS:-direct,relay}" \
+    "$BIN" up --dir "$3" --server "$SERVER" >"$4" 2>&1 &
+  case "$2" in boxa) a_pid=$! ;; boxb) b_pid=$! ;; esac
+}
+
+# Cumulative CPU ticks (utime + stime, all threads) of a process.
+cpu_ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
+
+mkdir -p "$WORK/A" "$WORK/B" "$WORK/Adrop" "$WORK/Bdrop"
+access_identity "$WORK/A" boxa >"$WORK/pair.log" 2>&1 \
+  && access_allow "$WORK/A" "$WORK/B" >>"$WORK/pair.log" 2>&1 \
+  || { echo "setup: pairing failed"; tail -5 "$WORK/pair.log"; exit 2; }
+start_daemon "$WORK/B" boxb "$WORK/Bdrop" "$WORK/upB.log"
+start_daemon "$WORK/A" boxa "$WORK/Adrop" "$WORK/upA.log"
+
+# Wait (bounded) until A's link to boxb is Up (the daemon's own verdict line),
+# then leave both alone.
+wait_line "$WORK/upA.log" 'link verdict .* -> Up .*name="boxb"' 60 && linked=1 || linked=0
+[ "$linked" = 1 ] || { echo "setup: A's link to boxb never came Up"; tail -20 "$WORK/upA.log"; exit 2; }
+interval "$SETTLE_SECS"
+
+hz=$(getconf CLK_TCK)
+a0=$(cpu_ticks "$a_pid"); b0=$(cpu_ticks "$b_pid"); t0=$(date +%s.%N)
+interval "$WINDOW_SECS"
+a1=$(cpu_ticks "$a_pid"); b1=$(cpu_ticks "$b_pid"); t1=$(date +%s.%N)
+pct() { python3 -c "print(round(($2 - $1) / $hz / ($4 - $3) * 100, 1))" "$1" "$2" "$3" "$4"; }
+pa=$(pct "$a0" "$a1" "$t0" "$t1"); pb=$(pct "$b0" "$b1" "$t0" "$t1")
+echo "## idle for ${WINDOW_SECS}s after ${SETTLE_SECS}s settled: boxa ${pa}% of a core, boxb ${pb}% (budget ${BUDGET_PCT}%)"
+if python3 -c "import sys; sys.exit(0 if max($pa, $pb) < $BUDGET_PCT else 1)"; then
+  ok "I1 idle: boxa ${pa}% and boxb ${pb}% of a core over ${WINDOW_SECS}s, under ${BUDGET_PCT}%"
+else
+  grep -c "" "$WORK/upA.log" "$WORK/upB.log"
+  bad "I1 idle: boxa ${pa}% and boxb ${pb}% of a core over ${WINDOW_SECS}s, budget ${BUDGET_PCT}%"
+fi
+
+# I2: a client polling the control socket, as the owner's tools do.
+cat >"$WORK/poll.py" <<'PY'
+import socket, sys, threading, time
+sock_path, secs = sys.argv[1], float(sys.argv[2])
+end = time.time() + secs
+n = 0
+while time.time() < end:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    s.connect(sock_path)
+    s.sendall(b'{"op":"list-warm"}\n')
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    n += 1
+    threading.Event().wait(0.4)
+print(n)
+PY
+a0=$(cpu_ticks "$a_pid"); t0=$(date +%s.%N)
+polls=$(python3 "$WORK/poll.py" "$WORK/A/control.sock" "$WINDOW_SECS")
+a1=$(cpu_ticks "$a_pid"); t1=$(date +%s.%N)
+pp=$(pct "$a0" "$a1" "$t0" "$t1")
+echo "## polled ${polls} times in ${WINDOW_SECS}s: boxa ${pp}% of a core (budget ${BUDGET_PCT}%)"
+if python3 -c "import sys; sys.exit(0 if $pp < $BUDGET_PCT else 1)"; then
+  ok "I2 polled: boxa ${pp}% of a core over ${WINDOW_SECS}s of ${polls} link reads, under ${BUDGET_PCT}%"
+else
+  bad "I2 polled: boxa ${pp}% of a core over ${WINDOW_SECS}s of ${polls} link reads, budget ${BUDGET_PCT}%"
+fi
+
+# I3: a peer that comes and goes. dovm saw its Mac link rebuilt every 1-2
+# minutes (2900 rebuilds in 27 h) and ended with 202 UDP sockets: a link that
+# ends must give back what it held. B is stopped and started CHURN times; A's
+# open sockets afterwards may not exceed what it held after the first
+# reconnect by more than FD_SLACK, and A stays under the CPU budget.
+CHURN=${CHURN:-8}
+FD_SLACK=6
+socks() { local n=0 f; for f in /proc/"$1"/fd/*; do case "$(readlink "$f" 2>/dev/null)" in socket:*) n=$((n+1)) ;; esac; done; echo "$n"; }
+churn_once() {
+  stop_daemons "$WORK/B"; wait "$b_pid" 2>/dev/null; b_pid=
+  rm -f "$WORK/B/control.sock"
+  local mark; mark=$(wc -l <"$WORK/upA.log")
+  start_daemon "$WORK/B" boxb "$WORK/Bdrop" "$WORK/upB.log"
+  # The next Up verdict for boxb after the restart: read only what A logged since.
+  grep -qE 'link verdict .* -> Up .*name="boxb"' < <(timeout 60 tail -n +"$((mark + 1))" -F "$WORK/upA.log" 2>/dev/null)
+}
+churn_once || echo "setup: A did not relink to boxb after the first restart"
+s_first=$(socks "$a_pid")
+locals_of() { ss -uanpH 2>/dev/null | grep "pid=$1," | awk '{print $4}' | sort | uniq -c | sort -rn; }
+first_locals=$(locals_of "$a_pid")
+for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink within 60 s"; done
+# Each restart leaves a retry ladder in A toward the sid that is gone. A ladder
+# ends at its next due retry once the newer sid is up (a retry is at most
+# stuck_backoff's cap, 10 s, away), so by then A holds only the live link's
+# sockets. Read after that bound, plus a rung that was already building.
+LADDER_SECS=25
+interval "$LADDER_SECS"
+s_last=$(socks "$a_pid")
+echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
+if [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
+  ok "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb (${s_first} after the first)"
+else
+  ss -anpH 2>/dev/null | grep "pid=$a_pid," | awk '{print $1, $2}' | sort | uniq -c | sed 's/^/  held: /'
+  echo "$first_locals" | sed 's/^/  after first: /'; locals_of "$a_pid" | head -40 | sed 's/^/  after last:  /'
+  bad "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb, ${s_first} after the first (slack ${FD_SLACK})"
+fi
+a0=$(cpu_ticks "$a_pid"); t0=$(date +%s.%N)
+interval "$WINDOW_SECS"
+a1=$(cpu_ticks "$a_pid"); t1=$(date +%s.%N)
+pc=$(pct "$a0" "$a1" "$t0" "$t1")
+if python3 -c "import sys; sys.exit(0 if $pc < $BUDGET_PCT else 1)"; then
+  ok "I4 after churn: boxa ${pc}% of a core over ${WINDOW_SECS}s, under ${BUDGET_PCT}%"
+else
+  bad "I4 after churn: boxa ${pc}% of a core over ${WINDOW_SECS}s, budget ${BUDGET_PCT}%"
+fi
+
+echo
+echo "idle-cpu gates: $PASS passed, $FAIL failed${FAILED:+ - failed:$FAILED}"
+echo "work: $WORK"
+[ "$FAIL" = "0" ]

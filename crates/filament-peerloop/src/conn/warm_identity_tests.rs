@@ -1001,7 +1001,7 @@ async fn warm_hold_tick_keeps_a_live_direct_link_named_by_petname() {
     );
 
     for _ in 0..3 {
-        let dialled = conn.warm_hold_tick(true).await;
+        let dialled = conn.warm_hold_tick().await;
         assert!(dialled.is_empty(), "warm-hold dialled {dialled:?} over a live link");
     }
     let l = conn.links.get("sid-1").expect("the live direct link must survive");
@@ -1092,7 +1092,7 @@ async fn a_completed_receive_warms_its_certificate_only_sender() {
 
     // Nothing completed yet: not warm, and the tick says nothing of it.
     assert!(!conn.warm_hold.peers_to_connect().iter().any(|p| p == "charlie"));
-    assert!(conn.warm_hold_tick(true).await.is_empty());
+    assert!(conn.warm_hold_tick().await.is_empty());
     assert!(
         !log.take().iter().any(|(_, l)| l.contains("warm-hold: skip 'charlie'")),
         "the tick named a sender before any transfer completed"
@@ -1103,7 +1103,7 @@ async fn a_completed_receive_warms_its_certificate_only_sender() {
         conn.warm_hold.peers_to_connect().iter().any(|p| p == "charlie"),
         "the completed sender is not warm"
     );
-    let dialled = conn.warm_hold_tick(true).await;
+    let dialled = conn.warm_hold_tick().await;
     assert!(dialled.is_empty(), "warm-hold dialled {dialled:?} over a live link");
     let lines = log.take();
     assert!(
@@ -1711,7 +1711,7 @@ async fn warm_hold_skips_a_departed_sid_and_rewarms_a_new_one() {
     conn.roster.insert("sid-old".into(), entry("sid-old"));
     conn.digest.suppressed_digest_adoptions.insert("sid-old".into());
     for _ in 0..3 {
-        assert!(conn.warm_hold_tick(true).await.is_empty());
+        assert!(conn.warm_hold_tick().await.is_empty());
     }
     assert!(!conn.links.contains_key("sid-old"), "warm-hold dialled a sid its ladder gave up on");
     assert!(conn.direct_pending.is_empty(), "warm-hold armed a direct dial to it");
@@ -1720,13 +1720,13 @@ async fn warm_hold_skips_a_departed_sid_and_rewarms_a_new_one() {
     // Missing from the last digest (presence says it is gone).
     conn.digest.suppressed_digest_adoptions.clear();
     conn.digest.roster_absent.insert("sid-old".into(), 1);
-    assert!(conn.warm_hold_tick(true).await.is_empty());
+    assert!(conn.warm_hold_tick().await.is_empty());
     assert!(!conn.links.contains_key("sid-old"), "warm-hold dialled a sid presence dropped");
     assert!(conn.direct_pending.is_empty());
 
     // The device is back on a new sid: re-warmed.
     conn.roster.insert("sid-new".into(), entry("sid-new"));
-    conn.warm_hold_tick(true).await;
+    conn.warm_hold_tick().await;
     assert!(conn.warm_hold.auto.contains("visitor-4"));
     assert!(
         conn.links.contains_key("sid-new") || conn.direct_pending.contains_key("sid-new"),
@@ -3852,6 +3852,56 @@ async fn a_sid_that_leaves_during_the_backoff_is_not_rebuilt() {
     assert!(!conn.links.contains_key(pid), "the departed sid was rebuilt");
     assert!(!conn.builds.builds.contains_key(pid), "a rebuild is in flight for it");
     assert!(conn.sid_retired(pid));
+}
+
+/// The device restarted: a newer sid of the same device is up, so the ladder
+/// toward its older sid ends at the due retry instead of building another
+/// peer connection (ICE host and STUN sockets) toward a process that is gone.
+/// Supersession by the device is the signal, not a timer.
+#[tokio::test(flavor = "current_thread")]
+async fn a_newer_sid_of_the_same_device_ends_the_ladder_toward_its_older_sid() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let old = "sid-before-restart";
+    let g = answering_link(&mut conn, old).await;
+    let uid = conn.links[old].uid.clone().expect("the stuck link carries its device's uid");
+    conn.stage_signal(&sdp_from(old));
+    conn.on_stuck(old, g, "connection lost").await.unwrap();
+    assert!(conn.builds.stuck_retry.contains_key(old), "premise: a retry is scheduled");
+    // The same device, after its restart, on a new sid whose link is up.
+    let t: Arc<dyn Transport> = FakeQuic::relay(0, 0);
+    conn.links.insert("sid-after-restart".into(), linked_direct("sid-after-restart", "x", &uid, t));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(matches!(
+        conn.link_liveness("sid-after-restart"),
+        crate::link_manager::liveness::Liveness::Up { .. }
+    ));
+    conn.on_retry_due(old, g).await.unwrap();
+    assert!(!conn.links.contains_key(old), "the older sid's link was rebuilt");
+    assert!(!conn.builds.builds.contains_key(old), "a rebuild is in flight toward the older sid");
+    assert!(!conn.builds.stuck_retry.contains_key(old), "the ladder is still scheduled");
+    assert!(conn.links.contains_key("sid-after-restart"), "the newer sid's link was touched");
+}
+
+/// A different device's live link does not end it: the ladder climbs.
+#[tokio::test(flavor = "current_thread")]
+async fn another_devices_live_link_does_not_end_the_ladder() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-stuck";
+    let g = answering_link(&mut conn, pid).await;
+    conn.stage_signal(&sdp_from(pid));
+    conn.on_stuck(pid, g, "connection lost").await.unwrap();
+    let t: Arc<dyn Transport> = FakeQuic::relay(0, 0);
+    conn.links.insert("sid-other".into(), linked_direct("sid-other", "x", "uid-another-device", t));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    test_inline::set(false);
+    conn.on_retry_due(pid, g).await.unwrap();
+    test_inline::set(true);
+    assert!(
+        conn.links.contains_key(pid) || conn.builds.builds.contains_key(pid),
+        "a stuck link was dropped because an unrelated device is up"
+    );
 }
 
 /// Mode A is lifted by the sid itself: a signal from it means it is there,
@@ -9320,7 +9370,7 @@ async fn a_command_link_does_not_keep_warm_hold_from_dialling_the_daemon() {
     conn.links.insert("sid-cli".into(), cli);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
-    conn.warm_hold_tick(true).await;
+    conn.warm_hold_tick().await;
     assert!(
         conn.links.contains_key("sid-daemon") || conn.direct_pending.contains_key("sid-daemon"),
         "warm-hold did not dial the device's daemon"
@@ -9333,7 +9383,7 @@ async fn a_command_link_does_not_keep_warm_hold_from_dialling_the_daemon() {
     conn.links.insert("sid-daemon".into(), mac_direct("sid-daemon", FlapQuic::healthy()));
     conn.observe_heartbeats();
     conn.observe_heartbeats();
-    assert!(conn.warm_hold_tick(true).await.is_empty());
+    assert!(conn.warm_hold_tick().await.is_empty());
     assert!(
         !conn.links.contains_key("sid-ghost") && !conn.direct_pending.contains_key("sid-ghost"),
         "warm-hold dialled past a held daemon link"
@@ -9646,12 +9696,42 @@ async fn a_failed_joined_upgrade_uncommits() {
     let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
     l.expected_secret = Some(("mac".into(), "s-mac".into()));
     conn.links.insert(pid.into(), l);
-    conn.answer_upgrade_probe(pid).await;
+    conn.answer_upgrade_probe(pid, None).await;
     assert!(conn.resil.relay_committed.contains(pid), "the probe was not joined");
     assert!(conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined));
     conn.mark_probe_failed(pid);
     assert!(!conn.resil.relay_committed.contains(pid), "a failed join left us committed");
     assert!(!conn.resil.upgrade_probe.contains_key(pid));
+}
+
+/// #892 gate F4-F6: this end restarted while the peer was cooling. The peer's
+/// `cooldown: true` hint reached us, so it is a WebRTC-only peer here, and its
+/// upgrade probe finds a fleet link with no pair binding (a certified sibling).
+/// Answering the probe must arm a probe-capable pending that accepts the
+/// standby, and commit this end to the upgrade with the fleet dial's name and
+/// secret kept on the probe. A plain fleet dial is held back by the hint, so
+/// it armed nothing and the peer's probe timed out every cycle, for ever.
+#[tokio::test]
+async fn a_probe_from_a_cooling_fleet_sibling_is_answered_with_a_probe_pending() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-fleet";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+    l.expected_secret = None;
+    l.admit_fleet([9; 32], MAC_DEVICE, u64::MAX);
+    conn.links.insert(pid.into(), l);
+    conn.accept_transport_hint(pid, &json!({ "type": "transport-hint", "v": 1, "direct": false, "cooldown": true })).await;
+    assert!(conn.direct.cooldown_hinted.contains(pid));
+    conn.answer_upgrade_probe(pid, Some("fleet-rv")).await;
+    assert!(
+        conn.direct_pending.get(pid).is_some_and(|p| p.probe),
+        "the probe of a cooling fleet sibling armed nothing here"
+    );
+    assert!(conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined));
+    assert!(
+        conn.links.get(pid).is_some_and(|l| l.expected_secret.is_none()),
+        "the fleet binding was written onto the link (that would read as a pairing)"
+    );
 }
 
 /// A live link whose far end is at `remote`.

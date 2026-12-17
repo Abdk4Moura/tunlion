@@ -221,7 +221,7 @@ pub(crate) fn revoked_mid_session(peer: &str, v: &Value) -> String {
         .get("reason")
         .and_then(|r| r.as_str())
         .unwrap_or(crate::refusal::UNRECOGNIZED_REASON);
-    format!("'{peer}' refused to continue: {reason}")
+    crate::refusal::head(peer, "to continue", reason)
 }
 
 /// The shell exit code for a remote refusal that means "could not start the
@@ -277,7 +277,7 @@ pub(crate) async fn exec_cmd(server: &str, peer: &str, relay: bool, opts: ExecOp
     // answer, before anything is dialled: the removed device would answer "not
     // granted" about a mesh it no longer belongs to.
     if let Some(why) = crate::device_names::named_standing_refusal(peer) {
-        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, format!("'{}' refused exec: {why}", crate::device_names::address_shown(peer))));
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, crate::refusal::head(&crate::device_names::address_shown(peer), "exec", &why)));
     }
     let started = std::time::Instant::now();
     let mut attempt = 0;
@@ -490,7 +490,8 @@ async fn exec_once(
         },
     };
     // The acceptor names an end within its warning window (#881).
-    if let Some(end) = ack["ends"].as_u64() {
+    let ends_at = ack["ends"].as_u64();
+    if let Some(end) = ends_at {
         crate::render::exec_ends_soon(peer, end, crate::capability::now_secs());
     }
     // Heartbeats, on their own task so a pump blocked on a slow local
@@ -566,7 +567,7 @@ async fn exec_once(
                         // a peer that can never send again means waiting is pointless, even though the
                         // connection is otherwise usable.
                         if mux.transport().is_dead() {
-                            return Err(crate::identity_flow::link_died_error(peer, "during exec (the output stream ended and the connection is closed)"));
+                            return Err(crate::identity_flow::link_died_error(peer, "during exec (the output stream ended and the connection is closed)", ends_at));
                         }
                         // TERMINAL AND NAMED, with no timeout involved: the session's stream ended
                         // and no `exec-close` carrying a status will follow, so waiting longer can
@@ -610,7 +611,7 @@ async fn exec_once(
                             }
                         }
                         if failed {
-                            return Err(crate::identity_flow::link_died_error(peer, "mid-send"));
+                            return Err(crate::identity_flow::link_died_error(peer, "mid-send", ends_at));
                         }
                     }
                     None => { stdin_done = true; }
@@ -674,7 +675,7 @@ async fn exec_once(
                     // anything else is ignored, with the 2s ticker as backstop.
                     Some(_) => {}
                     None => {
-                        return Err(crate::identity_flow::link_died_error(peer, "during exec (the link's event channel closed)"));
+                        return Err(crate::identity_flow::link_died_error(peer, "during exec (the link's event channel closed)", ends_at));
                     }
                 },
                 _ = ticker.tick() => {
@@ -682,7 +683,7 @@ async fn exec_once(
                     // a peer that can never send again means waiting is pointless, even though the
                     // connection is otherwise usable.
                     if mux.transport().is_dead() {
-                        return Err(crate::identity_flow::link_died_error(peer, "during exec (the connection is closed)"));
+                        return Err(crate::identity_flow::link_died_error(peer, "during exec (the connection is closed)", ends_at));
                     }
                 }
             }
