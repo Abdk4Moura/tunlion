@@ -75,12 +75,12 @@ jobs:
   # tests it was given. The steps that ran once per OS around the harness
   # (ack-loss reproducer, Windows installer, the Linux gates after the
   # harness) each run in exactly one shard, named in its `if:`.
-  capability-smoke-build:
+  capability-smoke-build-linux:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: smoke build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    env:
+    env: &smoke_build_env
       SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
       SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
@@ -101,9 +101,7 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-latest, shards: 3}
-          - {os: macos-latest, shards: 2}
-          - {os: windows-latest, shards: 2}
-    steps:
+    steps: &smoke_build_steps
       - uses: actions/checkout@v4
 
       - name: Run sccache
@@ -280,9 +278,39 @@ jobs:
         if: always()
         run: sccache --show-stats
 
-  capability-smoke:
-    needs: [changes, capability-smoke-build]
-    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') && needs.capability-smoke-build.result == 'success' }}
+  capability-smoke-build-macos:
+    needs: changes
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
+    name: smoke build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env: *smoke_build_env
+    timeout-minutes: 30
+    continue-on-error: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-latest, shards: 2}
+    steps: *smoke_build_steps
+
+  capability-smoke-build-windows:
+    needs: changes
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
+    name: smoke build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env: *smoke_build_env
+    timeout-minutes: 30
+    continue-on-error: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, shards: 2}
+    steps: *smoke_build_steps
+
+  capability-smoke-linux:
+    needs: [changes, capability-smoke-build-linux]
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') && needs.capability-smoke-build-linux.result == 'success' }}
     name: smoke (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.shards }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -293,11 +321,7 @@ jobs:
           - {os: ubuntu-latest, shard: 1, shards: 3}
           - {os: ubuntu-latest, shard: 2, shards: 3}
           - {os: ubuntu-latest, shard: 3, shards: 3}
-          - {os: macos-latest, shard: 1, shards: 2}
-          - {os: macos-latest, shard: 2, shards: 2}
-          - {os: windows-latest, shard: 1, shards: 2}
-          - {os: windows-latest, shard: 2, shards: 2}
-    steps:
+    steps: &smoke_shard_steps
       - uses: actions/checkout@v4
 
       - name: Setup Python
@@ -908,6 +932,34 @@ jobs:
           name: harness-macos-log-${{ matrix.shard }}
           path: /tmp/harness-macos.log
           if-no-files-found: warn
+
+  capability-smoke-macos:
+    needs: [changes, capability-smoke-build-macos]
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') && needs.capability-smoke-build-macos.result == 'success' }}
+    name: smoke (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.shards }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-latest, shard: 1, shards: 2}
+          - {os: macos-latest, shard: 2, shards: 2}
+    steps: *smoke_shard_steps
+
+  capability-smoke-windows:
+    needs: [changes, capability-smoke-build-windows]
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') && needs.capability-smoke-build-windows.result == 'success' }}
+    name: smoke (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.shards }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, shard: 1, shards: 2}
+          - {os: windows-latest, shard: 2, shards: 2}
+    steps: *smoke_shard_steps
 
   # Security gate: confirm capability_harness is ABSENT in release builds.
   # The test-hooks feature enables signaling-bypass paths; a release binary
