@@ -789,7 +789,10 @@ else
 import json, secrets, sys
 p = sys.argv[1]
 d = json.load(open(p))
-d.append({"name": "ghost", "secret": secrets.token_hex(32)})
+# A pairing record as the product writes one: label, device key, secret. A
+# record with the retired "name" field is no record at all, so the exec
+# failed at name lookup (exit 3) and never waited.
+d.append({"label": "ghost", "deviceKey": secrets.token_hex(32), "secret": secrets.token_hex(32)})
 json.dump(d, open(p, "w"))
 PY
   "$PYV" - "$BIN" "$DA" "$SERVER" >"$WORK/W6.txt" <<'PY'
