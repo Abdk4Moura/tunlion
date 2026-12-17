@@ -25,13 +25,13 @@
 #   spoke:  tunlion up                        the second daemon
 #
 # Nothing is hand-provisioned: no secret is written by this script, no
-# certificate is fabricated. `assert_certified` (in lib/fixture.sh) proves
+# certificate is fabricated. `assert_enrolled` (in lib/fixture.sh) proves
 # that before any gate runs. What the spoke may do on the owner is an
 # owner-proof grant in the owner's access store (enroll_delegate's --allow,
 # through lib/access.sh); the cut is an owner-proof Freeze of the spoke.
 #
 # Gates:
-#   enrolment x3  both ends resolved a certified identity (lib/fixture.sh)
+#   enrolment x3  the owner's store enrols the spoke, read at both ends (lib/fixture.sh)
 #   A   POSITIVE exec    -- the certified spoke runs a remote command, rc=0
 #   A2  POSITIVE shell   -- and opens a remote shell (the pty path)
 #   A3  POSITIVE ssh     -- and the owner answers its `shell --ssh` bootstrap
@@ -186,7 +186,7 @@ start_spoke "$DS" "$SPOKE"
 sleep 6
 
 say "enrolment: a certified fleet relationship, built by the product"
-assert_certified "$DA" "$DS" "$SPOKE"
+assert_enrolled "$DA" "$DS" "$SPOKE"
 
 # ===================================================================== GATE A ==
 say "A: certified spoke runs a remote command"

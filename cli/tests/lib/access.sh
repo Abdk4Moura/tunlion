@@ -11,6 +11,11 @@
 #                                            VERBs on DIR (DIR signs); ACCESS_UNTIL=<unix secs> ends the grants, or
 #                                            ACCESS_FOR=<secs> ends them that long after they are made (the enrolment
 #                                            before them takes as long as it takes); the end is left in DIR.until
+#   access_grant OWNER_DIR SUBJECT_DIR TARGET_DIR VERB...
+#                                            the owner at OWNER_DIR grants SUBJECT VERBs on
+#                                            TARGET, a device of its mesh (owner proof,
+#                                            confirmed with OWNER_DIR.rec.txt); ACCESS_UNTIL as above
+#   access_store_reached OWNER_DIR DIR SECS  wait until DIR lists every grant OWNER_DIR lists
 #   access_freeze DIR SUBJECT_DIR            freeze SUBJECT with owner proof
 #   access_never DIR VERB                    switch VERB off on DIR (its own never switch)
 #   access_key   DIR                         the device key of DIR (hex)
@@ -119,6 +124,44 @@ access_allow() {
       || { echo "access fixture: grant $v failed: $(printf '%s' "$gout" | tr '\n' ' ' | cut -c1-300)"; return 1; }
   done
   access_confirm "$d"
+}
+
+# One mesh per owner: a device the owner made holds the mesh's store, not one
+# of its own to grant from (`setup` there refuses), so a grant on it is the
+# owner's, signed at the owner's device with owner proof. Every member gets it
+# from the store over the links.
+access_grant() {
+  local d=$1 s=$2 t=$3; shift 3
+  local subj on
+  subj=$(access_key "$s"); on=$(access_key "$t")
+  for v in "$@"; do
+    case "$v" in transfer) v=files ;; mount) v=folders ;; esac
+    access_owner_cmd env TUNLION_CONFIG_DIR="$d" "$BIN" grant "$subj" "$v" --on "$on" \
+      ${ACCESS_UNTIL:+--until "$ACCESS_UNTIL"} --json \
+      || { echo "access fixture: grant $v on $t failed"; return 1; }
+  done
+  access_confirm "$d"
+}
+
+# $1 owner dir, $2 member dir, $3 seconds. Block until every grant the owner's
+# store lists is listed at the member too, in the same state (a revoke counts): the owner's objects reach a member
+# over the links the daemons hold, so a gate that has just signed a grant on a
+# member waits for it here instead of sleeping. Exit 1 at the bound.
+access_store_reached() {
+  local d=$1 m=$2 secs=$3 i want
+  want=$(env TUNLION_CONFIG_DIR="$d" "$BIN" grants --json 2>/dev/null | python3 -c "
+import json,sys
+print(' '.join(sorted(g['name'] + '=' + str(g.get('state')) for g in json.load(sys.stdin).get('grants',[]))))")
+  [ -n "$want" ] || return 1
+  for i in $(seq 1 $((secs * 2))); do
+    env TUNLION_CONFIG_DIR="$m" "$BIN" grants --json 2>/dev/null | python3 -c "
+import json,sys
+have={g['name'] + '=' + str(g.get('state')) for g in json.load(sys.stdin).get('grants',[])}
+sys.exit(0 if set(sys.argv[1].split()) <= have else 1)" "$want" 2>/dev/null && return 0
+    sleep 0.5
+  done
+  echo "access fixture: $m never listed the owner's grants: $want"
+  return 1
 }
 
 # $1 dir, $2 name, $3 log file. A device the owner made reaches its owner's
