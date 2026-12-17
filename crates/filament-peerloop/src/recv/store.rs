@@ -1382,6 +1382,18 @@ impl DeviceStore {
         })
     }
 
+    /// Retire the pairing records bound to `key`, a revoked one excepted (its
+    /// revocation must keep holding). One key, one relationship: a device the
+    /// owner has enrolled is a member, and a pair secret for the same key is
+    /// a second, weaker way to reach it. Returns how many records went.
+    pub fn retire_pairings_for_key(&self, key: &[u8; 32]) -> Result<usize> {
+        self.with_devices_mut(|arr| {
+            let before = arr.len();
+            arr.retain(|d| record_key(d).as_ref() != Some(key) || record_is_revoked(d));
+            Ok(before - arr.len())
+        })
+    }
+
     pub fn devices_remove(&self, name: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
             arr.retain(|d| record_label(&d) != Some(name));
