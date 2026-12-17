@@ -184,30 +184,14 @@ pub(crate) fn no_identity(json: bool) -> anyhow::Error {
     reported(ExitKind::NoIdentity)
 }
 
-/// The identity, minted on first use (U1). A keypair is not a ceremony: the
-/// bails that read "no identity. Run `tunlion setup` first" route through here
-/// and proceed instead. Prints one past-tense line the ONE time the key is
-/// created, to stderr via `ui::say`, and nothing under `--json` (the envelope
-/// that could carry it as a data field is audit ticket 1; until then a prose
-/// line on a `--json` run is the defect `docs/agent-output-audit.md` names).
-///
-/// WHERE IT IS CALLED, and the rule behind the list: a verb mints only when it
-/// needs the key to do the job it was asked to do. `add --for` and both `grant`
-/// paths sign with it. `id` used to mint too, on the theory that the identity
-/// is its whole subject; that made `tunlion id` on a fresh machine create a key
-/// and then `tunlion join` refuse the machine for having one. A command that
-/// only looks never mints: `id` answers `no_identity` (exit 9) instead.
-/// The bare tour screen (`status_cmd::tour_cmd`) does NOT call this and must
-/// not: it is an inspect screen that renders whatever state it finds, so
-/// minting there would make `tunlion` with no arguments write a private key
-/// as a side effect of being looked at, and would make the screen FAIL on the
-/// two devices that cannot mint (a joined one, and one with the opt-out set).
-///
-/// What it deliberately does NOT do, because those ARE ceremonies and
-/// `tunlion setup` still owns them: name the device, choose the inbox, write
-/// a stored device cert, install the service, or touch anything outside the
-/// config dir. `local_device_cert()` mints the self-cert on demand, so an
-/// implicit identity pairs the same as an `setup`ed one.
+/// The owner-device signing key this device holds, for a verb that signs with
+/// it (`add --for`, both `grant` paths). It NEVER mints one: the owner key is
+/// made by `tunlion setup` and nowhere else (registry-only owner authority,
+/// a8e60322), because an owner key minted on the side would have no recovery
+/// phrase anyone saw. On a device with no identity (`Bootstrap`) it refuses
+/// with "no identity. Run `tunlion setup` first" (rc-polish gate A holds the
+/// sentence); a device holding only a passkey, or no owner authority, is told
+/// what it holds instead. A command that only looks never calls this.
 pub(crate) fn ensure_owner_device_signer(_json: bool) -> Result<ring::signature::Ed25519KeyPair> {
     let dir = settings::config_dir();
     match filament_peerloop::owner_authority::owner_authority(&dir) {

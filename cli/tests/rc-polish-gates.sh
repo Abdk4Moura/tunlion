@@ -77,16 +77,21 @@ else
 fi
 
 # ---------------------------------------------------------------------- A --
-say "A: add bootstraps once without an identity setup wizard"
+say "A: add never mints an identity: without setup it refuses, naming setup"
+# The owner key is made by `tunlion setup` and nowhere else (registry-only
+# owner authority, a8e60322): an add on a device with no identity refuses
+# with the one sentence, twice alike, and writes no owner key and no
+# invitation.
 DA_="$WORK/a"; mkdir -p "$DA_"
 t "$DA_" add z --out "$WORK/z-first-inv.txt" --yes >"$WORK/a1.log" 2>&1; ra=$?
-cp "$DA_/access/owner-device.pkcs8" "$WORK/a-identity-before" 2>/dev/null
 t "$DA_" add z --out "$WORK/z-inv.txt" --yes >"$WORK/a2.log" 2>&1; ra2=$?
 echo "## add z rc=$ra, add z --out rc=$ra2"; cat "$WORK/a1.log"
-if [ "$ra" = 0 ] && [ "$ra2" = 0 ] \
-    && cmp -s "$DA_/access/owner-device.pkcs8" "$WORK/a-identity-before" \
-    && [ -e "$WORK/z-first-inv.txt" ] && [ -e "$WORK/z-inv.txt" ]; then
-  ok "A: add bootstraps securely and repeated add preserves the identity"
+A_SENT='Error: no identity. Run `tunlion setup` first'
+if [ "$ra" = 9 ] && [ "$ra2" = 9 ] \
+    && grep -qxF "$A_SENT" "$WORK/a1.log" && grep -qxF "$A_SENT" "$WORK/a2.log" \
+    && [ ! -e "$DA_/access/owner-device.pkcs8" ] \
+    && [ ! -e "$WORK/z-first-inv.txt" ] && [ ! -e "$WORK/z-inv.txt" ]; then
+  ok "A: add without an identity refuses (exit 9) naming setup, and mints nothing"
 else
   bad "A add without identity (rc $ra/$ra2)"; ls -la "$DA_"; cat "$WORK/a2.log"
 fi
