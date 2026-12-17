@@ -21,46 +21,7 @@ use crate::ui;
 use anyhow::Result;
 
 
-/// The comparison key for the forgiving lookup: the label with its dashes
-/// dropped, so `home-box`, `homebox`, `HomeBox` and `home box` share one key. Pure.
-pub(crate) fn match_key(name: &str) -> String {
-    filament_peerloop::device_name::match_key(name)
-}
-
-/// What a typed device name resolves to among the known names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Resolution {
-    /// Typed exactly as stored.
-    Exact(String),
-    /// Not exact, but exactly one known name has the same key.
-    Unique(String),
-    /// Several known names share the key: the person must say which.
-    Ambiguous(Vec<String>),
-    /// Nothing matches; the verb's own unknown-device answer applies.
-    NoMatch,
-}
-
-/// Resolve `input` against `known`. Pure.
-pub(crate) fn resolve(input: &str, known: &[String]) -> Resolution {
-    if let Some(n) = known.iter().find(|n| n.as_str() == input) {
-        return Resolution::Exact(n.clone());
-    }
-    let key = match_key(input);
-    if key.is_empty() {
-        return Resolution::NoMatch;
-    }
-    let mut hits: Vec<String> = Vec::new();
-    for n in known {
-        if match_key(n) == key && !hits.contains(n) {
-            hits.push(n.clone());
-        }
-    }
-    match hits.len() {
-        0 => Resolution::NoMatch,
-        1 => Resolution::Unique(hits.remove(0)),
-        _ => Resolution::Ambiguous(hits),
-    }
-}
+pub(crate) use filament_peerloop::device_name::{match_key, resolve, Resolution};
 
 /// The refusal for an ambiguous name. Pure.
 pub(crate) fn ambiguous_msg(input: &str, hits: &[String]) -> String {
@@ -636,15 +597,7 @@ pub(crate) fn record_key(r: &serde_json::Value) -> Option<[u8; 32]> {
     filament_peerloop::recv::store::record_key(r)
 }
 
-/// Do two known devices with different keys go by `name`? (Two key members
-/// whose keys share their first 80 bits.) Pure.
-fn names_two_keys(name: &str, known: &[Known]) -> bool {
-    let mut keys = known.iter().filter(|k| k.name == name).filter_map(|k| k.key);
-    match keys.next() {
-        Some(first) => keys.any(|k| k != first),
-        None => false,
-    }
-}
+use filament_peerloop::device_name::names_two_keys;
 
 /// An `expose --peer` value, resolved ONCE to the device key it names and
 /// carried as that key from here on: a grant is written for the key and never

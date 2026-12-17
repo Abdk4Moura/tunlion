@@ -34,6 +34,25 @@ fn no_name_is_compared_outside_the_one_matcher() {
     assert_eq!(seen, FILES.len(), "every guarded file was scanned");
 }
 
+/// The forgiving match (`match_key`) and the clash rule live in the one
+/// resolver file; no other production file builds its own.
+#[test]
+fn the_forgiving_match_and_clash_rule_live_in_the_resolver() {
+    let mut hits = Vec::new();
+    for (f, src) in tunlion_source_scan::workspace_sources(&["crates", "cli/src"]) {
+        if f.starts_with("crates/tunlion-source-guards/") || f.ends_with("peerloop/src/device_name.rs") {
+            continue;
+        }
+        for (n, l) in tunlion_source_scan::production(&src).lines().enumerate() {
+            let t = l.trim_start();
+            if !t.starts_with("//") && (l.contains("match_key(") || l.contains("fn names_two_keys")) && !t.starts_with("pub(crate) use") {
+                hits.push(format!("{f}:{}: {}", n + 1, l.trim()));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "the name rules belong to device_name.rs: {hits:#?}");
+}
+
 #[test]
 fn the_guard_sees_a_private_comparison() {
     let src = "fn f(n: &str, peer: &str) -> bool {\n    n.eq_ignore_ascii_case(peer)\n}\n// n.eq_ignore_ascii_case(x)\n";

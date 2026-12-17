@@ -333,6 +333,14 @@ jobs:
           TUNLION_TEST_VENV: python3
           PID_TURN: "1"
         run: node frontend/tests/pair-identity.spec.cjs
+      # No TURN configured: chromium has nothing but the direct path, so it
+      # must connect directly, whatever the watchdog would have escalated to.
+      - name: pair identity (direct only, no relay)
+        env:
+          TUNLION_TEST_VENV: python3
+          PID_ENGINES: chromium
+          PID_PORT: "8306"
+        run: node frontend/tests/pair-identity.spec.cjs
 
       # Pairing two browsers already in one room (same network), by a typed
       # code and by a #code link, 10 runs each per engine, zero failures: the
