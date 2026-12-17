@@ -335,7 +335,16 @@ fn cert_to_record(shown: Option<identity::DeviceCert>, issued_here: bool) -> Opt
 /// exchange is bound to the pairing code's key), as a browser does; a
 /// self-certificate names that key and nothing more.
 fn expose_cert() -> Option<identity::DeviceCert> {
-    local_device_cert().or_else(|| {
+    shown_cert(local_device_cert())
+}
+
+/// What a pairing shows, by either carrier (the server or the LAN): `held`,
+/// the certificate this device holds, else a self-certificate for its device
+/// key, made for this exchange and never written. Without it a device that
+/// holds no certificate file (every device after `setup`) showed nothing on
+/// the LAN, and its partner recorded no introduction for it.
+pub(crate) fn shown_cert(held: Option<identity::DeviceCert>) -> Option<identity::DeviceCert> {
+    held.or_else(|| {
         let kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().ok()?;
         identity::DeviceCert::self_certify(&kp, identity::now_secs(), filament_peerloop::recv::identity::SELF_CERT_TTL_SECS).ok()
     })

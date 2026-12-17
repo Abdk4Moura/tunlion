@@ -313,6 +313,82 @@ async fn provisional_failure_keeps_the_durable_record_and_sends_no_ack() {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Two devices with no certificate file, as `setup` leaves every owner
+//     (the lan-pairing gate's two owners), pair over the LAN carrier.
+// ---------------------------------------------------------------------------
+
+/// Each side shows the key the pairing introduces, as a pairing over the
+/// server does (`pair_cmd::expose_cert`): a device with no certificate file
+/// shows a self-certificate for its device key. The receiver records the
+/// introduction (a `Pair` for the sender's key and the files grant under it)
+/// from that key, so with nothing shown it decided "this device does not
+/// know yours" for every file the sender sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_with_no_certificate_file_shows_its_key_and_is_introduced() {
+    let _guard = lock_test_config();
+    let cfg = ConfigDir::new("no-cert-file");
+    let own = crate::overlay::overlay_pubkey_bytes().expect("this device's key, as setup makes it");
+    assert!(!crate::local_device_cert_path().exists(), "the fixture holds no certificate file");
+
+    // The host runs the real ceremony and the post-store ack.
+    let host_dir = unique_dir("no-cert-host");
+    let (host_ev_tx, _host_ev_rx) = mpsc::unbounded_channel();
+    let (pair_tx, mut pair_rx) = mpsc::channel(2);
+    let host_service = LanService::start(
+        &host_dir,
+        Options { serve: true, pairing: Some([13; 16]), ..Default::default() },
+        Arc::new(Vec::<filament_transport::lan::LanKey>::new),
+        Some(pair_tx),
+        None,
+        host_ev_tx,
+    )
+    .await
+    .expect("the host starts");
+    let port = host_service.hello_json()["port"].as_u64().expect("the host advertises its port") as u16;
+    let host_hello = pair_hello(&host_service);
+    // The host is another device: a key of its own.
+    let host_key = CeremonyKey::generated();
+    let host_pub = host_key.device_pub().expect("the host's key");
+    let host_task = tokio::spawn(async move {
+        let mut link = tokio::time::timeout(Duration::from_secs(10), pair_rx.recv())
+            .await
+            .expect("the host accepted a stream")
+            .expect("the host pair channel is open");
+        let ceremony = run_ceremony_keyed(&mut link, "brave-otter", "3141", "host", &host_hello, Instant::now() + crate::pair_code::CEREMONY_BUDGET, &host_key).await;
+        if ceremony.is_ok() {
+            stored_ack(&mut link).await;
+        }
+        ceremony
+    });
+    let _seam = test_seams::install_join_seam(
+        Duration::from_secs(10),
+        vec![filament_transport::lan::PairingNotice {
+            addr: (Ipv4Addr::LOCALHOST, port).into(),
+            label: tunlion_lan::wire::pairing_label(&[13; 16]),
+        }],
+    );
+    join_standalone("brave-otter-3141", None, true).await.expect("the joiner pairs and stores");
+    let hosted = host_task.await.expect("the host task does not panic").expect("the host completes the ceremony");
+
+    let shown = hosted.2.as_ref().expect("the host was shown no key");
+    assert_eq!(shown.device_pub, own, "the host was shown the joiner's key");
+    let records = cfg.devices();
+    assert_eq!(records.len(), 1, "one durable pairing record");
+    assert_eq!(
+        records[0]["deviceCert"]["devicePub"].as_str(),
+        Some(hex::encode(host_pub).as_str()),
+        "the joiner recorded the key the host showed"
+    );
+    assert!(!crate::local_device_cert_path().exists(), "showing a key writes no certificate file");
+    let ps = filament_peerloop::access_store::PersistentAccessStore::open(cfg.path()).expect("the access store");
+    let introduced = ps.store().iter().any(|(_, s)| {
+        matches!(&s.object, tunlion_objects::Object::Pair { subject, .. } if *subject == host_pub)
+    });
+    assert!(introduced, "the receiver holds the introduction it decides the sender by");
+    let _ = (host_service, host_dir);
+}
+
+// ---------------------------------------------------------------------------
 // 2. Post-store acknowledgement: loss, a wrong session, and a frame queued
 //    before the exchange. Only a nonce-bound match is a mutual success.
 // ---------------------------------------------------------------------------
@@ -762,7 +838,7 @@ async fn a_bad_candidate_is_retried_then_the_right_host_succeeds() {
             .expect("the right host's pair channel is open");
         // Production derives the PAKE password from `split_code`, so this
         // fixture must pass the same normalized bytes as the joiner below.
-        let ceremony = run_ceremony(&mut host, "brave-otter", "3141", "host", &host_hello).await;
+        let ceremony = run_ceremony_keyed(&mut host, "brave-otter", "3141", "host", &host_hello, Instant::now() + crate::pair_code::CEREMONY_BUDGET, &CeremonyKey::generated()).await;
         // `run_ceremony` does not await the post-store acknowledgement. Keep
         // this fixture's last `PairLink`, and its QUIC connection, alive until
         // the joiner has finished reading every final frame; otherwise this
@@ -963,7 +1039,7 @@ async fn join_loop_retries_a_bad_notice_and_persists_the_right_host() {
             .expect("good notice host accepted a stream")
             .expect("good notice host pair channel is open");
         good_order.lock().unwrap().push("good");
-        let ceremony = run_ceremony(&mut host, "brave-otter", "3141", "host", &good_hello).await;
+        let ceremony = run_ceremony_keyed(&mut host, "brave-otter", "3141", "host", &good_hello, Instant::now() + crate::pair_code::CEREMONY_BUDGET, &CeremonyKey::generated()).await;
         let acked = if ceremony.is_ok() {
             stored_ack(&mut host).await
         } else {
@@ -1046,7 +1122,7 @@ async fn a_store_failure_ends_the_join_without_another_candidate() {
             .expect("store-failure host pair channel is open");
         // The joiner parses `brave-otter-3141` with `split_code`, so its PAKE
         // password is `brave-otter`; the host fixture must use the same bytes.
-        let ceremony = run_ceremony(&mut host, "brave-otter", "3141", "host", &host_hello).await;
+        let ceremony = run_ceremony_keyed(&mut host, "brave-otter", "3141", "host", &host_hello, Instant::now() + crate::pair_code::CEREMONY_BUDGET, &CeremonyKey::generated()).await;
         // The joiner's next step is the forced store failure, after which it
         // returns and releases this connection. Keep this side open until that
         // close: dropping the last handle here can discard the host frames the
