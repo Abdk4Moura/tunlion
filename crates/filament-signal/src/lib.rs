@@ -897,6 +897,14 @@ async fn read_loop(
             _ => {}
         }
     };
+    // The connection is over: release its socket here, the one place every
+    // end passes through (the server closing, an error, a disconnect, whose
+    // graceful close ends this loop). The reader half goes with this task;
+    // the writer half lives in the shared slot, and every clone of the
+    // client (each link holds one) kept it, and with it the socket, open in
+    // CLOSE-WAIT for as long as any clone lived. Emits on an emptied slot
+    // fail at once. A writer holding the slot is bounded by its stall budget.
+    writer.lock().await.take();
     let stopping = stopping.lock().await;
     if !*stopping {
         let _ = tx.send(Incoming::Down { conn, reason });
