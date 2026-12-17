@@ -112,13 +112,18 @@ env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --nam
 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" up --dir "$WORK/Adrop" >"$WORK/A-up.log" 2>&1 &
 APID=$!; pids+=($APID)
 sleep 3
-env TUNLION_CONFIG_DIR="$DA" timeout 45 "$BIN" --server "$SERVER" add --for boxb --out "$WORK/inv.txt" --yes >"$WORK/add.log" 2>&1
-env TUNLION_CONFIG_DIR="$DB" timeout 45 "$BIN" --server "$SERVER" join --invite-file "$WORK/inv.txt" --name boxb --no-interactive >"$WORK/join.log" 2>&1
+# boxb becomes one of boxa's devices the one way a device becomes the owner's
+# (the code ceremony, lib/ceremony.sh); one mesh, boxa's. boxa then sends to
+# boxb's daemon on an owner files grant on boxb, signed by boxa.
+env TUNLION_CONFIG_DIR="$DB" "$BIN" set name boxb >/dev/null 2>&1
+access_allow "$DA" "$DB" >"$WORK/grant.log" 2>&1 || { echo "setup: boxb did not become boxa's device"; cat "$WORK/grant.log"; exit 2; }
 if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
-  echo "setup: boxb did not join"; tail -5 "$WORK/add.log" "$WORK/join.log"; exit 2
+  echo "setup: boxb did not join"; tail -5 "$WORK/member-cfg-B.owner.log" "$WORK/member-cfg-B.join.log"; exit 2
 fi
-# boxa sends to boxb's daemon on a files grant in boxb's access store.
-access_allow "$DB" "$DA" files >"$WORK/grant.log" 2>&1 || { echo "setup: files grant on boxb failed"; cat "$WORK/grant.log"; exit 2; }
+env TUNLION_CONFIG_DIR="$DA" "$BIN" grant "$(access_key "$DA")" files --on "$(access_key "$DB")" --json >>"$WORK/grant.log" 2>&1
+grc=$?
+{ [ "$grc" -eq 0 ] || [ "$grc" -eq 17 ]; } && access_confirm "$DA" >>"$WORK/grant.log" 2>&1 \
+  || { echo "setup: files grant on boxb failed"; cat "$WORK/grant.log"; exit 2; }
 env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" up --dir "$WORK/Bdrop" >"$WORK/B-up.log" 2>&1 &
 BPID=$!; pids+=($BPID)
 sleep 5
