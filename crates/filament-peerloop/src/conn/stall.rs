@@ -1724,9 +1724,8 @@ impl Conn {
     /// The presence name `pid` announced, lowercased: its roster entry's, else
     /// its link's own.
     fn shown_name_of(&self, pid: &str) -> Option<String> {
-        self.roster
-            .get(pid)
-            .and_then(|r| r["name"].as_str().map(str::to_string))
+        self.roster_name(pid)
+            .map(str::to_string)
             .or_else(|| self.links.get(pid).map(|l| l.name.clone()))
             .filter(|n| !n.is_empty())
             .map(|n| n.to_ascii_lowercase())

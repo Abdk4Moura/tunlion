@@ -1677,7 +1677,12 @@ impl Conn {
         self.links
             .get(pid)
             .and_then(|l| named(l.label()))
-            .or_else(|| self.roster.get(pid).and_then(|r| r["name"].as_str()).and_then(named))
+            .or_else(|| self.roster_name(pid).and_then(named))
+    }
+    /// The presence name `pid` announced in its roster entry (a signaling
+    /// frame, not a device record): the one reader of it.
+    pub(crate) fn roster_name(&self, pid: &str) -> Option<&str> {
+        self.roster.get(pid).and_then(|r| r["name"].as_str())
     }
     pub fn link_mut(&mut self, pid: &str) -> Option<&mut Link> {
         self.links.get_mut(pid)
