@@ -444,8 +444,21 @@ impl RecvLoop<'_> {
                         // from the name the peer sent. A peer that could
                         // name itself could name itself after a device
                         // that holds grants.
-                        let proven_name =
-                            ports.identity.device_name_for_pub(&ok.device_pub);
+                        // An enrolled key goes by the name the owner signed
+                        // for it, read from the daemon's published decision
+                        // snapshot (no store or file lock on the loop); a
+                        // stale snapshot names nothing this hello.
+                        let given = access_cache.decision_snapshot(&host.config_dir()).map(|snap| {
+                            crate::access_store::owner_given_names(
+                                &snap.store,
+                                host.device_pubkey_bytes().as_ref(),
+                                &snap.local,
+                                host.now_secs(),
+                            )
+                        });
+                        let record_name = ports.identity.device_name_for_pub(&ok.device_pub);
+                        let unrecorded = record_name.is_none();
+                        let (proven_name, may_claim) = sibling_name(given.as_ref(), &ok.device_pub, record_name);
                         // The verdict, stamped with the binding epoch it
                         // was earned on, and the link's sibling standing.
                         // Admission carries no capability: what the
@@ -619,7 +632,10 @@ impl RecvLoop<'_> {
                                 "outcome=admitted why=proven-name name={:?}",
                                 shown
                             );
-                            if proven_name.is_none() {
+                            // No record for this key yet: index it, under the
+                            // name the owner signed when there is one, else (a
+                            // key the snapshot shows not enrolled) the claimed one.
+                            if unrecorded && (proven_name.is_some() || may_claim) {
                                 // Transplant refusal: compare the SANITIZED
                                 // name -- the store keys on the sanitized
                                 // form, so "laptop " or control-char variants
@@ -1466,5 +1482,44 @@ mod nonce_tests {
         assert_eq!(nonce_from_b64(&padded).unwrap(), n[..31].to_vec());
         assert_eq!(nonce_from_b64(padded.trim_end_matches('=')).unwrap(), n[..31].to_vec());
         assert!(nonce_from_b64("not base64!").is_err());
+    }
+}
+
+/// The name a verified fleet sibling is filed and listed under, and whether
+/// its claimed display name may stand in. An enrolled key goes by the name the
+/// owner signed for it, never a name the peer claims; a key the snapshot shows
+/// not enrolled keeps its record name, or its claimed one; with no current
+/// snapshot nothing is claimed this hello (the next hello names it). Pure.
+pub(crate) fn sibling_name(
+    given: Option<&std::collections::BTreeMap<[u8; 32], String>>,
+    key: &[u8; 32],
+    record: Option<String>,
+) -> (Option<String>, bool) {
+    match given {
+        Some(names) => match names.get(key) {
+            Some(signed) => (Some(signed.clone()), false),
+            None => (record, true),
+        },
+        None => (record, false),
+    }
+}
+
+#[cfg(test)]
+mod sibling_name_tests {
+    use super::sibling_name;
+
+    /// warm-hold-idle: a re-keyed device the owner enrolled as boxb was filed
+    /// and listed under the name it claimed (user@boxb-host). The signed name
+    /// wins over a record name and over any claim; a stale snapshot claims
+    /// nothing.
+    #[test]
+    fn an_enrolled_key_goes_by_its_signed_name_never_its_claimed_one() {
+        let (k, other) = ([1u8; 32], [2u8; 32]);
+        let names: std::collections::BTreeMap<[u8; 32], String> = [(k, "boxb".to_string())].into();
+        assert_eq!(sibling_name(Some(&names), &k, None), (Some("boxb".into()), false));
+        assert_eq!(sibling_name(Some(&names), &k, Some("user@boxb-host".into())), (Some("boxb".into()), false));
+        assert_eq!(sibling_name(Some(&names), &other, Some("laptop".into())), (Some("laptop".into()), true));
+        assert_eq!(sibling_name(Some(&names), &other, None), (None, true));
+        assert_eq!(sibling_name(None, &k, None), (None, false), "no snapshot: claim nothing");
     }
 }

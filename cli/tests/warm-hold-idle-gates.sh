@@ -69,9 +69,12 @@ trap fixture_cleanup EXIT
 start_backend
 
 mkdir -p "$DA" "$DB" "$WORK/Adrop" "$WORK/Bdrop"
-# Paired with a code; boxb sends to boxa's daemon on an owner grant of files
-# in boxa's access store.
-access_pair "$DA" boxa "$DB" boxb || fixture_die "setup: pairing boxa and boxb failed"
+# boxb is one of boxa's devices (the code ceremony, one mesh: boxa's) and
+# sends to boxa's daemon on boxa's owner grant of files. No separate pairing
+# first: a pairing made before the ceremony is left behind under the same
+# name by the re-key the ceremony needs, and "boxb" would name two devices.
+access_identity "$DA" boxa || fixture_die "setup: boxa identity failed"
+env TUNLION_CONFIG_DIR="$DB" "$BIN" set name boxb >/dev/null 2>&1
 access_allow "$DA" "$DB" files >"$WORK/grant.log" 2>&1 || fixture_die "setup: files grant failed: $(tail -3 "$WORK/grant.log")"
 
 # Display names deliberately differ from the petnames each side stores.
