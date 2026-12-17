@@ -898,6 +898,9 @@ else
     TUNLION_CONFIG_DIR="$DR" TUNLION_NAME=boxb \
     "$BIN" up --dir "$RDROP" --server "$SERVER" --shell-user nobody >"$WORK/upL.log" 2>&1 &
   sleep 4
+  # W4 killed boxa's daemon, and a member reaches boxb only over the link its
+  # own daemon holds: bring it up and wait for its link to the root acceptor.
+  start_initiator || echo "## boxa holds no link to the root acceptor"
   OUTL=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- id -un 2>"$WORK/L.err" </dev/null)
   rcL=$?
   echo "## (--shell-user nobody) rc=$rcL out='$OUTL'"
@@ -923,6 +926,8 @@ else
   for p in $(pgrep -f -- "--dir $RDROP" 2>/dev/null); do "${AS_ROOT[@]}" kill "$p" 2>/dev/null; done
   sleep 1
   "${AS_ROOT[@]}" chown -R "$(id -u):$(id -g)" "$DR" "$RHOME" "$RDROP" 2>/dev/null
+  # L stopped the unprivileged acceptor; R needs boxb serving again.
+  start_acceptor up-after-L.log
 fi
 
 # ===================================================================== GATE R ==
