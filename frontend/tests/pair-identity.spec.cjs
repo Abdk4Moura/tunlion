@@ -100,11 +100,15 @@ const rowState = async (page, name) => {
 const timeline = [];
 const mark = (who, ev, extra = '') => timeline.push({ t: Date.now(), who, ev, extra });
 async function dumpTimeline(pages, tag) {
-  for (const [who, p] of pages) {
-    // The app flushes its queue on a visibility change.
+  for (const [, p] of pages) {
+    // The app flushes its queue on a visibility change: wait for that flush
+    // to finish (its telemetry request), not for a fixed time.
+    const flushed = p.waitForEvent('requestfinished', {
+      predicate: (r) => r.url().includes('/api/telemetry'), timeout: 5000,
+    }).catch(() => null);
     try { await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); } catch {}
+    await flushed;
   }
-  await sleep(1500);
   const t0 = timeline.length ? Math.min(...timeline.map((e) => e.t)) : 0;
   console.log(`[pair-identity][timing] ${tag}`);
   for (const e of [...timeline].sort((a, b) => a.t - b.t)) {
