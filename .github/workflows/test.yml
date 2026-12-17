@@ -295,8 +295,11 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
     name: crate tests (linux, peerloop)
-    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
+    # Hosted, not HEAVY_LINUX_RUNS_ON: measured on the CI-speed runs (d367c3f
+    # and its after-run), the eight heavy runners are shared with every other
+    # branch and this job queued 9 to 22 minutes for one, while hosted Linux
+    # jobs started in about a minute. It needs no sudo and no warm cache.
+    runs-on: ubuntu-latest
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -1490,11 +1493,12 @@ jobs:
     uses: ./.github/workflows/mesh-matrix.yml
     # The same sequence budget as before (pull request 2 x 10, main 5 x 20 per
     # service), cut into more, shorter shards: a 10-sequence shard ran 25 to 28
-    # minutes and was the run's longest job. shards x seqs_per_shard is the
+    # minutes and a 4-sequence one up to 20 on a red commit (a failing
+    # sequence is minimised), the run's longest jobs. shards x seqs_per_shard is the
     # budget, and the gate job fails unless every shard reported its full count.
     with:
-      shards: ${{ github.event_name == 'pull_request' && '5' || '10' }}
-      seqs_per_shard: ${{ github.event_name == 'pull_request' && '4' || '10' }}
+      shards: ${{ github.event_name == 'pull_request' && '10' || '20' }}
+      seqs_per_shard: ${{ github.event_name == 'pull_request' && '2' || '5' }}
       sim_seqs: ${{ github.event_name == 'pull_request' && '2000' || '10000' }}
 
   # Fail fast on a red push, and re-run what that cancelled once a re-run
