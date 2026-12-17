@@ -151,10 +151,7 @@ pub(crate) fn owner_device_here(key: &[u8; 32]) -> bool {
 /// The key of the device a person calls `name` (as the CLI resolves names: the
 /// paired name, the owner's given name, a key name).
 fn key_called(name: &str) -> Option<[u8; 32]> {
-    known_devices()
-        .iter()
-        .find(|k| k.name.eq_ignore_ascii_case(name) || k.addr.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name)))
-        .and_then(|k| k.key)
+    key_named(&known_devices(), &given_names_here(), name)
 }
 
 /// [`owner_device_here`] for the device a person calls `name`.
@@ -573,7 +570,7 @@ fn known_labelled(warm: Option<&serde_json::Value>) -> Vec<Known> {
 pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
     let names: Vec<String> = known.iter().map(|k| k.name.clone()).collect();
     if matches!(input.trim().to_ascii_lowercase().as_str(), "self" | "this")
-        && !known.iter().any(|k| k.name.eq_ignore_ascii_case(input.trim()))
+        && !known.iter().any(|k| filament_peerloop::device_name::name_matches(&k.name, input.trim()))
     {
         if let Some(me) = known.iter().find(|k| k.is_self) {
             return Resolution::Unique(me.addr.clone().unwrap_or_else(|| me.name.clone()));
@@ -710,7 +707,7 @@ pub(crate) fn member_only_in(
     members: &[[u8; 32]],
     name: &str,
 ) -> bool {
-    if paired.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+    if paired.iter().any(|n| filament_peerloop::device_name::name_matches(n, name)) {
         return false;
     }
     key_named(known, given, name).is_some_and(|k| members.contains(&k))
@@ -740,7 +737,7 @@ pub(crate) fn pairing_in(
     // A record whose key no link has proven yet has no key to resolve to: the
     // first dial reaches it by its label and its secret, and the link that
     // proves the key binds it.
-    pending.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).cloned()
+    pending.iter().find(|(n, _)| filament_peerloop::device_name::name_matches(n, name)).cloned()
 }
 
 /// Does `name` reach a device here: a pairing of that name, or a member the

@@ -205,6 +205,18 @@ impl Known {
     }
 }
 
+/// Does the device name `device` answer the typed `typed`? The one comparison
+/// of a name against a device's name: equal, or equal once cleaned the way a
+/// stored name is. Names are DNS-like, so the case a name is typed in never
+/// decides it. [`key_named`] is built on it, and a place that has only one
+/// device's name in hand (a link's proven name) asks it here rather than
+/// comparing itself.
+pub fn name_matches(device: &str, typed: &str) -> bool {
+    device.eq_ignore_ascii_case(typed)
+        || crate::recv::store::sanitize_device_name(device)
+            .eq_ignore_ascii_case(&crate::recv::store::sanitize_device_name(typed))
+}
+
 /// The device key `name` addresses: a name the owner gave, or a
 /// known device's own name or key name. A name that is not a known device's is
 /// None. Pure over the two lists, so `expose --peer`, owner commands and every
@@ -214,8 +226,7 @@ pub fn key_named(
     given: &std::collections::HashMap<[u8; 32], String>,
     name: &str,
 ) -> Option<[u8; 32]> {
-    let norm = crate::recv::store::sanitize_device_name(name);
-    let same = |n: &str| n == name || crate::recv::store::sanitize_device_name(n) == norm;
+    let same = |n: &str| name_matches(n, name);
     let mut named: Vec<([u8; 32], &String)> = given.iter().map(|(k, n)| (*k, n)).collect();
     named.sort();
     named
@@ -259,6 +270,20 @@ pub fn pairing_key_named(
 
 #[cfg(test)]
 mod tests {
+
+    /// One matcher for a typed name: the case a person types a name in does
+    /// not decide whether it names the device. `expose --peer HomeBox` and
+    /// `send --to HomeBox` reach the device every other verb calls `homebox`.
+    #[test]
+    fn a_typed_name_matches_whatever_its_case() {
+        let known = [Known { name: "homebox".into(), key: Some([5; 32]), addr: None, is_self: false }];
+        let given: std::collections::HashMap<[u8; 32], String> = [([6; 32], "Desk".to_string())].into();
+        let none = std::collections::HashMap::new();
+        assert_eq!(key_named(&known, &none, "HomeBox"), Some([5; 32]), "a known name, typed with capitals");
+        assert_eq!(key_named(&known, &none, "HOMEBOX"), Some([5; 32]));
+        assert_eq!(key_named(&[], &given, "desk"), Some([6; 32]), "a name the owner gave, typed in lower case");
+        assert_eq!(key_named(&known, &none, "homeboxes"), None, "a different name stays unmatched");
+    }
 
     #[test]
     fn a_name_the_owner_gave_finds_the_pairing_by_its_key() {

@@ -5749,6 +5749,21 @@ fn expose_peer_is_a_key_from_input_on() {
     assert!(arm.contains("peer_as_key") && !arm.contains("resolve_arg_in"), "expose --peer must resolve to a key once");
 }
 
+/// `expose --peer HomeBox` reaches the device every other verb calls
+/// `homebox`: the typed case does not decide a name, and the same typed names
+/// reach the same key by every path (the resolver, the typed-name owner check).
+#[test]
+fn expose_peer_takes_a_name_in_any_case() {
+    use crate::device_names::{key_named, peer_as_key, Known};
+    let key = [0x44; 32];
+    let known = vec![Known { name: "homebox".into(), key: Some(key), addr: None, is_self: false }];
+    let given = std::collections::HashMap::new();
+    for typed in ["homebox", "HomeBox", "HOMEBOX"] {
+        assert_eq!(peer_as_key(typed, &known, &given).unwrap(), hex::encode(key), "{typed}");
+        assert_eq!(key_named(&known, &given, typed), Some(key), "{typed}");
+    }
+}
+
 /// One verb per job. These verbs were folded into another and must not parse.
 #[test]
 fn every_deleted_verb_is_a_usage_error() {
