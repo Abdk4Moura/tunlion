@@ -1574,6 +1574,24 @@ async fn trim_settled_bridges(
     bridges.settle();
 }
 
+/// Logs when the peer connection it lives in is freed (it is moved into one of
+/// the connection's own callbacks, so it drops with the connection's internals,
+/// the ICE agent and its sockets). A diagnostic, and what a gate waits on.
+struct PcLife;
+
+impl PcLife {
+    fn new() -> Self {
+        crate::hooks::debug("tunlion: peer connection built");
+        PcLife
+    }
+}
+
+impl Drop for PcLife {
+    fn drop(&mut self) {
+        crate::hooks::debug("tunlion: peer connection freed");
+    }
+}
+
 /// A peer connection under construction: torn down, on the runtime it was
 /// built on, if `connect` returns early or its future is dropped.
 struct UnfinishedPc(
@@ -1886,7 +1904,9 @@ impl Peer {
 
         // P2P ICE diagnostic: log gathering state changes to see when/if
         // complete fires vs stalls (used for CI capability-harness debugging).
+        let life = PcLife::new();
         pc.on_ice_gathering_state_change(Box::new(move |s| {
+            let _ = &life; // owned by the peer connection: dropped when it is
             crate::hooks::trace(&format!("[ice-gathering] state={}", s));
             Box::pin(async {})
         }));

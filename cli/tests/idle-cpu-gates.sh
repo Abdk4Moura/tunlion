@@ -173,12 +173,19 @@ s_first=$(socks "$a_pid")
 locals_of() { ss -uanpH 2>/dev/null | grep "pid=$1," | awk '{print $4}' | sort | uniq -c | sort -rn; }
 first_locals=$(locals_of "$a_pid")
 for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink within 60 s"; done
-# Each restart leaves a retry ladder in A toward the sid that is gone. A ladder
-# ends at its next due retry once the newer sid is up (a retry is at most
-# stuck_backoff's cap, 10 s, away), so by then A holds only the live link's
-# sockets. Read after that bound, plus a rung that was already building.
-LADDER_SECS=25
-interval "$LADDER_SECS"
+# Each restart leaves A holding a peer connection toward the sid that is gone
+# until its link ends or its retry ladder does ("ladder ended sid="), and each
+# one logs "peer connection freed" when the connection is dropped, its ICE
+# agent and sockets with it. Read the sockets
+# once every peer connection but the live link's has closed.
+peers_released() {  # $1 log, $2 seconds, $3 peer connections to have seen
+  awk -v want="$3" '
+    /tunlion: peer connection built/ { built++ }
+    /tunlion: peer connection freed/ { freed++ }
+    { if (built >= want && built - freed <= 1) exit 0 }
+  ' < <(timeout "$2" tail -n +1 -F "$1" 2>/dev/null)
+}
+peers_released "$WORK/upA.log" 120 $((CHURN + 2)) || echo "note: A still held peer connections 120 s after the last restart"
 s_last=$(socks "$a_pid")
 echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
 if [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
