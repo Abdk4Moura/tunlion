@@ -39,6 +39,9 @@ impl LogSink for CliLog {
     fn say(&self, line: &str) {
         crate::render::line(line);
     }
+    fn note(&self, line: &str) {
+        crate::ui::note(line);
+    }
     fn say_folded(&self, line: &str) {
         crate::render::line_folded(line);
     }

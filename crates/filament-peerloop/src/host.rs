@@ -75,6 +75,14 @@ pub trait LogSink: Send + Sync + 'static {
     fn trace(&self, line: &str);
     /// INFO (the default): the normal useful lines.
     fn say(&self, line: &str);
+    /// INFO for the LOG, not for a person: a diagnostic (a link opened, its
+    /// verdict changed, it closed) the daemon's log keeps at the default
+    /// level. A foreground command's terminal shows only sentences meant for
+    /// its user, so a host that runs foreground commands sends these to its
+    /// verbose log there. The default says it.
+    fn note(&self, line: &str) {
+        self.say(line);
+    }
     /// INFO with the host's repeat folding: one line per distinct text per
     /// window, the copies counted. Hosts that do not fold just say it.
     fn say_folded(&self, line: &str) {

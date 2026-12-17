@@ -2568,10 +2568,11 @@ impl Conn {
         )
     }
 
-    /// A link was filed. Said once, at info, by every path that files one.
+    /// A link was filed. Noted once, at info in the log (`LogSink::note`), by
+    /// every path that files one.
     pub(crate) fn note_link_open(&self, pid: &str, how: &str) {
         if let Some(link) = self.links.get(pid) {
-            self.log.say(&format!("link opened ({how}): {}", self.link_facts(pid, link)));
+            self.log.note(&format!("link opened ({how}): {}", self.link_facts(pid, link)));
         }
     }
 
@@ -2653,7 +2654,7 @@ impl Conn {
         if let Some(l) = old.as_ref() {
             // Every link leaves through here, so this is the one place a
             // close says why.
-            self.log.say(&format!("link closed ({why}): {}", self.link_facts(pid, l)));
+            self.log.note(&format!("link closed ({why}): {}", self.link_facts(pid, l)));
         }
         if old.is_some() {
             // Its lockdown waiters wake now, and what it said of its lockdown

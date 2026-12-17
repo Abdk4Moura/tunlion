@@ -126,7 +126,7 @@ impl Conn {
             }
         }
         for l in lines {
-            self.log.say(&l);
+            self.log.note(&l);
         }
     }
 
