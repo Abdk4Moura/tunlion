@@ -127,6 +127,10 @@ else
 fi
 
 say "LB: forget while both daemons run; the running daemon confirms it"
+# The forget line names the key block's length only for a record holding a
+# certificate (its remaining days, fleet_support::ForgetVerdict). A device the
+# ceremony enrolled has none in its record: membership is the store's, and LC
+# and LD below prove the forgotten device is refused.
 LOG_MARK=$(wc -l <"$WORK/up.log")
 "${O_ENV[@]}" "$BIN" --server "$SERVER" devices forget "$SPOKE" -y >"$WORK/forget.log" 2>&1
 rcLB=$?
@@ -134,7 +138,6 @@ echo "## (forget) rc=$rcLB"; cat "$WORK/forget.log"
 if [ "$rcLB" = "0" ] \
    && grep -q "Forgot $SPOKE" "$WORK/forget.log" \
    && grep -qE "closed [1-9][0-9]* link" "$WORK/forget.log" \
-   && grep -qE "key refused for [0-9]+ days?" "$WORK/forget.log" \
    && ! grep -q "never met you" "$WORK/forget.log" \
    && ! grep -q "looks offline" "$WORK/forget.log"; then
   ok "gateLB: the forget was applied by the running daemon and says what the device will see"
@@ -219,7 +222,9 @@ else
 fi
 # Keep the joined device's own state, to replay the invitation with its key.
 cp -a "$DG" "$WORK/$GAMMA-samekey"
-rm -f "$WORK/$GAMMA-samekey/identity/device-cert.json" "$WORK/$GAMMA-samekey/devices.json"
+# Same key, none of the first join's local state (its certificate, its
+# records, its access store): the owner, not this device, must refuse it.
+rm -rf "$WORK/$GAMMA-samekey/identity/device-cert.json" "$WORK/$GAMMA-samekey/devices.json" "$WORK/$GAMMA-samekey/access"
 
 # The owner forgets it and restarts, the order S2 was found in. The restart is
 # what used to clear the one-use marker.
