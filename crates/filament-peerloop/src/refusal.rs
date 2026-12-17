@@ -491,7 +491,15 @@ impl Refusal {
         // (#881). The engine names the end (`Engine::ended_at`).
         if let (false, tunlion_access::Reason::NoGrant | tunlion_access::Reason::OwnerShell, Some(at)) = (v.allowed, v.reason, v.ended) {
             let mut r = Refusal::new(Code::NotGranted, as_name);
-            r.reason = owner_grant_ended_reason(what, at);
+            // The grant that ended: the ask's own, or the one it rested on (a
+            // loopback forward rests on shell), so the remedy asks for it.
+            let action = match v.ended_on {
+                Some(tunlion_access::Verb::Shell) => "shell",
+                Some(tunlion_access::Verb::Files) => "files",
+                Some(tunlion_access::Verb::Folders) => "folders",
+                None => what,
+            };
+            r.reason = owner_grant_ended_reason(action, at);
             r.ended_at = Some(at);
             return r;
         }
@@ -883,6 +891,15 @@ mod ended_verdict_tests {
         let r = Refusal::from_verdict(v, "shell", Some("bravo".into()));
         assert_eq!(grant_ended_from_reason(&r.reason), Some(("shell".to_string(), at)), "{}", r.reason);
         assert_eq!(r.code, Code::NotGranted);
+        // A forward that rode the shell grant names the shell grant that
+        // ended, not a "forward" grant nobody can give.
+        let v = crate::access_gate::Verdict {
+            ended: Some(at),
+            ended_on: Some(tunlion_access::Verb::Shell),
+            ..crate::access_gate::Verdict::refused(Reason::OwnerShell)
+        };
+        let r = Refusal::from_verdict(v, "forward", Some("bravo".into()));
+        assert_eq!(grant_ended_from_reason(&r.reason), Some(("shell".to_string(), at)), "{}", r.reason);
         // A non-NoGrant refusal ignores a stray end.
         let v = crate::access_gate::Verdict { ended: Some(at), ..crate::access_gate::Verdict::refused(Reason::Freeze) };
         assert_eq!(grant_ended_from_reason(&Refusal::from_verdict(v, "shell", None).reason), None);
