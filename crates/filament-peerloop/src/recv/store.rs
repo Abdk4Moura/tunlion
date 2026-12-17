@@ -849,9 +849,9 @@ impl DeviceStore {
     pub fn devices_records_at(&self, now: u64) -> Vec<Value> {
         use crate::access_store::PersistentAccessStore;
         let opened = PersistentAccessStore::has_files(&self.root)
-            .then(|| PersistentAccessStore::open(&self.root).ok())
+            .then(|| PersistentAccessStore::open_shared(&self.root).ok())
             .flatten();
-        self.devices_records_in(opened.as_ref(), now)
+        self.devices_records_in(opened.as_deref(), now)
     }
 
     /// [`Self::devices_records`] over the access store the caller already
@@ -1102,7 +1102,7 @@ impl DeviceStore {
         if !PersistentAccessStore::exists(&self.root) {
             return None;
         }
-        let ps = PersistentAccessStore::open(&self.root).ok()?;
+        let ps = PersistentAccessStore::open_shared(&self.root).ok()?;
         let me = self.local_device_pub();
         Some(move |key: &[u8; 32]| {
             crate::access_store::standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now)
@@ -1613,9 +1613,9 @@ impl DeviceStore {
     pub fn owner_pub_for_resources(&self, local_device_pub: Option<&[u8; 32]>) -> Option<[u8; 32]> {
         use crate::access_store::PersistentAccessStore;
         let opened = PersistentAccessStore::has_files(&self.root)
-            .then(|| PersistentAccessStore::open(&self.root).ok())
+            .then(|| PersistentAccessStore::open_shared(&self.root).ok())
             .flatten();
-        self.owner_pub_for_resources_in(local_device_pub, opened.as_ref())
+        self.owner_pub_for_resources_in(local_device_pub, opened.as_deref())
     }
 
     /// [`Self::owner_pub_for_resources`] over the access store the caller
