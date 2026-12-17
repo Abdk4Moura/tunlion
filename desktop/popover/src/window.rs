@@ -2358,7 +2358,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 let s = c.st.borrow();
                 let Some(d) = s.device(&s.sel) else { return };
                 let Some(all) = s.grants.as_ref() else { return };
-                let mine = common::grants::of_device(all, &d.name, &s.me);
+                let mine = common::grants::of_device(all, &d.name);
                 // Undo re-grants each with its own end, as `grants --json`
                 // says it. An end the CLI did not say is never read as no
                 // end: then there is no Undo at all.
@@ -2456,7 +2456,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 let new_end = e.ends.max(s.now) + 3600;
                 let mut steps = vec![];
                 for cap in &caps {
-                    if let Some(old) = common::grants::for_cap(all, &e.name, &s.me, cap) {
+                    if let Some(old) = common::grants::for_cap(all, &e.name, cap) {
                         steps.push(common::grants::grant_args(&e.name, cap, Some(new_end)));
                         steps.push(common::grants::revoke_args(&old.name));
                     }
@@ -2530,7 +2530,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     let missing: Vec<String> = u
                         .caps
                         .iter()
-                        .filter(|(cap, _)| s.grants.as_ref().is_none_or(|all| common::grants::for_cap(all, &u.device, &s.me, cap).is_none()))
+                        .filter(|(cap, _)| s.grants.as_ref().is_none_or(|all| common::grants::for_cap(all, &u.device, cap).is_none()))
                         .map(|(cap, _)| cap.clone())
                         .collect();
                     drop(s);
