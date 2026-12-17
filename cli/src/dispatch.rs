@@ -886,7 +886,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
                 return Ok(());
             };
-            let queued = crate::mesh_name::set_cmd(&name, ui_caps.json || cli.json)?;
+            let queued = crate::mesh_name::set_cmd(&name, ui_caps.json || cli.json).await?;
             crate::render::mesh_name_queued(queued.as_deref());
             Ok(())
         }

@@ -499,7 +499,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     let daemon = crate::daemon_health::inspect().await;
     let lan = crate::lan_doctor::facts(&context);
     let state = state_problems(&crate::settings::config_dir());
-    let names = crate::names_doctor::facts();
+    let names = crate::names_doctor::facts().await;
     let names_row = crate::names_doctor::row(std::env::consts::OS, &names);
     let log = daemon_log_facts(&crate::platform::Paths::config_path("daemon.log"));
 

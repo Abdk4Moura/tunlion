@@ -93,12 +93,12 @@ pub(crate) fn row(os: &str, f: &Facts) -> Option<(Tone, &'static str, String, Op
 
 /// The facts on this host. The OS is asked only once this device is in a
 /// mesh (before that there is nothing to register).
-pub(crate) fn facts() -> Facts {
+pub(crate) async fn facts() -> Facts {
     let names = crate::l3::mesh_names();
     let resolver = if names.is_empty() {
         Default::default()
     } else {
-        crate::platform::names_facts::resolver()
+        crate::platform::names_facts::resolver().await
     };
     Facts { names, resolver }
 }

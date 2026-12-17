@@ -350,7 +350,7 @@ pub(crate) async fn status_json() -> (Value, i32) {
         // reads it with one `readline`, and `| head -1` is the whole document.
         // It was pretty-printed over ~40 lines.
         let names_json = {
-            crate::names_doctor::status_names_json(std::env::consts::OS, &crate::names_doctor::facts())
+            crate::names_doctor::status_names_json(std::env::consts::OS, &crate::names_doctor::facts().await)
         };
         let value = json!({
                 "verb": "status",
@@ -559,7 +559,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         n,
         if n == 1 { "" } else { "s" }
     ));
-    ui::say(&format!("  {}", crate::names_doctor::status_names_line(std::env::consts::OS, &crate::names_doctor::facts())));
+    ui::say(&format!("  {}", crate::names_doctor::status_names_line(std::env::consts::OS, &crate::names_doctor::facts().await)));
     // An inbox deleted under a running daemon refused every file with a bare
     // "No such file or directory"; say so here rather than at the next send.
     // Only for a running daemon: before the first `up` there is no inbox yet,
