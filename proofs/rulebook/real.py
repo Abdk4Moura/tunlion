@@ -281,6 +281,32 @@ class LocalMesh:
                     return m_, buf
         return None, buf
 
+    @classmethod
+    def _ended(cls, pid, fd, bound):
+        """Read `pid`'s terminal to its end and say whether the process
+        ended within `bound` seconds. One that did not is stopped.
+
+        The end of the terminal is not the end of the process: its reads end
+        when it closes the terminal, a moment before it is reapable. So the
+        exit is waited for, within what is left of the same bound; one look
+        right after the read took a command that had printed its result and
+        exited for one that never finished."""
+        end = time.time() + bound
+        cls._read_until(fd, r"\Z\A", bound)
+        try:
+            while True:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    return True
+                if time.time() >= end:
+                    break
+                time.sleep(0.05)
+            os.kill(pid, signal.SIGTERM)
+            os.waitpid(pid, 0)
+            return False
+        except (ChildProcessError, ProcessLookupError):
+            return True
+
     @staticmethod
     def _answer(fd, text):
         """Type the answer and its Enter at once, as a person types ahead."""
@@ -319,15 +345,8 @@ class LocalMesh:
             _, jbuf = self._read_until(fj, r"\Z\A", 3)
             raise AssertionError("the owner never said done: owner=" + buf[-400:] + " joiner=" + jbuf[-500:])
         for pid, fd in ((pj, fj), (pa, fa)):
-            self._read_until(fd, r"\Z\A", 20)           # to the end of its output
-            try:
-                done, _ = os.waitpid(pid, os.WNOHANG)
-                if not done:
-                    os.kill(pid, signal.SIGTERM)
-                    os.waitpid(pid, 0)
-                    self.last.setdefault("did_not_exit", []).append(pid)
-            except (ChildProcessError, ProcessLookupError):
-                pass
+            if not self._ended(pid, fd, 20):              # to the end of its output
+                self.last.setdefault("did_not_exit", []).append(pid)
             os.close(fd)
         self._up(j)
 
@@ -406,16 +425,9 @@ class LocalMesh:
         self._answer(fd, "y")
         got, buf = self._read_until(fd, r"Sign with", 6)
         assert not got, f"{what} asked again after the owner's yes: " + buf[-300:]
-        self._read_until(fd, r"\Z\A", 20)
-        try:
-            done, status = os.waitpid(pid, os.WNOHANG)
-            if not done:
-                os.kill(pid, signal.SIGTERM)
-                os.waitpid(pid, 0)
-                raise AssertionError(f"{what} did not finish: " + buf[-300:])
-        except ChildProcessError:
-            pass
+        ended = self._ended(pid, fd, 20)
         os.close(fd)
+        assert ended, f"{what} did not finish: " + buf[-300:]
 
     def do_rename(self, st, d):
         owner = self.owner_of(st)

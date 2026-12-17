@@ -1,0 +1,43 @@
+"""The real driver's own checks. Run: python3 -m unittest proofs.rulebook.test_real"""
+import os
+import pty
+import time
+import unittest
+
+from .real import LocalMesh
+
+
+class TerminalCommandEnds(unittest.TestCase):
+    def test_a_command_that_closed_its_terminal_and_then_exited_ended(self):
+        # A process's terminal reads end when it closes the terminal, a moment
+        # before it is reapable (exit tears down the rest). The oracle took that
+        # moment for a command that never finished: `remove` printed its result,
+        # exited, and was reported as hanging (2 of 8 local runs). Here the gap
+        # is made wide: the child closes the terminal, then exits 0.3 s later.
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.write(1, b"ok removed\n")
+            for f in (0, 1, 2):
+                os.close(f)
+            time.sleep(0.3)
+            os._exit(0)
+        try:
+            self.assertTrue(LocalMesh._ended(pid, fd, 5), "it exited 0.3 s after its terminal closed")
+        finally:
+            os.close(fd)
+
+    def test_a_command_still_running_at_the_bound_did_not_end(self):
+        pid, fd = pty.fork()
+        if pid == 0:
+            time.sleep(30)
+            os._exit(0)
+        try:
+            started = time.time()
+            self.assertFalse(LocalMesh._ended(pid, fd, 1))
+            self.assertLess(time.time() - started, 5, "it is stopped at the bound")
+        finally:
+            os.close(fd)
+
+
+if __name__ == "__main__":
+    unittest.main()
