@@ -1809,3 +1809,48 @@ fn concurrent_overlay_mints_converge_on_one_persistent_key() {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+mod pairing_by_key {
+    use super::*;
+
+    fn paired(store: &DeviceStore, name: &str, key: u8, secret: &str) -> [u8; 32] {
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let device_pub = [key; 32];
+        let cert = DeviceCert::certify_with(&owner, device_pub, 1_000, 10_000).unwrap();
+        store
+            .devices_upsert_atomic(name, Some(secret), Some(&cert), Some(&["transfer".to_string()]), Some(0x01), None, None, false)
+            .unwrap();
+        device_pub
+    }
+
+    /// A pairing is found by the peer's device key and carries the secret, so
+    /// a device whose name changes is still the same pairing.
+    #[test]
+    fn a_pairing_is_found_by_the_device_key_not_by_its_label() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let key = paired(&store, "laptop", 0x11, &"ab".repeat(32));
+        let p = store.pairing_for_key(&key).expect("the key finds its pairing");
+        assert_eq!(p.secret, "ab".repeat(32));
+        assert_eq!(p.label, "laptop");
+        assert!(store.pairing_for_key(&[0x22; 32]).is_none(), "another key finds nothing");
+        assert_eq!(store.pairings().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record with no proven device key (a browser pairing, or a secret
+    /// written before its certificate) is not a pairing yet: it is not listed
+    /// and no key finds it.
+    #[test]
+    fn a_record_without_a_proven_key_is_not_visible_as_a_pairing() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-nokey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        store
+            .devices_upsert_atomic("page", Some(&"cd".repeat(32)), None, Some(&["transfer".to_string()]), None, None, None, false)
+            .unwrap();
+        assert!(store.pairings().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

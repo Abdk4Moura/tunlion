@@ -830,6 +830,19 @@ impl DeviceStore {
     }
 
 
+    /// Every pairing: a record that holds both a pair secret and a proven
+    /// device key. A record with no key yet (a browser pairing, or a secret
+    /// written before its certificate) is not listed; it becomes a pairing
+    /// when a link proves its key.
+    pub fn pairings(&self) -> Vec<Pairing> {
+        self.devices_records().iter().filter_map(Pairing::from_record).collect()
+    }
+
+    /// The pairing for `key`, whatever its label is now.
+    pub fn pairing_for_key(&self, key: &[u8; 32]) -> Option<Pairing> {
+        self.pairings().into_iter().find(|p| &p.device_key == key)
+    }
+
     pub fn device_cert_for(&self, name: &str) -> Option<DeviceCert> {
         self.devices_records()
             .into_iter()
@@ -1712,6 +1725,27 @@ mod port_impl {
             DeviceStore::devices_find_by_device_pub(self, device_pub)
         }
 
+    }
+}
+
+/// One pairing: the peer's device key, the secret both sides hold, and the
+/// label this device shows for it. The label is display only and is never
+/// matched against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pairing {
+    pub device_key: [u8; 32],
+    pub secret: String,
+    pub label: String,
+}
+
+impl Pairing {
+    fn from_record(d: &Value) -> Option<Self> {
+        let key = hex::decode(d["deviceCert"]["devicePub"].as_str()?).ok()?;
+        Some(Self {
+            device_key: key.try_into().ok()?,
+            secret: d["secret"].as_str()?.to_string(),
+            label: d["name"].as_str()?.to_string(),
+        })
     }
 }
 
