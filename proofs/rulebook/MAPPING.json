@@ -38,8 +38,29 @@
         {
           "surface": "crates",
           "pattern": "cert\\.user_pub\\s*(==|!=)|\\.user_pub\\s*(==|!=)\\s*(owner|fleet_owner)",
-          "allow": [],
+          "allow": [
+            "crates/filament-fleet/src/lib.rs",
+            "crates/filament-id/src/lib.rs",
+            "crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs",
+            "crates/filament-peerloop/src/recv/store/records.rs",
+            "crates/filament-peerloop/src/recv/store.rs",
+            "crates/filament-peerloop/src/removal.rs"
+          ],
+          "allow_note": "who ISSUED a certificate (a hello's owner, a record's issuer picking which records the store governs, a removal's chain): genuinely a certificate question. 'Is this the owner's own device' is the store's: DeviceStore/standing, device_names::owner_device_here",
           "why": "membership or 'one of your devices' decided from a certificate's issuer, not from the engine's standing"
+        },
+        {
+          "surface": "cli",
+          "pattern": "cert\\.user_pub\\s*(==|!=)|\\.user_pub\\s*(==|!=)\\s*(owner|fleet_owner|own\\.user_pub|mine\\.user_pub)|Some\\(c\\.user_pub\\) == owner",
+          "allow": [
+            "cli/src/own_device.rs",
+            "cli/src/main.rs",
+            "cli/src/ephemeral.rs",
+            "cli/src/pair_cmd.rs",
+            "cli/src/device_view.rs::device_entries"
+          ],
+          "allow_note": "own_device.rs backfills an Enrol for a device whose certificate the owner issued (the certificate is the input, the store the result); main.rs joined_owner_record follows the certificate chain to the owner a joined device must reach; ephemeral.rs and pair_cmd.rs verify an invitation's or pairing's issuer device_view.rs::device_entries compares a row's certificate issuer with this device's own LAPSED certificate (own_cert_ignoring_expiry) to say 'your access to that owner ended': after the access ends the store no longer holds that owner, so the certificate is the only record of who it was, and the question is genuinely who issued the certificate.",
+          "why": "'one of the owner's own devices' decided from a certificate's issuer in the CLI, not from the store (device_names::owner_device_here)"
         },
         {
           "surface": "cli",
@@ -58,6 +79,18 @@
           "pattern": "fn (record_is_revoked|device_cert_revoked)\\b|record_is_revoked\\(",
           "allow": [],
           "why": "a revoked/removed verdict read from a pairing record instead of standing_of"
+        },
+        {
+          "surface": "cli",
+          "pattern": "principalState\"\\]\\.as_str\\(\\)\\s*==\\s*Some\\((crate::)?PRINCIPAL_STATE_REVOKED",
+          "allow": [],
+          "why": "a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading)"
+        },
+        {
+          "surface": "crates",
+          "pattern": "principalState\"\\]\\.as_str\\(\\)\\s*==\\s*Some\\((crate::)?PRINCIPAL_STATE_REVOKED",
+          "allow": ["crates/filament-peerloop/src/recv/store/records.rs::principal_revoked"],
+          "why": "a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading)"
         },
         {
           "surface": "cli",

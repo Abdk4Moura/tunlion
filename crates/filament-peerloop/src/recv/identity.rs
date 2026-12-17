@@ -429,8 +429,7 @@ impl IdentityService {
             .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
         renewal::Standing {
             known: true,
-            revoked: record["certRevoked"].as_bool() == Some(true)
-                || record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED),
+            revoked: crate::recv::store::record_is_revoked(&record),
             lapsed: record["principalState"].as_str() == Some(PRINCIPAL_STATE_LAPSED),
             stored_device_pub: stored,
             access_until: (record["principalKind"].as_str() == Some("delegated"))

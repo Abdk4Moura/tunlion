@@ -255,8 +255,7 @@ pub(crate) fn revoked_send_refusal(name: &str, records: &[serde_json::Value]) ->
     let record = records
         .iter()
         .find(|d| d["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
-    let revoked = record["certRevoked"].as_bool() == Some(true)
-        || record["principalState"].as_str() == Some(crate::PRINCIPAL_STATE_REVOKED);
+    let revoked = crate::device_view::record_is_revoked(record);
     revoked.then(|| {
         let w = crate::refusal::word(name);
         format!(

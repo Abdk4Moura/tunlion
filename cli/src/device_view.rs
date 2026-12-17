@@ -354,18 +354,20 @@ pub(crate) fn row_verdict(f: &RowFacts, now: u64) -> (Option<fleet_ui::devices::
 /// still files as FLEET here, and its row's verdict says "expired" (see
 /// `row_verdict`) rather than silently re-tiering
 /// (docs/design-relationship-ux.md §2.2 is the planned change, not this).
+/// Whose device this is, is the access store's answer (`owner_enrolled`): a
+/// certificate naming the owner says who signed it, not whose device it is.
 /// A record the owner invited as a PERSON (`add --for person`) holds an
 /// owner-signed certificate like a device's, and is still someone else's: it
 /// files as EXTERNAL, never as one of the owner's devices.
 pub(crate) fn tier_for(
     cert: Option<&identity::DeviceCert>,
-    same_owner: Option<&[u8; 32]>,
+    owner_enrolled: bool,
     invited_as_person: bool,
 ) -> fleet_ui::devices::DeviceTier {
     match cert {
         None => fleet_ui::devices::DeviceTier::NeedsReview,
         Some(_) if invited_as_person => fleet_ui::devices::DeviceTier::External,
-        Some(cert) if same_owner == Some(&cert.user_pub) => fleet_ui::devices::DeviceTier::Fleet,
+        Some(_) if owner_enrolled => fleet_ui::devices::DeviceTier::Fleet,
         Some(_) => fleet_ui::devices::DeviceTier::External,
     }
 }
@@ -376,16 +378,18 @@ pub(crate) fn tier_for(
 /// Pure.
 pub(crate) fn list_tier(
     cert: Option<&identity::DeviceCert>,
-    same_owner: Option<&[u8; 32]>,
+    holds_identity: bool,
+    owner_enrolled: bool,
     invited_as_person: bool,
 ) -> fleet_ui::devices::DeviceTier {
+    let tier = tier_for(cert, owner_enrolled, invited_as_person);
     // The peer holds an identity (someone's device) and this one holds none:
     // "other people, deny-by-default" was the label, for the owner that paired
     // it. An uncertified peer keeps NEEDS REVIEW and its one-line fix.
-    if same_owner.is_none() && cert.is_some() && !invited_as_person {
+    if tier == fleet_ui::devices::DeviceTier::External && !holds_identity && !invited_as_person {
         return fleet_ui::devices::DeviceTier::Paired;
     }
-    tier_for(cert, same_owner, invited_as_person)
+    tier
 }
 
 /// Is `name` online? The one rule every surface uses (`devices`, its
@@ -465,10 +469,8 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             });
             let tier = if ephemeral && cert.is_some() {
                 fleet_ui::devices::DeviceTier::Ephemeral
-            } else if owner_enrolled && !invited_as_person {
-                fleet_ui::devices::DeviceTier::Fleet
             } else {
-                list_tier(cert.as_ref(), same_owner.as_ref(), invited_as_person)
+                list_tier(cert.as_ref(), same_owner.is_some(), owner_enrolled, invited_as_person)
             };
             let (last_seen, _, _) = devices_info(&name).unwrap_or((0, None, None));
             let online = presence(warm, cert.as_ref().map(|c| c.device_pub));
@@ -678,12 +680,24 @@ mod person_tier_tests {
     fn a_person_invited_by_the_owner_is_external_not_fleet() {
         let owner = [7u8; 32];
         let cert = crate::identity::DeviceCert { device_pub: [1u8; 32], user_pub: owner, expires: u64::MAX, issued: 0, sig: [0u8; 64] };
-        assert_eq!(tier_for(Some(&cert), Some(&owner), false), DeviceTier::Fleet);
-        assert_eq!(tier_for(Some(&cert), Some(&owner), true), DeviceTier::External);
-        assert_eq!(tier_for(None, Some(&owner), true), DeviceTier::NeedsReview);
+        assert_eq!(tier_for(Some(&cert), true, false), DeviceTier::Fleet);
+        assert_eq!(tier_for(Some(&cert), true, true), DeviceTier::External);
+        assert_eq!(tier_for(None, true, true), DeviceTier::NeedsReview);
         // No identity here: whatever the peer holds, the list says paired.
-        assert_eq!(list_tier(Some(&cert), None, false), DeviceTier::Paired);
-        assert_eq!(list_tier(None, None, false), DeviceTier::NeedsReview);
-        assert_eq!(list_tier(Some(&cert), Some(&owner), false), DeviceTier::Fleet);
+        assert_eq!(list_tier(Some(&cert), false, false, false), DeviceTier::Paired);
+        assert_eq!(list_tier(None, false, false, false), DeviceTier::NeedsReview);
+        assert_eq!(list_tier(Some(&cert), true, true, false), DeviceTier::Fleet);
+    }
+
+    /// A certificate the owner signed does not file a device under FLEET: the
+    /// access store's enrolment does (a device the store never enrolled is not
+    /// one of "your devices", whoever certified it).
+    #[test]
+    fn a_certificate_naming_the_owner_does_not_file_a_device_under_fleet() {
+        let owner = [7u8; 32];
+        let cert = crate::identity::DeviceCert { device_pub: [1u8; 32], user_pub: owner, expires: u64::MAX, issued: 0, sig: [0u8; 64] };
+        assert_eq!(tier_for(Some(&cert), false, false), DeviceTier::External);
+        assert_eq!(list_tier(Some(&cert), true, false, false), DeviceTier::External);
+        assert_eq!(list_tier(Some(&cert), true, true, true), DeviceTier::External);
     }
 }

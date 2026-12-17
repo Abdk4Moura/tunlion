@@ -257,7 +257,6 @@ pub(crate) fn classify(own_cert: bool, invited_as: Option<&str>, ephemeral: bool
 /// whose time has ended are left out.
 pub(crate) fn reachers() -> Vec<Reacher> {
     let me = crate::overlay::existing_pubkey_bytes();
-    let owner = crate::device_view::same_owner_key();
     let now = crate::identity::now_secs();
     let mut out: Vec<Reacher> = crate::devices_store::store()
         .devices_records()
@@ -272,7 +271,7 @@ pub(crate) fn reachers() -> Vec<Reacher> {
             if Some(key) == me {
                 return None;
             }
-            let own_cert = crate::device_view::device_cert_for(&name).is_some_and(|c| Some(c.user_pub) == owner);
+            let own_cert = crate::device_names::owner_device_here(&key);
             let kind = classify(
                 own_cert,
                 r["invitedAs"].as_str(),

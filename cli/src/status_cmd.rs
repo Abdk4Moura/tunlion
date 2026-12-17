@@ -951,9 +951,7 @@ pub(crate) fn delegated_device_state(
     // this behind "delegated" meant `demote <sibling> --to cut` succeeded, wrote
     // certRevoked, correctly denied the device on reconnect, and then listed it
     // as perfectly healthy. A revocation you cannot see is one you cannot trust.
-    if record["certRevoked"].as_bool() == Some(true)
-        || record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED)
-    {
+    if crate::device_view::record_is_revoked(record) {
         return Some(("revoked".to_string(), ui::Tone::Err));
     }
     if record["principalKind"].as_str() != Some("delegated") {

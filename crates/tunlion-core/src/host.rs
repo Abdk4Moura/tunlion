@@ -25,7 +25,7 @@ use filament_peerloop::recv::ports::{
     CertRenewal, RawMode, RecvDaemon, RecvIdentity, RecvPrompt, RecvServers,
 };
 use filament_peerloop::recv::store::{
-    effective_principal_deadline, DeviceStore, OverlayKey, PRINCIPAL_STATE_LAPSED,
+    effective_principal_deadline, principal_revoked, DeviceStore, OverlayKey, PRINCIPAL_STATE_LAPSED,
     PRINCIPAL_STATE_REVOKED,
 };
 use filament_peerloop::recv::MeshTunnel;
@@ -137,7 +137,7 @@ fn delegated_access_for(store: &DeviceStore, device_pub: &[u8; 32]) -> Option<De
         record["lastSeen"].as_u64(),
         record["principalMaxOffline"].as_u64(),
     );
-    if record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED) {
+    if principal_revoked(&record) {
         deadline = 0;
     } else if record["principalState"].as_str() == Some(PRINCIPAL_STATE_LAPSED) {
         let at = record["lapsedAt"].as_u64().unwrap_or(0);
