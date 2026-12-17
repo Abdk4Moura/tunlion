@@ -37,6 +37,18 @@ impl RouteKind {
         }
     }
 
+    /// The kind as people read it ("local network", "direct", "relayed"):
+    /// what the phone shows. The desktop's `api_types::route_shown` says the
+    /// same words for the wire's kind word (that file may depend on nothing
+    /// else, so it cannot call this); `route_words_guard` holds the two equal.
+    pub fn shown(self) -> &'static str {
+        match self {
+            RouteKind::Lan => "local network",
+            RouteKind::Direct => "direct",
+            RouteKind::Relay => "relayed",
+        }
+    }
+
     /// The words `reach` prints for a link's route. The direct links carry
     /// internal labels (`direct-quic`, `holepunched`) that a person should not
     /// read raw; any other label is shown as the daemon said it.

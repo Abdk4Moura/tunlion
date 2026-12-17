@@ -16,6 +16,10 @@ pub enum LinkProbe {
     Link {
         relayed: bool,
         route: String,
+        /// The route in the words the page shows ("local network", "direct",
+        /// "relayed"), or empty when the engine named no route it knows. The
+        /// phone shows this and reads no route word itself.
+        route_shown: String,
         rtt_ms: Option<u64>,
     },
     /// The engine holds no link to that device, or the link did not answer.
@@ -229,11 +233,13 @@ fn link_probe_from_reply(line: &str) -> LinkProbe {
         return LinkProbe::NoLink;
     }
     let r = filament_peerloop::daemon_ctl::warm_reach(&v);
+    let kind = filament_peerloop::route_kind::RouteKind::parse(&r.route);
     LinkProbe::Link {
         relayed: r.relayed,
         // The kind (`lan`, `direct`, `relay`), read once by the daemon's rule;
         // a label it does not know is `unknown`, never a guess.
-        route: filament_peerloop::route_kind::RouteKind::parse(&r.route).map_or("unknown", |k| k.word()).to_string(),
+        route: kind.map_or("unknown", |k| k.word()).to_string(),
+        route_shown: kind.map_or("", |k| k.shown()).to_string(),
         rtt_ms: r.rtt_ms,
     }
 }
@@ -280,24 +286,24 @@ mod tests {
         // The route reaches the phone as its kind, read once by the daemon's rule.
         assert_eq!(
             link_probe_from_reply(&direct.to_string()),
-            LinkProbe::Link { relayed: false, route: "direct".into(), rtt_ms: Some(12) }
+            LinkProbe::Link { relayed: false, route: "direct".into(), route_shown: "direct".into(), rtt_ms: Some(12) }
         );
         let punched = json!({"ok": true, "direct": true, "route": "holepunched", "rtt_ms": 20});
         assert_eq!(
             link_probe_from_reply(&punched.to_string()),
-            LinkProbe::Link { relayed: false, route: "direct".into(), rtt_ms: Some(20) },
+            LinkProbe::Link { relayed: false, route: "direct".into(), route_shown: "direct".into(), rtt_ms: Some(20) },
             "a hole-punched link is direct, as on every other surface"
         );
         let relay = json!({"ok": true, "direct": false, "route": "relay", "rtt_ms": null});
         assert_eq!(
             link_probe_from_reply(&relay.to_string()),
-            LinkProbe::Link { relayed: true, route: "relay".into(), rtt_ms: None }
+            LinkProbe::Link { relayed: true, route: "relay".into(), route_shown: "relayed".into(), rtt_ms: None }
         );
         // The ICE pair says relayed even when the label does not.
         let flagged = json!({"ok": true, "route": "unknown", "rtt_ms": 40, "path": {"relay": true}});
         assert_eq!(
             link_probe_from_reply(&flagged.to_string()),
-            LinkProbe::Link { relayed: true, route: "unknown".into(), rtt_ms: Some(40) }
+            LinkProbe::Link { relayed: true, route: "unknown".into(), route_shown: String::new(), rtt_ms: Some(40) }
         );
         for miss in [
             json!({"ok": false, "err": "no warm link"}).to_string(),
@@ -355,7 +361,7 @@ mod tests {
         let probe = ping_through(&tx, runtime.handle(), "beta").unwrap();
         assert_eq!(
             probe,
-            Some(LinkProbe::Link { relayed: false, route: "lan".into(), rtt_ms: Some(3) })
+            Some(LinkProbe::Link { relayed: false, route: "lan".into(), route_shown: "local network".into(), rtt_ms: Some(3) })
         );
         assert_eq!(runtime.block_on(peer).unwrap(), "beta");
 
