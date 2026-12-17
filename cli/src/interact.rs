@@ -58,6 +58,9 @@ mod tests {
         }
     }
 
+    // `lan::interfaces` reads getifaddrs; Windows has no enumeration yet (the
+    // `ip` program this replaced never ran there either), so it lists nothing.
+    #[cfg(unix)]
     #[test]
     fn the_loopback_is_listed_with_its_address() {
         let ifs = super::enumerate_interfaces();
