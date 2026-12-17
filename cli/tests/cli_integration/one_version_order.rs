@@ -3,8 +3,9 @@
 //! The CLI's `update` command and the desktop's `which_cli` each parsed a
 //! version string and ordered it themselves (one lenient, one strict, only one
 //! counting the pre-release number), so "is this newer" could differ between
-//! `tunlion update` and the app's own check. The desktop includes the same file
-//! by path; neither side keeps a copy.
+//! `tunlion update` and the app's own check. The type is defined in `api_types.rs` (the
+//! one file the desktop shares) and re-exported by `version_order.rs`; neither
+//! side keeps a copy.
 //!
 //! Rule: outside `version_order.rs`, no function parses a dotted version or
 //! splits a version on `-` to order it.
@@ -33,7 +34,7 @@ fn only_version_order_parses_and_orders_versions() {
     rust_files(&root.join("desktop"), &mut files);
     let mut hits = Vec::new();
     for f in files {
-        if f.ends_with("version_order.rs") {
+        if f.ends_with("version_order.rs") || f.ends_with("cli/src/api_types.rs") {
             continue;
         }
         let text = tunlion_source_scan::read_to_string(&f).unwrap();
