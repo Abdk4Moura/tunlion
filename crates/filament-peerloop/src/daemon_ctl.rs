@@ -1167,16 +1167,25 @@ mod liveness_tests {
 /// The refused links `status` shows: every recorded refusal whose peer is not
 /// linked now, sorted by name. Pure.
 pub fn refused_json<'a>(
-    refused: &crate::sim_rt::SimHashMap<String, (String, u64)>,
+    refused: &crate::sim_rt::SimHashMap<String, crate::conn::HeldRefusal>,
     linked: impl Iterator<Item = &'a str>,
 ) -> Value {
     let linked: std::collections::HashSet<&str> = linked.collect();
-    let mut out: Vec<(&String, &(String, u64))> =
+    let mut out: Vec<(&String, &crate::conn::HeldRefusal)> =
         refused.iter().filter(|(name, _)| !linked.contains(name.as_str())).collect();
     out.sort_by(|a, b| a.0.cmp(b.0));
     Value::Array(
         out.into_iter()
-            .map(|(name, (reason, at))| json!({ "name": name, "reason": reason, "at": at }))
+            .map(|(name, h)| {
+                let mut v = json!({ "name": name, "reason": h.why, "at": h.at });
+                if let Some(code) = h.code {
+                    v["code"] = json!(code.as_wire());
+                }
+                if let Some(key) = &h.key {
+                    v["key"] = json!(key);
+                }
+                v
+            })
             .collect(),
     )
 }
@@ -1188,14 +1197,23 @@ mod refused_tests {
     #[test]
     fn a_refused_peer_is_listed_with_its_reason_until_it_links_again() {
         let mut refused = crate::sim_rt::SimHashMap::default();
-        refused.insert("old-laptop".to_string(), ("the other device did not run it".to_string(), 7));
-        refused.insert("phone".to_string(), ("no answer".to_string(), 9));
+        let held = |why: &str, at, code, key: Option<&str>| crate::conn::HeldRefusal {
+            why: why.to_string(),
+            at,
+            code,
+            key: key.map(str::to_string),
+        };
+        refused.insert("old-laptop".to_string(), held("the other device did not run it", 7, None, None));
+        refused.insert(
+            "phone".to_string(),
+            held("device revoked", 9, Some(crate::refusal::Code::CertRevoked), Some("ab12")),
+        );
         let v = refused_json(&refused, ["laptop"].into_iter());
         assert_eq!(
             v,
             json!([
                 { "name": "old-laptop", "reason": "the other device did not run it", "at": 7 },
-                { "name": "phone", "reason": "no answer", "at": 9 },
+                { "name": "phone", "reason": "device revoked", "at": 9, "code": "cert-revoked", "key": "ab12" },
             ])
         );
         let v = refused_json(&refused, ["phone"].into_iter());
