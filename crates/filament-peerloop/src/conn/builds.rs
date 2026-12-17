@@ -113,6 +113,10 @@ pub struct BuildState {
     /// Binding this intent was prepared with (authoritative pair secret). Used
     /// only to decide whether a re-pair supersedes the in-flight intent.
     pub(super) binding: Option<(String, String)>,
+    /// A relay rescue built beside a transport-bearing direct incumbent: its
+    /// SDP must stage into it even though the peer still has a transport
+    /// (see `build_pending`).
+    pub(super) beside_incumbent: bool,
 }
 
 pub(crate) struct BuildCancel {
@@ -916,6 +920,7 @@ impl Conn {
         let signals = std::mem::take(&mut plan.signals);
         let signal_bytes = plan.signal_bytes;
         let binding = plan.carried_secret.clone();
+        let beside_incumbent = plan.replace == Replace::RelayRescue;
         let cancel = Arc::new(BuildCancel::new());
         let task_cancel = cancel.clone();
         let out = self.builds.build_tx.clone();
@@ -952,6 +957,7 @@ impl Conn {
         self.builds.builds.insert(
             pid,
             BuildState {
+                beside_incumbent,
                 generation,
                 cancel,
                 handle,
@@ -1191,12 +1197,6 @@ impl Conn {
         // data path is frozen (idle past the flowing bound) must not block
         // the rescue candidate - that discard strands relay establishment
         // behind a heartbeat-alive, data-dead link.
-        //
-        // The stall ladder's own relay rescue is exempt: it was built because
-        // the ladder judged this incumbent wedged, and the idle clock can still
-        // read "flowing" (the ladder's threshold sits below the flowing bound
-        // under `TUNLION_STALL_MS`; a receiver that parked its partial has no
-        // episode left). Discarding it there strands the rescue.
         if built.replace != Replace::RelayRescue
             && matches!(
                 self.link_liveness(&built.peer_id),
@@ -1396,7 +1396,17 @@ impl Conn {
         // a direct install starved a relay build that was still forming.
         let (old, _events) = self.unlink_inner(&built.peer_id, false, "replaced by a proven build");
         if let Some(old) = old {
-            close_dropped_link(old);
+            if built.replace == Replace::RelayRescue && old.direct {
+                // Make before break: the relay has not connected yet, and the
+                // peer's own ladder may not have cut over. Keep the direct
+                // link open until the relay link is Up (`settle_rescue_holds`).
+                self.resil.rescue_hold.insert(
+                    built.peer_id.clone(),
+                    super::stall::RescueHold { link: old, since: Instant::now() },
+                );
+            } else {
+                close_dropped_link(old);
+            }
         }
         if webrtc_only {
             self.direct.webrtc_only.insert(built.peer_id.clone());
@@ -1531,7 +1541,8 @@ impl Conn {
     /// yet. A signal that starts the candidate must be staged after this check.
     pub fn build_pending(&self, pid: &str) -> bool {
         (self.builds.builds.contains_key(pid) || self.builds.build_deferred.contains_key(pid))
-            && self.transport_of(pid).is_none()
+            && (self.transport_of(pid).is_none()
+                || self.builds.builds.get(pid).is_some_and(|b| b.beside_incumbent))
     }
 
 

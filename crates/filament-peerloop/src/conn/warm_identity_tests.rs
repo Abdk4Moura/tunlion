@@ -3496,6 +3496,7 @@ fn build_state(generation: u32) -> BuildState {
         early_bytes: 0,
         events_rx: std::sync::Mutex::new(events_rx),
         binding: None,
+        beside_incumbent: false,
     }
 }
 
@@ -10455,6 +10456,7 @@ async fn drop_of_older_link_keeps_newer_in_flight_build() {
             early_bytes: 0,
             events_rx: std::sync::Mutex::new(rx),
             binding: None,
+            beside_incumbent: false,
         },
     );
     conn.drop_link(pid, DropReason::VerdictDown);
@@ -10711,6 +10713,7 @@ async fn install_candidate_over(
             early_bytes: 0,
             events_rx: std::sync::Mutex::new(rx),
             binding: None,
+            beside_incumbent: false,
         },
     );
     conn.builds.current_intent.insert(pid.to_string(), generation);
@@ -10802,40 +10805,101 @@ async fn install_guard_discards_only_a_flowing_incumbent() {
     }
 }
 
-/// The stall ladder's relay rescue installs over its own incumbent whatever
-/// that incumbent's idle clock reads. The ladder's stall threshold can sit
-/// below the flowing bound (`TUNLION_STALL_MS` under `TUNLION_ADOPT_ACTIVE_MS`)
-/// and the receiving end parks its partial, which clears the episode, so the
-/// receiver's relay candidate was discarded as "the incumbent is up" while the
-/// sender's installed: the sender dropped the direct link for a relay the
-/// receiver never answered (CI relay upgrade gate, RUN F). Any other build
-/// still yields to a flowing incumbent.
+/// "Flowing" is one rule with the stall watchdog: the bound is the configured
+/// stall threshold. A fixed 3 s sat above `TUNLION_STALL_MS` values under it
+/// (the relay upgrade gate runs at 1.5 s), so an end whose ladder had fired
+/// still read its incumbent as flowing and discarded its own relay rescue.
 #[tokio::test]
-async fn a_relay_rescue_installs_over_the_incumbent_it_was_built_to_replace() {
-    for (replace, installs) in [(Replace::RelayRescue, true), (Replace::NeverLive, false)] {
+async fn the_flowing_bound_is_the_stall_threshold() {
+    let stall = net::stall_ms();
+    assert_eq!(Conn::flowing_bound_ms(), stall, "premise: no TUNLION_ADOPT_ACTIVE_MS in tests");
+    for (idle, flowing) in [(stall - 1, true), (stall, false), (stall + 1, false)] {
         let (mut conn, _far, _rx) = test_conn().await;
-        let pid = "sid-rescue-over-flowing";
-        // Idle 2 s: under the 3 s flowing bound.
-        let incumbent_transport = FakeQuic::with(2_000, None, true, false, false);
-        let mut incumbent = direct_link(pid, "peer", "peer", incumbent_transport);
-        incumbent.generation = 7;
-        conn.links.insert(pid.into(), incumbent);
-        conn.observe_heartbeats();
-        conn.observe_heartbeats();
-        assert!(
-            matches!(
-                conn.link_liveness(pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            ),
-            "premise: the incumbent's verdict is Up"
-        );
-        assert!(conn.link_flowing(pid), "premise: the idle clock reads it as flowing");
-        assert_eq!(
-            install_candidate_over(&mut conn, pid, 8, replace).await,
-            installs,
-            "{replace:?} over a flowing Up incumbent"
-        );
+        let pid = "sid-bound";
+        let transport = FakeQuic::with(idle, None, true, false, false);
+        conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", transport));
+        assert_eq!(conn.link_flowing(pid), flowing, "idle {idle} ms against a {stall} ms stall threshold");
     }
+}
+
+/// The relay offer reaches the end that still holds the direct link before
+/// that end's own relay build lands, and the offer is sent once per
+/// connection. A signal for a relay rescue built beside a direct incumbent
+/// stages into the build (`deliver_sdp_signal` asks `build_pending`, and the
+/// incumbent's transport must not make the build look absent); beside any
+/// other build it does not.
+#[tokio::test]
+async fn a_signal_stages_into_a_relay_rescue_built_beside_a_direct_link() {
+    for (beside, staged) in [(true, true), (false, false)] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let pid = "sid-stage";
+        let t = FakeQuic::with(100, None, true, false, false);
+        conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", t));
+        let mut state = build_state(3);
+        state.beside_incumbent = beside;
+        conn.builds.builds.insert(pid.into(), state);
+        assert_eq!(conn.build_pending(pid), staged, "beside_incumbent={beside}");
+    }
+}
+
+/// A relay rescue installed over a direct link keeps that link open until the
+/// relay link is Up: this end must not close the direct path alone, or the
+/// peer sees a lost connection before its own ladder has cut over and never
+/// answers the relay (CI relay upgrade gate, RUN F). After the bound it
+/// closes either way.
+#[tokio::test]
+async fn a_relay_rescue_holds_the_displaced_direct_link_until_the_relay_is_up() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rescue-hold";
+    let wedged = FakeQuic::with(25_000, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", wedged.clone());
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    assert!(
+        install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await,
+        "the rescue candidate did not install over the wedged incumbent"
+    );
+    assert!(conn.resil.rescue_hold.contains_key(pid), "the displaced direct link was not held");
+    assert!(!conn.links[pid].direct, "the relay link took the slot");
+    assert_eq!(wedged.closes.load(Ordering::Relaxed), 0, "the displaced direct link was closed at install");
+
+    // The relay is not up and the bound has not passed: still held.
+    conn.settle_rescue_holds();
+    assert!(conn.resil.rescue_hold.contains_key(pid), "released before the relay was up");
+
+    // The relay link goes Up: the displaced link is released.
+    let mut relay_up = direct_link(pid, "peer", "peer", FakeQuic::with(0, None, true, false, false));
+    relay_up.direct = false;
+    relay_up.generation = 9;
+    conn.links.insert(pid.into(), relay_up);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(
+            conn.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ),
+        "premise: the relay link's verdict is Up"
+    );
+    conn.settle_rescue_holds();
+    assert!(!conn.resil.rescue_hold.contains_key(pid), "not released once the relay was up");
+}
+
+/// The hold ends at its bound even when the relay never comes up.
+#[tokio::test]
+async fn a_relay_rescue_hold_ends_at_its_bound() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-rescue-bound";
+    let wedged = FakeQuic::with(25_000, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", wedged);
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    assert!(install_candidate_over(&mut conn, pid, 8, Replace::RelayRescue).await);
+    let bound = Conn::rescue_hold_bound();
+    conn.resil.rescue_hold.get_mut(pid).unwrap().since =
+        Instant::now().checked_sub(bound).expect("clock");
+    conn.settle_rescue_holds();
+    assert!(!conn.resil.rescue_hold.contains_key(pid), "the hold outlived its bound");
 }
 
 /// Red-first: LAN discovery dedup (`has_lan_link_to`, `lan_duplicates_for`)

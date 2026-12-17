@@ -28,6 +28,9 @@ pub struct ResilienceState {
     /// is in flight, so a single stall can't re-fire the ladder every tick while
     /// a repair is converging. Reset once the link starts flowing again.
     pub stall_repairs: SimHashMap<String, StallState>,
+    /// Direct links displaced by a relay rescue, held open until the relay
+    /// link is Up (see `RescueHold`, `settle_rescue_holds`).
+    pub rescue_hold: SimHashMap<String, RescueHold>,
     /// P1 (GAP-4): peers this session has COMMITTED to the relay route after the
     /// direct ladder exhausted (rung d). Once a pid is in here, we stop dialing /
     /// answering direct-QUIC for it (the direct path is what just failed and would
@@ -137,6 +140,16 @@ pub struct StallState {
     /// into a premature `Exhausted` before relay even connects. Cleared by
     /// `note_progress` on the first byte over the relay path.
     pub relayed: bool,
+}
+
+/// A direct link a relay rescue displaced, kept open until the relay link
+/// proves itself. Make before break: the rescue installs the relay link under
+/// the peer's id, but closing the direct link at that moment makes this end
+/// tear it down alone. The peer then sees a lost connection before its own
+/// ladder has cut over, takes the repair path, and never answers the relay.
+pub struct RescueHold {
+    pub link: Link,
+    pub since: Instant,
 }
 
 /// P5 (GAP-6): one peer's relay->direct UPGRADE-PROBE state. Lifecycle:
@@ -780,7 +793,7 @@ impl Conn {
         // Carry the proven identity into the fresh relay link so the post-channel
         // pair-proof still binds to the same device (set after establish creates
         // the Link below).
-        if let Err(e) = self.establish_relay_rescue(info, Some(false)).await {
+        if let Err(e) = self.establish_relay_rescue(info, None).await {
             self.log.debug(&format!("  relay-only re-establish for {pid} failed: {e}"));
         }
         // Honest, loud: the user must know this session is now on a relay.
@@ -885,6 +898,7 @@ impl Conn {
         // proven edge here, ahead of every prober gate: the relay is held
         // in the probe and must be released or restored regardless of
         // whether further probing is enabled.
+        self.settle_rescue_holds();
         let pending_switches: Vec<String> = self
             .resil
             .upgrade_probe
@@ -1336,6 +1350,41 @@ fn release_retiring(retiring: RetiringLink) {
             .upgrade_probe
             .get(pid)
             .is_some_and(|u| u.retiring.is_some())
+    }
+
+    /// How long a displaced direct link is held for the relay to prove itself:
+    /// a few stall thresholds, never under 10 s (a relay build gathers ICE and
+    /// dials TURN). Derived from the configured threshold, in one place.
+    pub(super) fn rescue_hold_bound() -> Duration {
+        Duration::from_millis(net::stall_ms().saturating_mul(4).max(10_000))
+    }
+
+    /// Close each held direct link once the relay link that replaced it is Up,
+    /// or when the bound passes. Called every loop tick.
+    pub(super) fn settle_rescue_holds(&mut self) {
+        let pids: Vec<String> = self.resil.rescue_hold.keys().cloned().collect();
+        for pid in pids {
+            let relay_up = self.links.get(&pid).is_some_and(|l| !l.direct)
+                && matches!(
+                    self.link_liveness(&pid),
+                    crate::link_manager::liveness::Liveness::Up { .. }
+                );
+            let expired = self
+                .resil
+                .rescue_hold
+                .get(&pid)
+                .is_some_and(|h| h.since.elapsed() >= Self::rescue_hold_bound());
+            if !(relay_up || expired) {
+                continue;
+            }
+            if let Some(held) = self.resil.rescue_hold.remove(&pid) {
+                self.log.debug(&format!(
+                    "tunlion: RESCUE-RELEASE peer={pid}: {}, closing the displaced direct link",
+                    if relay_up { "the relay link is up" } else { "the hold bound passed" }
+                ));
+                super::close_dropped_link(held.link);
+            }
+        }
     }
 
     pub(super) async fn finish_upgrade_switch(&mut self, pid: &str) {
