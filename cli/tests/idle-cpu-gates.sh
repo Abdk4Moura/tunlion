@@ -157,6 +157,8 @@ churn_once() {
 }
 churn_once || echo "setup: A did not relink to boxb after the first restart"
 s_first=$(socks "$a_pid")
+locals_of() { ss -uanpH 2>/dev/null | grep "pid=$1," | awk '{print $4}' | sort | uniq -c | sort -rn; }
+first_locals=$(locals_of "$a_pid")
 for ((c = 0; c < CHURN; c++)); do churn_once || echo "note: A did not relink within 60 s"; done
 s_last=$(socks "$a_pid")
 echo "## sockets held by boxa: ${s_first} after the first reconnect, ${s_last} after ${CHURN} more"
@@ -164,7 +166,7 @@ if [ "$s_last" -le $((s_first + FD_SLACK)) ]; then
   ok "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb (${s_first} after the first)"
 else
   ss -anpH 2>/dev/null | grep "pid=$a_pid," | awk '{print $1, $2}' | sort | uniq -c | sed 's/^/  held: /'
-  ss -uanpH 2>/dev/null | grep "pid=$a_pid," | awk '{print $5, $6}' | sort | uniq -c | sort -rn | head -12 | sed 's/^/  udp: /'
+  echo "$first_locals" | sed 's/^/  after first: /'; locals_of "$a_pid" | head -40 | sed 's/^/  after last:  /'
   bad "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb, ${s_first} after the first (slack ${FD_SLACK})"
 fi
 a0=$(cpu_ticks "$a_pid"); t0=$(date +%s.%N)
