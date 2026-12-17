@@ -172,6 +172,27 @@ pub(crate) fn person_own_device_msg(who: &str) -> String {
 mod relationship_tests {
     use super::*;
 
+    /// A yes being signed is the owner's decision in flight, like the question
+    /// before it and the ack after it: the fail-fast budget, which a person
+    /// may well outlast while comparing keys, never cuts the ceremony between
+    /// the yes and the certificate. (The guestj flake: answered after the
+    /// budget, the owner printed "waiting for X to accept..." and then, in the
+    /// same pass, "the other device disconnected before setup finished".)
+    #[test]
+    fn a_yes_being_signed_holds_the_ceremony() {
+        let none = OwnerEnrolment::default();
+        assert!(!none.in_flight());
+        for e in [
+            OwnerEnrolment { question_open: true, ..none },
+            OwnerEnrolment { offer_pending: true, ..none },
+            OwnerEnrolment { sealing: true, ..none },
+            OwnerEnrolment { ack_waiting: true, ..none },
+        ] {
+            assert!(e.in_flight(), "{e:?}");
+        }
+    }
+
+
     /// Eval item 3: on a `--for person` pairing both sides printed "filed as
     /// EXTERNAL ... tunlion down --yes && tunlion reset" although EXTERNAL is
     /// what was asked for. The notice is for an asked-for OWN device only.
@@ -695,6 +716,29 @@ impl filament_peerloop::pair_host::EnrolSigner for TerminalEnrolSigner<'_> {
         crate::owner_proof::persist_counter_update(self.config_dir, counter_update)?;
         ps.insert_signed(&signed)?;
         Ok(())
+    }
+}
+
+/// Where the owner side of an "is this one of my devices" enrolment stands.
+/// While any of it is in flight the person, or the signing their yes started,
+/// holds the ceremony: neither the fail-fast budget nor completion as a plain
+/// pairing applies. One definition for every place that asks.
+#[derive(Clone, Copy, Debug, Default)]
+struct OwnerEnrolment {
+    /// The question is on screen.
+    question_open: bool,
+    /// The device offered its key and the question is not asked yet.
+    offer_pending: bool,
+    /// The owner said yes and the certificate is being signed.
+    sealing: bool,
+    /// The certificate was sent and the device has not confirmed it stored it.
+    ack_waiting: bool,
+}
+
+impl OwnerEnrolment {
+    /// Pure.
+    fn in_flight(self) -> bool {
+        self.question_open || self.offer_pending || self.sealing || self.ack_waiting
     }
 }
 
@@ -1731,10 +1775,13 @@ async fn pair_with_purpose(
                     // re-enter this block on the next pass.
                     // Owner side: a question on screen, or a "yes" not yet
                     // confirmed, holds completion like an unanswered offer does.
-                    let owner_deciding = own_prompt.is_some()
-                        || pending_offer.is_some()
-                        || mesh_enrol_task.is_some()
-                        || ack_deadline.is_some();
+                    let owner_deciding = OwnerEnrolment {
+                        question_open: own_prompt.is_some(),
+                        offer_pending: pending_offer.is_some(),
+                        sealing: mesh_enrol_task.is_some(),
+                        ack_waiting: ack_deadline.is_some(),
+                    }
+                    .in_flight();
                     // Asked for one of my devices, and a certless peer has not
                     // offered its key yet: wait for it (bounded), never finish
                     // as a plain pairing while it may still arrive.
@@ -2149,8 +2196,13 @@ async fn pair_with_purpose(
         // time, the peer disconnected or never connected.
         // A person deciding "is this one of mine" is not a stalled ceremony:
         // the key exchange is done, so the fail-fast budget does not apply.
-        let person_deciding = agreed_secret.is_some()
-            && (own_prompt.is_some() || pending_offer.is_some() || ack_deadline.is_some() || (got_hold && !enrol_settled));
+        let owner_enrolment = OwnerEnrolment {
+            question_open: own_prompt.is_some(),
+            offer_pending: pending_offer.is_some(),
+            sealing: mesh_enrol_task.is_some(),
+            ack_waiting: ack_deadline.is_some(),
+        };
+        let person_deciding = agreed_secret.is_some() && (owner_enrolment.in_flight() || (got_hold && !enrol_settled));
         if let Some(dl) = ceremony_deadline.filter(|_| !person_deciding && !active_temporary && !(temporary.is_some() && cer.secret().is_some())) {
             if Instant::now() > dl {
                 if agreed_secret.is_some() {
