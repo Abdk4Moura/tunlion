@@ -14,12 +14,11 @@
 
 #[test]
 fn no_code_is_read_back_out_of_a_refusals_words() {
-    let root = tunlion_source_scan::workspace_root();
     let reader = "crates/tunlion-client/src/lib.rs";
     let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["cli/src", "crates"]).into_iter().filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs")).map(|(_, p)| p).collect();
     let mut hits = Vec::new();
     for f in files {
-        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        let rel = tunlion_source_scan::workspace_rel(&f);
         let text = tunlion_source_scan::read_to_string(&f).unwrap();
         let body = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (i, l) in body.lines().enumerate() {
