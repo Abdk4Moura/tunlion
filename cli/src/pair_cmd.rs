@@ -563,17 +563,6 @@ fn device_enrolled_here(dev: &[u8; 32]) -> bool {
         .unwrap_or(false)
 }
 
-/// A refusal from [`open_identity_expose`] as the exchange sees it: the two
-/// that only mean "not yet" are checked again on a later copy; every other
-/// one would refuse every copy, since every copy is the same bytes.
-pub(crate) fn expose_verdict_for_refusal(why: &str) -> filament_peerloop::expose::Verdict {
-    use filament_peerloop::expose::Verdict;
-    match why {
-        "no key exchange yet" | "this link's fingerprints are not known" => Verdict::NotYet,
-        other => Verdict::Refused(other.to_string()),
-    }
-}
-
 /// What a pairing that could not deliver or receive a certificate says. It
 /// failed, on this side: nothing was stored here.
 pub(crate) fn expose_unmet_msg(unmet: &filament_peerloop::expose::Unmet, peer: &crate::device_names::DeviceAddr) -> String {
@@ -606,16 +595,16 @@ async fn linger_answering_expose(
     rx: &mut mpsc::UnboundedReceiver<Ev>,
     x: &mut filament_peerloop::expose::ExposeExchange,
     peer: Option<&str>,
-    ack: Option<&Value>,
 ) {
-    let (Some(peer), Some(ack)) = (peer, ack) else { return };
+    let Some(peer) = peer else { return };
+    let Some(ack) = x.cached_ack().cloned() else { return };
     let since = Instant::now();
     while !x.linger_over(Instant::now(), since) {
         match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
             Ok(Some(Ev::Signal(v))) => {
                 if v["from"].as_str() == Some(peer) && v["data"]["type"].as_str() == Some("identity-expose") {
                     x.note_copy(Instant::now());
-                    sio.emit("signal", json!({ "to": peer, "data": ack })).await.ok();
+                    sio.emit("signal", json!({ "to": peer, "data": &ack })).await.ok();
                 }
             }
             Ok(Some(Ev::PeerLeft(v))) if v["id"].as_str() == Some(peer) => break,
@@ -1539,7 +1528,6 @@ async fn pair_with_purpose(
     // `filament_peerloop::expose`), and our acknowledgement of the peer's,
     // built once so every copy is the same bytes.
     let mut expose_x = filament_peerloop::expose::ExposeExchange::new();
-    let mut expose_ack: Option<Value> = None;
     let mut identity_exchange_window: Option<std::time::Instant> = None;
     // Peer signaling sid we run the PAKE with (set when the link is adopted).
     let mut pake_peer: Option<String> = None;
@@ -2191,7 +2179,7 @@ async fn pair_with_purpose(
                             // We acknowledged the peer's certificate, and that
                             // acknowledgement may be lost: answer re-sent copies
                             // until the peer leaves or stops sending.
-                            linger_answering_expose(&sio, &mut rx, &mut expose_x, pake_peer.as_deref(), expose_ack.as_ref()).await;
+                            linger_answering_expose(&sio, &mut rx, &mut expose_x, pake_peer.as_deref()).await;
                         }
                         let _ = sio.disconnect().await;
                         if let Some(e) = failed {
@@ -2963,27 +2951,19 @@ async fn pair_with_purpose(
                         ),
                         None => Err("no key exchange yet"),
                     };
-                    let verdict = match opened {
-                        Ok(cert) => {
-                            ui::debug(&format!("pair: identity-expose from {from} accepted"));
-                            peer_identity_cert = Some(cert);
-                            filament_peerloop::expose::Verdict::Accepted
-                        }
-                        Err(why) => {
-                            ui::debug(&format!("pair: identity-expose from {from} refused: {why}"));
-                            expose_verdict_for_refusal(why)
-                        }
-                    };
-                    // Only the ceremony's partner is answered, and only a peer
-                    // that acknowledges (a 0.9.1 CLI would misroute the type).
+                    // Judged and answered by the exchange; only the ceremony's
+                    // partner is answered, and only a peer that acknowledges.
                     let partner = pake_peer.as_deref() == Some(from.as_str());
-                    if partner && expose_x.on_peer_frame(Instant::now(), verdict, cer.peer_acks_expose()) {
-                        if expose_ack.is_none() {
-                            expose_ack = cer.k().and_then(|k| data["nonce"].as_str().and_then(|of| seal_expose_ack(k, of)));
-                        }
-                        if let Some(ack) = expose_ack.clone() {
-                            sio.emit("signal", json!({ "to": from, "data": ack })).await.ok();
-                        }
+                    let got = expose_x.on_copy(Instant::now(), opened, cer.k().map(|k| k.as_slice()), data["nonce"].as_str(), partner, cer.peer_acks_expose());
+                    match (&got.cert, expose_x.refused()) {
+                        (Some(_), _) => ui::debug(&format!("pair: identity-expose from {from} accepted")),
+                        (None, why) => ui::debug(&format!("pair: identity-expose from {from} not accepted: {}", why.unwrap_or("not checkable yet"))),
+                    }
+                    if let Some(cert) = got.cert {
+                        peer_identity_cert = Some(cert);
+                    }
+                    if let Some(ack) = got.reply {
+                        sio.emit("signal", json!({ "to": from, "data": ack })).await.ok();
                     }
                     continue;
                 }
@@ -3956,7 +3936,7 @@ mod identity_expose_tests {
                             b_cert = Some(c);
                             filament_peerloop::expose::Verdict::Accepted
                         }
-                        Err(why) => expose_verdict_for_refusal(why),
+                        Err(why) => filament_peerloop::expose::verdict_for_refusal(why),
                     };
                     if bx.on_peer_frame(t, verdict, peer_acks) {
                         let ack = b_ack.get_or_insert_with(|| seal_expose_ack(&k, f["nonce"].as_str().unwrap()).unwrap()).clone();
@@ -3996,16 +3976,6 @@ mod identity_expose_tests {
         assert!(said.contains("never confirmed it received"), "{said}");
     }
 
-    #[test]
-    fn only_a_transient_refusal_waits_for_another_copy() {
-        use filament_peerloop::expose::Verdict;
-        assert_eq!(expose_verdict_for_refusal("no key exchange yet"), Verdict::NotYet);
-        assert_eq!(expose_verdict_for_refusal("this link's fingerprints are not known"), Verdict::NotYet);
-        assert_eq!(
-            expose_verdict_for_refusal("seal does not open under this ceremony's key"),
-            Verdict::Refused("seal does not open under this ceremony's key".into())
-        );
-    }
 }
 
 #[cfg(test)]
