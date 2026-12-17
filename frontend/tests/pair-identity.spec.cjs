@@ -48,6 +48,8 @@ function cleanup() {
   try { backend && backend.kill('SIGKILL'); } catch {}
   stopTurn();
 }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 function startBackend() {
   backend = spawn(PY, ['app.py'], {
     cwd: BACKEND,

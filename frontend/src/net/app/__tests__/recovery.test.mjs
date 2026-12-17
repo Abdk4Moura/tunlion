@@ -3,7 +3,7 @@
 // node frontend/src/net/app/__tests__/recovery.test.mjs
 // Pins the onStall escalation, onStuck retry/second-wind, and link-rebuild
 // predicate extracted 1:1 from useTunlion.js, so the rewire is behavior-faithful.
-import { decideStallEscalation, decideStuckRecovery, hasRelayServer, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest, decideRemotePc, decideRotation, applyRotation } from '../recovery.js'
+import { decideStallEscalation, decideStuckRecovery, hasRelayServer, decideRoomSwitchLinks, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest, decideRemotePc, decideRotation, applyRotation } from '../recovery.js'
 
 let ok = true
 const eq = (label, got, want) => {
@@ -76,6 +76,15 @@ eq('no relay: a stun-only config', hasRelayServer([{ urls: 'stun:stun.example:34
 eq('a turn server', hasRelayServer([{ urls: 'stun:x' }, { urls: ['turn:t.example:3478'], username: 'u', credential: 'c' }]), true)
 eq('a turns server', hasRelayServer([{ urls: 'turns:t.example:5349' }]), true)
 eq('no servers', hasRelayServer(undefined), false)
+
+// --- a room switch keeps the links to remembered devices ---
+eq('a switch closes room peers, keeps the remembered device',
+  decideRoomSwitchLinks({ linkIds: ['room-a', 'known-b', 'room-c'], knownIds: ['known-b'] }),
+  { close: ['room-a', 'room-c'], keep: ['known-b'] })
+eq('a switch with no remembered devices closes everything',
+  decideRoomSwitchLinks({ linkIds: ['a', 'b'], knownIds: [] }), { close: ['a', 'b'], keep: [] })
+eq('an introduced device with no link changes nothing',
+  decideRoomSwitchLinks({ linkIds: ['a'], knownIds: ['zzz'] }), { close: ['a'], keep: [] })
 
 // --- shouldRebuildLink: dead ICE states ---
 eq('rebuild states', REBUILD_STATES, ['failed', 'closed', 'disconnected'])
