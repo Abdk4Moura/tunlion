@@ -629,8 +629,14 @@ class LocalMesh:
             # Settled means every claim agrees, names included: a signed name
             # reaching a device is part of what the bound is about.
             obs["settled_after"] = round(time.time() - (deadline - BOUND), 1)
+            # The listing is a claim the bound is about too: a joiner lists the
+            # owner's devices once their Enrol has reached its store by gossip,
+            # which can land after links and names agree (a group joiner has no
+            # link or name to wait on at all).
             if time.time() > deadline or (oracle.settled(want, l3, names)
-                                          and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])):
+                                          and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])
+                                          and all(obs["listing"][k] == want["listing"][k]
+                                                  for k in obs["listing"] if k in want.get("listing", {}))):
                 break
         if obs.get("settled_after", 0) > SLOW_SETTLE:
             self._explain_slow(obs)
