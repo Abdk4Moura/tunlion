@@ -203,3 +203,18 @@ class EveryActionIsDrivable(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ToldOfRemoval(unittest.TestCase):
+    def test_a_member_cut_off_from_the_remover_is_told_when_it_returns(self):
+        # The fuzz minimal (user, 1, seq 9): setup c, group_join a,
+        # partition c, remove a. c removes a while cut off from it: a is
+        # online but no link from c reaches it, so it cannot hear now.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "c"}), ("group_join", {"d": "a"})]:
+            s = m.apply(s, name, args)
+        self.assertTrue(m.told_of_removal(s, "c", "a"), "online and linked: told now")
+        cut = m.apply(s, "partition", {"d": "c"})
+        self.assertFalse(m.told_of_removal(cut, "c", "a"), "cut off from c: told when it returns")
+        offline = m.apply(s, "offline", {"d": "a"})
+        self.assertFalse(m.told_of_removal(offline, "c", "a"), "offline: told when it returns")

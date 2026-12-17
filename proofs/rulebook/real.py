@@ -441,7 +441,7 @@ class LocalMesh:
         # A device that was online at its removal is told, as signed state, so
         # its own status states its standing (not null: that is also a device
         # that never joined). One that was offline is told when it returns.
-        if st.d(d).online:
+        if m.told_of_removal(st, owner.label, d):
             dev = self.devs[d]
             deadline = time.time() + 20
             while True:
