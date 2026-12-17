@@ -13,9 +13,7 @@
 //! #[test] fn that sat between mint_capability and mark_lapsed_now stayed in main.rs.
 use crate::device_view::device_cert_revoked;
 use crate::devices_store::with_devices_mut;
-use crate::{
-    DeadlineClock, PRINCIPAL_STATE_LAPSED, fleet_ui, identity, ui,
-};
+use crate::{fleet_ui, identity, ui};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
@@ -264,49 +262,15 @@ pub(crate) fn principal_ceiling_for(name: &str) -> Option<Vec<String>> {
 
 /// What a delegated (invitation-admitted) device may still do, read fresh from
 /// its record: the ceiling it was admitted with and the single moment its access
-/// ends. Every gate and every live-session re-check asks THIS, so the deadline a
-/// gate enforces and the one a running stream is cut at cannot drift apart.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DelegatedAccess {
-    pub ceiling: Vec<String>,
-    /// When access ends: `min(cert expiry, invitation end, offline budget)`, and
-    /// the moment the record was marked lapsed when it was.
-    pub deadline: u64,
-    pub clock: DeadlineClock,
-}
-
-impl DelegatedAccess {
-    pub(crate) fn expired(&self, now: u64) -> bool {
-        now >= self.deadline
-    }
-}
+/// ends. Every gate and every live-session re-check asks the one rule
+/// (`filament_peerloop::access_end`), which the phone's Core asks too, so the
+/// deadline a gate enforces and the one a running stream is cut at cannot drift
+/// apart on either host.
+pub(crate) use filament_peerloop::access_end::DelegatedEnd as DelegatedAccess;
 
 /// Pure: the delegated access a device record grants, or None when the record
-/// is not a delegated principal (an owner device, a plain pair, a fleet sibling
-/// enrolled without an end). A delegated record with no readable certificate
-/// has already ended: fail closed.
-pub(crate) fn delegated_access_from_record(record: &Value) -> Option<DelegatedAccess> {
-    let ceiling: Vec<String> = filament_peerloop::recv::store::delegated_ceiling(record)?;
-    let cert_expires = filament_peerloop::recv::store::record_cert(&record)
-        .map(|c| c.expires)
-        .unwrap_or(0);
-    let (mut deadline, mut clock) = effective_principal_deadline(
-        cert_expires,
-        // A delegated record ALWAYS carries its invitation end. Absent means a
-        // half-written record, and that ends now rather than never.
-        Some(record["principalExpires"].as_u64().unwrap_or(0)),
-        record["lastSeen"].as_u64(),
-        record["principalMaxOffline"].as_u64(),
-    );
-    if record["principalState"].as_str() == Some(PRINCIPAL_STATE_LAPSED) {
-        let at = record["lapsedAt"].as_u64().unwrap_or(0);
-        if at < deadline {
-            deadline = at;
-            clock = DeadlineClock::AbsoluteStop;
-        }
-    }
-    Some(DelegatedAccess { ceiling, deadline, clock })
-}
+/// is not a delegated principal. See [`filament_peerloop::access_end::delegated_end`].
+pub(crate) use filament_peerloop::access_end::delegated_end as delegated_access_from_record;
 
 /// The delegated access of the device with this key, read fresh from the store.
 pub(crate) fn delegated_access_for(device_pub: &[u8; 32]) -> Option<DelegatedAccess> {
@@ -325,77 +289,25 @@ pub(crate) fn reinvite_for(device_pub: &[u8; 32]) -> Option<crate::refusal::Rein
 }
 
 /// The one wording for a device revoked here, at open and mid-session.
-pub(crate) const DEVICE_REVOKED_REASON: &str = "device revoked";
+pub(crate) use filament_peerloop::access_end::DEVICE_REVOKED_REASON;
 
-/// Why a LIVE session (exec, pty, forward, mount) must end now, if it must.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LiveCut {
-    /// The device was revoked here (in place: its record stays).
-    Revoked,
-    /// The invitation that admitted it ended at this time (UTC seconds).
-    Expired(u64),
-    /// The device was FORGOTTEN here: its record is gone (or is being
-    /// dropped) and its key is on the forget block. It must read as "not
-    /// recognized", the same words a later open meets, never as a revocation
-    /// of a device we still know.
-    Forgotten,
-}
-
-impl LiveCut {
-    /// The reason the acceptor sends with the close, which the initiator maps
-    /// to its exit code and remedy (the close frame carries the code of the cause).
-    pub(crate) fn reason(self) -> String {
-        match self {
-            // The words the gate refuses a revoked device with at open
-            // ("device revoked"): one cause, one wording, mid-session or not.
-            // It said "access revoked" here, so a revoke read two ways.
-            LiveCut::Revoked => DEVICE_REVOKED_REASON.to_string(),
-            LiveCut::Expired(at) => crate::capability::expired_reason(at),
-            // The words a forgotten device's next open meets (gate R): the
-            // record is gone, so there is nothing to "revoke".
-            LiveCut::Forgotten => filament_peerloop::refusal::UNRECOGNIZED_REASON.to_string(),
-        }
-    }
-
-    /// [`LiveCut::reason`] with what the device's invitation allowed, read
-    /// from this store, so a mid-session cut gives the same remedy as a
-    /// refusal at open (`capability::expired_reason_for`).
-    pub(crate) fn reason_for(self, idev: Option<&[u8; 32]>) -> String {
-        match self {
-            LiveCut::Revoked | LiveCut::Forgotten => self.reason(),
-            LiveCut::Expired(at) => crate::capability::expired_reason_for(at, idev),
-        }
-    }
-}
-
-/// The one live re-check every serving loop asks. Forget and revocation first
-/// (they are the decisions a person made), then the delegated deadline. An
-/// unidentified peer has no opinion here: its opens were judged by the gate.
-pub(crate) fn live_session_cut(idev: Option<&[u8; 32]>) -> Option<LiveCut> {
+/// The one live re-check every serving loop asks: this host's facts (the
+/// forget block, the revocation marks, the record, the engine's end of an
+/// owner device's `Enrol`) judged by the rule the phone's Core judges them by
+/// (`access_end::live_cut`). An unidentified peer has no opinion here: its
+/// opens were judged by the gate.
+pub(crate) fn live_session_cut(idev: Option<&[u8; 32]>) -> Option<filament_peerloop::host::LiveCut> {
     let idev = idev?;
-    // The forget block is consulted FIRST. `device_cert_revoked` folds it in
-    // (a forgotten key must not pass fleet-hello either), so asking it first
-    // would report a forgotten device as revoked: the wrong promise, and the
-    // wrong remedy for the person on the other side.
-    if cert_forgotten_for(Some(&idev)) {
-        return Some(LiveCut::Forgotten);
-    }
-    if cert_revoked_for(Some(&idev)) {
-        return Some(LiveCut::Revoked);
-    }
-    match delegated_access_for(idev) {
-        Some(a) if a.expired(crate::identity::now_secs()) => return Some(LiveCut::Expired(a.deadline)),
-        Some(_) => return None,
-        None => {}
-    }
-    // An owner device ends when its Enrol's end passes, as the engine counts it
-    // (never because a certificate lapsed): the same rule the device list shows.
-    enrol_lapsed(crate::device_names::owner_enrol_end_here(idev), crate::identity::now_secs())
-}
-
-/// The cut for an owner device whose `Enrol` ended at `end` (None: it has no end).
-fn enrol_lapsed(end: Option<u64>, now: u64) -> Option<LiveCut> {
-    end.filter(|at| *at <= now).map(LiveCut::Expired)
+    // `device_cert_revoked` folds the forget block in; the rule asks the
+    // forget block first, so a forgotten device reads "not recognized".
+    let record = crate::devices_store::store().devices_find_by_device_pub(idev);
+    filament_peerloop::access_end::live_cut(
+        cert_forgotten_for(Some(idev)),
+        cert_revoked_for(Some(idev)),
+        record.as_ref(),
+        || crate::device_names::owner_enrol_end_here(idev),
+        crate::identity::now_secs(),
+    )
 }
 
 /// Liveness re-check for live sessions: recompose the delegated deadline
@@ -461,9 +373,12 @@ mod tests {
     /// never for want of an end.
     #[test]
     fn an_owner_device_is_cut_when_its_enrol_ended() {
-        assert!(matches!(super::enrol_lapsed(Some(50), 100), Some(super::LiveCut::Expired(50))));
-        assert!(super::enrol_lapsed(Some(500), 100).is_none());
-        assert!(super::enrol_lapsed(None, 100).is_none());
+        use filament_peerloop::access_end::live_cut;
+        use filament_peerloop::host::LiveCutCause;
+        let ended = live_cut(false, false, None, || Some(50), 100).expect("ended");
+        assert_eq!((ended.cause, ended.expires_at), (LiveCutCause::Expired, Some(50)));
+        assert!(live_cut(false, false, None, || Some(500), 100).is_none());
+        assert!(live_cut(false, false, None, || None, 100).is_none());
     }
 
     use crate::{cert_revoked_for, sanitize_device_name};
@@ -568,14 +483,18 @@ mod delegated_access_tests {
 
 #[cfg(test)]
 mod live_cut_wording_tests {
+    fn revoked() -> String {
+        filament_peerloop::access_end::live_cut(false, true, None, || None, 0).unwrap().reason
+    }
+
     /// RC lab item 9: a revoke read "device revoked" at open and "access
     /// revoked" when it cut a live session. One cause, one wording.
     #[test]
     fn a_revoked_live_cut_reads_like_the_refusal_at_open() {
-        assert_eq!(super::LiveCut::Revoked.reason(), "device revoked");
+        assert_eq!(revoked(), "device revoked");
         assert_eq!(
             crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None).reason,
-            super::LiveCut::Revoked.reason()
+            revoked()
         );
     }
 
@@ -585,7 +504,7 @@ mod live_cut_wording_tests {
     /// `device_cert_revoked` true too, so the two causes are one `if` apart.
     #[test]
     fn a_forgotten_live_cut_reads_like_the_refusal_at_open() {
-        let reason = super::LiveCut::Forgotten.reason();
+        let reason = filament_peerloop::access_end::live_cut(true, false, None, || None, 0).unwrap().reason;
         assert_eq!(
             reason,
             crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None).reason

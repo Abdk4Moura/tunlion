@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use filament_peerloop::consent::{PendingRequest, RequestBar};
 use filament_peerloop::host::{
-    DelegatedAccess, HostServices, Level, LiveCut, LiveCutCause, LogSink,
+    DelegatedAccess, HostServices, Level, LiveCut, LogSink,
     PersistedPrincipal, StorageFailure, Tone,
 };
 #[cfg(l3)]
@@ -411,17 +411,7 @@ impl HostServices for CliHost {
         tokio::net::TcpStream::connect((host, port)).await
     }
     fn live_session_cut(&self, idev: Option<&[u8; 32]>) -> Option<LiveCut> {
-        let cut = crate::identity_state::live_session_cut(idev)?;
-        let (cause, expires_at) = match cut {
-            crate::identity_state::LiveCut::Revoked => (LiveCutCause::Revoked, None),
-            crate::identity_state::LiveCut::Expired(at) => (LiveCutCause::Expired, Some(at)),
-            crate::identity_state::LiveCut::Forgotten => (LiveCutCause::Forgotten, None),
-        };
-        Some(LiveCut {
-            cause,
-            expires_at,
-            reason: cut.reason_for(idev),
-        })
+        crate::identity_state::live_session_cut(idev)
     }
     fn peer_liveness_alive(&self, idev: Option<&[u8; 32]>) -> Option<bool> {
         crate::identity_state::peer_liveness_alive(idev)

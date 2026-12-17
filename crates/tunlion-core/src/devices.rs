@@ -466,7 +466,7 @@ fn project_with(
     // The record's facts, read once (`device_verdict`), and composed with the
     // engine's verdict for each action by the one `decide`.
     let enrol_until = key.as_ref().and_then(|k| enrol_end(k));
-    let facts = RecordFacts::from_record(record, cert.as_ref().map(|c| c.expires), key_blocked, engine_cut, enrol_until, now);
+    let facts = RecordFacts::from_record(record, key_blocked, engine_cut, enrol_until, now);
     let revoked = facts.revoked || facts.engine_cut;
     let revoked_source = if key_blocked || engine_cut { PolicySource::KeyBlock } else { PolicySource::Record };
     let temporary = record["ephemeral"].as_bool() == Some(true)
@@ -925,6 +925,9 @@ mod tests {
             "principalKind":"delegated",
             "principalCeiling":["shell"],
             "principalExpires":50,
+            // A delegated record holds the certificate it joined with; one
+            // without has already ended (`access_end::delegated_end`).
+            "deviceCert": DeviceCert { device_pub: [7; 32], user_pub: [1; 32], expires: 1_000_000, issued: 1, sig: [0; 64] }.to_json(),
         });
         let policy = project_with(
             &record,
@@ -966,6 +969,7 @@ mod tests {
             "principalKind":"delegated",
             "principalCeiling":["shell","mount"],
             "principalExpires": 1_000_000u64,
+            "deviceCert": DeviceCert { device_pub: [7; 32], user_pub: [1; 32], expires: 1_000_000, issued: 1, sig: [0; 64] }.to_json(),
         });
         let serving = ProfileFacts { serves_terminal: true, serves_folder: true, ..ProfileFacts::reduced() };
         let with = |reason: tunlion_access::Reason| {

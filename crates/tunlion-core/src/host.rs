@@ -14,7 +14,7 @@ use filament_id::{now_secs, DeviceCert};
 use filament_peerloop::conn::Conn;
 use filament_peerloop::control::Req;
 use filament_peerloop::host::{
-    DelegatedAccess, HostServices, LiveCut, LiveCutCause, LogSink, PersistedPrincipal,
+    DelegatedAccess, HostServices, LiveCut, LogSink, PersistedPrincipal,
 };
 use filament_peerloop::l2::Mux;
 use filament_peerloop::recv::enrollment::EnrollmentService;
@@ -25,8 +25,7 @@ use filament_peerloop::recv::ports::{
     CertRenewal, RawMode, RecvDaemon, RecvIdentity, RecvPrompt, RecvServers,
 };
 use filament_peerloop::recv::store::{
-    effective_principal_deadline, principal_revoked, DeviceStore, OverlayKey, PRINCIPAL_STATE_LAPSED,
-    PRINCIPAL_STATE_REVOKED,
+    effective_principal_deadline, DeviceStore, OverlayKey,
 };
 use filament_peerloop::recv::MeshTunnel;
 use filament_transport::net::{Ev, Transport};
@@ -114,29 +113,13 @@ fn trusted_owner_pub(store: &DeviceStore, overlay: &OverlayKey) -> Option<[u8; 3
     store.owner_pub_for_resources(local.as_ref())
 }
 
+/// The delegated access a stored record grants, by the one rule
+/// (`access_end::delegated_end`) the CLI daemon applies too.
 fn delegated_access_for(store: &DeviceStore, device_pub: &[u8; 32]) -> Option<DelegatedAccess> {
     let record = store.devices_find_by_device_pub(device_pub)?;
-    let ceiling = filament_peerloop::recv::store::delegated_ceiling(&record)?;
-    let cert_expires = filament_peerloop::recv::store::record_cert(&record)
-        .map(|c| c.expires)
-        .unwrap_or(0);
-    let (mut deadline, _) = effective_principal_deadline(
-        cert_expires,
-        Some(record["principalExpires"].as_u64().unwrap_or(0)),
-        record["lastSeen"].as_u64(),
-        record["principalMaxOffline"].as_u64(),
-    );
-    if principal_revoked(&record) {
-        deadline = 0;
-    } else if record["principalState"].as_str() == Some(PRINCIPAL_STATE_LAPSED) {
-        let at = record["lapsedAt"].as_u64().unwrap_or(0);
-        if at < deadline {
-            deadline = at;
-        }
-    }
-    Some(DelegatedAccess { ceiling, deadline })
+    filament_peerloop::access_end::delegated_end(&record)
+        .map(|end| DelegatedAccess { ceiling: end.ceiling, deadline: end.deadline })
 }
-
 
 /// The host facts for one Core instance.
 #[derive(Clone)]
@@ -195,6 +178,21 @@ impl CoreHost {
             overlay,
             control: None,
         }
+    }
+
+    /// When the access engine ends this owner device's `Enrol`: None for no
+    /// end, no enrolment, or no access store here. The reader the device list
+    /// uses (`access_store::owner_enrol_end`), so the end it shows is the one
+    /// a live session is cut at.
+    fn owner_enrol_end(&self, peer: &[u8; 32]) -> Option<u64> {
+        use filament_peerloop::access_store::{owner_enrol_end, PersistentAccessStore};
+        let dir = self.store.root();
+        if !PersistentAccessStore::has_files(dir) {
+            return None;
+        }
+        let ps = PersistentAccessStore::open(dir).ok()?;
+        let me = existing_device_key(self.overlay.path()).and_then(|k| k.public_key_bytes().ok());
+        owner_enrol_end(ps.store(), me.as_ref(), ps.local_state(), peer, now_secs())
     }
 
     /// Serve the engine's control requests into `slot` instead of refusing
@@ -417,31 +415,15 @@ impl HostServices for CoreHost {
 
     fn live_session_cut(&self, idev: Option<&[u8; 32]>) -> Option<LiveCut> {
         let idev = idev?;
-        // The forget block first: `device_cert_revoked` folds it in, and a
-        // forgotten device must read "not recognized", not "device revoked".
-        if filament_peerloop::recv::store::RevocationStore::open(self.store.root())
-            .device_key_revoked(idev, now_secs())
-        {
-            return Some(LiveCut {
-                cause: LiveCutCause::Forgotten,
-                expires_at: None,
-                reason: filament_peerloop::refusal::UNRECOGNIZED_REASON.to_string(),
-            });
-        }
-        if self.store.device_cert_revoked(idev, filament_peerloop::access_store::now_utc_secs()) {
-            return Some(LiveCut {
-                cause: LiveCutCause::Revoked,
-                expires_at: None,
-                reason: "device revoked".to_string(),
-            });
-        }
-        delegated_access_for(&self.store, idev)
-            .filter(|access| access.expired(now_secs()))
-            .map(|access| LiveCut {
-                cause: LiveCutCause::Expired,
-                expires_at: Some(access.deadline),
-                reason: filament_peerloop::refusal::expired_reason(access.deadline),
-            })
+        let now = now_secs();
+        // This host's facts, judged by the rule the CLI daemon judges them by
+        // (`access_end::live_cut`), the end of an owner device's `Enrol`
+        // included.
+        let forgotten = filament_peerloop::recv::store::RevocationStore::open(self.store.root())
+            .device_key_revoked(idev, now);
+        let revoked = self.store.device_cert_revoked(idev, filament_peerloop::access_store::now_utc_secs());
+        let record = self.store.devices_find_by_device_pub(idev);
+        filament_peerloop::access_end::live_cut(forgotten, revoked, record.as_ref(), || self.owner_enrol_end(idev), now)
     }
 
     fn revoke_recheck_interval(&self) -> Duration {
@@ -1100,7 +1082,7 @@ mod tests {
         ps.mark_setup_complete_and_activate(&me).unwrap();
         drop(ps);
         let cut = h.live_session_cut(Some(&ended)).expect("an ended enrolment cuts the session");
-        assert_eq!(cut.cause, LiveCutCause::Expired);
+        assert_eq!(cut.cause, filament_peerloop::host::LiveCutCause::Expired);
         assert_eq!(cut.expires_at, Some(now - 60));
         assert_eq!(h.live_session_cut(Some(&open)), None, "an enrolment with no end is not cut");
     }

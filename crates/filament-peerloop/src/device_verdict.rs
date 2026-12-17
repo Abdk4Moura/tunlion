@@ -45,30 +45,23 @@ impl RecordFacts {
     /// Expiry is one rule: an owner device expires when its `Enrol`'s end has
     /// passed, never because a certificate lapsed (owner devices may hold none);
     /// a delegated principal expires by its record deadline (cert expiry,
-    /// absolute stop, offline budget).
+    /// absolute stop, offline budget, lapse, revoke), the one the live
+    /// re-check cuts a session at (`access_end::delegated_end`).
     pub fn from_record(
         record: &Value,
-        cert_expires: Option<u64>,
         key_blocked: bool,
         engine_cut: bool,
         enrol_end: Option<u64>,
         now: u64,
     ) -> RecordFacts {
-        let ceiling = crate::recv::store::delegated_ceiling(record);
-        let ends_at = if ceiling.is_some() {
-            cert_expires
-                .map(|cert| {
-                    crate::recv::store::effective_principal_deadline(
-                        cert,
-                        record["principalExpires"].as_u64(),
-                        record["lastSeen"].as_u64(),
-                        record["principalMaxOffline"].as_u64(),
-                    )
-                    .0
-                })
-                .or_else(|| record["principalExpires"].as_u64())
-        } else {
-            enrol_end.or_else(|| record["principalExpires"].as_u64())
+        let delegated = crate::access_end::delegated_end(record);
+        let ceiling = delegated.as_ref().map(|d| d.ceiling.clone());
+        // A delegated device ends by the one rule the live re-check enforces
+        // (`access_end::delegated_end`): the end a list shows is the end a
+        // running session meets.
+        let ends_at = match &delegated {
+            Some(d) => Some(d.deadline),
+            None => enrol_end.or_else(|| record["principalExpires"].as_u64()),
         };
         RecordFacts {
             revoked: crate::recv::store::record_is_revoked(record) || key_blocked,
@@ -186,17 +179,47 @@ mod tests {
         assert_eq!(decide(&f, &refuse(Reason::NoGrant), "shell"), Err(Why::Engine(Reason::NoGrant)));
     }
 
+    fn cert_json(expires: u64) -> serde_json::Value {
+        serde_json::json!({
+            "devicePub": hex::encode([7u8; 32]),
+            "userPub": hex::encode([9u8; 32]),
+            "issued": 0,
+            "expires": expires,
+            "sig": hex::encode([0u8; 64]),
+        })
+    }
+
     /// Expiry from the record's own clock: cert expiry, the absolute stop, the offline budget.
     #[test]
     fn facts_from_a_record_read_the_deadline_the_one_way() {
-        let rec = serde_json::json!({"principalKind": "delegated", "principalCeiling": ["shell"], "principalExpires": 100u64, "deniedCaps": ["mount"]});
-        let f = RecordFacts::from_record(&rec, Some(1_000), false, false, None, 150);
+        let rec = serde_json::json!({"principalKind": "delegated", "principalCeiling": ["shell"], "principalExpires": 100u64, "deniedCaps": ["mount"], "deviceCert": cert_json(1_000)});
+        assert!(crate::recv::store::record_cert(&rec).is_some(), "the fixture certificate must parse");
+        let f = RecordFacts::from_record(&rec, false, false, None, 150);
         assert!(f.expired);
         assert_eq!(f.ceiling, Some(vec!["shell".to_string()]));
         assert_eq!(f.denied_caps, vec!["mount".to_string()]);
-        assert!(!RecordFacts::from_record(&rec, Some(1_000), false, false, None, 50).expired);
-        assert!(RecordFacts::from_record(&serde_json::json!({"certRevoked": true}), None, false, false, None, 0).revoked);
-        assert!(RecordFacts::from_record(&serde_json::json!({}), None, true, false, None, 0).revoked, "a key block revokes");
+        assert!(!RecordFacts::from_record(&rec, false, false, None, 50).expired);
+        assert!(RecordFacts::from_record(&serde_json::json!({"certRevoked": true}), false, false, None, 0).revoked);
+        assert!(RecordFacts::from_record(&serde_json::json!({}), true, false, None, 0).revoked, "a key block revokes");
+    }
+
+    /// The end shown is the end enforced: a lapsed delegated record ends when
+    /// it lapsed, and one with no certificate has already ended, as the live
+    /// re-check (`access_end::live_cut`) cuts it.
+    #[test]
+    fn the_end_shown_is_the_end_the_live_cut_enforces() {
+        let mut rec = serde_json::json!({"principalKind": "delegated", "principalCeiling": ["shell"], "principalExpires": 5_000u64, "deviceCert": cert_json(5_000)});
+        rec["principalState"] = serde_json::json!(crate::recv::store::PRINCIPAL_STATE_LAPSED);
+        rec["lapsedAt"] = serde_json::json!(1_500u64);
+        let f = RecordFacts::from_record(&rec, false, false, None, 2_000);
+        assert_eq!(f.ends_at, Some(1_500));
+        assert!(f.expired);
+        let cut = crate::access_end::live_cut(false, false, Some(&rec), || None, 2_000).expect("cut");
+        assert_eq!(cut.expires_at, f.ends_at);
+        let no_cert = serde_json::json!({"principalKind": "delegated", "principalCeiling": ["shell"], "principalExpires": 5_000u64});
+        let f = RecordFacts::from_record(&no_cert, false, false, None, 100);
+        assert!(f.expired, "a delegated record without a certificate has ended");
+        assert_eq!(crate::access_end::live_cut(false, false, Some(&no_cert), || None, 100).and_then(|c| c.expires_at), f.ends_at);
     }
 
     /// A certificate's lapse is not an access fact for an owner device: with a
@@ -205,15 +228,15 @@ mod tests {
     #[test]
     fn an_owner_device_expires_with_its_enrol_never_with_its_certificate() {
         let owner_dev = serde_json::json!({"name": "dovm"});
-        let lapsed_cert = Some(10u64);
-        let live = RecordFacts::from_record(&owner_dev, lapsed_cert, false, false, Some(1_000), 100);
+        // Its certificate (if any) lapsed long ago: it is not asked.
+        let live = RecordFacts::from_record(&owner_dev, false, false, Some(1_000), 100);
         assert!(!live.expired, "a lapsed certificate does not expire an owner device");
         assert_eq!(live.ends_at, Some(1_000));
-        let ended = RecordFacts::from_record(&owner_dev, lapsed_cert, false, false, Some(50), 100);
+        let ended = RecordFacts::from_record(&owner_dev, false, false, Some(50), 100);
         assert!(ended.expired, "its Enrol's end passed");
-        let forever = RecordFacts::from_record(&owner_dev, lapsed_cert, false, false, None, 100);
+        let forever = RecordFacts::from_record(&owner_dev, false, false, None, 100);
         assert!(!forever.expired && forever.ends_at.is_none());
         let invited = serde_json::json!({"principalKind": "delegated", "principalCeiling": ["shell"]});
-        assert!(RecordFacts::from_record(&invited, lapsed_cert, false, false, None, 100).expired, "a delegated principal expires by its deadline");
+        assert!(RecordFacts::from_record(&invited, false, false, None, 100).expired, "a delegated principal expires by its deadline");
     }
 }
