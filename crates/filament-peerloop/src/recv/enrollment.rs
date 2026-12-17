@@ -763,8 +763,7 @@ fn short_secs(s: u64) -> String {
 
 /// The one refusal wording for a device record that cannot re-enroll.
 pub fn enrollment_refusal(prior: &Value) -> Option<String> {
-    let revoked = prior["certRevoked"].as_bool() == Some(true)
-        || prior["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED);
+    let revoked = crate::recv::store::record_is_revoked(prior);
     revoked.then(|| {
         "this device was revoked; to allow it back the owner must forget its record \
          ('tunlion devices forget <name>') and enrol it again ('tunlion add --for <name>')"

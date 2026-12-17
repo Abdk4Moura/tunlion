@@ -35,7 +35,7 @@
 //! tunlion keeps no ssh keys on any machine, so a removal has nothing in the
 //! system ssh setup to take back: it claims only the stores it wrote.
 
-use crate::recv::store::{keep_backup, record_is_revoked, DeviceStore, PRINCIPAL_STATE_REVOKED};
+use crate::recv::store::{keep_backup, principal_revoked, record_is_revoked, DeviceStore, PRINCIPAL_STATE_REVOKED};
 use anyhow::{bail, Context, Result};
 use filament_id::DeviceCert;
 use serde_json::{json, Value};
@@ -535,7 +535,7 @@ fn set_record_revocation(store: &DeviceStore, plan: &RemovalPlan, revoked: bool)
             }
             // Restore returns the device to its pre-revoke state: a lapsed
             // marker from the sweeper stays, the terminal revoke marker goes.
-            if record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED) {
+            if principal_revoked(record) {
                 record["principalState"] = Value::Null;
             }
         }

@@ -225,7 +225,6 @@ impl Core {
         let live = self.live_links();
         let entries = device_entries(&self.dir, &store, &live.said)?;
         let (granted, enrolled, cut) = engine_access(&self.dir);
-        let owner = store.owner_pub_for_resources(None);
         let now = filament_id::now_secs();
         let profile = ProfileFacts::reduced();
         // `live`: which devices the running engine holds a present link to
@@ -234,7 +233,7 @@ impl Core {
         entries
             .iter()
             .map(|entry| {
-                project_with(&entry.record, &store, owner, &granted, &enrolled, &cut, now, &profile, entry.member_key)
+                project_with(&entry.record, &store, &granted, &enrolled, &cut, now, &profile, entry.member_key)
                     .map(access_from_policy)
                     .map(|mut access| {
                         if is_live(&access, &live) {
@@ -259,11 +258,9 @@ impl Core {
             .or_else(|| entries.iter().find(|entry| entry.record["recordName"].as_str() == Some(name)))
             .ok_or_else(|| CoreError::Usage(format!("no known device named '{name}'")))?;
         let (granted, enrolled, cut) = engine_access(&self.dir);
-        let owner = store.owner_pub_for_resources(None);
         project_with(
             &entry.record,
             &store,
-            owner,
             &granted,
             &enrolled,
             &cut,
@@ -420,11 +417,9 @@ pub(crate) fn device_entries(
 
 #[cfg(test)]
 fn project(record: &Value, store: &DeviceStore, now: u64) -> Result<DeviceAccess, CoreError> {
-    let owner = store.owner_pub_for_resources(None);
     project_with(
         record,
         store,
-        owner,
         &|_: &[u8; 32], _: &str| false,
         &|_: &[u8; 32]| false,
         &|_: &[u8; 32]| false,
@@ -438,7 +433,6 @@ fn project(record: &Value, store: &DeviceStore, now: u64) -> Result<DeviceAccess
 fn project_with(
     record: &Value,
     store: &DeviceStore,
-    owner: Option<[u8; 32]>,
     granted: &dyn Fn(&[u8; 32], &str) -> bool,
     enrolled: &dyn Fn(&[u8; 32]) -> bool,
     // The access engine cuts this device now (frozen, or cut for good): the list says so.
@@ -464,14 +458,11 @@ fn project_with(
         || record["invitedAs"].as_str() == Some("runner");
     let relationship = if temporary {
         DeviceRelationship::Temporary
-    // Verify historical issuer provenance separately from current permission:
-    // an expired personal device remains personal, but access below is blocked.
-    } else if (cert
-        .as_ref()
-        .is_some_and(|cert| cert.verify(0).is_ok() && Some(cert.user_pub) == owner)
-        || key.as_ref().is_some_and(enrolled))
-        && record["invitedAs"].as_str() != Some("person")
-    {
+    // Whose device this is, is the access store's answer: the owner enrolled
+    // its key. A certificate naming the owner says who signed it, not who the
+    // device belongs to. An expired personal device stays enrolled, so it
+    // remains personal while access below is blocked.
+    } else if key.as_ref().is_some_and(enrolled) && record["invitedAs"].as_str() != Some("person") {
         DeviceRelationship::Fleet
     } else if record["secret"].as_str().is_some_and(|secret| !secret.is_empty()) {
         // A pair secret alone never proves fleet membership.
@@ -906,6 +897,27 @@ mod tests {
         assert!(core.devices().is_err());
     }
 
+    /// Whose device this is, is the access store's answer: a certificate
+    /// naming the owner does not make a device the owner's.
+    fn access_with(record: &Value, store: &DeviceStore, enrolled: bool, member_key: Option<[u8; 32]>) -> DeviceAccess {
+        project_with(
+            record,
+            store,
+            &|_: &[u8; 32], _: &str| false,
+            &move |_: &[u8; 32]| enrolled,
+            &|_: &[u8; 32]| false,
+            3,
+            &ProfileFacts::reduced(),
+            member_key,
+        )
+        .map(access_from_policy)
+        .unwrap()
+    }
+
+    fn relationship_with(record: &Value, store: &DeviceStore, enrolled: bool) -> DeviceRelationship {
+        access_with(record, store, enrolled, None).relationship
+    }
+
     #[test]
     fn expired_personal_device_keeps_relationship_but_not_access() {
         let root = tempfile::tempdir().unwrap();
@@ -914,15 +926,33 @@ mod tests {
         let owner = filament_peerloop::owner_authority::load_owner_device_signer(root.path()).unwrap();
         let cert = DeviceCert::certify_with(&owner, [7; 32], 1, 1).unwrap();
         let record = json!({"name":"old-laptop", "deviceCert":cert.to_json()});
-        let device = project(&record, &store, 3).unwrap();
+        let device = access_with(&record, &store, true, None);
         assert_eq!(device.relationship, DeviceRelationship::Fleet);
         assert_eq!(device.actions[1].state, AccessState::Blocked);
         // Personal and external invitations both have delegated bounds; those
         // bounds are not a relationship classification.
         let personal = json!({"name":"personal", "deviceCert":cert.to_json(), "principalKind":"delegated", "secret":"pair"});
-        assert_eq!(project(&personal, &store, 3).unwrap().relationship, DeviceRelationship::Fleet);
+        assert_eq!(relationship_with(&personal, &store, true), DeviceRelationship::Fleet);
         let external = json!({"name":"external", "deviceCert":cert.to_json(), "principalKind":"delegated", "invitedAs":"person", "secret":"pair"});
-        assert_eq!(project(&external, &store, 3).unwrap().relationship, DeviceRelationship::Paired);
+        assert_eq!(relationship_with(&external, &store, true), DeviceRelationship::Paired);
+    }
+
+    #[test]
+    fn a_certificate_naming_the_owner_does_not_make_a_device_the_owners() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DeviceStore::open(root.path());
+        crate::owner_key::bootstrap_registry(root.path()).unwrap();
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(root.path()).unwrap();
+        let cert = DeviceCert::certify_with(&owner, [7; 32], 1, 1).unwrap();
+        let certified = json!({"name":"laptop", "deviceCert":cert.to_json(), "secret":"pair"});
+        // The owner signed its certificate and the store never enrolled it.
+        assert_eq!(relationship_with(&certified, &store, false), DeviceRelationship::Paired);
+        // The store enrolled it: it is the owner's.
+        assert_eq!(relationship_with(&certified, &store, true), DeviceRelationship::Fleet);
+        // A key the owner enrolled with no certificate at all is the owner's too.
+        let keyed = json!({"name":"keyless", "secret":"pair"});
+        assert_eq!(access_with(&keyed, &store, true, Some([9; 32])).relationship, DeviceRelationship::Fleet);
+        assert_eq!(access_with(&keyed, &store, false, Some([9; 32])).relationship, DeviceRelationship::Paired);
     }
 
     #[test]
@@ -940,7 +970,7 @@ mod tests {
         };
         // The access engine allows this key a shell here.
         let granted = |k: &[u8; 32], c: &str| *k == [7u8; 32] && c == "shell";
-        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| false, 10, &profile, None).unwrap();
+        let policy = project_with(&record, &store, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| false, 10, &profile, None).unwrap();
         let terminal = &policy.actions[2];
         assert_eq!(terminal.action, ActionKind::Terminal);
         assert_eq!(terminal.state, AccessState::Pending);
@@ -965,7 +995,6 @@ mod tests {
         let policy = project_with(
             &record,
             &store,
-            None,
             &|_: &[u8; 32], _: &str| false,
             &|_: &[u8; 32]| false,
             &|_: &[u8; 32]| false,

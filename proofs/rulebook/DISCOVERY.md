@@ -54,22 +54,24 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 
 ### cli (owner: fresh-mesh)
 
-- **membership**: a local revocation store read (review each site: is it a membership decision?): 4 site(s)
+- **membership**: a local revocation store read (review each site: is it a membership decision?): 6 site(s)
   - `cli/src/identity_state.rs:141`
   - `cli/src/lan_pair.rs:421`
+  - `cli/src/main.rs:1337`
+  - `cli/src/main.rs:1345`
   - `cli/src/recv_ports.rs:353`
   - `cli/src/recv_ports.rs:354`
 - **membership**: a tier (FLEET/KEY/other) of a device decided by the CLI beside the engine's standing: 7 site(s)
   - `cli/src/device_names.rs:118`
-  - `cli/src/device_names.rs:371`
-  - `cli/src/device_view.rs:360`
-  - `cli/src/device_view.rs:377`
+  - `cli/src/device_names.rs:411`
+  - `cli/src/device_view.rs:362`
+  - `cli/src/device_view.rs:379`
   - `cli/src/dispatch/devices_view.rs:448`
   - `cli/src/dispatch/devices_view.rs:457`
   - `cli/src/dispatch/devices_view.rs:500`
 - **membership**: a verdict on a device (barred, revoked, active) with its own order of reasons beside standing_here: 2 site(s)
   - `cli/src/device_access.rs:24`
-  - `cli/src/main.rs:1322`
+  - `cli/src/main.rs:1321`
 - **owner_authority**: an owner/identity fingerprint formatted here instead of one function: 9 site(s)
   - `cli/src/dispatch.rs:1000`
   - `cli/src/dispatch.rs:1081`
@@ -102,33 +104,25 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/access_store.rs:3526`
   - `crates/filament-peerloop/src/authkey_access.rs:1275`
   - `crates/filament-peerloop/src/authkey_access.rs:1293`
-  - `crates/filament-peerloop/src/recv/store.rs:968`
-- **membership**: membership or 'one of your devices' decided from a certificate's issuer, not from the engine's standing: 7 site(s)
-  - `crates/filament-fleet/src/lib.rs:149`
-  - `crates/filament-id/src/lib.rs:244`
-  - `crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs:268`
-  - `crates/filament-peerloop/src/recv/store/records.rs:240`
-  - `crates/filament-peerloop/src/recv/store.rs:1022`
-  - `crates/filament-peerloop/src/recv/store.rs:1063`
-  - `crates/filament-peerloop/src/removal.rs:185`
+  - `crates/filament-peerloop/src/recv/store.rs:979`
 - **membership**: core's own relationship of a device (Fleet), decided from the certificate and the record: 3 site(s)
   - `crates/tunlion-core/src/devices.rs:10`
-  - `crates/tunlion-core/src/devices.rs:475`
-  - `crates/tunlion-core/src/devices.rs:748`
-- **membership**: a revoked/removed verdict read from a pairing record instead of standing_of: 14 site(s)
-  - `crates/filament-peerloop/src/recv/identity.rs:581`
+  - `crates/tunlion-core/src/devices.rs:466`
+  - `crates/tunlion-core/src/devices.rs:739`
+- **membership**: a revoked/removed verdict read from a pairing record instead of standing_of: 19 site(s)
+  - `crates/filament-peerloop/src/consent.rs:413`
+  - `crates/filament-peerloop/src/recv/enrollment.rs:766`
+  - `crates/filament-peerloop/src/recv/identity.rs:432`
+  - `crates/filament-peerloop/src/recv/identity.rs:580`
   - `crates/filament-peerloop/src/recv/ports.rs:215`
   - `crates/filament-peerloop/src/recv/ports.rs:660`
-  - `crates/filament-peerloop/src/recv/store/records.rs:205`
-  - `crates/filament-peerloop/src/recv/store/records.rs:234`
-  - `crates/filament-peerloop/src/recv/store/records.rs:248`
-  - `crates/filament-peerloop/src/recv/store.rs:894`
-  - `crates/filament-peerloop/src/recv/store.rs:902`
-  - `crates/filament-peerloop/src/recv/store.rs:910`
-  - `crates/filament-peerloop/src/recv/store.rs:1087`
-  - `crates/filament-peerloop/src/removal.rs:223`
-  - `crates/filament-peerloop/src/sim/world.rs:729`
-  - ... and 2 more
+  - `crates/filament-peerloop/src/recv/store/records.rs:172`
+  - `crates/filament-peerloop/src/recv/store/records.rs:202`
+  - `crates/filament-peerloop/src/recv/store/records.rs:231`
+  - `crates/filament-peerloop/src/recv/store/records.rs:245`
+  - `crates/filament-peerloop/src/recv/store.rs:906`
+  - `crates/filament-peerloop/src/recv/store.rs:914`
+  - ... and 7 more
 - **owner_ceremony**: a record-based way to cut or forget a device beside the owner's signed remove/freeze: 4 site(s)
   - `crates/tunlion-core/src/ffi.rs:245`
   - `crates/tunlion-core/src/ffi.rs:251`
@@ -139,11 +133,11 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
   - `crates/filament-peerloop/src/host.rs:330`
   - `crates/filament-peerloop/src/owner_authority.rs:263`
   - `crates/filament-peerloop/src/recv/fleet_rv.rs:100`
-  - `crates/filament-peerloop/src/recv/identity.rs:585`
+  - `crates/filament-peerloop/src/recv/identity.rs:584`
   - `crates/filament-peerloop/src/recv/ports.rs:225`
   - `crates/filament-peerloop/src/recv/ports.rs:666`
-  - `crates/filament-peerloop/src/recv/store.rs:1482`
-  - `crates/filament-peerloop/src/recv/store.rs:1492`
+  - `crates/filament-peerloop/src/recv/store.rs:1489`
+  - `crates/filament-peerloop/src/recv/store.rs:1499`
   - `crates/filament-peerloop/src/sim/fleet.rs:200`
   - `crates/filament-peerloop/src/sim/world.rs:741`
   - `crates/tunlion-core/src/host.rs:302`
@@ -156,6 +150,10 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 
 ## Rules with no second maker found
 
+- membership / crates: membership or 'one of your devices' decided from a certificate's issuer, not from the engine's standing: 0 sites
+- membership / cli: 'one of the owner's own devices' decided from a certificate's issuer in the CLI, not from the store (device_names::owner_device_here): 0 sites
+- membership / cli: a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading): 0 sites
+- membership / crates: a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading): 0 sites
 - link_online / frontend: online/idle decided from a stamp: 0 sites
 - link_online / android: online decided from a stamp: 0 sites
 - link_online / desktop: online decided from a stamp: 0 sites

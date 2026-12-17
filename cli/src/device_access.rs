@@ -25,8 +25,7 @@ pub(crate) fn device_access_json(record: &Value, now: u64) -> Value {
     let name = record["name"].as_str().unwrap_or("");
     let cert = crate::identity::DeviceCert::from_json(&record["deviceCert"]);
     let delegated = crate::identity_state::delegated_access_from_record(record);
-    let revoked = record["certRevoked"].as_bool() == Some(true)
-        || record["principalState"].as_str() == Some(crate::PRINCIPAL_STATE_REVOKED);
+    let revoked = crate::device_view::record_is_revoked(record);
     let lapsed = record["principalState"].as_str() == Some(crate::PRINCIPAL_STATE_LAPSED);
     // The owner's signed objects first: a device they removed or froze is that,
     // whatever its pairing record still says.

@@ -415,14 +415,11 @@ pub(crate) fn lockdown_text_for(peer: &str, own: bool) -> String {
     format!("{peer} is in lockdown, so it refuses shells and folders. {way}\nSending files still works:  tunlion send <file> --to {w}")
 }
 
-/// Whether `peer` is one of the devices of this device's own owner: its
-/// certificate names the owner this device belongs to.
+/// Whether `peer` is one of the devices of this device's own owner: the
+/// access store says the owner enrolled it.
 #[cfg(not(test))]
 fn is_own_device(peer: &str) -> bool {
-    match (crate::device_view::device_cert_for(peer), crate::device_view::same_owner_key()) {
-        (Some(cert), Some(owner)) => cert.user_pub == owner,
-        _ => false,
-    }
+    crate::device_names::owner_device_named(peer)
 }
 #[cfg(test)]
 fn is_own_device(_peer: &str) -> bool {

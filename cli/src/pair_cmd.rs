@@ -152,21 +152,10 @@ pub(crate) fn external_notice_applies(
     asked_for_own_device && !same_person && !joined_mesh && !issued_cert && peer_has_identity
 }
 
-/// Does `records` hold a device named `who` certified by `owner_pub`? Pure.
-pub(crate) fn names_own_device(records: &[Value], who: &str, owner_pub: &[u8; 32]) -> bool {
-    records.iter().any(|r| {
-        r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(who))
-            && identity::DeviceCert::from_json(&r["deviceCert"]).is_some_and(|c| &c.user_pub == owner_pub)
-    })
-}
-
 /// `add --for person --name <who>` where <who> is already one of this
 /// identity's devices: the refusal, or None when it is not.
 pub(crate) fn person_names_own_device(who: &str) -> Option<String> {
-    let owner = filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
-        .or_else(|| local_device_cert().map(|c| c.user_pub))?;
-    let records = crate::devices_store::store().devices_records();
-    names_own_device(&records, who, &owner).then(|| person_own_device_msg(who))
+    crate::device_names::owner_device_named(who).then(|| person_own_device_msg(who))
 }
 
 /// The refusal text. Pure.
@@ -197,30 +186,11 @@ mod relationship_tests {
         assert!(!external_notice_applies(true, false, false, true, true));
     }
 
-    /// `add --for person --name u2-a` where u2-a holds our certificate is
-    /// refused up front with the reason and the commands that do apply.
+    /// `add --for person --name u2-a` where u2-a is one of the owner's devices
+    /// (the store says so) is refused up front with the reason and the commands
+    /// that do apply.
     #[test]
     fn a_person_pairing_cannot_name_one_of_your_devices() {
-        let owner = [7u8; 32];
-        let cert = |user: [u8; 32]| {
-            serde_json::json!({
-                "devicePub": hex::encode([1u8; 32]),
-                "userPub": hex::encode(user),
-                "sig": hex::encode([0u8; 64]),
-                "expires": 10u64,
-                "issued": 0u64,
-            })
-        };
-        let records = vec![
-            serde_json::json!({"name": "u2-a", "deviceCert": cert(owner)}),
-            serde_json::json!({"name": "carol", "deviceCert": cert([8u8; 32])}),
-            serde_json::json!({"name": "plain"}),
-        ];
-        assert!(names_own_device(&records, "u2-a", &owner));
-        assert!(names_own_device(&records, "U2-A", &owner));
-        assert!(!names_own_device(&records, "carol", &owner));
-        assert!(!names_own_device(&records, "plain", &owner));
-        assert!(!names_own_device(&records, "nobody", &owner));
         let msg = person_own_device_msg("u2-a");
         assert!(msg.contains("already one of your devices"), "{msg}");
         assert!(msg.contains("tunlion add u2-a"), "{msg}");

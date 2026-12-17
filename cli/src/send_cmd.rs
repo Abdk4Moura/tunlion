@@ -304,13 +304,7 @@ pub(crate) async fn send_cmd(
             let mut items = names
                 .iter()
                 .map(|name| {
-                    let relation = device_cert_for(name)
-                        .and_then(|cert| {
-                            filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
-                                .map(|owner| cert.user_pub == owner)
-                        })
-                        .map(|mine| if mine { "MY DEVICE" } else { "EXTERNAL" })
-                        .unwrap_or("PAIRED");
+                    let relation = crate::device_names::device_relation(name);
                     format!("{name:<20} {relation}")
                 })
                 .collect::<Vec<_>>();

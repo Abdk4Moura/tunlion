@@ -1319,6 +1319,31 @@ mod sibling_mesh_standing {
         let _ = std::fs::remove_dir_all(&j.root);
     }
 
+    /// One reading of "this record is revoked": the certificate marker or a
+    /// durable device revoke. A record revoked only by its principal state
+    /// reads revoked by its key too.
+    #[test]
+    fn a_record_revoked_by_its_principal_state_alone_reads_revoked_by_key() {
+        let j = joined("principal-revoked");
+        let mut arr: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(j.store.devices_path()).unwrap()).unwrap();
+        arr[0]["principalState"] = json!(PRINCIPAL_STATE_REVOKED);
+        std::fs::write(j.store.devices_path(), serde_json::to_string(&arr).unwrap()).unwrap();
+        assert!(j.store.device_cert_revoked(&j.sib, now_secs()), "revoked by principal state, no certRevoked marker");
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
+    /// A device with no device file at all (a member known only by its key) is
+    /// still cut by the owner's removal: no records is no record to refuse it
+    /// by, and the store answers.
+    #[test]
+    fn a_removed_key_reads_revoked_even_with_no_device_file() {
+        let j = joined("removed-no-file");
+        std::fs::remove_file(j.store.devices_path()).unwrap();
+        remove_sibling(&j);
+        assert!(j.store.device_cert_revoked(&j.sib, now_secs()), "the store cut it; there is no record either way");
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
     #[test]
     fn a_sibling_the_owner_removed_is_refused_and_reads_revoked_with_a_valid_certificate() {
         let j = joined("removed");

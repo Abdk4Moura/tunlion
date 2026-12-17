@@ -169,10 +169,7 @@ pub fn sweep_lapsed(records: &mut Vec<Value>, now: u64) -> usize {
         if record["principalKind"].as_str() != Some("delegated") {
             continue;
         }
-        if record["certRevoked"].as_bool() == Some(true)
-            || record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED)
-            || record["principalState"].as_str() == Some(PRINCIPAL_STATE_LAPSED)
-        {
+        if record_is_revoked(record) || record["principalState"].as_str() == Some(PRINCIPAL_STATE_LAPSED) {
             continue;
         }
         let Some(cert) = DeviceCert::from_json(&record["deviceCert"]) else {
@@ -246,8 +243,15 @@ pub fn sibling_record_ended(
 /// Is this device record revoked (the certificate marker, or a durable device
 /// revoke)? Pure.
 pub fn record_is_revoked(record: &Value) -> bool {
-    record["certRevoked"].as_bool() == Some(true)
-        || record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED)
+    record["certRevoked"].as_bool() == Some(true) || principal_revoked(record)
+}
+
+/// The durable half of [`record_is_revoked`]: the terminal revoke marker on
+/// the principal, alone. For the readers and writers of that marker itself (a
+/// restore clearing it, a deadline it zeroes); a verdict on the device asks
+/// [`record_is_revoked`]. Pure.
+pub fn principal_revoked(record: &Value) -> bool {
+    record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED)
 }
 
 
