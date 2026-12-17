@@ -54,7 +54,7 @@ fn only_the_flap_cooling_code_touches_the_name_hint() {
         if rel.contains("/tests/") || rel.ends_with("tests.rs") || rel.ends_with("_tests.rs") {
             continue;
         }
-        let text = std::fs::read_to_string(&f).unwrap();
+        let text = tunlion_source_scan::read_to_string(&f).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         for (i, l) in lines.iter().enumerate() {
             let t = l.trim_start();
