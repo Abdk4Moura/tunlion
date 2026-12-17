@@ -537,7 +537,7 @@ impl RecvLoop<'_> {
         // A successful join adds a reconnect secret. Refresh the
         // daemon's live channel set immediately; waiting for restart
         // would make the persisted ceiling correct but unreachable.
-        *devices = host.devices_load();
+        *devices = host.known_by_secret();
         // Keep the enrollment channel if we hold it (the arm-gate
         // owns adding and dropping it) and put the meeting points
         // first, inside the server's channel cap. This rebuild is

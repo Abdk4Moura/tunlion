@@ -1928,9 +1928,7 @@ mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { NoHost.pairings() }
         fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
             NoHost.is_self_uid(my_uid, peer_uid)
         }
@@ -1995,9 +1993,7 @@ mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { NoHost.pairings() }
         fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
             NoHost.is_self_uid(my_uid, peer_uid)
         }
@@ -2302,9 +2298,7 @@ mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { NoHost.pairings() }
         fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
             NoHost.is_self_uid(my_uid, peer_uid)
         }

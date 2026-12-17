@@ -838,6 +838,17 @@ impl DeviceStore {
         self.devices_records().iter().filter_map(Pairing::from_record).collect()
     }
 
+    /// `(label, secret)` of records with a pair secret and no proven device
+    /// key yet. The signaling listener hears their channels, and a link that
+    /// proves a key finds its record through them.
+    pub fn pending_records(&self) -> Vec<(String, String)> {
+        self.devices_records()
+            .iter()
+            .filter(|d| Pairing::from_record(d).is_none())
+            .filter_map(|d| Some((d["name"].as_str()?.to_string(), d["secret"].as_str()?.to_string())))
+            .collect()
+    }
+
     /// The pairing for `key`, whatever its label is now.
     pub fn pairing_for_key(&self, key: &[u8; 32]) -> Option<Pairing> {
         self.pairings().into_iter().find(|p| &p.device_key == key)

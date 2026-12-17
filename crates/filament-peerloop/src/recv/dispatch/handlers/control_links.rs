@@ -44,7 +44,7 @@ impl RecvLoop<'_> {
                     let paired = !host.device_record_revoked(&name)
                         && (sibling
                             || host
-                                .devices_load()
+                                .known_by_secret()
                                 .iter()
                                 .any(|(n, _)| n.eq_ignore_ascii_case(&name)));
                     let learned = paired && svc.learn(&name, &v);

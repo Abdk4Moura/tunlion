@@ -485,7 +485,7 @@ pub async fn far_ips(paths: Vec<(String, FarEnd)>) -> Vec<(String, IpAddr)> {
 /// server is. Its name is the one no petname can be, so it never keys the
 /// capability store.
 pub fn keys(host: &dyn crate::host::HostServices, fleet_rv: Option<String>) -> Vec<LanKey> {
-    host.devices_load()
+    host.known_by_secret()
         .into_iter()
         .filter(|(name, _)| !host.device_record_revoked(name))
         .map(|(name, secret)| LanKey { name, secret, fleet: false })

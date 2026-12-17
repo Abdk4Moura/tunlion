@@ -120,7 +120,7 @@ pub(super) fn read(
             covered,
         }
     });
-    let paired = host.devices_load();
+    let paired = host.known_by_secret();
     let mut sweep = sweep;
     if let Some(s) = sweep.as_mut().filter(|s| s.snap.is_some()) {
         s.cert_for = paired

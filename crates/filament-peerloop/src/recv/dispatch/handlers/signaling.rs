@@ -986,7 +986,7 @@ impl RecvLoop<'_> {
                 // Also try to re-arm direct proactively: if we still
                 // know this peer's (name,secret), create the pending
                 // now so the buffered offer is replayed immediately.
-                let known = host.devices_load().into_iter().find(|(n, _)| {
+                let known = host.known_by_secret().into_iter().find(|(n, _)| {
                     conn.links.get(&from).map(|l| l.name == *n).unwrap_or(false)
                 });
                 // The re-arm below can take this peer's arm slot and
@@ -1043,7 +1043,7 @@ impl RecvLoop<'_> {
                         // Bounded like the other arms, and it must not
                         // take over a live pair link.
                         let now = Instant::now();
-                        if fleet_arm_blocked_by_pair_link(&conn, &from, &host.devices_load()) {
+                        if fleet_arm_blocked_by_pair_link(&conn, &from, &host.known_by_secret()) {
                             log.debug(&format!(
                                 "fleet: answer for {from} skipped, it is a live pair link"
                             ));
@@ -1109,7 +1109,7 @@ impl RecvLoop<'_> {
                             // pair link is left alone: the fleet
                             // relationship must not replace it.
                             let now = Instant::now();
-                            if fleet_arm_blocked_by_pair_link(&conn, &from, &host.devices_load()) {
+                            if fleet_arm_blocked_by_pair_link(&conn, &from, &host.known_by_secret()) {
                                 log.debug(&format!(
                                     "fleet: arm for {from} skipped, it is a live pair link"
                                 ));

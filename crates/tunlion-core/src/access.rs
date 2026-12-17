@@ -56,7 +56,7 @@ impl Core {
         let mut claim=StartClaim::acquire(self)?;
         let (parts,lease)=self.prepare_send()?;
         let key=OverlayKey::in_dir(&self.dir);
-        let names=parts.ports.host.devices_load().into_iter().map(|(name,_)|name).collect();
+        let names=parts.ports.host.known_by_secret().into_iter().map(|(name,_)|name).collect();
         let (dispatch,access)=AccessDispatch::new(connection,key,parts.ports.host,draft,names)?;
         let observer=access.observer();let generation=claim.generation();
         let (handle,engine,watch)=self.spawn_engine(move|stop,ready|async move{

@@ -235,6 +235,15 @@ struct SimHost {
     access_dir: Option<std::path::PathBuf>,
 }
 
+/// The device key a sim node pairs under for the peer called `name`: a fixed
+/// function of the name, so a run replays and two nodes agree on it.
+pub fn sim_device_key(name: &str) -> [u8; 32] {
+    let d = ring::digest::digest(&ring::digest::SHA256, format!("sim-device:{name}").as_bytes());
+    let mut k = [0u8; 32];
+    k.copy_from_slice(d.as_ref());
+    k
+}
+
 /// The sim's fixed "now", so a run's bytes replay. It lies after any real wall
 /// clock a run can see, so every certificate's expiry check passes.
 const SIM_NOW: u64 = 4_000_000_000;
@@ -254,8 +263,15 @@ impl HostServices for SimHost {
         key == "auto-warm"
     }
 
-    fn devices_load(&self) -> Vec<(String, String)> {
-        self.peers.clone()
+    fn pairings(&self) -> Vec<crate::host::Pairing> {
+        self.peers
+            .iter()
+            .map(|(label, secret)| crate::host::Pairing {
+                device_key: sim_device_key(label),
+                secret: secret.clone(),
+                label: label.clone(),
+            })
+            .collect()
     }
 
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {

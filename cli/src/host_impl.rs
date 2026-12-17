@@ -168,8 +168,12 @@ impl HostServices for CliHost {
     fn storage_failure(&self, e: &std::io::Error) -> Option<StorageFailure> {
         crate::platform::storage_failure(e)
     }
-    fn devices_load(&self) -> Vec<(String, String)> {
-        crate::devices_load()
+    fn pairings(&self) -> Vec<filament_peerloop::host::Pairing> {
+        crate::devices_store::store().pairings()
+    }
+
+    fn pending_records(&self) -> Vec<(String, String)> {
+        crate::devices_store::store().pending_records()
     }
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
         crate::is_self_uid(my_uid, peer_uid)

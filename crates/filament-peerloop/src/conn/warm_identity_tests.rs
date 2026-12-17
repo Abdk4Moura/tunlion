@@ -228,6 +228,15 @@ fn linked_direct(pid: &str, petname: &str, uid: &str, t: Arc<dyn Transport>) -> 
 /// Everything else is the host-free default. This replaces the old
 /// `TUNLION_CONFIG_DIR` + `devices.json` setup, so the tests need no process
 /// global and can run in parallel.
+/// The device key these tests give the peer labelled `name`.
+fn key_of(name: &str) -> [u8; 32] {
+    let mut k = [0u8; 32];
+    for (i, b) in name.bytes().enumerate() {
+        k[i % 32] ^= b.wrapping_add(i as u8);
+    }
+    k
+}
+
 #[derive(Default)]
 struct TestHost {
     devices: Vec<(String, String)>,
@@ -254,8 +263,11 @@ impl HostServices for TestHost {
     fn settings_get_str(&self, _key: &str) -> Option<String> {
         None
     }
-    fn devices_load(&self) -> Vec<(String, String)> {
-        self.devices.clone()
+    fn pairings(&self) -> Vec<crate::host::Pairing> {
+        self.devices
+            .iter()
+            .map(|(label, secret)| crate::host::Pairing { device_key: key_of(label), secret: secret.clone(), label: label.clone() })
+            .collect()
     }
     fn device_record_revoked(&self, name: &str) -> bool {
         self.revoked_records

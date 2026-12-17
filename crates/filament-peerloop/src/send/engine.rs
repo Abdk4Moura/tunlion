@@ -371,7 +371,7 @@ pub async fn drive(
     let known_target: Option<(String, String)> = match &request.mode {
         SendMode::Device { name } => ports
             .host
-            .devices_load()
+            .known_by_secret()
             .into_iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .ok_or_else(|| {
@@ -1659,7 +1659,7 @@ mod key_gate_tests {
 
     impl HostServices for Records {
         fn settings_get_str(&self, key: &str) -> Option<String> { crate::host::NoHost.settings_get_str(key) }
-        fn devices_load(&self) -> Vec<(String, String)> { Vec::new() }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
         fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
         fn rejoin_unwarned(&self) -> Duration { crate::host::NoHost.rejoin_unwarned() }
         fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }

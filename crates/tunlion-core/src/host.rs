@@ -308,8 +308,12 @@ impl HostServices for CoreHost {
         std::fs::create_dir_all(dir)
     }
 
-    fn devices_load(&self) -> Vec<(String, String)> {
-        self.store.devices_load()
+    fn pairings(&self) -> Vec<filament_peerloop::host::Pairing> {
+        self.store.pairings()
+    }
+
+    fn pending_records(&self) -> Vec<(String, String)> {
+        self.store.pending_records()
     }
 
     fn record_received_file(&self, record: &filament_peerloop::recv::store::ReceivedFileRecord) {

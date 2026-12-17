@@ -36,6 +36,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::consent::{PendingRequest, RequestBar};
+pub use crate::recv::store::Pairing;
 use crate::control::Req;
 #[cfg(feature = "mesh")]
 use crate::mesh::{L3Mode, MeshTunnel};
@@ -382,8 +383,26 @@ pub trait HostServices: Send + Sync + 'static {
     /// Append one line to the daemon's upload log, if it keeps one.
     #[cfg(feature = "dispatch")]
     fn append_receive_log(&self, _line: &str) {}
-    /// Every known device as `(petname, rendezvous secret)`.
-    fn devices_load(&self) -> Vec<(String, String)>;
+    /// Every pairing this device holds: the peer's device key, the secret
+    /// both sides share, and the label shown for it. A record whose key is
+    /// not yet proven is not one; see `pending_records`.
+    fn pairings(&self) -> Vec<Pairing>;
+    /// The pairing for `key`, whatever its label is now.
+    fn pairing_for_key(&self, key: &[u8; 32]) -> Option<Pairing> {
+        self.pairings().into_iter().find(|p| &p.device_key == key)
+    }
+    /// `(label, secret)` of records whose key no link has proven yet.
+    fn pending_records(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Every record that holds a pair secret, keyed or not, as `(label,
+    /// secret)`. The first link that proves a key finds its record through
+    /// this; it is not a lookup of who a peer is.
+    fn known_by_secret(&self) -> Vec<(String, String)> {
+        let mut all: Vec<(String, String)> = self.pairings().into_iter().map(|p| (p.label, p.secret)).collect();
+        all.extend(self.pending_records());
+        all
+    }
     /// Same install (our own daemon / another process of this device)?
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool;
     /// The reconnect window for an unannounced vanish (env-overridable).
@@ -794,7 +813,7 @@ impl HostServices for NoHost {
     fn settings_get_str(&self, _key: &str) -> Option<String> {
         None
     }
-    fn devices_load(&self) -> Vec<(String, String)> {
+    fn pairings(&self) -> Vec<Pairing> {
         Vec::new()
     }
     fn is_self_uid(&self, _my_uid: &str, _peer_uid: Option<&str>) -> bool {
@@ -925,7 +944,7 @@ mod tests {
         assert!(host
             .storage_failure(&std::io::Error::from(std::io::ErrorKind::StorageFull))
             .is_none());
-        assert!(host.devices_load().is_empty());
+        assert!(host.pairings().is_empty());
         assert!(!host.is_self_uid("me", Some("me-1")));
         assert!(!host.relay_forbidden());
         assert!(!host.fleet_rv_present());
