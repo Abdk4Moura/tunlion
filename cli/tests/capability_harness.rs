@@ -354,7 +354,7 @@ impl Harness {
         let bin = binary();
         for (dir, name) in [(&a_dir, "test-a"), (&b_dir, "test-b")] {
             std::fs::create_dir_all(dir).expect("create peer dir");
-            let rec = dir.join(format!("{name}-recovery.txt"));
+            let rec = work.join(format!("{name}-recovery.txt"));
             let out = Command::new(&bin)
                 .env("TUNLION_CONFIG_DIR", dir)
                 .arg("setup")
@@ -2934,6 +2934,7 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
     let grant = |verb: tunlion_objects::Verb, signer: [u8; 32]| {
         sign(
             Object::Grant(Grant {
+                accounts: None,
                 intro: Some(ph),
                 from: Grantee::Device(peer),
                 verb: GrantVerb::Use(verb),
@@ -2972,6 +2973,7 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
     // A grant on something other than this device.
     let elsewhere = sign(
         Object::Grant(Grant {
+                accounts: None,
             intro: Some(ph),
             from: Grantee::Device(peer),
             verb: GrantVerb::Use(tunlion_objects::Verb::Files),
@@ -2983,6 +2985,68 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
     let mut off = ok.clone();
     off.push((elsewhere.hash(), elsewhere));
     assert!(join_objects_ok(&off, &off, local, peer, &["files"]).is_err(), "a grant on another device");
+}
+
+/// #211: the ready banner means the control socket ACCEPTS. A client that
+/// connects the instant the banner line appears (a mint arming the enrollment
+/// room, the desktop app, a test) is never refused. The daemon's stdout is read
+/// line by line; on the banner line the test connects at once, and again to ask
+/// `status` over it.
+#[test]
+#[cfg(unix)]
+fn the_up_banner_means_the_control_socket_accepts() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    let h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    // Each round is a fresh, set-up config dir: a daemon needs an identity.
+    for round in 0..3 {
+        let dir = h.work_dir.join(format!("banner{round}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let setup = Command::new(&bin)
+            .env("TUNLION_CONFIG_DIR", &dir)
+            .args(["setup", "--name", &format!("banner{round}"), "--posture", "files", "--phrase-out"])
+            .arg(h.work_dir.join(format!("banner{round}-recovery.txt")))
+            .arg("--yes")
+            .output()
+            .expect("setup");
+        assert!(setup.status.success(), "setup: {}", String::from_utf8_lossy(&setup.stderr));
+        let mut child = Command::new(&bin)
+            .env("TUNLION_CONFIG_DIR", &dir)
+            .env("TUNLION_L3_USERSPACE", "1")
+            .env("TUNLION_NAME", format!("banner{round}"))
+            .args(["up", "--userspace", "--server", &server, "--dir"])
+            .arg(dir.join("drops"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn daemon");
+        let sock = dir.join("control.sock");
+        let mut seen_banner = false;
+        let mut connected = None;
+        let stdout = child.stderr.take().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            eprintln!("[banner{round}] {line}");
+            if line.contains("tunlion up,") {
+                seen_banner = true;
+                connected = Some(UnixStream::connect(&sock).map(|_| ()));
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                break;
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(seen_banner, "round {round}: the daemon never printed its banner");
+        assert!(
+            matches!(connected, Some(Ok(()))),
+            "round {round}: a client that connected the instant the banner appeared was refused: {connected:?}"
+        );
+    }
 }
 
 /// #210/advisor invariant, restated. It was: "a full join writes nothing into
@@ -3024,12 +3088,9 @@ fn join_does_not_change_the_access_store() {
     h.daemon_a = Some(child_a);
     h.daemon_a_log = log_a;
 
-    // #211: `up` prints its ready banner BEFORE its control socket accepts, and
-    // the mint's try_arm swallows a connect failure as None. A mint that races
-    // the socket produces an invitation nobody can ever claim. The PRODUCT bug
-    // is #211 (filed); this wait only keeps the test from tripping over it. The
-    // arm-success assertion below still fails loudly if the socket never came
-    // up, so the test cannot silently pass while the product cannot arm.
+    // #211 is fixed (the banner waits for the control socket; see
+    // `the_up_banner_means_the_control_socket_accepts`). This wait only keeps the
+    // cell from racing the file before the first check below.
     let ctl_sock = h.a_dir.join("control.sock");
     assert!(
         wait_for_file(&ctl_sock, Duration::from_secs(30)),
