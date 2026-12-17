@@ -667,7 +667,7 @@ def check_structure():
     if not inner:
         raise SystemExit("S5: start_direct_inner not found")
     body = inner.group(0)
-    cool = body.find("self.direct_cooldown_for(pid, Some(name))")
+    cool = body.find("self.direct_cooldown_for(pid, Some(secret))")
     commit = body.find("if !probe && self.resil.relay_committed.contains(pid)")
     if cool < 0 or commit < 0 or cool > commit or "DirectIntent::Normal | DirectIntent::Fleet" not in body[:cool + 200]:
         raise SystemExit("S5: a Normal dial no longer consults the flap cooldown before the relay commitment")
