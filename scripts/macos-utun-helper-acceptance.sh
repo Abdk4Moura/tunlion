@@ -171,14 +171,18 @@ print(sum(int(v.get("delivered", 0)) for k, v in rx.items() if k != sys.argv[1])
 rc=$(probe 8082); [ "$rc" = 0 ] && rec inbound-owner-unexposed PASS "the owner's device reaches the unexposed :8082 listener (curl rc 0)" || rec inbound-owner-unexposed FAIL "curl rc '$rc'"
 o0=$(others_rx)
 orc=$(outsider 8082 denied)
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("joined")=="ok" and d.get("state")=="ready" else 1)' "$EV/outsider-denied.json" 2>/dev/null \
+# Every refusal below counts only with the non-owner joined and its L3 up:
+# a peer that is simply down is refused by anything.
+OUT_OK=""
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("joined")=="ok" and d.get("state")=="ready" else 1)' "$EV/outsider-denied.json" 2>/dev/null && OUT_OK=1
+[ -n "$OUT_OK" ] \
   && rec inbound-outsider-ready PASS "the non-owner joined the owner's mesh with a group key, its L3 ready ($(json 'd["mode"], d["role"]' < "$EV/outsider-denied.json"))" \
   || rec inbound-outsider-ready FAIL "$(head -c 600 "$EV/outsider-denied.json")"
-[ -n "$orc" ] && [ "$orc" != 0 ] && rec inbound-denied PASS "the non-owner is refused at the same :8082 listener (curl rc $orc)" || rec inbound-denied FAIL "curl rc '$orc'"
+[ -n "$OUT_OK" ] && [ -n "$orc" ] && [ "$orc" != 0 ] && rec inbound-denied PASS "the non-owner is refused at the same :8082 listener (curl rc $orc)" || rec inbound-denied FAIL "curl rc '$orc'"
 o1=$(others_rx)
 nr=$(json '"%s %s" % (d["no_route_before"], d["no_route_after"])' < "$EV/outsider-denied.json" 2>/dev/null)
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); b,a=d.get("no_route_before"),d.get("no_route_after"); sys.exit(0 if isinstance(b,int) and isinstance(a,int) and a>b else 1)' "$EV/outsider-denied.json" 2>/dev/null \
-  && [ "${o1:-x}" = "${o0:-y}" ] \
+  && [ -n "$OUT_OK" ] && [ "${o1:-x}" = "${o0:-y}" ] \
   && rec inbound-denied-gate PASS "no overlay route between the non-owner and this Mac: its daemon counted the packets unrouted ($nr), this Mac delivered nothing from it ($o0 -> $o1)" \
   || rec inbound-denied-gate FAIL "non-owner unrouted $nr; this Mac delivered from others $o0 -> $o1"
 T status --json > "$EV/status-after-denied.json" 2>&1
@@ -187,13 +191,13 @@ T status --json > "$EV/status-after-denied.json" 2>&1
 T set explicit-only off >>"$EV/mac.log" 2>&1
 sleep 6
 rc=$(probe 8082); orc=$(outsider 8082 gate-off)
-[ "$rc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && rec inbound-control-gate-off PASS "explicit-only off: the owner's device reaches :8082 (rc 0), the non-owner still does not (rc $orc)" || rec inbound-control-gate-off FAIL "owner rc '$rc', non-owner rc '$orc'"
+[ -n "$OUT_OK" ] && [ "$rc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && rec inbound-control-gate-off PASS "explicit-only off: the owner's device reaches :8082 (rc 0), the non-owner still does not (rc $orc)" || rec inbound-control-gate-off FAIL "owner rc '$rc', non-owner rc '$orc'"
 T set explicit-only on >>"$EV/mac.log" 2>&1
 sleep 6
 rc=$(probe 8082); orc=$(outsider 8082 again); o2=$(others_rx)
-[ "$rc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && [ "${o2:-x}" = "${o0:-y}" ] && rec inbound-denied-again PASS "explicit-only back on: the non-owner is refused again (rc $orc, delivered from others $o0 -> $o2), the owner's device still reaches :8082" || rec inbound-denied-again FAIL "owner rc '$rc', non-owner rc '$orc', delivered from others $o0 -> $o2"
+[ -n "$OUT_OK" ] && [ "$rc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && [ "${o2:-x}" = "${o0:-y}" ] && rec inbound-denied-again PASS "explicit-only back on: the non-owner is refused again (rc $orc, delivered from others $o0 -> $o2), the owner's device still reaches :8082" || rec inbound-denied-again FAIL "owner rc '$rc', non-owner rc '$orc', delivered from others $o0 -> $o2"
 T status --json > "$EV/status-after-controls.json" 2>&1
-kill $S2 2>/dev/null
+kill $S2 2>/dev/null; wait $S2 2>/dev/null  # no job notice in the next file
 
 # ---- names: the owner's mesh label and local mesh name, as a member, by the helper ---
 # No `setup` here: this Mac is one of the owner's devices and reads the

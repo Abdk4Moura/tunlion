@@ -150,7 +150,7 @@ outsider() {
     || { log "join-key create --group failed"; return 1; }
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$WORK/out-key.json" > "$WORK/out.key" || return 1
   T2 set l3-mode kernel >>"$EV/outsider.log" 2>&1 || return 1
-  T2 --name "$OUT_NAME" up --join-key-file - --detach <"$WORK/out.key" >>"$EV/outsider.log" 2>&1 \
+  T2 --name-as "$OUT_NAME" up --join-key-file - --detach <"$WORK/out.key" >>"$EV/outsider.log" 2>&1 \
     || { log "outsider: up with the group key failed"; return 1; }
   local oj=""
   for _ in $(seq 1 60); do
