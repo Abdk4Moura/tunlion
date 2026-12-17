@@ -9,8 +9,11 @@ use std::sync::OnceLock;
 
 /// The production files: the loop and its submodules. No test file is in it,
 /// so a scan over it cannot match its own needles, test names or messages.
+// The tables name each file with `include_str!` (a const cannot call `lf`):
+// every reader below normalises through `tunlion_source_scan::lf`.
 const PRODUCTION: &[(&str, &str)] = &[
     ("dispatch.rs", include_str!("../../dispatch.rs")),
+    ("dispatch/announce_gate.rs", include_str!("../announce_gate.rs")),
     ("dispatch/binding.rs", include_str!("../binding.rs")),
     ("dispatch/code_stream.rs", include_str!("../code_stream.rs")),
     ("dispatch/completion.rs", include_str!("../completion.rs")),
@@ -86,13 +89,13 @@ const TESTS: &[(&str, &str)] = &[
 /// Every production file, concatenated.
 pub(super) fn production() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| PRODUCTION.iter().map(|(_, text)| *text).collect())
+    TEXT.get_or_init(|| PRODUCTION.iter().map(|(_, text)| tunlion_source_scan::lf(text)).collect())
 }
 
 /// Every file of the module, production and tests, concatenated.
 pub(super) fn everything() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| PRODUCTION.iter().chain(TESTS).map(|(_, text)| *text).collect())
+    TEXT.get_or_init(|| PRODUCTION.iter().chain(TESTS).map(|(_, text)| tunlion_source_scan::lf(text)).collect())
 }
 
 /// The lists above are the whole module: every `mod name;` declared in a
@@ -163,20 +166,6 @@ fn no_handler_touches_disk_outside_the_allowlist() {
         "devices_store_new(",
         "devices_store_remembered(",
     ];
-    fn production_text(text: &str) -> &str {
-        let mut from = 0;
-        while let Some(rel) = text[from..].find("#[cfg(") {
-            let at = from + rel;
-            let Some(end) = text[at..].find(")]") else { break };
-            let gate = &text[at..at + end];
-            let rest = text[at + end + 2..].trim_start();
-            if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
-                return &text[..at];
-            }
-            from = at + 1;
-        }
-        text
-    }
     let mut sites: std::collections::BTreeSet<(String, String, String)> =
         std::collections::BTreeSet::new();
     for (path, text) in PRODUCTION {
@@ -185,7 +174,7 @@ fn no_handler_touches_disk_outside_the_allowlist() {
             continue;
         }
         let mut enclosing = String::new();
-        for raw in production_text(text).lines() {
+        for raw in tunlion_source_scan::production(text).lines() {
             let line = raw.trim();
             let line = match line.find(" //") {
                 Some(i) => line[..i].trim_end(),
@@ -267,4 +256,18 @@ fn no_handler_touches_disk_outside_the_allowlist() {
         sites, allowed,
         "direct disk/store sites in dispatch handlers changed; new ones belong on the store lane"
     );
+}
+
+/// The access-sync and the periodic access tick judge the store at the host's
+/// clock (`HostServices::now_secs`): the daemon's is the wall clock, the
+/// simulator's its own, so a replay judges every object's window at the same
+/// instant. A read of the process clock in either is a replay that differs.
+#[test]
+fn the_access_sync_and_tick_read_the_hosts_clock_not_the_process_clock() {
+    for (path, text) in PRODUCTION {
+        if matches!(*path, "dispatch/phases/ctl.rs" | "dispatch/phases/upkeep.rs") {
+            let code = tunlion_source_scan::production(text);
+            assert!(!code.contains(concat!("now_utc", "_secs(")), "{path} reads the process clock");
+        }
+    }
 }

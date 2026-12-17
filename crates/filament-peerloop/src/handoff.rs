@@ -207,6 +207,9 @@ impl Transport for HandoffTransport {
     fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
         self.current().take_heartbeat_ack()
     }
+    fn note_loop_progress(&self) {
+        self.current().note_loop_progress()
+    }
     fn supports_datagrams(&self) -> bool {
         self.current().supports_datagrams()
     }

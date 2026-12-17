@@ -1867,7 +1867,7 @@ mod verbosity_tests {
     #[test]
     fn human_lines_do_not_use_the_panicking_macros() {
         // A Windows checkout has CRLF line endings.
-        let src = include_str!("ui.rs").replace("\r\n", "\n");
+        let src = tunlion_source_scan::source!("ui.rs");
         let body = |name: &str| {
             let start = src.find(&format!("fn {name}(")).expect(name);
             let end = src[start..].find("\n}\n").map(|e| start + e).unwrap();

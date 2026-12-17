@@ -59,6 +59,7 @@ impl RecvLoop<'_> {
                 ref mut revoked_secrets,
                 ref mut forgotten_channels,
                 ref mut revocation_waiters,
+                ref mut access_sync_waiters,
                 ref revocation_reads,
                 ..
             },
@@ -158,6 +159,10 @@ impl RecvLoop<'_> {
                             log.say_folded(&format!("  {message}"));
                             continue;
                         }
+                        L3AnnounceOutcome::MemberNoRoute { message } => {
+                            log.debug(&format!("  {message}"));
+                            continue;
+                        }
                         L3AnnounceOutcome::RefuseTakeover { message } => {
                             log.say(&log.paint(
                                 Tone::Warn,
@@ -167,16 +172,36 @@ impl RecvLoop<'_> {
                         }
                         outcome => {
                             let v4 = ann.addr_v4();
-                            if !crate::recv::fleet::route_ok(conn, &pid, ann.relay_datagrams) {
-                                log.debug(&format!(
-                                    "  L3 route for {who} withheld: relayed link and peer does not advertise relay datagrams"
-                                ));
+                            if let super::super::announce_gate::AnnounceVerdict::Refuse(why) =
+                                super::super::announce_gate::judge_announce(&super::super::announce_gate::AnnounceFacts {
+                                    seq: ann.seq,
+                                    own_device_key: false,
+                                    key_refused: false,
+                                    cut_in_store: false,
+                                    route_carries_datagrams: crate::recv::fleet::route_ok(conn, &pid, ann.relay_datagrams),
+                                    admission: crate::access_gate::OverlayAdmission::Route,
+                                    seq_fresh: true,
+                                })
+                            {
+                                log.debug(&why.withheld_text(&who));
                                 if let Some(l3) = l3.as_ref() {
                                     l3.set_peer_subnets(&pid, &transport, &[]).await;
                                 }
                                 continue;
                             }
                             if let Some(l3) = l3.as_ref() {
+                                // The sequence high-water mark moves only for an
+                                // announce that is ADMITTED (a refused one, from a
+                                // device not yet a member, must not use up the
+                                // number its admitted copy arrives with). Checked
+                                // after verify, so an unauthenticated message
+                                // cannot poison the last-seen map, and before the
+                                // route, so a replay of a captured announce is no
+                                // address rollback (see `accept_seq`).
+                                if !l3.accept_seq(&ann.pubkey, ann.seq).await {
+                                    log.debug(&super::super::announce_gate::AnnounceRefusal::StaleSequence(ann.seq).log_text(&pid));
+                                    continue;
+                                }
                                 l3.add_peer(
                                     &pid,
                                     &l3_name,
@@ -261,7 +286,7 @@ impl RecvLoop<'_> {
                             // certificate named.
                             let bound = if let Some(l) = conn.link_mut(&pid).filter(|l| {
                                 l.generation == generation
-                                    && l.identity_device_pub == Some(device_pub)
+                                    && l.proved_key() == Some(device_pub)
                                     && l.verified_name.is_none()
                             }) {
                                 l.verified_name = Some(stored.clone());
@@ -299,7 +324,7 @@ impl RecvLoop<'_> {
                     // still carries the key the certificate was signed for.
                     let asked = conn
                         .link(&pid)
-                        .is_some_and(|l| l.identity_device_pub == Some(device_pub));
+                        .is_some_and(|l| l.proved_key() == Some(device_pub));
                     match (outcome, asked) {
                         (_, false) => log.debug(
                             "  cert renewal not answered: the requester's link is gone or changed",
@@ -362,7 +387,7 @@ impl RecvLoop<'_> {
                         let held: Vec<(String, Option<[u8; 32]>, bool)> = conn
                             .links
                             .iter()
-                            .map(|(sid, l)| (sid.clone(), l.identity_device_pub, l.peer_daemon))
+                            .map(|(sid, l)| (sid.clone(), l.swept_key(), l.peer_daemon))
                             .collect();
                         for old in crate::recv::identity::superseded_daemon_links(&held, &pid, &cert.device_pub) {
                             log.debug(&format!(
@@ -377,6 +402,7 @@ impl RecvLoop<'_> {
                             crate::recv::dispatch::drop_cut_hold(&st.pending_proven, &st.ready_withheld, &pid);
                             let _ = retire_cut_devices(
                                 &[cert.device_pub],
+                                access_cache,
                                 conn,
                                 mesh_backoff,
                                 ports,
@@ -424,23 +450,6 @@ impl RecvLoop<'_> {
                         let _ = tx.send(ov.into_event(&p));
                     }
                 }
-                StoreDone::RosterStored { epoch, result } => match result {
-                    Ok(true) => {
-                        log.debug(&format!("roster: accepted epoch {epoch} from owner"));
-                        // The roster is the owner's revocation channel for
-                        // siblings: sweep NOW, so a sibling the owner removed
-                        // loses its link at once rather than on the next store
-                        // change.
-                        *revocation_sweep_now = true;
-                        for (hp, hv) in std::mem::take(fleet_unlisted_hellos) {
-                            if conn.links.contains_key(&hp) {
-                                let _ = tx.send(hv.into_event(&hp));
-                            }
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(e) => log.debug(&format!("roster: rejected: {e}")),
-                },
                 StoreDone::RecvCompleted { pid, sid, ack_sid, id, sender, outcome } => {
                     let reoffers = st
                         .completing
@@ -609,7 +618,7 @@ impl RecvLoop<'_> {
                             devices.iter().any(|(n, s)| *n == t.name && *s == t.secret)
                                 && !revoked_secrets.contains(&t.secret)
                         };
-                        if held && !conn.has_link_to_in(&t.name, &plan.devices, &plan.revoked_records) {
+                        if held && !conn.has_link_to_in(&t.name, &plan.devices, &plan.revoked_secrets) {
                             missing += 1;
                             conn.lan_dial_to(&t.name, &t.secret, t.fleet, t.addrs);
                         }
@@ -775,7 +784,7 @@ impl RecvLoop<'_> {
                             let mut unrouted: Vec<String> = Vec::new();
                             let held_pairs = &facts.paired;
                             for (pid, l) in &conn.links {
-                                if l.identity_device_pub.is_some_and(|p| sweep.revoked(&p).is_none()) {
+                                if l.swept_key().is_some_and(|p| sweep.revoked(&p).is_none()) {
                                     uncovered = true;
                                     continue;
                                 }
@@ -783,12 +792,12 @@ impl RecvLoop<'_> {
                                     // LAN device reservations are bindings too; a LAN
                                     // fleet reservation exposes no device secret.
                                     secret: l.device_secret(),
-                                    device_pub: l.identity_device_pub,
+                                    device_pub: l.swept_key(),
                                 };
                                 // Is this peer's key on the forget block? Read once:
                                 // `forget` writes it before it drops the record.
                                 let key_forgotten = l
-                                    .identity_device_pub
+                                    .swept_key()
                                     .as_ref()
                                     .is_some_and(|p| sweep.key_listed(p) == Some(true));
                                 // Fleet auto-mesh: a sibling link is closed, not merely
@@ -798,7 +807,7 @@ impl RecvLoop<'_> {
                                 // certificate, so nothing is left to carry.
                                 let sibling_cut = crate::recv::revocation::sibling_link_must_close(
                                     l.is_sibling_link(),
-                                    l.identity_device_pub.as_ref(),
+                                    l.swept_key().as_ref(),
                                     l.identity_cert_expires,
                                     identity::now_secs(),
                                     &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
@@ -808,18 +817,15 @@ impl RecvLoop<'_> {
                                         !held.is_empty()
                                             && held == secret
                                             && sweep.cert_for.get(name).cloned().flatten().is_some_and(|cert| {
-                                                Some(cert.device_pub) == l.identity_device_pub
+                                                Some(cert.device_pub) == l.swept_key()
                                             })
                                     })
                                 });
                                 let revoked_identity_cut =
                                     crate::recv::revocation::revoked_identity_must_close(
-                                        l.identity_device_pub.as_ref(),
+                                        l.swept_key().as_ref(),
                                         held_pair_for_device,
-                                        &|p: &[u8; 32]| {
-                                            sweep.revoked(p) == Some(true)
-                                                || sweep.tombstoned(p) == Some(true)
-                                        },
+                                        &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
                                     );
                                 let close = sibling_cut
                                     || revoked_identity_cut
@@ -840,7 +846,7 @@ impl RecvLoop<'_> {
                                     }
                                     doomed.push((pid.clone(), l.shown().to_string()));
                                 } else if crate::recv::revocation::route_must_withdraw(
-                                    l.identity_device_pub.as_ref(),
+                                    l.swept_key().as_ref(),
                                     &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
                                 ) {
                                     unrouted.push(pid.clone());
@@ -864,14 +870,15 @@ impl RecvLoop<'_> {
                             // out, on a task, never in this loop (a write returning Ok
                             // is not delivery: the close would discard it).
                             for (pid, label) in &doomed {
-                                let code = if cut_as_revoked.contains(pid) {
-                                    crate::refusal::Code::CertRevoked
+                                let f = if cut_as_revoked.contains(pid) {
+                                    let key = conn.link(pid).and_then(|l| l.swept_key());
+                                    crate::access_store::cert_revoked_frame(access_cache, key.as_ref())
                                 } else {
-                                    crate::refusal::Code::Unrecognized
+                                    let refusal = crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None);
+                                    let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+                                    refusal.annotate(&mut f);
+                                    f
                                 };
-                                let refusal = crate::refusal::Refusal::new(code, None);
-                                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                                refusal.annotate(&mut f);
                                 conn.drop_link_after_refusal(pid, f);
                                 l2_muxes.remove(pid);
                                 fleet_pending.remove(pid);
@@ -910,7 +917,7 @@ impl RecvLoop<'_> {
                                 .values()
                                 .filter(|l| {
                                     crate::recv::revocation::route_must_withdraw(
-                                        l.identity_device_pub.as_ref(),
+                                        l.swept_key().as_ref(),
                                         &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
                                     )
                                 })
@@ -941,7 +948,7 @@ impl RecvLoop<'_> {
                                 // A key the read did not cover is checked on the
                                 // next scan (2 s), as a link that came up after an
                                 // inline read was.
-                                let d = l.identity_device_pub?;
+                                let d = l.swept_key()?;
                                 facts
                                     .access
                                     .get(&d)
@@ -1009,7 +1016,28 @@ impl RecvLoop<'_> {
                     newly_cut_devices,
                     tamper_alert,
                     propagate_to,
+                    covers,
                 } => {
+                    // A waiting `access-sync` hears its member's fingerprint:
+                    // equal to ours means the member holds the change.
+                    if covers.converged {
+                        for w in access_sync_waiters.iter_mut() {
+                            w.note_covered(&pid);
+                        }
+                        answer_finished_access_syncs(access_sync_waiters, conn);
+                    }
+                    // A membership change reached this device's store: the
+                    // owner's statement of who is a member moved. Sweep NOW, so
+                    // a sibling the owner removed loses its link at once, and
+                    // re-try the fleet hellos held for not being a member yet.
+                    if inserted > 0 {
+                        *revocation_sweep_now = true;
+                        for (hp, hv) in std::mem::take(fleet_unlisted_hellos) {
+                            if conn.links.contains_key(&hp) {
+                                let _ = tx.send(hv.into_event(&hp));
+                            }
+                        }
+                    }
                     let mut sends: Vec<(String, Value)> =
                         outgoing.into_iter().map(|m| (pid.clone(), m)).collect();
                     sends.extend(propagate_to);
@@ -1022,6 +1050,7 @@ impl RecvLoop<'_> {
                     if !newly_cut_devices.is_empty() {
                         retire_cut_devices(
                             &newly_cut_devices,
+                            access_cache,
                             conn,
                             mesh_backoff,
                             ports,
@@ -1132,6 +1161,7 @@ impl RecvLoop<'_> {
                     } else {
                         retire_cut_devices(
                             &newly_cut_devices,
+                            access_cache,
                             conn,
                             mesh_backoff,
                             ports,
@@ -1181,8 +1211,19 @@ impl RecvLoop<'_> {
                     if let Some(m) = l3.as_ref() {
                         m.refresh_access().await;
                     }
+                    // The links told, by their device keys: the reply waits
+                    // for each of them to answer or to go.
+                    let told: std::collections::BTreeMap<String, [u8; 32]> = gossip_messages
+                        .iter()
+                        .filter_map(|(pid, _)| {
+                            let key = conn.links.get(pid).and_then(crate::access_gate::peer_device_key)?;
+                            Some((pid.clone(), key))
+                        })
+                        .collect();
                     spawn_send_controls(conn, gossip_messages);
-                    req.reply(&json!({ "ok": true, "closed": closed })).await;
+                    let waiter = AccessSyncWaiter { req, pending: told, confirmed: Vec::new(), lost: Vec::new(), closed };
+                    access_sync_waiters.push(waiter);
+                    answer_finished_access_syncs(access_sync_waiters, conn);
                 }
                 StoreDone::AuthKeyHandled {
                     pid,
@@ -1229,6 +1270,7 @@ impl RecvLoop<'_> {
                     if !newly_cut_devices.is_empty() {
                         retire_cut_devices(
                             &newly_cut_devices,
+                            access_cache,
                             conn,
                             mesh_backoff,
                             ports,
@@ -1266,6 +1308,7 @@ impl RecvLoop<'_> {
                     if !newly_cut_devices.is_empty() {
                         retire_cut_devices(
                             &newly_cut_devices,
+                            access_cache,
                             conn,
                             mesh_backoff,
                             ports,
@@ -1406,6 +1449,9 @@ async fn send_authkey_reply(
 
 fn spawn_send_controls(conn: &Conn, messages: Vec<(String, Value)>) {
     for (pid, msg) in messages {
+        if let Some(line) = crate::access_store::gossip_trace_line("send", &pid, &msg) {
+            conn.log.debug(&line);
+        }
         if let Some(t) = conn.transport_of(&pid) {
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(5), t.send_control(&msg)).await;
@@ -1576,6 +1622,7 @@ pub(in crate::recv::dispatch) fn cut_links<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn retire_cut_devices(
     cut_keys: &[[u8; 32]],
+    access: &crate::access_store::SharedAccessStore,
     conn: &mut Conn,
     mesh_backoff: &mut HashMap<String, (Instant, u32)>,
     #[cfg_attr(not(feature = "pty-server"), allow(unused_variables))] ports: &RecvPorts,
@@ -1594,10 +1641,8 @@ async fn retire_cut_devices(
     let mut doomed: Vec<(String, String, Value)> = Vec::new();
     for pid in cut_links(conn.links.iter(), cut_keys) {
         let Some(l) = conn.links.get(&pid) else { continue };
-        let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-        let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-        refusal.annotate(&mut f);
-        doomed.push((pid.clone(), l.shown().to_string(), f));
+        let key = crate::access_gate::link_named_keys(l).find(|k| cut_keys.contains(k));
+        doomed.push((pid.clone(), l.shown().to_string(), crate::access_store::cert_revoked_frame(access, key.as_ref())));
     }
     #[cfg(feature = "pty-server")]
     end_device_sessions(ports, cut_keys.iter(), log, "frozen or removed in access store").await;

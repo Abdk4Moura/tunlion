@@ -23,6 +23,8 @@ impl RedialIntent {
 #[derive(Default)]
 pub(crate) struct Registry {
     links: BTreeMap<String, (Generation, LinkLiveness)>,
+    /// The verdict last said aloud for each link, so a change is said once.
+    told: BTreeMap<String, (Generation, &'static str)>,
 }
 
 impl Registry {
@@ -31,6 +33,20 @@ impl Registry {
         keep: impl FnMut(&String, &mut (Generation, LinkLiveness)) -> bool,
     ) {
         self.links.retain(keep);
+        let links = &self.links;
+        self.told.retain(|pid, _| links.contains_key(pid));
+    }
+
+    /// Record that `pid`'s verdict is now `kind`; the kind it was last said
+    /// to be, when that differs (None the first time too, as `Proving`).
+    pub(crate) fn tell(&mut self, pid: &str, generation_of: Option<Generation>, kind: &'static str) -> Option<&'static str> {
+        let generation = generation_of.or_else(|| self.links.get(pid).map(|(g, _)| *g))?;
+        let prev = self.told.insert(pid.to_owned(), (generation, kind));
+        match prev {
+            Some((g, k)) if g == generation && k == kind => None,
+            Some((g, k)) if g == generation => Some(k),
+            _ => Some("new"),
+        }
     }
 
     pub(crate) fn observe(
@@ -103,6 +119,17 @@ impl Registry {
                     *generation == intent.generation
                         && matches!(state.verdict(), Liveness::Suspect | Liveness::Down)
                 })
+    }
+
+    /// The name of a verdict, without its fields.
+    pub(crate) fn kind(verdict: &Liveness) -> &'static str {
+        match verdict {
+            Liveness::Proving => "Proving",
+            Liveness::Dialing => "Dialing",
+            Liveness::Up { .. } => "Up",
+            Liveness::Suspect => "Suspect",
+            Liveness::Down => "Down",
+        }
     }
 
     pub(crate) fn verdict(

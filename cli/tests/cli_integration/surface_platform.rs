@@ -144,7 +144,7 @@ fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, usize>) {
             if rel.starts_with("platform/") {
                 continue; // the designated home
             }
-            let n = count(&std::fs::read_to_string(&path).unwrap_or_default());
+            let n = count(&tunlion_source_scan::read_to_string(&path).unwrap_or_default());
             if n > 0 {
                 out.insert(rel, n);
             }

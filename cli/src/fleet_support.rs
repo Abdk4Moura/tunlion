@@ -11,7 +11,7 @@
 use crate::config_get;
 use crate::conn::Conn;
 use crate::default_drop_dir;
-use crate::device_view::device_cert_for;
+use crate::device_names::cert_named;
 use crate::devices_store;
 use crate::display_name;
 use crate::fleet;
@@ -201,7 +201,7 @@ mod key_revocation_lift_tests {
 /// failure to record it leaves the record (and with it the revocation or the
 /// live certificate) exactly where it was. Returns the facts to print.
 pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
-    if !crate::device_record_exists(name) {
+    if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), name).is_none() {
         anyhow::bail!("no device named '{name}', see `tunlion devices`");
     }
     // Read the record once: its name is presentation, its certificate's device
@@ -212,11 +212,11 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
     let record = store
         .devices_records()
         .into_iter()
-        .find(|record| record["name"].as_str() == Some(name));
+        .find(|record| filament_peerloop::recv::store::record_label(&record) == Some(name));
     let Some(record) = record else {
         anyhow::bail!("no device named '{name}', see `tunlion devices`");
     };
-    let cert = identity::DeviceCert::from_json(&record["deviceCert"]);
+    let cert = filament_peerloop::recv::store::record_cert(&record);
     let was_revoked = crate::device_view::record_is_revoked(&record);
     let owner = fleet::my_owner_pub();
     let plan = removal::plan_removal(
@@ -245,15 +245,15 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
 /// that run the printed re-link chains.
 pub(crate) fn rename_device(old: &str, new: &str) -> Result<()> {
     crate::devices_store::with_devices_mut(|arr| {
-        if !arr.iter().any(|d| d["name"].as_str() == Some(old)) {
+        if !arr.iter().any(|d| filament_peerloop::recv::store::record_label(&d) == Some(old)) {
             anyhow::bail!("no device named '{old}', see `tunlion devices`");
         }
-        if arr.iter().any(|d| d["name"].as_str() == Some(new)) {
+        if arr.iter().any(|d| filament_peerloop::recv::store::record_label(&d) == Some(new)) {
             anyhow::bail!("'{new}' already exists, forget it first or pick another name");
         }
         for d in arr.iter_mut() {
-            if d["name"].as_str() == Some(old) {
-                d["name"] = json!(new);
+            if filament_peerloop::recv::store::record_label(&d) == Some(old) {
+                filament_peerloop::recv::store::set_record_label(d, new);
             }
         }
         Ok(())
@@ -341,8 +341,7 @@ pub(crate) fn fleet_identity_pending(
 
 pub(crate) fn fleet_indexed_name(name: &str) -> bool {
     devices_store::store().devices_records().iter().any(|d| {
-        d["name"]
-            .as_str()
+        filament_peerloop::recv::store::record_label(d)
             .map(|n| n.eq_ignore_ascii_case(name))
             .unwrap_or(false)
             && d["secret"].as_str().is_none()

@@ -101,7 +101,6 @@ mod platform;
 pub(crate) use filament_pair as pake;
 mod pake_ceremony;
 mod ping;
-mod roster;
 mod sdnotify;
 /// Stopping the daemon for real, and naming who holds its election.
 mod daemon_stop;
@@ -190,7 +189,7 @@ mod touchid_digest;
 mod fido_digest;
 /// Device lookups and views.
 mod device_view;
-pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
+pub(crate) use device_view::{devices_store, devices_store_v2, cert_for_key, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
 #[cfg(test)]
 pub(crate) use device_view::devices_touch_at;
 /// Mount planning/implementation and reset.
@@ -224,6 +223,8 @@ pub(crate) use runtime_support::unmount_fuse;
 /// L2 allow/open policy (the pure rules live in `filament_peerloop::l2::policy`;
 /// this module keeps the allowlist file loader).
 mod l2_policy;
+mod login_target;
+mod membership_confirm;
 /// Owner-only files, pidfile and small parsers.
 mod file_io;
 pub(crate) use file_io::{parse_invitation, parse_mint_ttl, pidfile, read_owner_only_fd, write_owner_only_fd, write_owner_only_file, write_pidfile};
@@ -248,13 +249,14 @@ pub(crate) use policy::{cancelled, interactive_allowed, quiet_exit_window, relay
 pub(crate) use crypto_atoms::{chrono_now, fresh_secret, head_hash, hmac_sha256, link_nonce, sha256_hex};
 /// What a known device may do here, as the access engine answers it.
 mod device_access;
+mod access_book;
 mod listing_snapshot;
 mod names_doctor;
 use platform::install_system_service;
 /// The devices.json substrate: load, atomic upsert, locked mutation.
 mod devices_store;
 pub(crate) use devices_store::{
-    devices_load, devices_upsert_atomic, upsert_peer_record, with_devices_mut,
+    devices_upsert_atomic, upsert_peer_record, with_devices_mut,
 };
 #[cfg(test)]
 use identity_lifecycle::{VOUCH_CERT_SCOPE, principal_after_liveness, update_peer_identity};
@@ -269,7 +271,7 @@ pub(crate) use identity_lifecycle::resolve_peer_identity;
 // DaemonMounts/WarmPtys/sshd_listening exist on every target (handle_warm_req
 // has a not(unix) stub); the rest are unix-only, so they need the gate their
 // definitions carry. Call sites stay byte-identical to the monolith.
-use daemon_ctl::{DaemonMounts, LivenessProbes, WarmPtys, handle_warm_req, sshd_listening};
+use daemon_ctl::{DaemonMounts, WarmPtys, handle_warm_req, sshd_listening};
 #[cfg(unix)]
 use daemon_ctl::{
     PendingBootstraps, complete_warm_bootstrap, handle_list_mounts, handle_list_warm,
@@ -710,16 +712,7 @@ pub(crate) use cli_def::EXAMPLES;
 /// (`adj-animal-NNNN`, 4-digit) now share this shape, the pairing-vs-transfer
 /// HINT is by trailing-number WIDTH (see `looks_like_pake_code`), not segment
 /// count. This is the claimable-code structural test (used by the `up` prompt).
-fn regex_lite_code(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('-').collect();
-    parts.len() == 3
-        && parts[0].chars().all(|c| c.is_ascii_lowercase())
-        && parts[1].chars().all(|c| c.is_ascii_lowercase())
-        && !parts[0].is_empty()
-        && !parts[1].is_empty()
-        && parts[2].len() >= 2
-        && parts[2].chars().all(|c| c.is_ascii_digit())
-}
+use filament_pair::is_code_shape as regex_lite_code;
 
 /// The trailing numeric group's width (digit count), or 0 if the last segment
 /// isn't all digits. The pairing-vs-transfer hint keys off this: minted pairing
@@ -814,45 +807,27 @@ fn config_set(key: &str, value: &str) -> Result<()> {
 }
 
 pub(crate) fn display_name() -> String {
-    if let Ok(n) = std::env::var("TUNLION_NAME") {
-        return n;
-    }
-    if let Some(n) = config_get("name") {
-        return n;
-    }
-    default_display_name()
+    display_name_of(crate::overlay::overlay_pubkey_bytes().ok().as_ref())
+}
+
+/// The name for the device whose key is `key` (none yet: no key is made to
+/// find out). A configured name, else the host's, with the key's suffix when
+/// the mesh could not serve the bare one.
+pub(crate) fn display_name_of(key: Option<&[u8; 32]>) -> String {
+    let configured = std::env::var("TUNLION_NAME").ok().or_else(|| config_get("name"));
+    own_name(configured.as_deref(), key)
 }
 
 /// The computed display name when nothing is configured: the short hostname
 /// (`laptop`, not `robin@laptop.home.lan`). Kept separate so the settings
 /// readout can show the true default.
 pub(crate) fn default_display_name() -> String {
-    short_host_label(&crate::platform::os_hostname().unwrap_or_default())
+    own_name(None, crate::overlay::overlay_pubkey_bytes().ok().as_ref())
 }
 
-/// `Robin-MacBook.local` -> `robin-macbook`. The first DNS label, lowercased,
-/// with anything outside [a-z0-9-] turned into `-`, so the name works as a
-/// DNS label (`<name>.<mesh name>`) and reads the same on every peer. Falls back to
-/// "device" when nothing usable is left.
-pub(crate) fn short_host_label(host: &str) -> String {
-    let first = host.trim().split('.').next().unwrap_or("");
-    let mapped: String = first
-        .chars()
-        .map(|c| {
-            let c = c.to_ascii_lowercase();
-            if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }
-        })
-        .collect();
-    let mut label = String::new();
-    for c in mapped.chars() {
-        if c == '-' && (label.is_empty() || label.ends_with('-')) {
-            continue;
-        }
-        label.push(c);
-    }
-    let label: String = label.trim_end_matches('-').chars().take(63).collect();
-    let label = label.trim_end_matches('-').to_string();
-    if label.is_empty() { "device".to_string() } else { label }
+/// This device's name from the one maker, with this machine's host name.
+fn own_name(configured: Option<&str>, key: Option<&[u8; 32]>) -> String {
+    filament_peerloop::device_name::own_name(configured, &crate::platform::os_hostname().unwrap_or_default(), key)
 }
 
 /// Byte counts and rates for all transfer output, in binary units: the divisor
@@ -1028,29 +1003,27 @@ fn local_device_cert_path() -> PathBuf {
 
 
 
-fn certified_device_names(user_pub: &[u8; 32]) -> Vec<(String, identity::DeviceCert)> {
-    let mut result = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(local_device_cert_path()) {
-        if let Ok(record) = serde_json::from_str::<Value>(&raw) {
-            if let (Some(name), Some(cert)) = (
-                record["name"].as_str(),
-                identity::DeviceCert::from_json(&record["cert"]),
-            ) {
-                if cert.user_pub == *user_pub {
-                    result.push((name.to_string(), cert));
-                }
-            }
-        }
-    }
-    let records = crate::devices_store::store().devices_records();
-    result.extend(records.into_iter().filter_map(|record| {
-            let name = record["name"].as_str()?.to_string();
-            let cert = identity::DeviceCert::from_json(&record["deviceCert"])?;
-            (cert.user_pub == *user_pub).then_some((name, cert))
-        }));
-    result
+/// The owner's other devices as the access store holds them: each enrolled
+/// device with owner proof and not cut, under the name the owner gave it, else
+/// its key name. The store says who is a member; no certificate does.
+fn enrolled_device_names() -> Vec<(String, [u8; 32])> {
+    use filament_peerloop::device_name::{display_names, Membership, NameFacts};
+    let mut given = crate::device_names::given_names_here();
+    let keys = crate::device_names::enrolled_members_here();
+    let facts: Vec<NameFacts> = keys
+        .iter()
+        .map(|key| NameFacts {
+            key: *key,
+            signed: given.remove(key),
+            record: None,
+            link_said: None,
+            membership: Membership::Owned,
+            removed: false,
+        })
+        .collect();
+    let mut names = display_names(&facts, &[]);
+    keys.into_iter().filter_map(|key| names.remove(&key).map(|name| (name, key))).collect()
 }
-
 
 /// Pure in-memory merge with takeover guard, scope-aware anchor, single source of truth.
 fn apply_peer_identity(arr: &mut Vec<Value>, name: &str, peer_cert: &identity::DeviceCert, scope: u8) -> Result<()> {
@@ -1299,7 +1272,7 @@ fn expire_requests(requests: &mut Vec<PendingRequest>) {
             changed = true;
         } else if store
             .as_deref()
-            .and_then(|arr| request_bar_in(arr, &r.peer, now))
+            .and_then(|arr| request_bar_in(arr, &r.peer, r.device_key().as_ref(), now))
             .is_some()
         {
             // The device was revoked, forgotten or ran out of access after it
@@ -1324,7 +1297,7 @@ pub(crate) fn request_covered(r: &PendingRequest, now: u64) -> bool {
 /// queue's word) right now, as the access engine answers it: `None` when
 /// nothing allows it, `Some(None)` with no end, `Some(Some(t))` until `t`.
 pub(crate) fn access_held_until(name: &str, capability: &str, now: u64) -> Option<Option<u64>> {
-    let subject = device_cert_for(name)?.device_pub;
+    let subject = crate::device_names::cert_named(name)?.device_pub;
     let verb = filament_peerloop::access_gate::verb_of_request(capability)?;
     // A listing answers every device from one read of the access store.
     if let Some(held) = crate::listing_snapshot::held_until(subject, verb, now) {
@@ -1346,18 +1319,25 @@ fn devices_store_snapshot() -> Option<Vec<Value>> {
 
 /// Pure but for the key-revocation file: why `peer` (a device name) is barred
 /// from requests, judged against the device records `arr` at `now`.
-pub(crate) fn request_bar_in(arr: &[Value], peer: &str, now: u64) -> Option<RequestBar> {
-    let Some(record) = arr.iter().find(|d| d["name"].as_str() == Some(peer)) else {
-        return Some(RequestBar::Forgotten);
+pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]>, now: u64) -> Option<RequestBar> {
+    let Some(record) = arr.iter().find(|d| filament_peerloop::recv::store::record_label(&d) == Some(peer)) else {
+        // No record under that name. A member known only by its key (an owned
+        // key, a group key, a device the owner made) has none, and is judged
+        // by that key: cut or revoked bars it, nothing else does. Only a name
+        // with no key to judge is forgotten.
+        return match device {
+            Some(key) if crate::fleet_support::device_key_revoked(key, now) => Some(RequestBar::Revoked),
+            Some(key) => match crate::device_names::standing_here(key) {
+                filament_peerloop::access_store::Standing::Removed | filament_peerloop::access_store::Standing::Frozen => Some(RequestBar::Revoked),
+                _ => None,
+            },
+            None => Some(RequestBar::Forgotten),
+        };
     };
     if record["certRevoked"].as_bool().unwrap_or(false) {
         return Some(RequestBar::Revoked);
     }
-    if let Some(key) = record["deviceCert"]["devicePub"]
-        .as_str()
-        .and_then(|h| hex::decode(h).ok())
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-    {
+    if let Some(key) = filament_peerloop::recv::store::record_key(record) {
         if crate::fleet_support::device_key_revoked(&key, now) {
             return Some(RequestBar::Revoked);
         }
@@ -1370,8 +1350,8 @@ pub(crate) fn request_bar_in(arr: &[Value], peer: &str, now: u64) -> Option<Requ
 
 /// [`request_bar_in`] against this device's store. None when the store
 /// cannot be read.
-pub(crate) fn request_bar(peer: &str) -> Option<RequestBar> {
-    request_bar_in(&devices_store_snapshot()?, peer, crate::capability::now_secs())
+pub(crate) fn request_bar(peer: &str, device: Option<&[u8; 32]>) -> Option<RequestBar> {
+    request_bar_in(&devices_store_snapshot()?, peer, device, crate::capability::now_secs())
 }
 
 /// Why `requests approve` refuses a barred device, with the one command that
@@ -1415,7 +1395,7 @@ fn enqueue_if_requestable(dev_petname: &str, device: [u8; 32], cap: &str) {
     // A revoked, forgotten or expired device's refusals are final: no grant
     // can let it in, so a request from it only invites an approval that does
     // nothing (and lets a barred device spam the owner's queue).
-    if request_bar(name).is_some() {
+    if request_bar(name, Some(&device)).is_some() {
         return;
     }
     let mut requests = load_requests();
@@ -1477,19 +1457,6 @@ fn local_request(id: u64) -> Option<PendingRequest> {
     load_requests().into_iter().find(|request| request.id == id)
 }
 
-pub(crate) fn warm_device_names(value: Option<&Value>) -> HashSet<String> {
-    value
-        .and_then(|v| v.get("links"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|link| link["warm"].as_bool() == Some(true))
-        .filter_map(|link| link["name"].as_str().map(str::to_string))
-        .collect()
-}
-
-/// The route word a `devices` row shows beside "online": only `lan` (a link
-/// met by local discovery) is called out; direct and relay read as before.
 /// What the owner's own device `name` last said of its lockdown, from the
 /// daemon's `list-warm` reply: information only, never an access decision.
 pub(crate) fn sibling_lockdown(value: Option<&Value>, name: &str) -> Option<bool> {
@@ -1501,36 +1468,19 @@ pub(crate) fn sibling_lockdown(value: Option<&Value>, name: &str) -> Option<bool
         .and_then(|(_, v)| v.as_bool())
 }
 
-pub(crate) fn warm_device_route(value: Option<&Value>, name: &str) -> Option<String> {
-    value?
-        .get("links")?
-        .as_array()?
-        .iter()
-        .filter(|l| l["warm"].as_bool() == Some(true))
-        .filter(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
-        .find_map(|l| (l["route"].as_str() == Some("lan")).then(|| "lan".to_string()))
+/// The route word a `devices` row shows beside "online": only `lan` (a link
+/// met by local discovery) is called out; direct and relay read as before.
+/// The link is the device's by its key (`WarmView`), never by a name.
+pub(crate) fn warm_device_route(value: Option<&Value>, key: Option<[u8; 32]>) -> Option<String> {
+    (warm_route_kind(value, key)? == "lan").then(|| "lan".to_string())
 }
 
-/// The route of the held link to `name`, for `devices --json`, read only
-/// from the daemon's own `route` label: `lan` (met by local discovery),
-/// `relay`, or `direct` (`direct-quic`, `direct over <iface>`,
-/// `holepunched`). None with no held link, or a label this does not know:
-/// it says less rather than guess. The human row keeps
-/// [`warm_device_route`], which calls out only `lan`.
-pub(crate) fn warm_route_kind(value: Option<&Value>, name: &str) -> Option<&'static str> {
-    let link = value?
-        .get("links")?
-        .as_array()?
-        .iter()
-        .filter(|l| l["warm"].as_bool() == Some(true))
-        .find(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
-    match link["route"].as_str()? {
-        "lan" => Some("lan"),
-        "relay" => Some("relay"),
-        "holepunched" => Some("direct"),
-        r if r.starts_with("direct") => Some("direct"),
-        _ => None,
-    }
+/// The route of the held link to the device with `key`, for `devices --json`:
+/// `lan`, `relay` or `direct`, from the daemon's own `route` label. None with
+/// no held link, no key, or a label it does not know: it says less rather
+/// than guess.
+pub(crate) fn warm_route_kind(value: Option<&Value>, key: Option<[u8; 32]>) -> Option<&'static str> {
+    filament_peerloop::warm_view::WarmView::parse(value?).route_kind(&key?)
 }
 
 fn pending_request_count(value: Option<&Value>) -> usize {
@@ -1611,10 +1561,11 @@ fn human_duration(secs: u64) -> String {
 /// the owner and ask it to free the slot now.
 fn joined_owner_record() -> Option<(String, String)> {
     let mine = local_device_cert()?;
-    devices_load().into_iter().find(|(name, _)| {
-        device_cert_for(name)
-            .map(|cert| cert.user_pub == mine.user_pub && cert.device_pub != mine.device_pub)
-            .unwrap_or(false)
+    crate::devices_store::store().pairings().into_iter().find_map(|p| {
+        let cert = crate::devices_store::store()
+            .devices_find_by_device_pub(&p.key())
+            .and_then(|r| filament_peerloop::recv::store::record_cert(&r))?;
+        (cert.user_pub == mine.user_pub && cert.device_pub != mine.device_pub).then_some((p.label, p.secret))
     })
 }
 
@@ -1703,9 +1654,17 @@ fn down_cmd() -> Result<()> {
             // when no manager owns the daemon (a foreground `up`, or a
             // non-service-managed box).
             let mut note_override: Option<&str> = None;
+            let mut launchd_note: Option<String> = None;
             match platform::ask_daemon_to_stop(pid) {
                 Ok(platform::StopAsk::UseSignals) => {
-                    if !stop_managed_service(pid) {
+                    // A launchd job is restarted by `KeepAlive` when its process
+                    // ends, so it is unloaded, not killed.
+                    match runtime_support::stop_launchd_service(pid) {
+                        Ok(Some(target)) => launchd_note = Some(runtime_support::launchd_unloaded_note(&target)),
+                        Err(why) => bail!("could not stop the daemon: {why}. The pidfile is kept."),
+                        Ok(None) => {}
+                    }
+                    if launchd_note.is_none() && !stop_managed_service(pid) {
                         let status = crate::platform::command("kill").arg(pid.to_string()).status()?;
                         // A failed kill leaves the daemon running. Saying
                         // "stopped" and deleting the pidfile would hide it from
@@ -1786,9 +1745,10 @@ fn down_cmd() -> Result<()> {
                 }
             };
             ui::say(&format!(
-                "  {} stopped (pid {pid}){}{extra}",
+                "  {} stopped (pid {pid}){}{extra}{}",
                 ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-                note_override.unwrap_or_else(|| how.note())
+                note_override.unwrap_or_else(|| how.note()),
+                launchd_note.unwrap_or_default()
             ));
             Ok(())
         }
@@ -1891,16 +1851,7 @@ fn invite_path_for(named: Option<&str>, kind: &str) -> std::path::PathBuf {
 /// name only arrived through --for and became wrong the moment it went
 /// positional: `add my-laptop-2` was answered with "run tunlion join
 /// my-laptop-2".
-fn token_is_pairing_code(token: &str) -> bool {
-    let segs: Vec<&str> = token.split('-').collect();
-    !token.starts_with('-')
-        && segs.len() >= 3
-        && segs
-            .last()
-            .map(|t| t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()))
-            .unwrap_or(false)
-        && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-}
+use filament_pair::is_pairing_code as token_is_pairing_code;
 
 
 
@@ -2036,6 +1987,11 @@ fn main_inner() -> std::process::ExitCode {
     }
     ui::exit_quietly_on_broken_pipe();
     ui::set_closed_pipe_verb(verb_on_command_line().as_deref());
+    // A store saved before pairings were keyed by device key is not read; say so
+    // once, on stderr, before the command shows an empty list.
+    if let Some(why) = crate::devices_store::store().format_refusal() {
+        ui::critical(&why);
+    }
     let first = std::env::args().nth(1);
     // A bare launch at a terminal is the menu, and the menu leads straight into
     // network actions (and pre-connects signaling while it waits for a key), so

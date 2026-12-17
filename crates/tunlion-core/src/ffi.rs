@@ -123,6 +123,45 @@ impl CoreSession {
         crate::owner_key::enrol(self.inner.config_dir(), &public_key, &words, signer.as_ref())
     }
 
+    /// The owner actions that apply to a device, by its key: the set a page
+    /// shows, from the same rule `owner_action_begin` refuses by.
+    pub fn owner_actions_for(&self, device_key: String) -> Result<Vec<crate::OwnerActionKind>, CoreError> {
+        crate::owner_action::applicable(self.inner.config_dir(), &device_key)
+    }
+
+    /// The screen for an owner action started on this phone (remove, rename,
+    /// unfreeze): its title, lines, items with their defaults and the one
+    /// question, every sentence built by the core. Signs nothing.
+    pub fn owner_action_begin(
+        &self,
+        request: crate::OwnerActionRequest,
+        utc_offset_minutes: i32,
+    ) -> Result<crate::OwnerActionScreen, CoreError> {
+        crate::owner_action::begin(self.inner.config_dir(), utc_offset_minutes, &request)
+    }
+
+    /// The person's answer to that screen: `keep` names the items kept, and
+    /// `consent` is the one yes. The chip key signs once behind the system
+    /// biometric prompt and the result is recorded. The request is made again
+    /// from the store: a screen that went stale is refused, not re-signed.
+    pub fn owner_action_answer(
+        &self,
+        request: crate::OwnerActionRequest,
+        keep: Vec<String>,
+        consent: bool,
+        utc_offset_minutes: i32,
+    ) -> Result<crate::OwnerActionDone, CoreError> {
+        let signer = self.signer()?;
+        crate::owner_action::answer(self.inner.config_dir(), utc_offset_minutes, &request, &keep, consent, signer.as_ref())
+    }
+
+    /// The grants in this owner's mesh, each with the sentence the screens use
+    /// and the `id` a Revoke takes: what a client lists to let a person pick
+    /// one, never asking them to type a name. Reads only.
+    pub fn owner_grants(&self, utc_offset_minutes: i32) -> Result<Vec<crate::OwnerGrant>, CoreError> {
+        crate::owner_action::grants(self.inner.config_dir(), utc_offset_minutes)
+    }
+
     /// "Ask my phone": every ask on this phone now (its cards, flood rows and
     /// notifications), with every sentence built by the core. Cheap; the
     /// service refetches it when `owner_ask_generation` moves.
@@ -169,6 +208,11 @@ impl CoreSession {
 
     pub fn devices(&self) -> Result<Vec<crate::DeviceAccess>, CoreError> {
         self.inner.devices()
+    }
+
+    /// How many devices are listed and how many are live: the one count behind "N of M online".
+    pub fn device_counts(&self) -> Result<crate::DeviceCounts, CoreError> {
+        self.inner.device_counts()
     }
 
     /// One device's typed local policy: relationship, admission facts,
@@ -387,6 +431,11 @@ impl CoreSession {
 
     pub fn device_name(&self) -> Option<String> {
         self.inner.device_name()
+    }
+
+    /// A servable name to start from, derived from the platform's word for this device. Editable.
+    pub fn suggest_device_name(&self, hint: String) -> String {
+        self.inner.suggest_device_name(hint)
     }
 
     pub fn set_device_name(&self, name: String) -> Result<(), CoreError> {

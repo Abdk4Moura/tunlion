@@ -107,10 +107,7 @@ pub(crate) fn degraded_reason(sig: &Value) -> Option<String> {
 /// `list-warm` reply (passive: listing never dials or wakes a peer). None
 /// when no daemon answered. Pure.
 pub(crate) fn linked_names(warm: Option<&Value>) -> Option<Vec<String>> {
-    let warm = warm?;
-    let mut names: Vec<String> = crate::warm_device_names(Some(warm)).into_iter().collect();
-    names.sort();
-    Some(names)
+    Some(filament_peerloop::warm_view::WarmView::parse(warm?).names())
 }
 
 /// The refused links in the daemon's `list-warm` reply: (name, reason, unix

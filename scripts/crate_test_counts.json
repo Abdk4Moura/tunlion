@@ -14,5 +14,7 @@
   "tunlion-core": 5,
   "tunlion-lan": 17,
   "tunlion-objects": 20,
-  "tunlion-owner-proof": 32
+  "tunlion-owner-proof": 32,
+  "tunlion-source-guards": 37,
+  "tunlion-source-scan": 11
 }

@@ -36,6 +36,7 @@ use tunlion_owner_proof::webauthn::{self, Assertion, RelyingParty, UserCheck};
 use tunlion_owner_proof::{OwnerVerifier, batch, challenge};
 use zeroize::Zeroizing;
 
+pub(crate) use filament_peerloop::owner_words::{cred_kind_name, describe_object};
 use crate::cli_def::{OwnerAction, OwnerAuthArgs, PendingAction};
 use crate::exit_codes::{ExitKind, err};
 use crate::platform::SecretFile;
@@ -342,137 +343,6 @@ fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
 pub(crate) fn sign_object_named(config_dir: &Path, object: Object, verifier: &OwnerVerifier) -> Result<Signed> {
     let reason = touch_reason(&object);
     crate::touchid::sign_object_for(config_dir, object, verifier, &reason)
-}
-
-pub(crate) fn describe_object(obj: &Object) -> String {
-    crate::access_target::shown(&describe_object_raw(obj))
-}
-
-fn describe_object_raw(obj: &Object) -> String {
-    let short_dev = |dk: &DeviceKey| -> String {
-        let h = device_id(dk);
-        h[..8].to_string()
-    };
-    let short_hash = |h: &Hash| -> String {
-        let s = hash_id(h);
-        s[..10].to_string()
-    };
-    let fmt_grantee = |g: &Grantee| -> String {
-        match g {
-            Grantee::Device(d) => short_dev(d),
-            Grantee::Group(name) => format!("group:{name}"),
-            Grantee::All => "everyone".to_string(),
-            Grantee::Mesh(m) => format!("mesh:{}", short_hash(m)),
-        }
-    };
-    let fmt_target = |t: &Target| -> String {
-        match t {
-            Target::Device(d) => short_dev(d),
-            Target::All => "all-devices".to_string(),
-            Target::Group(name) => format!("group:{name}"),
-            Target::Service(d, svc) => format!("{}/{svc}", short_dev(d)),
-            Target::ServiceGroup(name) => format!("svcgroup:{name}"),
-        }
-    };
-    let fmt_verb = |v: &GrantVerb| -> String {
-        match v {
-            GrantVerb::Use(Verb::Files) => "files".to_string(),
-            GrantVerb::Use(Verb::Folders) => "folders".to_string(),
-            GrantVerb::Use(Verb::Shell) => "shell".to_string(),
-            GrantVerb::Connect => "connect".to_string(),
-            GrantVerb::Route(p) => format!("route:{}/{}", p.addr(), p.len()),
-        }
-    };
-    let fmt_until = |u: Option<u64>| -> String {
-        match u {
-            Some(ts) => format!("until {ts}"),
-            None => "until revoked".to_string(),
-        }
-    };
-    match obj {
-        Object::Genesis { cred } => format!("genesis {} ({})", cred.label, cred_kind_name(cred.kind)),
-        Object::Mesh { window, until } => {
-            format!("mesh window {window}s ({})", fmt_until(*until))
-        }
-        Object::MeshName { name, .. } => format!("name this mesh '{name}' (devices answer as <device>.{name})"),
-        Object::CredAdd { cred } => format!("add credential {} ({})", cred.label, cred_kind_name(cred.kind)),
-        Object::CredRm { key, keep } if keep.is_empty() => format!("remove credential {}", cred_id(key)),
-        Object::CredRm { key, keep } => format!(
-            "remove credential {}, keeping {}",
-            cred_id(key),
-            keep.iter().map(cred_id).collect::<Vec<_>>().join(", ")
-        ),
-        // The full key: the person confirming compares it with the joining
-        // device's own screen.
-        Object::Enrol { device, until, name } => match name {
-            Some(n) => format!("enrol {} as {n} ({})", device_id(device), fmt_until(*until)),
-            None => format!("enrol {} ({})", device_id(device), fmt_until(*until)),
-        },
-        Object::Rename { device, name, .. } => format!("rename {} to {name}", device_id(device)),
-        Object::Remove { device } => format!("remove device {} (permanent)", device_id(device)),
-        Object::Freeze { device } => format!("freeze {} (its sessions close everywhere)", device_id(device)),
-        Object::Unfreeze { freeze } => format!("unfreeze {}", short_hash(freeze)),
-        Object::Tag { device, group } => format!("tag {} in {group}", short_dev(device)),
-        Object::SvcTag { device, service, group } => {
-            format!("tag service {}/{service} in {group}", short_dev(device))
-        }
-        Object::Link { mesh, petname, until } => {
-            format!("link mesh {petname} ({}, {})", short_hash(mesh), fmt_until(*until))
-        }
-        Object::Grant(g) => format!(
-            "allow {} -> {} on {} ({})",
-            fmt_grantee(&g.from),
-            fmt_verb(&g.verb),
-            fmt_target(&g.target),
-            fmt_until(g.until)
-        ),
-        // A revoke names a grant or an allowance by hash; the object alone
-        // does not say which.
-        Object::Revoke { grant } => format!("revoke grant or allowance {}", short_hash(grant)),
-        Object::Never { device, verb } => {
-            let v = match verb {
-                Verb::Files => "files",
-                Verb::Folders => "folders",
-                Verb::Shell => "shell",
-            };
-            format!("never {v} on {}", device_id(device))
-        }
-        Object::Exception { device, subject, verb, until } => {
-            let v = match verb {
-                Verb::Files => "files",
-                Verb::Folders => "folders",
-                Verb::Shell => "shell",
-            };
-            let end = until.map_or_else(|| "until revoked".to_string(), |t| format!("until {t}"));
-            format!("allow {v} on {} for {} {end}", short_dev(device), short_dev(subject))
-        }
-        Object::AuthKey { key_id, groups, uses, expires, ephemeral, .. } => format!(
-            "create join key {} (groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
-            hex::encode(key_id),
-            groups.join(","),
-            uses
-        ),
-        Object::OwnedKey { key_id, name, expires, .. } => format!(
-            "create join key {} for one of your own devices named {name} (1 use, expires {expires})",
-            hex::encode(key_id)
-        ),
-        Object::KeyRevoke { key_id, at } => {
-            format!("revoke join key {} at {at}", hex::encode(key_id))
-        }
-        Object::Answer { request, scope } => match scope {
-            Some(g) => format!("approve request {} ({})", short_hash(request), fmt_verb(&g.verb)),
-            None => format!("decline request {}", short_hash(request)),
-        },
-        other => format!("{}", other.kind().name()),
-    }
-}
-
-fn cred_kind_name(k: CredKind) -> &'static str {
-    match k {
-        CredKind::Passkey => "passkey",
-        CredKind::Phrase => "phrase",
-        CredKind::Device => "device",
-    }
 }
 
 pub(crate) fn verifier_from_args(auth: &OwnerAuthArgs) -> Result<OwnerVerifier> {
@@ -952,11 +822,9 @@ pub(crate) fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
 }
 
 pub(crate) fn parse_use_verb(s: &str) -> Result<Verb> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "files" => Ok(Verb::Files),
-        "folders" => Ok(Verb::Folders),
-        "shell" => Ok(Verb::Shell),
-        other => bail_usage!("unknown verb '{other}': expected files, folders, or shell"),
+    match filament_peerloop::owner_plan::use_verb(s) {
+        Some(v) => Ok(v),
+        None => bail_usage!("unknown verb '{}': expected files, folders, or shell", s.trim().to_ascii_lowercase()),
     }
 }
 
@@ -2241,7 +2109,7 @@ pub(crate) fn share_port_in_store(
             }
             _ => None,
         };
-        let mut grant = Grant {
+        let mut grant = Grant { accounts: None,
             from: who.clone(),
             verb: GrantVerb::Connect,
             target: target.clone(),
@@ -2280,27 +2148,21 @@ pub(crate) fn unshare_port_in_store(
 }
 
 /// The grantees `expose --peer` names: each name must resolve to a device key
-/// (no name is dropped). `all` is everyone; `mine` is each key in `mine`
-/// (the owner's own devices); no name means everyone (a binding saved before
-/// `--peer` was required).
-pub(crate) fn expose_grantees(peers: Option<&[String]>, mine: &[[u8; 32]]) -> Result<Vec<Grantee>> {
-    use crate::expose::{is_keyword, PEER_ALL, PEER_MINE};
+/// (no name is dropped). `mine` is `Grantee::All`, which the engine decides
+/// when a packet arrives (enrolled with owner proof, live, not cut), so a
+/// device enrolled after the expose reaches it; no name is `mine` too (a
+/// binding saved before `--peer` was required).
+pub(crate) fn expose_grantees(peers: Option<&[String]>) -> Result<Vec<Grantee>> {
+    use crate::expose::{is_keyword, PEER_MINE};
     let Some(names) = peers.filter(|p| !p.is_empty()) else {
         return Ok(vec![Grantee::All]);
     };
-    // `all` is everyone, whatever else is named alongside it.
-    if names.iter().any(|n| is_keyword(n, PEER_ALL)) {
-        return Ok(vec![Grantee::All]);
-    }
     let mut out = Vec::new();
     let mut unknown = Vec::new();
     for name in names {
         if is_keyword(name, PEER_MINE) {
-            // `mine`: each of the owner's own devices this one knows now.
-            for k in mine {
-                if !out.contains(&Grantee::Device(*k)) {
-                    out.push(Grantee::Device(*k));
-                }
+            if !out.contains(&Grantee::All) {
+                out.push(Grantee::All);
             }
             continue;
         }
@@ -2357,70 +2219,53 @@ fn migrate_legacy_config_into_store(
             Object::Publish { service: svc.clone(), port: binding.port },
             inserted_count,
         )?;
-        // The `all` keyword is the everyone grant below; `mine` is each own
-        // device this one knows, by key.
-        let peers: Option<Vec<String>> = binding.peers.as_ref().filter(|p| {
-            !p.iter().any(|x| crate::expose::is_keyword(x, crate::expose::PEER_ALL))
-        }).map(|p| {
-            p.iter()
-                .flat_map(|x| {
-                    if crate::expose::is_keyword(x, crate::expose::PEER_MINE) {
-                        crate::expose::own_keys(&crate::expose::reachers()).iter().map(hex::encode).collect::<Vec<String>>()
-                    } else {
-                        vec![x.clone()]
-                    }
-                })
-                .collect()
-        });
-        // Everyone only for a binding that names no one, or names `all`: a
-        // `mine` with no own device known grants nothing, never everyone.
-        let everyone = binding.peers.as_ref().is_none_or(|p| p.is_empty()) || peers.is_none();
-        match &peers {
-            Some(peers) if !everyone => {
-                // An owner-proof grant counts only for a member of the mesh
-                // (enrolled, or joined by key); a peer that is only paired
-                // would get a grant that rests on nothing, so it is skipped
-                // and said.
-                let members = filament_peerloop::access_store::member_keys(
-                    ps.store(),
-                    Some(&self_dev),
-                    ps.local_state(),
-                    now_utc_secs(),
-                );
-                for peer in peers {
-                    if let Some(pk) = resolve_peer(peer).filter(|pk| members.contains(pk)) {
-                        record_signed_object(
-                            ps,
-                            owner_pk,
-                            &sign_owner,
-                            Object::Grant(Grant {
-                                intro: None,
-                                from: Grantee::Device(pk),
-                                verb: GrantVerb::Connect,
-                                target: Target::Service(self_dev, svc.clone()),
-                                until: None,
-                            }),
-                            inserted_count,
-                        )?;
-                    } else {
-                        summary.skipped_expose_peers.push((binding.port, peer.clone()));
-                    }
-                }
-            }
-            _ => {
+        // `mine` (or no name at all) is the live grant below, which the
+        // engine decides when a packet arrives; each other name is a key.
+        let named: Vec<String> = binding
+            .peers
+            .iter()
+            .flatten()
+            .filter(|x| !crate::expose::is_keyword(x, crate::expose::PEER_MINE))
+            .cloned()
+            .collect();
+        let mine = binding.peers.as_ref().is_none_or(|p| p.is_empty())
+            || binding.peers.iter().flatten().any(|x| crate::expose::is_keyword(x, crate::expose::PEER_MINE));
+        if mine {
+            record_signed_object(
+                ps,
+                owner_pk,
+                &sign_owner,
+                Object::Grant(Grant { accounts: None,
+                    intro: None,
+                    from: Grantee::All,
+                    verb: GrantVerb::Connect,
+                    target: Target::Service(self_dev, svc.clone()),
+                    until: None,
+                }),
+                inserted_count,
+            )?;
+        }
+        // An owner-proof grant counts only for a member of the mesh (enrolled,
+        // or joined by key); a peer that is only paired would get a grant that
+        // rests on nothing, so it is skipped and said.
+        let members = filament_peerloop::access_store::member_keys(ps.store(), Some(&self_dev), ps.local_state(), now_utc_secs());
+        for peer in &named {
+            if let Some(pk) = resolve_peer(peer).filter(|pk| members.contains(pk)) {
                 record_signed_object(
                     ps,
                     owner_pk,
                     &sign_owner,
-                    Object::Grant(Grant {
+                    Object::Grant(Grant { accounts: None,
                         intro: None,
-                        from: Grantee::All,
+                        from: Grantee::Device(pk),
                         verb: GrantVerb::Connect,
-                        target: Target::Service(self_dev, svc),
+                        target: Target::Service(self_dev, svc.clone()),
                         until: None,
                     }),
                     inserted_count,
                 )?;
+            } else {
+                summary.skipped_expose_peers.push((binding.port, peer.clone()));
             }
         }
         summary.exposed += 1;
@@ -2434,7 +2279,7 @@ fn migrate_legacy_config_into_store(
             ps,
             owner_pk,
             &sign_owner,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Route(prefix),
@@ -2658,7 +2503,7 @@ pub(crate) async fn setup_cmd(
             &mut ps,
             &genesis_pk,
             sign_phrase_fn,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(v),
@@ -2746,7 +2591,7 @@ pub(crate) async fn setup_cmd(
 
     ps.record_heard(now)?;
     ps.mark_setup_complete_and_activate(&self_dev)?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
 
     let mesh_id = hash_id(&root);
     let dev_hex = device_id(&self_dev);
@@ -2942,7 +2787,7 @@ async fn add_touchid_key_cmd(
             ls.explicit_only = Some(true);
         }
     })?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     if json_output {
         ui::json_out(&json!({
             "ok": true,
@@ -2986,7 +2831,7 @@ pub(crate) async fn owner_cmd(
             }
             let self_dev = crate::overlay::overlay_pubkey_bytes()?;
             let report = repair_store(&config_dir, &self_dev, &OwnerVerifier::tunlion())?;
-            let _ = crate::ctl::try_access_sync().await;
+            crate::membership_confirm::after_change().await;
             let mesh_id = report.root.map(|r| hash_id(&r));
             let q_str = report
                 .quarantine_path
@@ -3169,7 +3014,7 @@ pub(crate) async fn owner_cmd(
             require_phrase_signed(ps.store(), &signed)?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
-            let _ = crate::ctl::try_access_sync().await;
+            crate::membership_confirm::after_change().await;
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
@@ -3231,7 +3076,7 @@ pub(crate) async fn owner_cmd(
                     }
                 })?;
             }
-            let _ = crate::ctl::try_access_sync().await;
+            crate::membership_confirm::after_change().await;
             // The credential is recorded and its bookkeeping done; now report a
             // key file that could not be written.
             key_file?;
@@ -3340,7 +3185,7 @@ pub(crate) async fn owner_cmd(
             )?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
-            let _ = crate::ctl::try_access_sync().await;
+            crate::membership_confirm::after_change().await;
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
@@ -3964,8 +3809,8 @@ mod tests {
         // An enrolment's prompt names the device in words, never key digits.
         assert_eq!(touch_reason_named(&enrol, None), "Make the new device one of your devices");
         assert_eq!(touch_reason_named(&enrol, Some("jane-laptop")), "Make \"jane-laptop\" one of your devices");
-        let src = include_str!("owner_proof.rs").replace("\r\n", "\n");
-        let code = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests")).unwrap()];
+        let src = tunlion_source_scan::source!("owner_proof.rs");
+        let code = tunlion_source_scan::production(&src);
         assert!(!code.contains(concat!("touchid::", "sign_object(")) && !code.contains(concat!("touchid::", "sign_object,")), "an unnamed Touch ID prompt");
     }
 

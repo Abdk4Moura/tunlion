@@ -139,9 +139,7 @@ mod tests {
         fn settings_get_str(&self, _key: &str) -> Option<String> {
             None
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            Vec::new()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
         fn is_self_uid(&self, _my_uid: &str, _peer_uid: Option<&str>) -> bool {
             false
         }
@@ -156,9 +154,6 @@ mod tests {
         }
         fn channel_of(&self, _secret: &str) -> String {
             String::new()
-        }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            None
         }
         fn fleet_rv_present(&self) -> bool {
             false

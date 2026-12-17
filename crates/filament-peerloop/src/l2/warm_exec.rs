@@ -64,7 +64,6 @@ pub async fn handle_warm_exec(
     conn: &Conn,
     muxes: &mut MuxMap,
     tx: &mpsc::UnboundedSender<filament_transport::net::Ev>,
-    _probes: &crate::daemon_ctl::LivenessProbes,
     req: control::Req,
 ) {
     let control::ReqKind::Exec {
@@ -74,6 +73,7 @@ pub async fn handle_warm_exec(
         env,
         tty,
         ask,
+        account,
     } = req.kind.clone()
     else {
         return;
@@ -90,8 +90,11 @@ pub async fn handle_warm_exec(
         }
         return;
     };
-    conn.log.debug(&format!(
-        "warm-exec: riding the daemon's link to '{peer}' (pid={pid})"
+    // Placement is said at info: which link carried this request, so a
+    // request that dies can be matched to the link it died on.
+    conn.log.say(&format!(
+        "warm-exec: '{peer}' placed on {}",
+        conn.links.get(&pid).map_or_else(|| format!("pid={pid}"), |l| conn.link_facts(&pid, l))
     ));
     let mux = muxes
         .entry(pid.clone())
@@ -104,7 +107,7 @@ pub async fn handle_warm_exec(
         // link (identity proven, heartbeat answering when chosen). The
         // exec-open itself is the operation's own confirmation, final
         // under the no-replay rule as before.
-        run_warm_exec(mux, t, pid, peer, argv, cwd, env, tty, ask, tx, log, req).await;
+        run_warm_exec(mux, t, pid, peer, argv, cwd, env, tty, ask, account, tx, log, req).await;
     });
 }
 
@@ -120,6 +123,7 @@ async fn run_warm_exec(
     env: Vec<String>,
     tty: bool,
     ask: Option<crate::consent::Ask>,
+    account: Option<String>,
     tx: mpsc::UnboundedSender<filament_transport::net::Ev>,
     log: Arc<dyn crate::host::LogSink>,
     req: control::Req,
@@ -172,6 +176,9 @@ async fn run_warm_exec(
     }
     if let Some(ask) = ask {
         open["ask"] = ask.to_json();
+    }
+    if let Some(account) = account {
+        open["as"] = json!(account);
     }
     // ATTEMPTED, NOT NECESSARILY SENT. `send_control` has no "nothing left the
     // box" guarantee: its bounded select can expire after the write was queued
@@ -352,7 +359,7 @@ async fn run_warm_exec(
                         }
                     }
                     if failed {
-                        terminal = Some(warm_error("the warm link died while sending stdin"));
+                        terminal = Some(warm_error(&crate::link_end::warm_link_died("while sending stdin", None)));
                         break;
                     }
                 }
@@ -475,13 +482,13 @@ async fn run_warm_exec(
             },
             _ = ticker.tick() => {
                 if t.is_dead() {
-                    terminal = Some(warm_error("the warm link died during exec"));
+                    terminal = Some(warm_error(&crate::link_end::warm_link_died("during exec", None)));
                     break;
                 }
                 if last_heard.elapsed() >= EXEC_PEER_SILENT {
-                    terminal = Some(warm_error(&format!(
-                        "the warm link died during exec: no answer from the peer for {}s",
-                        EXEC_PEER_SILENT.as_secs()
+                    terminal = Some(warm_error(&crate::link_end::warm_link_died(
+                        "during exec",
+                        Some(&format!("no answer from the peer for {}s", EXEC_PEER_SILENT.as_secs())),
                     )));
                     break;
                 }
@@ -723,7 +730,7 @@ async fn await_ack(
                     return Ack::Refused(v);
                 }
                 if t.is_dead() {
-                    return Ack::Failed("the warm link died before the peer answered".to_string());
+                    return Ack::Failed(crate::link_end::warm_link_died("before the peer answered", None));
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {

@@ -176,6 +176,7 @@ impl RecvLoop<'_> {
                 } else if matches!(&req.kind, ReqKind::AccessSync) {
                     let config_dir = host.config_dir();
                     let self_key = host.device_pubkey_bytes();
+                    let host_now = host.now_secs();
                     let mut connected: Vec<(String, [u8; 32])> = Vec::new();
                     for (pid, l) in &conn.links {
                         if !matches!(
@@ -205,7 +206,7 @@ impl RecvLoop<'_> {
                             };
                         }
                         match cache.with_store(&config_dir, |ps| {
-                            let now = crate::access_store::now_utc_secs();
+                            let now = host_now;
                             let newly_cut_devices = crate::access_store::all_cut_devices(
                                 ps.store(),
                                 self_key.as_ref(),
@@ -219,19 +220,16 @@ impl RecvLoop<'_> {
                                 now,
                             );
                             let held = crate::access_store::held_hashes_from_store(ps.store());
-                            cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                                ps.store(),
-                                self_key.as_ref(),
-                                ps.local_state(),
-                                now,
-                            )));
+                            cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
                             let live: Vec<(String, [u8; 32])> = connected
                                 .iter()
                                 .filter(|(_, k)| !newly_cut_devices.contains(k))
                                 .cloned()
                                 .collect();
+                            // Asking each peer for its own fingerprint: the
+                            // reply to this request waits for them.
                             let gossip_messages =
-                                crate::access_store::build_gossip_fingerprints(
+                                crate::access_store::build_gossip_fingerprints_asking(
                                     ps,
                                     self_key,
                                     &live,
@@ -325,7 +323,7 @@ impl RecvLoop<'_> {
                         && crate::access_store::PersistentAccessStore::exists(&config_dir)
                     {
                         if let Some(self_key) = host.device_pubkey_bytes() {
-                            let now = crate::access_store::now_utc_secs();
+                            let now = host.now_secs();
                             let is_eph = match access_cache.decision_snapshot(&config_dir) {
                                 Some(snap) => crate::authkey_access::is_self_ephemeral_key_joined(
                                     &snap.store,
@@ -563,7 +561,7 @@ impl RecvLoop<'_> {
                     if let Some(r) = requests.iter_mut().find(|r| r.id == id && crate::consent::approvable_status(&r.status)) {
                         let peer = r.peer.clone();
                         let cap = r.capability.clone();
-                        if let Some(bar) = host.request_bar(&peer) {
+                        if let Some(bar) = host.request_bar(&peer, r.device_key().as_ref()) {
                             // The gate refuses this device whatever is
                             // granted; never record an approval for it.
                             r.status = REQUEST_WITHDRAWN.to_string();
@@ -629,7 +627,7 @@ impl RecvLoop<'_> {
                     // short, repeated use that should keep one link warm
                     // for the next one; the warm-hold machine owns the
                     // per-peer cap and the dial policy, not each CLI.
-                    if let ReqKind::Pty { peer, .. } | ReqKind::Exec { peer, .. } | ReqKind::SendLink { peer, .. } = &req.kind {
+                    if let ReqKind::Pty { peer, .. } | ReqKind::Exec { peer, .. } | ReqKind::SendLink { peer, .. } | ReqKind::Stream { peer, .. } = &req.kind {
                         conn.note_warm_use(peer);
                     }
                     // Served against a store read made after it

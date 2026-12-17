@@ -590,10 +590,12 @@ pub(crate) enum Cmd {
         /// Env: `TUNLION_SHELL`.
         #[arg(long, value_name = "PROGRAM")]
         shell_program: Option<String>,
-        /// Drop the web-shell / ssh PTY and `exec` commands to this non-root
-        /// account (via `runuser`). STRONGLY recommended when `up` runs as root:
-        /// without it, a granted device gets a shell as the up-process user
-        /// (often root). Requires `up` to run as root (runuser is setuid).
+        /// The accounts this machine lends to shells and `exec`, comma
+        /// separated (via `runuser`). A shell opens as the first one unless
+        /// the caller names another with `account@device`; a grant must cover
+        /// the account too. Only a daemon running as root can switch accounts
+        /// (runuser needs root); `up --install --system` runs the service as
+        /// root when more than one is lent, and as the one account otherwise.
         /// Exec uses this account's own HOME/USER/SHELL/XDG defaults; PATH
         /// remains the daemon's search path unless overridden per exec.
         /// Not implemented on Windows: `up` refuses it rather than serving the
@@ -823,9 +825,9 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "HOST:PORT")]
         to: Option<String>,
         /// Who can reach it (comma-separated): device names or device keys,
-        /// `mine` (every device of yours, no runners) or `all` (everyone in
-        /// this mesh, CI runners included). A device named `mine` or `all` is
-        /// named as `name:mine` (or by its key). A name with no known key is
+        /// or `mine` (every device of yours as the mesh counts them when it
+        /// connects, so one you add later reaches it too; never a runner).
+        /// A device named `mine` is named as `name:mine` (or by its key). A name with no known key is
         /// refused. Required without a terminal; at a terminal, omit it to pick.
         #[arg(long, value_name = "DEVICE", value_delimiter = ',')]
         peer: Vec<String>,
@@ -1627,7 +1629,7 @@ mod tests {
     /// The pairing-timeout hint names the verbs the two sides actually run.
     #[test]
     fn pairing_timeout_hint_names_add_and_join() {
-        let src = include_str!("pair_cmd.rs");
+        let src = tunlion_source_scan::source!("pair_cmd.rs");
         assert!(!src.contains("make sure both run `tunlion add`"));
         assert!(src.contains("while the other runs `tunlion join <code>`"));
     }

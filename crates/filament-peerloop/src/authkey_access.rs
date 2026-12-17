@@ -2349,7 +2349,7 @@ mod tests {
         }
         ps.insert_signed(&sign_phrase(
             &mesh.phrase,
-            Object::Grant(tunlion_objects::Grant {
+            Object::Grant(tunlion_objects::Grant { accounts: None,
                 from: tunlion_objects::Grantee::Device(o),
                 verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell),
                 target: tunlion_objects::Target::Group("ci".into()),
@@ -2592,25 +2592,6 @@ mod tests {
         // They expire with their TTL, and the slot frees.
         let ok = state.handle_hello(&ps, &adm, "extra", &make_hello_msg(&tok, &dk).unwrap(), 1000 + CHALLENGE_TTL_SECS + 1);
         assert_eq!(ok["type"], AUTHKEY_CHALLENGE_TYPE);
-    }
-
-    #[test]
-    fn member_names_resolve_by_a_unique_key_prefix_only() {
-        let (_, a) = gen_ed25519();
-        let (_, b) = gen_ed25519();
-        let mesh = Mesh::new(&[a]);
-        let d = TempDir::new("names");
-        let ps = mesh.store(&d.0);
-        let members = crate::access_store::member_keys(ps.store(), Some(&a), ps.local_state(), 1000);
-        assert_eq!(members, vec![a]);
-        let ha = device_id(&a);
-        assert_eq!(crate::access_store::member_by_key_name(&members, &ha[..20]), Some(a));
-        assert_eq!(crate::access_store::member_by_key_name(&members, &ha.to_uppercase()), Some(a));
-        assert_eq!(crate::access_store::member_by_key_name(&members, &ha[..16]), None, "too short");
-        assert_eq!(crate::access_store::member_by_key_name(&members, &device_id(&b)[..20]), None, "not a member");
-        assert_eq!(crate::access_store::member_by_key_name(&members, "nas"), None);
-        let same = [a, { let mut x = a; x[31] ^= 1; x }];
-        assert_eq!(crate::access_store::member_by_key_name(&same, &ha[..20]), None, "ambiguous");
     }
 
     #[test]

@@ -22,8 +22,9 @@ use serde_json::Value;
 /// port. An entry whose port does not parse as `u16` matches nothing.
 ///
 /// The document is the parsed `{config_dir}/l2-allow.json`, whose shape is:
-///   { "laptop": ["10.0.0.5:5432", "192.168.1.10:*"], "*": ["db.internal:5432"] }
-/// A "*" device key applies to any authorized device; "host:*" allows any port.
+///   { "<64 hex: the device key>": ["10.0.0.5:5432", "192.168.1.10:*"], "*": ["db.internal:5432"] }
+/// A device is named by its KEY (`tunlion devices --json` shows it), never by
+/// the name it goes by: a name is display and two devices can share one. A "*" device key applies to any authorized device; "host:*" allows any port.
 /// Absent or malformed input is `Value::Null`, which matches nothing, keeping
 /// the default loopback-only posture.
 ///
@@ -49,6 +50,40 @@ pub fn l2_target_allowed_in(allow: &Value, device: &str, host: &str, port: u16) 
     };
     allow.get(device).map(&matches).unwrap_or(false)
         || allow.get("*").map(&matches).unwrap_or(false)
+}
+
+/// [`l2_target_allowed_in`] for the device whose authenticated key is `key`.
+/// A link with no authenticated key is covered only by the "*" entry.
+pub fn l2_target_allowed_for(allow: &Value, key: Option<&[u8; 32]>, host: &str, port: u16) -> bool {
+    let subject = key.map(hex::encode).unwrap_or_default();
+    l2_target_allowed_in(allow, &subject, host, port)
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::l2_target_allowed_for;
+    use serde_json::json;
+
+    /// The list names a device by its KEY. A name is display: a second device
+    /// that goes by the same name gets no path the first was allowed, and an
+    /// entry written under a name matches nobody.
+    #[test]
+    fn the_allowlist_is_keyed_by_device_key_never_by_name() {
+        let first = [0x11u8; 32];
+        let second = [0x22u8; 32];
+        let allow = json!({
+            hex::encode(first): ["10.0.0.5:5432"],
+            "laptop": ["10.0.0.6:22"],
+            "*": ["db.internal:5432"]
+        });
+        assert!(l2_target_allowed_for(&allow, Some(&first), "10.0.0.5", 5432));
+        assert!(!l2_target_allowed_for(&allow, Some(&second), "10.0.0.5", 5432), "same name, other key");
+        assert!(!l2_target_allowed_for(&allow, Some(&first), "10.0.0.6", 22), "a name entry matches nobody");
+        assert!(!l2_target_allowed_for(&allow, None, "10.0.0.5", 5432), "no key, no entry of its own");
+        for k in [Some(&first), Some(&second), None] {
+            assert!(l2_target_allowed_for(&allow, k, "db.internal", 5432), "* is for any authorized device");
+        }
+    }
 }
 
 #[cfg(test)]

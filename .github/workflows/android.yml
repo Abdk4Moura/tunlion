@@ -594,7 +594,7 @@ jobs:
           adb shell uname -a
           D --version && pass "binary runs on Android" || bad "binary does not run"
 
-          D init --name phone --no-background --recovery-file /data/local/tmp/rec.txt -y && pass "init" || bad "init"
+          D setup --posture files --primary-device --name phone --phrase-out /data/local/tmp/rec.txt --yes && pass "setup" || bad "setup"
           D up --install; rc=$?; [ $rc -ne 0 ] && pass "up --install refuses (exit $rc)" || bad "up --install did not refuse"
           D up --userspace --detach && pass "up --userspace --detach" || bad "up --userspace"
           sleep 5

@@ -287,12 +287,12 @@ const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /trans
   const add1Exit = await add1.done();
   const key1 = await heldKey(page);
   const devices = JSON.parse(readOr(path.join(CFG, 'devices.json')) || '[]');
-  const rec1 = devices.find((d) => d.deviceCert && key1 && d.deviceCert.devicePub === key1.pub);
+  const rec1 = devices.find((d) => key1 && d.deviceKey === key1.pub);
   record('A1 fresh visit pairs, key non-extractable and recorded',
     add1Exit === 0 && key1 && key1.extractable === false && key1.type === 'Ed25519' && !!rec1 && rec1.provesKey === true && /until/.test(add1.log()),
-    `add exit ${add1Exit}; key ${JSON.stringify(key1)}; daemon record ${rec1 ? rec1.name + ' provesKey=' + rec1.provesKey : 'none'}; add says "${(/[^.]*may [^.]*until[^.]*/.exec(add1.log()) || [''])[0].trim()}"`);
+    `add exit ${add1Exit}; key ${JSON.stringify(key1)}; daemon record ${rec1 ? rec1.label + ' provesKey=' + rec1.provesKey : 'none'}; add says "${(/[^.]*may [^.]*until[^.]*/.exec(add1.log()) || [''])[0].trim()}"`);
   if (!rec1) fail('the daemon did not record the browser key\n' + add1.log().slice(-2000));
-  const browserA = rec1.name;
+  const browserA = rec1.label;
   await page.screenshot({ path: path.join(OUT, 'a1-paired-desktop.png') });
 
   // The daemon, as a person runs it.
@@ -344,8 +344,8 @@ const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /trans
   await pairInPage(pageB, add2.code, { viaLink: true });
   const add2Exit = await add2.done();
   const keyB = await heldKey(pageB);
-  const recB = JSON.parse(readOr(path.join(CFG, 'devices.json'))).find((x) => x.deviceCert?.devicePub === keyB?.pub);
-  record('A8 deep link pairing on a phone', add2Exit === 0 && !!recB, `add exit ${add2Exit}; record ${recB?.name}`);
+  const recB = JSON.parse(readOr(path.join(CFG, 'devices.json'))).find((x) => x.deviceKey === keyB?.pub);
+  record('A8 deep link pairing on a phone', add2Exit === 0 && !!recB, `add exit ${add2Exit}; record ${recB?.label}`);
   await waitOnline(pageB, daemonName);
   const offB = upLog().length;
   const filesB = await trySend(pageB, daemonName);

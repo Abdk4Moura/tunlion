@@ -551,7 +551,7 @@ mod tests {
     }
 
     fn grant(who: DeviceKey, verb: Verb, on: DeviceKey, until: Option<u64>) -> Object {
-        Object::Grant(Grant {
+        Object::Grant(Grant { accounts: None,
             from: Grantee::Device(who),
             verb: GrantVerb::Use(verb),
             target: Target::Device(on),

@@ -45,11 +45,11 @@ pub(crate) fn with_reinvite_for(mut r: Refusal, idev: Option<&[u8; 32]>) -> Refu
 pub(crate) use filament_peerloop::consent::word;
 
 /// The device that joined this mesh with a join key and is named `peer`
-/// here (its key name, as `devices` lists it), if `peer` is one.
+/// here, if `peer` is one: the one resolver turns the name into a key, and
+/// the key finds the member.
 fn key_member(peer: &str) -> Option<filament_peerloop::authkey_access::KeyMember> {
-    crate::device_names::key_members_here()
-        .into_iter()
-        .find(|m| filament_peerloop::device_ref::DeviceRef::matches_key(peer, &m.device))
+    let key = crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), peer)?;
+    crate::device_names::key_members_here().into_iter().find(|m| m.device == key)
 }
 
 /// What a remedy needs to know about `peer` beyond its name, as data: the
@@ -69,19 +69,18 @@ pub(crate) struct PeerFacts {
 
 /// [`PeerFacts`] for `peer`, read from this device's stores.
 pub(crate) fn peer_facts(peer: &str) -> PeerFacts {
-    use filament_peerloop::access_store::{member_keys, PersistentAccessStore};
+    use filament_peerloop::access_store::member_keys;
     let member = key_member(peer);
     let key_groups = member.as_ref().map(|m| m.groups.clone());
-    let dir = crate::settings::config_dir();
-    let theirs = crate::device_view::device_cert_for(peer).map(|c| c.device_pub).or(member.map(|m| m.device));
+    let theirs = crate::device_names::cert_named(peer).map(|c| c.device_pub).or(member.map(|m| m.device));
     let (Some(theirs), Ok(mine)) = (theirs, crate::overlay::overlay_pubkey_bytes()) else {
         return PeerFacts { in_mesh: false, key_groups };
     };
-    let in_mesh = PersistentAccessStore::has_files(&dir)
-        && PersistentAccessStore::open(&dir).is_ok_and(|ps| {
-            let members = member_keys(ps.store(), Some(&mine), ps.local_state(), crate::identity::now_secs());
-            members.contains(&mine) && members.contains(&theirs)
-        });
+    let in_mesh = crate::access_book::read(|ps| {
+        let members = member_keys(ps.store(), Some(&mine), ps.local_state(), crate::identity::now_secs());
+        members.contains(&mine) && members.contains(&theirs)
+    })
+    .unwrap_or(false);
     PeerFacts { in_mesh, key_groups }
 }
 
@@ -348,6 +347,8 @@ pub(crate) fn remedy_for(
             ),
             None,
         ),
+        // The reason names the lock that refused; no command here changes it.
+        Code::Account => (String::new(), None),
         Code::UserDropUnavailable => (
             format!(
                 "'{peer}' is set to run shells as a separate account (--shell-user), which needs it to run as root. On '{peer}', restart `tunlion up` as root, or drop --shell-user."
@@ -418,7 +419,7 @@ pub(crate) fn lockdown_text_for(peer: &str, own: bool) -> String {
 /// certificate names the owner this device belongs to.
 #[cfg(not(test))]
 fn is_own_device(peer: &str) -> bool {
-    match (crate::device_view::device_cert_for(peer), crate::device_view::same_owner_key()) {
+    match (crate::device_names::cert_named(peer), crate::device_view::same_owner_key()) {
         (Some(cert), Some(owner)) => cert.user_pub == owner,
         _ => false,
     }
@@ -530,6 +531,9 @@ pub(crate) fn explain_with(
     as_name: Option<&str>,
     reinvite: Option<&Reinvite>,
 ) -> String {
+    // Requests go by key; the sentence names the device.
+    let shown = crate::device_names::address_shown(peer);
+    let peer = shown.as_str();
     let Some(code) = code.or_else(|| code_from_reason(reason)) else {
         return format!("'{peer}' refused {verb}: {reason}");
     };
@@ -537,6 +541,10 @@ pub(crate) fn explain_with(
     // lockdown" (here the target is, not this device), with no remedy list.
     if code == Code::Lockdown {
         return lockdown_text(peer);
+    }
+    // One sentence: the lock that refused, from the acceptor's own words.
+    if code == Code::Account {
+        return format!("'{peer}' refused {verb}: {reason}");
     }
     // An older peer's "serving is off" carried its own (wrong) command, which
     // would sit above the right one; say the cause in this build's words.
@@ -571,7 +579,7 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 12] = [
+    const ALL: [Code; 13] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -579,6 +587,7 @@ mod tests {
         Code::CertRevoked,
         Code::Ceiling,
         Code::UserDropUnavailable,
+        Code::Account,
         Code::Unrecognized,
         Code::Expired,
         Code::MembershipEnded,

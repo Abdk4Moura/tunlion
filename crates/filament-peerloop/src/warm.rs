@@ -45,6 +45,8 @@ pub struct WarmHold {
     /// L3 overlay is up (L3 needs live links to route). Bounded by `warm-max`
     /// (Change 4), not by the recent LRU cap.
     pub auto: HashSet<String>,
+    /// The "overlay keeps links warm" notice has been given.
+    overlay_override_said: bool,
     /// Recently-used peers in LRU order (most recent at back, capped at 5)
     recent: VecDeque<String>,
     /// Per-peer last-use timestamp
@@ -83,6 +85,18 @@ impl Default for WarmBackoff {
 }
 
 impl WarmHold {
+    /// Warm-all is forced on while the overlay is up (it routes over these
+    /// links), whatever the `auto-warm` setting says. When the setting is OFF
+    /// and the overlay is on, this returns the sentence to log, once; else
+    /// `None`. The setting is never silently overridden.
+    pub fn overlay_override_notice(&mut self, auto_warm_setting: bool, overlay_on: bool) -> Option<&'static str> {
+        if auto_warm_setting || !overlay_on || self.overlay_override_said {
+            return None;
+        }
+        self.overlay_override_said = true;
+        Some("auto-warm is off, but the overlay is on and routes over live links, so peers are kept warm anyway; turn the overlay off to connect on demand only")
+    }
+
     /// Record that a peer was just used (transfer, ssh, ping)
     pub fn note_use(&mut self, peer: &str) {
         let peer = peer.to_string();
@@ -240,6 +254,18 @@ impl WarmHold {
 #[cfg(test)]
 mod warm_hold_tests {
     use super::*;
+
+    /// The overlay keeps links warm whatever `auto-warm` says, and the daemon
+    /// says so once: a setting that is silently overridden is a lie.
+    #[test]
+    fn an_overlay_that_overrides_auto_warm_off_says_so_once() {
+        let mut w = WarmHold::default();
+        assert_eq!(w.overlay_override_notice(true, true), None, "setting on: nothing to say");
+        assert_eq!(w.overlay_override_notice(false, false), None, "overlay off: the setting holds");
+        let said = w.overlay_override_notice(false, true).expect("off with the overlay on is said");
+        assert!(said.contains("auto-warm") && said.contains("overlay"), "{said}");
+        assert_eq!(w.overlay_override_notice(false, true), None, "once");
+    }
 
     #[test]
     fn should_connect_configured() {

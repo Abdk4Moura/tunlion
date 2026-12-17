@@ -789,6 +789,11 @@ pub trait Transport: Send + Sync {
     fn take_heartbeat_ack(&self) -> Option<crate::heartbeat::HeartbeatAck> {
         None
     }
+    /// The receive loop that owns this link made a pass. The carrier answers
+    /// a peer's heartbeat only while this keeps happening, so an ack from this
+    /// side means its daemon is alive, not just its transport. A carrier with
+    /// no heartbeat lane has nothing to gate.
+    fn note_loop_progress(&self) {}
     // --- L3 data plane (serve_tun): IP packets over unreliable datagrams ---
     /// Whether this transport can carry L3 datagrams. Direct-QUIC links use real
     /// QUIC datagrams; relay/DataChannel links carry them on a reserved sid (see
@@ -1144,6 +1149,12 @@ impl DataChannelTransport {
 impl Transport for DataChannelTransport {
     fn heartbeat_ready(&self) -> bool {
         self.heartbeat.as_ref().is_some_and(|lane| lane.ready())
+    }
+
+    fn note_loop_progress(&self) {
+        if let Some(lane) = self.heartbeat.as_ref() {
+            lane.note_progress();
+        }
     }
 
     fn send_heartbeat(&self, nonce: u64) -> Result<()> {

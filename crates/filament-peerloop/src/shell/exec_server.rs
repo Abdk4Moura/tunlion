@@ -914,16 +914,18 @@ pub async fn handle_exec_open(
         pid,
         v,
         &ShellAdmissionConfig { serving },
+        shell_user,
     )
     .await;
-    let (t, sid, device, device_pub, req) = match admission {
+    let (login, t, sid, device, device_pub, req) = match admission {
         ShellAdmission::Admitted {
+            login,
             transport,
             sid,
             device,
             device_pub,
             plan,
-        } => (transport, sid, device, device_pub, plan),
+        } => (login, transport, sid, device, device_pub, plan),
         ShellAdmission::Ignored => return false,
         ShellAdmission::Denied(d) => {
             let reason = d.reason.clone();
@@ -1036,7 +1038,7 @@ pub async fn handle_exec_open(
         stdin_rx,
         exec_ctl,
         authz,
-        shell_user.clone(),
+        login.drop_to(),
         process,
         host,
         log,
@@ -2382,13 +2384,12 @@ process.stdout.write('ok\n');
             fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.mac_pub) }
             fn now_secs(&self) -> u64 { filament_id::now_secs() }
             fn settings_get_str(&self, k: &str) -> Option<String> { crate::host::NoHost.settings_get_str(k) }
-            fn devices_load(&self) -> Vec<(String, String)> { crate::host::NoHost.devices_load() }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
             fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
             fn rejoin_unwarned(&self) -> std::time::Duration { crate::host::NoHost.rejoin_unwarned() }
             fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, s: &str) -> String { crate::host::NoHost.channel_of(s) }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
         }
         let host: Arc<dyn crate::host::HostServices> = Arc::new(ExecTestHost { dir: dir.clone(), mac_pub });
@@ -2491,13 +2492,12 @@ process.stdout.write('ok\n');
             fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.mac_pub) }
             fn now_secs(&self) -> u64 { filament_id::now_secs() }
             fn settings_get_str(&self, k: &str) -> Option<String> { crate::host::NoHost.settings_get_str(k) }
-            fn devices_load(&self) -> Vec<(String, String)> { crate::host::NoHost.devices_load() }
+            fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
             fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
             fn rejoin_unwarned(&self) -> std::time::Duration { crate::host::NoHost.rejoin_unwarned() }
             fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
             fn relay_forbidden(&self) -> bool { false }
             fn channel_of(&self, s: &str) -> String { crate::host::NoHost.channel_of(s) }
-            fn roster_snapshot_json(&self) -> Option<String> { None }
             fn fleet_rv_present(&self) -> bool { false }
         }
         let host: Arc<dyn crate::host::HostServices> = Arc::new(LegacyCertHost { dir: dir.clone(), mac_pub });

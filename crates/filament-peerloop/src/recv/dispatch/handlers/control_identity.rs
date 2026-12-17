@@ -415,9 +415,7 @@ impl RecvLoop<'_> {
         // OWNER SIDE. Only a requester proven on this link: the
         // certificate is re-signed for the key the link proved.
         if let Some(link) = conn.link(&pid) {
-            let proven = (crate::identity::gate_binding(link) == cap::BindingStrength::Proven)
-                .then_some(link.identity_device_pub)
-                .flatten();
+            let proven = crate::identity::gate_proved_key(link);
             match proven {
                 None => {
                     log.debug("  cert renewal refused: requester is not identity-proven on this link");
@@ -539,7 +537,7 @@ impl RecvLoop<'_> {
         // A successful join adds a reconnect secret. Refresh the
         // daemon's live channel set immediately; waiting for restart
         // would make the persisted ceiling correct but unreachable.
-        *devices = host.devices_load();
+        *devices = host.secret_holders();
         // Keep the enrollment channel if we hold it (the arm-gate
         // owns adding and dropping it) and put the meeting points
         // first, inside the server's channel cap. This rebuild is

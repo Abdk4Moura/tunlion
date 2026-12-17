@@ -1445,6 +1445,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "spake2",
+ "tunlion-source-scan",
  "wasm-bindgen",
  "zeroize",
 ]
@@ -4446,6 +4447,7 @@ dependencies = [
  "tunlion-peerloop",
  "tunlion-proto",
  "tunlion-signal",
+ "tunlion-source-scan",
  "tunlion-transfer",
  "tunlion-transport",
  "unicode-width",
@@ -4501,6 +4503,7 @@ dependencies = [
  "tunlion-owner-proof",
  "tunlion-peerloop",
  "tunlion-signal",
+ "tunlion-source-scan",
  "tunlion-transport",
  "uniffi",
  "zeroize",
@@ -4512,8 +4515,10 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "filament-id",
+ "ring",
  "serde_json",
  "tunlion-overlay",
+ "tunlion-source-scan",
 ]
 
 [[package]]
@@ -4587,6 +4592,7 @@ dependencies = [
  "sha2 0.11.0",
  "smoltcp",
  "subtle",
+ "tempfile",
  "tokio",
  "tunlion-access",
  "tunlion-fleet",
@@ -4596,6 +4602,7 @@ dependencies = [
  "tunlion-owner-proof",
  "tunlion-proto",
  "tunlion-signal",
+ "tunlion-source-scan",
  "tunlion-transfer",
  "tunlion-transport",
  "unicode-normalization",
@@ -4635,6 +4642,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunlion-source-guards"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "tunlion-source-scan",
+]
+
+[[package]]
+name = "tunlion-source-scan"
+version = "0.0.0"
+
+[[package]]
 name = "tunlion-transfer"
 version = "0.1.0"
 
@@ -4653,6 +4672,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "secret-write",
  "serde_json",
  "sha2 0.11.0",
  "socket2 0.5.10",
@@ -4660,6 +4680,7 @@ dependencies = [
  "tokio-rustls",
  "tunlion-lan",
  "tunlion-signal",
+ "tunlion-source-scan",
  "webrtc",
 ]
 

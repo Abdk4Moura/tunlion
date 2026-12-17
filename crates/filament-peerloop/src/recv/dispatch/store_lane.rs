@@ -94,7 +94,6 @@ pub(super) enum StoreDone {
     /// A pushed roster was judged and, if newer, stored. `Ok(true)` means it
     /// was accepted; the loop sweeps revocations and re-drives the fleet
     /// hellos that waited for a roster listing them.
-    RosterStored { epoch: u64, result: std::result::Result<bool, String> },
     /// A receive completion ran (`start_completion`). The loop answers the
     /// sender only now: the delivery-ack after the durable write, the
     /// whole-file check and the rename; a refusal or a re-fetch otherwise.
@@ -114,6 +113,8 @@ pub(super) enum StoreDone {
         newly_cut_devices: Vec<[u8; 32]>,
         tamper_alert: Option<(String, String, u64)>,
         propagate_to: Vec<(String, Value)>,
+        /// What the peer's message proved it holds (a waiting `access-sync`).
+        covers: crate::access_store::PeerCovers,
     },
     /// Outbound gossip fingerprint messages prepared off the loop.
     GossipOutbound {
@@ -183,6 +184,9 @@ pub(super) enum L3AnnounceOutcome {
     /// The access engine does not count the announcing device a member, and
     /// the link has no pair secret of its own: presence buys no route.
     RefuseNotMember { message: String },
+    /// A member that joined with a group key: its announce is no refusal and
+    /// it gets no overlay route.
+    MemberNoRoute { message: String },
 }
 
 /// One checked announce, carried from the handler to its completion.

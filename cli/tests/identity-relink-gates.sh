@@ -72,7 +72,7 @@ if isinstance(d, dict):
 print(" ".join(sorted(x["name"] for x in d)))' 2>/dev/null; }
 
 mkdir -p "$WORK/A" "$WORK/p9b"
-A setup --posture files --primary-device --name alpha --phrase-out "$WORK/A/rec.txt" --yes >/dev/null 2>&1 || { echo "init failed"; exit 2; }
+A setup --posture files --primary-device --name alpha --phrase-out "$WORK/A.rec.txt" --yes >/dev/null 2>&1 || { echo "init failed"; exit 2; }
 A up --detach --dir "$WORK/Adrop" >"$WORK/upA.log" 2>&1 || { echo "owner daemon did not start"; cat "$WORK/upA.log"; exit 2; }
 A add --for p9b --out "$WORK/inv1.txt" --yes >"$WORK/add1.log" 2>&1 || { echo "add failed"; cat "$WORK/add1.log"; exit 2; }
 B join --invite-file "$WORK/inv1.txt" --name p9b --no-interactive >"$WORK/join1.log" 2>&1 \

@@ -85,7 +85,7 @@ use crate::identity::resolve_peer_identity;
 use crate::limits::{MAX_ATTEMPTS, REJOIN_WINDOW};
 #[cfg(test)]
 use crate::limits::{FLEET_LINK_NAME, STALL_MAX_REPAIRS};
-use crate::link_manager::{LinkObs, Placement, Work, peer_present, place};
+use crate::link_manager::{LinkObs, Placement, Work, place};
 use crate::present::{NoScreen, Presentation};
 use crate::test_hooks;
 use filament_cap::capability::{BindingStrength, IdentityState, PrincipalKind};
@@ -239,7 +239,7 @@ pub struct LanBinding {
 ///   case-insensitively, secret exactly) — a forgotten or re-paired device
 ///   matches nothing;
 /// * the secret must not be in the session's revoked set;
-/// * `record_revoked` must say the matching record is live. `devices_load`
+/// * `secret_revoked` must say the matching record is live. `devices_load`
 ///   deliberately KEEPS revoked rows with their secret, so this is the
 ///   authoritative check that fails closed before the next revocation sweep.
 ///
@@ -249,7 +249,7 @@ pub fn authenticated_lan_device_name<'a, S: std::hash::BuildHasher>(
     binding: Option<&LanBinding>,
     devices: &'a [(String, String)],
     revoked: &HashSet<String, S>,
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> Option<&'a str> {
     let (bound_name, secret) = binding?.device.as_ref()?;
     if secret.is_empty() || revoked.contains(secret) {
@@ -264,7 +264,7 @@ pub fn authenticated_lan_device_name<'a, S: std::hash::BuildHasher>(
                 // can be displayed/re-enabled. A revoked record is not a live
                 // authority: resolution and consent fail closed NOW, not at the
                 // next sweep.
-                && !record_revoked(entry.0.as_str())
+                && !secret_revoked(entry.1.as_str())
         })
         .map(|entry| entry.0.as_str())
 }
@@ -353,7 +353,7 @@ mod lan_resolution_tests {
     #[test]
     fn a_revoked_record_with_a_retained_secret_resolves_nothing() {
         let devices = store(&[("laptop", "s1")]);
-        let revoked_record = |name: &str| name.eq_ignore_ascii_case("Laptop");
+        let revoked_record = |secret: &str| secret == "s1";
         assert_eq!(
             authenticated_lan_device_name(
                 Some(&device_binding("laptop", "s1")),
@@ -517,6 +517,12 @@ pub struct Link {
     /// a pid is one signaling session, so one process.
     pub peer_daemon: bool,
     /// Identity cert device_pub (set when identity-expose is verified).
+    /// Only the identity machine (conn, identity, access_gate) reads this
+    /// field; everyone else asks [`crate::access_gate::peer_device_key`] (a
+    /// decision), [`crate::access_gate::link_named_keys`] (a teardown sweep) or
+    /// [`Link::claimed_key`] (the key the identity machine holds, proven or
+    /// not, for the caller that checks the binding itself). A guard test keeps
+    /// it so.
     pub identity_device_pub: Option<[u8; 32]>,
     /// The device key this link proved by a verified overlay announce: the
     /// announce is signed by the overlay key (which is the device key) over
@@ -558,6 +564,55 @@ pub struct Link {
 }
 
 impl Link {
+    /// The device key the identity machine holds for this link, whether or not
+    /// it is proven on this link. NOT an authenticated key: a decision asks
+    /// `access_gate::peer_device_key`, a teardown sweep `link_named_keys`. Use
+    /// this only where the caller checks the binding (`identity_binding`,
+    /// `gate_binding`) itself, and say so at the call.
+    pub fn claimed_key(&self) -> Option<[u8; 32]> {
+        self.identity_device_pub
+    }
+
+    /// The key this link names for a TEARDOWN SWEEP (a cut, a revocation, a
+    /// lapsed access, a superseded link): any claim, proven or not, because a
+    /// link that names a revoked key must close whatever its proof state. A
+    /// decision never reads this (`access_gate::peer_device_key`).
+    pub fn swept_key(&self) -> Option<[u8; 32]> {
+        self.identity_device_pub
+    }
+
+    /// The key of a link a verified fleet hello admitted (no possession proof
+    /// is recorded for it: the hello's certificate check is the proof).
+    pub fn fleet_admitted_key(&self) -> Option<[u8; 32]> {
+        self.fleet_admitted().then_some(self.identity_device_pub).flatten()
+    }
+
+    /// Was this link's identity proven by possession of the key on this link?
+    /// The one place that compares the binding.
+    pub fn is_proven(&self) -> bool {
+        self.identity_binding == BindingStrength::Proven
+    }
+
+    /// The device key this link PROVED by possession, or `None` while the
+    /// proof is absent, inferred, or lost. Not a decision about the device
+    /// (that is `access_gate::peer_device_key`): the key a challenge, a cert
+    /// renewal or a remember may be bound to.
+    pub fn proved_key(&self) -> Option<[u8; 32]> {
+        self.is_proven().then_some(self.identity_device_pub).flatten()
+    }
+
+    /// The pair secret this link is paired by: the one it expects (a dial, or
+    /// a verified pair proof), else the one its authenticated LAN device
+    /// binding holds. The record behind it is found by this secret, never by
+    /// the name the link shows.
+    pub fn pair_secret(&self) -> Option<&str> {
+        self.expected_secret
+            .as_ref()
+            .map(|(_, s)| s.as_str())
+            .or_else(|| self.lan_binding.as_ref().and_then(|b| b.device.as_ref()).map(|(_, s)| s.as_str()))
+            .filter(|s| !s.is_empty())
+    }
+
     /// The name to SHOW for this peer. A known device proves into its local
     /// petname (`verified_name`); show that, so one device reads consistently as
     /// (e.g.) `dvps` everywhere instead of flipping between the petname and the
@@ -596,9 +651,9 @@ impl Link {
         &self,
         devices: &'a [(String, String)],
         revoked: &HashSet<String, S>,
-        record_revoked: &dyn Fn(&str) -> bool,
+        secret_revoked: &dyn Fn(&str) -> bool,
     ) -> Option<&'a str> {
-        authenticated_lan_device_name(self.lan_binding.as_ref(), devices, revoked, record_revoked)
+        authenticated_lan_device_name(self.lan_binding.as_ref(), devices, revoked, secret_revoked)
     }
 
     /// The exact device secret this link is bound to: a pair-secret hypothesis,
@@ -640,6 +695,17 @@ impl Link {
         self.identity_state = IdentityState::Resolved;
         self.identity_cert_expires = Some(expires);
         self.principal_kind = PrincipalKind::FleetSibling;
+    }
+
+    /// A key the access store counts a member (not one of the owner's devices)
+    /// proved on this link by a hello: the link's identity is that key, found
+    /// by key like any other. No fleet standing, no owner, no end of its own:
+    /// the store ends a membership, and the cut closes the link.
+    pub fn bind_mesh_member_key(&mut self, device_pub: [u8; 32]) {
+        self.identity_device_pub = Some(device_pub);
+        self.identity_binding = BindingStrength::Proven;
+        self.identity_state = IdentityState::Resolved;
+        self.announced_device_pub = Some(device_pub);
     }
 
     /// Identity bound by a verified fleet-hello: Proven possession of a cert
@@ -939,6 +1005,7 @@ pub struct Conn {
     pub to_filter: Option<String>,
     pub links: SimHashMap<String, Link>,
     heartbeat: crate::link_manager::liveness::Registry,
+    pass_gap: heartbeat::PassGap,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1087,10 +1154,10 @@ impl Drop for StoreViewScope {
 #[derive(Debug, Clone, Default)]
 pub struct StoreView {
     pub devices: Vec<(String, String)>,
-    pub revoked_records: HashSet<String>,
+    pub revoked_secrets: HashSet<String>,
     pub fleet_rv_present: bool,
-    /// What identity resolution reads, per paired device name, when the read
-    /// was made for an event that adopts a link (`read_with_identity`).
+    /// What identity resolution reads, per pair secret, when the read was made
+    /// for an event that adopts a link (`read_with_identity`).
     pub identity: Option<HashMap<String, IdentityFacts>>,
     /// The store files themselves, when the read was made for an event whose
     /// handler decides through host reads too (a file offer's transfer gate):
@@ -1113,11 +1180,11 @@ pub struct IdentityFacts {
 impl StoreView {
     /// Read the view. Blocking: a store read per fact.
     pub fn read(host: &dyn HostServices) -> Self {
-        let devices = host.devices_load();
-        let revoked_records = host.revoked_record_names(&devices);
+        let devices = host.secret_holders();
+        let revoked_secrets = host.revoked_secrets();
         StoreView {
             devices,
-            revoked_records,
+            revoked_secrets,
             fleet_rv_present: host.fleet_rv_present(),
             identity: None,
             files: None,
@@ -1128,14 +1195,15 @@ impl StoreView {
     /// event that adopts a link. Blocking.
     pub fn read_with_identity(host: &dyn HostServices) -> Self {
         let mut view = Self::read(host);
-        let identity = view
-            .devices
-            .iter()
-            .map(|(name, _)| {
-                let cert = host.device_cert_for(name);
+        let identity = host
+            .pairings()
+            .into_iter()
+            .map(|p| {
+                let key = p.key();
+                let cert = host.cert_for_key(&key);
                 let principal = cert.as_ref().map(|c| host.persisted_principal_for_cert(c));
-                let proves_key = host.device_proves_key(name);
-                (name.clone(), IdentityFacts { cert, ceiling: host.principal_ceiling_for(name), principal, proves_key })
+                let proves_key = host.pairing_proves_key(&key);
+                (p.secret, IdentityFacts { cert, ceiling: host.principal_ceiling_for_key(&key), principal, proves_key })
             })
             .collect();
         view.identity = Some(identity);
@@ -1164,7 +1232,7 @@ impl Conn {
     pub fn store_devices(&self) -> Vec<(String, String)> {
         match &self.store_view() {
             Some(v) => v.devices.clone(),
-            None => self.host.devices_load(),
+            None => self.host.secret_holders(),
         }
     }
 
@@ -1172,10 +1240,10 @@ impl Conn {
     /// when one is set (a name it does not hold as paired has no revoked
     /// record there, which every caller also requires of a binding), else
     /// read now.
-    pub fn store_record_revoked(&self, name: &str) -> bool {
+    pub fn store_secret_revoked(&self, secret: &str) -> bool {
         match &self.store_view() {
-            Some(v) => v.revoked_records.contains(name),
-            None => self.host.device_record_revoked(name),
+            Some(v) => v.revoked_secrets.contains(secret),
+            None => self.host.revoked_secrets().contains(secret),
         }
     }
 
@@ -1230,7 +1298,7 @@ pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
 
 pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transport>)> {
     let devices = conn.store_devices();
-    warm_link_for_in(conn, peer, &devices, &|name: &str| conn.store_record_revoked(name))
+    warm_link_for_in(conn, peer, &devices, &|secret: &str| conn.store_secret_revoked(secret))
 }
 
 impl Conn {
@@ -1270,7 +1338,7 @@ impl Conn {
         // A record whose pair secret its own page can read (a browser,
         // `provesKey`) is proved only by the key-possession gate; a pair-secret
         // proof says nothing about the device there.
-        if self.host.device_proves_key(name.as_str()) {
+        if self.host.proves_key_for_secret(secret.as_str()) {
             return false;
         }
         if !self.link_matches_device(pid, name.as_str(), secret.as_str()) {
@@ -1280,7 +1348,7 @@ impl Conn {
         // When the store holds the target's key, the proved key must BE that
         // key. Hosts that expose no certificate fall back to "an authenticated
         // key over the target's secret", which is the binding the proof made.
-        match self.host.device_cert_for(name.as_str()) {
+        match self.host.pairing_by_secret(secret.as_str()).and_then(|p| self.host.cert_for_key(&p.key())) {
             Some(cert) => proven == Some(cert.device_pub),
             None => proven.is_some(),
         }
@@ -1294,6 +1362,14 @@ impl Conn {
         Some((l.generation, l.transport_id))
     }
 
+    /// A key the access store counts a member proved on `pid` by a hello: the
+    /// link's identity is that key (`Link::bind_mesh_member_key`).
+    pub fn bind_mesh_member(&mut self, pid: &str, key: [u8; 32]) {
+        if let Some(l) = self.links.get_mut(pid) {
+            l.bind_mesh_member_key(key);
+        }
+    }
+
     /// A verified overlay announce on `pid` proved `key` (the overlay key is
     /// the device key). Recorded on the link so the access engine can decide
     /// on it and a warm request can be placed by it; a link that already
@@ -1301,6 +1377,17 @@ impl Conn {
     pub fn note_announced_key(&mut self, pid: &str, key: [u8; 32]) {
         if let Some(l) = self.links.get_mut(pid) {
             l.announced_device_pub = Some(key);
+        }
+    }
+
+    /// A verified `l3-announce` proves possession of its key on this link's
+    /// channel: when the link has proved no key yet, that is its key. A key the
+    /// link already proved is never replaced.
+    pub fn prove_key_from_announce(&mut self, pid: &str, key: [u8; 32]) {
+        if let Some(l) = self.links.get_mut(pid) {
+            if l.identity_device_pub.is_none() {
+                l.bind_mesh_member_key(key);
+            }
         }
     }
 
@@ -1316,20 +1403,23 @@ impl Conn {
     }
 }
 
-/// Whether `link` may carry what is meant for the device recorded as `name`:
-/// always, unless that record's key proves itself (`provesKey`, a browser),
+/// Whether `link` may carry what is meant for the device its pair secret
+/// names: always, unless that record's key proves itself (`provesKey`, a browser),
 /// in which case only a link that proved exactly that key by possession, on
 /// the DTLS fingerprints it has now (`current`: ours, theirs).
 pub fn link_proves_recorded_key(
     host: &dyn HostServices,
     link: &Link,
-    name: &str,
     current: Option<(&str, &str)>,
 ) -> bool {
-    if !host.device_proves_key(name) {
+    let Some(secret) = link.pair_secret() else { return true };
+    if !host.proves_key_for_secret(secret) {
         return true;
     }
-    let Some(key) = host.device_cert_for(name).map(|c| c.device_pub) else { return false };
+    // Fail closed: a provesKey record with no bound key gates every link shut.
+    let Some(key) = host.pairing_by_secret(secret).and_then(|p| host.cert_for_key(&p.key())).map(|c| c.device_pub) else {
+        return false;
+    };
     let same_link = match (&link.identity_proven_fps, current) {
         (Some((a, b)), Some((c, d))) => same_fps((a, b), (c, d)),
         _ => false,
@@ -1347,16 +1437,16 @@ pub fn same_fps(x: (&str, &str), y: (&str, &str)) -> bool {
 }
 
 /// [`warm_link_for`] against a snapshot of the device store: `devices` as
-/// `devices_load` returned it and `record_revoked` answering from the same
+/// `devices_load` returned it and `secret_revoked` answering from the same
 /// read. Touches no store file, so a daemon loop that planned the snapshot
 /// off the loop can ask it inline.
 pub fn warm_link_for_in(
     conn: &Conn,
     peer: &str,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> Option<(String, Arc<dyn Transport>)> {
-    with_link_observations(conn, devices, record_revoked, |links| {
+    with_link_observations(conn, devices, secret_revoked, |links| {
         match place(Work::Interactive, peer, links) {
             Placement::Reuse { pid } => {
                 let t = conn.links.get(&pid)?.transport.clone()?;
@@ -1364,18 +1454,6 @@ pub fn warm_link_for_in(
             }
             Placement::Establish => None,
         }
-    })
-}
-
-/// Does link `pid` reach `peer`, by the one rule placement uses
-/// ([`warm_link_for_in`]): its proven name, an exact authenticated LAN
-/// reservation, or the key name of the key it authenticated. A reach probe is
-/// answered on the link it was placed on, so the pong is matched with this and
-/// not with a second spelling of the link's name.
-pub fn link_reaches(conn: &Conn, pid: &str, peer: &str) -> bool {
-    let devices = conn.store_devices();
-    with_link_observations(conn, &devices, &|name: &str| conn.store_record_revoked(name), |links| {
-        links.iter().any(|l| l.pid == pid && crate::link_manager::reaches_peer(l, peer))
     })
 }
 
@@ -1388,9 +1466,9 @@ pub fn link_reaches_in(
     conn: &Conn,
     peer: &str,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
 ) -> bool {
-    with_link_observations(conn, devices, record_revoked, |links| {
+    with_link_observations(conn, devices, secret_revoked, |links| {
         links.iter().any(|l| crate::link_manager::eligible(l, peer))
     })
 }
@@ -1400,7 +1478,7 @@ pub fn link_reaches_in(
 fn with_link_observations<R>(
     conn: &Conn,
     devices: &[(String, String)],
-    record_revoked: &dyn Fn(&str) -> bool,
+    secret_revoked: &dyn Fn(&str) -> bool,
     f: impl FnOnce(&[LinkObs<'_>]) -> R,
 ) -> R {
     // Eligibility is "do I know WHO this link reaches", because the caller is
@@ -1425,7 +1503,7 @@ fn with_link_observations<R>(
             (
                 pid.as_str(),
                 l,
-                l.authenticated_device_name(devices, &conn.builds.revoked_bindings, record_revoked)
+                l.authenticated_device_name(devices, &conn.builds.revoked_bindings, secret_revoked)
                     .map(str::to_string),
             )
         })
@@ -1499,6 +1577,7 @@ impl Conn {
             to_filter,
             links: SimHashMap::default(),
             heartbeat: crate::link_manager::liveness::Registry::default(),
+            pass_gap: heartbeat::PassGap::default(),
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,
@@ -1534,7 +1613,6 @@ impl Conn {
                 flap_params: stall::direct_flap_params(),
                 flap_committed: SimHashSet::default(),
                 departed: SimHashSet::default(),
-                proven_uids: SimHashMap::default(),
             },
             direct_ok: direct_permitted(relay_only, direct_ok),
             local_port: None,
@@ -1686,35 +1764,27 @@ impl Conn {
     ///
     /// Two constraints keep the old behaviour where it was earning its keep:
     ///
-    /// * A dead, absent or half-closed transport is never kept. `peer_present`
-    ///   additionally rejects a relay link that stopped hearing the peer: relay
-    ///   has no QUIC keepalive, only the 5 s application keepalive, so 8 s of
-    ///   silence is a dead path (the relay stale window is owned by the link
-    ///   manager, not repeated here).
+    /// * Only a link at the registry's Up verdict is kept: a dead, closed,
+    ///   half-closed or silent transport is never Up, so none is kept.
     /// * A transfer that is IN FLIGHT is protected only while it is moving. If
     ///   it has gone quiet, the reconnect is the recovery path: that is the
     ///   frozen-receiver supersede gate 11 asserts. Without this clause an idle
     ///   shell and a SIGSTOPped receiver would look identical here.
     ///
-    /// The deferral is bounded by the transport, not by a timer we invent.
-    /// Direct QUIC closes a departed peer at its 21 s idle timeout (7 s
-    /// keepalive); a relay path stops passing `peer_present` after 8 s without
-    /// the peer's keepalive. The daemon's 8 s dead-link sweep then drops the
-    /// link and the next KnownPeer/warm-hold tick rebuilds it under the new sid.
-    /// A fixed grace shorter than the idle lifetime would recreate this bug; a
-    /// longer one would be an arbitrary number of minutes.
+    /// The deferral is bounded by the verdict: a peer that stops answering
+    /// heartbeats reads Suspect after 6 s and Down after 9 s, and the next
+    /// KnownPeer/warm-hold tick rebuilds the link under the new sid.
     fn old_link_survives_reconnect(&self, pid: &str) -> bool {
         let Some(l) = self.links.get(pid) else {
             return false;
         };
-        let Some(t) = l.transport.as_ref() else {
+        if l.transport.is_none() {
             return false;
-        };
-        // `is_alive` and `is_dead` answer different questions on a direct link:
-        // a primary whose peer ended its send half is still "alive" for writes
-        // but can never receive again, so it must not survive a reconnect.
-        let alive = t.is_alive() && !t.is_dead();
-        let usable = alive && peer_present(alive, l.direct, t.heard_ms(), t.idle_ms());
+        }
+        // The registry's verdict, and nothing read off the transport here: Up
+        // means the peer's daemon answered a heartbeat within the window, and
+        // a transport that is closed, dead or half-closed is never Up.
+        let usable = matches!(self.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. });
         if !usable {
             return false;
         }
@@ -1836,6 +1906,31 @@ impl Conn {
             .filter(|pending| pending.ephemeral)
             .map(|pending| pending.attempt);
         self.code_session = Some(CodeSession::new(sid, fingerprints, secret, promote_attempt));
+    }
+
+    /// Bind the confirmed ceremony as the code session of the link held under
+    /// `pid`, whichever transport it is on: a WebRTC link by the DTLS
+    /// fingerprints its confirmation bound, a direct QUIC link by the attempt
+    /// and secret (`CodeTransport::Direct` judges those; it has no
+    /// fingerprints, so none are recorded). Once; `false` while the link or
+    /// its fingerprints are not there yet.
+    pub async fn bind_ceremony_session(&mut self, pid: &str, secret: &str) -> bool {
+        if self.code_session.is_some() {
+            return true;
+        }
+        let fps = match self.links.get(pid) {
+            None => return false,
+            Some(l) if l.direct => (String::new(), String::new()),
+            Some(l) => match &l.peer {
+                Some(p) => match p.fingerprints().await {
+                    Some(fps) => fps,
+                    None => return false,
+                },
+                None => return false,
+            },
+        };
+        self.bind_code_session(pid, (&fps.0, &fps.1), secret);
+        true
     }
 
     /// Code authority for `pid` on its CURRENT link (`code_authority_check`):
@@ -2347,7 +2442,7 @@ impl Conn {
             return;
         }
         // The link's queued events are discarded with its stream.
-        let (old, _events) = self.unlink(pid);
+        let (old, _events) = self.unlink(pid, &format!("{reason:?}"));
         if let Some(old) = old {
             close_dropped_link(old);
         }
@@ -2386,7 +2481,7 @@ impl Conn {
     /// transport to carry it, in which case this is a plain `drop_link`).
     #[track_caller]
     pub fn drop_link_after_refusal(&mut self, pid: &str, mut frame: Value) -> bool {
-        let (old, events) = self.unlink(pid);
+        let (old, events) = self.unlink(pid, "refused: the link was told it is revoked");
         let Some(mut old) = old else {
             return false;
         };
@@ -2466,8 +2561,33 @@ impl Conn {
     /// queued on it.
     #[track_caller]
     #[track_caller]
-    fn unlink(&mut self, pid: &str) -> (Option<Link>, Option<LinkEvents>) {
-        self.unlink_inner(pid, true)
+    fn unlink(&mut self, pid: &str, why: &str) -> (Option<Link>, Option<LinkEvents>) {
+        self.unlink_inner(pid, true, why)
+    }
+
+    /// What the daemon says of a link, in one place: who it is (the name it
+    /// was filed under, the name it proved, the key it authenticated), what
+    /// it rides, and which generation. The identity part of every link line.
+    pub(crate) fn link_facts(&self, pid: &str, link: &Link) -> String {
+        let key = crate::access_gate::peer_device_key(link)
+            .map(|k| crate::device_ref::DeviceRef::for_key(&k, None).key_name);
+        format!(
+            "pid={pid} name={:?} verified={:?} key={} route={} direct={} gen={} age={}s",
+            link.name,
+            link.verified_name,
+            key.as_deref().unwrap_or("none"),
+            link.direct_route,
+            link.direct,
+            link.generation,
+            link.established_at.map_or(0, |t| t.elapsed().as_secs()),
+        )
+    }
+
+    /// A link was filed. Said once, at info, by every path that files one.
+    pub(crate) fn note_link_open(&self, pid: &str, how: &str) {
+        if let Some(link) = self.links.get(pid) {
+            self.log.say(&format!("link opened ({how}): {}", self.link_facts(pid, link)));
+        }
     }
 
     /// `cancel_builds=false` is the install path: the completing build is
@@ -2478,6 +2598,7 @@ impl Conn {
         &mut self,
         pid: &str,
         cancel_builds: bool,
+        why: &str,
     ) -> (Option<Link>, Option<LinkEvents>) {
         // #892: every link leaves through here, so this is where a direct
         // path's end is counted (early loss, proof, or nothing).
@@ -2544,6 +2665,11 @@ impl Conn {
             self.retire_direct_ownership(pid, attempt);
         }
         let old = self.links.remove(pid);
+        if let Some(l) = old.as_ref() {
+            // Every link leaves through here, so this is the one place a
+            // close says why.
+            self.log.say(&format!("link closed ({why}): {}", self.link_facts(pid, l)));
+        }
         if old.is_some() {
             // Its lockdown waiters wake now, and what it said of its lockdown
             // goes with it.
@@ -2830,7 +2956,7 @@ impl Conn {
                 // Candidate gathering (public_ip probe + srflx) runs off the
                 // loop (`gather_and_offer`), so arming the warm dial returns at
                 // once and is never cut short half-way.
-                self.start_direct(&pid, petname, secret).await;
+                self.start_direct(&pid, secret).await;
                 self.note_binding(&pid, (petname.clone(), secret.clone()));
             }
             let result = self.establish_as(info, None).await;
@@ -3641,7 +3767,7 @@ mod relay_privacy_tests {
                 Arc::new(crate::host::NoHost),
             );
             assert!(!conn.direct_ok, "relay mode must not keep direct_ok");
-            conn.start_direct("peer-sid", "peer", "00").await;
+            conn.start_direct("peer-sid", "00").await;
             conn.start_direct_fleet("peer-sid", "00").await;
             let _ = conn
                 .start_direct_promote("peer-sid", "peer", "00", PromoteRole::Lead, true)
@@ -3702,7 +3828,7 @@ mod relay_privacy_tests {
             conn.roster
                 .insert(pid.to_string(), json!({ "id": pid, "direct": false }));
             conn.direct.webrtc_only.insert(pid.to_string());
-            conn.start_direct(pid, "web", "00").await;
+            conn.start_direct(pid, "00").await;
             assert!(
                 conn.direct_pending.is_empty(),
                 "a browser peer armed the direct-QUIC ladder"

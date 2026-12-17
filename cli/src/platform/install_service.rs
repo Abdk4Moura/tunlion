@@ -72,11 +72,18 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     let exe_path = std::env::current_exe()?;
     let exe = exe_path.display().to_string();
     let user = crate::platform::current_username().unwrap_or_else(|| "root".into());
-    let home = std::env::var("HOME").unwrap_or_else(|_| format!("/home/{user}"));
+    let lend = crate::platform::lend_from_argv(argv);
+    let posture = crate::platform::service_posture(&user, &lend);
+    let home = match &posture {
+        crate::platform::Posture::Account(a) if *a == user => std::env::var("HOME").unwrap_or_else(|_| format!("/home/{user}")),
+        crate::platform::Posture::Account(a) => format!("/home/{a}"),
+        crate::platform::Posture::Root => "/root".to_string(),
+    };
+    ui::say(&format!("  {}", crate::platform::posture_words(&posture, &lend)));
 
     let exec_start = crate::platform::systemd_exec_start(&exe_path, argv);
 
-    let unit = crate::platform::systemd_system_unit(&user, &home, &exec_start);
+    let unit = crate::platform::systemd_system_unit(&posture, &home, &exec_start);
     // The unit file, and every systemctl/journalctl/sudoers reference below,
     // name crate::platform::SYSTEMD_UNIT (`tunlion`).
     let unit_path = "/etc/systemd/system/tunlion.service";
@@ -124,9 +131,16 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     // actions, so the unit that runs as the user can register device names.
     // Written BEFORE the unit (re)starts, so the daemon's first registration
     // already finds it.
-    let polkit_rule = crate::platform::polkit_resolved_rule(&user);
-    let wrote_polkit = write_root_file(am_root, crate::platform::POLKIT_RESOLVED_RULE_PATH, &polkit_rule);
-    if wrote_polkit {
+    // (A root service needs no rule.)
+    let runs_as = match &posture {
+        crate::platform::Posture::Account(a) => Some(a.clone()),
+        crate::platform::Posture::Root => None,
+    };
+    let wrote_polkit = match &runs_as {
+        Some(a) => write_root_file(am_root, crate::platform::POLKIT_RESOLVED_RULE_PATH, &crate::platform::polkit_resolved_rule(a)),
+        None => true,
+    };
+    if wrote_polkit && runs_as.is_some() {
         let _ = run_priv(&["chmod", "644", crate::platform::POLKIT_RESOLVED_RULE_PATH]);
     } else {
         ui::say(&format!("  (could not write {}: device names will not resolve system-wide)", crate::platform::POLKIT_RESOLVED_RULE_PATH));

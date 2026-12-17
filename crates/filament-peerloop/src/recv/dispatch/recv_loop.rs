@@ -125,6 +125,48 @@ pub(super) struct FleetLinks {
 }
 
 /// Forgets and revokes: what the last sweep saw, who waits for the next,
+/// A membership change being CONFIRMED (CLI `access-sync`): the request is
+/// answered when every link the daemon told has sent back a fingerprint equal
+/// to its own (the member applied the change), or the link is gone. No timer:
+/// the two events are the only ways it ends.
+pub(super) struct AccessSyncWaiter {
+    pub(super) req: Req,
+    /// The links told and not yet heard from: pid -> the device's key.
+    pub(super) pending: std::collections::BTreeMap<String, [u8; 32]>,
+    pub(super) confirmed: Vec<[u8; 32]>,
+    pub(super) lost: Vec<[u8; 32]>,
+    /// Links the sync closed (members it cut).
+    pub(super) closed: usize,
+}
+
+impl AccessSyncWaiter {
+    /// `pid` sent a fingerprint that equals ours: its member holds the change.
+    pub(super) fn note_covered(&mut self, pid: &str) {
+        if let Some(key) = self.pending.remove(pid) {
+            self.confirmed.push(key);
+        }
+    }
+
+    /// Links that died before they answered count as not told.
+    pub(super) fn note_gone(&mut self, is_live: impl Fn(&str) -> bool) {
+        let gone: Vec<String> = self.pending.keys().filter(|p| !is_live(p)).cloned().collect();
+        for pid in gone {
+            if let Some(key) = self.pending.remove(&pid) {
+                self.lost.push(key);
+            }
+        }
+    }
+
+    pub(super) fn done(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(super) fn reply_json(&self) -> Value {
+        let hexes = |keys: &[[u8; 32]]| keys.iter().map(hex::encode).collect::<Vec<_>>();
+        json!({ "ok": true, "closed": self.closed, "confirmed": hexes(&self.confirmed), "lost": hexes(&self.lost) })
+    }
+}
+
 /// and the channels, secrets and peers it ended.
 pub(super) struct Revocation {
     pub(super) revocation_snap: Option<(String, String)>,
@@ -134,6 +176,7 @@ pub(super) struct Revocation {
     pub(super) forgotten_channels: HashSet<String>,
     pub(super) unrecognized_pids: HashSet<String>,
     pub(super) revocation_waiters: Vec<Req>,
+    pub(super) access_sync_waiters: Vec<AccessSyncWaiter>,
     pub(super) revocation_reads: Arc<dyn crate::recv::ports::RevocationReads>,
 }
 
@@ -221,6 +264,10 @@ pub(super) struct MeshState {
     /// A new Up generation rebinds; cleanup for any other generation is inert.
     #[cfg(feature = "mesh")]
     pub(super) l3_bound: HashMap<String, u64>,
+    /// The announce sequence last judged again for a peer that was no member
+    /// when it announced (`l3_rejudge`).
+    #[cfg(feature = "mesh")]
+    pub(super) l3_rejudged: HashMap<String, u64>,
     #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
     pub(super) l3_status_json: Value,
@@ -251,17 +298,18 @@ pub(super) struct Ticks {
     pub(super) last_link_health: Instant,
     pub(super) last_liveness_observe: Instant,
     pub(super) last_sweep: Instant,
-    pub(super) sweep_job: Option<tokio::task::JoinHandle<(usize, Option<String>)>>,
+    pub(super) sweep_job: Option<tokio::task::JoinHandle<usize>>,
     pub(super) lan_state_job: Option<tokio::task::JoinHandle<()>>,
     pub(super) lan_round_planning: Option<Instant>,
     pub(super) lan_beacon_planning: HashMap<String, Instant>,
-    pub(super) delisted_problem_said: bool,
     pub(super) last_renewal_check: Instant,
     pub(super) last_route_reconcile: Instant,
     pub(super) last_wg_check: Instant,
-    pub(super) last_roster_push: Instant,
     pub(super) last_gossip: Instant,
     pub(super) gossip_cursor: usize,
+    /// The transport each link was last sent a fingerprint hello on: one
+    /// hello per link instance, decided in one place (`link_sync`).
+    pub(super) hello_sent: std::collections::HashMap<String, u64>,
     pub(super) settle_ticks: u32,
 }
 
@@ -330,6 +378,9 @@ impl RecvLoop<'_> {
         // redial intent acts at once (revalidated there), not at the next
         // warm-hold scan.
         let intents = self.conn.observe_heartbeats();
+        if let Some(l3) = self.mesh.l3.as_ref() {
+            l3.note_link_verdicts(self.conn.link_verdicts());
+        }
         for intent in &intents {
             if self.conn.heartbeat_redial_is_current(intent) {
                 self.log.debug(&format!(
@@ -393,8 +444,8 @@ impl RecvLoop<'_> {
         self.wg_reconcile().await;
         self.route_reconcile().await;
         self.cert_renewal().await;
-        self.roster_push();
         self.note_link_attempts();
+        self.link_sync();
         self.object_gossip();
         self.mount_health().await;
         self.lan_dial().await;
@@ -408,5 +459,55 @@ impl RecvLoop<'_> {
         self.state_ping();
         self.owner_ask_push().await;
         Ok(())
+    }
+}
+
+/// Answer the `access-sync` requests that have nothing left to wait for: every
+/// link told has answered or is gone.
+pub(super) fn answer_finished_access_syncs(
+    waiters: &mut Vec<AccessSyncWaiter>,
+    conn: &crate::conn::Conn,
+) {
+    for w in waiters.iter_mut() {
+        w.note_gone(|pid| conn.links.contains_key(pid));
+    }
+    let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(waiters).into_iter().partition(AccessSyncWaiter::done);
+    *waiters = waiting;
+    for w in done {
+        let body = w.reply_json();
+        tokio::spawn(async move { w.req.reply(&body).await });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod access_sync_waiter_tests {
+    use super::*;
+
+    /// A membership change is confirmed by the members' answers or ended by
+    /// their links' death, nothing else: a link that dies before answering is
+    /// reported lost (not told), one that answered is confirmed, and the
+    /// request is not finished while a live link has not answered.
+    #[tokio::test]
+    async fn a_link_that_dies_before_it_answers_is_not_told() {
+        let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let pending = [("pa".to_string(), a), ("pb".to_string(), b), ("pc".to_string(), c)].into_iter().collect();
+        let mut w = AccessSyncWaiter {
+            req: Req { kind: crate::control::ReqKind::AccessSync, sock },
+            pending,
+            confirmed: Vec::new(),
+            lost: Vec::new(),
+            closed: 0,
+        };
+        w.note_covered("pa");
+        w.note_gone(|p| p != "pb"); // pb's link is gone; pc's is live and silent
+        assert!(!w.done(), "a live link that has not answered is still waited on");
+        assert_eq!(w.confirmed, vec![a]);
+        assert_eq!(w.lost, vec![b]);
+        w.note_covered("pc");
+        assert!(w.done());
+        let body = w.reply_json();
+        assert_eq!(body["confirmed"], serde_json::json!([hex::encode(a), hex::encode(c)]));
+        assert_eq!(body["lost"], serde_json::json!([hex::encode(b)]));
     }
 }

@@ -38,10 +38,10 @@ pub fn ceiling_excludes(ceiling: Option<&[String]>, capability: &str) -> bool {
 /// refused open used to queue one silently (launch matrix D06), so the owner
 /// saw asks nobody had decided to send.
 pub fn serving_off_refusal(conn: &Conn, pid: &str, off: Code, open: Option<&Value>) -> Refusal {
-    let who = conn.link(pid).and_then(|l| l.verified_name.clone());
-    let outside = who
-        .as_deref()
-        .and_then(|n| conn.host.principal_ceiling_for(n))
+    let who = conn.link_peer_name(pid);
+    let outside = conn
+        .authenticated_device_key(pid)
+        .and_then(|k| conn.host.principal_ceiling_for_key(&k))
         .is_some_and(|c| ceiling_excludes(Some(c.as_slice()), CAP_SHELL));
     let code = if outside { Code::Ceiling } else { off };
     let mut r = Refusal::new(code, who);
@@ -76,7 +76,7 @@ pub fn attach_request(
     cap: &str,
 ) {
     let Some(peer) = ask_subject(refusal).map(str::to_string) else { return };
-    if host.request_bar(&peer).is_some() {
+    if host.request_bar(&peer, device.as_ref()).is_some() {
         return;
     }
     let mut requests = host.requests_load();

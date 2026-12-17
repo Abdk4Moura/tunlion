@@ -1273,6 +1273,7 @@ impl DirectBackend for SimDirectBackend {
                         .push(dead.clone());
                 }
                 let ack_tx = tx.clone();
+                let progress = filament_transport::heartbeat::LoopProgress::default();
                 let beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>> =
                     Arc::new(std::sync::Mutex::new(None));
                 let transport = Arc::new(SimTransport {
@@ -1284,6 +1285,7 @@ impl DirectBackend for SimDirectBackend {
                     last_idle_ms,
                     out_tx: tx,
                     beat_acks: beat_acks.clone(),
+                    progress: progress.clone(),
                     cb,
                     dtls: None,
                 });
@@ -1309,6 +1311,7 @@ impl DirectBackend for SimDirectBackend {
                         true,
                         ack_tx,
                         beat_acks,
+                        progress,
                     )
                     .await;
                 };
@@ -1347,6 +1350,7 @@ async fn sim_transport_reader(
     udp: bool,
     ack_tx: mpsc::Sender<SimWireMsg>,
     beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>>,
+    progress: filament_transport::heartbeat::LoopProgress,
 ) {
     // A message received during a partition is HELD, not dropped: a
     // real transport buffers it (QUIC/SCTP retransmission) and the
@@ -1360,7 +1364,11 @@ async fn sim_transport_reader(
             SimWireMsg::Heartbeat(nonce) => {
                 // Echo back over our own outbound channel; the far end's
                 // reader stamps arrival into its ack slot.
-                let _ = ack_tx.try_send(SimWireMsg::HeartbeatAck(nonce));
+                // Answered only while the owning loop makes progress (the
+                // same rule as the real carriers).
+                if progress.answers() {
+                    let _ = ack_tx.try_send(SimWireMsg::HeartbeatAck(nonce));
+                }
                 false
             }
             SimWireMsg::HeartbeatAck(nonce) => {
@@ -1495,6 +1503,7 @@ struct SimTransport {
     /// stamped at arrival; `take_heartbeat_ack` pops the latest. A
     /// partition delays the echo like any frame, so the verdict ages.
     beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>>,
+    progress: filament_transport::heartbeat::LoopProgress,
     cb: Option<Vec<u8>>,
     /// A WebRTC channel's DTLS fingerprints (ours, theirs); None for direct.
     dtls: Option<(String, String)>,
@@ -1572,6 +1581,10 @@ impl Transport for SimTransport {
         self.beat_acks.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    fn note_loop_progress(&self) {
+        self.progress.note();
+    }
+
     fn is_alive(&self) -> bool {
         !self.dead.load(Ordering::Acquire)
     }
@@ -1636,6 +1649,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
         let last_heard_ms = Arc::new(AtomicU64::new(clock::now_ms()));
         g.active_closers.entry(me.node.clone()).or_default().push(dead.clone());
         let ack_tx = out_tx.clone();
+        let progress = filament_transport::heartbeat::LoopProgress::default();
         let beat_acks: Arc<std::sync::Mutex<Option<filament_transport::heartbeat::HeartbeatAck>>> =
             Arc::new(std::sync::Mutex::new(None));
         let transport = Arc::new(SimTransport {
@@ -1647,6 +1661,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             last_idle_ms: Arc::new(AtomicU64::new(clock::now_ms())),
             out_tx,
             beat_acks: beat_acks.clone(),
+            progress: progress.clone(),
             // A DataChannel exposes no RFC 5705 exporter; the fleet hello
             // binds to the link nonce instead (CONTRACT.md "Link channel binding").
             cb: None,
@@ -1673,6 +1688,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             false,
             ack_tx,
             beat_acks,
+            progress,
         ));
     }
 }

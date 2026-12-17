@@ -58,7 +58,7 @@ pub async fn handle_mount_open(
     let requested_root = mount_proto::path_decode(root_encoded)
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
     let confined_root = confine_mount_root(share_root, &requested_root);
-    let verified = conn.link(pid).and_then(|l| l.verified_name.clone());
+    let verified = conn.link_peer_name(pid);
     // Opening folders is the engine's "folders" verb for this device.
     let verdict = access_gate::decide_link(conn, pid, &access_gate::use_ask(Verb::Folders));
     if !verdict.allowed {

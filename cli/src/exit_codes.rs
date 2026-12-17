@@ -816,9 +816,12 @@ pub(crate) fn report(e: &anyhow::Error) -> i32 {
     if e.chain().any(|c| c.downcast_ref::<Reported>().is_some()) {
         return kind.code();
     }
+    // Requests go by key; every sentence names the device.
+    let known = crate::device_names::known_devices();
+    let shown = |t: String| crate::device_names::named_for_display(&t, &known);
     let raw = format!("{e:#}");
-    let line = one_line(e);
-    let message = human_message(e);
+    let line = one_line(e).map(|l| shown(l.to_string()));
+    let message = shown(human_message(e));
     if json_mode() && !JSON_ANSWERED.swap(true, Ordering::SeqCst) {
         let mut v = json_error(kind, &message, Some(&raw));
         v["error"]["code"] = json!(json_code(e));
@@ -828,7 +831,7 @@ pub(crate) fn report(e: &anyhow::Error) -> i32 {
         ui::critical(&format!("{} {line}", ui::error_label()));
         ui::debug(&format!("  cause: {raw}"));
     } else {
-        ui::critical(&format!("{} {}", ui::error_label(), error_with_causes(e)));
+        ui::critical(&format!("{} {}", ui::error_label(), shown(error_with_causes(e))));
     }
     kind.code()
 }
@@ -1086,24 +1089,24 @@ mod tests {
         // (the network verdict for a daemon that died starting), which are
         // up's codes. status's own codes are decided in one function,
         // status_exit_code, and asserted below.
-        let sources: [(&str, &str); 7] = [
+        let sources: [(&str, String); 7] = [
             (
                 "send",
-                concat!(
-                    include_str!("send_cmd.rs"),
-                    include_str!("send_cmd/policy.rs"),
-                    include_str!("send_cmd/spool.rs"),
-                    include_str!("send_cmd/wording.rs"),
-                    include_str!("send_report.rs"),
-                    include_str!("send_source.rs")
-                ),
+                [
+tunlion_source_scan::source!("send_cmd.rs"),
+tunlion_source_scan::source!("send_cmd/policy.rs"),
+tunlion_source_scan::source!("send_cmd/spool.rs"),
+tunlion_source_scan::source!("send_cmd/wording.rs"),
+tunlion_source_scan::source!("send_report.rs"),
+tunlion_source_scan::source!("send_source.rs")
+].concat(),
             ),
-            ("sync", include_str!("sync_cmd.rs")),
-            ("exec", include_str!("exec_send.rs")),
-            ("reach", include_str!("ping.rs")),
-            ("receive", include_str!("recv_cmd.rs")),
-            ("skill", include_str!("skill.rs")),
-            ("demo", include_str!("demo.rs")),
+            ("sync", tunlion_source_scan::source!("sync_cmd.rs")),
+            ("exec", tunlion_source_scan::source!("exec_send.rs")),
+            ("reach", tunlion_source_scan::source!("ping.rs")),
+            ("receive", tunlion_source_scan::source!("recv_cmd.rs")),
+            ("skill", tunlion_source_scan::source!("skill.rs")),
+            ("demo", tunlion_source_scan::source!("demo.rs")),
         ];
         for (verb, src) in sources {
             let allowed = verb_exit_codes(verb);

@@ -71,7 +71,9 @@ as_node() {
 DPIDS=()
 start_sibling() { # $1 name, rest extra env
   local n="$1"; shift
-  as_node "$n" env TUNLION_LOG=debug "$@" "$BIN" --server "$SERVER" up --dir "$WORK/$n-drop" >>"$WORK/up-$n.log" 2>&1 &
+  # Not through `as_node` (a function): a background function is a subshell, so `$!`
+  # would be the subshell and a kill of it would leave the daemon running.
+  env HOME="$WORK/home-$n" TUNLION_CONFIG_DIR="$WORK/$n" TUNLION_LOG=debug "$@" "$BIN" --server "$SERVER" up --dir "$WORK/$n-drop" >>"$WORK/up-$n.log" 2>&1 &
   DPIDS+=($!); FIX_PIDS+=($!)
 }
 stop_siblings() {
@@ -119,9 +121,14 @@ start_acceptor "$DA"
 ALPHA_PID=${FIX_PIDS[-1]}
 enroll_delegate bravo --allow transfer
 enroll_delegate charlie --allow transfer
-# bravo sends to charlie's daemon on a files grant in charlie's access store.
-HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" files >"$WORK/grant-charlie.log" 2>&1 \
+# bravo sends to charlie's daemon on a files grant: the OWNER grants it (both are
+# its members; a joined device holds no access store of its own to grant from).
+env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" grant "$(access_key "$WORK/bravo")" files --on "$(access_key "$WORK/charlie")" --json >"$WORK/grant-charlie.log" 2>&1
+# exit 17 is the owner-confirmation queue answering: confirmed next, by the owner's phrase.
+case $? in 0|17) ;; *) false ;; esac \
   || fixture_die "setup: files grant on charlie failed: $(tail -3 "$WORK/grant-charlie.log" | tr '\n' ' ')"
+access_confirm "$DA" >>"$WORK/grant-charlie.log" 2>&1 \
+  || fixture_die "setup: confirming the grant on charlie failed: $(tail -3 "$WORK/grant-charlie.log" | tr '\n' ' ')"
 
 say "setup: bravo and charlie daemons, direct link"
 start_sibling bravo
@@ -171,8 +178,11 @@ as_node bravo timeout 90 "$BIN" --server "$SERVER" send "$WORK/d3.bin" --to alph
   >"$WORK/d3.out" 2>"$WORK/d3.err" </dev/null
 rc=$?
 echo "## rc=$rc"
-if [ "$rc" = 7 ] && [ ! -f "$WORK/Adrop/d3.bin" ]; then
-  ok "D3: with no link to the target the send still fails with exit 7"
+# Exit 6 is Unreachable (cli/src/exit_codes.rs): "member, the daemon holds no link".
+# The 7 this asserted before predates that table; the assertion keeps its strength
+# (refused, and nothing landed).
+if [ "$rc" = 6 ] && [ ! -f "$WORK/Adrop/d3.bin" ]; then
+  ok "D3: with no link to the target the send still fails with exit 6 (unreachable)"
 else
   echo "-- d3.err --"; tail -10 "$WORK/d3.err"
   bad "D3: send to an unlinked sibling with the server down (rc=$rc)"

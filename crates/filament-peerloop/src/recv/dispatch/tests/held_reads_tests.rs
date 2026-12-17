@@ -717,9 +717,8 @@ async fn a_cut_after_a_proof_closes_the_proven_link_while_the_store_lane_is_stuc
         record: rec,
         fps: None,
     });
-    // The cut (here, the roster write that removes the device) is queued
-    // after the proof.
-    priority_lane.write("test", || StoreDone::RosterStored { epoch: 2, result: Ok(true) });
+    // The cut (here, a departure write) is queued after the proof.
+    priority_lane.write("test", || StoreDone::Departed { name: None, pid: "p".into() });
     let mut done = Vec::new();
     while done.len() < 2 {
         let _ = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("the priority lane woke the loop");
@@ -727,7 +726,7 @@ async fn a_cut_after_a_proof_closes_the_proven_link_while_the_store_lane_is_stuc
     }
     assert!(store_lane.running_for().is_some(), "the store lane job is still running");
     assert!(matches!(done[0], StoreDone::IdentityExposed { .. }), "the proof first");
-    assert!(matches!(done[1], StoreDone::RosterStored { .. }), "then the cut");
+    assert!(matches!(done[1], StoreDone::Departed { .. }), "then the cut");
 
     let host: Arc<dyn crate::host::HostServices> = Arc::new(crate::host::NoHost);
     let mut link = crate::shell_gate::link_fixture::link(host, None, None);
@@ -767,7 +766,7 @@ fn a_stuck_priority_lane_job_is_reported_once_and_when_it_ends() {
 /// too; the store-lane phase applies what the priority lane finished, and the
 /// lane is watched and reported.
 #[test]
-fn proofs_cuts_and_rosters_are_written_on_the_priority_lane() {
+fn proofs_and_cuts_are_written_on_the_priority_lane() {
     let text = super::source::production();
     let at = text.find("async fn on_identity_expose(").expect("the identity-expose handler");
     let end = text[at..].find("Ok(Step::Proceed)\n    }").expect("its end");
@@ -776,7 +775,6 @@ fn proofs_cuts_and_rosters_are_written_on_the_priority_lane() {
     assert!(!body.contains("store_lane"), "the proof queued behind the store lane: {body}");
     let sync = text.find("matches!(&req.kind, ReqKind::AccessSync)").expect("the access-sync request");
     assert!(text[sync..sync + 1200].contains("priority_lane.write(\"access sync\", move || {"), "access changes behind the store lane");
-    assert!(text.contains("priority_lane.write(\"roster\", move || StoreDone::RosterStored {"), "rosters behind the store lane");
     assert!(text.contains(".chain(priority_lane.take_done())"), "the priority lane is never drained");
     assert!(text.contains("priority_watch.observe("), "the priority lane is not watched");
     assert!(text.contains("\"priority_lane\": priority_watch.health("), "the priority lane is not reported");

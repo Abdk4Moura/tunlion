@@ -555,21 +555,12 @@ pub fn prefers_webrtc(state: &DirectFlap, now_ms: u64) -> bool {
     state.cooled_until_ms.is_some_and(|until| now_ms < until)
 }
 
-/// The key a device's flap record is kept under: its petname when one is
-/// known (what a paired dial in `start_direct_inner` carries, or the name a
-/// link proved), else the peer's install uid. Never both: the uid is the
-/// peer's own presence claim and no authority (CONTRACT.md "Generation-safe
-/// reload": a uid alone is never authority), so a peer announcing another
-/// device's uid cannot cool dials to that device. The uid key only ever cools
-/// a dial that has no petname either (a fleet sibling's dial before
-/// fleet-hello). Empty when neither is known.
-pub fn flap_keys(uid: Option<&str>, petname: Option<&str>) -> Vec<String> {
-    if let Some(n) = petname.filter(|n| !n.is_empty()) {
-        return vec![format!("name:{}", n.to_ascii_lowercase())];
-    }
-    uid.filter(|u| !u.is_empty())
-        .map(|u| vec![format!("uid:{u}")])
-        .unwrap_or_default()
+/// The key a device's flap record is kept under: the device key its link
+/// proved (`identity_device_pub`), nothing else. A name is a label and a uid is
+/// the peer's own presence claim, neither is authority over a device (CONTRACT.md
+/// "Generation-safe reload"). Empty when no key is known.
+pub fn flap_keys(device: Option<&[u8; 32]>) -> Vec<String> {
+    device.map(|d| vec![format!("key:{}", hex::encode(d))]).unwrap_or_default()
 }
 
 // ============================================================================
@@ -1016,12 +1007,9 @@ mod tests {
     }
 
     #[test]
-    fn a_petname_always_wins_over_the_claimed_uid() {
-        assert_eq!(flap_keys(Some("u1"), Some("Mac")), vec!["name:mac".to_string()]);
-        assert_eq!(flap_keys(Some("u1"), None), vec!["uid:u1".to_string()]);
-        assert_eq!(flap_keys(None, Some("Mac")), vec!["name:mac".to_string()]);
-        assert!(flap_keys(Some(""), Some("")).is_empty());
-        assert!(flap_keys(None, None).is_empty());
+    fn a_flap_record_is_keyed_by_the_proved_device_key_only() {
+        assert_eq!(flap_keys(Some(&[0xab; 32])), vec![format!("key:{}", "ab".repeat(32))]);
+        assert!(flap_keys(None).is_empty());
     }
 
     /// The model's answers (`proofs/link_manager_model.py --vectors`) replayed
@@ -1162,24 +1150,6 @@ mod tests {
                 }
             }
         }
-        fn production_text(text: &str) -> &str {
-            // Cut at the LAST cfg(test) module: earlier ones may be submodule
-            // declarations with production code below them.
-            let mut cut = text.len();
-            let mut from = 0;
-            while let Some(rel) = text[from..].find("#[cfg(") {
-                let at = from + rel;
-                if let Some(end) = text[at..].find(")]") {
-                    let gate = &text[at..at + end];
-                    let rest = text[at + end + 2..].trim_start();
-                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
-                        cut = at;
-                    }
-                }
-                from = at + 1;
-            }
-            &text[..cut]
-        }
         let root = std::path::PathBuf::from("src");
         assert!(root.join("conn.rs").is_file(), "run from the crate directory (cargo test does)");
         let mut files = Vec::new();
@@ -1191,8 +1161,8 @@ mod tests {
             if base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(path) else { continue };
-            for raw in production_text(&text).lines() {
+            let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
+            for raw in tunlion_source_scan::production(&text).lines() {
                 let line = raw.trim();
                 if line.starts_with("//") || !(line.contains(".drop_link(") || line.contains(".retire_link(")) {
                     continue;
@@ -1257,22 +1227,6 @@ mod tests {
                 }
             }
         }
-        fn production_text(text: &str) -> &str {
-            let mut cut = text.len();
-            let mut from = 0;
-            while let Some(rel) = text[from..].find("#[cfg(") {
-                let at = from + rel;
-                if let Some(end) = text[at..].find(")]") {
-                    let gate = &text[at..at + end];
-                    let rest = text[at + end + 2..].trim_start();
-                    if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
-                        cut = at;
-                    }
-                }
-                from = at + 1;
-            }
-            &text[..cut]
-        }
         fn is_test_file(path: &std::path::Path) -> bool {
             let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             base == "tests.rs" || base.ends_with("_tests.rs") || path.components().any(|c| c.as_os_str() == "tests")
@@ -1299,8 +1253,8 @@ mod tests {
             if is_test_file(path) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(path) else { continue };
-            for raw in production_text(&text).lines() {
+            let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
+            for raw in tunlion_source_scan::production(&text).lines() {
                 let line = raw.trim();
                 if line.starts_with("//") {
                     continue;
@@ -1321,7 +1275,7 @@ mod tests {
             "drop_link called outside the link manager (use retire_link):\n{}",
             offenders.join("\n")
         );
-        let conn_text = std::fs::read_to_string("src/conn.rs").expect("conn.rs");
+        let conn_text = tunlion_source_scan::read("src/conn.rs");
         assert!(
             conn_text.contains("#[cfg(any(test, feature = \"test-hooks\"))]"),
             "TestRepro must be cfg(test/test-hooks) only, absent from release builds"

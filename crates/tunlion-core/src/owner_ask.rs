@@ -357,7 +357,7 @@ pub(crate) fn answer(
     let signer = &signer;
     let key = PublicKey { alg: tunlion_objects::Alg::P256, key: public.to_vec() };
     let signed = match oa::payload(&ask) {
-        Some(AskPayload::Object(o)) => owner_key::chip_sign(&public, (**o).clone(), signer, prompt).map(Approval::Object),
+        Some(AskPayload::Object(o)) => owner_key::sign_owner_object(dir, (**o).clone(), signer, prompt).map(Approval::Object),
         Some(AskPayload::LockdownOff { challenge, device }) => {
             let message = filament_peerloop::access_gate::lockdown_off_message(challenge, device);
             owner_key::chip_assert(&public, &message, signer, prompt).map(|sig| Approval::LockdownOff { key, sig })
@@ -456,8 +456,7 @@ pub(crate) fn freeze_device(dir: &Path, device_key: &str, signer: &dyn OwnerSign
         detail: "Its sessions close everywhere now, and nothing it signs counts.".into(),
         subtitle: String::new(),
     };
-    let public = owner_key::ready_key(dir)?;
-    let signed = match owner_key::chip_sign(&public, Object::Freeze { device }, signer, prompt) {
+    let signed = match owner_key::sign_owner_object(dir, Object::Freeze { device }, signer, prompt) {
         Ok(s) => s,
         Err(CoreError::Cancelled) => return Ok(lines::freeze_cancelled()),
         Err(e) => return Err(e),
@@ -795,7 +794,7 @@ mod tests {
         let cut = |dir: &Path, mac: DeviceKey| {
             let other = SoftChip::new(9);
             let public = owner_key::ready_key(dir).unwrap();
-            let f = owner_key::chip_sign(&public, Object::Freeze { device: mac }, &other, OwnerPrompt { title: String::new(), detail: String::new(), subtitle: String::new() }).unwrap();
+            let f = owner_key::chip_sign_as(&public, Object::Freeze { device: mac }, &other, OwnerPrompt { title: String::new(), detail: String::new(), subtitle: String::new() }).unwrap();
             filament_peerloop::access_store::PersistentAccessStore::open(dir).unwrap().insert_signed(&f).unwrap();
         };
         let signer = CutDuring { chip: &chip, dir: p, mac, phrase_cut: &cut };

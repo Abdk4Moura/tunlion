@@ -23,11 +23,16 @@ mod devices;
 mod engine_log;
 mod enrollment;
 mod join_codes;
+mod join_input;
 mod lifecycle;
 mod recovery;
 mod link;
 mod owner_ask;
 pub mod owner_key;
+mod owner_action;
+pub use owner_action::{
+    OwnerActionDone, OwnerActionItem, OwnerGrant, OwnerActionKind, OwnerActionRequest, OwnerActionScreen,
+};
 pub use owner_ask::{
     OwnerAskAnswer, OwnerAskCard, OwnerAskFlood, OwnerAskHistoryRow, OwnerAskNotice, OwnerAskResult, OwnerAskState,
     OwnerAsks,
@@ -38,7 +43,7 @@ pub use owner_key::{
 };
 pub use devices::{
     AccessState, ActionKind, ActionPolicy, DeliveryKind, DeliveryState, DeviceAccess, DevicePolicy,
-    DevicePresence, DeviceRelationship, EffectiveAction, EnrollmentKind, EnrollmentState,
+    DeviceCounts, DevicePresence, DeviceRelationship, EffectiveAction, EnrollmentKind, EnrollmentState,
     PolicySource,
 };
 pub use enrollment::{
@@ -51,6 +56,7 @@ pub use join_codes::{
     OWN_DEVICE_DEFAULT_SECS, SHORT_DEFAULT_SECS,
 };
 pub use recovery::{RecoveryPhraseCheck, RecoveryPhraseProblem, RestoreReceipt};
+pub use join_input::{classify_join_text, format_join_text, JoinTextKind, JoinTextView};
 pub use link::{DeviceFacts, LinkProbe};
 pub use lifecycle::{
     CapabilityOutcome, CapabilityReceipt, EnrollmentStatus, EnrollmentSupport, LiftedKeyBlock,
@@ -781,7 +787,7 @@ impl Core {
     /// Open `config_dir`, creating it if needed. Does not mint an identity.
     pub fn open(config_dir: impl AsRef<Path>) -> Result<Self, CoreError> {
         let dir = config_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir).map_err(io_err)?;
+        secret_write::create_private_dir_all(&dir).map_err(io_err)?;
         set_private_dir(&dir)?;
         Ok(Core {
             access_observer: Mutex::new(None),
@@ -1168,8 +1174,9 @@ impl Core {
         device: String,
         timeout: Option<u64>,
     ) -> Result<SendResult, CoreError> {
+        let key = self.pairing_key_named(&device)?;
         let (events, generation) =
-            self.begin_send(paths, SendMode::Device { name: device }, false, timeout)?;
+            self.begin_send(paths, SendMode::Device { key, label: device }, false, timeout)?;
         let result = loop {
             match events.recv() {
                 Ok(SendEvent::Done(result)) => break result,
@@ -1189,6 +1196,29 @@ impl Core {
                 other.map(Into::into)
             }
         }
+    }
+
+    /// The key of the paired device `name` addresses: a name the owner gave it,
+    /// or the label it was paired under. The one place core turns a name into a
+    /// key for a send.
+    fn pairing_key_named(&self, name: &str) -> Result<[u8; 32], CoreError> {
+        use filament_peerloop::access_store::{owner_given_names, PersistentAccessStore};
+        let store = DeviceStore::open(&self.dir);
+        let given = if PersistentAccessStore::has_files(&self.dir) {
+            let me = crate::host::existing_device_key(OverlayKey::in_dir(&self.dir).path())
+                .and_then(|k| k.public_key_bytes().ok());
+            match (PersistentAccessStore::open(&self.dir).ok(), me) {
+                (Some(ps), Some(me)) => {
+                    owner_given_names(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs()).into_iter().collect()
+                }
+                _ => Default::default(),
+            }
+        } else {
+            Default::default()
+        };
+        filament_peerloop::device_name::pairing_key_named(&store.pairings(), &given, name).ok_or_else(|| {
+            CoreError::Usage(format!("send to '{name}': no known device by that name; pair it first"))
+        })
     }
 
     /// Claim the engine slot, build the shared sender ports and spawn the
@@ -1263,6 +1293,15 @@ impl Core {
         Ok((event_rx, generation))
     }
 
+    /// This device's name from the one maker: the configured name, else a name
+    /// derived from the device's key (the core has no host name to ask), never a
+    /// bare constant two devices would share.
+    pub(crate) fn own_device_name(dir: &std::path::Path) -> String {
+        let configured = CoreSettings::load(dir).ok().and_then(|s| s.get("name"));
+        let key = filament_peerloop::recv::store::OverlayKey::in_dir(dir).existing_public_key_bytes();
+        filament_peerloop::device_name::own_name(configured.as_deref(), "", key.as_ref())
+    }
+
     /// The explicit-root host/identity/store/transport composition for one
     /// send. The sender never reads `TUNLION_CONFIG_DIR` or spawns the CLI.
     fn prepare_send(&self) -> Result<(SendParts, CoreLease), CoreError> {
@@ -1276,10 +1315,7 @@ impl Core {
             .try_acquire_engine_lease()
             .map_err(|e| CoreError::Engine(format!("engine lease: {e}")))?
             .ok_or(CoreError::EngineLease)?;
-        let display_name = settings
-            .get("name")
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string());
+        let display_name = Core::own_device_name(&self.dir);
         let uid = format!(
             "core-s-{}-{}",
             std::process::id(),
@@ -1348,10 +1384,7 @@ impl Core {
             .map_err(|e| CoreError::Engine(format!("engine lease: {e}")))?
             .ok_or(CoreError::EngineLease)?;
 
-        let display_name = settings
-            .get("name")
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string());
+        let display_name = Core::own_device_name(&self.dir);
         let uid = format!(
             "core-r-{}-{}",
             std::process::id(),
@@ -1400,7 +1433,7 @@ impl Core {
             Arc::new(NoScreen),
             env,
         );
-        fs::create_dir_all(&engine_dir).map_err(io_err)?;
+        secret_write::create_private_dir_all(&engine_dir).map_err(io_err)?;
         let relay = settings.relay_only();
         let settings_for_peer = settings.clone();
         let settings_for_membership = settings.clone();

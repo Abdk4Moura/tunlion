@@ -297,7 +297,7 @@ impl LanStore {
         }
         let mut k = [0u8; 32];
         getrandom_fill(&mut k)?;
-        std::fs::create_dir_all(&self.dir).ok();
+        secret_write::create_private_dir_all(&self.dir).ok();
         write_private(&p, hex_encode(&k).as_bytes())?;
         Ok(k)
     }
@@ -311,7 +311,7 @@ impl LanStore {
     pub fn save_port(&self, port: u16) {
         let _w = store_lock();
         if port != 0 && self.last_port() != Some(port) {
-            std::fs::create_dir_all(&self.dir).ok();
+            secret_write::create_private_dir_all(&self.dir).ok();
             let _ = write_private(&self.dir.join("lan-port"), port.to_string().as_bytes());
         }
     }
@@ -330,7 +330,7 @@ impl LanStore {
 
     fn save(&self, m: &BTreeMap<String, Record>) -> Result<()> {
         let v: serde_json::Map<String, Value> = m.iter().map(|(k, r)| (k.clone(), r.to_json())).collect();
-        std::fs::create_dir_all(&self.dir).ok();
+        secret_write::create_private_dir_all(&self.dir).ok();
         write_private(&self.peers_path(), serde_json::to_string_pretty(&Value::Object(v))?.as_bytes())
     }
 

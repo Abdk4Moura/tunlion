@@ -346,15 +346,17 @@ where
             format!("{}\n  '{peer}' did not record an access request (it may run an older tunlion). {then}", refused.head),
         ));
     };
-    crate::render::indented_line(&queued_text(&ctx.peer, id));
+    // The address stays the device's key name; the sentences say its name.
+    let shown = crate::device_names::address_shown(&ctx.peer);
+    crate::render::indented_line(&queued_text(&shown, id));
     let deadline = tokio::time::Instant::now() + wait_window();
     let live = ui::caps().live;
     if !live {
-        crate::render::indented_line(&waiting_line(&ctx.peer, ask));
+        crate::render::indented_line(&waiting_line(&shown, ask));
     }
     loop {
         if live {
-            ui::status(&format!("  {}", waiting_line(&ctx.peer, ask)));
+            ui::status(&format!("  {}", waiting_line(&shown, ask)));
         }
         if tokio::time::Instant::now() >= deadline {
             ui::clear_status();
@@ -363,7 +365,7 @@ where
                 format!(
                     "'{peer}' has not answered request {id} in {}s. It stays waiting there for up to an hour; run this again once it is approved.",
                     wait_window().as_secs(),
-                    peer = ctx.peer
+                    peer = shown
                 ),
             ));
         }
@@ -371,7 +373,7 @@ where
             _ = tokio::time::sleep(POLL) => {}
             _ = tokio::signal::ctrl_c() => {
                 ui::clear_status();
-                crate::render::access_stopped_waiting(id, &ctx.peer);
+                crate::render::access_stopped_waiting(id, &shown);
                 return Err(crate::exit_codes::exit_with(crate::exit_codes::INTERRUPTED));
             }
         }
@@ -380,7 +382,7 @@ where
             Step::Done(r) => return r,
             Step::Refused(r) => {
                 if let Some(a) = r.request.as_ref().filter(|a| a.id == id) {
-                    if let Some(text) = decided_text(&ctx.peer, id, &a.status) {
+                    if let Some(text) = decided_text(&shown, id, &a.status) {
                         return Err(err(ExitKind::Denied, text));
                     }
                 }

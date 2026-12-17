@@ -17,6 +17,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -38,10 +39,9 @@ internal object OnboardingStrings {
     const val STEP2 = "Your identity stays here"
     const val STEP2_SUB = "Stored privately on this phone, not on a server."
     const val CREATE = "Create identity"
+    const val NAME_LABEL = "This phone's name"
     const val HAVE_CODE = "I already have a code"
     const val JOINED = "This phone joined"
-    const val JOINED_OWN = "It's one of your devices now. Your other devices see it on their lists."
-    const val JOINED_TEMP = "It's a temporary device: it gets only what was shared, and leaves when it ends."
     const val JOINED_ANY = "It's on your Home now, with the devices it can reach."
     const val DONE = "Done"
     const val DISMISS = "Dismiss message"
@@ -79,7 +79,7 @@ internal fun WelcomeScreen(onJoin: () -> Unit, onSetup: () -> Unit) {
 
 /** Setting up: what happens, as two numbered steps in one panel, then the one primary action. */
 @Composable
-internal fun SetupIntro(busy: Boolean, onCreate: () -> Unit, onHaveCode: () -> Unit) {
+internal fun SetupIntro(busy: Boolean, name: String, onName: (String) -> Unit, onCreate: () -> Unit, onHaveCode: () -> Unit) {
     val tl = LocalTl.current
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
         Text(OnboardingStrings.SETUP_TITLE, style = TlType.display, color = tl.ink, modifier = Modifier.semantics { heading() })
@@ -90,7 +90,8 @@ internal fun SetupIntro(busy: Boolean, onCreate: () -> Unit, onHaveCode: () -> U
         Hairline()
         StepRow("02", OnboardingStrings.STEP2, OnboardingStrings.STEP2_SUB)
     }
-    PrimaryButton(OnboardingStrings.CREATE, busy = busy, onClick = onCreate)
+    TlField(name, onName, OnboardingStrings.NAME_LABEL, enabled = !busy)
+    PrimaryButton(OnboardingStrings.CREATE, busy = busy && name.isNotBlank(), onClick = { if (name.isNotBlank()) onCreate() })
     QuietLink(OnboardingStrings.HAVE_CODE, Modifier.fillMaxWidth(), onHaveCode)
 }
 
@@ -113,7 +114,7 @@ private fun StepRow(number: String, title: String, sub: String) {
  * on), the line says what this phone is now, and Done goes Home.
  */
 @Composable
-internal fun JoinedState(joinAs: JoinAs?, onDone: () -> Unit) {
+internal fun JoinedState(joiningLine: String?, onDone: () -> Unit) {
     val tl = LocalTl.current
     val view = LocalView.current
     var on by remember { mutableStateOf(false) }
@@ -124,11 +125,10 @@ internal fun JoinedState(joinAs: JoinAs?, onDone: () -> Unit) {
         LiveMark(on = on, busy = false, modifier = Modifier.size(64.dp).graphicsLayer { alpha = 0.4f + 0.6f * land })
         Text(OnboardingStrings.JOINED, style = TlType.title, color = tl.ink,
             modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite })
-        Text(when (joinAs) {
-            JoinAs.OWN_DEVICE -> OnboardingStrings.JOINED_OWN
-            JoinAs.TEMPORARY -> OnboardingStrings.JOINED_TEMP
-            null -> OnboardingStrings.JOINED_ANY
-        }, style = TlType.body, color = tl.sub, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        Text(OnboardingStrings.JOINED_ANY, style = TlType.body, color = tl.sub, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        // The core's one line saying whose devices these are now: shown, never asked.
+        joiningLine?.let { Text(it, style = TlType.body, color = tl.ink, modifier = Modifier.testTag("joining-line"),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
     }
     PrimaryButton(OnboardingStrings.DONE, onClick = onDone)
 }

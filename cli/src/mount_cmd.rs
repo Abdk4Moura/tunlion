@@ -11,8 +11,7 @@ use crate::codeentry;
 use crate::command_arg;
 use crate::daemon_alive;
 use crate::default_mount_point;
-use crate::device_view::device_cert_for;
-use crate::devices_store::devices_load;
+use crate::device_names::cert_named;
 use crate::interactive_requested;
 use crate::mount_proto;
 use crate::principal_ceiling_for;
@@ -171,14 +170,14 @@ pub(crate) fn resolve_mount_plan(
                 "mount needs a device in non-interactive mode: name one after `tunlion mount`, then the remote path (`tunlion devices` lists them)"
             );
         }
-        let devices = devices_load();
+        let devices = crate::devices_store::paired_labels();
         if devices.is_empty() {
             bail!("no devices are connected; start with `tunlion add`");
         }
         let labels = devices
             .iter()
-            .map(|(name, _)| {
-                let relation = device_cert_for(name)
+            .map(|name| {
+                let relation = cert_named(name)
                     .and_then(|cert| {
                         filament_peerloop::owner_authority::owner_pub(&crate::settings::config_dir())
                             .map(|owner| cert.user_pub == owner)
@@ -190,7 +189,7 @@ pub(crate) fn resolve_mount_plan(
             .collect::<Vec<_>>();
         let selected =
             codeentry::pick("MOUNT FILES FROM", &labels)?.ok_or_else(|| anyhow!("cancelled"))?;
-        peer = Some(devices[selected].0.clone());
+        peer = Some(devices[selected].clone());
     }
     let peer = peer.unwrap();
     // #206: a joined device knows its own ceiling (it printed it at join). If

@@ -1,0 +1,11 @@
+# Test support only (a dev-dependency of the crates whose tests scan their own
+# source). Never part of a shipped binary.
+[package]
+name = "tunlion-source-scan"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "The one way a test reads Rust source: LF endings, production text cut before its test module"
+
+[dependencies]
+

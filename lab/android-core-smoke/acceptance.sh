@@ -35,7 +35,7 @@ if [ "$HEALTHY" != true ]; then
 fi
 mkdir -p "$WORK/sender"
 timeout -k 5 45 env TUNLION_CONFIG_DIR="$WORK/sender" "$BIN" setup --posture files --primary-device --name alpha \
-    --phrase-out "$WORK/sender/recovery.txt" --yes >/dev/null
+    --phrase-out "$WORK/recovery.txt" --yes >/dev/null
 PAY="$WORK/android-core-payload.bin"
 python3 - "$PAY" <<'PY'
 import sys

@@ -73,10 +73,10 @@ use tunlion_client::parse_warm_pty_end;
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub use imp::{
-    try_read, daemon_present, daemon_responds, forward_probe, serve_at, try_access_sync,
+    try_read, daemon_present, daemon_responds, forward_probe, serve_at, serve_read_at, read_sock_path, try_access_sync,
     try_approve_request, try_bootstrap, try_cap_status, try_deny_request, try_dial,
     try_dial_reason, try_fleet_rendezvous, try_l3_state, try_list_pending, try_list_warm,
-    try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason, try_remote_lockdown,
+    try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason, try_remote_lockdown, try_stream,
     try_reconfigure_to, try_reconfigure_with, try_reload, try_reload_expose, try_resize, try_revocation_sync,
     try_unmount, try_wake, try_depart, warm_pty_end_reason,
 };
@@ -147,11 +147,16 @@ mod imp {
 
     /// Carries this process's pending access ask (`access_ask::pty_ask`) as
     /// the request's `ask`, as the call did before it moved.
+    /// One stream to a member over the daemon's link (see `member_stream`).
+    pub async fn try_stream(peer: &str, open: &Value) -> tunlion_client::StreamOpen {
+        client().try_stream(peer, open).await
+    }
+
     pub async fn try_pty_reason(
         peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
     ) -> std::result::Result<UnixStream, Option<String>> {
         let ask = crate::access_ask::pty_ask().map(|ask| ask.to_json());
-        client().try_pty_reason(peer, session, cols, rows, term, cmd, keep, ask).await
+        client().try_pty_reason(peer, session, cols, rows, term, cmd, keep, ask, crate::login_target::requested().as_deref()).await
     }
 
     pub async fn warm_pty_end_reason(session: &str) -> Option<super::WarmPtyEnd> {
@@ -162,8 +167,8 @@ mod imp {
         client().try_resize(session, cols, rows).await
     }
 
-    pub async fn try_bootstrap(peer: &str, ssh_port: u16) -> Option<Value> {
-        client().try_bootstrap(peer, ssh_port).await
+    pub async fn try_bootstrap(peer: &str, ssh_port: u16, account: Option<&str>) -> Option<Value> {
+        client().try_bootstrap(peer, ssh_port, account).await
     }
 
     pub async fn try_remote_lockdown(peer: &str, approval: Option<&Value>) -> Option<Value> {
@@ -237,7 +242,16 @@ mod imp {
     /// reason to read the stores behind its back.
     pub async fn try_read(verb: &crate::dispatch::read_verbs::ReadVerb) -> Option<Result<Value>> {
         use tokio::io::AsyncWriteExt;
-        let mut s = UnixStream::connect(control_sock_path()).await.ok()?;
+        // The control socket is the daemon's account's alone: another local
+        // account asks on the read socket (the daemon's own account's read
+        // socket sits beside it; the system service's is in /run/tunlion).
+        let mut s = match UnixStream::connect(control_sock_path()).await {
+            Ok(s) => s,
+            Err(_) => match UnixStream::connect(read_sock_path()).await {
+                Ok(s) => s,
+                Err(_) => UnixStream::connect(crate::platform::SYSTEM_READ_SOCKET).await.ok()?,
+            },
+        };
         let mut line = verb.wire().to_string();
         line.push('\n');
         let sent = async {
@@ -291,6 +305,59 @@ mod imp {
     /// already guards against two live daemons. Sets mode 0600.
     pub async fn serve(tx: mpsc::UnboundedSender<Req>) -> Result<()> {
         serve_at(control_sock_path(), tx, None).await
+    }
+
+    /// The reply to one read-verb request: built from this process's stores by
+    /// the one builder (`dispatch::read_verbs`), for both sockets.
+    async fn answer_read(v: &Value) -> Value {
+        match crate::dispatch::read_verbs::ReadVerb::from_wire(v) {
+            None => serde_json::json!({ "ok": false, "error": "not a read verb" }),
+            Some(verb) => match crate::dispatch::read_verbs::build(&verb).await {
+                Ok(value) => serde_json::json!({ "ok": true, "value": value }),
+                Err(e) => serde_json::json!({ "ok": false, "error": crate::exit_codes::human_message(&e) }),
+            },
+        }
+    }
+
+    /// Where the read-only socket lives: `$RUNTIME_DIRECTORY/read.sock` for the
+    /// system service (systemd makes that directory, `/run/tunlion`, world
+    /// searchable), else `read.sock` beside the control socket.
+    pub fn read_sock_path() -> PathBuf {
+        crate::platform::read_socket_path(&control_sock_path(), std::env::var_os("RUNTIME_DIRECTORY").as_deref())
+    }
+
+    /// The read-only socket: any local account may connect, and it answers
+    /// only the read verbs (`devices`, `addr`, `status`). It holds no channel
+    /// to the daemon loop, so no other op can reach it from here. The control
+    /// socket stays 0600.
+    pub async fn serve_read_at(path: PathBuf, ready: Option<tokio::sync::oneshot::Sender<()>>) -> Result<()> {
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).map_err(|e| anyhow!("cannot bind the read socket {}: {e}", path.display()))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
+                .map_err(|e| anyhow!("cannot open the read socket {}: {e}", path.display()))?;
+        }
+        if let Some(ready) = ready {
+            let _ = ready.send(());
+        }
+        loop {
+            let (mut sock, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            tokio::spawn(async move {
+                // Any local account may write here: a small bound.
+                let Ok(line) = read_line(&mut sock, 4096).await else { return };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { return };
+                if v["op"].as_str() != Some("read") {
+                    return;
+                }
+                let reply = answer_read(&v).await;
+                let _ = sock.write_all(format!("{reply}\n").as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+        }
     }
 
     /// `serve` against an explicit socket path (tests pass a hermetic path).
@@ -352,13 +419,7 @@ mod imp {
                     // process's stores, the one builder every caller uses
                     // (`dispatch::read_verbs`). The daemon loop is not involved.
                     Some("read") => {
-                        let reply = match crate::dispatch::read_verbs::ReadVerb::from_wire(&v) {
-                            None => serde_json::json!({ "ok": false, "error": "not a read verb" }),
-                            Some(verb) => match crate::dispatch::read_verbs::build(&verb).await {
-                                Ok(value) => serde_json::json!({ "ok": true, "value": value }),
-                                Err(e) => serde_json::json!({ "ok": false, "error": crate::exit_codes::human_message(&e) }),
-                            },
-                        };
+                        let reply = answer_read(&v).await;
                         let _ = sock.write_all(format!("{reply}\n").as_bytes()).await;
                         let _ = sock.flush().await;
                         return;
@@ -382,7 +443,17 @@ mod imp {
                         let cmd = v["cmd"].as_str().unwrap_or("").to_string();
                         let ask = filament_peerloop::consent::Ask::from_json(&v["ask"]);
                         let keep = v["keep"].as_bool().unwrap_or(false);
-                        ReqKind::Pty { peer, session, cols, rows, term, cmd, ask, keep }
+                        let account = v["as"].as_str().filter(|a| tunlion_objects::account_name_ok(a)).map(str::to_string);
+                        ReqKind::Pty { peer, session, cols, rows, term, cmd, ask, keep, account }
+                    }
+                    Some("stream") => {
+                        let Some(peer) = v["peer"].as_str().filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_string) else { return };
+                        let open = v["open"].clone();
+                        // An open frame names its type and is one small object.
+                        if !open.is_object() || open["type"].as_str().is_none() || open.to_string().len() > 64 * 1024 {
+                            return;
+                        }
+                        ReqKind::Stream { peer, open }
                     }
                     Some("resize") => {
                         let Some(session) = v["session"].as_str().map(str::to_string) else { return };
@@ -426,7 +497,8 @@ mod imp {
                         }
                         let tty = v["tty"].as_bool().unwrap_or(false);
                         let ask = filament_peerloop::consent::Ask::from_json(&v["ask"]);
-                        ReqKind::Exec { peer, argv, cwd, env, tty, ask }
+                        let account = v["as"].as_str().filter(|a| tunlion_objects::account_name_ok(a)).map(str::to_string);
+                        ReqKind::Exec { peer, argv, cwd, env, tty, ask, account }
                     }
                     Some("send-link") => {
                         // Bounded like exec: a local 0600 socket, but a list
@@ -450,7 +522,8 @@ mod imp {
                     Some("bootstrap") => {
                         let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };
                         let ssh_port = v["ssh_port"].as_u64().and_then(|n| u16::try_from(n).ok()).unwrap_or(22);
-                        ReqKind::Bootstrap { peer, ssh_port }
+                        let account = v["as"].as_str().filter(|a| tunlion_objects::account_name_ok(a)).map(str::to_string);
+                        ReqKind::Bootstrap { peer, ssh_port, account }
                     }
                     Some("ping") => {
                         let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };
@@ -530,6 +603,51 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// The read socket answers a read verb to any local account (mode
+        /// 0666) and nothing else: every other op is closed unanswered and
+        /// never reaches the daemon (it has no channel to it).
+        #[tokio::test]
+        async fn the_read_socket_serves_the_read_verbs_and_refuses_every_other_op() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use std::os::unix::fs::PermissionsExt;
+            let _cfg = crate::tests::scratch_config_dir("the_read_socket_serves_the_read_verbs");
+            let dir = std::env::temp_dir().join(format!("tl-rd-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("read.sock");
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve_read_at(path.clone(), Some(ready_tx)));
+            ready_rx.await.unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o666);
+            let ask = |line: String| {
+                let path = path.clone();
+                async move {
+                    let mut s = UnixStream::connect(&path).await.unwrap();
+                    s.write_all(line.as_bytes()).await.unwrap();
+                    s.write_all(b"\n").await.unwrap();
+                    let mut out = String::new();
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_string(&mut out)).await;
+                    out
+                }
+            };
+            let devices = ask(crate::dispatch::read_verbs::ReadVerb::Devices.wire().to_string()).await;
+            // The builder's own answer (this scratch config has no identity, so it
+            // says so): a reply to the verb, not a closed socket.
+            assert!(devices.contains("\"ok\"") && !devices.contains("not a read verb"), "devices answered: {devices}");
+            for other in [
+                r#"{"op":"pty","peer":"x","session":"s"}"#,
+                r#"{"op":"exec","peer":"x","argv":["id"]}"#,
+                r#"{"op":"reconfigure","key":"shell-user","value":"root"}"#,
+                r#"{"op":"approve-request","id":1,"allow":"shell","never":true}"#,
+                r#"{"op":"exec-cap"}"#,
+            ] {
+                assert_eq!(ask(other.to_string()).await, "", "{other} must get no answer");
+            }
+            let bogus = ask(r#"{"op":"read","verb":"grants"}"#.to_string()).await;
+            assert!(bogus.contains("not a read verb"), "{bogus}");
+            server.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         #[test]
         fn control_sock_path_ends_with_socket_name() {

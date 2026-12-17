@@ -793,44 +793,61 @@ pub fn route_via_in(
     engine.route_prefix_allowed(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
 }
 
-/// Does the engine count `peer` a member of this mesh: one of the owner's
-/// devices, or a member admitted by a join key? The one answer to "is this
-/// peer one of ours", for the overlay as for a shell or a file. Pure over a
-/// store snapshot.
-pub fn peer_is_member_in(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> bool {
+/// What the overlay gives a peer that announces itself: the one answer to "is
+/// this peer one of ours, and of which kind".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayAdmission {
+    /// Not a member of this mesh (or this device is itself cut): no route.
+    NotMember,
+    /// A member that joined with a group key and nothing more: it is one of
+    /// the mesh, its announce is no refusal, but it gets no overlay route (a
+    /// temporary runner must not reach the owner's devices by address).
+    MemberNoRoute,
+    /// One of the owner's devices: an overlay route.
+    Route,
+}
+
+/// [`OverlayAdmission`] of `peer`, by the engine's kind of membership. Pure
+/// over a store snapshot.
+pub fn peer_overlay_in(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> OverlayAdmission {
     // A device the owner removed or froze is itself outside the mesh: it has
     // no members to route to, whoever it still holds a link to.
     if matches!(
         access_store::standing_of(store, Some(self_key), local, self_key, clock_now),
         access_store::Standing::Removed | access_store::Standing::Frozen
     ) {
-        return false;
+        return OverlayAdmission::NotMember;
     }
-    !matches!(
-        access_store::classify_peer_scope(store, Some(self_key), local, peer, clock_now),
-        access_store::GossipPeerScope::Outsider(_)
-    )
+    use access_store::GossipPeerScope::{OwnerEnrolled, Outsider};
+    let scope = |who: &DeviceKey| access_store::classify_peer_scope(store, Some(self_key), local, who, clock_now);
+    match (scope(peer), scope(self_key)) {
+        (Outsider(_), _) => OverlayAdmission::NotMember,
+        // A route needs an owner's device on BOTH ends: a device that is
+        // itself only key-joined holds none, whoever it is linked to.
+        (OwnerEnrolled, OwnerEnrolled) => OverlayAdmission::Route,
+        _ => OverlayAdmission::MemberNoRoute,
+    }
 }
 
-/// [`peer_is_member_in`] against the store this device holds. No store, no
+/// [`peer_overlay_in`] against the store this device holds. No store, no
 /// device key or an unreadable store: not a member. `Err(StoreBusy)` when the
 /// store was not free: that is no answer.
-pub fn peer_is_member(host: &dyn HostServices, cache: &SharedAccessStore, peer: Option<DeviceKey>) -> std::result::Result<bool, StoreBusy> {
-    let (Some(peer), Some(self_key)) = (peer, host.device_pubkey_bytes()) else { return Ok(false) };
+pub fn peer_overlay(host: &dyn HostServices, cache: &SharedAccessStore, peer: Option<DeviceKey>) -> std::result::Result<OverlayAdmission, StoreBusy> {
+    let (Some(peer), Some(self_key)) = (peer, host.device_pubkey_bytes()) else { return Ok(OverlayAdmission::NotMember) };
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
-        return Ok(false);
+        return Ok(OverlayAdmission::NotMember);
     }
     let now = host.now_secs();
     if let Some(snap) = cache.decision_snapshot(&dir) {
-        return Ok(peer_is_member_in(&snap.store, &snap.local, &self_key, &peer, now));
+        return Ok(peer_overlay_in(&snap.store, &snap.local, &self_key, &peer, now));
     }
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
-        Ok(peer_is_member_in(ps.store(), ps.local_state(), &self_key, &peer, now))
+        Ok(peer_overlay_in(ps.store(), ps.local_state(), &self_key, &peer, now))
     }) {
         Ok(m) => Ok(m),
         Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
-        Err(_) => Ok(false),
+        Err(_) => Ok(OverlayAdmission::NotMember),
     }
 }
 
@@ -888,6 +905,47 @@ pub fn decide_for(
     ask: &Ask,
 ) -> Verdict {
     decide_or_busy(host, cache, peer, ask, true).unwrap_or(Verdict::refused(Reason::NoChain))
+}
+
+/// What the owner's grants say about the accounts `peer` may log in as for a
+/// shell here (see `tunlion_access::Engine::shell_cover`), read from the same
+/// snapshot a decision is. An unreadable store or no store covers nothing: the
+/// default account only, and the shell gate has already decided whether there
+/// is a shell at all.
+pub fn shell_cover_for(host: &dyn HostServices, cache: &SharedAccessStore, peer: Option<DeviceKey>) -> tunlion_access::ShellCover {
+    let none = tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false };
+    let (Some(peer), Some(self_key)) = (peer, host.device_pubkey_bytes()) else { return none };
+    let dir = host.config_dir();
+    if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
+        return none;
+    }
+    let now = host.now_secs();
+    match cache.decision_snapshot(&dir) {
+        Some(snap) => shell_cover_in_at(&snap.store, &snap.local, &self_key, &peer, now),
+        None => cache
+            .with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
+                Ok(shell_cover_in_at(ps.store(), ps.local_state(), &self_key, &peer, now))
+            })
+            .unwrap_or(none),
+    }
+}
+
+/// [`shell_cover_for`] over a held store. Pure.
+pub fn shell_cover_in_at(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> tunlion_access::ShellCover {
+    let none = tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false };
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return none };
+    let me = access_store::device_id(self_key);
+    let mut b = access_store::bridge_store(
+        store,
+        Some(self_key),
+        local,
+        BTreeMap::from([(me.clone(), Ports::Any)]),
+        BTreeMap::from([(me.clone(), Interfaces { addrs: Vec::new(), subnets: Vec::new() })]),
+        overlay_prefixes(),
+        now,
+    );
+    apply_lockdown(&mut b.local, &me);
+    b.engine(now).shell_cover(&me, &access_store::device_id(peer))
 }
 
 /// A RECHECK of something already admitted, against the published
@@ -985,7 +1043,7 @@ fn object_verb(verb: Verb) -> tunlion_objects::Verb {
 
 /// The grant on `self_key` to `subject` for `verb`, as this device writes it.
 fn here_grant(self_key: DeviceKey, subject: DeviceKey, verb: Verb, until: Option<u64>) -> tunlion_objects::Grant {
-    tunlion_objects::Grant {
+    tunlion_objects::Grant { accounts: None,
         intro: None,
         from: tunlion_objects::Grantee::Device(subject),
         verb: tunlion_objects::GrantVerb::Use(object_verb(verb)),
@@ -1385,7 +1443,12 @@ pub(crate) mod test_store {
 
         /// An owner-signed grant on this device to `subject` for `verb`.
         pub(crate) fn grant(&self, subject: DeviceKey, verb: tunlion_objects::Verb) -> tunlion_objects::Hash {
-            self.owner(Object::Grant(Grant {
+            self.grant_as(subject, verb, None)
+        }
+
+        /// A shell grant that names accounts.
+        pub(crate) fn grant_as(&self, subject: DeviceKey, verb: tunlion_objects::Verb, accounts: Option<tunlion_objects::Accounts>) -> tunlion_objects::Hash {
+            self.owner(Object::Grant(Grant { accounts,
                 intro: None,
                 from: Grantee::Device(subject),
                 verb: GrantVerb::Use(verb),
@@ -1503,7 +1566,7 @@ mod tests {
             self.store.insert(&raw, &OwnerVerifier::tunlion()).unwrap();
         }
         fn grant(&mut self, verb: GrantVerb) {
-            self.owner(Object::Grant(Grant {
+            self.owner(Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(self.peer),
                 verb,
@@ -1787,7 +1850,7 @@ mod tests {
         let mut m = Mesh::new();
         let end = now() + 3600;
         let (peer, me) = (m.peer, m.me);
-        m.owner(Object::Grant(Grant {
+        m.owner(Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(peer),
             verb: GrantVerb::Use(ObjVerb::Shell),
@@ -1806,7 +1869,7 @@ mod tests {
         let local = LocalState { last_heard: now(), ..LocalState::default() };
         // `me` installs routes `peer` advertises.
         assert!(!route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), "no grant, no route");
-        m.owner(Object::Grant(Grant {
+        m.owner(Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(me),
             verb: GrantVerb::Route(tunlion_objects::Prefix::new("10.0.0.0".parse().unwrap(), 8).unwrap()),
@@ -1859,7 +1922,7 @@ mod tests {
         // grant would look live forever, so the decision fails closed.
         let mut m = Mesh::new();
         let (peer, me) = (m.peer, m.me);
-        m.owner(Object::Grant(Grant {
+        m.owner(Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(peer),
             verb: GrantVerb::Use(ObjVerb::Shell),
@@ -1898,7 +1961,7 @@ mod tests {
         let mut m = Mesh::new();
         let (peer, me) = (m.peer, m.me);
         for (a, l) in [("0.0.0.0", 0), ("::", 0)] {
-            m.owner(Object::Grant(Grant {
+            m.owner(Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(peer),
                 verb: GrantVerb::Route(tunlion_objects::Prefix::new(a.parse().unwrap(), l).unwrap()),
@@ -1993,7 +2056,7 @@ mod may_serve_shells_tests {
     const PEER: [u8; 32] = [0x32; 32];
 
     fn shell_grant() -> Object {
-        Object::Grant(Grant {
+        Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(PEER),
             verb: GrantVerb::Use(Verb::Shell),
@@ -2067,7 +2130,7 @@ mod introduction_tests {
         /// A grant this device signs by hand (an older build, or a bug), made
         /// under `intro` with its own `until`.
         fn grant_under(&self, subject: DeviceKey, verb: ObjVerb, intro: Option<tunlion_objects::Hash>, until: Option<u64>) {
-            let g = Object::Grant(Grant {
+            let g = Object::Grant(Grant { accounts: None,
                 from: Grantee::Device(subject),
                 verb: GrantVerb::Use(verb),
                 target: Target::Device(self.me),

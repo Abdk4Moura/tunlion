@@ -638,11 +638,11 @@ mod tests {
     impl HostServices for Host{
         fn now_secs(&self)->u64{10}
         fn settings_get_str(&self,k:&str)->Option<String>{NoHost.settings_get_str(k)}
-        fn devices_load(&self)->Vec<(String,String)>{vec![]}
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { Vec::new() }
         fn is_self_uid(&self,a:&str,b:Option<&str>)->bool{NoHost.is_self_uid(a,b)}
         fn rejoin_unwarned(&self)->Duration{NoHost.rejoin_unwarned()}
         fn relay_banner(&self)->String{String::new()}fn relay_forbidden(&self)->bool{false}
-        fn channel_of(&self,s:&str)->String{NoHost.channel_of(s)}fn roster_snapshot_json(&self)->Option<String>{None}fn fleet_rv_present(&self)->bool{false}
+        fn channel_of(&self,s:&str)->String{NoHost.channel_of(s)}fn fleet_rv_present(&self)->bool{false}
         fn delegated_access_for(&self,_:&[u8;32])->Option<crate::host::DelegatedAccess>{self.delegated.then(||crate::host::DelegatedAccess{ceiling:vec!["transfer".into()],deadline:u64::MAX})}
         async fn connect_local_stream(&self,h:&str,p:u16)->std::io::Result<tokio::net::TcpStream>{tokio::net::TcpStream::connect((h,p)).await}
     }

@@ -67,7 +67,7 @@ function runJoin(dir, code) {
     for (let i = 1; i <= ROUNDS; i++) {
       const dir = path.join(work, `r${i}`)
       fs.mkdirSync(dir, { recursive: true })
-      cp.execFileSync(bin, ['setup', '--posture', 'files', '--primary-device', '--name', `claimer${i}`, '--phrase-out', path.join(dir, 'rec.txt'), '--yes'],
+      cp.execFileSync(bin, ['setup', '--posture', 'files', '--primary-device', '--name', `claimer${i}`, '--phrase-out', dir + '.rec.txt', '--yes'],
         { env: { ...process.env, HOME: dir, TUNLION_CONFIG_DIR: dir }, stdio: 'ignore' })
       const cr = await openPage(b, true)
       await cr.p.getByRole('radio', { name: 'Remember a device' }).click()

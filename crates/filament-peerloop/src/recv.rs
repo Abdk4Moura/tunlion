@@ -98,7 +98,6 @@ pub mod report;
 #[cfg(any(feature = "dispatch", test))]
 pub mod revocation;
 #[cfg(feature = "dispatch")]
-pub mod roster;
 #[cfg(feature = "dispatch")]
 pub mod servers;
 // Not behind `dispatch`: the host trait names its `Health` record

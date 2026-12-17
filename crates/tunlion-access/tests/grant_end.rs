@@ -22,7 +22,7 @@ fn a_grant_is_dead_at_its_end_second() {
         Object::Mesh { until: FOREVER, signer: cred("phrase") },
         Object::Enrol { device: "dvps".into(), until: FOREVER, signer: cred("phrase") },
         Object::Enrol { device: "pop".into(), until: FOREVER, signer: cred("phrase") },
-        Object::Grant(Grant {
+        Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device("pop".into()),
             verb: GrantVerb::Use(Verb::Files),

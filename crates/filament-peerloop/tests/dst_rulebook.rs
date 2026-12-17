@@ -39,7 +39,7 @@ struct Bridge {
 }
 
 fn repo_root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    tunlion_source_scan::workspace_root()
 }
 
 impl Bridge {
@@ -148,6 +148,8 @@ struct WorldKey {
     stopped: Vec<String>,
     enrolled: Vec<String>,
     removed: Vec<String>,
+    /// Joined with a group join key: a member of the mesh, not enrolled.
+    key_joined: Vec<String>,
     cut: Vec<String>,
     primary: Option<String>,
     certified: Vec<String>,
@@ -162,6 +164,7 @@ fn world_key(state: &Value, setup_dev: &Option<String>) -> WorldKey {
         stopped: vec![],
         enrolled: vec![],
         removed: vec![],
+        key_joined: vec![],
         cut: state["partition"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect(),
         primary: None,
         certified: vec![],
@@ -177,7 +180,9 @@ fn world_key(state: &Value, setup_dev: &Option<String>) -> WorldKey {
         } else {
             k.stopped.push(l.clone());
         }
-        if MEMBER.contains(&hist) {
+        if hist == "group" {
+            k.key_joined.push(l.clone());
+        } else if MEMBER.contains(&hist) {
             k.enrolled.push(l.clone());
         }
         if hist == "revoked" {
@@ -255,6 +260,7 @@ fn sim_config(k: &WorldKey, labels: &[String]) -> SimConfig {
         fleet_primary: k.primary.clone(),
         fleet_extra: k.stopped.clone(),
         enrolled: Some(k.enrolled.clone()),
+        key_joined: k.key_joined.clone(),
         removed: k.removed.clone(),
         uncertified,
         l3_queries: k.running.iter().map(|n| (n.clone(), OBSERVE_AT_MS)).collect(),

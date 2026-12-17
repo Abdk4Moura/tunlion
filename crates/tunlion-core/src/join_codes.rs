@@ -366,7 +366,7 @@ fn reuse_total(reuse: &Reuse) -> Option<u64> {
 }
 
 fn record_pub(record: &Value) -> Option<&str> {
-    record["deviceCert"]["devicePub"].as_str()
+    filament_peerloop::recv::store::record_key_hex(record)
 }
 
 fn device_pubs(store: &DeviceStore) -> BTreeSet<String> {
@@ -511,11 +511,7 @@ const REDEEM_UNKNOWN: &str = "unknown redeem id";
 
 impl Core {
     fn owner_display_name(&self) -> String {
-        CoreSettings::load(&self.dir)
-            .ok()
-            .and_then(|s| s.get("name"))
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string())
+        Core::own_device_name(&self.dir)
     }
 
     /// A code nothing can claim is not offered: start this device's receiver
@@ -635,7 +631,7 @@ impl Core {
             .filter_map(|r| {
                 let device_pub = record_pub(r)?.to_string();
                 Some(JoinedDevice {
-                    name: r["name"].as_str()?.to_string(),
+                    name: filament_peerloop::recv::store::record_label(&r)?.to_string(),
                     capabilities: r["principalCeiling"]
                         .as_array()
                         .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
@@ -931,43 +927,17 @@ fn redeem_persist_grant(
             "this device already holds a certificate; refusing to overwrite it".into(),
         ));
     }
-    if let Some(arr) = grant.get("mesh_frames").and_then(|v| v.as_array()) {
-        use base64::Engine as _;
-        let root_hex = grant["root"]
-            .as_str()
-            .ok_or_else(|| CoreError::Refused("the enrolment carried no mesh root".into()))?;
-        let root_bytes: [u8; 32] = hex::decode(root_hex)
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| CoreError::Refused("the enrolment carried an invalid mesh root".into()))?;
-        let expected_root: tunlion_objects::Hash = root_bytes;
-        let mut frames = Vec::with_capacity(arr.len());
-        for item in arr {
-            let s = item
-                .as_str()
-                .ok_or_else(|| CoreError::Refused("the enrolment carried a malformed frame".into()))?;
-            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(s)
-                .map_err(|_| CoreError::Refused("the enrolment carried an invalid frame".into()))?;
-            frames.push(bytes);
-        }
-        let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-        filament_peerloop::access_store::replace_from_join_bundle(
-            dir,
-            &our_pub,
-            expected_root,
-            &frames,
-            filament_id::now_secs(),
-            &verifier,
-        )
-        .map_err(|e| CoreError::Refused(format!("the enrolment bundle did not verify: {e:#}")))?;
-    } else {
-        return Err(CoreError::Refused("the enrolment carried no certificate".into()));
+    // The mesh the grant carries already holds this device's owner-signed
+    // Enrol: stored here, the device is a member before its link comes up.
+    match filament_peerloop::pair_host::store_granted_mesh(dir, &our_pub, grant, filament_id::now_secs()) {
+        Ok(true) => {}
+        Ok(false) => return Err(CoreError::Refused("the enrolment carried no certificate".into())),
+        Err(e) => return Err(CoreError::Refused(format!("the enrolment bundle did not verify: {e:#}"))),
     }
     if let Some(cert_val) = grant.get("device_cert").filter(|v| !v.is_null()) {
         if let Some(cert) = DeviceCert::from_json(cert_val) {
             if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = secret_write::create_private_dir_all(parent);
             }
             let owner_name = filament_peerloop::own_enrol::claimed_name(
                 grant["owner_name"].as_str().unwrap_or("owner"),
@@ -1059,10 +1029,7 @@ async fn run_redeem(
     };
     let display_name = match display_name_over {
         Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-        _ => settings
-            .get("name")
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string()),
+        _ => crate::Core::own_device_name(&dir),
     };
     let normalized = filament_pair::norm_code(code);
     let (my_nameplate, my_words) = filament_pair::split_code(&normalized);
@@ -1254,6 +1221,17 @@ async fn run_redeem(
                         .map(|b| hex::encode(b))
                         .unwrap_or_default();
                     let _ = sio.disconnect().await;
+                    // Certified as the owner's own device: typing the code was this
+                    // device's consent. Record whose devices it joined and say so in
+                    // one line, as the CLI does.
+                    let joining_line = joined_grant
+                        .as_ref()
+                        .filter(|_| joined_mesh)
+                        .and_then(|g| filament_peerloop::own_enrol::inviter_of_grant(g, filament_id::now_secs()))
+                        .and_then(|inv| {
+                            filament_peerloop::own_enrol::record_inviter(&dir, inv).ok()?;
+                            Some(filament_peerloop::own_enrol::joining_line(&owner_name, &inv.fleet_user))
+                        });
                     return Ok(crate::CoreJoinResult {
                         name: n,
                         owner_name,
@@ -1261,7 +1239,7 @@ async fn run_redeem(
                         ceiling: caps.clone(),
                         expires,
                         ephemeral: false,
-                        joining_line: None,
+                        joining_line,
                     });
                 }
             }
@@ -1656,7 +1634,7 @@ mod tests {
     fn a_joined_device_is_matched_by_the_claims_record() {
         let own = tracked(JoinCodeKind::OwnDevice, Some(1));
         let rec = |pub_: &str, expires: u64, invited: Option<&str>, ephemeral: bool| {
-            let mut r = json!({ "name": "laptop", "deviceCert": { "devicePub": pub_ }, "principalExpires": expires });
+            let mut r = json!({ "name": "laptop", "deviceKey": pub_, "deviceCert": { "devicePub": pub_ }, "principalExpires": expires });
             if let Some(k) = invited {
                 r["invitedAs"] = json!(k);
             }

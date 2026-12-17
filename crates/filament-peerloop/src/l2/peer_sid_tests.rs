@@ -152,10 +152,10 @@ async fn pty_open_in_our_half_is_accepted_as_before() {
     let open = |sid: u32| json!({ "type": "pty-open", "sid": sid, "cols": 80, "rows": 24 });
     let before = counted();
     // No grant on this link: both halves reach the gate and are denied there.
-    let v = admit_pty_open(&mut c, PID, &open(ours(9)), &cfg, || false).await;
+    let v = admit_pty_open(&mut c, PID, &open(ours(9)), &cfg, &None, |_| false).await;
     assert!(matches!(v, ShellAdmission::Denied(_)), "our half reaches the gate");
     assert!(counted() > before);
-    let v = admit_pty_open(&mut c, PID, &open(theirs(9)), &cfg, || false).await;
+    let v = admit_pty_open(&mut c, PID, &open(theirs(9)), &cfg, &None, |_| false).await;
     assert!(matches!(v, ShellAdmission::Denied(_)));
 }
 
@@ -170,7 +170,7 @@ async fn exec_open_in_our_half_is_accepted_as_before() {
     };
     let before = counted();
     for (sid, err_sid) in [(ours(3), theirs(4)), (theirs(3), ours(4)), (theirs(3), theirs(4))] {
-        let v = admit_exec_open(&mut c, PID, &open(sid, err_sid), &cfg).await;
+        let v = admit_exec_open(&mut c, PID, &open(sid, err_sid), &cfg, &None).await;
         assert!(matches!(v, ShellAdmission::Denied(_)), "sid {sid:#x} err_sid {err_sid:#x}");
     }
     assert!(counted() >= before + 2, "both our-half sids are counted");
@@ -212,7 +212,7 @@ async fn forward_open_in_our_half_is_parked_as_before() {
     let t = Recording::new();
     let (mut c, _far, _dir) = conn(t.clone()).await;
     let mut muxes = MuxMap::new();
-    let allow = |_: &str, _: &str, _: u16| true;
+    let allow = |_: Option<&[u8; 32]>, _: &str, _: u16| true;
     let cfg = ForwardConfig { l2_enabled: true, target_allowed: &allow };
     let open = |sid: u32| json!({ "type": "l2-open", "sid": sid, "host": "127.0.0.1", "rport": 9 });
     // No grant: denied by the gate, and eligible for a re-drive either way.

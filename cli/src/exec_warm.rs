@@ -69,7 +69,7 @@ mod imp {
     /// access ended (an invitation expiring mid-exec), that is a refusal
     /// (exit 4 naming the expiry), not an unreachable peer (exit 6).
     fn warm_link_died(peer: &str) -> anyhow::Error {
-        crate::identity_flow::link_died_error(peer, "during exec (the warm link died)")
+        crate::identity_flow::link_died_error(peer, &format!("during exec ({})", filament_peerloop::link_end::WARM_LINK_DIED))
     }
 
     /// Does the RUNNING daemon understand the `exec` op? A stale daemon from
@@ -175,6 +175,9 @@ mod imp {
         });
         if let Some(ask) = opts.ask {
             req["ask"] = ask.to_json();
+        }
+        if let Some(account) = crate::login_target::requested() {
+            req["as"] = json!(account);
         }
         if let Some(cwd) = &opts.cwd {
             req["cwd"] = json!(cwd.to_string_lossy());
@@ -374,7 +377,7 @@ mod imp {
         }
         if v["type"].as_str() == Some("warm-error") {
             let msg = v["err"].as_str().unwrap_or("warm exec failed");
-            if msg.contains("warm link died") || msg.contains("control channel closed") {
+            if filament_peerloop::link_end::is_warm_link_died(&msg) || msg.contains("control channel closed") {
                 return Err(warm_link_died(peer));
             }
             bail!("{msg}");

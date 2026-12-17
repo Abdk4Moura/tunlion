@@ -216,7 +216,7 @@ pub(crate) async fn confirm_queue(
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     op::persist_counter_update(config_dir, counter)?;
     op::save_pending_entries(config_dir, &[])?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     Ok(signed)
 }
 
@@ -281,7 +281,7 @@ mod tests {
     /// signing path of the ceremony is the confirmed one.
     #[test]
     fn a_confirmed_ceremony_signs_without_a_second_question() {
-        let src = include_str!("owner_ceremony.rs");
+        let src = tunlion_source_scan::source!("owner_ceremony.rs");
         let finish = &src[src.find("pub(crate) async fn finish").unwrap()..src.find("pub(crate) fn queue_only").unwrap()];
         assert!(finish.contains("self.consent_given"), "finish signs as confirmed exactly when the screen asked");
     }
@@ -315,8 +315,8 @@ mod tests {
                 if !name.ends_with(".rs") || allowed.contains(&name.as_str()) || name == "tests.rs" || name.ends_with("_tests.rs") {
                     continue;
                 }
-                let src = std::fs::read_to_string(&p).unwrap();
-                let src = src.split("#[cfg(test)]").next().unwrap_or("");
+                let src = tunlion_source_scan::production(&tunlion_source_scan::read(&p));
+                let src = src.as_str();
                 for n in needles {
                     // The signer's own definitions (and the docs naming them)
                     // are not callers.
@@ -333,11 +333,28 @@ mod tests {
         assert!(offenders.is_empty(), "owner objects must be signed through owner_ceremony: {offenders:#?}");
     }
 
+    /// The enrolment a code join buys is signed in one place: the shared
+    /// grant builder, through the signer's one door. `pair_cmd.rs` calls the
+    /// owner signer only from the `EnrolSigner` implementation, never from the
+    /// ceremony's own code.
+    #[test]
+    fn the_code_join_enrol_is_signed_only_through_the_shared_door() {
+        let src = tunlion_source_scan::source!("pair_cmd.rs");
+        let src = &src[..src.find("\n#[cfg(test)]\nmod enrol_flow_tests").unwrap_or(src.len())];
+        let door = src.find("impl filament_peerloop::pair_host::EnrolSigner for").expect("the terminal's EnrolSigner");
+        // The impl is the last item of its block; everything else in the file is outside the door.
+        let end = src[door..].find("\n}\n").map(|e| door + e + 3).unwrap();
+        let outside = format!("{}{}", &src[..door], &src[end..]);
+        for n in ["sign_blocking(", "sign_with_owner_auth", "insert_signed(", "persist_counter_update("] {
+            assert!(!outside.contains(n), "the code join must sign through pair_host::seal_enrol_grant, not call {n}");
+        }
+    }
+
     /// `pending confirm` is the ceremony too: its command owns no consent
     /// question, no signing and no recording of its own.
     #[test]
     fn pending_confirm_is_the_ceremony_not_a_second_path() {
-        let src = include_str!("owner_proof.rs");
+        let src = tunlion_source_scan::source!("owner_proof.rs");
         let from = src.find("pub(crate) async fn pending_cmd(").unwrap();
         let body = &src[from..src.find("/// The passkey test signers").unwrap()];
         let confirm = &body[body.find("PendingAction::Confirm").unwrap()..body.find("PendingAction::Clear").unwrap()];
@@ -345,5 +362,19 @@ mod tests {
             assert!(!confirm.contains(n), "pending confirm must not call {n} itself");
         }
         assert!(confirm.contains("owner_ceremony::confirm_queue("));
+    }
+
+    /// What a removal offers and signs is the shared plan
+    /// (`filament_peerloop::owner_plan`): the terminal keeps no rule of its own,
+    /// so the app and the desktop render the same screen.
+    #[test]
+    fn the_removal_screen_is_the_shared_plan() {
+        let src = tunlion_source_scan::source!("freeze_cmd.rs");
+        let production = tunlion_source_scan::production(&src);
+        let production = production.as_str();
+        for own in ["fn default_keep", "fn keepable", "fn plan_keep", "fn undone", "fn needs_rank2", "fn protected_devices"] {
+            assert!(!production.contains(own), "freeze_cmd defines {own} itself instead of owner_plan");
+        }
+        assert!(production.contains("removal_items(") && production.contains("removal_objects("));
     }
 }

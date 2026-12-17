@@ -468,8 +468,7 @@ pub async fn admit_sync_open(
     };
 
     let who = conn
-        .link(pid)
-        .and_then(|l| l.verified_name.clone())
+        .link_peer_name(pid)
         .unwrap_or_else(|| "<unverified>".into());
 
     // Writing files here is the engine's "files" verb, the same question a
@@ -1410,7 +1409,7 @@ pub mod serving {
             withdraw: impl FnOnce(&crate::access_gate::test_store::TestMesh, tunlion_objects::Hash, &crate::mount_proto::tests::EngineHost),
         ) -> (Result<(), String>, bool, Vec<Value>) {
             let mesh = crate::access_gate::test_store::TestMesh::new(ME, &[PEER]);
-            let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant {
+            let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant { accounts: None,
                 intro: None,
                 from: tunlion_objects::Grantee::Device(PEER),
                 verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Files),
@@ -2378,9 +2377,7 @@ mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { NoHost.pairings() }
         fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool {
             NoHost.is_self_uid(a, b)
         }
@@ -2395,9 +2392,6 @@ mod tests {
         }
         fn channel_of(&self, secret: &str) -> String {
             NoHost.channel_of(secret)
-        }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            NoHost.roster_snapshot_json()
         }
         fn fleet_rv_present(&self) -> bool {
             false

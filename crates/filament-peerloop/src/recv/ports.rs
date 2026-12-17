@@ -213,12 +213,10 @@ pub trait RecvIdentity: Send + Sync {
         None
     }
     fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool;
-    /// Owner-roster tombstone, irrespective of whether a device record exists.
-    fn device_tombstoned(&self, device_pub: &[u8; 32]) -> bool;
     /// Fleet auto-mesh: may this same-owner sibling be admitted over the fleet
     /// channel? See `DeviceStore::sibling_admissible` (the owner's signed
     /// roster is the revocation channel on a joined device).
-    fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool;
+    fn sibling_admissible(&self, device_pub: &[u8; 32], now: u64) -> bool;
     fn device_cert_revoked_some(&self, device_pub: Option<&[u8; 32]>) -> bool {
         device_pub
             .map(|p| self.device_cert_revoked(p))
@@ -233,12 +231,6 @@ pub trait RecvIdentity: Send + Sync {
     ) -> crate::refusal::Refusal;
     fn enroll_channel(&self, public_key: &[u8; 32]) -> String;
     fn is_armed(&self) -> bool;
-    fn verify_and_store_roster(
-        &self,
-        blob: &Value,
-        owner_pub: &[u8; 32],
-        now: u64,
-    ) -> anyhow::Result<bool>;
     fn verify_depart(
         &self,
         device_pub: &[u8; 32],
@@ -275,9 +267,10 @@ pub trait RecvStore: Send + Sync {
     fn devices_overlay(&self, _name: &str) -> (Option<String>, Option<String>) {
         (None, None)
     }
-    /// The siblings local discovery may dial (`DeviceStore::sibling_dial_names`).
-    /// A store with no sibling records has none.
-    fn sibling_dial_names(&self) -> Vec<String> {
+    /// The siblings local discovery may dial, with their keys
+    /// (`DeviceStore::sibling_dial_targets`). A store with no sibling records
+    /// has none.
+    fn sibling_dial_targets(&self, _now: u64) -> Vec<(String, [u8; 32])> {
         Vec::new()
     }
     fn devices_touch(
@@ -307,11 +300,6 @@ pub trait RecvStore: Send + Sync {
     ) -> anyhow::Result<String>;
     fn device_was_introduced(&self, name: &str) -> bool;
     fn devices_sweep_lapsed(&self, now: u64) -> usize;
-    /// A delisted-sibling store problem a person must hear about (see
-    /// `DeviceStore::delisted_siblings_problem`). The default is for mocks.
-    fn delisted_siblings_problem(&self) -> Option<String> {
-        None
-    }
     #[allow(clippy::too_many_arguments)]
     fn devices_upsert_atomic(
         &self,
@@ -362,7 +350,7 @@ pub trait RecvServers: Send + Sync {
         parked: &mut Vec<crate::recv::dispatch::ParkedOpen>,
     );
     /// May a peer forward to this local target? (address/SSRF policy)
-    fn forward_target_allowed(&self, name: &str, host: &str, port: u16) -> bool;
+    fn forward_target_allowed(&self, key: Option<&[u8; 32]>, host: &str, port: u16) -> bool;
     /// Route `exec-alive`/`exec-signal` to the exec session on this link.
     async fn exec_control(
         &mut self,
@@ -439,9 +427,6 @@ pub trait RecvDaemon: Send + Sync {
         tx: &mpsc::UnboundedSender<Ev>,
         req: crate::control::Req,
     );
-    async fn reach_ping(&mut self, conn: &Conn, pid: &str, v: &Value);
-    async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value);
-    fn peer_present(&self, alive: bool, direct: bool, heard_ms: Option<u64>, idle_ms: u64) -> bool;
     async fn complete_warm_bootstrap(&mut self, conn: &Conn, pid: &str, reply: &Value);
     fn reap_warm_bootstraps(&mut self);
     /// The store reads a revocation decision rests on, as a handle a
@@ -458,12 +443,6 @@ pub trait RecvDaemon: Send + Sync {
     }
     fn enroll_channel(&self, public_key: &[u8; 32]) -> String;
     fn is_armed(&self) -> bool;
-    fn verify_and_store_roster(
-        &self,
-        blob: &Value,
-        owner_pub: &[u8; 32],
-        now: u64,
-    ) -> anyhow::Result<bool>;
     fn verify_depart(
         &self,
         device_pub: &[u8; 32],
@@ -682,10 +661,7 @@ pub mod test_support {
         fn device_cert_revoked(&self, _: &[u8; 32]) -> bool {
             false
         }
-        fn device_tombstoned(&self, _: &[u8; 32]) -> bool {
-            false
-        }
-        fn sibling_admissible(&self, _: &[u8; 32]) -> bool {
+        fn sibling_admissible(&self, _: &[u8; 32], _now: u64) -> bool {
             false
         }
         fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {
@@ -706,9 +682,6 @@ pub mod test_support {
         }
         fn is_armed(&self) -> bool {
             false
-        }
-        fn verify_and_store_roster(&self, _: &Value, _: &[u8; 32], _: u64) -> anyhow::Result<bool> {
-            Ok(false)
         }
         fn verify_depart(
             &self,
@@ -813,7 +786,7 @@ pub mod test_support {
             _: &mut Vec<ParkedOpen>,
         ) {
         }
-        fn forward_target_allowed(&self, _: &str, _: &str, _: u16) -> bool {
+        fn forward_target_allowed(&self, _: Option<&[u8; 32]>, _: &str, _: u16) -> bool {
             false
         }
         async fn exec_control(
@@ -869,11 +842,6 @@ pub mod test_support {
             _: crate::control::Req,
         ) {
         }
-        async fn reach_ping(&mut self, _: &Conn, _: &str, _: &Value) {}
-        async fn reach_pong(&mut self, _: &Conn, _: &str, _: &Value) {}
-        fn peer_present(&self, _: bool, _: bool, _: Option<u64>, _: u64) -> bool {
-            false
-        }
         async fn complete_warm_bootstrap(&mut self, _: &Conn, _: &str, _: &Value) {}
         fn reap_warm_bootstraps(&mut self) {}
         fn revocation_reads(&self) -> Arc<dyn super::RevocationReads> {
@@ -884,9 +852,6 @@ pub mod test_support {
         }
         fn is_armed(&self) -> bool {
             false
-        }
-        fn verify_and_store_roster(&self, _: &Value, _: &[u8; 32], _: u64) -> anyhow::Result<bool> {
-            Ok(false)
         }
         fn verify_depart(
             &self,

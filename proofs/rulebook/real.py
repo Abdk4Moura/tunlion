@@ -22,7 +22,9 @@ import time
 import urllib.request
 
 from . import model as m
+from . import oracle
 
+SLOW_SETTLE = float(os.environ.get("RULEBOOK_SLOW_SETTLE", "2"))   # seconds after which a settle explains itself
 BOUND = int(os.environ.get("RULEBOOK_BOUND", "75"))   # seconds an observation may take to settle
 CMD_TIMEOUT = 60
 HUMAN_SECS = 3.0                                      # the time a person takes to read out and type a code
@@ -42,8 +44,14 @@ class Dev:
         self.proc = None
         self.web_proc = None
         self.key = None
-        self.current_name = label
+        self.current_name = m.host_name(label)
         self.phrase = None
+        self.version = m.HEAD       # which build this device's commands and daemon run
+        self.addr = None
+        self.notes = []     # what the commands that start the device said
+
+    def addr_known(self):
+        return bool(self.addr)
 
 
 class LocalMesh:
@@ -51,6 +59,9 @@ class LocalMesh:
 
     def __init__(self, tunlion, backend_python=None, backend_dir=None, port=None):
         self.bin = tunlion
+        # The previous build (the last release, or the parent commit): a device
+        # starts on it when the journey says so, and `upgrade` moves it to `bin`.
+        self.prev_bin = os.environ.get("RULEBOOK_PREVIOUS_BIN")
         self.py = backend_python or os.environ.get("RULEBOOK_BACKEND_PY")
         self.backend_dir = backend_dir or os.environ.get("RULEBOOK_BACKEND_DIR")
         self.port = port or int(os.environ.get("RULEBOOK_PORT", "18590"))
@@ -59,6 +70,8 @@ class LocalMesh:
         self.devs = {}
         self.backend = None
         self.last = {}          # probe results of the latest action
+        self.log_from = {}      # byte offset in each daemon log where the latest step began
+        self.iter_prev, self.iter_cur = {}, {}   # the same for the previous and the current poll
         self.state = None
 
     # ----------------------------------------------------------------- plumbing
@@ -69,19 +82,51 @@ class LocalMesh:
         e.pop("TUNLION_REMOTE_SESSION", None)
         return e
 
+    def daemon_env(self, d):
+        """The daemon logs at debug, so a slow settle can explain itself."""
+        e = self.env(d)
+        e["TUNLION_LOG"] = "debug"
+        return e
+
     def prefix(self, d):
         return []
 
-    def run(self, d, args, stdin=None, timeout=CMD_TIMEOUT):
+    def bin_of(self, d):
+        """The binary this device runs now."""
+        if d.version == m.PREVIOUS:
+            if not self.prev_bin:
+                raise Unsupported("a device on the previous build needs RULEBOOK_PREVIOUS_BIN")
+            return self.prev_bin
+        return self.bin
+
+    def up_flags(self, d):
+        """The flags `up` takes for this device's service mode (and the place a
+        mode prepares the device's config before it starts)."""
+        return ["--userspace"]
+
+    def web_bind(self, d):
+        return "127.0.0.1"
+
+    def _serve_web(self, d):
+        """The probe's HTTP service, in the device's own network namespace."""
+        if self.mode == "userspace":   # every device shares this host's ports
+            import socket
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", d.port)) == 0:
+                    raise RuntimeError(f"port {d.port} is already served: the probe would read another program")
+        d.web_proc = subprocess.Popen(self.prefix(d) + ["python3", "-m", "http.server", str(d.port), "--bind", self.web_bind(d)],
+                                      cwd=d.web, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def run(self, d, args, stdin=None, timeout=CMD_TIMEOUT, daemon=False):
         try:
-            r = subprocess.run(self.prefix(d) + [self.bin, *args], env=self.env(d), input=stdin, text=True,
-                               capture_output=True, timeout=timeout)
+            r = subprocess.run(self.prefix(d) + [self.bin_of(d), *args], env=self.daemon_env(d) if daemon else self.env(d),
+                               input=stdin, text=True, capture_output=True, timeout=timeout)
             return r.returncode, r.stdout + r.stderr
         except subprocess.TimeoutExpired as e:
             return 124, (e.stdout or "") + (e.stderr or "") if isinstance(e.stdout, str) else "timeout"
 
     def popen(self, d, args):
-        return subprocess.Popen(self.prefix(d) + [self.bin, *args], env=self.env(d), text=True,
+        return subprocess.Popen(self.prefix(d) + [self.bin_of(d), *args], env=self.env(d), text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 
     def j(self, d, args):
@@ -92,7 +137,7 @@ class LocalMesh:
             return {}
 
     # ---------------------------------------------------------------- lifecycle
-    def start(self, labels):
+    def start(self, labels, previous=()):
         import socket
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1", self.port)) == 0:
@@ -102,6 +147,7 @@ class LocalMesh:
         os.makedirs(self.root + "/home")
         for i, l in enumerate(sorted(labels)):
             d = Dev(l, self.root, i)
+            d.version = m.PREVIOUS if l in previous else m.HEAD
             for p in (d.dir, d.inbox, d.web):
                 os.makedirs(p)
             with open(os.path.join(d.web, "index.html"), "w") as f:
@@ -129,7 +175,9 @@ class LocalMesh:
                 self._killp(d.web_proc)
         if self.backend:
             self._killp(self.backend)
-        if self.root:
+        if self.root and os.environ.get("RULEBOOK_KEEP"):
+            import sys; print(f"kept {self.root}", file=sys.stderr)
+        elif self.root:
             shutil.rmtree(self.root, ignore_errors=True)
         self.devs, self.root, self.backend = {}, None, None
 
@@ -165,15 +213,10 @@ class LocalMesh:
 
     def _up(self, d):
         flags = os.environ.get("RULEBOOK_UP_FLAGS", "").split()
-        rc, out = self.run(d, [*flags, "up", "--detach", "--userspace", "--dir", d.inbox], timeout=60)
+        rc, out = self.run(d, [*flags, "up", "--detach", *self.up_flags(d), "--dir", d.inbox], timeout=60, daemon=True)
+        d.notes.append(f"up rc={rc}: {out.strip()[-600:]}")
         if d.web_proc is None:
-            import socket
-            with socket.socket() as probe:
-                if probe.connect_ex(("127.0.0.1", d.port)) == 0:
-                    raise RuntimeError(f"port {d.port} is already served: the probe would read another program")
-            d.web_proc = subprocess.Popen(["python3", "-m", "http.server", str(d.port), "--bind", "127.0.0.1"],
-                                          cwd=d.web, start_new_session=True, stdout=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL)
+            self._serve_web(d)
         self.run(d, ["expose", str(d.port), "--peer", "mine"], timeout=30)
         return rc
 
@@ -186,15 +229,19 @@ class LocalMesh:
 
     def apply(self, name, args, before):
         self.last = {}
+        self._mark_logs()
+        self.iter_prev, self.iter_cur = {}, {}
         getattr(self, "do_" + name)(before, **args)
 
     def do_setup(self, st, d):
+        online = st.d(d).online
         d = self.devs[d]
-        rc, out = self.run(d, ["setup", "--posture", "files", "--primary-device", "--name", d.label,
-                                "--phrase-out", self.root + f"/{d.label}-phrase.txt", "--yes"])
+        rc, out = self.run(d, ["setup", "--posture", "files", "--primary-device", "--name", m.host_name(d.label),
+                                "--phrase-out", self.root + f"/{d.label}-phrase.txt", "--yes"], daemon=True)
         assert rc == 0, out
         d.phrase = open(self.root + f"/{d.label}-phrase.txt").read()
-        self._up(d)
+        if online:      # a device the model has offline keeps no daemon
+            self._up(d)
 
     # A person at both ends is a terminal: the oracle is that person, on a
     # pseudo-terminal, answering the prompts the product shows.
@@ -204,7 +251,8 @@ class LocalMesh:
         if pid == 0:
             os.environ.update(self.env(d))
             os.environ.pop("TUNLION_NONINTERACTIVE", None)
-            os.execv(self.bin, [self.bin, *args])
+            argv = self.prefix(d) + [self.bin_of(d), *args]
+            os.execvp(argv[0], argv)
         return pid, fd
 
     @staticmethod
@@ -235,7 +283,7 @@ class LocalMesh:
         """The spoken-code ceremony: the owner's `add --for device --via code`
         and the joiner's `join CODE`, a person's Enter and `y` on the owner."""
         owner, j = self.owner_of(st), self.devs[label]
-        self.run(j, ["set", "name", label])
+        self.run(j, ["set", "name", m.host_name(label)])
         pa, fa = self._pty(owner, ["add", "--for", "device", "--via", "code"])
         got, buf = self._read_until(fa, r"press Enter for a generated pair", 20)
         assert got, "add did not ask for words: " + buf[-300:]
@@ -281,15 +329,14 @@ class LocalMesh:
     def _key_join(self, st, label, extra):
         owner, j = self.owner_of(st), self.devs[label]
         rc, out = self.run(owner, ["join-key", "create", *extra, "--phrase-file", "-", "--json"], stdin=self._phrase(st))
-        tok = json.loads(out[out.index("{"):])["token"]
-        env = self.env(j)
+        tok = json.JSONDecoder().raw_decode(out[out.index("{"):])[0]["token"]
+        env = self.daemon_env(j)
         env["TUNLION_JOIN_KEY"] = tok
-        r = subprocess.run(self.prefix(j) + [self.bin, "up", "--detach", "--userspace", "--dir", j.inbox], env=env,
+        r = subprocess.run(self.prefix(j) + [self.bin_of(j), "up", "--detach", *self.up_flags(j), "--dir", j.inbox], env=env,
                            text=True, capture_output=True, timeout=120)
         assert r.returncode == 0, r.stdout + r.stderr
         self.run(j, ["expose", str(j.port), "--peer", "mine"], timeout=30)
-        j.web_proc = subprocess.Popen(["python3", "-m", "http.server", str(j.port), "--bind", "127.0.0.1"], cwd=j.web,
-                                      start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._serve_web(j)
 
     def _phrase(self, st):
         for l in st.labels:
@@ -301,7 +348,30 @@ class LocalMesh:
         self._key_join(st, d, ["--group", "ci"])
 
     def do_owned_join(self, st, d):
-        self._key_join(st, d, ["--own-devices", "--name", d])
+        self._key_join(st, d, ["--own-devices", "--name", m.host_name(d)])
+
+    def do_legacy_join(self, st, d):
+        """The legacy invitation file, by the PREVIOUS build's own flow: the
+        owner mints it (`add --for device --out FILE`), the joiner claims it
+        (`join FILE`). The record it leaves is the one the owner's fleet has."""
+        owner, j = self.owner_of(st), self.devs[d]
+        assert owner.version == m.PREVIOUS and j.version == m.PREVIOUS, "the invitation file is the previous build's flow"
+        self.run(j, ["set", "name", m.host_name(d)])
+        f = os.path.join(self.root, f"{d}-invite.txt")
+        rc, out = self.run(owner, ["add", "--for", "device", "--out", f, "--yes"], timeout=60)
+        assert rc == 0 and os.path.exists(f), "add --for device --out failed: " + out[-400:]
+        rc, out = self.run(j, ["join", f, "--yes"], timeout=120, daemon=True)
+        assert rc == 0, "join <invitation file> failed: " + out[-400:]
+        self._up(j)
+
+    def do_upgrade(self, st, d):
+        """Stop the daemon, run the build under test on the same config
+        directory, start it again. Nothing else is touched."""
+        dev = self.devs[d]
+        assert dev.version == m.PREVIOUS, f"{d} is already on the build under test"
+        self._kill(dev)
+        dev.version = m.HEAD
+        self._up(dev)
 
     def do_owner_add(self, st, d):
         dev = self.devs[d]
@@ -309,37 +379,62 @@ class LocalMesh:
         assert rc == 0, out
         dev.phrase = self._phrase(st)
 
-    def do_rename(self, st, d):
-        owner = self.owner_of(st)
-        new = f"{d}-r{st.d(d).renames + 1}"
-        rc, out = self.run(owner, ["devices", "rename", self._name_seen(owner, d), new, "--phrase-file", "-"],
-                           stdin=self._phrase(st))
-        assert rc == 0, out
+    def _name_of(self, viewer, d):
+        """How `viewer` names device `d` on the command line: the name its
+        devices list shows, or, for the viewer itself (never in its own list),
+        the name it answers as."""
+        if self.devs[d] is (self.devs[viewer] if isinstance(viewer, str) else viewer):
+            return self.devs[d].current_name
+        return self._name_seen(viewer, d)
 
-    def do_remove(self, st, d):
-        """Owner remove as a person does it on a primary: at a terminal, the
-        screen, `y`, and the owner key signs (no phrase). Without a terminal the
-        command only queues for `pending confirm` (F35), so the oracle drives
-        the terminal ceremony the product has."""
-        owner = self.owner_of(st)
-        pid, fd = self._pty(owner, ["remove", self._name_seen(owner, d)])
-        got, buf = self._read_until(fd, r"now\? \[y/N\]", 60)
-        assert got, "remove never asked: " + buf[-300:]
+    def _ceremony(self, owner, argv, question, what):
+        """An owner action as a person does it on a primary: at a terminal,
+        the screen, `y` to the ONE question, and the owner key signs (no
+        phrase). Without a terminal the command only queues for `pending
+        confirm` (F35), so the oracle drives the terminal ceremony the product
+        has, and asserts it asks nothing else."""
+        pid, fd = self._pty(owner, argv)
+        got, buf = self._read_until(fd, question, 60)
+        assert got, f"{what} never asked: " + buf[-300:]
         self._answer(fd, "y")
-        # One consent per ceremony: after the owner said yes nothing else
-        # is asked (no second "sign with this key?").
         got, buf = self._read_until(fd, r"Sign with", 6)
-        assert not got, "remove asked again after the owner's yes: " + buf[-300:]
+        assert not got, f"{what} asked again after the owner's yes: " + buf[-300:]
         self._read_until(fd, r"\Z\A", 20)
         try:
             done, status = os.waitpid(pid, os.WNOHANG)
             if not done:
                 os.kill(pid, signal.SIGTERM)
                 os.waitpid(pid, 0)
-                raise AssertionError("remove did not finish: " + buf[-300:])
+                raise AssertionError(f"{what} did not finish: " + buf[-300:])
         except ChildProcessError:
             pass
         os.close(fd)
+
+    def do_rename(self, st, d):
+        owner = self.owner_of(st)
+        new = f"{m.host_name(d)}-r{st.d(d).renames + 1}"
+        self._ceremony(owner, ["devices", "rename", self._name_of(owner, d), new], r"Rename it\? \[y/N\]", "rename")
+        self.devs[d].current_name = new
+
+    def do_remove(self, st, d):
+        owner = self.owner_of(st)
+        self._ceremony(owner, ["remove", self._name_seen(owner, d)], r"now\? \[y/N\]", "remove")
+        # A device that was online at its removal is told, as signed state, so
+        # its own status states its standing (not null: that is also a device
+        # that never joined). One that was offline is told when it returns.
+        if st.d(d).online:
+            dev = self.devs[d]
+            deadline = time.time() + 20
+            while True:
+                rc, out = self.run(dev, ["status", "--json"], timeout=30)
+                try:
+                    standing = json.loads(out).get("standing")
+                except ValueError:
+                    standing = None
+                if (standing or {}).get("state") == "removed" or time.time() > deadline:
+                    break
+                time.sleep(0.5)
+            assert (standing or {}).get("state") == "removed", f"{d} was never told it was removed: status standing={standing}"
 
     def do_grant(self, st, a, b):
         tgt = self.devs[b]
@@ -379,6 +474,7 @@ class LocalMesh:
         rc, out = self.run(dev, ["reset", "--yes"])
         left = [f for f in os.listdir(dev.dir)]
         dev.phrase = None
+        dev.addr = None    # a reset device has a new key, so a new address
         self.last["reset_empty"] = {d: not left}
         # A fresh device again: its leftovers are gone.
 
@@ -401,17 +497,18 @@ class LocalMesh:
             return "ok"
         if "not granted" in o or "no shell access" in o or "capability not granted" in o:
             return "not-granted"
-        if "revoked" in o:
+        if "revoked" in o or "was removed from this mesh" in o:   # the owner removed it: the product says "removed"
             return "revoked"
         if "unknown device" in o or "no device named" in o or "not a member" in o or "holds no record" in o:
             return "not-member"
-        if "cannot reach" in o or "could not establish" in o or "offline" in o or rc == 124:
+        # exit 6 is the product's own word for "unreachable"; the text varies by where the link died
+        if "cannot reach" in o or "could not establish" in o or "offline" in o or rc in (6, 124):
             return "offline"
         return "unnamed: " + out.strip().splitlines()[-1][:80] if out.strip() else "unnamed: silent"
 
     def _probe_exec(self, a, b):
         da = self.devs[a]
-        rc, out = self.run(da, ["exec", self._name_seen(da, b) or b, "--", "hostname"], timeout=45)
+        rc, out = self.run(da, ["exec", self._name_seen(da, b) or m.host_name(b), "--", "hostname"], timeout=45)
         return self._classify(rc, out)
 
     def _probe_send(self, a, b):
@@ -420,7 +517,7 @@ class LocalMesh:
         with open(src, "wb") as f:
             f.write(os.urandom(4096))
         want = hashlib.sha256(open(src, "rb").read()).hexdigest()
-        rc, out = self.run(da, ["send", "--to", self._name_seen(da, b) or b, "--", src], timeout=60)
+        rc, out = self.run(da, ["send", "--to", self._name_seen(da, b) or m.host_name(b), "--", src], timeout=60)
         if rc == 0:
             got = os.path.join(db.inbox, "probe.bin")
             if not (os.path.exists(got) and hashlib.sha256(open(got, "rb").read()).hexdigest() == want):
@@ -456,8 +553,35 @@ class LocalMesh:
                 return r.get("name")
         return None
 
+    LOOKS = [["status"], ["status", "--json"], ["devices"], ["devices", "--json"], ["id"], ["id", "--json"],
+             ["grants"], ["addr"], ["expose", "--list"], ["pending"], ["history"], ["set"], []]
+
+    def _looks_leave_empty(self, st):
+        """A command that only looks makes nothing: on a fresh device (no
+        setup, no join, or reset) every read verb leaves its config dir as it
+        was, empty. Run on a scratch copy of that state: an empty directory."""
+        out = {}
+        if os.environ.get("RULEBOOK_LOOKS") == "0":     # a run against a build older than the invariant
+            return out
+        for l in st.labels:
+            # The previous build's read verbs still write (fixed since): the
+            # invariant is about the build under test.
+            if self.devs[l].version == m.PREVIOUS or st.d(l).hist != m.FRESH or (os.path.isdir(self.devs[l].dir) and os.listdir(self.devs[l].dir)):
+                continue
+            scratch = tempfile.mkdtemp(prefix="look-", dir=os.path.dirname(self.devs[l].dir))
+            env = dict(self.env(self.devs[l]), TUNLION_CONFIG_DIR=scratch)
+            try:
+                for args in self.LOOKS:
+                    subprocess.run([self.bin_of(self.devs[l]), *args], env=env, text=True, capture_output=True,
+                                   stdin=subprocess.DEVNULL, timeout=30)
+                out[l] = not os.listdir(scratch)
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
+        return out
+
     def observe(self, st):
         obs = {"names": {}, "l3": {}, "dns": {}, "members": [], "exec": {}, "send": {}}
+        obs["looks_empty"] = self._looks_leave_empty(st)
         up = [l for l in st.labels if st.d(l).online and st.d(l).hist != m.FRESH]
         key_label = {self._addr(l): l for l in up}
         deadline = time.time() + BOUND
@@ -465,13 +589,19 @@ class LocalMesh:
         # Poll until the settled claims stop changing or the bound ends: an
         # observation after the bound is what the invariant is about.
         while True:
+            self._mark_iter()
             # The probe's own service: `expose --peer mine` is a snapshot (F30
             # OPEN), so the oracle re-grants it to the members it lists now.
             self._expose_to_peers(up)
-            names, members = {}, set()
+            names, members, listed = {}, set(), {}
             for v in up:
                 rows = self._rows(self.devs[v])
                 seen = {}
+                # Listed as one of the owner's devices or a key member: the tiers
+                # the member answer reads (a legacy delegated record is a row of
+                # another tier and is not that).
+                listed[v] = {key_label[r.get("address")] for r in rows
+                             if r.get("address") in key_label and r.get("tier") in ("FLEET", "KEY")}
                 for r in rows:
                     lab = key_label.get(r.get("address"))
                     if lab and r.get("tier") in ("FLEET", "KEY"):
@@ -482,20 +612,129 @@ class LocalMesh:
                     members.add(v) if st.d(v).hist in m.MEMBER else None
                 names[v] = seen
             obs["names"], obs["members"] = names, sorted(members)
-            l3 = {}
+            if any(st.d(l).hist in m.MEMBER and not st.d(l).online for l in st.labels):
+                del obs["members"]      # an offline member cannot report: not observable, not compared
+            l3, dns = {}, {}
             for a in up:
                 for b in up:
                     if a != b:
                         l3[f"{a}>{b}"] = self._l3(a, b, names)
-            obs["l3"], obs["dns"] = l3, dict(l3)
-            if time.time() > deadline or all(l3[k] == want["l3"][k] for k in l3 if k in want["l3"]):
+                        dns[f"{a}>{b}"] = self._dns(a, b, names)
+            obs["l3"], obs["dns"] = l3, dns
+            # One membership: what each viewer's own listing says, and what its
+            # daemon said about each device on the way (the notice that a link
+            # is "another owner's device", the l3-announce it ignored).
+            obs["listing"] = {f"{v}>{x}": x in listed[v] for v in up for x in up if x != v}
+            obs["notice"], obs["ignored"] = self._daemon_verdicts(up)
+            # Settled means every claim agrees, names included: a signed name
+            # reaching a device is part of what the bound is about.
+            obs["settled_after"] = round(time.time() - (deadline - BOUND), 1)
+            if time.time() > deadline or (oracle.settled(want, l3, names)
+                                          and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])):
                 break
+        if obs.get("settled_after", 0) > SLOW_SETTLE:
+            self._explain_slow(obs)
+        if os.environ.get("RULEBOOK_TIMING"):
+            import sys; print("settled_after", obs.get("settled_after"), file=sys.stderr, flush=True)
+        if os.environ.get("RULEBOOK_VIEWS"):
+            obs["views"] = self._views(up, names)
         obs.update({k: v for k, v in self.last.items()})
         return obs
 
+    def _mark_iter(self):
+        """A poll of the observation begins: what a daemon logged before the
+        PREVIOUS poll is history (a joiner is not a member until the owner's
+        enrolment reaches the daemon, and ignoring its announce until then is
+        right), so a verdict is read from the last poll's window on."""
+        self.iter_prev = dict(self.iter_cur)
+        for label, d in self.devs.items():
+            try:
+                self.iter_cur[label] = os.path.getsize(os.path.join(d.dir, "daemon.log"))
+            except OSError:
+                self.iter_cur[label] = 0
+
+    def _log_lines(self, label):
+        """What this device's daemon logged since the previous poll began (the
+        step's own start on the first poll)."""
+        d = self.devs[label]
+        try:
+            with open(os.path.join(d.dir, "daemon.log"), errors="replace") as f:
+                f.seek(self.iter_prev.get(label, self.log_from.get(label, 0)))
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def _mark_logs(self):
+        for label, d in self.devs.items():
+            try:
+                self.log_from[label] = os.path.getsize(os.path.join(d.dir, "daemon.log"))
+            except OSError:
+                self.log_from[label] = 0
+
+    def _daemon_verdicts(self, up):
+        """From each viewer's daemon log since the step began: `notice` is true
+        when it met device x as "a device of another owner" (keyed by x's
+        device key), `ignored` when it ignored x's l3-announce as coming from a
+        non-member. A member must produce neither."""
+        notice, ignored = {}, {}
+        for v in up:
+            lines = self._log_lines(v)
+            for x in up:
+                if x == v:
+                    continue
+                key = (self._key(x) or "").replace(" ", "")[:16]
+                nm = self.devs[x].current_name
+                notice[f"{v}>{x}"] = any("a device of another owner (" + key in l for l in lines) if key else False
+                ignored[f"{v}>{x}"] = any("l3-announce from" in l and "not a member of the mesh" in l
+                                           and ((key and key in l.replace(" ", "")) or nm in l) for l in lines)
+        return notice, ignored
+
+    def _views(self, up, names):
+        """Three views of every link, each taken the way an owner takes it:
+        `devices` (is the row online), `reach <device>` (is there a link) and a
+        real `exec` (does it get there). No stale up, no stale down: they agree."""
+        views = {}
+        for a in up:
+            da = self.devs[a]
+            rows = {r.get("address"): r for r in self._rows(da)}
+            for b in up:
+                if a == b:
+                    continue
+                name = names.get(a, {}).get(b)
+                row = rows.get(self._addr(b))
+                if not name or row is None:
+                    continue       # not listed: nothing to compare
+                rc, out = self.run(da, ["reach", name, "--timeout", "10", "--json"], timeout=40)
+                outcome = self._probe_exec(a, b)
+                views[f"{a}>{b}"] = {"devices": self._row_online(row), "reach": rc == 0,
+                                     "exec": outcome != "offline"}
+        return views
+
+    @staticmethod
+    def _row_online(row):
+        v = row.get("online")
+        if v is None:
+            v = str(row.get("status", row.get("state", ""))).lower() in ("online", "up", "connected")
+        return bool(v)
+
+    def _explain_slow(self, obs):
+        """A settle slower than the push bound says why: every daemon's gossip
+        trace (who sent which message on which link, who received it, when),
+        in the journey's output."""
+        import sys
+        print(f"SLOW SETTLE {obs.get('settled_after')}s: gossip trace per daemon", file=sys.stderr)
+        for label, d in sorted(self.devs.items()):
+            try:
+                lines = [l.strip() for l in open(os.path.join(d.dir, "daemon.log")) if "gossip trace" in l]
+            except OSError:
+                continue
+            for l in lines[-40:]:
+                print(f"  {label}: {l}", file=sys.stderr)
+        sys.stderr.flush()
+
     def _expose_to_peers(self, up):
-        """Each device offers its port to the devices it lists now (`--peer all`
-        only covers those present when it ran). Idempotent."""
+        """Each device offers its port to the devices it lists now, by name.
+        Idempotent."""
         for l in up:
             d = self.devs[l]
             peers = [self._name_seen(d, o) for o in up if o != l]
@@ -504,6 +743,12 @@ class LocalMesh:
                 self.run(d, ["expose", str(d.port), "--peer", ",".join(peers)], timeout=30)
 
     def _l3(self, a, b, names):
+        return self._by_name_over_proxy(a, b, names)
+
+    def _dns(self, a, b, names):
+        return self._by_name_over_proxy(a, b, names)
+
+    def _by_name_over_proxy(self, a, b, names):
         da, db = self.devs[a], self.devs[b]
         target = names.get(a, {}).get(b)
         if not target:
@@ -518,7 +763,7 @@ class LocalMesh:
             return False
         tok = open(tp).read().strip()
         try:
-            r = subprocess.run(["curl", "-sS", "-m", "8", "-x", f"socks5h://tunlion:{tok}@{addr}",
+            r = subprocess.run(self.prefix(da) + ["curl", "-sS", "-m", "8", "-x", f"socks5h://tunlion:{tok}@{addr}",
                                 f"http://{target}:{db.port}/"], capture_output=True, text=True, timeout=15)
             return r.stdout.strip() == b
         except Exception:

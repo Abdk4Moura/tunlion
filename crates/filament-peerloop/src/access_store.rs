@@ -63,6 +63,22 @@ pub const GOSSIP_HASHES_TYPE: &str = "obj-gossip-hashes";
 pub const GOSSIP_WANT_TYPE: &str = "obj-gossip-want";
 pub const GOSSIP_OBJS_TYPE: &str = "obj-gossip-objs";
 
+/// One debug line for a gossip message sent (`dir` "send") or received
+/// ("recv") on link `pid`, with the millisecond of the transport clock (since the
+/// process started in the product, simulated time in a simulation, so a run replays; the log line carries the date):
+/// what a slow propagation needs to explain itself (who said what to whom,
+/// and when). `None` for any other control message. Pure but for the clock.
+pub fn gossip_trace_line(dir: &str, pid: &str, v: &Value) -> Option<String> {
+    let kind = v["type"].as_str()?.strip_prefix("obj-gossip-")?;
+    let n = match kind {
+        "objs" => v["objects"].as_array().map(|a| a.len()).unwrap_or(0),
+        "want" | "hashes" => v["hashes"].as_array().map(|a| a.len()).unwrap_or(0),
+        _ => 0,
+    };
+    let ms = filament_transport::clock::now_ms();
+    Some(format!("gossip trace {dir} {kind} n={n} link={pid} ms={ms}"))
+}
+
 pub const MAX_GOSSIP_OBJECTS_PER_MSG: usize = 64;
 pub const MAX_GOSSIP_HASHES_PER_MSG: usize = 256;
 pub const HISTORY_RETENTION_SECS: u64 = 90 * 24 * 3600;
@@ -73,6 +89,17 @@ pub const MAX_OUTSIDER_OBJECTS_PER_SIGNER: usize = 32;
 
 const ACCESS_DIR: &str = "access";
 const LOCK_FILE: &str = "access.lock";
+
+/// How many times this thread has opened (read and verified) an access
+/// store: what a guard counts to hold a command to one read.
+thread_local! {
+    static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The store opens the calling thread has made so far.
+pub fn opens_in_process() -> u64 {
+    OPENS.with(|n| n.get())
+}
 const OBJECTS_LOG: &str = "objects.log";
 const LOG_GEN_FILE: &str = "log.gen";
 const LOCAL_FILE: &str = "local.json";
@@ -516,6 +543,13 @@ fn convert_grantee(g: &Grantee) -> AccessGrantee {
     }
 }
 
+fn convert_accounts(a: &tunlion_objects::Accounts) -> tunlion_access::Accounts {
+    match a {
+        tunlion_objects::Accounts::Named(v) => tunlion_access::Accounts::Named(v.clone()),
+        tunlion_objects::Accounts::Any => tunlion_access::Accounts::Any,
+    }
+}
+
 fn convert_target(t: &Target) -> AccessTarget {
     match t {
         Target::Device(dk) => AccessTarget::Device(device_id(dk)),
@@ -540,6 +574,7 @@ fn convert_grant(store: &Store, g: &Grant, signer: AccessSigner, creds: &BTreeSe
         GrantVerb::Route(p) => AccessGrantVerb::Route(convert_prefix(p)?),
     };
     Some(AccessGrant {
+        accounts: g.accounts.as_ref().map(convert_accounts),
         from: convert_grantee(&g.from),
         verb,
         target: convert_target(&g.target),
@@ -865,14 +900,6 @@ pub fn member_keys(
     keys.into_iter().filter(|k| engine.in_mesh(&device_id(k))).collect()
 }
 
-/// The one member whose device key starts with `name` (20 to 64 hex
-/// characters); `None` for any other name, no match, or more than one.
-pub fn member_by_key_name(members: &[DeviceKey], name: &str) -> Option<DeviceKey> {
-    let mut hits = members.iter().filter(|k| crate::device_ref::DeviceRef::matches_key(name, k));
-    let first = *hits.next()?;
-    hits.next().is_none().then_some(first)
-}
-
 /// The devices this device's access mesh vouches for: every current, uncut
 /// member (enrolled with owner proof, or admitted by a join key and in the
 /// mesh) other than this device, when this device is itself a member; else
@@ -1034,7 +1061,22 @@ pub fn owner_given_names(
     local_state: &LocalState,
     clock_now: u64,
 ) -> BTreeMap<DeviceKey, String> {
-    let enrolled = owner_enrolled_devices(store, local_device, local_state, clock_now);
+    let mut enrolled = owner_enrolled_devices(store, local_device, local_state, clock_now);
+    // A device the owner removed or froze keeps its name: it is still the
+    // device that name means (a replacement is named apart from it), and a
+    // verb naming it can say why it is out instead of "no such device".
+    let ever: BTreeSet<DeviceKey> = store
+        .of_kind(Kind::Enrol)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Enrol { device, .. } => Some(*device),
+            _ => None,
+        })
+        .collect();
+    for d in ever {
+        if !enrolled.contains(&d) && matches!(standing_of(store, local_device, local_state, &d, clock_now), Standing::Removed | Standing::Frozen) {
+            enrolled.push(d);
+        }
+    }
     // The name the owner wrote in the owned key a device joined with is that
     // device's `Enrol` name until an `Enrol` or a `Rename` says otherwise
     // (the zero hash sorts below every real one).
@@ -1066,7 +1108,19 @@ pub fn owner_given_names(
         Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
         _ => None,
     });
-    given_names(&enrolled, enrols.chain(batched).collect(), renames.collect())
+    // A rename the owner confirmed from the pending queue is signed inside a
+    // batch, like an Enrol is.
+    let batched_renames = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
+        Object::Batch { items } => items
+            .iter()
+            .filter_map(|i| match &i.object {
+                Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    });
+    given_names(&enrolled, enrols.chain(batched).collect(), renames.chain(batched_renames).collect())
 }
 
 /// [`owner_given_names`] over the objects' contents. Pure.
@@ -1086,6 +1140,22 @@ pub fn given_names(
     out
 }
 
+/// The names a NEW name must not repeat: [`owner_given_names`] of the devices
+/// that are not Removed. A removed key keeps its name for display (a verb
+/// naming it says why it is out) but releases it: a new `Enrol` or `Rename` may
+/// take the name, so a re-joined device under its old name is not renamed
+/// `name-1bec`. A frozen device keeps its name taken. Pure over the store.
+pub fn owner_taken_names(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> BTreeMap<DeviceKey, String> {
+    let mut names = owner_given_names(store, local_device, local_state, clock_now);
+    names.retain(|d, _| !matches!(standing_of(store, local_device, local_state, d, clock_now), Standing::Removed));
+    names
+}
+
 /// The name to put in `device`'s `Enrol` or `Rename`: `want`, unless another
 /// device already holds it, then `want` with the first four hex digits of
 /// `device`'s key, so one name never means two devices. `taken` is every name
@@ -1094,7 +1164,19 @@ pub fn unique_device_name(taken: &BTreeMap<DeviceKey, String>, device: &DeviceKe
     if taken.iter().any(|(d, n)| d != device && n == want) {
         format!("{want}-{}", &device_id(device)[..4])
     } else {
+        servable_name(want, device)
+    }
+}
+
+/// `want` as a name the mesh can serve: itself, or with the first four hex
+/// digits of `device`'s key when the mesh cannot serve it (`localhost`, the
+/// search label `b`, digits only). The same suffix the clash rule adds, so
+/// no name is ever silently unserved. Pure.
+pub fn servable_name(want: &str, device: &DeviceKey) -> String {
+    if crate::dns::servable(want) {
         want.to_string()
+    } else {
+        format!("{want}-{}", &device_id(device)[..4])
     }
 }
 
@@ -2239,6 +2321,11 @@ pub enum GossipMsg {
         fp: Hash,
         count: u64,
         history_head: Option<Head>,
+        /// The sender waits for the receiver's own fingerprint (a membership
+        /// change it is confirming): answered even when the two already
+        /// match, which anti-entropy otherwise leaves silent. Never answered
+        /// with the flag set, so it cannot ping-pong.
+        want_fp: bool,
     },
     Buckets {
         root: Hash,
@@ -2291,13 +2378,19 @@ impl GossipMsg {
             }
         };
         match self {
-            GossipMsg::Fingerprint { root, fp, count, history_head } => json!({
-                "type": GOSSIP_FP_TYPE,
-                "root": hash_id(root),
-                "fp": hash_id(fp),
-                "count": count,
-                "history_head": head_json(*history_head),
-            }),
+            GossipMsg::Fingerprint { root, fp, count, history_head, want_fp } => {
+                let mut v = json!({
+                    "type": GOSSIP_FP_TYPE,
+                    "root": hash_id(root),
+                    "fp": hash_id(fp),
+                    "count": count,
+                    "history_head": head_json(*history_head),
+                });
+                if *want_fp {
+                    v["want_fp"] = json!(true);
+                }
+                v
+            }
             GossipMsg::Buckets { root, buckets, history_head } => json!({
                 "type": GOSSIP_BUCKETS_TYPE,
                 "root": hash_id(root),
@@ -2351,7 +2444,8 @@ impl GossipMsg {
                 let fp = parse_hash_id(v.get("fp")?.as_str()?)?;
                 let count = v.get("count")?.as_u64()?;
                 let history_head = parse_head(v.get("history_head"))?;
-                Some(GossipMsg::Fingerprint { root, fp, count, history_head })
+                let want_fp = v.get("want_fp").and_then(Value::as_bool).unwrap_or(false);
+                Some(GossipMsg::Fingerprint { root, fp, count, history_head, want_fp })
             }
             GOSSIP_BUCKETS_TYPE => {
                 let arr = v.get("buckets")?.as_array()?;
@@ -2421,11 +2515,45 @@ pub fn make_fingerprint_msg(
         fp: gossip::fingerprint(&hashes),
         count: hashes.len() as u64,
         history_head: own_head_for_scope(store, self_key, scope),
+        want_fp: false,
+    }
+}
+
+/// The same fingerprint, asking the receiver for its own in return.
+pub fn make_fingerprint_asking_msg(
+    store: &Store,
+    self_key: Option<&DeviceKey>,
+    scope: GossipPeerScope,
+    now: u64,
+) -> GossipMsg {
+    match make_fingerprint_msg(store, self_key, scope, now) {
+        GossipMsg::Fingerprint { root, fp, count, history_head, .. } => {
+            GossipMsg::Fingerprint { root, fp, count, history_head, want_fp: true }
+        }
+        other => other,
+    }
+}
+
+/// What a peer's gossip message proves it HOLDS, read by whoever waits for a
+/// membership change to reach it (link_sync's confirmation): its fingerprint
+/// equals ours (it holds everything we do), or the hash list it sent for one
+/// bucket (which names what it holds there).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerCovers {
+    pub converged: bool,
+    pub bucket_hashes: Vec<Hash>,
+}
+
+impl PeerCovers {
+    /// Does the peer hold `hash`?
+    pub fn holds(&self, hash: &Hash) -> bool {
+        self.converged || self.bucket_hashes.contains(hash)
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GossipStep {
+    pub peer_covers: PeerCovers,
     pub outgoing: Vec<GossipMsg>,
     pub inserted: Vec<Hash>,
     pub refused: Vec<(usize, Refusal)>,
@@ -2468,12 +2596,16 @@ pub fn handle_gossip_msg(
     let mut step = GossipStep { exchange_valid: true, ..GossipStep::default() };
 
     match msg {
-        GossipMsg::Fingerprint { fp, history_head, .. } => {
+        GossipMsg::Fingerprint { fp, history_head, want_fp, .. } => {
             if scope == GossipPeerScope::OwnerEnrolled {
                 step.peer_reported_head = history_head;
             }
             let visible = visible_hashes_at(store, scope, now);
             let mine = gossip::fingerprint(&visible);
+            step.peer_covers.converged = mine == fp;
+            if want_fp {
+                step.outgoing.push(make_fingerprint_msg(store, self_key, scope, now));
+            }
             if mine != fp {
                 step.outgoing.push(GossipMsg::Buckets {
                     root,
@@ -2516,6 +2648,7 @@ pub fn handle_gossip_msg(
                 .collect();
             their_hashes.sort();
             their_hashes.dedup();
+            step.peer_covers.bucket_hashes = their_hashes.clone();
 
             let visible = visible_hashes_at(store, scope, now);
             let my_bucket = bucket_hashes(&visible, bucket as usize);
@@ -2566,10 +2699,17 @@ pub fn handle_gossip_msg(
                 .map(|(h, _)| *h)
                 .filter(|h| !before.contains(h))
                 .collect();
+            // A pushed membership object is answered with this store's
+            // fingerprint whether it was new here or already held (it came
+            // through another device first): the pusher reads "applied" from it.
+            let pushed_membership = objects
+                .iter()
+                .any(|raw| Signed::decode(raw).is_ok_and(|s| is_membership_object(&s.object)));
             let inserted_membership = !matches!(scope, GossipPeerScope::Outsider(_))
-                && inserted.iter().any(|h| {
-                    store.get(h).is_some_and(|s| is_membership_object(&s.object))
-                });
+                && (pushed_membership
+                    || inserted.iter().any(|h| {
+                        store.get(h).is_some_and(|s| is_membership_object(&s.object))
+                    }));
             step.inserted = inserted;
             step.refused = refused;
             if inserted_membership {
@@ -3084,7 +3224,7 @@ impl AccessLock {
     /// holder has it.
     fn acquire_mode(path: &Path, wait: bool) -> io::Result<Option<Self>> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            crate::recv::store::create_private_dir_all(parent)?;
         }
         #[allow(unused_mut)]
         let mut opts = OpenOptions::new();
@@ -3178,6 +3318,27 @@ pub fn build_gossip_fingerprints(
     peers: &[(String, [u8; 32])],
     now: u64,
 ) -> Vec<(String, Value)> {
+    gossip_fingerprints(ps, self_key, peers, now, false)
+}
+
+/// [`build_gossip_fingerprints`] asking every peer for its fingerprint back:
+/// what a membership change being confirmed sends (see `PeerCovers`).
+pub fn build_gossip_fingerprints_asking(
+    ps: &PersistentAccessStore,
+    self_key: Option<[u8; 32]>,
+    peers: &[(String, [u8; 32])],
+    now: u64,
+) -> Vec<(String, Value)> {
+    gossip_fingerprints(ps, self_key, peers, now, true)
+}
+
+fn gossip_fingerprints(
+    ps: &PersistentAccessStore,
+    self_key: Option<[u8; 32]>,
+    peers: &[(String, [u8; 32])],
+    now: u64,
+    asking: bool,
+) -> Vec<(String, Value)> {
     peers
         .iter()
         .filter_map(|(pid, pk)| {
@@ -3185,7 +3346,11 @@ pub fn build_gossip_fingerprints(
             if matches!(scope, GossipPeerScope::Outsider(_)) {
                 return None;
             }
-            let msg = make_fingerprint_msg(ps.store(), self_key.as_ref(), scope, now);
+            let msg = if asking {
+                make_fingerprint_asking_msg(ps.store(), self_key.as_ref(), scope, now)
+            } else {
+                make_fingerprint_msg(ps.store(), self_key.as_ref(), scope, now)
+            };
             Some((pid.clone(), msg.to_json()))
         })
         .collect()
@@ -3212,7 +3377,7 @@ pub fn check_peer_admitted(
                 .collect();
         let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
         let held = held_hashes_from_store(ps.store());
-        cache.set_mesh_members(Some(mesh_members(ps.store(), self_key, ps.local_state(), now)));
+        cache.publish_mesh(ps.store(), self_key, ps.local_state(), now);
         let admitted = !cuts.contains(peer);
         Ok((CutSnapshot::Active(cuts), privs, held, ps.revision(), admitted))
     }) {
@@ -3225,6 +3390,51 @@ pub fn check_peer_admitted(
             Some(false)
         }
     }
+}
+
+/// The signed objects that cut `device`, encoded for a gossip `objs` message:
+/// each `Remove` or `Freeze` naming it (alone or inside a batch), and the
+/// `Unfreeze` of any of those freezes. What a member tells a cut device before
+/// it refuses it, so the device learns its own standing from signed state
+/// rather than from a closed link. Pure over the store.
+pub fn cut_objects_for(store: &Store, device: &DeviceKey) -> Vec<Vec<u8>> {
+    let names = |o: &Object| match o {
+        Object::Remove { device: d } | Object::Freeze { device: d } => d == device,
+        _ => false,
+    };
+    let mut hashes: Vec<Hash> = Vec::new();
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for (h, s) in store.iter() {
+        let hit = names(&s.object)
+            || matches!(&s.object, Object::Batch { items } if items.iter().any(|i| names(&i.object)));
+        if hit {
+            hashes.push(*h);
+            out.push(s.encode());
+        }
+    }
+    for (_, s) in store.iter() {
+        if matches!(&s.object, Object::Unfreeze { freeze } if hashes.contains(freeze)) {
+            out.push(s.encode());
+        }
+    }
+    out.truncate(MAX_GOSSIP_OBJECTS_PER_MSG);
+    out
+}
+
+/// The `link-revoked` refusal a member sends a device it cut: the reason, and
+/// (when `device` is known and the store holds objects that cut it) the signed
+/// cut objects as a gossip message under `notice`, so the device records them
+/// before the link closes. ONE function for every site that refuses a cut
+/// device, whether it was cut just now or reconnects later. Reads the
+/// published decision snapshot: no lock, no disk.
+pub fn cert_revoked_frame(access: &SharedAccessStore, device: Option<&DeviceKey>) -> Value {
+    let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+    let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+    refusal.annotate(&mut f);
+    if let Some(notice) = device.and_then(|d| access.cut_notice(d)) {
+        f["notice"] = notice;
+    }
+    f
 }
 
 /// Non-blocking snapshot of cut device keys published for event-loop reads.
@@ -3294,6 +3504,14 @@ pub struct SharedAccessStore {
     /// [`mesh_members`], published off the event loop with the cut snapshot;
     /// `None` until published, and whenever the store is inactive or unread.
     mesh_members: Arc<RwLock<Option<BTreeSet<DeviceKey>>>>,
+    /// The owner's devices among them ([`owner_enrolled_devices`]): the
+    /// members a certificate-free hello may be admitted as one of the owner's
+    /// own. Published and cleared together with `mesh_members`.
+    owner_devices: Arc<RwLock<Option<BTreeSet<DeviceKey>>>>,
+    /// This device is itself one of the owner's (not only key-joined):
+    /// published with `owner_devices`. A key-joined device holds no overlay
+    /// routes whoever it is linked to.
+    self_owner: Arc<std::sync::atomic::AtomicBool>,
     /// The latest decision snapshot, published under the store lock after
     /// a reload or write changed the revision. Readers take this briefly
     /// and never touch disk or lock files.
@@ -3320,9 +3538,50 @@ impl SharedAccessStore {
                 .is_some_and(|m| m.contains(peer))
     }
 
-    /// Publish [`mesh_members`]; computed where the cut snapshot is.
-    pub fn set_mesh_members(&self, members: Option<BTreeSet<DeviceKey>>) {
+    /// Publish [`mesh_members`] alone. Private: the members and the owner's
+    /// devices are published together by [`Self::publish_mesh`], never one
+    /// without the other.
+    fn set_mesh_members(&self, members: Option<BTreeSet<DeviceKey>>) {
         *self.mesh_members.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = members;
+    }
+
+    /// Publish the store's verdicts for the current revision: the members and,
+    /// among them, the owner's own devices. One call, so the two never differ.
+    pub fn publish_mesh(&self, store: &Store, me: Option<&DeviceKey>, local: &LocalState, now: u64) {
+        self.set_mesh_members(Some(mesh_members(store, me, local, now)));
+        let owners: BTreeSet<DeviceKey> =
+            owner_enrolled_devices(store, me, local, now).into_iter().collect();
+        self.self_owner
+            .store(me.is_some_and(|m| owners.contains(m)), std::sync::atomic::Ordering::Release);
+        *self.owner_devices.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(owners);
+    }
+
+    /// Lock-free read: does the last published snapshot count `peer` one of
+    /// the owner's own devices (enrolled with owner proof, uncut), this device
+    /// being a member? A key-joined member of the mesh is not. Unknown is no.
+    pub fn owner_device_now(&self, peer: &DeviceKey) -> bool {
+        self.mesh_vouches_now(peer)
+            && self
+                .owner_devices
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|m| m.contains(peer))
+    }
+
+    /// Lock-free [`crate::access_gate::OverlayAdmission`] of `peer` from the
+    /// published snapshot: the same kinds the store answer gives
+    /// (`peer_overlay_in`), for the places that must not wait on the store.
+    /// Unknown is no.
+    pub fn overlay_admission_now(&self, peer: &DeviceKey) -> crate::access_gate::OverlayAdmission {
+        use crate::access_gate::OverlayAdmission::{MemberNoRoute, NotMember, Route};
+        if !self.mesh_vouches_now(peer) {
+            NotMember
+        } else if self.owner_device_now(peer) && self.self_owner.load(std::sync::atomic::Ordering::Acquire) {
+            Route
+        } else {
+            MemberNoRoute
+        }
     }
 
     /// Lock-free read of the latest published cut set (never hits disk or waits on store locks).
@@ -3363,6 +3622,18 @@ impl SharedAccessStore {
         Some(first.clone())
     }
 
+    /// The signed cut objects for `device` as a gossip `objs` message, from the
+    /// latest published decision snapshot. None: no snapshot yet, or the store
+    /// holds nothing that cuts it.
+    pub fn cut_notice(&self, device: &DeviceKey) -> Option<Value> {
+        let snap = match self.decision.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }?;
+        let objects = cut_objects_for(&snap.store, device);
+        (!objects.is_empty()).then(|| GossipMsg::Objects { root: *snap.store.root(), objects }.to_json())
+    }
+
     pub fn cut_snapshot(&self) -> CutSnapshot {
         self.cut_state
             .read()
@@ -3373,6 +3644,7 @@ impl SharedAccessStore {
     pub fn set_cut_snapshot(&self, snap: CutSnapshot) {
         if !matches!(snap, CutSnapshot::Active(_)) {
             self.set_mesh_members(None);
+            *self.owner_devices.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             let mut pguard = self
                 .privileged
                 .write()
@@ -3471,7 +3743,7 @@ impl SharedAccessStore {
                     .collect();
             let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
             let held = held_hashes_from_store(ps.store());
-            self.set_mesh_members(Some(mesh_members(ps.store(), self_key, ps.local_state(), now)));
+            self.publish_mesh(ps.store(), self_key, ps.local_state(), now);
             Ok((CutSnapshot::Active(cuts), privs, held, ps.revision()))
         }) {
             Ok((snap, privs, held, rev)) => {
@@ -3720,6 +3992,7 @@ impl PersistentAccessStore {
         config_dir: &Path,
         verifier: Arc<dyn Verifier + Send + Sync>,
     ) -> Result<Self> {
+        OPENS.with(|n| n.set(n.get() + 1));
         let dir = config_dir.join(ACCESS_DIR);
         let lock_path = dir.join(LOCK_FILE);
         let objects_path = dir.join(OBJECTS_LOG);
@@ -5075,7 +5348,7 @@ fn append_object_log(path: &Path, frames: &[&[u8]]) -> Result<u64> {
         return Ok(0);
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        crate::recv::store::create_private_dir_all(parent)?;
     }
     let was_new = !path.exists();
     let total: usize = frames.iter().map(|r| 4 + r.len()).sum();
@@ -5145,6 +5418,25 @@ mod given_name_tests {
         assert_eq!(unique_device_name(&taken, &a, "dovm"), "dovm");
         assert_eq!(unique_device_name(&taken, &b, "dovm"), "dovm-b2b2");
         assert_eq!(unique_device_name(&taken, &b, "build-1"), "build-1");
+    }
+}
+
+#[cfg(test)]
+mod servable_name_tests {
+    use super::*;
+
+    /// Every name the deriver or the clash rule produces is one the mesh serves.
+    #[test]
+    fn every_derived_name_is_servable() {
+        let key = [0x1a; 32];
+        for want in ["b", "B", "localhost", "ip6-loopback", "12345", "laptop", "home-box"] {
+            let n = servable_name(&want.to_ascii_lowercase(), &key);
+            assert!(crate::dns::servable(&n), "{want} -> {n}");
+            let u = unique_device_name(&BTreeMap::new(), &key, &want.to_ascii_lowercase());
+            assert!(crate::dns::servable(&u), "{want} -> {u}");
+        }
+        assert_eq!(servable_name("localhost", &key), "localhost-1a1a");
+        assert_eq!(servable_name("laptop", &key), "laptop");
     }
 }
 
@@ -5255,7 +5547,7 @@ mod tests {
                 ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
             }
             ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "touched".into() }, 0x01)).unwrap();
-            let shell = Grant {
+            let shell = Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(Verb::Shell),
@@ -5449,7 +5741,7 @@ mod tests {
             ps.insert_signed(&touch_only(Object::Enrol { device: x, until: None, name: None })).unwrap();
             let granted = sign_phrase(
                 &phrase,
-                Object::Grant(Grant {
+                Object::Grant(Grant { accounts: None,
                     intro: None,
                     from: Grantee::All,
                     verb: GrantVerb::Use(Verb::Shell),
@@ -5487,7 +5779,7 @@ mod tests {
             Object::Mesh { window: 3600, until: None },
             Object::Enrol { device: srv, until: None, name: None },
             Object::Enrol { device: mac, until: None, name: None },
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(Verb::Shell),
@@ -5548,7 +5840,7 @@ mod tests {
             Object::CredAdd {
                 cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac), label: "mac".into(), held_on: Some(devices[0]) },
             },
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(Verb::Shell),
@@ -5805,7 +6097,7 @@ mod tests {
 
         let shell_grant = sign_phrase(
             &phrase,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Group("laptops".into()),
                 verb: GrantVerb::Use(Verb::Shell),
@@ -5830,7 +6122,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Grant(Grant {
+                Object::Grant(Grant { accounts: None,
                     intro: Some(guest_pair_hash),
                     from: Grantee::Device(guest_dev),
                     verb: GrantVerb::Connect,
@@ -5876,7 +6168,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Grant(Grant {
+                Object::Grant(Grant { accounts: None,
                     intro: None,
                     from: Grantee::Group("ci".into()),
                     verb: GrantVerb::Connect,
@@ -5958,7 +6250,7 @@ mod tests {
         pstore.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: u_dev, until: None, name: None })).unwrap();
         let u_grant = sign_phrase(
             &phrase,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(u_dev),
                 verb: GrantVerb::Use(Verb::Folders),
@@ -6056,6 +6348,99 @@ mod tests {
         (seen_msgs, last_audit)
     }
 
+    /// A membership change is CONFIRMED by what the member's own fingerprint
+    /// says: it hashes the applied store, and the member sends it after a
+    /// pushed membership object whether the object was new to it or already
+    /// held (it came through a third device first). The pusher reads the
+    /// answer with `PeerCovers`.
+    #[test]
+    fn a_member_confirms_a_pushed_membership_object_new_or_already_held() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let (_c_kp, c_dev) = gen_ed25519();
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        let enrol_a = sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None });
+        let enrol_b = sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None });
+        let enrol_c = sign_phrase(&phrase, Object::Enrol { device: c_dev, until: None, name: None });
+        let h_c = enrol_c.hash();
+        let open = |tag: &str, objs: &[&Signed]| {
+            let dir = TempDir::new(tag);
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in objs {
+                ps.insert_signed(o).unwrap();
+            }
+            (dir, ps)
+        };
+        let scope = GossipPeerScope::OwnerEnrolled;
+        // The owner holds the change (enrolling c); the member lacks it.
+        let (_da, mut owner) = open("confirm-owner", &[&genesis, &mesh, &enrol_a, &enrol_b, &enrol_c]);
+        let (_db, mut lacking) = open("confirm-lacking", &[&genesis, &mesh, &enrol_a, &enrol_b]);
+        let fp_of = |ps: &PersistentAccessStore, key: &DeviceKey| make_fingerprint_msg(ps.store(), Some(key), scope, 500);
+        let (step, _) = owner.apply_gossip(Some(&a_dev), Some(&b_dev), scope, fp_of(&lacking, &b_dev), 500).unwrap();
+        assert!(!step.peer_covers.holds(&h_c), "a member without the change does not cover it");
+        // The owner pushes the object; the member applies it and answers with its fingerprint.
+        let push = GossipMsg::Objects { root, objects: vec![enrol_c.encode()] };
+        let (applied, _) = lacking.apply_gossip(Some(&b_dev), Some(&a_dev), scope, push.clone(), 500).unwrap();
+        let answer = applied.outgoing.into_iter().find(|m| matches!(m, GossipMsg::Fingerprint { .. })).expect("an applied membership object is answered with the fingerprint");
+        let (step, _) = owner.apply_gossip(Some(&a_dev), Some(&b_dev), scope, answer, 500).unwrap();
+        assert!(step.peer_covers.holds(&h_c), "the answer after applying covers the change");
+
+        // A member that already held it (a third device told it first) is
+        // answered the same way: the pusher must not wait for a link death.
+        let (_dh, mut holder) = open("confirm-holder", &[&genesis, &mesh, &enrol_a, &enrol_b, &enrol_c]);
+        let (held, _) = holder.apply_gossip(Some(&b_dev), Some(&a_dev), scope, push, 500).unwrap();
+        assert!(held.inserted.is_empty(), "nothing was new to it");
+        let answer = held.outgoing.into_iter().find(|m| matches!(m, GossipMsg::Fingerprint { .. })).expect("an already-held membership object is answered with the fingerprint");
+        let (step, _) = owner.apply_gossip(Some(&a_dev), Some(&b_dev), scope, answer, 500).unwrap();
+        assert!(step.peer_covers.holds(&h_c));
+    }
+
+    /// A fingerprint that ASKS for the receiver's own is answered even when
+    /// the two already match (anti-entropy is otherwise silent then), and the
+    /// answer is not asking itself: no ping-pong.
+    #[test]
+    fn an_asking_fingerprint_is_answered_even_when_the_stores_match() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let enrol_a = sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None });
+        let enrol_b = sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None });
+        let make = |tag: &str| {
+            let dir = TempDir::new(tag);
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in [&genesis, &enrol_a, &enrol_b] {
+                ps.insert_signed(o).unwrap();
+            }
+            (dir, ps)
+        };
+        let scope = GossipPeerScope::OwnerEnrolled;
+        let (_da, owner) = make("asking-owner");
+        let (_db, mut member) = make("asking-member");
+        let plain = make_fingerprint_msg(owner.store(), Some(&a_dev), scope, 500);
+        let (quiet, _) = member.apply_gossip(Some(&b_dev), Some(&a_dev), scope, plain, 500).unwrap();
+        assert!(quiet.outgoing.is_empty(), "matching stores are silent without the ask");
+        let asking = make_fingerprint_asking_msg(owner.store(), Some(&a_dev), scope, 500);
+        let (answered, _) = member.apply_gossip(Some(&b_dev), Some(&a_dev), scope, asking, 500).unwrap();
+        let [GossipMsg::Fingerprint { want_fp: false, .. }] = answered.outgoing.as_slice() else {
+            panic!("one plain fingerprint expected: {:?}", answered.outgoing);
+        };
+    }
+
     #[test]
     fn gossip_converges_and_hides_history_from_non_members() {
         let dir_a = TempDir::new("gossip-a");
@@ -6147,6 +6532,7 @@ mod tests {
             fp: [0u8; 32],
             count: 0,
             history_head: None,
+            want_fp: false,
         };
         let (step, _) = b
             .apply_gossip(Some(&b_dev), Some(&a_dev), GossipPeerScope::OwnerEnrolled, wrong.clone(), 999)
@@ -6773,7 +7159,7 @@ mod tests {
             .unwrap();
         ps.insert_signed(&sign_phrase(
             &phrase,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(mac_dev),
                 verb: GrantVerb::Use(Verb::Shell),
@@ -7050,7 +7436,7 @@ mod tests {
         // Test with a batch referencing a grant we later insert.
         let real_grant = sign_phrase(
             &phrase,
-            Object::Grant(Grant {
+            Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(a_dev),
                 verb: GrantVerb::Use(Verb::Files),
@@ -7269,6 +7655,35 @@ mod tests {
         assert_eq!(names(&ps).get(&boxkey).map(String::as_str), Some("ci-box"));
     }
 
+    /// A rename the owner confirmed from the pending queue is signed inside a
+    /// batch, and it names the device all the same: the Enrol's name is read
+    /// from a batch, and the Rename must be too.
+    #[test]
+    fn a_rename_signed_inside_a_batch_names_the_device() {
+        let dir = TempDir::new("batch-rename");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: Some("laptop".into()) }),
+            sign_phrase(&phrase, Object::Batch {
+                items: vec![tunlion_objects::BatchItem { queued_by: me, object: Object::Rename { device: a, name: "desk".into(), at: 50 } }],
+            }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let names = owner_given_names(ps.store(), Some(&me), ps.local_state(), 100);
+        assert_eq!(names.get(&a).map(String::as_str), Some("desk"), "the confirmed rename names the device");
+    }
+
     /// The membership answer names its cause: an enrolled device is in the
     /// mesh, a frozen one is frozen (not removed), a removed one is removed
     /// (not "not granted"), a stranger is outside.
@@ -7304,6 +7719,242 @@ mod tests {
         assert_eq!(at(&ps, &b), Standing::Removed);
     }
 
+    /// A sibling is admitted by the access store alone, by the key it proves:
+    /// an enrolled device is admitted, a removed one is refused even while a
+    /// roster file still lists it (and holds a valid owner-signed certificate),
+    /// and a roster that lists a stranger admits nobody.
+    #[test]
+    fn a_sibling_is_admitted_by_the_store_not_by_a_roster_file() {
+        let dir = TempDir::new("sibling-admission");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let (_, stranger) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: Some("a".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: b, until: None, name: Some("b".into()) }),
+            sign_phrase(&phrase, Object::Remove { device: b }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        drop(ps);
+        // A roster file that lists the removed device and the stranger, and not `a`.
+        std::fs::write(
+            dir.0.join("roster.json"),
+            serde_json::json!({
+                "owner_pub": hex::encode(me), "epoch": 1, "valid_until": u64::MAX,
+                "devices": [
+                    { "device_pub": hex::encode(b), "petname": "b" },
+                    { "device_pub": hex::encode(stranger), "petname": "s" },
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cert = serde_json::json!({ "cert": { "devicePub": hex::encode(me), "userPub": hex::encode([7u8; 32]), "expires": u64::MAX, "issued": 1, "sig": hex::encode([0u8; 64]) } });
+        let store = crate::recv::store::DeviceStore::open(&dir.0);
+        store.write_local_device_cert_record(&cert).unwrap();
+        assert!(store.sibling_admissible(&a, crate::access_store::now_utc_secs()), "an enrolled device is admitted by the store");
+        assert!(!store.sibling_admissible(&b, crate::access_store::now_utc_secs()), "a removed device is refused though the roster lists it");
+        assert!(!store.sibling_admissible(&stranger, crate::access_store::now_utc_secs()), "a roster listing admits nobody");
+    }
+
+    /// ONE answer to "is this key one of the owner's devices": the published
+    /// snapshot of the store, read by the fleet-hello admission. A device that
+    /// joined through the store holds no certificate, and an enrolled device's
+    /// certificate may name a key this device never held: neither changes it.
+    #[test]
+    fn the_snapshot_counts_an_enrolled_device_one_of_the_owners_and_nobody_else() {
+        let dir = TempDir::new("owner-device-now");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let (_, gone) = gen_ed25519();
+        let (_, stranger) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: mac, until: None, name: Some("mac".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: gone, until: None, name: Some("gone".into()) }),
+            sign_phrase(&phrase, Object::Remove { device: gone }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        drop(ps);
+        let cache = SharedAccessStore::default();
+        assert!(!cache.owner_device_now(&mac), "nothing is published yet: unknown is no");
+        cache.refresh_cut_snapshot(&dir.0, Some(&me), 100);
+        assert!(cache.owner_device_now(&mac), "an enrolled device is one of the owner's");
+        assert!(!cache.owner_device_now(&gone), "a removed device is not");
+        assert!(!cache.owner_device_now(&stranger), "a stranger is not");
+    }
+
+    /// The hello admission, end to end over a real store: a device that holds
+    /// no certificate (it joined through the store) is admitted as the owner's
+    /// device by the key its hello proves, and a key the store does not count
+    /// is not, certificate or none. The wiring `control_fleet` runs.
+    #[cfg(feature = "fleet")]
+    #[test]
+    fn a_certless_hello_from_an_enrolled_device_is_admitted_by_the_store_alone() {
+        let ident = || {
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+            filament_overlay::Identity::from_pkcs8(pkcs8.as_ref()).unwrap()
+        };
+        let (mac, stranger) = (ident(), ident());
+        let dir = TempDir::new("hello-admission");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: mac.public_key_bytes(), until: None, name: Some("mac".into()) }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        drop(ps);
+        let cache = SharedAccessStore::default();
+        cache.refresh_cut_snapshot(&dir.0, Some(&me), 100);
+        let cb = b"this-link".to_vec();
+        let hello = |id: &filament_overlay::Identity| filament_fleet::build_hello(&id.announce(1, &cb), None, "peer");
+        let (from_mac, from_stranger) = (hello(&mac), hello(&stranger));
+        let bindings = [cb.clone()];
+
+        let owned = crate::recv::fleet::hello_store_owned(&from_mac, &bindings, &cache);
+        assert!(owned, "the owner's enrolled device is counted by the store");
+        // This device has no owner key and no certificate of its own (owner None).
+        let verified = crate::recv::fleet::check_hello(&from_mac, &cb, None, owned, 100).unwrap();
+        assert_eq!(verified.device_pub, mac.public_key_bytes());
+
+        let not_owned = crate::recv::fleet::hello_store_owned(&from_stranger, &bindings, &cache);
+        assert!(!not_owned, "a key the store does not count is not the owner's");
+        assert!(crate::recv::fleet::check_hello(&from_stranger, &cb, None, not_owned, 100).is_err());
+        assert!(crate::recv::fleet::check_hello(&from_stranger, &cb, Some([9; 32]), not_owned, 100).is_err());
+        // A hello replayed onto another link proves nothing, enrolled or not.
+        assert!(!crate::recv::fleet::hello_store_owned(&from_mac, &[b"another-link".to_vec()], &cache));
+    }
+
+    /// What a member tells a cut device: the signed Remove or Freeze naming it
+    /// (alone or in a batch) and nothing about any other device.
+    #[test]
+    fn the_cut_notice_holds_the_objects_that_cut_that_device_only() {
+        let dir = TempDir::new("cut-notice");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: b, until: None, name: None }),
+            sign_phrase(&phrase, Object::Freeze { device: a }),
+            sign_phrase(&phrase, Object::Remove { device: b }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let decode = |v: Vec<Vec<u8>>| v.iter().map(|b| Signed::decode(b).unwrap().object).collect::<Vec<_>>();
+        assert_eq!(decode(cut_objects_for(ps.store(), &a)), vec![Object::Freeze { device: a }]);
+        assert_eq!(decode(cut_objects_for(ps.store(), &b)), vec![Object::Remove { device: b }]);
+        assert!(cut_objects_for(ps.store(), &me).is_empty(), "a device in good standing is told nothing");
+    }
+
+    /// A removed or frozen device keeps the name the owner gave it: the name
+    /// still means that device (a replacement is named apart from it), so a
+    /// verb naming it says why it is out, never "no such device".
+    #[test]
+    fn a_removed_or_frozen_device_keeps_its_name() {
+        let dir = TempDir::new("kept-names");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: Some("a".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: b, until: None, name: Some("b".into()) }),
+            sign_phrase(&phrase, Object::Freeze { device: a }),
+            sign_phrase(&phrase, Object::Remove { device: b }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let names = owner_given_names(ps.store(), Some(&me), ps.local_state(), 100);
+        assert_eq!(names.get(&a).map(String::as_str), Some("a"), "frozen keeps its name");
+        assert_eq!(names.get(&b).map(String::as_str), Some("b"), "removed keeps its name");
+    }
+
+    /// A removed key releases its name for a NEW name (it keeps it for display
+    /// and for a verb that says why it is out); a frozen one keeps it taken.
+    #[test]
+    fn a_removed_device_releases_its_name_for_a_new_one() {
+        let dir = TempDir::new("released-names");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, me) = gen_ed25519();
+        let (_, a) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let (_, fresh) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: Some("me".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: a, until: None, name: Some("pixel".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: b, until: None, name: Some("laptop".into()) }),
+            sign_phrase(&phrase, Object::Freeze { device: a }),
+            sign_phrase(&phrase, Object::Remove { device: b }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let taken = owner_taken_names(ps.store(), Some(&me), ps.local_state(), 100);
+        assert_eq!(taken.get(&a).map(String::as_str), Some("pixel"), "a frozen device keeps its name taken");
+        assert!(!taken.contains_key(&b), "a removed one releases it");
+        assert_eq!(unique_device_name(&taken, &fresh, "laptop"), "laptop", "a new device may take it, unsuffixed");
+        assert_ne!(unique_device_name(&taken, &fresh, "pixel"), "pixel", "a frozen device's name is still taken");
+        // Display still knows it.
+        let all = owner_given_names(ps.store(), Some(&me), ps.local_state(), 100);
+        assert_eq!(all.get(&b).map(String::as_str), Some("laptop"));
+    }
+
     /// ONE notion of "one of ours": a device the engine counts (an owner's
     /// device or a key member) is a member for the overlay as for a shell,
     /// whatever its fleet certificate did; a stranger is not. The device here
@@ -7330,15 +7981,46 @@ mod tests {
         ] {
             ps.insert_signed(&o).unwrap();
         }
-        let member = |p: &DeviceKey| crate::access_gate::peer_is_member_in(ps.store(), ps.local_state(), &me, p, 100);
-        assert!(member(&enrolled), "an enrolled device is a member");
-        assert!(!member(&stranger), "a device the registry does not hold is not");
-        let _ = member;
+        use crate::access_gate::OverlayAdmission::{NotMember, Route};
+        let member = |p: &DeviceKey| crate::access_gate::peer_overlay_in(ps.store(), ps.local_state(), &me, p, 100);
+        assert_eq!(member(&enrolled), Route, "an enrolled device is a member with a route");
+        assert_eq!(member(&stranger), NotMember, "a device the registry does not hold is not");
         // The owner removes THIS device: it has no members to route to, though
         // it still holds links to devices that remain enrolled.
         ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: me })).unwrap();
-        let member = |p: &DeviceKey| crate::access_gate::peer_is_member_in(ps.store(), ps.local_state(), &me, p, 100);
-        assert!(!member(&enrolled), "a removed device counts no one a member, so it holds no overlay routes");
+        let member = |p: &DeviceKey| crate::access_gate::peer_overlay_in(ps.store(), ps.local_state(), &me, p, 100);
+        assert_eq!(member(&enrolled), NotMember, "a removed device counts no one a member, so it holds no overlay routes");
+    }
+
+    /// A route is for an owner's device on BOTH ends: a member that joined with
+    /// a group key has none, and a device that is itself only key-joined holds
+    /// none (the rule book's group_join journey, in the sim and the real mesh).
+    #[test]
+    fn a_group_key_member_is_a_member_without_an_overlay_route_either_way() {
+        use crate::access_gate::{peer_overlay_in, OverlayAdmission::{MemberNoRoute, Route}};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, runner_dev) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let key_id: KeyId = [0x11; 8];
+        let mut st = Store::new(owner_fingerprint(&phrase_pk));
+        for raw in [
+            sign_phrase(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None } }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }),
+            sign_phrase(&phrase, Object::AuthKey { key_id, public: ak_pub, uses: Some(5), expires: 10_000, ephemeral: true, groups: Vec::new() }),
+        ] {
+            st.insert(&raw.encode(), &OwnerVerifier::tunlion()).unwrap();
+        }
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &runner_dev, 1, 50)).as_ref().try_into().unwrap();
+        st.insert(&sign_ed(&a_kp, Object::Redeem { key_id, device: runner_dev, nonce: 1, at: 50, proof }).encode(), &OwnerVerifier::tunlion()).unwrap();
+        let local = LocalState::default();
+        assert_eq!(peer_overlay_in(&st, &local, &a_dev, &runner_dev, 100), MemberNoRoute, "the owner's device gives a group-key member no route");
+        assert_eq!(peer_overlay_in(&st, &local, &runner_dev, &a_dev, 100), MemberNoRoute, "a group-key member holds no route to the owner's device");
+        let (_, b_dev) = gen_ed25519();
+        st.insert(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None }).encode(), &OwnerVerifier::tunlion()).unwrap();
+        assert_eq!(peer_overlay_in(&st, &local, &a_dev, &b_dev, 100), Route, "two owner devices route");
     }
 
     /// The overlay route is decided by that one notion: the announce handler
@@ -7347,7 +8029,7 @@ mod tests {
     /// with no route and no reader for any peer's datagrams.
     #[test]
     fn an_announce_is_not_gated_on_a_second_notion_of_verified() {
-        let src = include_str!("recv/dispatch/handlers/control_fleet.rs");
+        let src = tunlion_source_scan::source!("recv/dispatch/handlers/control_fleet.rs");
         let start = src.find("pub(in crate::recv::dispatch) async fn on_l3_announce").unwrap();
         let end = src[start..].find("/// `Some(\"depart\")`").unwrap();
         let handler = &src[start..start + end];
@@ -7390,7 +8072,7 @@ mod tests {
             },
         ))
         .unwrap();
-        let shell = Grant {
+        let shell = Grant { accounts: None,
             intro: None,
             from: Grantee::Device(laptop),
             verb: GrantVerb::Use(Verb::Shell),
@@ -7459,7 +8141,7 @@ mod tests {
         for d in [srv, laptop] {
             ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
         }
-        let shell = Grant {
+        let shell = Grant { accounts: None,
             intro: None,
             from: Grantee::Device(laptop),
             verb: GrantVerb::Use(Verb::Shell),
@@ -8553,7 +9235,7 @@ mod tests {
         note: Option<&str>,
     ) -> Object {
         Object::Request {
-            grant: Grant {
+            grant: Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(asker),
                 verb: GrantVerb::Use(verb),
@@ -8570,7 +9252,7 @@ mod tests {
     }
 
     fn answer_scope(asker: DeviceKey, target: DeviceKey, verb: Verb, until: u64) -> Grant {
-        Grant {
+        Grant { accounts: None,
             intro: None,
             from: Grantee::Device(asker),
             verb: GrantVerb::Use(verb),
@@ -9061,7 +9743,7 @@ mod tests {
         let end = at + 14 * 3600; // the next local midnight, 14 h away
         let note = "ask:files for:today\nfor movie night";
         let today = sign_ed(&asker_kp, Object::Request {
-            grant: Grant {
+            grant: Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(asker),
                 verb: GrantVerb::Use(Verb::Files),

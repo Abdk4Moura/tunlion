@@ -65,6 +65,8 @@ struct LiveChild {
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     events: Arc<Mutex<Vec<CapturedChunk>>>,
+    /// Signalled whenever a pipe delivers bytes (waits on the stdout lock).
+    arrived: Arc<std::sync::Condvar>,
     readers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -73,6 +75,8 @@ fn drain_pipe<R: Read + Send + 'static>(
     buffer: Arc<Mutex<Vec<u8>>>,
     events: Arc<Mutex<Vec<CapturedChunk>>>,
     stream: ChildStream,
+    arrived: Arc<std::sync::Condvar>,
+    gate: Arc<Mutex<Vec<u8>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut reader = pipe;
@@ -83,6 +87,11 @@ fn drain_pipe<R: Read + Send + 'static>(
                 Ok(n) => {
                     let bytes = chunk[..n].to_vec();
                     buffer.lock().unwrap().extend_from_slice(&bytes);
+                    // Take the waiters' lock (the stdout buffer) before the
+                    // notify, so a waiter between its check and its wait
+                    // cannot miss it.
+                    drop(gate.lock().unwrap());
+                    arrived.notify_all();
                     events.lock().unwrap().push(CapturedChunk {
                         at: Instant::now(),
                         stream,
@@ -103,11 +112,12 @@ fn spawn_captured(mut command: Command) -> Result<LiveChild, String> {
     let stdout = Arc::new(Mutex::new(Vec::new()));
     let stderr = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
+    let arrived = Arc::new(std::sync::Condvar::new());
     let readers = vec![
-        drain_pipe(child.stdout.take().ok_or("child stdout was not piped")?, stdout.clone(), events.clone(), ChildStream::Stdout),
-        drain_pipe(child.stderr.take().ok_or("child stderr was not piped")?, stderr.clone(), events.clone(), ChildStream::Stderr),
+        drain_pipe(child.stdout.take().ok_or("child stdout was not piped")?, stdout.clone(), events.clone(), ChildStream::Stdout, arrived.clone(), stdout.clone()),
+        drain_pipe(child.stderr.take().ok_or("child stderr was not piped")?, stderr.clone(), events.clone(), ChildStream::Stderr, arrived.clone(), stdout.clone()),
     ];
-    Ok(LiveChild { child, stdout, stderr, events, readers })
+    Ok(LiveChild { child, stdout, stderr, events, arrived, readers })
 }
 
 fn run_captured(command: Command, deadline: Duration) -> CapturedChild {
@@ -151,6 +161,41 @@ impl LiveChild {
         let stdout = String::from_utf8_lossy(&self.stdout.lock().unwrap()).into_owned();
         let stderr = String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned();
         (stdout, stderr)
+    }
+
+    /// Block, woken by each chunk of stdout, until `find` returns a value on
+    /// the text so far, or `timeout` passes (then `None`).
+    fn wait_stdout<T>(&self, timeout: Duration, find: impl Fn(&str) -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.stdout.lock().unwrap();
+        loop {
+            if let Some(found) = find(&String::from_utf8_lossy(&guard)) {
+                return Some(found);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            guard = self.arrived.wait_timeout(guard, left).unwrap().0;
+        }
+    }
+
+    /// [`wait_stdout`](Self::wait_stdout) over both streams: `find` gets
+    /// `(stdout, stderr)` so far.
+    fn wait_output<T>(&self, timeout: Duration, find: impl Fn(&str, &str) -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.stdout.lock().unwrap();
+        loop {
+            let err = String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned();
+            if let Some(found) = find(&String::from_utf8_lossy(&guard), &err) {
+                return Some(found);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            guard = self.arrived.wait_timeout(guard, left).unwrap().0;
+        }
     }
 
     fn events(&self) -> Vec<CapturedChunk> {
@@ -239,6 +284,18 @@ struct Harness {
     work_dir: PathBuf,
     a_dir: PathBuf,
     b_dir: PathBuf,
+}
+
+impl Harness {
+    /// Stop both daemons (a fixture that makes a device join as a new one must
+    /// have no daemon running on its directory; the test restarts them after).
+    fn stop_daemons(&mut self) {
+        for d in [self.daemon_a.take(), self.daemon_b.take()].into_iter().flatten() {
+            let mut d = d;
+            let _ = d.kill();
+            let _ = d.wait();
+        }
+    }
 }
 
 impl Drop for Harness {
@@ -354,7 +411,8 @@ impl Harness {
         let bin = binary();
         for (dir, name) in [(&a_dir, "test-a"), (&b_dir, "test-b")] {
             std::fs::create_dir_all(dir).expect("create peer dir");
-            let rec = dir.join(format!("{name}-recovery.txt"));
+            // Outside the config dir: `setup` refuses a phrase file inside it.
+            let rec = PathBuf::from(format!("{}.phrase.txt", dir.display()));
             let out = Command::new(&bin)
                 .env("TUNLION_CONFIG_DIR", dir)
                 .arg("setup")
@@ -362,6 +420,9 @@ impl Harness {
                 .arg(name)
                 .arg("--posture")
                 .arg("files")
+                // The way the product makes an owner now: a rank-1 owner key
+                // held on this device, so it can make others its own.
+                .arg("--primary-device")
                 .arg("--phrase-out")
                 .arg(&rec)
                 .arg("--yes")
@@ -417,7 +478,6 @@ impl Harness {
         self.daemon_b = Some(child_b);
         self.daemon_a_log = log_a;
         self.daemon_b_log = log_b;
-        std::thread::sleep(Duration::from_secs(8));
     }
 
 }
@@ -476,6 +536,7 @@ fn spawn_daemon_inner(
                     if let Ok(mut log) = log_clone.lock() {
                         log.push(l);
                     }
+                    log_arrived();
                 }
             }
         });
@@ -490,21 +551,41 @@ fn spawn_daemon_inner(
     (child, stderr_log)
 }
 
-/// Poll stderr log for a line containing `needle`, up to `timeout`.
-/// Returns true if found, false on timeout.
+/// Wakes every `wait_for_line` when any daemon log gains a line.
+static LOG_ARRIVED: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+
+fn log_arrived() {
+    // Take the waiters' lock first: a waiter between its check and its wait
+    // cannot miss the wakeup.
+    drop(LOG_ARRIVED.0.lock().unwrap());
+    LOG_ARRIVED.1.notify_all();
+}
+
+/// Block until a daemon-log line contains `needle`, up to `timeout`, woken by
+/// each new log line. Returns true if found, false on timeout.
 fn wait_for_line(log: &Arc<Mutex<Vec<String>>>, needle: &str, timeout: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
+    let mut gate = LOG_ARRIVED.0.lock().unwrap();
     loop {
-        if let Ok(lines) = log.lock() {
-            if lines.iter().any(|l| l.contains(needle)) {
-                return true;
-            }
+        if log.lock().map(|lines| lines.iter().any(|l| l.contains(needle))).unwrap_or(false) {
+            return true;
         }
-        if std::time::Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        gate = LOG_ARRIVED.1.wait_timeout(gate, left).unwrap().0;
     }
+}
+
+/// Block until A's daemon holds the link to 'test-b' (its warm-hold line), up
+/// to `timeout`. The link is the event the old fixed waits stood for.
+fn wait_linked(log_a: &Arc<Mutex<Vec<String>>>, timeout: Duration) {
+    assert!(
+        wait_for_line(log_a, "warm-hold: established connection to 'test-b'", timeout)
+            || wait_for_line(log_a, "warm-hold: skip 'test-b'", Duration::from_secs(0)),
+        "A's daemon held no link to 'test-b' within {timeout:?}"
+    );
 }
 
 fn reqwest_blocking_head(url: &str) -> bool {
@@ -673,16 +754,13 @@ fn pair_and_transfer_smoke() {
 }
 
 /// #161: a REVOKED device's FIRST gated operation is denied, not a later one.
-/// Pair A and B (so B holds A's device record), durably revoke A on B, then A
+/// Make A a device of B's mesh (so B holds A's record), freeze A on B, then A
 /// sends a one-shot code transfer: the receiver's gate must resolve A's
 /// identity via the possession ceremony and deny before any bytes land.
 #[test]
 fn revoked_device_first_transfer_is_denied() {
-    // No live pairing ceremony here (it was the flaky part on cold runners):
-    // B's record for A is constructed directly from A's device cert. The
-    // remaining flow is the same code-transfer path pair_and_transfer_smoke
-    // uses, which is verified on all three platforms, so no macOS skip is
-    // needed.
+    // B's record for A is made the product's way (B invites, A joins), then A
+    // is frozen on B and sends by code.
     let h = Harness::new();
     let bin = h.filament_bin().to_path_buf();
     let server = h.server_url();
@@ -696,30 +774,9 @@ fn revoked_device_first_transfer_is_denied() {
         ("TUNLION_L3_USERSPACE", "1"),
     ];
 
-    // 1. B holds A's device record (cert + secret). Construct it directly from
-    // A's own device cert rather than running a live pairing ceremony: the
-    // ceremony's code mint is slow on cold CI runners (it timed out on macOS
-    // and ubuntu within 60s), and the pairing itself is not what this test
-    // asserts. What matters is that B can resolve A's cert from the store.
-    let a_cert_path = h.a_dir.join("identity").join("device-cert.json");
-    let a_cert_raw = std::fs::read_to_string(&a_cert_path).expect("a device cert");
-    let a_cert_val: Value =
-        serde_json::from_str(&a_cert_raw).expect("parse a device cert");
-    let a_cert = &a_cert_val["cert"];
-    assert!(
-        a_cert["devicePub"].as_str().is_some(),
-        "A's device cert has a devicePub"
-    );
-    let a_record = serde_json::json!([{
-        "name": "test-a",
-        "secret": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
-        "deviceCert": a_cert,
-    }]);
-    std::fs::write(
-        h.b_dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string_pretty(&a_record).unwrap(),
-    )
-    .expect("write b devices.json");
+    // 1. B holds A's device record: A is a device of B's mesh, made so the way
+    // a person does it (B invites, A joins). No cert file is read or written.
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &[]);
 
     // 2. Durable revoke: A is no longer recognized on B.
     access_freeze(&bin, &h.b_dir, &h.a_dir);
@@ -816,7 +873,7 @@ fn access_cli_queued(bin: &Path, config_dir: &Path, args: &[&str]) {
     access_cli_ok(bin, config_dir, args, None, &[17]);
 }
 
-fn access_cli_ok(bin: &Path, config_dir: &Path, args: &[&str], stdin: Option<&[u8]>, codes: &[i32]) {
+fn access_cli_ok(bin: &Path, config_dir: &Path, args: &[&str], stdin: Option<&[u8]>, codes: &[i32]) -> (i32, String) {
     let mut c = Command::new(bin);
     c.env("TUNLION_CONFIG_DIR", config_dir)
         .args(args)
@@ -837,6 +894,7 @@ fn access_cli_ok(bin: &Path, config_dir: &Path, args: &[&str], stdin: Option<&[u
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// An access store on `config_dir` (once). Its phrase sits beside the config
@@ -865,19 +923,72 @@ fn access_confirm(bin: &Path, config_dir: &Path, phrase: &Path) {
     );
 }
 
-/// Enrol `subject_dir`'s device in `config_dir`'s mesh and grant it `verbs` on
-/// `config_dir`'s device, with owner proof.
-fn access_allow(bin: &Path, config_dir: &Path, subject_dir: &Path, verbs: &[&str]) {
-    let phrase = access_root(bin, config_dir);
+/// One code ceremony: the owner offers `add --for device --via code --json`
+/// (the scripted form: the code is one event line), the other device claims it
+/// with `join <code>`. Returns both outcomes' text.
+fn code_ceremony(bin: &Path, server: &str, owner: &Path, subject: &Path, expect_key: Option<&str>) -> String {
+    let mut offer = Command::new(bin);
+    offer
+        .env("TUNLION_CONFIG_DIR", owner)
+        .args(["--server", server, "--json", "add", "--for", "device", "--via", "code"]);
+    if let Some(k) = expect_key {
+        offer.args(["--expect-key", k]);
+    }
+    let offer_proc = spawn_captured(offer).expect("offer spawn");
+    let code = offer_proc
+        .wait_stdout(Duration::from_secs(60), |stdout| {
+            stdout
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v["event"] == "code")
+                .and_then(|v| v["code"].as_str().map(str::to_string))
+        })
+        .unwrap_or_else(|| panic!("the offer minted no code within 60s: {}", offer_proc.snapshot().0));
+    // The offer BLOCKS until the code is claimed: claim before waiting on it.
+    let mut join = Command::new(bin);
+    join.env("TUNLION_CONFIG_DIR", subject)
+        .env("TUNLION_NAME", "test-a")
+        .args(["--server", server, "join", &code, "--yes"]);
+    let joined = spawn_captured(join).expect("join spawn").wait_until(Duration::from_secs(90));
+    let offered = offer_proc.wait_until(Duration::from_secs(60));
+    format!("offer: {} {}\njoin: {} {}", offered.stdout, offered.stderr, joined.stdout, joined.stderr)
+}
+
+/// Make `subject_dir` a device of `config_dir`'s mesh the way a script does it
+/// with the product's own verbs (an owner-signed Enrol, a real member):
+///   1. a first code ceremony gives the other device a key (it joins as an
+///      ordinary pair: nothing signs without a person);
+///   2. the owner offers again naming that key (`--expect-key`): the Enrol is
+///      queued, and `pending confirm` signs it;
+///   3. a last ceremony delivers the mesh.
+/// Then the owner grants `verbs` on its own device. The product has no verb
+/// that enrols a key that never joined, and `join <invitation file>` leaves a
+/// delegated record, not a member, so neither is a fixture's path.
+///
+/// `subject_dir` is emptied first (it joins as a new device: its key changes;
+/// no daemon may be running on it).
+fn access_allow(bin: &Path, server: &str, config_dir: &Path, subject_dir: &Path, verbs: &[&str]) {
     let me = device_key_hex(config_dir);
+    let phrase = access_root(bin, config_dir);
+    let _ = std::fs::remove_dir_all(subject_dir);
+    std::fs::create_dir_all(subject_dir).expect("recreate the joiner dir");
+    let first = code_ceremony(bin, server, config_dir, subject_dir, None);
     let subject = device_key_hex(subject_dir);
-    // Queued for owner proof (no prompt here).
-    access_cli_queued(bin, config_dir, &["enrol", &subject, "--json"]);
+    let queued = code_ceremony(bin, server, config_dir, subject_dir, Some(&subject));
+    access_confirm(bin, config_dir, &phrase);
+    let last = code_ceremony(bin, server, config_dir, subject_dir, Some(&subject));
+    let o = Command::new(bin).env("TUNLION_CONFIG_DIR", config_dir).args(["devices", "--json"]).output().expect("devices");
+    let v: Value = serde_json::from_slice(&o.stdout).expect("devices json");
+    let row = v["data"]["devices"].as_array().and_then(|d| d.iter().find(|r| r["key"] == subject.as_str()));
+    eprintln!("ACCESS_ALLOW_ROW {}", row.map(|r| r.to_string()).unwrap_or_else(|| "none".into()));
+    assert!(
+        row.is_some_and(|r| r["tier"] == "FLEET"),
+        "the owner lists the joined device {subject} as one of its own devices (an owner-signed member)\n--first--\n{first}\n--queued--\n{queued}\n--last--\n{last}"
+    );
     // A grant on this device is this device's own to sign.
     for verb in verbs {
         access_cli(bin, config_dir, &["grant", &subject, verb, "--on", &me, "--json"], None);
     }
-    access_confirm(bin, config_dir, &phrase);
 }
 
 /// Freeze `subject_dir`'s device on `config_dir`, with owner proof.
@@ -937,24 +1048,17 @@ fn live_pair(
     let create_proc = spawn_captured(create).expect("pair create spawn");
 
     let word_lower = word.to_lowercase();
-    let started = Instant::now();
-    let code = loop {
-        let (stdout, stderr) = create_proc.snapshot();
-        let text = format!("{stdout}\n{stderr}");
-        let lower = text.to_lowercase();
-        if let Some(start) = lower.find(&word_lower) {
-            if let Some(tok) = text[start..].split_whitespace().find(|w| {
-                w.to_lowercase().contains(&word_lower) && w.split('-').count() >= 4
-            }) {
-                break tok.to_string();
-            }
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "pair create did not mint a code within 60s"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let code = create_proc
+        .wait_output(Duration::from_secs(60), |stdout, stderr| {
+            let text = format!("{stdout}\n{stderr}");
+            let lower = text.to_lowercase();
+            let start = lower.find(&word_lower)?;
+            text[start..]
+                .split_whitespace()
+                .find(|w| w.to_lowercase().contains(&word_lower) && w.split('-').count() >= 4)
+                .map(str::to_string)
+        })
+        .expect("pair create did not mint a code within 60s");
 
     // The create process BLOCKS until the other side claims the code, so the
     // claim MUST be spawned before we wait for the create to exit: waiting on
@@ -1071,14 +1175,25 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
     // B's access store enrols A; its posture grants files to every member,
     // so the control below is allowed by the engine, and the freeze is what
     // the revoked case changes.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &[]);
+    h.stop_daemons();
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &[]);
+    // A member reaches B over the link its own daemon holds: A's daemon runs
+    // (B's is started below, by the cell).
+    let (daemon_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
+    h.daemon_a = Some(daemon_a);
+    h.daemon_a_log = log_a;
 
     // 2. B's DAEMON is the receiver: it is the only path that surfaces
     // xfer_deny_reason.
     let (daemon_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
     h.daemon_b = Some(daemon_b);
     h.daemon_b_log = log_b;
-    std::thread::sleep(Duration::from_secs(8));
+    // Ready when A holds the link to B (a log event), not after a fixed wait.
+    assert!(
+        wait_for_line(&h.daemon_a_log, "warm-hold: established connection to 'test-b'", Duration::from_secs(90))
+            || wait_for_line(&h.daemon_a_log, "warm-hold: skip 'test-b'", Duration::from_secs(0)),
+        "A's daemon held no link to 'test-b' within 90s"
+    );
 
     // 3. CONTROL: A sends to the remembered B (`--to test-b`); the daemon must
     // accept it. If it does not, the transport is wedged under these conditions
@@ -1154,6 +1269,109 @@ fn backend_tel(h: &Harness) -> Vec<Value> {
         .filter_map(|l| l.strip_prefix("TEL "))
         .filter_map(|j| serde_json::from_str::<Value>(j).ok())
         .collect()
+}
+
+/// A device the owner renamed is still the same pairing: a send to its new
+/// name lands. The name is a label the owner signed; the pairing is the key.
+/// Pairing and enrolment are real (`access_allow`, which makes A a member of
+/// B's mesh); B's daemon is not needed: the sender is one-shot.
+#[test]
+fn a_renamed_paired_device_still_receives_a_send() {
+    let mut h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    let loopback_only = std::env::var("TUNLION_DIRECT_LOOPBACK_ONLY").unwrap_or_else(|_| "1".into());
+    let env = [
+        ("TUNLION_DIRECT", "0"),
+        ("TUNLION_DIRECT_LOOPBACK_ONLY", loopback_only.as_str()),
+        ("TUNLION_L3_USERSPACE", "1"),
+    ];
+    // `access_allow` pairs A with B by code ceremony and then makes it a member:
+    // one key under one name. (An earlier `live_pair` would leave B holding the
+    // key A had before it re-joined, under the same name.)
+    access_allow(&bin, &server, &h.b_dir, &h.a_dir, &[]);
+    let (daemon_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
+    h.daemon_a = Some(daemon_a);
+    h.daemon_a_log = log_a;
+    // B reaches a member over the link its own daemon holds with it.
+    let (daemon_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
+    h.daemon_b = Some(daemon_b);
+    h.daemon_b_log = log_b;
+    assert!(
+        wait_for_line(&h.daemon_b_log, "established connection to 'test-a'", Duration::from_secs(90))
+            || wait_for_line(&h.daemon_b_log, "warm-hold: skip 'test-a'", Duration::from_secs(0)),
+        "B's daemon held no link to 'test-a' within 90s:\n{}",
+        h.daemon_b_log.lock().unwrap().join("\n")
+    );
+
+    // CONTROL: before the rename, a send to `test-a` lands, so a failure after
+    // it is the rename's and not the transport's.
+    let control = h.work_dir.join("rename-control.bin");
+    std::fs::write(&control, b"bytes before the rename").unwrap();
+    let before = run_send_to(&bin, &server, &env, &h.b_dir, "test-a", &control);
+    assert!(
+        wait_for_file(&h.a_dir.join("drops").join("rename-control.bin"), Duration::from_secs(30)),
+        "UNCLASSIFIED: the control send to test-a did not land, so nothing can be said of the rename.\nsend:\n{}{}",
+        before.stdout,
+        before.stderr
+    );
+
+    // The owner (B) names A's key `renamed-a`.
+    let a_key = device_key_hex(&h.a_dir);
+    let phrase = access_root(&bin, &h.b_dir);
+    let renamed = Command::new(&bin)
+        .env("TUNLION_CONFIG_DIR", &h.b_dir)
+        .args(["devices", "rename", "test-a", "renamed-a"])
+        .output()
+        .expect("rename");
+    let out = format!("exit {:?}\n{}{}", renamed.status.code(), String::from_utf8_lossy(&renamed.stdout), String::from_utf8_lossy(&renamed.stderr));
+    if renamed.status.code() == Some(17) {
+        let words = std::fs::read(&phrase).expect("read phrase");
+        let (_, confirmed) = access_cli_ok(
+            &bin,
+            &h.b_dir,
+            &["pending", "confirm", "--phrase-file", "-", "--yes", "--json"],
+            Some(&words),
+            &[0],
+        );
+        eprintln!("RENAME_CONFIRM {confirmed}");
+    }
+    let listed = Command::new(&bin)
+        .env("TUNLION_CONFIG_DIR", &h.b_dir)
+        .arg("devices")
+        .output()
+        .expect("devices");
+    let listing = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(listing.contains("renamed-a"), "the owner's listing shows the device as renamed-a:\n{listing}\nrename output: {out}\nkey {a_key}");
+
+    // A send to the new name reaches the same device.
+    let payload = h.work_dir.join("renamed-payload.bin");
+    std::fs::write(&payload, b"bytes for the renamed device").unwrap();
+    let sent = run_send_to(&bin, &server, &env, &h.b_dir, "renamed-a", &payload);
+    let landed = h.a_dir.join("drops").join("renamed-payload.bin");
+    assert!(
+        wait_for_file(&landed, Duration::from_secs(30)),
+        "a send to the renamed device did not land.\nsend:\n{}{}\nA's daemon log:\n{}",
+        sent.stdout,
+        sent.stderr,
+        h.daemon_a_log.lock().unwrap().join("\n")
+    );
+
+    // A control request by the new name lands on the daemon too: `reach` asks
+    // B's daemon, over its control socket, about the link it holds with A.
+    let reach = Command::new(&bin)
+        .env("TUNLION_CONFIG_DIR", &h.b_dir)
+        .args(["--server", &server, "reach", "renamed-a", "--json", "--timeout", "30"])
+        .output()
+        .expect("reach");
+    assert!(
+        reach.status.success(),
+        "a control request by the new name (reach renamed-a) did not land: exit {:?}\n{}{}\nB's daemon log:\n{}",
+        reach.status.code(),
+        String::from_utf8_lossy(&reach.stdout),
+        String::from_utf8_lossy(&reach.stderr),
+        h.daemon_b_log.lock().unwrap().join("\n")
+    );
 }
 
 /// A `join` claimer must end up in the creator's room and stay there: nothing
@@ -1305,19 +1523,15 @@ fn direct_blocked_falls_back_to_webrtc_promptly() {
         .arg("--word").arg(CODE_WORD)
         .arg("--server").arg(&server);
     let send_proc = spawn_captured(send).expect("send");
-    let code_started = Instant::now();
-    let full_code = loop {
-        let (stdout, stderr) = send_proc.snapshot();
-        let text = format!("{stdout}\n{stderr}");
-        let lower = text.to_lowercase();
-        if let Some(start) = lower.find(&CODE_WORD.to_lowercase()) {
+    let full_code = send_proc
+        .wait_output(Duration::from_secs(30), |stdout, stderr| {
+            let text = format!("{stdout}\n{stderr}");
+            let start = text.to_lowercase().find(&CODE_WORD.to_lowercase())?;
             let rest = &text[start..];
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            break rest[..end].to_lowercase();
-        }
-        assert!(code_started.elapsed() < Duration::from_secs(30), "send did not mint a code within 30s");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+            Some(rest[..end].to_lowercase())
+        })
+        .expect("send did not mint a code within 30s");
 
     let recv_dir = h.b_dir.join("received_fallback");
     std::fs::create_dir_all(&recv_dir).expect("create recv dir");
@@ -1521,7 +1735,9 @@ fn pty_one_shot_exec_smoke() {
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("pair-create exit: {}", create_out.status);
     // test-b serves test-a a shell only on an owner grant in its access store.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
+    h.stop_daemons();
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"]);
+    h.pair_daemons();
 
     #[cfg(target_os = "macos")]
     {
@@ -1539,14 +1755,13 @@ fn pty_one_shot_exec_smoke() {
         }
         h.daemon_a = None;
         h.daemon_b = None;
-        std::thread::sleep(Duration::from_secs(3));
         let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
         let (child_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
         h.daemon_a = Some(child_a);
         h.daemon_b = Some(child_b);
         h.daemon_a_log = log_a;
         h.daemon_b_log = log_b;
-        std::thread::sleep(Duration::from_secs(12));
+        wait_linked(&h.daemon_a_log, Duration::from_secs(90));
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1691,6 +1906,7 @@ fn shell_daemon_live_pairing_no_restart() {
     h.daemon_b = Some(child_b);
     h.daemon_a_log = log_a;
     h.daemon_b_log = log_b;
+    // allowance: time (the daemons must SURVIVE a startup with nothing paired; the span they survive is the subject)
     std::thread::sleep(Duration::from_secs(4));
 
     // Assertion 1: both daemons survived the empty-devices startup.
@@ -1703,67 +1919,18 @@ fn shell_daemon_live_pairing_no_restart() {
         "shell daemon B exited on empty devices (bail bug)"
     );
 
-    // NOW pair A and B while the daemons are already running. This writes
-    // devices.json AFTER the daemon started — the live-pairing scan must
-    // pick it up without a restart.
-    let pair_word = format!("livescan-pair-p{:x}", std::process::id());
-    let mut create = Command::new(&bin)
-        .env("TUNLION_DIRECT", &direct_flag)
-        .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
-        .env("TUNLION_L3_USERSPACE", "1")
-        .env("TUNLION_NAME", "test-a")
-        .env("TUNLION_CONFIG_DIR", &h.a_dir)
-        .args(["--server", &server, "add", "--word", &pair_word])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("pair create");
-
-    let stderr = create.stderr.take().unwrap();
-    let pair_word_lower = pair_word.to_lowercase();
-    let (code_tx, code_rx) = std::sync::mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines() {
-            let line = line.unwrap_or_default();
-            eprintln!("[livescan-pair-create] {line}");
-            if line.to_lowercase().contains(&pair_word_lower) {
-                if let Some(code) = line
-                    .split_whitespace()
-                    .find(|w| {
-                        w.to_lowercase().contains(&pair_word_lower)
-                            && w.split('-').count() >= 4
-                    })
-                {
-                    let _ = code_tx.send(code.to_string());
-                }
-            }
-        }
-    });
-
-    let pair_code = code_rx.recv_timeout(Duration::from_secs(60))
-        .expect("live-pairing create did not mint a code within 60s");
-    eprintln!("live-pairing code: {pair_code}");
-
-    let mut claim = Command::new(&bin)
-        .env("TUNLION_DIRECT", &direct_flag)
-        .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
-        .env("TUNLION_L3_USERSPACE", "1")
-        .env("TUNLION_NAME", "test-b")
-        .env("TUNLION_CONFIG_DIR", &h.b_dir)
-        .args(["--server", &server, "join", &pair_code])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("pair claim");
-    let claim_out = claim.wait_with_output().expect("pair claim result");
-    eprintln!("pair-claim stdout: {}", String::from_utf8_lossy(&claim_out.stdout));
-    eprintln!("pair-claim stderr: {}", String::from_utf8_lossy(&claim_out.stderr));
-
-    let create_out = create.wait_with_output().expect("pair create result");
-    eprintln!("pair-create exit: {}", create_out.status);
+    // NOW make A a device of B's mesh while B's daemon is already running: the
+    // claim reaches it live, and the new device must be served WITHOUT a
+    // restart of B. (A joins as a new device, so its own daemon starts after.)
+    if let Some(mut c) = h.daemon_a.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
     // test-b serves test-a a shell only on an owner grant in its access store.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"]);
+    let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
+    h.daemon_a = Some(child_a);
+    h.daemon_a_log = log_a;
 
     // Assertion 2: WITHOUT restarting daemons on Linux/Windows, the
     // live-pairing scan (devices_load every 2s) must discover the newly
@@ -1783,19 +1950,18 @@ fn shell_daemon_live_pairing_no_restart() {
         }
         h.daemon_a = None;
         h.daemon_b = None;
-        std::thread::sleep(Duration::from_secs(3));
         let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
         let (child_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
         h.daemon_a = Some(child_a);
         h.daemon_b = Some(child_b);
         h.daemon_a_log = log_a;
         h.daemon_b_log = log_b;
-        std::thread::sleep(Duration::from_secs(12));
+        wait_linked(&h.daemon_a_log, Duration::from_secs(90));
     }
     #[cfg(not(target_os = "macos"))]
     {
         eprintln!("waiting for live-pairing scan to discover the new device...");
-        std::thread::sleep(Duration::from_secs(15));
+        wait_linked(&h.daemon_a_log, Duration::from_secs(90));
     }
 
     let nonce = format!("LIVE-PTY-OK-{}", std::process::id());
@@ -1907,7 +2073,8 @@ fn warm_all_makes_first_contact_warm() {
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("pair-create exit: {}", create_out.status);
     // test-b serves test-a a shell only on an owner grant in its access store.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
+    h.stop_daemons();
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"]);
 
     // Phase 2: Restart daemons so they come up with each other as known devices.
     // Stock config: no tun-addr, no warm-peers, no TUNLION_AUTO_WARM override.
@@ -1916,7 +2083,6 @@ fn warm_all_makes_first_contact_warm() {
     if let Some(ref mut c) = h.daemon_b { let _ = c.kill(); let _ = c.wait(); }
     h.daemon_a = None;
     h.daemon_b = None;
-    std::thread::sleep(Duration::from_secs(3));
 
     let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
     let (child_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
@@ -1995,6 +2161,7 @@ fn warm_all_makes_first_contact_warm() {
 
     // Assertion 5: WARM HOLDS ACROSS IDLE (repeat after 20s)
     eprintln!("warm_all: waiting 20s then re-pinging...");
+    // allowance: time (warm must HOLD across 20s of idle; the idle span is the subject)
     std::thread::sleep(Duration::from_secs(20));
     let mut ping_proc2 = Command::new(&bin)
         .env("TUNLION_DIRECT", &direct_flag)
@@ -2017,13 +2184,13 @@ fn warm_all_makes_first_contact_warm() {
     eprintln!("warm_all: testing negative control (auto-warm off)");
     if let Some(ref mut c) = h.daemon_a { let _ = c.kill(); let _ = c.wait(); }
     h.daemon_a = None;
-    std::thread::sleep(Duration::from_secs(3));
 
     // Spawn auto-warm-OFF daemon via custom Command (spawn_daemon_inner doesn't
     // support TUNLION_AUTO_WARM override).
+    // No L3 overlay on this daemon: the overlay forces warm-all on (the
+    // routes ride those links, upkeep.rs), so the opt-out only holds without it.
     let mut daemon_a_off = Command::new(&bin)
         .env("TUNLION_CONFIG_DIR", &h.a_dir)
-        .env("TUNLION_L3_USERSPACE", "1")
         .env("TUNLION_LOG", "trace")
         .env("TUNLION_AUTO_WARM", "0")
         .env(
@@ -2033,7 +2200,6 @@ fn warm_all_makes_first_contact_warm() {
         )
         .env("TUNLION_NAME", "test-a")
         .arg("up")
-        .arg("--userspace")
         .arg("--server")
         .arg(&server)
         .arg("--relay")
@@ -2066,16 +2232,17 @@ fn warm_all_makes_first_contact_warm() {
     }
     h.daemon_a = Some(daemon_a_off);
 
-    // Wait for 3 ticks (30s) — no auto-warming line should appear
-    std::thread::sleep(Duration::from_secs(35));
-    let auto_warm_line = wait_for_line(
-        &log_a_off,
-        "warm-hold: auto-warming",
-        Duration::from_secs(0),
-    );
+    // A device of a mesh runs the overlay (default: kernel TUN when available,
+    // else userspace), and the overlay routes over live links, so it keeps
+    // peers warm whatever `auto-warm` says. The product says so once, in the
+    // daemon's log, rather than silently ignoring the setting.
     assert!(
-        !auto_warm_line,
-        "auto-warm OFF: daemon should NOT emit 'auto-warming' line"
+        wait_for_line(
+            &log_a_off,
+            "auto-warm is off, but the overlay is on",
+            Duration::from_secs(60),
+        ),
+        "auto-warm off on a mesh member: the daemon says the overlay keeps links warm"
     );
 
     eprintln!("warm_all: all assertions passed ✓");
@@ -2165,7 +2332,8 @@ fn warm_one_shot_pty_reuse() {
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("warm-pair-create exit: {}", create_out.status);
     // test-b serves test-a a shell only on an owner grant in its access store.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
+    h.stop_daemons();
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"]);
 
     // Enable daemon A to proactively warm-hold test-b: write warm-peers
     // config so the daemon's warm_hold_tick establishes ONE link.
@@ -2187,7 +2355,6 @@ fn warm_one_shot_pty_reuse() {
     }
     h.daemon_a = None;
     h.daemon_b = None;
-    std::thread::sleep(Duration::from_secs(3));
     let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
     let (child_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
     h.daemon_a = Some(child_a);
@@ -2286,16 +2453,11 @@ mod captured_child_tests {
     #[test]
     fn captured_child_exposes_output_before_exit() {
         let child = spawn_captured(command_that_prints_then_waits()).expect("spawn");
-        let started = std::time::Instant::now();
-        let mut observed = false;
-        while started.elapsed() < Duration::from_secs(2) {
-            let (stdout, stderr) = child.snapshot();
-            if stdout.contains("live") || stderr.contains("live") {
-                observed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let observed = child
+            .wait_output(Duration::from_secs(2), |stdout, stderr| {
+                (stdout.contains("live") || stderr.contains("live")).then_some(())
+            })
+            .is_some();
         assert!(observed, "child output was not readable before child exit");
         let result = child.wait_until(Duration::from_secs(5));
         assert!(matches!(result.outcome, ChildOutcome::ExitedSuccess(_)));
@@ -2357,18 +2519,15 @@ fn freeze_stall_detector_classification() {
         .arg("--server").arg(&server);
     let send = spawn_captured(send).expect("spawn measured sender");
 
-    let started = std::time::Instant::now();
-    let code = loop {
-        let (stdout, stderr) = send.snapshot();
-        let text = format!("{stdout}\n{stderr}");
-        if let Some(start) = text.to_lowercase().find(&CODE_WORD.to_lowercase()) {
+    let code = send
+        .wait_output(Duration::from_secs(30), |stdout, stderr| {
+            let text = format!("{stdout}\n{stderr}");
+            let start = text.to_lowercase().find(&CODE_WORD.to_lowercase())?;
             let rest = &text[start..];
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            break rest[..end].to_string();
-        }
-        assert!(started.elapsed() < Duration::from_secs(30), "sender did not mint a code");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+            Some(rest[..end].to_string())
+        })
+        .expect("sender did not mint a code");
 
     let recv_dir = h.b_dir.join("stall_received");
     std::fs::create_dir_all(&recv_dir).expect("create receive directory");
@@ -2520,7 +2679,8 @@ fn warm_one_shot_pty_instant_eof() {
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("warm-eof-pair-create exit: {}", create_out.status);
     // test-b serves test-a a shell only on an owner grant in its access store.
-    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
+    h.stop_daemons();
+    access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"]);
 
     // Enable warm-hold and restart daemons.
     let set = Command::new(&bin)
@@ -2540,7 +2700,6 @@ fn warm_one_shot_pty_instant_eof() {
     }
     h.daemon_a = None;
     h.daemon_b = None;
-    std::thread::sleep(Duration::from_secs(3));
     let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
     let (child_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
     h.daemon_a = Some(child_a);
@@ -2731,6 +2890,43 @@ fn add_for_default_is_transfer_only_and_mount_needs_an_opt_in() {
     );
 }
 
+/// A device that joins by invitation proposes the name it was given
+/// (`TUNLION_NAME`, `set name`), not the host's name.
+#[test]
+fn join_by_invitation_proposes_the_configured_name_not_the_host_name() {
+    let mut h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    // The owner's daemon receives the joiner's request.
+    h.pair_daemons();
+
+    let invite_file = h.work_dir.join("inv-named.txt");
+    let mint = Command::new(&bin)
+        .env("TUNLION_CONFIG_DIR", &h.a_dir)
+        .args(["--server", &server, "add", "--for", "device", "--out"])
+        .arg(&invite_file)
+        .arg("--yes")
+        .output()
+        .expect("mint invitation");
+    assert!(mint.status.success(), "mint failed: {}", String::from_utf8_lossy(&mint.stderr));
+
+    let clean = clean_joiner_dir(&h, "named");
+    let mut join = Command::new(&bin);
+    join.env("TUNLION_CONFIG_DIR", &clean)
+        .env("TUNLION_NAME", "named-joiner")
+        .args(["--server", &server, "join", "--invite-file"])
+        .arg(&invite_file)
+        .arg("--yes");
+    let joined = spawn_captured(join).expect("join spawn").wait_until(Duration::from_secs(90));
+    let said = format!("{}\n{}", joined.stdout, joined.stderr);
+    // The name the joiner presents (and the owner is told) is the configured
+    // one; the host's name is only the default.
+    assert!(
+        said.contains("joined as 'named-joiner'"),
+        "the join names the joiner by its configured name, not the host's: {said}"
+    );
+}
+
 /// An expired bounded invitation is refused AS expired. The joiner names the
 /// expiry; it does not fail to parse and it does not time out.
 #[test]
@@ -2754,6 +2950,7 @@ fn expired_invitation_refused_as_expired() {
     );
 
     // Let the 2s TTL lapse, then claim from a clean joiner.
+    // allowance: time (the 2s invitation TTL must lapse; the lapse is the subject)
     std::thread::sleep(Duration::from_secs(4));
     let clean = clean_joiner_dir(&h, "c");
     let join = Command::new(&bin)
@@ -2934,6 +3131,7 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
     let grant = |verb: tunlion_objects::Verb, signer: [u8; 32]| {
         sign(
             Object::Grant(Grant {
+                accounts: None,
                 intro: Some(ph),
                 from: Grantee::Device(peer),
                 verb: GrantVerb::Use(verb),
@@ -2972,6 +3170,7 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
     // A grant on something other than this device.
     let elsewhere = sign(
         Object::Grant(Grant {
+            accounts: None,
             intro: Some(ph),
             from: Grantee::Device(peer),
             verb: GrantVerb::Use(tunlion_objects::Verb::Files),

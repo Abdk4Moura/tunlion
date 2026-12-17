@@ -56,6 +56,18 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// `Some("mount-open-ack") | Some("sync-open-ack")`.
+    pub(in crate::recv::dispatch) async fn on_stream_open_ack(&mut self, pid: String, v: Value) {
+        let RecvLoop { ref mut l2_muxes, .. } = *self;
+        if let Some(sid) = l2::wire_sid(&v) {
+            if let Some(mux) = l2_muxes.get(&pid) {
+                if let Some(tx) = mux.take_open_ack(sid).await {
+                    let _ = tx.send(crate::l2::mux::OpenOutcome::Opened(v));
+                }
+            }
+        }
+    }
+
     /// `Some("l2-close") | Some("l2-open")`.
     pub(in crate::recv::dispatch) async fn on_l2_frame(
         &mut self,
@@ -158,9 +170,14 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
+        // The acceptor's refusal, whole: the client shows it, it is not a miss.
         let reply = json!({
             "ok": false,
+            "denied": true,
             "err": v["reason"].as_str().unwrap_or("shell bootstrap denied"),
+            "reason": v["reason"],
+            "code": v["code"],
+            "as": v["as"],
         });
         ports
             .daemon
@@ -226,6 +243,7 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref mut st,
             ref tx,
+            run: RunArgs { ref shell_user, .. },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -248,7 +266,7 @@ impl RecvLoop<'_> {
                 st.pending_proven.lock().unwrap().contains_key(&pid);
             let proven = conn
                 .link(&pid)
-                .map(|l| l.identity_binding == cap::BindingStrength::Proven)
+                .map(|l| l.is_proven())
                 .unwrap_or(false);
             if challenge_in_flight && !proven {
                 let rtx = tx.clone();
@@ -294,7 +312,19 @@ impl RecvLoop<'_> {
         // written: tunlion never edits authorized_keys or the sshd config.
         // The initiator's ssh authenticates with the user's own keys.
         let hostkeys = host.ssh_host_pubkeys();
-        let login = host.serving_user().unwrap_or_else(|| "root".into());
+        // The account ssh logs in as is the one resolver's answer, the same
+        // as for a shell or exec: refused with the lock named, never guessed.
+        let who = host.machine_label();
+        let login = match crate::shell::admit::login_for(&host.daemon_account(), v["as"].as_str(), &gate, shell_user, &who) {
+            Ok(l) => l.account,
+            Err(refusal) => {
+                log.say(&format!("l2: shell bootstrap refused: {device}: {}", refusal.reason));
+                let mut f = json!({ "type": "shell-bootstrap-deny", "reason": refusal.reason });
+                refusal.annotate(&mut f);
+                let _ = t.send_control(&f).await;
+                return Ok(Step::NextPass);
+            }
+        };
         let ssh_port = v["ssh_port"]
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
@@ -432,6 +462,13 @@ impl RecvLoop<'_> {
         v: Value,
         event_source: Option<net::SourceId>,
     ) -> Result<Step> {
+        // The refusal carries the signed objects that cut this device, when the
+        // peer holds them: record them as gossip from that peer (the same
+        // verified insert), so this device knows its own standing and not only
+        // that a link closed.
+        if let Some(notice) = v.get("notice").filter(|n| n.is_object()) {
+            self.on_object_gossip(pid.clone(), notice.clone());
+        }
         let RecvLoop {
             ref log,
             ref mut conn,

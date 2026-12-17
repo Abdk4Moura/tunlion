@@ -206,7 +206,7 @@ say "T7: the home list scrolls on a short pane"
 tmux -L "$SOCK" kill-server 2>/dev/null
 # An owner's home list: everyday actions, then the ones once under More….
 DC="$WORK/C"; mkdir -p "$DC"
-env TUNLION_CONFIG_DIR="$DC" "$BIN" setup --posture files --primary-device --name boxc --phrase-out "$DC/rec.txt" --yes >/dev/null 2>&1 </dev/null \
+env TUNLION_CONFIG_DIR="$DC" "$BIN" setup --posture files --primary-device --name boxc --phrase-out "$DC.rec.txt" --yes >/dev/null 2>&1 </dev/null \
   || echo "## init failed"
 for rows in 10 30; do
   tmux -L "$SOCK" kill-server 2>/dev/null

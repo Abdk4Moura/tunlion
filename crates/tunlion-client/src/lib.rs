@@ -90,10 +90,21 @@ impl Client {
 #[cfg(unix)]
 pub use imp::{read_line, try_list_warm_at, try_open_at};
 
+/// How [`Client::try_stream`] ended.
+#[cfg(unix)]
+pub enum StreamOpen {
+    /// The peer acked; the socket now carries the stream.
+    Opened(tokio::net::UnixStream, serde_json::Value),
+    /// The peer refused, with its reason.
+    Refused(String),
+    /// No daemon, or it holds no usable link to the peer; the text says which.
+    NoPath(String),
+}
+
 // --------------------------------------------------------------- unix impl ----
 #[cfg(unix)]
 mod imp {
-    use super::{reuse_disabled, Client};
+    use super::{reuse_disabled, Client, StreamOpen};
     use anyhow::{anyhow, Result};
     use serde_json::{json, Value};
     use std::path::Path;
@@ -122,6 +133,30 @@ mod imp {
         Ok(String::from_utf8(buf)?)
     }
 
+    /// The reply line of a request whose reply is the LAST thing on the
+    /// socket (`list-warm`, the pty end reason: the daemon closes after it),
+    /// read in chunks. `read_line` goes a byte at a time because raw stream
+    /// bytes follow its line on an open or a pty; nothing follows here, so
+    /// whatever a chunk holds past the newline is dropped with the socket.
+    pub(crate) async fn read_final_line<R: tokio::io::AsyncRead + Unpin>(s: &mut R, max: usize) -> Result<String> {
+        let mut buf: Vec<u8> = Vec::with_capacity(2048);
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = s.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(anyhow!("control socket closed before newline"));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.iter().position(|b| *b == b'\n') {
+                buf.truncate(end);
+                return Ok(String::from_utf8(buf)?);
+            }
+            if buf.len() > max {
+                return Err(anyhow!("control line too long"));
+            }
+        }
+    }
+
     /// `try_open` against an explicit socket path (the live path comes from
     /// `control_sock_path()`; tests pass a hermetic path with no global env).
     pub async fn try_open_at(path: &Path, peer: &str, rport: u16) -> Option<UnixStream> {
@@ -147,7 +182,7 @@ mod imp {
         line.push(b'\n');
         s.write_all(&line).await.ok()?;
         s.flush().await.ok()?;
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(1), read_line(&mut s, 16384))
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(1), read_final_line(&mut s, 16384))
             .await.ok()?.ok()?;
         let v: Value = serde_json::from_str(&reply).ok()?;
         (v["ok"].as_bool() == Some(true)).then_some(v)
@@ -280,6 +315,7 @@ mod imp {
             &self,
             peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
             ask: Option<Value>,
+            account: Option<&str>,
         ) -> std::result::Result<UnixStream, Option<String>> {
             if reuse_disabled() {
                 return Err(None);
@@ -295,6 +331,9 @@ mod imp {
             }
             if let Some(ask) = ask {
                 req["ask"] = ask;
+            }
+            if let Some(account) = account {
+                req["as"] = json!(account);
             }
             let mut line = serde_json::to_vec(&req).map_err(|_| None)?;
             line.push(b'\n');
@@ -350,7 +389,7 @@ mod imp {
             line.push(b'\n');
             s.write_all(&line).await.ok()?;
             s.flush().await.ok()?;
-            let reply = tokio::time::timeout(std::time::Duration::from_secs(1), read_line(&mut s, 4096))
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(1), read_final_line(&mut s, 4096))
                 .await
                 .ok()?
                 .ok()?;
@@ -373,6 +412,46 @@ mod imp {
             }
         }
 
+        /// Ask the daemon to open ONE stream to `peer` over the link it holds
+        /// (`open` is the open frame without its `sid`), and hand it over. The
+        /// answer is how the stream ended up: no daemon or no link (`NoPath`, the
+        /// caller may use another way if the peer has one), the peer's refusal
+        /// (`Refused`, final), or the stream with the peer's ack. After `Opened`,
+        /// send ONE line back (`{}` or `{"control": {...}}`, a frame the daemon
+        /// sends now the ack is in), then the socket carries the stream's raw
+        /// bytes both ways.
+        pub async fn try_stream(&self, peer: &str, open: &Value) -> StreamOpen {
+            if reuse_disabled() {
+                return StreamOpen::NoPath("the daemon is not used (TUNLION_NO_REUSE)".into());
+            }
+            let Ok(mut s) = UnixStream::connect(self.path()).await else {
+                return StreamOpen::NoPath("no daemon answers here".into());
+            };
+            let req = json!({ "op": "stream", "peer": peer, "open": open });
+            let Ok(mut line) = serde_json::to_vec(&req) else {
+                return StreamOpen::NoPath("the request could not be written".into());
+            };
+            line.push(b'\n');
+            if s.write_all(&line).await.is_err() || s.flush().await.is_err() {
+                return StreamOpen::NoPath("the daemon closed the socket".into());
+            }
+            let reply = match tokio::time::timeout(std::time::Duration::from_secs(25), read_line(&mut s, 64 * 1024)).await {
+                Ok(Ok(r)) => r,
+                _ => return StreamOpen::NoPath("the daemon did not answer".into()),
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&reply) else {
+                return StreamOpen::NoPath("the daemon's answer was not understood".into());
+            };
+            if v["ok"].as_bool() == Some(true) {
+                return StreamOpen::Opened(s, v["ack"].clone());
+            }
+            let err = v["err"].as_str().unwrap_or("refused").to_string();
+            match err.strip_prefix("refused: ") {
+                Some(reason) => StreamOpen::Refused(reason.to_string()),
+                None => StreamOpen::NoPath(err),
+            }
+        }
+
         /// Run the ssh `shell-bootstrap` THROUGH a local daemon's warm link: the
         /// daemon asks `peer` for its ssh host keys over its existing link (no cold
         /// establish) and relays the peer's verdict. Returns the ack JSON
@@ -380,12 +459,15 @@ mod imp {
         /// daemon / no warm link / deny / timeout / protocol error) so the caller
         /// falls back to the cold `shell_bootstrap`. The reply is deferred on the
         /// daemon side (it awaits the peer), so we bound our own wait too.
-        pub async fn try_bootstrap(&self, peer: &str, ssh_port: u16) -> Option<Value> {
+        pub async fn try_bootstrap(&self, peer: &str, ssh_port: u16, account: Option<&str>) -> Option<Value> {
             if reuse_disabled() {
                 return None;
             }
             let mut s = UnixStream::connect(self.path()).await.ok()?;
-            let req = json!({ "op": "bootstrap", "peer": peer, "ssh_port": ssh_port });
+            let mut req = json!({ "op": "bootstrap", "peer": peer, "ssh_port": ssh_port });
+            if let Some(account) = account {
+                req["as"] = json!(account);
+            }
             let mut line = serde_json::to_vec(&req).ok()?;
             line.push(b'\n');
             s.write_all(&line).await.ok()?;
@@ -397,7 +479,8 @@ mod imp {
                 .ok()?
                 .ok()?;
             let v: Value = serde_json::from_str(&reply).ok()?;
-            (v["ok"].as_bool() == Some(true)).then_some(v)
+            // A grant, or the acceptor's refusal relayed whole: both are answers.
+            (v["ok"].as_bool() == Some(true) || v["denied"].as_bool() == Some(true)).then_some(v)
         }
 
         /// Ask a local daemon what its warm link to `peer` looks like (for
@@ -597,10 +680,9 @@ mod imp {
             line.push(b'\n');
             s.write_all(&line).await.ok()?;
             s.flush().await.ok()?;
-            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), read_line(&mut s, 1024))
-                .await
-                .ok()?
-                .ok()?;
+            // The daemon answers when every link it told has confirmed or is
+            // gone (a membership change), so there is no number to wait for.
+            let reply = read_line(&mut s, 64 * 1024).await.ok()?;
             serde_json::from_str(&reply).ok()
         }
 
@@ -1005,6 +1087,33 @@ mod stub {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A reply that is the last thing on the socket is read in a couple of
+    /// reads, not one read (one system call) per byte: `list-warm` answers
+    /// about 1.2 KB and was read 1200 times, twice per command.
+    #[tokio::test]
+    async fn a_final_reply_line_is_read_buffered_not_a_byte_at_a_time() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, ReadBuf};
+        struct Counting { data: std::io::Cursor<Vec<u8>>, reads: usize }
+        impl AsyncRead for Counting {
+            fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+                self.reads += 1;
+                let room = buf.remaining();
+                let mut tmp = vec![0u8; room];
+                let n = std::io::Read::read(&mut self.data, &mut tmp).unwrap();
+                buf.put_slice(&tmp[..n]);
+                Poll::Ready(Ok(()))
+            }
+        }
+        let body = format!("{{\"ok\":true,\"pad\":\"{}\"}}\n", "x".repeat(1200));
+        let mut r = Counting { data: std::io::Cursor::new(body.clone().into_bytes()), reads: 0 };
+        let line = imp::read_final_line(&mut r, 16384).await.unwrap();
+        assert_eq!(line, body.trim_end());
+        assert!(r.reads <= 3, "{} reads for one reply line", r.reads);
+    }
+
     use serde_json::{json, Value};
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixListener;

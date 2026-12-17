@@ -57,7 +57,7 @@ pub fn link_must_close(
 
 /// A revoked fleet identity must not survive on a pair-shaped link whose
 /// independent pair binding is no longer held. A current, key-matched pair is
-/// a separate local authorization and is not withdrawn by the owner's roster.
+/// a separate local authorization and is not withdrawn by an access-store removal.
 pub fn revoked_identity_must_close(
     device_pub: Option<&[u8; 32]>,
     held_pair_for_device: bool,
@@ -146,7 +146,7 @@ pub fn facts_for<'a>(conn: &'a Conn, pid: &str) -> LinkFacts<'a> {
         // Includes an authenticated LAN device reservation, but never a LAN
         // fleet reservation's shared rendezvous secret.
         secret: link.and_then(|l| l.device_secret()),
-        device_pub: link.and_then(|l| l.identity_device_pub),
+        device_pub: link.and_then(|l| l.swept_key()),
     }
 }
 
@@ -174,7 +174,7 @@ mod sibling_cut_tests {
         let always = |_: &[u8; 32]| true;
         // Healthy sibling: kept.
         assert!(!sibling_link_must_close(true, Some(&dev), Some(200), 100, &never));
-        // Revoked (locally or delisted by the owner's roster): closed.
+        // Revoked (locally or removed in the access store): closed.
         assert!(sibling_link_must_close(true, Some(&dev), Some(200), 100, &always));
         // Certificate expired: closed, at the expiry second itself.
         assert!(sibling_link_must_close(true, Some(&dev), Some(100), 100, &never));

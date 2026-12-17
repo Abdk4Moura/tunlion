@@ -134,7 +134,7 @@ impl WarmSendTransport {
             h.silence = v["silence_ms"].as_u64().map(|ms| (ms, now));
         }
         if v["alive"].as_bool() == Some(false) {
-            self.mark_dead("the warm link died");
+            self.mark_dead(filament_peerloop::link_end::WARM_LINK_DIED);
         }
     }
 
@@ -147,7 +147,7 @@ impl WarmSendTransport {
             // The daemon's link died just before this write: its control
             // connection closes and the transport reads dead (see the hook).
             w.take();
-            self.mark_dead("the warm link died");
+            self.mark_dead(filament_peerloop::link_end::WARM_LINK_DIED);
             bail!("the warm link to the daemon is closed");
         }
         let Some(w) = w.as_mut() else {
@@ -265,12 +265,12 @@ impl Transport for WarmSendTransport {
         // A death after the write drops every waiter, so this never parks on
         // a link that cannot answer.
         if self.dead.load(Ordering::SeqCst) {
-            bail!("the warm link died before the flush finished");
+            bail!("{}", filament_peerloop::link_end::warm_link_died("before the flush finished", None));
         }
         match rx.await {
             Ok(true) => Ok(()),
             Ok(false) => bail!("the warm link could not flush"),
-            Err(_) => bail!("the warm link died before the flush finished"),
+            Err(_) => bail!("{}", filament_peerloop::link_end::warm_link_died("before the flush finished", None)),
         }
     }
 

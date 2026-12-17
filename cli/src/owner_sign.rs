@@ -132,7 +132,7 @@ pub(crate) async fn sign_now_checked(
     still_valid(&*ps)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     Ok(signed)
 }
 
@@ -180,7 +180,7 @@ pub(crate) async fn sign_as_device(ps: &mut PersistentAccessStore, object: Objec
     let id = crate::overlay::load_identity()?;
     let signed = Signed::sign(object, PublicKey::ed25519(id.public_key_bytes()), |m| id.sign(m).to_vec());
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     Ok(signed)
 }
 

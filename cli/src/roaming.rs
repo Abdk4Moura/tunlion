@@ -442,7 +442,7 @@ pub(crate) async fn add_cmd(
             )
         })?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     if json_output {
         ui::json_out(&json!({
             "ok": true,

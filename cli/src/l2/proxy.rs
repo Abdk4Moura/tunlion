@@ -40,8 +40,7 @@ pub(crate) fn proxy_token() -> Result<String> {
     let token = hex::encode(buf);
     if let Some(dir) = path.parent() {
         if !dir.exists() {
-            std::fs::create_dir_all(dir)?;
-            crate::platform::tighten_new_dir(dir);
+            secret_write::create_private_dir_all(dir)?;
         }
     }
     crate::platform::SecretFile::write_str(&path, &token)?;
@@ -661,14 +660,11 @@ pub(crate) fn mesh_verdict(l2: Option<&str>, l3: Option<&str>) -> Option<MeshFai
 /// membership, and a second, key-name-only reading of "who can I dial" left a
 /// sibling reachable by `exec` and `reach` but not by the proxy.
 fn access_member_for(peer: &str) -> Option<[u8; 32]> {
-    use filament_peerloop::access_store::{PersistentAccessStore, member_keys};
-    let dir = crate::platform::Paths::config_dir();
-    if !PersistentAccessStore::exists(&dir) {
-        return None;
-    }
-    let ps = PersistentAccessStore::open(&dir).ok()?;
+    use filament_peerloop::access_store::member_keys;
     let me = crate::overlay::overlay_pubkey_bytes().ok();
-    let members = member_keys(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs());
+    let members = crate::access_book::read_active(|ps| {
+        member_keys(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs())
+    })?;
     crate::owner_proof::resolve_expose_peer_device_key(peer).filter(|k| members.contains(k))
 }
 
@@ -714,17 +710,9 @@ async fn mesh_peer_for(host: &str) -> Option<String> {
 /// True when `peer` names a paired device, by name or by the DNS spelling
 /// of it (lowercase, anything but letters, digits, '-' and '.' as '-').
 fn mesh_peer_known(peer: &str) -> bool {
-    let norm = |s: &str| -> String {
-        s.chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c.to_ascii_lowercase() } else { '-' })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_string()
-    };
-    let want = norm(peer);
-    crate::devices_load()
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case(peer) || norm(n.as_str()) == want)
+    // The one resolver reads a name the way the proxy spells it (sanitized,
+    // case-folded); a member the owner made is reached over the daemon's link.
+    crate::device_names::is_reachable_name(peer)
 }
 
 /// Which proxy protocol is waiting for the CONNECT answer.

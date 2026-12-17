@@ -142,6 +142,45 @@ pub enum Target {
     ServiceGroup(String),
 }
 
+/// The local accounts a shell grant lets its grantee log in as, beside the
+/// device's lend set (the machine's own say; the owner's say is this). A grant
+/// that names none is for the device's default account only.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Accounts {
+    /// Exactly these accounts: sorted, no duplicates, never empty.
+    Named(Vec<String>),
+    /// Any lent account but root. Root is only ever allowed by name.
+    Any,
+}
+
+/// May `s` name a local account? What a login name looks like on the machines
+/// tunlion runs on, and never anything an option parser or a path could read as
+/// more: no leading `-`, no `/`, no `:`, no space, no control byte.
+pub fn account_name_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'$'))
+}
+
+impl Accounts {
+    /// The named accounts, sorted and without repeats; `None` when there is no
+    /// name or one is not a possible account name.
+    pub fn named<I: IntoIterator<Item = S>, S: Into<String>>(names: I) -> Option<Accounts> {
+        let mut v: Vec<String> = names.into_iter().map(Into::into).collect();
+        v.sort();
+        v.dedup();
+        (!v.is_empty() && v.iter().all(|n| account_name_ok(n))).then_some(Accounts::Named(v))
+    }
+    /// Does this grant cover `account`? A wildcard never covers root.
+    pub fn covers(&self, account: &str) -> bool {
+        match self {
+            Accounts::Named(v) => v.iter().any(|n| n == account),
+            Accounts::Any => account != "root",
+        }
+    }
+}
+
 /// A grant's terms: the body of a `Grant`, a request's proposal, an answer's
 /// shown scope.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -155,6 +194,9 @@ pub struct Grant {
     /// A `Grant` object and an answer's scope (the grant it makes) carry it;
     /// a request's proposal never does.
     pub intro: Option<Hash>,
+    /// For a shell grant: the accounts it covers (`None` = the device's
+    /// default account only). Never on another verb.
+    pub accounts: Option<Accounts>,
 }
 
 /// What an [`Object::OwnerAsk`] asks a receiver to sign: never display text,
@@ -653,8 +695,28 @@ fn grant_value(g: &Grant) -> Value {
         .put("verb", Value::Array(verb))
         .put("target", Value::Array(target))
         .opt("until", g.until.map(uint))
-        .opt("intro", g.intro.as_ref().map(|h| bytes(h)));
+        .opt("intro", g.intro.as_ref().map(|h| bytes(h)))
+        .opt("as", g.accounts.as_ref().map(accounts_value));
     Value::Map(m.0)
+}
+
+fn accounts_value(a: &Accounts) -> Value {
+    match a {
+        Accounts::Any => Value::Array(vec![text("*")]),
+        Accounts::Named(v) => Value::Array(v.iter().map(|n| text(n)).collect()),
+    }
+}
+
+fn get_accounts(v: &Value) -> Result<Accounts, Refusal> {
+    let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
+    let names: Vec<String> = xs.iter().map(get_text).collect::<Result<_, _>>()?;
+    if names.as_slice() == ["*"] {
+        return Ok(Accounts::Any);
+    }
+    if !names.windows(2).all(|w| w[0] < w[1]) {
+        return Err(Refusal::NonCanonical);
+    }
+    Accounts::named(names).ok_or(Refusal::Malformed)
 }
 
 // --- reading values ------------------------------------------------------------
@@ -829,7 +891,11 @@ fn grant_with(v: &Value, with_intro: bool) -> Result<Grant, Refusal> {
     };
     let until = f.opt("until", get_uint)?;
     let intro = if with_intro { f.opt("intro", arr)? } else { None };
-    let g = Grant { from, verb, target, until, intro };
+    let accounts = f.opt("as", get_accounts)?;
+    if accounts.is_some() && verb != GrantVerb::Use(Verb::Shell) {
+        return Err(Refusal::Malformed);
+    }
+    let g = Grant { from, verb, target, until, intro, accounts };
     f.done()?;
     Ok(g)
 }
@@ -896,5 +962,57 @@ mod tests {
         }
         assert!(Prefix::new(Ipv4Addr::UNSPECIFIED.into(), 33).is_none());
         assert!(Prefix::new(Ipv6Addr::UNSPECIFIED.into(), 129).is_none());
+    }
+
+    fn shell_grant(accounts: Option<Accounts>) -> Object {
+        Object::Grant(Grant {
+            from: Grantee::Device([1; 32]),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device([2; 32]),
+            until: None,
+            intro: None,
+            accounts,
+        })
+    }
+
+    #[test]
+    fn a_grants_accounts_round_trip_and_never_widen_to_root() {
+        for a in [None, Some(Accounts::Any), Accounts::named(["builder", "root"])] {
+            let o = shell_grant(a);
+            assert_eq!(Object::from_body(Kind::Grant, &o.body()), Ok(o));
+        }
+        assert!(Accounts::Any.covers("builder"));
+        assert!(!Accounts::Any.covers("root"), "a wildcard never covers root");
+        assert!(Accounts::named(["root"]).unwrap().covers("root"), "root by name");
+        assert!(!Accounts::named(["builder"]).unwrap().covers("root"));
+    }
+
+    #[test]
+    fn an_account_name_that_an_option_parser_or_a_path_could_read_is_refused() {
+        for bad in ["", "-u", "--help", "a/b", "../x", "a:b", "a b", "a\nb", "x\0y", &"x".repeat(65)] {
+            assert!(!account_name_ok(bad), "{bad:?}");
+            assert!(Accounts::named([bad]).is_none(), "{bad:?}");
+        }
+        for ok in ["builder", "root", "svc_1", "a.b-c", "user$"] {
+            assert!(account_name_ok(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn only_a_shell_grant_names_accounts_and_the_names_are_canonical() {
+        let mut files = shell_grant(Accounts::named(["builder"]));
+        if let Object::Grant(g) = &mut files {
+            g.verb = GrantVerb::Use(Verb::Files);
+        }
+        assert!(Object::from_body(Kind::Grant, &files.body()).is_err(), "accounts ride the shell verb only");
+        // Unsorted or repeated names are not canonical.
+        let body = shell_grant(Accounts::named(["a", "b"])).body();
+        let Value::Map(mut m) = body else { panic!() };
+        for (k, v) in m.iter_mut() {
+            if k == "as" {
+                *v = Value::Array(vec![text("b"), text("a")]);
+            }
+        }
+        assert!(Object::from_body(Kind::Grant, &Value::Map(m)).is_err());
     }
 }

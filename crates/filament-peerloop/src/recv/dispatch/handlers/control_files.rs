@@ -324,7 +324,7 @@ impl RecvLoop<'_> {
                 .link(&pid)
                 .map(|l| {
                     (
-                        l.identity_binding == cap::BindingStrength::Proven,
+                        l.is_proven(),
                         l.presence == Presence::Ready,
                         l.identity_state,
                     )

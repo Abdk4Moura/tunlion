@@ -14,7 +14,6 @@ use crate::PRINCIPAL_STATE_LAPSED;
 use crate::PRINCIPAL_STATE_REVOKED;
 use crate::cli_def::RequestsAction;
 use crate::daemon_alive;
-use crate::devices_store::devices_load;
 use crate::effective_principal_deadline;
 use crate::expose;
 use crate::fleet_ui;
@@ -83,7 +82,7 @@ pub(crate) async fn tour_cmd() -> Result<()> {
     } else {
         act("tunlion mount", "open files from another device");
         // A real name from this device's list, so the line runs as printed.
-        if let Some((first, _)) = devices_load().first() {
+        if let Some(first) = crate::devices_store::paired_labels().first() {
             act(&format!("tunlion shell {}", crate::refusal::word(first)), "open an authorized terminal");
         }
     }
@@ -112,6 +111,11 @@ pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> 
             // device belongs to a mesh, not to an owner fingerprint it holds.
             None => match membership {
                 Some((SelfMembership::Key(_), _)) => (Value::Null, json!("key-joined")),
+                // Enrolled by the owner: it names its owner, and is a member.
+                Some((SelfMembership::Owner { .. }, _)) => match crate::auth_keys::store_owner_key() {
+                    Some(owner) => (json!(owner_fingerprint(&owner)), json!("member")),
+                    None => (Value::Null, Value::Null),
+                },
                 _ => (Value::Null, Value::Null),
             },
         },
@@ -122,6 +126,14 @@ pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> 
 pub(crate) fn device_json(key: Option<&[u8; 32]>) -> Value {
     match key {
         Some(k) => json!({ "key": hex::encode(k), "keyName": filament_peerloop::device_ref::DeviceRef::for_key(k, None).key_name }),
+        None => Value::Null,
+    }
+}
+
+/// `status --json`'s `standing`: this device's own, when it was cut.
+pub(crate) fn standing_json() -> Value {
+    match crate::device_names::own_standing_here() {
+        Some((state, text)) => json!({ "state": state, "text": text }),
         None => Value::Null,
     }
 }
@@ -148,12 +160,22 @@ pub(crate) fn membership_json(m: Option<&(SelfMembership, String)>) -> Value {
 }
 
 /// What `id` says on a device that holds no owner key and no certificate but
-/// joined its mesh with a join key: what it is, instead of "no identity yet".
-/// `None` for anything else, which keeps the no-identity answer. The text
-/// names no key, device or mesh ID; `--json` carries the same `membership`
-/// object as `status --json`. Pure.
-pub(crate) fn id_key_member_view(m: Option<&(SelfMembership, String)>, name: &str, json: bool) -> Option<String> {
-    let (SelfMembership::Key(k), _) = m? else { return None };
+/// is a mesh member: through a join key, or enrolled by the owner (`owner`
+/// is the mesh's owner key, `device` this device's key). It says what it is,
+/// instead of "no identity yet". `None` for no membership, which keeps the
+/// no-identity answer. The key-joined text names no key, device or mesh ID;
+/// `--json` carries the same `membership` object as `status --json`. Pure.
+pub(crate) fn id_key_member_view(
+    m: Option<&(SelfMembership, String)>,
+    owner: Option<&[u8; 32]>,
+    device: Option<&[u8; 32]>,
+    name: &str,
+    json: bool,
+) -> Option<String> {
+    let k = match m? {
+        (SelfMembership::Key(k), _) => k,
+        (SelfMembership::Owner { .. }, _) => return Some(id_enrolled_view(m, owner?, device, name, json)),
+    };
     if json {
         let v = json!({
             "ok": true,
@@ -177,6 +199,40 @@ pub(crate) fn id_key_member_view(m: Option<&(SelfMembership, String)>, name: &st
     Some(format!(
         "  role:              mesh member by join key (no owner signing key)\n  groups:            {groups}\n  membership:        {ends}"
     ))
+}
+
+/// `id` on a device the owner enrolled in the mesh (a store member): its
+/// owner, its own key, and that it holds no signing key. Pure.
+fn id_enrolled_view(
+    m: Option<&(SelfMembership, String)>,
+    owner: &[u8; 32],
+    device: Option<&[u8; 32]>,
+    name: &str,
+    json: bool,
+) -> String {
+    let fp = owner_fingerprint(owner);
+    if json {
+        let v = json!({
+            "ok": true,
+            "verb": "id",
+            "name": name,
+            "configured": true,
+            "identity": fp,
+            "fingerprint": fp,
+            "role": "member",
+            "holdsOwnerSigningKey": false,
+            "device": device_json(device),
+            "membership": membership_json(m),
+        });
+        return serde_json::to_string_pretty(&v).unwrap_or_default();
+    }
+    let mut out = format!(
+        "  identity:          {fp}\n  role:              mesh member, enrolled by the owner (no owner signing key)"
+    );
+    if let Some(d) = device {
+        out.push_str(&format!("\n  device key:        {}", hex::encode(d)));
+    }
+    out
 }
 
 /// The fingerprint of an owner public key, as `owner_fingerprint` renders
@@ -272,7 +328,6 @@ pub(crate) async fn status_json() -> (Value, i32) {
         let bound = expose::bound_state(h.serving_pid());
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
-        let runners = expose::reachers().iter().filter(|r| r.kind == expose::Kind::Runner).count();
         let exposed: Vec<Value> = expose::load()
             .iter()
             .map(|b| {
@@ -280,8 +335,7 @@ pub(crate) async fn status_json() -> (Value, i32) {
                     "port": b.port,
                     "target": b.target,
                     "peers": b.peers.clone().unwrap_or_default(),
-                    "reachableBy": expose::reach_text(&b.peers, runners),
-                    "everyoneByDefault": expose::legacy_flag(b).is_some(),
+                    "reachableBy": expose::reach_text(&b.peers),
                     "bound": expose::bound_now(&bound, b, l3_ready),
                     "addrs": bound.addrs.get(&b.port).cloned().unwrap_or_default(),
                     "addrErrors": bound.addr_errors.get(&b.port).cloned().unwrap_or_default(),
@@ -365,12 +419,16 @@ pub(crate) async fn status_json() -> (Value, i32) {
                 // This device's key (`key`, 64 hex) and the name others
                 // address it by when no petname is given (`keyName`), or
                 // null when the key cannot be read.
-                "device": device_json(crate::overlay::overlay_pubkey_bytes().ok().as_ref()),
+                "device": device_json(crate::overlay::existing_pubkey_bytes().as_ref()),
                 // Its membership in its access mesh: `by` "owner" (enrolled
                 // with owner proof) or "key" (a join key, with the key, its
                 // groups, its end and whether it is ephemeral), and the
                 // mesh's ID; null when it is not a member now.
                 "membership": membership_json(membership.as_ref()),
+                // Set when the owner removed or froze THIS device: `state` and
+                // the sentence every verb says of such a device (from the
+                // signed objects, the one standing_of). Null otherwise.
+                "standing": standing_json(),
                 // The SOCKS proxy the daemon auto-starts without a TUN: its
                 // address and how to use it (the token's PATH, never the
                 // token), or null when none is running.
@@ -406,6 +464,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             crate::identity_flow::NO_IDENTITY_MSG
         };
         ui::say(&format!("  {} {why}", ui::paint(ui::Tone::Dim, "·")));
+    }
+    if let Some((_, text)) = crate::device_names::own_standing_here() {
+        ui::say(&format!("  {} {text}", ui::paint(ui::Tone::Err, ui::glyph_err())));
     }
     if let Some(line) = lockdown_line(crate::settings::lockdown_on()) {
         ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, line)));
@@ -514,10 +575,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         let bound = expose::bound_state(h.serving_pid());
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
-        let runners = expose::reachers().iter().filter(|r| r.kind == expose::Kind::Runner).count();
         ui::say(&ui::paint(ui::Tone::Dim, "  exposed on the overlay:"));
         for b in exposed {
-            let scope = format!("reachable by {}", expose::reach_text(&b.peers, runners));
+            let scope = format!("reachable by {}", expose::reach_text(&b.peers));
             let is_bound = expose::bound_now(&bound, &b, l3_ready);
             let state = if is_bound {
                 String::new()
@@ -538,9 +598,6 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 if !at.is_empty() {
                     ui::say(&ui::paint(ui::Tone::Dim, &format!("      on {at}")));
                 }
-            }
-            if let Some(flag) = expose::legacy_flag(&b) {
-                ui::say(&ui::paint(ui::Tone::Warn, &format!("      {flag}")));
             }
         }
     }
@@ -708,6 +765,44 @@ mod status_exit_tests {
     /// A device that joined with a join key is a member: status says by
     /// what, in which mesh, with which key and groups; its own key is named.
     #[test]
+    fn a_name_a_member_holds_is_not_given_to_an_invitation() {
+        let group = crate::device_names::name_in_use_by_a_member("dev-c", false);
+        assert_eq!(
+            group,
+            "dev-c is already in your mesh through a group key; to make it your device, run `tunlion add --for device` here and `tunlion join <code>` on dev-c"
+        );
+        assert!(crate::device_names::name_in_use_by_a_member("dev-c", true).contains("already one of your devices"));
+        // A group-key member has no owner-given name: its link's name counts.
+        let warm = serde_json::json!({"links": [{"name": "0404", "said": "dev-c", "key": hex::encode([4u8; 32])}, {"name": "x"}]});
+        let links = filament_peerloop::warm_view::WarmView::parse(&warm).as_known();
+        let given = std::collections::HashMap::new();
+        let named = |n: &str| crate::device_names::key_named(&links, &given, n);
+        assert_eq!(named("dev-c"), Some([4u8; 32]));
+        assert_eq!(named("x"), None, "a link with no proven key names no device");
+    }
+
+    #[test]
+    fn a_cut_device_states_its_standing_not_null() {
+        use filament_peerloop::access_store::Standing;
+        let said = |s| crate::device_names::own_standing_sentence(s);
+        assert_eq!(
+            said(Standing::Removed).as_deref(),
+            Some("this device was removed from this mesh by its owner; it comes back only as a new device")
+        );
+        assert_eq!(
+            said(Standing::Frozen).as_deref(),
+            Some("this device is frozen by its owner; nothing reaches it until it is unfrozen")
+        );
+        assert_eq!(said(Standing::InMesh), None);
+        assert_eq!(said(Standing::Outside), None, "a device that never joined has no standing to state");
+        // The same words as every verb says of any removed device.
+        assert_eq!(
+            crate::device_names::standing_refusal("laptop", Standing::Removed).as_deref().map(|t| t.replace("laptop", "this device")),
+            said(Standing::Removed)
+        );
+    }
+
+    #[test]
     fn a_key_joined_device_reports_its_membership_and_key() {
         use filament_peerloop::authkey_access::{KeyMember, SelfMembership};
         let k = KeyMember {
@@ -747,7 +842,7 @@ mod status_exit_tests {
         };
         let mesh = "ed746647ec436dda".to_string();
         let m = (SelfMembership::Key(k(tunlion_access::FOREVER, true)), mesh.clone());
-        let text = super::id_key_member_view(Some(&m), "box", false).expect("a key member is described");
+        let text = super::id_key_member_view(Some(&m), None, None, "box", false).expect("a key member is described");
         assert!(text.contains("mesh member by join key"), "{text}");
         assert!(text.contains("groups:            ci"), "{text}");
         assert!(text.contains("ephemeral: ends on `tunlion down`"), "{text}");
@@ -755,20 +850,35 @@ mod status_exit_tests {
             assert!(!text.contains(id), "{id} in {text}");
         }
         let timed = (SelfMembership::Key(k(1_800_000_000, false)), mesh.clone());
-        let text = super::id_key_member_view(Some(&timed), "box", false).unwrap();
+        let text = super::id_key_member_view(Some(&timed), None, None, "box", false).unwrap();
         assert!(text.contains("ends at 2027-01-15 08:00 UTC"), "{text}");
         let v: serde_json::Value =
-            serde_json::from_str(&super::id_key_member_view(Some(&m), "box", true).unwrap()).unwrap();
+            serde_json::from_str(&super::id_key_member_view(Some(&m), None, None, "box", true).unwrap()).unwrap();
         assert_eq!(v["ok"], serde_json::json!(true));
         assert_eq!(v["role"], serde_json::json!("key-joined"));
         assert_eq!(v["identity"], serde_json::Value::Null);
         assert_eq!(v["membership"]["groups"], serde_json::json!(["ci"]));
         assert_eq!(v["membership"]["ephemeral"], serde_json::json!(true));
-        // No membership, or an owner-enrolled one: not this answer.
-        assert_eq!(super::id_key_member_view(None, "box", false), None);
-        assert_eq!(super::id_key_member_view(None, "box", true), None);
+        // No membership: not this answer.
+        assert_eq!(super::id_key_member_view(None, None, None, "box", false), None);
+        assert_eq!(super::id_key_member_view(None, None, None, "box", true), None);
+        // Enrolled by the owner (no certificate, no owner key here): a member
+        // that says who its owner is and which key it is, never "no identity".
         let owner = (SelfMembership::Owner { until: 5 }, mesh);
-        assert_eq!(super::id_key_member_view(Some(&owner), "box", false), None);
+        let (okey, dkey) = ([0xab; 32], [0xcd; 32]);
+        let text = super::id_key_member_view(Some(&owner), Some(&okey), Some(&dkey), "box", false)
+            .expect("an enrolled member is described");
+        assert!(text.contains("abababab"), "the owner: {text}");
+        assert!(text.contains(&hex::encode(dkey)), "this device's key: {text}");
+        assert!(text.contains("enrolled by the owner"), "{text}");
+        let v: serde_json::Value = serde_json::from_str(
+            &super::id_key_member_view(Some(&owner), Some(&okey), Some(&dkey), "box", true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["role"], serde_json::json!("member"));
+        assert_eq!(v["identity"], serde_json::json!("abababab"));
+        assert_eq!(v["device"]["key"], serde_json::json!(hex::encode(dkey)));
+        assert_eq!(v["membership"]["by"], serde_json::json!("owner"));
     }
 
     #[test]
@@ -835,7 +945,7 @@ pub(crate) fn delegated_device_state(
     records: &[Value],
 ) -> Option<(String, ui::Tone)> {
     let cert = cert?;
-    let record = records.iter().find(|d| d["name"].as_str() == Some(name))?;
+    let record = records.iter().find(|d| filament_peerloop::recv::store::record_label(&d) == Some(name))?;
     // REVOCATION FIRST, before the principal-kind gate. Revoking is a decision
     // about a device, not about a principal kind, and it applies to any record we
     // hold. A fleet sibling is indexed WITHOUT a delegated principal, so gating
@@ -977,7 +1087,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             // grant: the gate refuses it first. Approving used to exit 0 with
             // "ok ... can act as you" while every open was still refused.
             if let Some(req) = req {
-                if let Some(bar) = crate::request_bar(&req.peer) {
+                if let Some(bar) = crate::request_bar(&req.peer, req.device_key().as_ref()) {
                     crate::withdraw_requests_for(&req.peer);
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,

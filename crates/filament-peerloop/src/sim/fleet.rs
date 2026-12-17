@@ -104,7 +104,7 @@ impl SimFleetMember {
             anyhow::bail!("this device holds no certificate the owner signed");
         }
         let announce = self.overlay.announce(seq, cb);
-        Ok(filament_fleet::build_hello(&announce, &self.cert(), name))
+        Ok(filament_fleet::build_hello(&announce, Some(&self.cert()), name))
     }
 
     #[cfg(not(feature = "fleet"))]
@@ -211,36 +211,9 @@ impl SimFleet {
         self.members.get(name).cloned()
     }
 
-    /// The owner's other devices as a roster lists them, for the member
-    /// `self_node` that mints it: every member but itself, sorted by device
-    /// key (as `roster::owner_snapshot`).
-    pub fn roster_devices(&self, self_node: &str) -> Vec<filament_id::RosterDevice> {
-        let mut out: Vec<filament_id::RosterDevice> = self
-            .members
-            .iter()
-            .filter(|(name, _)| name.as_str() != self_node)
-            .map(|(name, m)| filament_id::RosterDevice {
-                device_pub: m.device_pub(),
-                petname: name.clone(),
-            })
-            .collect();
-        out.sort_by(|a, b| a.device_pub.cmp(&b.device_pub));
-        out
-    }
-
-    /// Sign a roster with the owner key.
-    pub fn sign_roster(&self, roster: &filament_id::MeshRoster) -> Result<[u8; 64]> {
-        roster.sign(&self.owner)
-    }
-
     /// The member whose device key is `device_pub`.
     pub fn name_of(&self, device_pub: &[u8; 32]) -> Option<String> {
         self.members.iter().find(|(_, m)| &m.device_pub() == device_pub).map(|(n, _)| n.clone())
-    }
-
-    /// The owner's roster lists this device key.
-    pub fn lists(&self, device_pub: &[u8; 32]) -> bool {
-        self.members.values().any(|m| &m.device_pub() == device_pub)
     }
 }
 
@@ -260,7 +233,6 @@ mod tests {
         );
         let m = a.member("bravo").unwrap();
         m.cert().verify_chain(&a.owner_pub(), filament_id::now_secs()).unwrap();
-        assert!(a.lists(&m.device_pub()));
         assert_ne!(a.member("alpha").unwrap().device_pub(), m.device_pub());
     }
 

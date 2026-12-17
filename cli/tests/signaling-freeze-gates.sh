@@ -107,7 +107,7 @@ hashof() { sha256sum "$1" | cut -d' ' -f1; }
 
 # ============================================================ fixture ==
 DA="$WORK/cfg-A"; DB="$WORK/cfg-B"; mkdir -p "$DA" "$DB" "$WORK/Adrop" "$WORK/Bdrop"
-env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA/rec.txt" --yes >/dev/null 2>&1 \
+env TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA.rec.txt" --yes >/dev/null 2>&1 \
   || { echo "init failed"; exit 2; }
 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" up --dir "$WORK/Adrop" >"$WORK/A-up.log" 2>&1 &
 APID=$!; pids+=($APID)

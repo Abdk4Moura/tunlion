@@ -24,9 +24,9 @@ impl RecvLoop<'_> {
         // link; a paired device must still hold its record when the write runs.
         let who = conn
             .link(&pid)
-            .and_then(|l| crate::lan_glue::hello_identity(l).map(|n| (n.to_string(), !l.trusted)));
+            .and_then(|l| crate::lan_glue::hello_identity(l).map(|n| (n.to_string(), !l.trusted, crate::access_gate::peer_device_key(l))));
         match (conn.lan.clone(), who) {
-            (Some(svc), Some((name, sibling))) => {
+            (Some(svc), Some((name, sibling, key))) => {
                 // Answer a sibling once per link: our own hello may have
                 // reached it before it had proven us, and been dropped.
                 if sibling && conn.lan_hello_answered.insert(pid.clone()) {
@@ -41,12 +41,11 @@ impl RecvLoop<'_> {
                 store_lane.write("lan-hello learn", move || {
                     // Rechecked when the write runs: a record revoked since
                     // the hello arrived is not stored to.
-                    let paired = !host.device_record_revoked(&name)
-                        && (sibling
-                            || host
-                                .devices_load()
-                                .iter()
-                                .any(|(n, _)| n.eq_ignore_ascii_case(&name)));
+                    // By the key the link holds: a record's label can change,
+                    // and a record whose key no link has proven is no pairing.
+                    let paired = key.is_some_and(|k| {
+                        !host.pairing_revoked(&k) && (sibling || host.pairing_for_key(&k).is_some())
+                    });
                     let learned = paired && svc.learn(&name, &v);
                     StoreDone::LanLearned { pid, name, paired, learned }
                 });
@@ -69,49 +68,6 @@ impl RecvLoop<'_> {
         let _ = conn.on_promote_control(&pid, &v).await;
     }
 
-
-    /// `Some("reach-ping")`.
-    pub(in crate::recv::dispatch) async fn on_reach_ping(
-        &mut self,
-        pid: String,
-        v: Value,
-        event_source: Option<net::SourceId>,
-    ) {
-        let RecvLoop {
-            ref log,
-            ref mut conn,
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        if let Some(t) = conn.transport_of(&pid) {
-            log.debug(&format!(
-                "reach-pong start pid={pid} incoming={event_source:?} outgoing={:?}",
-                t.source_id(),
-            ));
-            let result = t.send_control(&crate::daemon_ctl::liveness_pong(&v)).await;
-            log.debug(&format!("reach-pong sent pid={pid} result={result:?}"));
-        } else {
-            log.debug(&format!("reach-pong not sent pid={pid}: no current transport"));
-        }
-    }
-
-    /// `Some("reach-pong")`.
-    pub(in crate::recv::dispatch) async fn on_reach_pong(
-        &mut self,
-        pid: String,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref mut ports,
-            ref mut conn,
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        // Only THIS loop's registry, bound to the link the pong
-        // actually arrived on and the peer that link names. A pong
-        // on another engine's link cannot complete this probe.
-        ports.daemon.reach_pong(&conn, &pid, &v).await;
-    }
 
     /// `Some("brb")`.
     pub(in crate::recv::dispatch) fn on_brb(
@@ -304,7 +260,7 @@ impl RecvLoop<'_> {
         let Some(link) = self.conn.link(&pid) else {
             return;
         };
-        let Some(sender) = link.identity_device_pub.or_else(|| self.gossip_peer_key(&pid)) else {
+        let Some(sender) = self.gossip_peer_key(&pid) else {
             return;
         };
         // The fleet key the link proved the sender's certificate under; only
@@ -380,6 +336,9 @@ impl RecvLoop<'_> {
 
     /// Handle an incoming access-object anti-entropy gossip message off the loop.
     pub(in crate::recv::dispatch) fn on_object_gossip(&mut self, pid: String, v: Value) {
+        if let Some(line) = crate::access_store::gossip_trace_line("recv", &pid, &v) {
+            self.log.debug(&line);
+        }
         let Some(peer_key) = self.gossip_peer_key(&pid) else {
             return;
         };
@@ -451,6 +410,7 @@ impl RecvLoop<'_> {
                     ));
                 }
                 let inserted = step.inserted.len();
+                let covers = step.peer_covers;
                 let outgoing = step.outgoing.into_iter().map(|m| m.to_json()).collect();
                 let newly_cut_devices = if inserted > 0 {
                     let cuts = crate::access_store::all_cut_devices(
@@ -466,12 +426,7 @@ impl RecvLoop<'_> {
                         now,
                     );
                     let held = crate::access_store::held_hashes_from_store(ps.store());
-                    cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                        ps.store(),
-                        self_key.as_ref(),
-                        ps.local_state(),
-                        now,
-                    )));
+                    cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
                     cache.set_snapshots_for_rev(
                         crate::access_store::CutSnapshot::Active(
                             cuts.iter().copied().collect(),
@@ -510,6 +465,7 @@ impl RecvLoop<'_> {
                     newly_cut_devices,
                     tamper_alert,
                     propagate_to,
+                    covers,
                 })
             });
             match res {
@@ -531,7 +487,7 @@ impl RecvLoop<'_> {
         if !self.reads.access_cache.is_peer_cut(peer_key) {
             return false;
         }
-        drop_cut_link_on_bind(self.conn, pid, self.log.as_ref());
+        drop_cut_link_on_bind(self.conn, pid, &self.reads.access_cache, self.log.as_ref());
         #[cfg(feature = "pty-server")]
         crate::recv::servers::shell::retire_link(
             &self.ports,
@@ -652,12 +608,7 @@ impl RecvLoop<'_> {
                         cuts.iter().copied().collect(),
                     ));
                     // The member just admitted is vouched for at once.
-                    cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                        ps.store(),
-                        Some(&self_key),
-                        ps.local_state(),
-                        now,
-                    )));
+                    cache.publish_mesh(ps.store(), Some(&self_key), ps.local_state(), now);
                     newly_cut_devices = cuts;
                     let live: Vec<(String, [u8; 32])> = connected
                         .into_iter()
@@ -770,12 +721,7 @@ impl RecvLoop<'_> {
                     cuts.iter().copied().collect(),
                 ));
                 // The departed device is no longer vouched for.
-                cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                    ps.store(),
-                    Some(&self_key),
-                    ps.local_state(),
-                    now,
-                )));
+                cache.publish_mesh(ps.store(), Some(&self_key), ps.local_state(), now);
                 newly_cut_devices = cuts;
                 let live: Vec<(String, [u8; 32])> = connected
                     .into_iter()
@@ -820,11 +766,15 @@ impl RecvLoop<'_> {
 pub(in crate::recv::dispatch) fn drop_cut_link_on_bind(
     conn: &mut Conn,
     pid: &str,
+    access: &crate::access_store::SharedAccessStore,
     log: &dyn LogSink,
 ) {
-    let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-    let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-    refusal.annotate(&mut f);
+    // The refusal tells the device WHY: the signed objects that cut it ride
+    // with it (`cert_revoked_frame`), the same as at the moment of the cut.
+    let cut = conn
+        .link(pid)
+        .and_then(|l| crate::access_gate::link_named_keys(l).find(|k| access.is_peer_cut(k)));
+    let f = crate::access_store::cert_revoked_frame(access, cut.as_ref());
     let shown = conn.link(pid).map(|l| l.shown().to_string()).unwrap_or_else(|| pid.to_string());
     if conn.drop_link_after_refusal(pid, f) {
         conn.cut_senders.push((pid.to_string(), shown));
@@ -1148,11 +1098,11 @@ mod tests {
     #[test]
     fn every_handler_cut_check_reads_the_wide_key_set() {
         let files = [
-            ("control.rs", include_str!("control.rs")),
-            ("channel_ready.rs", include_str!("channel_ready.rs")),
-            ("control_identity.rs", include_str!("control_identity.rs")),
-            ("control_shell.rs", include_str!("control_shell.rs")),
-            ("control_files.rs", include_str!("control_files.rs")),
+            ("control.rs", tunlion_source_scan::source!("control.rs")),
+            ("channel_ready.rs", tunlion_source_scan::source!("channel_ready.rs")),
+            ("control_identity.rs", tunlion_source_scan::source!("control_identity.rs")),
+            ("control_shell.rs", tunlion_source_scan::source!("control_shell.rs")),
+            ("control_files.rs", tunlion_source_scan::source!("control_files.rs")),
         ];
         let mut sites = 0;
         for (name, text) in files {

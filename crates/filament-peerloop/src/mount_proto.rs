@@ -4175,9 +4175,7 @@ pub(crate) mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             crate::host::NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            crate::host::NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
         fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool {
             crate::host::NoHost.is_self_uid(a, b)
         }
@@ -4192,9 +4190,6 @@ pub(crate) mod tests {
         }
         fn channel_of(&self, secret: &str) -> String {
             crate::host::NoHost.channel_of(secret)
-        }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            crate::host::NoHost.roster_snapshot_json()
         }
         fn fleet_rv_present(&self) -> bool {
             false
@@ -4224,9 +4219,7 @@ pub(crate) mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             crate::host::NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            crate::host::NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
         fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool {
             crate::host::NoHost.is_self_uid(a, b)
         }
@@ -4241,9 +4234,6 @@ pub(crate) mod tests {
         }
         fn channel_of(&self, secret: &str) -> String {
             crate::host::NoHost.channel_of(secret)
-        }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            crate::host::NoHost.roster_snapshot_json()
         }
         fn fleet_rv_present(&self) -> bool {
             false
@@ -4311,7 +4301,7 @@ pub(crate) mod tests {
     ) -> (bool, Option<String>) {
         let mesh = crate::access_gate::test_store::TestMesh::new(ME, &[PEER]);
         let now = crate::access_store::now_utc_secs();
-        let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant {
+        let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant { accounts: None,
             intro: None,
             from: tunlion_objects::Grantee::Device(PEER),
             verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Folders),

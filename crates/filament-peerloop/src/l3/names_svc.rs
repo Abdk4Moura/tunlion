@@ -171,6 +171,20 @@ pub(crate) fn signed_labels(entries: Vec<Entry>, given: &BTreeMap<[u8; 32], Stri
         .collect()
 }
 
+/// The members whose remembered names are served: none when THIS device was
+/// removed or frozen by its owner (it belongs to no mesh now, so it serves no
+/// mesh's names), else the members the store lists. Pure.
+pub(crate) fn names_served_from_memory(
+    own: Option<crate::access_store::Standing>,
+    members: BTreeSet<[u8; 32]>,
+) -> BTreeSet<[u8; 32]> {
+    use crate::access_store::Standing;
+    match own {
+        Some(Standing::Removed | Standing::Frozen) => BTreeSet::new(),
+        _ => members,
+    }
+}
+
 /// Does a live entry hold this remembered entry's v6, v4 or name? Pure.
 fn clashes_with_live(live: &[Entry], e: &Entry) -> bool {
     live.iter().any(|l| {
@@ -330,7 +344,16 @@ impl NameService {
         let members: BTreeSet<[u8; 32]> = access
             .store
             .as_deref()
-            .map(|s| crate::access_store::member_keys(s, access.self_key.as_ref(), &access.local, now).into_iter().collect())
+            .map(|s| {
+                let own = access
+                    .self_key
+                    .as_ref()
+                    .map(|me| crate::access_store::standing_of(s, Some(me), &access.local, me, now));
+                names_served_from_memory(
+                    own,
+                    crate::access_store::member_keys(s, access.self_key.as_ref(), &access.local, now).into_iter().collect(),
+                )
+            })
             .unwrap_or_default();
         let hosts = read_hosts_names();
         // Read once per rebuild (on Windows it costs a PowerShell run).
@@ -1330,5 +1353,21 @@ mod tests {
         // A real host domain under the mesh name still counts.
         let real = without_ours(vec!["office.lab".into()], &["lab".to_string()]);
         assert_eq!(dns::domain_taken("lab", &real), Some("office.lab"));
+    }
+}
+
+#[cfg(test)]
+mod served_from_memory_tests {
+    use super::*;
+    use crate::access_store::Standing;
+
+    /// A removed or frozen device serves no remembered mesh names.
+    #[test]
+    fn a_device_out_of_the_mesh_serves_no_remembered_names() {
+        let members: BTreeSet<[u8; 32]> = [[1u8; 32]].into();
+        assert_eq!(names_served_from_memory(Some(Standing::InMesh), members.clone()), members);
+        assert_eq!(names_served_from_memory(None, members.clone()), members);
+        assert!(names_served_from_memory(Some(Standing::Removed), members.clone()).is_empty());
+        assert!(names_served_from_memory(Some(Standing::Frozen), members).is_empty());
     }
 }

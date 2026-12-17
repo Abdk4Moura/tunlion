@@ -133,11 +133,11 @@ stop_daemon() {
 # $1 = phase dir: two paired config dirs under it.
 pair_dirs() {
   mkdir -p "$1/A" "$1/B" "$1/Adrop" "$1/Bdrop"
-  # Paired with a code, and each enrolled in the other's access store (a
-  # known device on both ends; no grant is needed for the link itself).
-  access_pair "$1/A" boxa "$1/B" boxb >"$1/pair.log" 2>&1 \
+  # boxb is made a device of boxa's mesh by the pair ceremony, once: one mesh
+  # has one owner, so boxa holds the owner key and boxb is a member (no grant is
+  # needed for the link itself).
+  access_identity "$1/A" boxa >"$1/pair.log" 2>&1 \
     && access_allow "$1/A" "$1/B" >>"$1/pair.log" 2>&1 \
-    && access_allow "$1/B" "$1/A" >>"$1/pair.log" 2>&1 \
     || { echo "setup: pairing in $1 failed"; tail -5 "$1/pair.log"; exit 2; }
   env TUNLION_CONFIG_DIR="$1/A" "$BIN" set auto-warm on >>"$WORK/set.log" 2>&1 || true
   env TUNLION_CONFIG_DIR="$1/B" "$BIN" set auto-warm on >>"$WORK/set.log" 2>&1 || true
@@ -257,7 +257,7 @@ fi
 T_COOL=$(first_at "$A" "DIRECT-COOLDOWN peer=.* level=1 ")
 strikes_before=0
 if [ -n "$T_COOL" ]; then
-  strikes_before=$(awk -v t="$T_COOL" '$1 <= t && /direct-flap strike .*device=name:/' "$A" | wc -l)
+  strikes_before=$(awk -v t="$T_COOL" '$1 <= t && /direct-flap strike .*device=key:/' "$A" | wc -l)
 fi
 if [ -n "$T_COOL" ] && [ "$strikes_before" -eq 1 ]; then
   ok "F1 strike: one strike on the first early death, the cooldown on the second ($(grep -m1 'DIRECT-COOLDOWN peer' "$A" | cut -d' ' -f2-))"

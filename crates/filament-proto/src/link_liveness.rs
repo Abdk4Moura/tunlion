@@ -17,6 +17,16 @@ pub enum Liveness {
 }
 
 impl Liveness {
+    /// May a route over this link be kept? Everything short of Down: a silent
+    /// (Suspect) or still-proving link keeps the routes its peer's repair will
+    /// swap a fresh transport under, so a live session is not reset across a
+    /// repair; only Down gives them up. The one answer for "keep it for
+    /// continuity" (a route's own question; whether the peer answers NOW is
+    /// `Up`).
+    pub fn usable_for_continuity(self) -> bool {
+        !matches!(self, Self::Down)
+    }
+
     pub fn rtt_ms(self) -> Option<u64> {
         match self {
             Self::Up { rtt_ms } => Some(rtt_ms),
@@ -209,6 +219,15 @@ impl LinkLiveness {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_down_gives_up_a_route() {
+        use super::Liveness::*;
+        for v in [Dialing, Proving, Up { rtt_ms: 5 }, Suspect] {
+            assert!(v.usable_for_continuity(), "{v:?} keeps its routes");
+        }
+        assert!(!Down.usable_for_continuity());
+    }
+
     use super::*;
 
     fn ready() -> LinkLiveness {

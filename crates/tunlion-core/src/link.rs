@@ -41,6 +41,8 @@ pub struct DeviceFacts {
     pub last_seen: Option<u64>,
     /// The device's public key (hex) from its stored certificate.
     pub device_key: Option<String>,
+    /// The key as the listing writes it: groups of four, the first eight characters.
+    pub device_key_short: Option<String>,
 }
 
 /// How long the engine has to answer a `Ping`: the bound `tunlion reach` puts
@@ -62,19 +64,23 @@ impl Core {
     /// by that name is stored here. A corrupt store is an error.
     pub fn device_facts(&self, name: &str) -> Result<Option<DeviceFacts>, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let records = store.devices_snapshot().map_err(crate::store_err)?;
-        let Some(record) = records.iter().find(|r| r["name"].as_str() == Some(name)) else {
+        let Some(entry) = crate::devices::device_entries(&self.dir, &store, &self.live_links().said)?.into_iter().find(|e| {
+            filament_peerloop::recv::store::record_label(&e.record) == Some(name) || e.record["recordName"].as_str() == Some(name)
+        }) else {
             return Ok(None);
         };
-        let (last_seen, v6, v4) = store.devices_info(name).unwrap_or((0, None, None));
+        let record_name = entry.record["recordName"].as_str().unwrap_or(name).to_string();
+        let (last_seen, v6, v4) = store.devices_info(&record_name).unwrap_or((0, None, None));
         let mesh = filament_peerloop::access_store::mesh_names_in(&self.dir, filament_id::now_secs()).pop();
+        let key = filament_peerloop::recv::store::record_key(&entry.record).or(entry.member_key).map(hex::encode);
         Ok(Some(DeviceFacts {
             mesh_ipv4: v4,
             mesh_ipv6: v6,
             mesh_name: mesh.map(|m| filament_peerloop::dns::device_host(name, Some(&m))),
             os: None,
             last_seen: (last_seen > 0).then_some(last_seen),
-            device_key: DeviceCert::from_json(&record["deviceCert"]).map(|c| hex::encode(c.device_pub)),
+            device_key_short: key.as_ref().map(|k| k.chars().take(8).collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")),
+            device_key: key,
         }))
     }
 
@@ -107,14 +113,16 @@ impl Core {
 const LIVE_SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// The devices the running engine holds a present link to, by authenticated
-/// device key (hex) and by verified name: the engine's passive snapshot
+/// device key (hex): the engine's passive snapshot
 /// (`ListWarm`), the one `tunlion devices` reads for "online". It probes no
 /// peer and sends nothing. Empty when no engine runs or it does not answer
 /// within [`LIVE_SNAPSHOT_WAIT`]: unknown, never offline.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct LiveLinks {
     pub keys: std::collections::BTreeSet<String>,
-    pub names: std::collections::BTreeSet<String>,
+    /// The name each linked device says of itself or proved (display only),
+    /// by device key: what the CLI list reads from the same snapshot.
+    pub said: std::collections::HashMap<[u8; 32], String>,
 }
 
 impl Core {
@@ -163,20 +171,22 @@ fn list_warm_through(
 /// The engine's `ListWarm` reply as the keys and names it lists. Pure.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn live_links_from_reply(line: &str) -> LiveLinks {
-    let mut out = LiveLinks::default();
-    let Ok(v) = serde_json::from_str::<Value>(line) else { return out };
-    if v.get("ok").and_then(Value::as_bool) != Some(true) {
-        return out;
-    }
-    for link in v.get("links").and_then(Value::as_array).into_iter().flatten() {
-        if let Some(k) = link.get("key").and_then(Value::as_str) {
-            out.keys.insert(k.to_ascii_lowercase());
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return LiveLinks::default() };
+    // The one reader of the reply (`WarmView`): a link is a device's by its
+    // key, never by a name.
+    let view = filament_peerloop::warm_view::WarmView::parse(&v);
+    let mut said = std::collections::HashMap::new();
+    for key in view.keys() {
+        // The same name the CLI list shows for a join-key member: the name the
+        // link proved unless it is only the key's name, else what it said.
+        if let Some((name, told)) = view.names_of(key) {
+            let named = Some(name).filter(|n| !n.is_empty() && !filament_peerloop::device_ref::DeviceRef::is_key_name(n));
+            if let Some(n) = named.or(told) {
+                said.insert(*key, n.to_string());
+            }
         }
-        if let Some(n) = link.get("name").and_then(Value::as_str) {
-            out.names.insert(n.to_string());
-        }
     }
-    out
+    LiveLinks { keys: view.keys().map(hex::encode).collect(), said }
 }
 
 /// Hand the engine loop on `tx` one `Ping` for `name` and read its one-line
@@ -246,12 +256,24 @@ mod tests {
     }
 
     #[test]
-    fn a_link_snapshot_reads_keys_and_names_and_nothing_else() {
-        let line = r#"{"ok":true,"links":[{"name":"dovm","warm":true,"key":"AB12"},{"name":"nas","warm":true,"key":null}]}"#;
-        let live = live_links_from_reply(line);
-        assert!(live.keys.contains("ab12"));
-        assert!(live.names.contains("dovm") && live.names.contains("nas"));
-        assert_eq!(live.keys.len(), 1);
+    fn a_link_snapshot_reads_keys_and_nothing_else() {
+        let key = hex::encode([0xab; 32]);
+        let line = format!(r#"{{"ok":true,"links":[{{"name":"dovm","warm":true,"key":"{}"}},{{"name":"nas","warm":true,"key":null}}]}}"#, key.to_uppercase());
+        let live = live_links_from_reply(&line);
+        assert!(live.keys.contains(&key));
+        assert_eq!(live.keys.len(), 1, "a link with no key is no device's");
+        // The said-name map: the proved name unless it is a key name, else what
+        // the device said, keyed by the full device key.
+        let k = |b: u8| hex::encode([b; 32]);
+        let line = json!({"ok": true, "links": [
+            {"name": "runner", "key": k(1)},
+            {"name": "0101010101010101010101", "said": "ci-7", "key": k(2)},
+            {"name": "", "key": k(3)},
+        ]}).to_string();
+        let said = live_links_from_reply(&line).said;
+        assert_eq!(said.get(&[1u8; 32]).map(String::as_str), Some("runner"));
+        assert_eq!(said.get(&[2u8; 32]).map(String::as_str), Some("ci-7"));
+        assert_eq!(said.get(&[3u8; 32]), None);
         assert_eq!(live_links_from_reply(r#"{"ok":false,"error":"x"}"#), LiveLinks::default());
         assert_eq!(live_links_from_reply("not json"), LiveLinks::default());
     }
@@ -351,9 +373,7 @@ mod tests {
             issued: 0,
             sig: [0; 64],
         };
-        std::fs::write(
-            root.path().join(filament_peerloop::recv::store::DEVICES_FILE),
-            json!([
+        filament_peerloop::recv::store::write_devices_json(&root.path(), json!([
                 {
                     "name": "beta",
                     "secret": "s".repeat(64),
@@ -364,8 +384,7 @@ mod tests {
                 },
                 {"name": "gamma", "secret": "t".repeat(64)},
             ])
-            .to_string(),
-        )
+            .to_string())
         .unwrap();
 
         assert_eq!(
@@ -378,6 +397,7 @@ mod tests {
                 os: None,
                 last_seen: Some(1_700_000_000),
                 device_key: Some(hex::encode([9u8; 32])),
+                device_key_short: Some("0909 0909".into()),
             })
         );
         // A paired device that never announced an address and has no
@@ -391,6 +411,7 @@ mod tests {
                 os: None,
                 last_seen: None,
                 device_key: None,
+                device_key_short: None,
             })
         );
         assert_eq!(core.device_facts("ghost").unwrap(), None);

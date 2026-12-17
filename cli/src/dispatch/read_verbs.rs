@@ -72,14 +72,17 @@ pub(crate) async fn answer(verb: &ReadVerb) -> Result<Value> {
 /// from the same builder. `status` says no number of its own. No identity or
 /// nothing to list is none.
 pub(crate) async fn device_count() -> usize {
-    match devices().await {
-        Ok(v) => v["data"]["devices"].as_array().map_or(0, Vec::len),
-        Err(_) => 0,
-    }
+    devices_listing().await.map_or(0, |v| v["data"]["devices"].as_array().map_or(0, Vec::len))
 }
 
 async fn devices() -> Result<Value> {
-    let all = crate::devices_store::devices_load();
+    devices_listing().await.ok_or_else(|| crate::identity_flow::no_identity(true))
+}
+
+/// The `devices` answer, or none when there is nothing to list and no identity.
+/// Saying "no identity" is the caller's (it prints); a count asks without
+/// printing.
+async fn devices_listing() -> Option<Value> {
     // Every row below reads the device and access stores through this one
     // snapshot (`listing_snapshot`).
     let listing = crate::listing_snapshot::Listing::new();
@@ -92,26 +95,32 @@ async fn devices() -> Result<Value> {
         )
     });
     if nothing_to_list {
-        return Err(crate::identity_flow::no_identity(true));
+        return None;
     }
     // ONE source of truth for "online": the same answering links and the same
     // per-row rule the human list uses. `data.l3` makes the local endpoint's
     // live state explicit.
-    let arr = super::devices_json_rows_in(&all, &listing).await;
+    let arr = super::devices_json_rows_in(&listing).await;
     let l3 = crate::l3_state::current().await;
     let mut envelope = super::devices_json_envelope(arr, l3);
     // Outstanding invitations: `[]` when there are none, so a script can tell
     // "none" from "this version does not say".
     envelope["data"]["invitations"] =
         Value::Array(crate::armed::outstanding().iter().map(|o| o.to_json()).collect());
-    Ok(envelope)
+    // Set when the owner removed or froze THIS device (the same words `status`
+    // says); null otherwise.
+    envelope["data"]["standing"] = crate::status_cmd::standing_json();
+    Some(envelope)
 }
 
 async fn addr(device: Option<&str>) -> Result<Value> {
     let l3_status = crate::l3_state::current().await;
     let Some(name) = device else {
-        let id = crate::overlay::load_identity()?;
-        let my_name = crate::config_get("name").unwrap_or_else(crate::l3::hostname);
+        // A look makes no key: none yet is the answer `id` gives.
+        let Ok(id) = crate::overlay::load_identity() else {
+            return Err(crate::identity_flow::no_identity(crate::exit_codes::json_mode()));
+        };
+        let my_name = crate::display_name();
         let mesh_name = crate::l3::sanitize_host(&my_name);
         return Ok(json!({
             "ok": true,
@@ -125,22 +134,21 @@ async fn addr(device: Option<&str>) -> Result<Value> {
             "l3": l3_status,
         }));
     };
-    let all = crate::devices_store::devices_load();
-    let entry = all.iter().find(|(n, _)| n == name);
+    let entry = crate::device_names::pairing_of(name);
     // A device is whatever the one resolver knows: a pairing record, an owner
     // Enrol, a roster entry, a join-key member, this device. Its overlay
     // address is derived from its key, so no record is needed to show it.
     let known = crate::device_names::known_devices();
     let given = crate::device_names::given_names_here();
     let key = crate::device_names::key_named(&known, &given, name);
-    if entry.is_none() && key.is_none() && !crate::device_record_exists(name) {
+    if entry.is_none() && key.is_none() {
         bail!("no device named '{name}', see `tunlion devices`");
     }
     let shown = key.and_then(|k| given.get(&k).cloned()).unwrap_or_else(|| name.to_string());
     // The effective caps (expiry and revocation folded in) with the fleet-safe
     // channel: a fleet sibling has no pair secret and so no pair channel.
     let caps = crate::device_access::effective_device_caps(name);
-    let channel = entry.map(|(_, secret)| crate::channel_of(secret)).unwrap_or_default();
+    let channel = entry.map(|(_, secret)| crate::channel_of(&secret)).unwrap_or_default();
     let (last_seen, stored_v6, stored_v4) = crate::device_names::addr_facts(key, crate::devices_info(name));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -203,11 +211,12 @@ mod tests {
             let b = a + src[a..].find(to).unwrap_or_else(|| panic!("{to} not found"));
             &src[a..b]
         }
-        let src = include_str!("../dispatch.rs");
+        let src = tunlion_source_scan::source!("../dispatch.rs");
+        let status_src = tunlion_source_scan::source!("../status_cmd.rs");
         let arms = [
-            ("devices --json", arm(src, "None if json || ui_caps.json =>", "                None => {")),
-            ("addr", arm(src, "Cmd::Addr { device, v4 } =>", "Cmd::Id { action } =>")),
-            ("status --json", arm(include_str!("../status_cmd.rs"), "pub(crate) async fn status_cmd(json: bool)", "let Gathered {")),
+            ("devices --json", arm(&src, "None if json || ui_caps.json =>", "                None => {")),
+            ("addr", arm(&src, "Cmd::Addr { device, v4 } =>", "Cmd::Id { action } =>")),
+            ("status --json", arm(&status_src, "pub(crate) async fn status_cmd(json: bool)", "let Gathered {")),
         ];
         for (what, body) in arms {
             assert!(body.contains("read_verbs::answer"), "{what}: does not use the one read path");
@@ -223,8 +232,9 @@ mod tests {
     /// same question: "0 known devices" beside five listed.)
     #[test]
     fn status_counts_the_rows_devices_lists() {
-        let src = include_str!("../status_cmd.rs");
-        let production = src.split("#[cfg(test)]").next().unwrap();
+        let src = tunlion_source_scan::source!("../status_cmd.rs");
+        let production = tunlion_source_scan::production(&src);
+        let production = production.as_str();
         for second in ["known_device_count", "count_others", "known_devices("] {
             assert!(!production.contains(second), "status counts devices itself ({second})");
         }

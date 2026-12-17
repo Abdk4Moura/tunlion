@@ -13,7 +13,6 @@ use async_trait::async_trait;
 use filament_id::{now_secs, DeviceCert};
 use filament_peerloop::conn::Conn;
 use filament_peerloop::control::Req;
-use filament_peerloop::daemon_ctl::LivenessProbes;
 use filament_peerloop::host::{
     DelegatedAccess, HostServices, LiveCut, LiveCutCause, LogSink, PersistedPrincipal,
 };
@@ -129,7 +128,7 @@ fn delegated_access_for(store: &DeviceStore, device_pub: &[u8; 32]) -> Option<De
                 .collect()
         })
         .unwrap_or_default();
-    let cert_expires = DeviceCert::from_json(&record["deviceCert"])
+    let cert_expires = filament_peerloop::recv::store::record_cert(&record)
         .map(|c| c.expires)
         .unwrap_or(0);
     let (mut deadline, _) = effective_principal_deadline(
@@ -230,34 +229,28 @@ impl HostServices for CoreHost {
         now_secs()
     }
 
-    fn device_cert_for(&self, name: &str) -> Option<DeviceCert> {
-        self.store.device_cert_for(name)
+    fn cert_for_key(&self, key: &[u8; 32]) -> Option<DeviceCert> {
+        self.store.cert_for_key(key)
     }
 
-    fn device_proves_key(&self, name: &str) -> bool {
-        self.store.device_proves_key(name)
+    fn principal_ceiling_for_key(&self, key: &[u8; 32]) -> Option<Vec<String>> {
+        self.store.ceiling_for_key(key)
     }
 
-    fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
-        let record = self
-            .store
-            .devices_records()
-            .into_iter()
-            .find(|d| d["name"].as_str() == Some(name))?;
-        if record["principalKind"].as_str() != Some("delegated") {
-            return None;
-        }
-        Some(
-            record["principalCeiling"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        )
+    fn proves_key_for_secret(&self, secret: &str) -> bool {
+        self.store.proves_key_for_secret(secret)
+    }
+
+    fn pairing_proves_key(&self, key: &[u8; 32]) -> bool {
+        self.store.pairing_proves_key(key)
+    }
+
+    fn pairing_revoked(&self, key: &[u8; 32]) -> bool {
+        self.store.pairing_revoked(key, filament_peerloop::access_store::now_utc_secs())
+    }
+
+    fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
+        self.store.revoked_keys()
     }
 
 
@@ -308,8 +301,12 @@ impl HostServices for CoreHost {
         std::fs::create_dir_all(dir)
     }
 
-    fn devices_load(&self) -> Vec<(String, String)> {
-        self.store.devices_load()
+    fn pairings(&self) -> Vec<filament_peerloop::host::Pairing> {
+        self.store.pairings()
+    }
+
+    fn pending_records(&self) -> Vec<(String, String)> {
+        self.store.pending_records()
     }
 
     fn record_received_file(&self, record: &filament_peerloop::recv::store::ReceivedFileRecord) {
@@ -322,12 +319,8 @@ impl HostServices for CoreHost {
         }
     }
 
-    fn device_record_revoked(&self, name: &str) -> bool {
-        self.store.device_record_revoked(name)
-    }
-
-    fn revoked_record_names(&self, _devices: &[(String, String)]) -> std::collections::HashSet<String> {
-        self.store.revoked_record_names()
+    fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        self.store.revoked_secrets()
     }
 
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
@@ -350,20 +343,6 @@ impl HostServices for CoreHost {
         filament_peerloop::recv::store::channel_of(secret)
     }
 
-    fn roster_snapshot_json(&self) -> Option<String> {
-        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.root).ok()?;
-        let self_pub = self.overlay.public_key_bytes().ok();
-        let ttl = self.settings.u64("roster.ttl").unwrap_or(15 * 60);
-        let (blob, _) = filament_peerloop::recv::roster::mint_roster(
-            &self.store,
-            &owner,
-            now_secs(),
-            self_pub.as_ref(),
-            ttl,
-        )
-        .ok()?;
-        serde_json::to_string(&blob).ok()
-    }
 
     fn fleet_rv_present(&self) -> bool {
         #[cfg(feature = "fleet")]
@@ -392,7 +371,7 @@ impl HostServices for CoreHost {
 
     fn cert_revoked_for(&self, device_pub: Option<&[u8; 32]>) -> bool {
         device_pub
-            .map(|p| self.store.device_cert_revoked(p))
+            .map(|p| self.store.device_cert_revoked(p, filament_peerloop::access_store::now_utc_secs()))
             .unwrap_or(false)
     }
 
@@ -460,7 +439,7 @@ impl HostServices for CoreHost {
                 reason: filament_peerloop::refusal::UNRECOGNIZED_REASON.to_string(),
             });
         }
-        if self.store.device_cert_revoked(idev) {
+        if self.store.device_cert_revoked(idev, filament_peerloop::access_store::now_utc_secs()) {
             return Some(LiveCut {
                 cause: LiveCutCause::Revoked,
                 expires_at: None,
@@ -648,11 +627,8 @@ impl RecvIdentity for CoreIdentity {
     fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
         self.identity.device_cert_revoked(device_pub)
     }
-    fn device_tombstoned(&self, device_pub: &[u8; 32]) -> bool {
-        self.identity.device_tombstoned(device_pub)
-    }
-    fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
-        self.identity.store().sibling_admissible(device_pub)
+    fn sibling_admissible(&self, device_pub: &[u8; 32], now: u64) -> bool {
+        self.identity.store().sibling_admissible(device_pub, now)
     }
     fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {
         self.identity.owner_pub_for_resources()
@@ -678,17 +654,6 @@ impl RecvIdentity for CoreIdentity {
     }
     fn is_armed(&self) -> bool {
         self.identity.is_armed()
-    }
-    fn verify_and_store_roster(
-        &self,
-        blob: &Value,
-        _owner_pub: &[u8; 32],
-        now: u64,
-    ) -> anyhow::Result<bool> {
-        let Some(trusted) = self.trusted_owner() else {
-            anyhow::bail!("this device holds no trusted owner key for roster verification");
-        };
-        filament_peerloop::recv::roster::verify_and_store_roster(&self.store, blob, &trusted, now)
     }
     fn verify_depart(
         &self,
@@ -808,7 +773,7 @@ impl RecvServers for CoreServers {
     ) {
         refuse_control(conn, pid, v, "ssh-sign-request").await;
     }
-    fn forward_target_allowed(&self, _name: &str, _host: &str, _port: u16) -> bool {
+    fn forward_target_allowed(&self, _key: Option<&[u8; 32]>, _host: &str, _port: u16) -> bool {
         false
     }
     async fn exec_control(
@@ -866,9 +831,6 @@ pub struct CoreDaemon {
     root: PathBuf,
     store: DeviceStore,
     overlay: OverlayKey,
-    /// This invocation's reach probes: a `Ping` registers one, the peer's
-    /// `reach-pong` wakes it.
-    liveness: LivenessProbes,
 }
 
 impl CoreDaemon {
@@ -877,7 +839,6 @@ impl CoreDaemon {
             root,
             store,
             overlay,
-            liveness: LivenessProbes::new(),
         }
     }
 
@@ -904,7 +865,7 @@ impl RecvDaemon for CoreDaemon {
         #[cfg(unix)]
         {
             if matches!(req.kind, filament_peerloop::control::ReqKind::Ping { .. }) {
-                filament_peerloop::daemon_ctl::handle_warm_ping(conn, &self.liveness, req).await;
+                filament_peerloop::daemon_ctl::handle_warm_ping(conn, req).await;
                 return;
             }
         }
@@ -944,25 +905,6 @@ impl RecvDaemon for CoreDaemon {
     ) {
         Self::reject(req, "warm bootstrap");
     }
-    async fn reach_ping(&mut self, conn: &Conn, pid: &str, _v: &Value) {
-        conn.log.say(&format!(
-            "core: reach is not served in this profile (peer {pid})"
-        ));
-    }
-    async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        // Only a link that reaches the probed peer, by the rule that placed the
-        // probe, may wake it (see the CLI's `reach_pong`).
-        self.liveness.answered(&|peer: &str| filament_peerloop::conn::link_reaches(conn, pid, peer), pid, v);
-    }
-    fn peer_present(
-        &self,
-        _alive: bool,
-        _direct: bool,
-        _heard_ms: Option<u64>,
-        _idle_ms: u64,
-    ) -> bool {
-        false
-    }
     async fn complete_warm_bootstrap(&mut self, _conn: &Conn, _pid: &str, _reply: &Value) {}
     fn reap_warm_bootstraps(&mut self) {}
     fn revocation_reads(&self) -> Arc<dyn filament_peerloop::recv::ports::RevocationReads> {
@@ -973,17 +915,6 @@ impl RecvDaemon for CoreDaemon {
     }
     fn is_armed(&self) -> bool {
         filament_peerloop::recv::store::ArmedStore::open(self.store.root()).is_armed()
-    }
-    fn verify_and_store_roster(
-        &self,
-        blob: &Value,
-        _owner_pub: &[u8; 32],
-        now: u64,
-    ) -> anyhow::Result<bool> {
-        let Some(trusted) = trusted_owner_pub(&self.store, &self.overlay) else {
-            anyhow::bail!("this device holds no trusted owner key for roster verification");
-        };
-        filament_peerloop::recv::roster::verify_and_store_roster(&self.store, blob, &trusted, now)
     }
     fn verify_depart(
         &self,
@@ -1139,10 +1070,7 @@ mod tests {
     fn the_core_daemon_reports_the_real_store_snapshot_and_prunes_held_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        std::fs::write(
-            root.join(filament_peerloop::recv::store::DEVICES_FILE),
-            r#"[{"name":"a","secret":"s-a"}]"#,
-        )
+        filament_peerloop::recv::store::write_devices_json(&root, r#"[{"name":"a","secret":"s-a"}]"#)
         .unwrap();
         let daemon = CoreDaemon::new(
             root.clone(),

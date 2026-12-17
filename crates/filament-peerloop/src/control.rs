@@ -39,7 +39,7 @@ pub enum ReqKind {
     /// `keep`: the client NAMED this session (`TUNLION_SHELL_SESSION`) so a
     /// later run can pick it up. When such a client goes away the bridge
     /// DETACHES the remote session instead of ending it (#927).
-    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String, ask: Option<crate::consent::Ask>, keep: bool },
+    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String, ask: Option<crate::consent::Ask>, keep: bool, account: Option<String> },
     /// Relay a window-size change to an already-open warm PTY (by `session`).
     Resize { session: String, cols: u16, rows: u16 },
     /// Why a finished warm PTY bridge ended, if the peer sent a scoped close.
@@ -66,6 +66,8 @@ pub enum ReqKind {
         /// The asker chose to ask for access if it is refused (`--request`,
         /// the ask line). Carried on the `exec-open` as `ask`.
         ask: Option<crate::consent::Ask>,
+        /// The account asked for (`account@device`); the acceptor decides.
+        account: Option<String>,
     },
     /// Carry a one-shot `send` over the daemon's existing direct link to `peer`
     /// (see `l2::warm_send`). `ids` are the transfer ids the client will offer;
@@ -77,6 +79,16 @@ pub enum ReqKind {
     /// only to resume a send whose warm link died, when the daemon's repaired
     /// link is what reaches the device now.
     SendLink { peer: String, ids: Vec<String>, any: bool },
+    /// ONE stream to a member over the daemon's link, for every verb that
+    /// opens a stream the acceptor answers with an `*-open-ack` (`mount-open`,
+    /// `sync-open`, ...). `open` is the open frame without its `sid`: the
+    /// daemon allocates the sid, sends it, waits for the answer and replies
+    /// `{ok:true, ack}` (or `{ok:false, err}` with `refused: <reason>` when
+    /// the peer refused), then reads ONE line from the client (`{}` or
+    /// `{"control": {...}}`, a frame to send once the ack is in) and bridges
+    /// the raw bytes both ways. A member has no cold dial: this is how it is
+    /// reached.
+    Stream { peer: String, open: serde_json::Value },
     /// Run the ssh `shell-bootstrap` over the daemon's warm link instead of a
     /// fresh cold establish: return `peer`'s ssh host keys + login. Nothing is
     /// installed on the peer. The reply is deferred (it awaits the
@@ -84,7 +96,7 @@ pub enum ReqKind {
     /// than answering inline. `ssh_port` is the port `tunlion ssh` will dial
     /// on the peer's loopback, so the peer can report whether an sshd is
     /// actually listening there (else ssh would fail blindly).
-    Bootstrap { peer: String, ssh_port: u16 },
+    Bootstrap { peer: String, ssh_port: u16, account: Option<String> },
     /// Report the daemon's live link to `peer` for `tunlion ping`: route,
     /// remote address, RTT, verified name. Answered INLINE (synchronous): all
     /// the facts are local to the daemon (quinn's RTT/addr, the link table), so
@@ -178,6 +190,7 @@ impl ReqKind {
             ReqKind::Open { .. } => "Open",
             ReqKind::Dial { .. } => "Dial",
             ReqKind::Pty { .. } => "Pty",
+            ReqKind::Stream { .. } => "Stream",
             ReqKind::Resize { .. } => "Resize",
             ReqKind::WarmPtyReason { .. } => "WarmPtyReason",
             ReqKind::Exec { .. } => "Exec",
