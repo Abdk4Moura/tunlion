@@ -638,6 +638,7 @@ fn upsert_refuses_cert_reanchor_under_existing_name() {
         "name": "laptop",
         "principalKind": "delegated",
         "principalCeiling": ["transfer", "shell"],
+        "deviceKey": hex::encode([0xa1u8; 32]),
         "deviceCert": {
             "devicePub": hex::encode([0xa1u8; 32]),
             "userPub": hex::encode([0x11u8; 32]),
@@ -4547,7 +4548,7 @@ fn join_updates_only_the_record_pinned_to_the_owner_key() {
     // Re-join: the record pinned to the same device key is updated in place,
     // whatever it is called now.
     let mut arr = vec![json!({"name": "renamed", "secret": "a".repeat(64), "v": 2,
-                              "deviceCert": owner_cert.to_json()})];
+                              "deviceKey": hex::encode(owner_cert.device_pub), "deviceCert": owner_cert.to_json()})];
     let stored = crate::devices_store::place_joined_owner(
         &mut arr,
         "owner",
@@ -4564,7 +4565,7 @@ fn join_updates_only_the_record_pinned_to_the_owner_key() {
     // A record under the owner's name pinned to a DIFFERENT key is refused.
     let other = cert_for(0x41, 0x43, now + 86400);
     let mut arr = vec![json!({"name": "owner", "secret": "a".repeat(64), "v": 2,
-                              "deviceCert": other.to_json()})];
+                              "deviceKey": hex::encode(other.device_pub), "deviceCert": other.to_json()})];
     let before = arr.clone();
     assert!(crate::devices_store::place_joined_owner(
         &mut arr,

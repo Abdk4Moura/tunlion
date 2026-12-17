@@ -272,6 +272,7 @@ pub fn upsert_peer_record(
         if let Some(c) = cert {
             existing["userKey"] = json!(hex::encode(c.user_pub));
             existing["deviceCert"] = c.to_json();
+            existing["deviceKey"] = json!(hex::encode(c.device_pub));
             if let Some(o) = existing.as_object_mut() {
                 // A bound record is no longer pending.
                 o.remove("pendingSince");
@@ -347,6 +348,7 @@ pub fn upsert_peer_record(
     if let Some(c) = cert {
         obj.insert("userKey".to_string(), json!(hex::encode(c.user_pub)));
         obj.insert("deviceCert".to_string(), c.to_json());
+        obj.insert("deviceKey".to_string(), json!(hex::encode(c.device_pub)));
     } else if let Some(uk) = user_key_hex {
         obj.insert("userKey".to_string(), json!(uk));
     }
@@ -397,7 +399,7 @@ pub fn refuse_unowned_rewrite(
     };
     if let Some(c) = cert {
         let incoming = hex::encode(c.device_pub);
-        let pinned_matches = existing["deviceCert"]["devicePub"]
+        let pinned_matches = existing["deviceKey"]
             .as_str()
             .is_some_and(|pinned| pinned == incoming.as_str());
         if !pinned_matches {
@@ -472,7 +474,7 @@ pub fn place_joined_owner(
     scope: u8,
 ) -> Result<String> {
     let incoming = hex::encode(owner_cert.device_pub);
-    let pinned_to = |d: &Value| d["deviceCert"]["devicePub"].as_str().map(str::to_string);
+    let pinned_to = |d: &Value| d["deviceKey"].as_str().map(str::to_string);
     if let Some(same) = arr
         .iter()
         .find(|d| pinned_to(d).as_deref() == Some(incoming.as_str()))

@@ -921,7 +921,7 @@ impl DeviceStore {
         let key = hex::encode(device_pub);
         self.devices_records()
             .iter()
-            .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(&key))
+            .find(|d| d["deviceKey"].as_str() == Some(&key))
             .and_then(|d| d["name"].as_str().map(str::to_string))
     }
 
@@ -929,7 +929,7 @@ impl DeviceStore {
         let key = hex::encode(device_pub);
         self.devices_records()
             .into_iter()
-            .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(&key))
+            .find(|d| d["deviceKey"].as_str() == Some(&key))
     }
 
     /// Is the stored record named `name` revoked? False when there is no
@@ -981,7 +981,7 @@ impl DeviceStore {
         let key = hex::encode(device_pub);
         match arr
             .iter()
-            .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(&key))
+            .find(|d| d["deviceKey"].as_str() == Some(&key))
         {
             // No record to refuse it by: the access store is the answer. A key
             // the owner cut (removed or frozen) stays refused after its record
@@ -1078,7 +1078,7 @@ impl DeviceStore {
             .filter(|d| d["secret"].as_str().is_none_or(str::is_empty) && !record_is_revoked(d))
             .filter_map(|d| {
                 let name = d["name"].as_str()?;
-                let pub_hex = d["deviceCert"]["devicePub"].as_str()?;
+                let pub_hex = d["deviceKey"].as_str()?;
                 let device_pub: [u8; 32] = hex::decode(pub_hex).ok()?.try_into().ok()?;
                 (self.sibling_admissible(&device_pub) && !self.device_cert_revoked(&device_pub))
                     .then(|| name.to_string())
@@ -1261,10 +1261,10 @@ impl DeviceStore {
                 anyhow::bail!("the pairing ceremony for '{name}' has ended; pair again");
             }
             let incoming = hex::encode(cert.device_pub);
-            if existing["deviceCert"]["devicePub"].as_str().is_some_and(|k| k != incoming) {
+            if existing["deviceKey"].as_str().is_some_and(|k| k != incoming) {
                 anyhow::bail!("'{name}' already holds another device key");
             }
-            if arr.iter().any(|d| d["name"].as_str() != Some(name) && d["deviceCert"]["devicePub"].as_str() == Some(incoming.as_str())) {
+            if arr.iter().any(|d| d["name"].as_str() != Some(name) && d["deviceKey"].as_str() == Some(incoming.as_str())) {
                 anyhow::bail!("another record already holds that device key");
             }
             upsert_peer_record(arr, name, None, Some(cert), None, None, None, None);
@@ -1397,7 +1397,7 @@ impl DeviceStore {
         self.with_devices_mut(|arr| {
             let name = arr
                 .iter()
-                .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(&key))
+                .find(|d| d["deviceKey"].as_str() == Some(&key))
                 .and_then(|d| d["name"].as_str().map(str::to_string))
                 .ok_or_else(|| anyhow::anyhow!("device not in the store"))?;
             // An ephemeral device that departs is gone: drop the record, so
@@ -1607,7 +1607,7 @@ impl DeviceStore {
     pub fn name_pinned_by_other(&self, name: &str, device_pub_hex: &str) -> bool {
         self.devices_records().iter().any(|d| {
             d["name"].as_str() == Some(name)
-                && d["deviceCert"]["devicePub"]
+                && d["deviceKey"]
                     .as_str()
                     .is_some_and(|p| p != device_pub_hex)
         })
@@ -1620,7 +1620,7 @@ impl DeviceStore {
         let key = hex::encode(device_pub);
         self.devices_records()
             .iter()
-            .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(key.as_str()))
+            .find(|d| d["deviceKey"].as_str() == Some(key.as_str()))
             .and_then(reinvite_from_record)
     }
 
@@ -1799,6 +1799,21 @@ pub fn write_devices_json(dir: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std:
     let dir = dir.as_ref();
     create_private_dir_all(dir)?;
     std::fs::write(dir.join(FORMAT_FILE), FORMAT_CURRENT)?;
+    // A fixture that names a record's certificate gets the `deviceKey` the
+    // store would have written beside it; the store itself reads only that.
+    let mut data = data.as_ref().to_vec();
+    if let Ok(Value::Array(mut records)) = serde_json::from_slice::<Value>(&data) {
+        let mut changed = false;
+        for r in records.iter_mut().filter(|r| r["deviceKey"].is_null()) {
+            if let Some(k) = r["deviceCert"]["devicePub"].as_str().map(str::to_string) {
+                r["deviceKey"] = json!(k);
+                changed = true;
+            }
+        }
+        if changed {
+            data = serde_json::to_vec_pretty(&records).unwrap_or(data);
+        }
+    }
     std::fs::write(dir.join(DEVICES_FILE), data)
 }
 
@@ -1839,7 +1854,7 @@ impl Pairing {
     }
 
     fn from_record(d: &Value) -> Option<Self> {
-        let key = hex::decode(d["deviceCert"]["devicePub"].as_str()?).ok()?;
+        let key = hex::decode(d["deviceKey"].as_str()?).ok()?;
         Some(Self::bind(key.try_into().ok()?, d["secret"].as_str()?.to_string(), d["name"].as_str()?.to_string()))
     }
 }

@@ -644,7 +644,7 @@ mod forgotten_admission_tests {
         std::fs::write(
             &devices_file,
             serde_json::to_string(&serde_json::json!([
-                {"name": "guest", "deviceCert": {"devicePub": hex}, "caps": []},
+                {"name": "guest", "deviceKey": hex, "deviceCert": {"devicePub": hex}, "caps": []},
             ]))
             .unwrap(),
         )
@@ -672,7 +672,7 @@ mod forgotten_admission_tests {
             serde_json::to_string(&serde_json::json!([
                 {
                     "name": "guest",
-                    "deviceCert": {"devicePub": hex},
+                    "deviceKey": hex, "deviceCert": {"devicePub": hex},
                     "certRevoked": true,
                     "caps": [],
                 },
