@@ -1473,9 +1473,13 @@ async fn pair_with_purpose(
     // A browser partner proves its device key on this link (`0x03`): the
     // challenge we sent it, and why its proof was refused, if it was.
     let mut browser_key = BrowserKeyChallenge::default();
-    // OFFER SIDE: this device holds no certificate, so it offers its key (and
-    // re-sends it until answered) and waits, bounded, for the answer.
-    let certless_at_start = local_device_cert().is_none_or(|c| c.is_self_cert()) || !existing_owner_authority_here();
+    // OFFER SIDE: this device does not hold the owner key, so it offers its
+    // key (and re-sends it until answered) and waits, bounded, for the answer.
+    // A device that holds the owner key is one of the owner's devices by its
+    // own signed Enrol, certificate or not: it never offers itself to the
+    // device it is adding (a fresh joiner would be asked whether the owner is
+    // one of ITS devices, and the owner would wait on that answer).
+    let certless_at_start = !existing_owner_authority_here();
     let mut offer_resend_at: Option<Instant> = None;
     let mut enrol_declined = false;
     // OWNER SIDE: the operator asked for one of its devices, so a certless
