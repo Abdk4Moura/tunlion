@@ -837,6 +837,9 @@ impl DeviceStore {
     /// not kept.
     fn retire_enrolled_pairings(&self, keys: &[[u8; 32]]) -> Result<()> {
         let now = now_secs();
+        if !self.this_device_is_member(now) {
+            return Ok(());
+        }
         let enrolled: Vec<[u8; 32]> = keys
             .iter()
             .copied()
@@ -1177,6 +1180,28 @@ impl DeviceStore {
         Some(move |key: &[u8; 32]| standing_in(&ps, me.as_ref(), key, now))
     }
 
+    /// Whether THIS device is itself a member of the mesh `ps` holds: its own
+    /// key is in the mesh by the owner's signed objects. The one test the
+    /// one-key-one-relationship rule asks before it retires a pairing (the
+    /// access store's hook on a new Enrol, the devices.json write, and the
+    /// remember pre-check): a member reaches members as members, and a device
+    /// that is not one (a runner box that took its owner's mesh, not enrolled)
+    /// still reaches the owner's devices by its pairing. Reads only `ps` and
+    /// this device's own key files, never the access store from disk, so it
+    /// is safe under the access lock.
+    pub(crate) fn this_device_is_member_of(&self, ps: &crate::access_store::PersistentAccessStore, now: u64) -> bool {
+        let me = self.local_device_pub().or_else(|| self.overlay_key().existing_public_key_bytes());
+        me.is_some_and(|k| standing_in(ps, Some(&k), &k, now) == crate::access_store::Standing::InMesh)
+    }
+
+    /// [`Self::this_device_is_member_of`] over the access store on disk;
+    /// false when this device holds no active one.
+    fn this_device_is_member(&self, now: u64) -> bool {
+        use crate::access_store::PersistentAccessStore;
+        PersistentAccessStore::exists(&self.root)
+            && PersistentAccessStore::open_shared(&self.root).is_ok_and(|ps| self.this_device_is_member_of(&ps, now))
+    }
+
     /// This device's own key, from its certificate record.
     fn local_device_pub(&self) -> Option<[u8; 32]> {
         self.local_device_cert_record()
@@ -1471,7 +1496,9 @@ impl DeviceStore {
     /// already holds a different key (a remember never re-keys a device), or
     /// when another record already holds this key (one key, one pairing).
     pub fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &DeviceCert) -> Result<()> {
-        if self.mesh_standing(&cert.device_pub, now_secs()) == crate::access_store::Standing::InMesh {
+        if self.this_device_is_member(now_secs())
+            && self.mesh_standing(&cert.device_pub, now_secs()) == crate::access_store::Standing::InMesh
+        {
             anyhow::bail!("'{name}' is already a member of your mesh, so it is reached as a member and no separate pairing is kept");
         }
         self.with_devices_mut(|arr| {
@@ -1530,6 +1557,12 @@ impl DeviceStore {
     /// Record what the owner invited this device as (`person` or `device`).
     /// It grants nothing: the signed ceiling bounds what the device may do.
     /// `device` is what the owner-proof offer for your own devices reads.
+    /// Bind the record an enrolling ceremony stored to the key it enrolled
+    /// (`records::bind_enrolled_key`).
+    pub fn devices_bind_enrolled_key(&self, name: &str, secret: &str, key: &[u8; 32]) -> Result<()> {
+        self.with_devices_mut(|arr| records::bind_enrolled_key(arr, name, secret, key))
+    }
+
     pub fn devices_mark_invited_as(&self, name: &str, kind: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
             if let Some(rec) = arr.iter_mut().find(|d| record_label(&d) == Some(name)) {

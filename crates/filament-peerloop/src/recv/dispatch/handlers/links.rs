@@ -40,6 +40,7 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 ref mut gossip_rate,
+                ref mut gossip_last_fp,
                 ..
             },
             ..
@@ -76,6 +77,7 @@ impl RecvLoop<'_> {
             // the swap. The cached announce is dropped so the peer's next
             // announce is treated fresh.
             gossip_rate.remove(&pid);
+            gossip_last_fp.remove(&pid);
             #[cfg(feature = "mesh")]
             {
                 l3_seen.remove(&pid);

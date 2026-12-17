@@ -273,6 +273,21 @@ pub fn plan_removal(
     }
 }
 
+/// The Forget plan for a device the owner removed (a signed `Remove` with
+/// owner proof, the one owner-removal path): the record goes, and its key,
+/// the record's own (`record_key`, no certificate needed), is refused for
+/// good. A removal is permanent; the block has no end. Pure.
+pub fn plan_forget_removed(record: &Value, owner: [u8; 32], now: u64) -> RemovalPlan {
+    let mut plan = plan_removal(record, None, Some(owner), RemovalMode::Forget, now);
+    if let Some(key) = crate::recv::store::record_key(record) {
+        plan.device_key = Some(key);
+        plan.user_key = Some(owner);
+        plan.refused_until = Some(u64::MAX);
+        plan.write_key_block = true;
+    }
+    plan
+}
+
 /// The Restore plan for a name whose record is already gone. Used by
 /// `promote <name>` after a forget: only the name is left, so the key block is
 /// matched by its recorded name. No record is created or restored.
@@ -1042,5 +1057,27 @@ mod tests {
         assert_eq!(plan.device_key, Some([0x11u8; 32]));
         assert_eq!(plan.refused_until, Some(1_000));
         assert_eq!(plan.refused_days(), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod forget_removed_tests {
+    use super::*;
+
+    /// Forgetting a device the owner removed refuses its key for good: the
+    /// record's own key (no certificate needed), with no end.
+    #[test]
+    fn a_removed_members_forget_refuses_its_key_for_good() {
+        let key = [0x42u8; 32];
+        let owner = [9u8; 32];
+        let record = serde_json::json!({"label": "spoke", "secret": "s", "deviceKey": hex::encode(key)});
+        let plan = plan_forget_removed(&record, owner, 100);
+        assert_eq!(plan.mode, RemovalMode::Forget);
+        assert_eq!(plan.device_key, Some(key));
+        assert_eq!(plan.refused_until, Some(u64::MAX), "the removal is permanent, not timed");
+        assert!(plan.write_key_block && plan.remove_record);
+        // A record with no key has nothing to block: refused, not a keyless block.
+        let keyless = serde_json::json!({"label": "x", "secret": "s"});
+        assert!(!plan_forget_removed(&keyless, owner, 100).write_key_block);
     }
 }

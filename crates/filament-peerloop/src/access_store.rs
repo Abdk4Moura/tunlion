@@ -3643,6 +3643,14 @@ impl SharedAccessStore {
             .is_cut(peer)
     }
 
+    /// Lock-free: does `objects` carry at least one object this store does
+    /// not hold (by hash, from the published held set; decoded, not verified)?
+    /// A gossip push of new content is never held behind the rate limit.
+    pub fn carries_unheld(&self, objects: &[Vec<u8>]) -> bool {
+        let held = self.held_hashes.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        objects.iter().any(|raw| Signed::decode(raw).is_ok_and(|s| !held.contains(&s.hash())))
+    }
+
     /// Lock-free loop-side precheck for a rate-limited gossip message: inspects
     /// only index 0 of `GossipMsg::Objects` (no signature check on the loop)
     /// and returns that single candidate object only when it is a safety object
@@ -4421,7 +4429,13 @@ impl PersistentAccessStore {
             return Ok(());
         }
         let Some(config_dir) = self.dir.parent() else { return Ok(()) };
-        crate::recv::store::DeviceStore::open(config_dir).retire_pairings_for_keys(&keys)?;
+        let devices = crate::recv::store::DeviceStore::open(config_dir);
+        // Only a member reaches members as members: a device that is not one
+        // keeps its pairings (the one test, over the store held here).
+        if !devices.this_device_is_member_of(self, now_utc_secs()) {
+            return Ok(());
+        }
+        devices.retire_pairings_for_keys(&keys)?;
         Ok(())
     }
 
@@ -6597,7 +6611,7 @@ mod tests {
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let root = owner_fingerprint(&phrase_pk);
-        let (_a_kp, a_dev) = gen_ed25519();
+        let (a_kp, a_dev) = gen_ed25519();
         let (_b_kp, b_dev) = gen_ed25519();
         let (_c_kp, c_dev) = gen_ed25519();
         let (_d_kp, d_dev) = gen_ed25519();
@@ -6609,9 +6623,15 @@ mod tests {
         let enrol_a = sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None });
         let enrol_b = sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None });
         let enrol_c = sign_phrase(&phrase, Object::Enrol { device: c_dev, until: None, name: None });
+        // This device is a_dev, an enrolled member (its certificate record says
+        // which device it is): only a member retires a pairing.
         let paired = |dir: &TempDir| {
             let rec = |k: &DeviceKey, l: &str| serde_json::json!({"label": l, "secret": format!("s-{l}"), "deviceKey": hex::encode(k)});
             crate::recv::store::write_devices_json(&dir.0, serde_json::to_vec(&vec![rec(&c_dev, "c"), rec(&d_dev, "d")]).unwrap()).unwrap();
+            let cert = filament_id::DeviceCert::certify_with(&a_kp, a_dev, 1, u64::MAX / 2).unwrap();
+            crate::recv::store::DeviceStore::open(&dir.0)
+                .write_local_device_cert_record(&serde_json::json!({"name": "a", "cert": cert.to_json()}))
+                .unwrap();
         };
         let held = |dir: &TempDir| {
             let store = crate::recv::store::DeviceStore::open(&dir.0);
@@ -6644,6 +6664,37 @@ mod tests {
         let push = GossipMsg::Objects { root, objects: vec![enrol_c.encode()] };
         ps.apply_gossip(Some(&b_dev), Some(&a_dev), GossipPeerScope::OwnerEnrolled, push, 500).unwrap();
         assert_eq!(held(&dir), (false, true), "apply_gossip");
+    }
+
+    /// A device that is not itself a member (a runner box that took its owner's
+    /// mesh, not enrolled) keeps its pairing to the owner's device when the
+    /// mesh's Enrol of that device arrives: only a member reaches members as
+    /// members.
+    #[test]
+    fn a_non_member_box_keeps_its_pairing() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_a_kp, owner_dev) = gen_ed25519();
+        let (box_kp, box_dev) = gen_ed25519();
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        let enrol_owner = sign_phrase(&phrase, Object::Enrol { device: owner_dev, until: None, name: None });
+        let dir = TempDir::new("nonmember-box");
+        let rec = serde_json::json!([{"label": "owner", "secret": "s-owner", "deviceKey": hex::encode(owner_dev)}]);
+        crate::recv::store::write_devices_json(&dir.0, serde_json::to_vec(&rec).unwrap()).unwrap();
+        let cert = filament_id::DeviceCert::certify_with(&box_kp, box_dev, 1, u64::MAX / 2).unwrap();
+        crate::recv::store::DeviceStore::open(&dir.0)
+            .write_local_device_cert_record(&serde_json::json!({"name": "box", "cert": cert.to_json()}))
+            .unwrap();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_many_raw(&[genesis.encode(), mesh.encode(), enrol_owner.encode()]).unwrap();
+        let store = crate::recv::store::DeviceStore::open(&dir.0);
+        assert!(store.pairing_for_key(&owner_dev).is_some(), "a non-member box keeps its pairing to the owner's device");
     }
 
     /// A fingerprint that ASKS for the receiver's own is answered even when

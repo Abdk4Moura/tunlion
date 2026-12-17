@@ -1,5 +1,5 @@
 {
- "total": 578,
+ "total": 576,
  "files": {
   ".github/workflows/android.yml": 4,
   ".github/workflows/ci-dogfood.yml": 3,
@@ -39,7 +39,7 @@
   "cli/tests/exec-stream-gates.sh": 5,
   "cli/tests/expiry-race-gates.sh": 2,
   "cli/tests/fixture-cleanup-gates.sh": 8,
-  "cli/tests/fleet-automesh-gates.sh": 14,
+  "cli/tests/fleet-automesh-gates.sh": 13,
   "cli/tests/fleet-cert-gates.sh": 14,
   "cli/tests/fleet-send-serverless-gates.sh": 5,
   "cli/tests/forward-refusal-gates.sh": 8,
@@ -88,7 +88,6 @@
   "cli/tests/shell-exit-gates.sh": 4,
   "cli/tests/shell-gates.sh": 2,
   "cli/tests/shell-hangup-gates.sh": 9,
-  "cli/tests/sibling-shell-refusal-gates.sh": 1,
   "cli/tests/signaling-freeze-gates.sh": 6,
   "cli/tests/ssh-gates.sh": 3,
   "cli/tests/state-ux-gates.sh": 2,

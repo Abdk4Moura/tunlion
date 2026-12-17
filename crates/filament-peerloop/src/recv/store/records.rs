@@ -599,3 +599,54 @@ pub const LABEL_FIELD: &str = filament_id::RECORD_LABEL_FIELD;
 pub fn set_record_label(record: &mut Value, label: &str) {
     record[LABEL_FIELD] = json!(label);
 }
+
+/// Bind the record `name`, stored with `secret` by an enrolling ceremony, to
+/// the device key that ceremony enrolled: the record's one stored key
+/// ([`record_key`]), with no certificate (the store's signed `Enrol` is what
+/// makes the device a member; the record only names the key its pair secret
+/// stands for). Refused when `name` holds another secret, already holds a
+/// different key, or another record holds this key (one key, one pairing).
+/// A bound record is no longer pending. Pure.
+pub fn bind_enrolled_key(arr: &mut [Value], name: &str, secret: &str, key: &[u8; 32]) -> anyhow::Result<()> {
+    let incoming = hex::encode(key);
+    if arr.iter().any(|d| record_label(d) != Some(name) && record_key_hex(d) == Some(incoming.as_str())) {
+        anyhow::bail!("another record already holds that device key");
+    }
+    let Some(existing) = arr.iter_mut().find(|d| record_label(d) == Some(name)) else {
+        anyhow::bail!("no record '{name}'");
+    };
+    if existing["secret"].as_str() != Some(secret) {
+        anyhow::bail!("'{name}' is not the record this ceremony stored");
+    }
+    if record_key_hex(existing).is_some_and(|k| k != incoming) {
+        anyhow::bail!("'{name}' already holds another device key");
+    }
+    existing["deviceKey"] = json!(incoming);
+    if let Some(o) = existing.as_object_mut() {
+        o.remove("pendingSince");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod bind_enrolled_key_tests {
+    use super::*;
+
+    #[test]
+    fn an_enrolled_record_is_bound_to_its_key_and_no_other() {
+        let k = [0x42u8; 32];
+        let mut arr = vec![json!({"label": "spoke", "secret": "s1", "pendingSince": 1})];
+        bind_enrolled_key(&mut arr, "spoke", "s1", &k).unwrap();
+        assert_eq!(record_key(&arr[0]), Some(k));
+        assert!(arr[0].get("pendingSince").is_none(), "a bound record is no longer pending");
+        assert!(arr[0].get("deviceCert").is_none(), "no certificate is written");
+        // Idempotent for the same key; another key is refused.
+        bind_enrolled_key(&mut arr, "spoke", "s1", &k).unwrap();
+        assert!(bind_enrolled_key(&mut arr, "spoke", "s1", &[7; 32]).is_err());
+        // Another secret: not this ceremony's record.
+        assert!(bind_enrolled_key(&mut arr, "spoke", "other", &k).is_err());
+        // One key, one pairing.
+        arr.push(json!({"label": "twin", "secret": "s2"}));
+        assert!(bind_enrolled_key(&mut arr, "twin", "s2", &k).is_err());
+    }
+}

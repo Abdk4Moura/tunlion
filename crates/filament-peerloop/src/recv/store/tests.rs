@@ -2121,6 +2121,10 @@ mod enrolled_keys_are_not_paired {
             ps.insert_signed(&Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec())).unwrap();
         }
         ps.mark_setup_complete_and_activate(&ME).unwrap();
+        // This device is ME, an enrolled member: only a member retires a pairing.
+        DeviceStore::open(&dir)
+            .write_local_device_cert_record(&serde_json::json!({"name": "me", "cert": cert_for(ME).to_json()}))
+            .unwrap();
         dir
     }
 

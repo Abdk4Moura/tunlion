@@ -389,6 +389,12 @@ impl RecvLoop<'_> {
                     }
                     Ok(ok) if ports.identity.device_cert_revoked(&ok.device_pub) => {
                         fleet_unlisted_hellos.remove(&pid);
+                        // A removed key that also claims another record's name
+                        // is a squat too, and is named one: the transplant
+                        // refusal applies before the removal refuses it.
+                        if let Some(shown) = claimed_name_taken(ports.store.as_ref(), &ok.claimed_name) {
+                            log.critical(&name_taken_line(&shown));
+                        }
                         log.debug(&format!(
                             "fleet-hello from {pid} refused: device revoked (device {})",
                             hex::encode(ok.device_pub)
@@ -640,22 +646,9 @@ impl RecvLoop<'_> {
                                 // the same length the other network-supplied
                                 // strings get: the name is peer-controlled, and
                                 // an unbounded one would be a log/record flood.
-                                let shown: String = ports
-                                    .store
-                                    .sanitize_device_name(&shown)
-                                    .chars()
-                                    .take(64)
-                                    .collect();
-                                // A claimed name matching an EXISTING record
-                                // is never indexed under. The store pin
-                                // below would refuse the write anyway; this
-                                // refuses before attempting it and never
-                                // binds the link to the name.
-                                let name_taken = ports
-                                    .store
-                                    .devices_records()
-                                    .iter()
-                                    .any(|d| crate::recv::store::record_label(&d) == Some(shown.as_str()));
+                                let taken = claimed_name_taken(ports.store.as_ref(), &shown);
+                                let name_taken = taken.is_some();
+                                let shown: String = taken.unwrap_or_else(|| bounded_claim(ports.store.as_ref(), &shown));
                                 fhello_outcome = format!(
                                     "outcome=admitted why=unindexed-no-cert name={:?}",
                                     shown
@@ -674,9 +667,7 @@ impl RecvLoop<'_> {
                                     // STABLE TOKEN first so gates and log
                                     // pipelines match on structure rather than on
                                     // prose that a later edit may reword.
-                                    log.critical(&format!(
-                                        "l2: refuse reason=name-taken claimed='{shown}' existing='{shown}' (this is not the device paired under that name)"
-                                    ));
+                                    log.critical(&name_taken_line(&shown));
                                 } else if let Some(cert) =
                                     identity::DeviceCert::from_json(&v["cert"])
                                 {
@@ -1521,4 +1512,30 @@ mod sibling_name_tests {
         assert_eq!(sibling_name(Some(&names), &other, None), (None, true));
         assert_eq!(sibling_name(None, &k, None), (None, false), "no snapshot: claim nothing");
     }
+}
+
+/// A peer-claimed name as the store keys it: sanitized, and bounded to the
+/// same length the other network-supplied strings get (the name is
+/// peer-controlled, and an unbounded one would be a log/record flood).
+fn bounded_claim(store: &dyn crate::recv::ports::RecvStore, claimed: &str) -> String {
+    store.sanitize_device_name(claimed).chars().take(64).collect()
+}
+
+/// The claimed name, as the store keys it, when an EXISTING record holds it:
+/// a hello is never indexed under it (the transplant refusal). The one rule,
+/// for an admitted hello and for a removed key's.
+fn claimed_name_taken(store: &dyn crate::recv::ports::RecvStore, claimed: &str) -> Option<String> {
+    let shown = bounded_claim(store, claimed);
+    store
+        .devices_records()
+        .iter()
+        .any(|d| crate::recv::store::record_label(d) == Some(shown.as_str()))
+        .then_some(shown)
+}
+
+/// The transplant refusal: a REFUSAL, not chatter (a peer tried to take over
+/// another device's identity), with a STABLE TOKEN first so gates and log
+/// pipelines match on structure rather than on prose.
+fn name_taken_line(shown: &str) -> String {
+    format!("l2: refuse reason=name-taken claimed='{shown}' existing='{shown}' (this is not the device paired under that name)")
 }

@@ -1881,7 +1881,16 @@ async fn pair_with_purpose(
                             // dials on the secret and judges on the certificate, and a
                             // row holding only one of them is either unreachable or
                             // "uncertified, trusted in full".
-                            if let Some((_, _)) = issued_mesh_enrol.as_ref() {
+                            if let Some((dpub, _)) = issued_mesh_enrol.as_ref() {
+                                // The record names the key this ceremony
+                                // enrolled (the one the owner compared and
+                                // signed the Enrol for): a link that proves the
+                                // record's pair secret is that device. It keeps
+                                // no certificate; the store's Enrol is the
+                                // membership.
+                                crate::devices_store::store()
+                                    .devices_bind_enrolled_key(&n, &sec, dpub)
+                                    .context("record the enrolled device's key")?;
                                 if !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed) {
                                     if let Err(e) = crate::devices_store::store().devices_mark_invited_as(&n, "device") {
                                         ui::debug(&format!("enrol: could not record the device as yours: {e}"));

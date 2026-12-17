@@ -132,17 +132,11 @@ impl RecvLoop<'_> {
                     return Ok(());
                 }
             }
-            let (idev_known, proven) = conn
-                .link(&pid)
-                .map(|l| {
-                    (
-                        // claimed_key: a challenge is issued while the key is unproven, so it must see the claim.
-                        l.claimed_key().is_some(),
-                        l.is_proven(),
-                    )
-                })
-                .unwrap_or((false, false));
-            if !proven && !idev_known {
+            // A key the link only claims (inferred from its record by the
+            // pair secret) is not proven: the challenge goes to every link
+            // whose key is unproven, known or not.
+            let proven = conn.link(&pid).is_some_and(|l| l.is_proven());
+            if !proven {
                 ports
                     .identity
                     .issue_proven_challenge_and_hold(

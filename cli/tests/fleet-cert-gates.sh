@@ -25,20 +25,20 @@
 #   spoke:  tunlion up                        the second daemon
 #
 # Nothing is hand-provisioned: no secret is written by this script, no
-# certificate is fabricated. `assert_certified` (in lib/fixture.sh) proves
+# certificate is fabricated. `assert_enrolled` (in lib/fixture.sh) proves
 # that before any gate runs. What the spoke may do on the owner is an
 # owner-proof grant in the owner's access store (enroll_delegate's --allow,
 # through lib/access.sh); the cut is an owner-proof Freeze of the spoke.
 #
 # Gates:
-#   enrolment x3  both ends resolved a certified identity (lib/fixture.sh)
+#   enrolment x3  the owner's store enrols the spoke, read at both ends (lib/fixture.sh)
 #   A   POSITIVE exec    -- the certified spoke runs a remote command, rc=0
 #   A2  POSITIVE shell   -- and opens a remote shell (the pty path)
 #   A3  POSITIVE ssh     -- and the owner answers its `shell --ssh` bootstrap
 #       (host keys sent; nothing is written on the owner)
 #   (the owner freezes the spoke)
 #   C   NEGATIVE exec    -- refused, nonzero, "revoked" on both ends
-#   D   NEGATIVE shell   -- refused, nonzero, owner names the reason
+#   D   NEGATIVE shell   -- refused, nonzero, for the freeze (locally or by the owner)
 #   E   NEGATIVE ssh     -- `shell --ssh` refused with the revoked reason and
 #       NO further host keys are sent
 #   F   no ssh key was installed anywhere by A3/E (authorized_keys byte-equal)
@@ -186,7 +186,7 @@ start_spoke "$DS" "$SPOKE"
 sleep 6
 
 say "enrolment: a certified fleet relationship, built by the product"
-assert_certified "$DA" "$DS" "$SPOKE"
+assert_enrolled "$DA" "$DS" "$SPOKE"
 
 # ===================================================================== GATE A ==
 say "A: certified spoke runs a remote command"
@@ -254,6 +254,14 @@ access_freeze "$DA" "$DS" >"$WORK/revoke.log" 2>&1 \
 # The owner names a freeze as "frozen or removed in access store" (it closes
 # the link and refuses the hello); a NEW such line must follow each attempt.
 frozen_count() { grep -c "frozen or removed in access store" "$1" 2>/dev/null || true; }
+# The freeze reaches the spoke's own store too, and a frozen device refuses
+# locally, first, in its own standing's words (Standing::said_of): then the
+# owner never sees the attempt. Either way the refusal names the freeze: said
+# locally ("this device is frozen"), or by the owner (its "frozen or removed"
+# line, the client told "revoked").
+frozen_here() { grep -q "this device is frozen by its owner" "$1"; }
+# Which end refused, for the pass line.
+refused_where() { if frozen_here "$1"; then echo "refused locally: frozen"; else echo "refused by the owner"; fi; }
 say "C: the revoked spoke's exec is refused"
 FZ_C=$(frozen_count "$WORK/up.log")
 OUTC=$(timeout 60 "${S_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo SHOULD-NOT-RUN 2>"$WORK/C.err" </dev/null)
@@ -261,9 +269,8 @@ rcC=$?
 echo "## (exec after revoke) rc=$rcC out='$OUTC'"
 if [ "$rcC" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTC" \
-   && grep -qi "revoked" "$WORK/C.err" \
-   && [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_C" ]; then
-  ok "gateC: the frozen spoke's exec was REFUSED (nonzero, reason on both ends)"
+   && { frozen_here "$WORK/C.err" || { grep -qi "revoked" "$WORK/C.err" && [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_C" ]; }; }; then
+  ok "gateC: the frozen spoke's exec was REFUSED (nonzero, $(refused_where "$WORK/C.err"))"
 else
   echo "-- C.err --"; cat "$WORK/C.err"
   echo "-- owner log --"; grep -i "refused" "$WORK/up.log" | tail -5
@@ -278,8 +285,8 @@ rcD=$?
 echo "## (shell after revoke) rc=$rcD"
 if [ "$rcD" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTD" \
-   && [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_D" ]; then
-  ok "gateD: the frozen spoke's shell was REFUSED (nonzero, owner names the reason)"
+   && { frozen_here "$WORK/D.err" || [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_D" ]; }; then
+  ok "gateD: the frozen spoke's shell was REFUSED (nonzero, $(refused_where "$WORK/D.err"))"
 else
   echo "-- D.err --"; cat "$WORK/D.err"
   echo "-- owner log --"; grep -i "refused" "$WORK/up.log" | tail -5
@@ -305,9 +312,9 @@ SENT_AFTER=$(grep -c "l2: ssh host keys sent to '$SPOKE'" "$WORK/up.log")
 echo "## (ssh bootstrap after revoke) rc=$rcE answers=$SENT_BEFORE -> $SENT_AFTER"
 if [ "$rcE" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" "$WORK/E.out" \
-   && tail -n +"$E_OWNER_START" "$WORK/up.log" | grep -qE "(frozen or removed in access store|shell bootstrap refused: ($SPOKE|<unverified>): (device revoked|identity-not-proven))" \
+   && { frozen_here "$WORK/E.err" || tail -n +"$E_OWNER_START" "$WORK/up.log" | grep -qE "(frozen or removed in access store|shell bootstrap refused: ($SPOKE|<unverified>): (device revoked|identity-not-proven))"; } \
    && [ "$SENT_AFTER" = "$SENT_BEFORE" ]; then
-  ok "gateE: revoked certificate REFUSED shell --ssh and sent no host keys"
+  ok "gateE: revoked certificate REFUSED shell --ssh and sent no host keys ($(refused_where "$WORK/E.err"))"
 else
   echo "-- E.err --"; tail -5 "$WORK/E.err"
   echo "-- owner log (ssh) --"; grep -i "bootstrap\|host keys" "$WORK/up.log" | tail -5
@@ -370,10 +377,14 @@ DFG="$WORK/$FORGOTTEN"
 enroll_delegate "$FORGOTTEN" --allow transfer
 start_spoke "$DFG" "$FORGOTTEN"
 sleep 4
-FG_PUB=$(python3 -c "import json,sys;print(next((d.get('deviceCert',{}).get('devicePub','') for d in json.load(open('$DA/devices.json')) if d.get('label')=='$FORGOTTEN'),''))" 2>/dev/null)
+FG_PUB=$(python3 -c "import json,sys;print(next(((d.get('deviceKey') or d.get('deviceCert',{}).get('devicePub','')) for d in json.load(open('$DA/devices.json')) if d.get('label')=='$FORGOTTEN'),''))" 2>/dev/null)
 say "FORGET-REVOKES: forgetting a live certificate holder revokes its key and frees the name"
+# Forgetting one of the owner's devices is removing it: a signed Remove with
+# owner proof. From a script the Remove is queued (exit 17) and confirmed with
+# the owner's phrase, as every owner-proof change a gate makes.
 "${O_ENV[@]}" "$BIN" --server "$SERVER" devices forget "$FORGOTTEN" -y >"$WORK/forget.log" 2>&1
 rcFG=$?
+[ "$rcFG" = 17 ] && access_confirm "$DA" >>"$WORK/forget.log" 2>&1 && rcFG=0
 pkill -f "up --dir $WORK/$FORGOTTEN-drop" 2>/dev/null || true
 sleep 2
 FG_OWNER_FROM=$(wc -l <"$OWNER_TRACE" 2>/dev/null || echo 0)
@@ -435,12 +446,12 @@ sleep 5
 # Positive control, read after the settle: the owner must not have admitted
 # the forgotten key on any link since the restart.
 fg_admitted && FG_ADMITTED=1
-FG_REINDEXED=$(python3 -c "import json;print(1 if any(d.get('deviceCert',{}).get('devicePub')=='$FG_PUB' or d.get('label')=='$FORGOTTEN' for d in json.load(open('$DA/devices.json'))) else 0)" 2>/dev/null)
+FG_REINDEXED=$(python3 -c "import json;print(1 if any((d.get('deviceKey') or d.get('deviceCert',{}).get('devicePub'))=='$FG_PUB' or d.get('label')=='$FORGOTTEN' for d in json.load(open('$DA/devices.json'))) else 0)" 2>/dev/null)
 FG_LISTED=$(python3 -c "import json;print(1 if any(e.get('devicePub')=='$FG_PUB' for e in json.load(open('$DA/revoked-keys.json'))) else 0)" 2>/dev/null)
 echo "## forget rc=$rcFG key=${FG_PUB:0:16}... on key list=$FG_LISTED re-indexed after a fresh hello=$FG_REINDEXED (owner refused it=$FG_HELLO, owner admitted it=$FG_ADMITTED)"
 if [ "$rcFG" = "0" ] && [ -n "$FG_PUB" ] \
    && grep -q "Forgot $FORGOTTEN" "$WORK/forget.log" \
-   && grep -qE "key refused for [0-9]+ days?" "$WORK/forget.log" \
+   && grep -qE "key refused for ([0-9]+ days?|good)" "$WORK/forget.log" \
    && [ "$FG_LISTED" = "1" ] && [ "$FG_REINDEXED" = "0" ] && [ "$FG_HELLO" = "1" ] \
    && [ "$FG_HELLO_S" -ge 0 ] && [ "$FG_HELLO_S" -le "$FG_HELLO_BOUND" ] && [ "$FG_RECONNECTS" = "0" ] \
    && [ "$FG_ADMITTED" = "0" ]; then
@@ -457,40 +468,32 @@ else
   bad "gateFORGET-REVOKES: forget of a live certificate holder did not cut it off truthfully (rc=$rcFG listed=$FG_LISTED reindexed=$FG_REINDEXED owner_refused=$FG_HELLO owner_admitted=$FG_ADMITTED after=${FG_HELLO_S}s bound=${FG_HELLO_BOUND}s reconnects=$FG_RECONNECTS)"
 fi
 pkill -f "up --dir $WORK/$FORGOTTEN-again-drop" 2>/dev/null || true
-# The impostor shape these gates need, "valid cert, no record, NOT revoked",
-# can no longer be produced by `devices forget` (above: it revokes the key).
-# Build it the way forget used to: drop the record from the store under the
-# same devices.json.lock flock the CLI and daemon take, with the same atomic
-# owner-only replace. Fixture setup only; nothing asserted below changes.
-# The impostor's device key, read before its record is dropped: the owner's
+# The impostor: one of the owner's devices that was forgotten. Forgetting one
+# of the owner's devices IS removing it (a signed Remove with owner proof, its
+# key refused for good), so its hello is refused as removed; when it also
+# claims the victim's name, the transplant refusal applies too. An enrolled
+# device whose record was merely dropped would be re-indexed under its own
+# signed name, a member as before, and test nothing.
+# The impostor's device key, read before its record goes: the owner's
 # verdict lines name it, which is how a dump tells the impostor's own hello
 # from the victim's (both claim the same name).
 NOT_EXERCISED=0
 NOT_EXERCISED_LIST=()
-MALLORY_PUB=$(python3 -c "import json;print(next((d.get('deviceCert',{}).get('devicePub','') for d in json.load(open('$DA/devices.json')) if d.get('label')=='$MALLORY'),''))" 2>/dev/null)
-python3 - "$DA" "$MALLORY" <<'PY'
-import fcntl, json, os, sys, tempfile
-d, name = sys.argv[1], sys.argv[2]
-with open(os.path.join(d, "devices.json.lock"), "a+") as lk:
-    fcntl.flock(lk, fcntl.LOCK_EX)
-    p = os.path.join(d, "devices.json")
-    arr = [r for r in json.load(open(p)) if r.get("name") != name]
-    fd, tmp = tempfile.mkstemp(dir=d)
-    with os.fdopen(fd, "w") as f:
-        json.dump(arr, f, indent=2)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, p)
-PY
+MALLORY_PUB=$(python3 -c "import json;print(next(((d.get('deviceKey') or d.get('deviceCert',{}).get('devicePub','')) for d in json.load(open('$DA/devices.json')) if d.get('label')=='$MALLORY'),''))" 2>/dev/null)
+"${O_ENV[@]}" "$BIN" --server "$SERVER" devices forget "$MALLORY" -y >"$WORK/forget-mallory.log" 2>&1
+[ $? = 17 ] && access_confirm "$DA" >>"$WORK/forget-mallory.log" 2>&1
+grep -q "Forgot $MALLORY" "$WORK/forget-mallory.log" \
+  || fixture_die "setup: forgetting the impostor failed: $(tail -3 "$WORK/forget-mallory.log" | tr '\n' ' ')"
 sleep 2
 # Stable fields only (timestamps/last_seen drift between snapshots, so a
 # whole-record comparison would fail spuriously).
 python3 - "$DA/devices.json" "$SPOKE" "$MALLORY" >"$WORK/victim.before" <<'PY'
 import json,sys
 arr=json.load(open(sys.argv[1]))
-rec={d.get("name"):d for d in arr}
+rec={d.get("label", d.get("name")):d for d in arr}
 v=rec.get(sys.argv[2]) or {}
 print(json.dumps({
-  "victim_pub":v.get("deviceCert",{}).get("devicePub"),
+  "victim_pub":(v.get("deviceKey") or v.get("deviceCert",{}).get("devicePub")),
   "victim_ceiling":v.get("principalCeiling"),
   "victim_revoked":v.get("certRevoked",False),
   "mallory_absent":sys.argv[3] not in rec,
@@ -562,10 +565,10 @@ run_impostor_variant() {
   python3 - "$DA/devices.json" "$SPOKE" "$MALLORY" "$WORK/victim.before" >"$WORK/victim.$tag.after" <<'PY'
 import json,sys
 arr=json.load(open(sys.argv[1]))
-rec={d.get("name"):d for d in arr}
+rec={d.get("label", d.get("name")):d for d in arr}
 v=rec.get(sys.argv[2]) or {}
 now=json.dumps({
-  "victim_pub":v.get("deviceCert",{}).get("devicePub"),
+  "victim_pub":(v.get("deviceKey") or v.get("deviceCert",{}).get("devicePub")),
   "victim_ceiling":v.get("principalCeiling"),
   "victim_revoked":v.get("certRevoked",False),
   "mallory_absent":sys.argv[3] not in rec,
@@ -702,6 +705,8 @@ fi
 # ================================================================== GATE RESTART-B
 # A second spoke granted files only: exec must be refused with the engine's
 # no-grant reason, proving the grant (not mere membership) is what authorizes.
+# alpha is a primary device, so the engine's no-grant reason is OwnerShell
+# (access_gate: "it opens a shell only to a device granted one on it").
 SPOKE2=spoke2
 DS2="$WORK/$SPOKE2"
 enroll_delegate "$SPOKE2" --allow transfer
@@ -713,7 +718,7 @@ rcAB=$?
 echo "## (authoritative uncovered exec) rc=$rcAB out='$OUTAB'"
 if [ "$rcAB" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTAB" \
-   && grep -q "shell refused: no grant allows it" "$WORK/up-auth.log"; then
+   && grep -q "shell refused: this is a primary device, and it opens a shell only to a device granted one on it" "$WORK/up-auth.log"; then
   ok "gateRESTART-B: exec without a shell grant refused (no-grant reason, no output)"
 else
   echo "-- AB.err --"; cat "$WORK/AB.err"
@@ -733,14 +738,14 @@ rcAC=$?
 ac_reason_after=$(frozen_count "$WORK/up-auth.log")
 echo "## (authoritative exec after revoke) revoke rc=$rcRevAC exec rc=$rcAC out='$OUTAC' owner revoked-refusals: $ac_reason_before -> $ac_reason_after"
 # A nonzero exit alone is satisfied by any failure (a link that never came up,
-# a timeout). Like gateC, require the reason on both ends: the client says
-# revoked, and the owner logged a new "frozen or removed in access store".
+# a timeout). Like gateC, require the freeze as the reason: said locally by
+# the frozen device, or by the owner (the client told revoked, the owner
+# logging a new "frozen or removed in access store").
 if [ "$rcRevAC" = "0" ] \
    && [ "$rcAC" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTAC" \
-   && grep -qi "revoked" "$WORK/AC.err" \
-   && [ "$ac_reason_after" -gt "$ac_reason_before" ]; then
-  ok "gateRESTART-C: frozen spoke refused after an owner restart (nonzero, reason on both ends)"
+   && { frozen_here "$WORK/AC.err" || { grep -qi "revoked" "$WORK/AC.err" && [ "$ac_reason_after" -gt "$ac_reason_before" ]; }; }; then
+  ok "gateRESTART-C: frozen spoke refused after an owner restart (nonzero, $(refused_where "$WORK/AC.err"))"
 else
   echo "-- revoke-auth.log --"; cat "$WORK/revoke-auth.log"
   echo "-- AC.err --"; cat "$WORK/AC.err"

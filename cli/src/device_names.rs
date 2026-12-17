@@ -641,6 +641,26 @@ pub(crate) fn resolve_arg_in(input: &str, known: &[Known]) -> Result<String> {
     }
 }
 
+/// [`resolve_arg_in`] for a verb that acts on this device's own record of a
+/// device (`devices forget`, `devices rename`): the record's name, not the
+/// address a request goes under. A device whose record holds a certificate is
+/// addressed by its key name, and the record verbs then looked that key name
+/// up as a record name and answered "no device named" for a row `devices`
+/// lists. `record_for_key` is the record named by a certificate key. Pure over
+/// its inputs.
+pub(crate) fn resolve_row_in(
+    input: &str,
+    known: &[Known],
+    record_for_key: impl Fn(&[u8; 32]) -> Option<String>,
+) -> Result<String> {
+    let address = resolve_arg_in(input, known)?;
+    Ok(known
+        .iter()
+        .find(|k| k.addr.as_deref() == Some(address.as_str()))
+        .and_then(|k| k.key.and_then(|key| record_for_key(&key)).or_else(|| Some(k.name.clone())))
+        .unwrap_or(address))
+}
+
 /// Is `name` (as resolved) a device known here only as a member through an
 /// join key: no pair secret, no roster entry? Such a device is reached only
 /// over the link the daemon holds with it.
@@ -780,7 +800,34 @@ pub(crate) fn mount_peer_in(peer: &str, remote_given: bool, known: &[Known]) -> 
     }
 }
 
+/// Does `cmd` reach another device by name? The verbs a cut device is
+/// refused before any name is resolved. Pure.
+pub(crate) fn reaches_a_device(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Shell { peer, .. } | Cmd::Exec { peer, .. } => peer.is_some(),
+        Cmd::Reach { dev, .. } => dev.is_some(),
+        Cmd::Mount { peer, .. } => peer.is_some(),
+        Cmd::Send { to, .. } => to.is_some(),
+        Cmd::Forward { .. } | Cmd::Netcat { .. } | Cmd::Backup { .. } | Cmd::Sync { .. } => true,
+        _ => false,
+    }
+}
+
+/// The refusal a command that reaches another device gets on a device its
+/// owner froze or removed: this device's own standing, in the one sentence
+/// (`Standing::said_of`), read before any name is resolved: a cut device
+/// knows no other device, so "no known device named X" was the wrong reason.
+/// None for any other command or standing. Pure.
+pub(crate) fn own_cut_refusal(cmd: &Cmd, own: Option<(&'static str, String)>) -> Option<String> {
+    reaches_a_device(cmd).then_some(own).flatten().map(|(_, text)| text)
+}
+
 pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -> Result<Cmd> {
+    if reaches_a_device(&cmd) {
+        if let Some(text) = own_cut_refusal(&cmd, own_standing_here()) {
+            return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, text));
+        }
+    }
     let mut cache: Option<Vec<Known>> = None;
     let mut known = || -> Vec<Known> { cache.get_or_insert_with(|| known_labelled(warm.as_ref())).clone() };
     let opt = |v: Option<String>, known: &mut dyn FnMut() -> Vec<Known>| -> Result<Option<String>> {
@@ -835,11 +882,11 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
         }
         Cmd::Devices { action, json } => {
             let action = match action {
-                Some(DevicesAction::Forget { name }) => {
-                    Some(DevicesAction::Forget { name: resolve_arg_in(&name, &known())? })
-                }
+                Some(DevicesAction::Forget { name }) => Some(DevicesAction::Forget {
+                    name: resolve_row_in(&name, &known(), crate::device_view::device_name_for_pub)?,
+                }),
                 Some(DevicesAction::Rename { old, new }) => Some(DevicesAction::Rename {
-                    old: resolve_arg_in(&old, &known())?,
+                    old: resolve_row_in(&old, &known(), crate::device_view::device_name_for_pub)?,
                     new: normalize_new_name(&new)?,
                 }),
                 Some(DevicesAction::Vouch { a, b }) => Some(DevicesAction::Vouch {
@@ -1331,5 +1378,50 @@ fn an_enrol_always_carries_a_name() {
         assert_eq!(shown_in(&key_name, &given), "dovm");
         assert_eq!(shown_in("dovm", &given), "dovm", "a name is shown as it is");
         assert_eq!(shown_in(&key_name, &Default::default()), key_name, "no signed name: the key name stays");
+    }
+}
+
+#[cfg(test)]
+mod row_resolver_tests {
+    use super::*;
+
+    /// A record holding a certificate is addressed by its key name; the record
+    /// verbs must still get the record's own name (revocation-live IB).
+    #[test]
+    fn a_certified_record_resolves_to_its_record_name_for_record_verbs() {
+        let key = [0xcdu8; 32];
+        let known = addressed_by_key(vec![Known { name: "gamma".into(), key: Some(key), addr: None, is_self: false }]);
+        let key_name = filament_peerloop::device_ref::DeviceRef::for_key(&key, None).key_name;
+        assert_eq!(resolve_arg_in("gamma", &known).unwrap(), key_name, "a request goes by key");
+        let rec = |k: &[u8; 32]| (*k == key).then(|| "gamma".to_string());
+        assert_eq!(resolve_row_in("gamma", &known, rec).unwrap(), "gamma");
+        assert_eq!(resolve_row_in(&key_name, &known, rec).unwrap(), "gamma");
+        // A name no record holds is left for the verb to refuse in its words.
+        assert_eq!(resolve_row_in("nobody", &known, rec).unwrap(), "nobody");
+    }
+}
+
+#[cfg(test)]
+mod own_cut_tests {
+    use super::*;
+    use clap::Parser;
+    use filament_peerloop::access_store::Standing;
+
+    fn exec_to(peer: &str) -> Cmd {
+        crate::Cli::try_parse_from(["tunlion", "exec", peer, "--", "true"]).unwrap().cmd.unwrap()
+    }
+
+    /// A frozen device that reaches for another is told it is frozen, not that
+    /// the device it named is unknown (fleet-cert C, D, E).
+    #[test]
+    fn a_frozen_device_is_told_it_is_frozen_before_any_name_is_resolved() {
+        let frozen = Standing::Frozen.word().map(|w| (w, own_standing_sentence(Standing::Frozen).unwrap()));
+        let text = own_cut_refusal(&exec_to("alpha"), frozen.clone()).unwrap();
+        assert!(text.contains("this device is frozen"), "{text}");
+        assert!(!text.contains("no known device"), "{text}");
+        // In good standing, or a command that reaches no device: nothing.
+        assert_eq!(own_cut_refusal(&exec_to("alpha"), None), None);
+        let status = crate::Cli::try_parse_from(["tunlion", "status"]).unwrap().cmd.unwrap();
+        assert_eq!(own_cut_refusal(&status, frozen), None);
     }
 }

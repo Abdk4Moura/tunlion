@@ -464,6 +464,21 @@ impl EnrollmentService {
                 ack["secret"] = json!(secret);
                 ack["device_pub"] = json!(hex::encode(device_pub));
                 ack["max_offline"] = json!(ak.max_offline);
+                // A runner box (an ephemeral device's join) is the owner's to run
+                // jobs on: it gets the mesh's core objects, adopts them, and
+                // grants the owner's devices exactly the invitation's caps
+                // (`own_enrol::adopt_runner`). Without them it serves nobody.
+                if !persistent {
+                    match crate::access_store::PersistentAccessStore::open_shared(self.store.root())
+                        .map_err(|e| e.to_string())
+                        .and_then(|ps| crate::own_enrol::runner_bundle(&ps).map_err(|e| format!("{e:?}")))
+                    {
+                        Ok(bundle) => ack[crate::own_enrol::RUNNER_BUNDLE_FIELD] = bundle,
+                        Err(e) => self.log.say(&format!(
+                            "  the runner {stored_name} gets no access objects ({e}), so it serves none of your devices"
+                        )),
+                    }
+                }
                 let _ = t.send_control(&ack).await;
                 let kind = if persistent {
                     "device"
@@ -711,6 +726,27 @@ pub fn persist_join_ack(
                 .map_err(|e| anyhow::anyhow!("could not record the introduction in the access store: {e}"))?;
         } else {
             bail!("this device's key is not the one the join certificate names; nothing was recorded for the introduction");
+        }
+        // A runner box: root this store in the owner's mesh and grant the
+        // owner's devices exactly what the invitation lists. The bundle's
+        // mesh must be the one whose owner key signed the invitation.
+        if inv.ephemeral && !inv.person {
+            if let Some(bundle) = ack.get(crate::own_enrol::RUNNER_BUNDLE_FIELD) {
+                let kp = key.keypair().map_err(|e| anyhow::anyhow!("{e}"))?;
+                let sign = |m: &[u8]| kp.sign(m).as_ref().to_vec();
+                let verbs = crate::own_enrol::runner_verbs(&ceiling);
+                crate::own_enrol::adopt_runner_in(
+                    store.root(),
+                    overlay_pub,
+                    &sign,
+                    &owner_cert.user_pub,
+                    &verbs,
+                    expires,
+                    bundle,
+                    now_secs(),
+                )
+                .map_err(|e| anyhow::anyhow!("the runner could not take its owner's mesh: {e}"))?;
+            }
         }
         // Fleet rendezvous is optional (an older owner, or a non-persistent
         // join). Its absence is not a failed join; a malformed value is ignored

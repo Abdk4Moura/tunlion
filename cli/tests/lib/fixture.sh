@@ -277,17 +277,17 @@ fs_cli() {  # $1 = seconds, rest = command
 }
 fs_out() { cat "$WORK/fs.out" 2>/dev/null; }
 
-# --- certified fleet pair (two daemons, real enrolment) ----------------------
+# --- enrolled fleet pair (two daemons, real enrolment) -----------------------
 #
-# `enroll_delegate` above stops at the join: it leaves the spoke's certificate
-# on disk but no daemon behind it, and it asserts nothing about whether either
-# end actually RESOLVED an identity. Both matter for any gate about
-# certificates, because a secret-paired link resolves no identity at all, so
+# `enroll_delegate` above stops at the join: it leaves the spoke enrolled but
+# no daemon behind it, and it asserts nothing about whether either end
+# actually RESOLVED an identity. Both matter for any gate about membership,
+# because a secret-paired link resolves no identity at all, so
 # `cert_revoked_for(None)` is false there and a cert-revocation gate written on
 # such a link passes whatever the product does. The two helpers below close
 # that: one brings the spoke's own daemon up (the product topology is two
 # daemons, not a daemon plus a one-shot client), the other asserts the
-# certified relationship BEFORE any gate leans on it.
+# enrolled relationship BEFORE any gate leans on it.
 
 # $1 = spoke config dir, $2 = spoke name. Start the joined device's daemon.
 start_spoke() {
@@ -298,56 +298,64 @@ start_spoke() {
 }
 
 # $1 = owner config dir, $2 = spoke config dir, $3 = spoke name.
-# Three verdicts, all of them about identity rather than reachability:
-#   the owner holds a certificate for the spoke, chained to the owner user key
-#   the spoke holds its own joined certificate under the same user fingerprint
-#   the owner's device list does NOT file the spoke as uncertified
+# Three verdicts, all of them about membership rather than reachability, read
+# from the access store (one mesh per owner: a device is the owner's by the
+# store's signed Enrol, and no certificate is proof of membership):
+#   the owner's store enrols the spoke under the spoke's own device key
+#   the spoke holds the owner's mesh: it files the owner FLEET under the
+#   owner's key, and holds no owner key of its own
+#   the owner's device list files the spoke FLEET, not NEEDS REVIEW
 # The third is the one that catches a harness that "worked" by hand-seeding a
-# pair secret: such a device shows up as "uncertified, trusted in full".
-assert_certified() {
+# pair secret: such a device is not enrolled, and never lists as FLEET.
+assert_enrolled() {
   local odir="$1" sdir="$2" name="$3"
-  local ojson sjson
+  local okey skey ojson sjson
+  okey=$(access_key "$odir"); skey=$(access_key "$sdir")
   ojson=$(env TUNLION_CONFIG_DIR="$odir" "$BIN" id --json 2>/dev/null)
   sjson=$(env TUNLION_CONFIG_DIR="$sdir" "$BIN" id --json 2>/dev/null)
 
+  # `id --json` on an owner lists the devices its store enrolled with owner
+  # proof, each under its device key.
   if printf '%s' "$ojson" | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
-sys.exit(0 if d.get('role')=='owner' and any(x['name']==sys.argv[1] and x.get('devicePub') for x in d.get('devices',[])) else 1)
-" "$name" 2>/dev/null; then
-    ok "enrolment: owner certified '$name' (tunlion id lists its device key)"
+sys.exit(0 if d.get('role')=='owner' and any(x.get('name')==sys.argv[1] and x.get('devicePub')==sys.argv[2] for x in d.get('devices',[])) else 1)
+" "$name" "$skey" 2>/dev/null; then
+    ok "enrolment: the owner's store enrols '$name' under its own device key"
   else
     echo "-- owner id --json --"; printf '%s\n' "$ojson"
-    bad "enrolment: owner holds no certificate for '$name'"
+    bad "enrolment: the owner's store does not enrol '$name' under its key"
   fi
 
-  # The fingerprint is the first 8 hex of the user pubkey on BOTH surfaces
-  # (owner: its own key; joined device: the user_pub inside its certificate),
-  # so comparing them is what proves the spoke's certificate chains to THIS
-  # owner rather than merely existing.
-  if OJ="$ojson" SJ="$sjson" python3 -c "
+  if fleet_tier_is "$sdir" "$okey" FLEET \
+     && SJ="$sjson" python3 -c "
 import json,os,sys
-o=json.loads(os.environ['OJ']); s=json.loads(os.environ['SJ'])
-sys.exit(0 if (s.get('configured') and s.get('role')=='joined-device'
-               and s.get('holdsOwnerSigningKey') is False
-               and s.get('fingerprint') and s['fingerprint']==o.get('fingerprint')) else 1)
+s=json.loads(os.environ['SJ'])
+sys.exit(0 if s.get('configured') and s.get('holdsOwnerSigningKey') is not True else 1)
 " 2>/dev/null; then
-    ok "enrolment: '$name' holds a joined certificate chained to the owner's key"
+    ok "enrolment: '$name' holds the owner's mesh (it files the owner FLEET) and no owner key"
   else
     echo "-- spoke id --json --"; printf '%s\n' "$sjson"
-    bad "enrolment: '$name' did not end up as a joined device"
+    env TUNLION_CONFIG_DIR="$sdir" "$BIN" devices 2>&1 | sed 's/^/    spoke| /' | tail -8
+    bad "enrolment: '$name' is not a member of the owner's mesh"
   fi
 
-  local list
-  list=$(env TUNLION_CONFIG_DIR="$odir" "$BIN" devices 2>&1)
-  if printf '%s' "$list" | grep -q "$name" \
-     && ! printf '%s' "$list" | grep -q "NEEDS REVIEW" \
-     && ! printf '%s' "$list" | grep -qi "uncertified"; then
-    ok "enrolment: owner files '$name' as certified, not 'uncertified, trusted in full'"
+  if fleet_tier_is "$odir" "$skey" FLEET; then
+    ok "enrolment: owner files '$name' FLEET by its store enrolment, not NEEDS REVIEW"
   else
-    echo "-- primary devices --"; printf '%s\n' "$list"
-    bad "enrolment: owner still sees '$name' as uncertified"
+    echo "-- primary devices --"; env TUNLION_CONFIG_DIR="$odir" "$BIN" devices 2>&1
+    bad "enrolment: owner does not file '$name' FLEET"
   fi
+}
+
+# $1 config dir, $2 device key (hex), $3 tier: exit 0 when $1's `devices
+# --json` lists that key, and every row it has for the key is that tier.
+fleet_tier_is() {
+  env TUNLION_CONFIG_DIR="$1" "$BIN" devices --json 2>/dev/null | python3 -c "
+import json,sys
+rows=[r for r in json.load(sys.stdin).get('data',{}).get('devices',[]) if r.get('key')==sys.argv[1]]
+sys.exit(0 if rows and all(r.get('tier')==sys.argv[2] for r in rows) else 1)
+" "$2" "$3" 2>/dev/null
 }
 
 # shellcheck source=cli/tests/lib/ceremony.sh

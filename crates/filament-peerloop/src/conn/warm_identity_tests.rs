@@ -2973,8 +2973,9 @@ async fn direct_adoption_does_not_grant_pair_standing_for_stale_or_revoked_bindi
 /// record decides its key: a key the link carried from before (proven while it
 /// had no name, on the transport it replaces) never survives as proven. A
 /// record holding that same key gives it back as inferred, to be proved again
-/// on the new link; a record holding another key gives that one; a certless
-/// record gives none.
+/// on the new link; a record holding another key gives that one; a record
+/// holding a key and no certificate (a device the code ceremony enrolled)
+/// gives its key, inferred, the same way.
 #[tokio::test]
 async fn a_pair_direct_adoption_takes_the_key_from_the_record() {
     let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
@@ -2983,7 +2984,7 @@ async fn a_pair_direct_adoption_takes_the_key_from_the_record() {
     };
     let (carried, other) = (cert(0x41), cert(0x42));
     for (record, expect) in [
-        (None, None),
+        (None, Some((key_of("peer"), BindingStrength::Inferred))),
         (Some(other.clone()), Some((other.device_pub, BindingStrength::Inferred))),
         (Some(carried.clone()), Some((carried.device_pub, BindingStrength::Inferred))),
     ] {

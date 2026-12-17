@@ -346,7 +346,11 @@ impl RecvLoop<'_> {
             return;
         };
         let mut rate_exempt_candidate: Option<Vec<u8>> = None;
-        if !allow_gossip_rate(&mut self.reads.gossip_rate, &pid) {
+        let cache = self.reads.access_cache.clone();
+        let new_state = gossip_carries_new_state(&msg, &mut self.reads.gossip_last_fp, &pid, |objects| {
+            cache.carries_unheld(objects)
+        });
+        if !allow_gossip_rate(&mut self.reads.gossip_rate, &pid) && !new_state {
             let Some(candidate) = self
                 .reads
                 .access_cache
@@ -450,6 +454,12 @@ impl RecvLoop<'_> {
                 } else {
                     Vec::new()
                 };
+                // The store on disk now holds what this message carried: the
+                // line a gate waits on (cli/tests/lib/access.sh
+                // access_store_reached) instead of polling the store.
+                if inserted > 0 {
+                    log.note(&format!("access store: {inserted} object(s) applied from {pid}"));
+                }
                 let tamper_alert = match audit {
                     Some(crate::access_store::HistoryAudit::Tampered { seq, kind }) => Some((
                         crate::access_store::device_id(&peer_key),
@@ -791,6 +801,27 @@ pub(in crate::recv::dispatch) fn check_peer_cut(
     access_cache.is_peer_cut(peer_key)
 }
 
+/// Whether a gossip message carries state this peer has not sent before: a
+/// fingerprint that differs from the last one this link sent (a change, or a
+/// member confirming one), or objects this store does not hold yet. Such a
+/// message is never held behind the gossip rate limit: a new owner-signed
+/// change's first push goes at once, and the limit applies only to repeated
+/// gossip of unchanged state. Records the fingerprint. `unheld` says whether
+/// an objects message carries anything not held here.
+pub(in crate::recv::dispatch) fn gossip_carries_new_state(
+    msg: &crate::access_store::GossipMsg,
+    last_fp: &mut HashMap<String, tunlion_objects::Hash>,
+    pid: &str,
+    unheld: impl FnOnce(&[Vec<u8>]) -> bool,
+) -> bool {
+    use crate::access_store::GossipMsg;
+    match msg {
+        GossipMsg::Fingerprint { fp, .. } => last_fp.insert(pid.to_string(), *fp) != Some(*fp),
+        GossipMsg::Objects { objects, .. } => unheld(objects),
+        _ => false,
+    }
+}
+
 pub(in crate::recv::dispatch) fn allow_gossip_rate(
     map: &mut HashMap<String, (Instant, u32)>,
     pid: &str,
@@ -1124,5 +1155,37 @@ mod tests {
         assert_eq!(resolve_peer_device_key(None, None), None);
         assert_eq!(resolve_peer_device_key(Some(member_key), None), Some(member_key));
         assert_eq!(resolve_peer_device_key(None, Some(member_key)), Some(member_key));
+    }
+}
+
+#[cfg(test)]
+mod gossip_limit_tests {
+    use super::*;
+    use crate::access_store::GossipMsg;
+
+    fn fp(byte: u8, want_fp: bool) -> GossipMsg {
+        GossipMsg::Fingerprint { root: [1; 32], fp: [byte; 32], count: 1, history_head: None, want_fp }
+    }
+
+    /// An owner change reaches a live member at once: with the link's gossip
+    /// budget spent, a fingerprint of NEW state (a change, or its confirming
+    /// ask) and objects not held here still pass, while repeated gossip of
+    /// unchanged state stays limited.
+    #[test]
+    fn a_new_change_passes_the_spent_gossip_limit_and_unchanged_state_does_not() {
+        let (mut rate, mut last) = (HashMap::new(), HashMap::new());
+        let admitted = |rate: &mut HashMap<String, (Instant, u32)>, last: &mut HashMap<String, tunlion_objects::Hash>, m: &GossipMsg, unheld: bool| {
+            let new_state = gossip_carries_new_state(m, last, "pid", |_| unheld);
+            allow_gossip_rate(rate, "pid") || new_state
+        };
+        for _ in 0..16 {
+            assert!(admitted(&mut rate, &mut last, &fp(1, false), false));
+        }
+        assert!(!admitted(&mut rate, &mut last, &fp(1, false), false), "unchanged state, budget spent: limited");
+        assert!(admitted(&mut rate, &mut last, &fp(2, true), false), "a changed fingerprint (the change's confirming ask) passes at once");
+        assert!(!admitted(&mut rate, &mut last, &fp(2, true), false), "the same fingerprint again is unchanged state");
+        let objs = GossipMsg::Objects { root: [1; 32], objects: vec![vec![0]] };
+        assert!(admitted(&mut rate, &mut last, &objs, true), "objects not held here pass");
+        assert!(!admitted(&mut rate, &mut last, &objs, false), "objects all held here are limited");
     }
 }

@@ -39,13 +39,17 @@ own_device_by_code() {
   cpids+=($!)
   if _ceremony_wait "$WORK/$tag.owner.log" "press Enter for a generated pair" 30; then
     printf '\r' >&"$ofd"
-    _ceremony_wait "$WORK/$tag.owner.log" "tunlion.net/j#[a-z0-9-]+" 30 \
+    # The character after the code is matched too: a match on bytes as they
+    # arrive could otherwise end inside a code still being written.
+    _ceremony_wait "$WORK/$tag.owner.log" "tunlion.net/j#[a-z0-9-]+[^a-z0-9-]" 30 \
       && code=$(grep -oE "tunlion.net/j#[a-z0-9-]+" "$WORK/$tag.owner.log" | head -1 | sed 's/.*#//')
   fi
   local rc=1
   if [ -n "$code" ]; then
     OWN_CODE=$code
-    jcmd=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$jd" NO_COLOR=1 "$BIN" --server "$SERVER" join "$code")
+    # CEREMONY_JOIN_BIN: the joining device's own binary, when a gate runs it
+    # on another release (fleet-automesh mixed mode).
+    jcmd=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$jd" NO_COLOR=1 "${CEREMONY_JOIN_BIN:-$BIN}" --server "$SERVER" join "$code")
     script -qec "$jcmd" /dev/null <&"$jfd" >"$WORK/$tag.join.log" 2>&1 &
     cpids+=($!)
     _ceremony_wait "$WORK/$tag.owner.log" "Add it\\? \\[y/N\\]" 60 && printf 'y\r' >&"$ofd"

@@ -60,6 +60,9 @@ pub(crate) enum ForgetVerdict {
     /// A live certificate, already revoked: carry the revocation over to the
     /// key list, then remove the record.
     KeepRevocationThenRemove { days_left: u64 },
+    /// One of the owner's devices, removed with owner proof (a signed
+    /// `Remove`) before its record goes: its key is refused for good.
+    Removed,
 }
 
 pub(crate) fn forget_verdict(
@@ -84,6 +87,7 @@ impl ForgetVerdict {
     pub(crate) fn detail(&self) -> Option<String> {
         match self {
             ForgetVerdict::Remove => None,
+            ForgetVerdict::Removed => Some("removed, key refused for good".to_string()),
             ForgetVerdict::RevokeThenRemove { days_left }
             | ForgetVerdict::KeepRevocationThenRemove { days_left } => {
                 Some(format!("key refused for {}", days(*days_left)))
@@ -201,6 +205,13 @@ mod key_revocation_lift_tests {
 /// failure to record it leaves the record (and with it the revocation or the
 /// live certificate) exactly where it was. Returns the facts to print.
 pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
+    forget_device_as(name, now, false)
+}
+
+/// [`forget_device`], for a device the owner has just removed (`removed`):
+/// its record goes and its key is refused for good
+/// (`removal::plan_forget_removed`).
+pub(crate) fn forget_device_as(name: &str, now: u64, removed: bool) -> Result<ForgetOutcome> {
     if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), name).is_none() {
         anyhow::bail!("no device named '{name}', see `tunlion devices`");
     }
@@ -219,13 +230,10 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
     let cert = filament_peerloop::recv::store::record_cert(&record);
     let was_revoked = crate::device_view::record_is_revoked(&record);
     let owner = fleet::my_owner_pub();
-    let plan = removal::plan_removal(
-        &record,
-        cert.as_ref(),
-        owner,
-        RemovalMode::Forget,
-        now,
-    );
+    let plan = match (removed, owner) {
+        (true, Some(owner)) => removal::plan_forget_removed(&record, owner, now),
+        _ => removal::plan_removal(&record, cert.as_ref(), owner, RemovalMode::Forget, now),
+    };
     // The ordering (key block FIRST, then the record LAST) is the shared
     // service's, not this caller's. tunlion keeps no ssh keys anywhere, so a
     // removal has nothing in the system ssh setup to take back.
@@ -235,7 +243,7 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
     // dialled and recognized on the LAN. Presence-key rotation is a separate
     // spec SHOULD; this removes the record now.
     filament_transport::lan::LanStore::new(&crate::settings::config_dir()).forget(name);
-    let verdict = forget_verdict(cert.as_ref(), was_revoked, owner, now);
+    let verdict = if removed { ForgetVerdict::Removed } else { forget_verdict(cert.as_ref(), was_revoked, owner, now) };
     Ok(ForgetOutcome { name: name.to_string(), verdict })
 }
 
