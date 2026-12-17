@@ -22,28 +22,46 @@ fn classify_interface(name: &str) -> &'static str {
 }
 
 pub fn enumerate_interfaces() -> Vec<InterfaceInfo> {
-    let mut out: Vec<InterfaceInfo> = Vec::new();
-    if let Ok(raw) = crate::platform::command("ip").args(["-o", "-4", "addr", "show"]).output() {
-        let text = String::from_utf8_lossy(&raw.stdout);
-        let mut seen: std::collections::HashMap<String, Vec<IpAddr>> = std::collections::HashMap::new();
-        for line in text.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 4 { continue; }
-            let name = parts.iter().skip(1).find(|s| !s.is_empty()).cloned().unwrap_or("");
-            if name.is_empty() || name.contains(':') { continue; }
-            if let Some(ip_pos) = parts.iter().position(|p| *p == "inet") {
-                if let Some(ip_str) = parts.get(ip_pos + 1) {
-                    if let Ok(ip) = ip_str.split('/').next().unwrap_or("").parse::<IpAddr>() {
-                        seen.entry(name.to_string()).or_default().push(ip);
-                    }
-                }
-            }
-        }
-        for (name, ips) in seen {
-            let group = classify_interface(&name).to_string();
-            out.push(InterfaceInfo { name, ips, group });
-        }
-    }
+    let mut out: Vec<InterfaceInfo> = filament_transport::lan::interfaces()
+        .into_iter()
+        .filter_map(|i| {
+            let ips: Vec<IpAddr> = i.addrs.iter().map(|a| a.ip).filter(IpAddr::is_ipv4).collect();
+            (!ips.is_empty()).then(|| {
+                let group = classify_interface(&i.name).to_string();
+                InterfaceInfo { name: i.name, ips, group }
+            })
+        })
+        .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    /// The daemon asks "which interface carries this address" from its async
+    /// workers (the route words of every link it reports). It answered by
+    /// spawning `ip` and waiting for it, on a worker, every time: on dovm that
+    /// was ~2.5 forks a second of a 1 GB process for 20 hours. The local
+    /// interfaces are read from the kernel in-process (`getifaddrs`, the one
+    /// enumerator `filament_transport::lan::interfaces`), never by running a
+    /// program.
+    #[test]
+    fn no_interface_listing_spawns_a_program() {
+        for (file, src) in [
+            ("interact.rs", include_str!("interact.rs")),
+            ("doctor.rs", include_str!("doctor.rs")),
+        ] {
+            let production = src.split("#[cfg(test)]").next().unwrap();
+            for banned in ["command(\"ip\")", "Command::new(\"ip\")", "command(\"ifconfig\")"] {
+                assert!(!production.contains(banned), "{file} lists interfaces by spawning a program: {banned}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_loopback_is_listed_with_its_address() {
+        let ifs = super::enumerate_interfaces();
+        let lo = ifs.iter().find(|i| i.group == "loopback").expect("the loopback interface is listed");
+        assert!(lo.ips.iter().any(|ip| ip.is_loopback()), "{:?}", lo.ips);
+    }
 }

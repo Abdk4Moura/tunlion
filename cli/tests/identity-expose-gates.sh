@@ -36,16 +36,15 @@ source "$HERE/lib/fixture.sh"
 trap fixture_cleanup EXIT
 start_backend
 
-# $1 dir, $2 name, $3 binary
+# $1 dir, $2 name, $3 binary. The 0.9.1 binary (M1/M2) creates its identity
+# with the verb it has, `init`; the current one has `setup`.
 mkid() {
   mkdir -p "$1"
-  # Each binary makes its identity with its own verb: the build under test has
-  # `setup`, the 0.9.1 release binary (M1/M2) only has `init`.
-  if "$3" setup --help >/dev/null 2>&1; then
-    env TUNLION_CONFIG_DIR="$1" "$3" setup --posture files --primary-device --name "$2" --phrase-out "$1.rec.txt" --yes >/dev/null 2>&1 \
-      || { echo "setup $2 failed"; exit 2; }
-  else
+  if [ -n "$OLD" ] && [ "$3" = "$OLD" ]; then
     env TUNLION_CONFIG_DIR="$1" "$3" init --name "$2" --recovery-file "$1.rec.txt" --yes >/dev/null 2>&1 \
+      || { echo "init $2 failed"; exit 2; }
+  else
+    env TUNLION_CONFIG_DIR="$1" "$3" setup --posture files --primary-device --name "$2" --phrase-out "$1.rec.txt" --yes >/dev/null 2>&1 \
       || { echo "init $2 failed"; exit 2; }
   fi
 }

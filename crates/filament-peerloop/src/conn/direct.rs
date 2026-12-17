@@ -1848,7 +1848,17 @@ impl Conn {
     /// open race). Only fires for a peer we are actually serving on relay
     /// (`relay_committed` + a live link) and only when the prober is enabled and
     /// relay isn't forbidden, otherwise the probe offer is ignored.
-    pub async fn answer_upgrade_probe(&mut self, pid: &str) {
+    ///
+    /// What the answer dials with is the link's pair binding, or, for a fleet
+    /// sibling (a certified device of the owner, never paired here), the fleet
+    /// name and rendezvous secret `fleet_rv` that the dispatch layer holds,
+    /// kept on the probe and never written onto the link. A fleet link counts
+    /// only once its hello proved a device key. This is the answering half of
+    /// the same rule `tick_upgrade_prober` applies to this end's own probes: a
+    /// plain fleet dial is held back by the peer's cooldown hint, so without
+    /// the probe the answer armed nothing and the peer's probe timed out every
+    /// cycle (#892 gate F4-F6).
+    pub async fn answer_upgrade_probe(&mut self, pid: &str, fleet_rv: Option<&str>) {
         if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
             return;
         }
@@ -1860,31 +1870,43 @@ impl Conn {
         if self.direct_cooldown_for(pid, None).is_some() {
             return;
         }
+        let fleet_dial = self.links.get(pid).and_then(|l| {
+            let proved = l.identity_binding == BindingStrength::Proven && l.identity_device_pub.is_some();
+            (l.expected_secret.is_none() && proved)
+                .then_some(fleet_rv)
+                .flatten()
+                .map(|rv| (FLEET_LINK_NAME.to_string(), rv.to_string()))
+        });
         if !self.resil.relay_committed.contains(pid) {
             // The peer is serving us on WebRTC and probing for direct (its own
             // ladder escalated, or its #892 flap cooldown ended), but this end
             // never committed. Join its upgrade: without our transport-offer
             // the simultaneous-open race cannot complete, and the peer would
             // probe forever. Same commitment and verify window as our own.
-            // Only over a link whose pair-proof verified (`verified_name`):
-            // a binding alone is a hypothesis, and a peer that never proved
-            // it must not be able to commit us, again and again, by probing.
+            // Only over a link whose identity is proven: a pair link whose
+            // pair-proof verified (`verified_name`), or a fleet link whose
+            // hello proved a device key. A binding alone is a hypothesis, and
+            // a peer that never proved it must not be able to commit us, again
+            // and again, by probing.
             let joinable = self.upgrade_eligible()
                 && self.links.get(pid).is_some_and(|l| {
                     !l.direct
-                        && l.expected_secret.is_some()
-                        && l.verified_name.is_some()
                         && l.transport.as_ref().is_some_and(|t| !t.is_dead())
+                        && ((l.expected_secret.is_some() && l.verified_name.is_some()) || fleet_dial.is_some())
                 });
             if !joinable {
                 return;
             }
             self.resil.relay_committed.insert(pid.to_string());
-            self.resil
+            let up = self
+                .resil
                 .upgrade_probe
                 .entry(pid.to_string())
-                .or_insert_with(super::stall::UpgradeProbe::armed)
-                .joined = true;
+                .or_insert_with(super::stall::UpgradeProbe::armed);
+            up.joined = true;
+            if up.fleet_dial.is_none() {
+                up.fleet_dial = fleet_dial.clone();
+            }
             self.log.debug(&format!(
                 "tunlion: UPGRADE-JOIN peer={pid}: answering the peer's direct probe beside our WebRTC link"
             ));
@@ -1892,7 +1914,11 @@ impl Conn {
         if self.direct_pending.contains_key(pid) {
             return; // our own probe is already in flight, its race will consume the offer
         }
-        let known = self.links.get(pid).and_then(|l| l.expected_secret.clone());
+        let known = self
+            .links
+            .get(pid)
+            .and_then(|l| l.expected_secret.clone())
+            .or_else(|| self.resil.upgrade_probe.get(pid).and_then(|u| u.fleet_dial.clone()));
         if let Some((name, secret)) = known {
             self.start_upgrade_probe(pid, &name, &secret).await;
         }

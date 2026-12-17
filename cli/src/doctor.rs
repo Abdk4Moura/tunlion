@@ -980,36 +980,25 @@ struct Iface {
 }
 
 /// List local interface IPs, flagging tailscale/vpn interfaces (a common
-/// direct-path confounder). Uses `ip -o addr` (Linux) and falls back to parsing
-/// minimally; on no tool, returns empty (the report just says "unknown").
+/// direct-path confounder). Read from the kernel in-process (the transport's
+/// one interface enumerator), never by running a program: the daemon asks
+/// this from async workers. Empty where there is no enumerator (the report
+/// then says "unknown").
 fn list_interfaces() -> Vec<Iface> {
     let mut out = Vec::new();
-    // `ip -o addr show` is universal on the Linux hosts this runs on. One line
-    // per address: "<idx>: <ifname> <family> <addr>/<prefix> ...".
-    let Ok(o) = crate::platform::command("ip").args(["-o", "addr", "show"]).output() else {
-        return out;
-    };
-    let text = String::from_utf8_lossy(&o.stdout);
-    for line in text.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        // f[1]=ifname, f[2]=family (inet/inet6), f[3]=addr/prefix
-        if f.len() < 4 {
+    for i in filament_transport::lan::interfaces() {
+        if i.name == "lo" {
             continue;
         }
-        let name = f[1].to_string();
-        if name == "lo" {
-            continue;
+        for a in &i.addrs {
+            // Skip link-local addresses (fe80::/10): noise that never carries a
+            // connect. We keep global IPv6 + all IPv4 (including RFC1918/CGNAT, which
+            // are exactly the direct-path signal the report wants).
+            if is_link_local(&a.ip) {
+                continue;
+            }
+            out.push(Iface { name: i.name.clone(), ip: a.ip, vpn: is_vpn_iface(&i.name) });
         }
-        let addr_part = f[3].split('/').next().unwrap_or("");
-        let Ok(ip) = addr_part.parse::<std::net::IpAddr>() else { continue };
-        // Skip link-local addresses (fe80::/10): noise that never carries a
-        // connect. We keep global IPv6 + all IPv4 (including RFC1918/CGNAT, which
-        // are exactly the direct-path signal the report wants).
-        if is_link_local(&ip) {
-            continue;
-        }
-        let vpn = is_vpn_iface(&name);
-        out.push(Iface { name, ip, vpn });
     }
     out
 }
@@ -1036,7 +1025,7 @@ fn is_vpn_iface(name: &str) -> bool {
 
 fn iface_summary(ifaces: &[Iface]) -> String {
     if ifaces.is_empty() {
-        return ui::paint(Tone::Dim, "unknown (no `ip` tool)");
+        return ui::paint(Tone::Dim, "unknown (no interface list)");
     }
     let parts: Vec<String> = ifaces
         .iter()
