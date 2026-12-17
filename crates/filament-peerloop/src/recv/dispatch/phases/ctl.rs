@@ -7,82 +7,50 @@ impl RecvLoop<'_> {
     /// A request on the control socket, handled as the wait returned it.
     pub(in crate::recv::dispatch) async fn ctl_request(&mut self, req: Option<Req>) {
         let RecvLoop {
-            #[cfg(unix)]
             ref log,
-            #[cfg(unix)]
             ref cleanup,
-            #[cfg(unix)]
             ref host,
             ref mut ports,
             ref mut conn,
-            #[cfg(unix)]
             ref mut sio,
-            #[cfg(unix)]
             ref mut sess,
             ref tx,
             ref mut loop_budget,
-            #[cfg(unix)]
             ref mut l2_enabled,
-            #[cfg(not(unix))]
-            ref mut l2_muxes,
-            #[cfg(unix)]
             ref sync_tasks,
-            #[cfg(unix)]
             ref fleet,
             run: RunArgs {
-                #[cfg(unix)]
                 server,
-                #[cfg(unix)]
                 ref mut dir,
-                #[cfg(unix)]
                 relay,
-                #[cfg(unix)]
-                #[cfg(unix)]
                 ref mut shell_user,
-                #[cfg(unix)]
                 no_proxy_fallback,
-                #[cfg(unix)]
                 ref my_uid,
                 ..
             },
             revoke: Revocation {
-                #[cfg(unix)]
                 ref mut revocation_sweep_now,
-                #[cfg(unix)]
                 ref mut revocation_waiters,
                 ..
             },
             reads: StoreReads {
-                #[cfg(unix)]
                 ref priority_lane,
-                #[cfg(unix)]
                 ref read_lane,
-                #[cfg(unix)]
                 ref access_cache,
-                #[cfg(unix)]
                 ref mut read_seqs,
-                #[cfg(unix)]
                 ref mut held,
-                #[cfg(unix)]
                 ref mut ctl_reads,
-                #[cfg(unix)]
                 ref mut read_losses,
-                #[cfg(unix)]
                 ref mut lane_watch,
-                #[cfg(unix)]
                 ref priority_watch,
-                #[cfg(unix)]
                 ref store_lane,
-                #[cfg(unix)]
                 ref store_watch,
                 ..
             },
             mesh: MeshState {
-                #[cfg(unix)]
                 ref l3,
-                #[cfg(all(unix, feature = "mesh"))]
+                #[cfg(feature = "mesh")]
                 ref l3_verified,
-                #[cfg(unix)]
                 ref mut l3_status_json,
                 ..
             },
@@ -91,12 +59,10 @@ impl RecvLoop<'_> {
         let conn = &mut **conn;
         if let Some(req) = req {
             loop_budget.enter("ctl");
-            #[cfg(unix)]
             loop_budget.event(req.kind.kind());
             // Bootstrap defers its reply (awaits the peer's ack via this
             // loop), so it can't go through the inline handle_warm_req; it
             // stashes the socket in pending_bootstrap instead.
-            #[cfg(unix)]
             {
                 // `tunlion set` live-reconfigure: re-read the changed key
                 // into this loop's live state, then report whether it took
@@ -637,8 +603,6 @@ impl RecvLoop<'_> {
                     start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl);
                 }
             }
-            #[cfg(not(unix))]
-            ports.daemon.warm_req(&conn, &mut *l2_muxes, &tx, req).await;
         }
     }
 
@@ -648,16 +612,12 @@ impl RecvLoop<'_> {
             ref log,
             ref host,
             ref mut ports,
-            #[cfg(unix)]
             ref mut conn,
-            #[cfg(unix)]
             ref tx,
             ref mut devices,
             ref mut loop_budget,
-            #[cfg(unix)]
             ref mut l2_muxes,
             fleet: FleetLinks {
-                #[cfg(unix)]
                 ref mut fleet_verified,
                 ..
             },
@@ -680,7 +640,6 @@ impl RecvLoop<'_> {
             },
             ..
         } = *self;
-        #[cfg(unix)]
         let conn = &mut **conn;
         // Settle sweep: re-drive parked shell-class opens whose link proved
         // since parking (same link AND same device key, else the proof is
@@ -695,7 +654,6 @@ impl RecvLoop<'_> {
         loop_budget.enter("ctl-ready");
         // Requests that arrived while a read was in flight get their own.
         start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl);
-        #[cfg(unix)]
         while let Some((req, view)) = ctl_reads.next_ready() {
             let _view = conn.scope_store_view(Some(view));
             if let ReqKind::FleetRendezvous { name } = req.kind.clone() {

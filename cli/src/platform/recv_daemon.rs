@@ -1,27 +1,19 @@
-//! Portable wrappers for the daemon control operations that only exist on
-//! unix. The branch lives here; the receive adapter calls one function name on
-//! every target (docs/architecture/PLATFORM.md).
+//! Portable wrappers for the daemon control operations. Where a branch is
+//! left (a supervised reload, a mount record) it lives here; the receive
+//! adapter calls one function name on every target
+//! (docs/architecture/PLATFORM.md).
 
 use filament_peerloop::conn::Conn;
 use filament_peerloop::control::Req;
 use filament_peerloop::host::{HostServices, LogSink};
 use std::path::PathBuf;
 
-#[cfg(unix)]
 pub(crate) type PendingBootstraps = filament_peerloop::daemon_ctl::PendingBootstraps;
-#[cfg(not(unix))]
-pub(crate) type PendingBootstraps = ();
 
-#[cfg(unix)]
 pub(crate) async fn warm_bootstrap(conn: &Conn, pending: &mut PendingBootstraps, req: Req) {
     crate::daemon_ctl::handle_warm_bootstrap(conn, pending, req).await
 }
-#[cfg(not(unix))]
-pub(crate) async fn warm_bootstrap(_conn: &Conn, _pending: &mut PendingBootstraps, req: Req) {
-    drop(req);
-}
 
-#[cfg(unix)]
 pub(crate) async fn complete_warm_bootstrap(
     pending: &mut PendingBootstraps,
     pid: &str,
@@ -29,31 +21,17 @@ pub(crate) async fn complete_warm_bootstrap(
 ) {
     crate::daemon_ctl::complete_warm_bootstrap(pending, pid, reply).await
 }
-#[cfg(not(unix))]
-pub(crate) async fn complete_warm_bootstrap(
-    _pending: &mut PendingBootstraps,
-    _pid: &str,
-    _reply: &serde_json::Value,
-) {
-}
 
-#[cfg(unix)]
 pub(crate) fn reap_warm_bootstraps(pending: &mut PendingBootstraps) {
     crate::daemon_ctl::reap_warm_bootstraps(pending)
 }
-#[cfg(not(unix))]
-pub(crate) fn reap_warm_bootstraps(_pending: &mut PendingBootstraps) {}
 
-#[cfg(unix)]
 pub(crate) async fn list_warm(conn: &Conn, req: Req) {
     filament_peerloop::daemon_ctl::handle_list_warm(conn, req).await
 }
-#[cfg(not(unix))]
-pub(crate) async fn list_warm(_conn: &Conn, req: Req) {
-    drop(req);
-}
 
-#[cfg(unix)]
+// The mount handlers answer on every target: the sshfs mount daemon where it
+// is built (unix), else the named "not available in this build" refusal.
 pub(crate) async fn mount(
     req: Req,
     server: &str,
@@ -72,18 +50,7 @@ pub(crate) async fn mount(
     )
     .await
 }
-#[cfg(not(unix))]
-pub(crate) async fn mount(
-    req: Req,
-    _server: &str,
-    _relay: bool,
-    _mounts: &mut crate::DaemonMounts,
-    _last_check: &mut std::time::Instant,
-) {
-    drop(req);
-}
 
-#[cfg(unix)]
 pub(crate) async fn unmount(req: Req, mounts: &mut crate::DaemonMounts) {
     crate::daemon_ctl::handle_unmount(
         req,
@@ -93,12 +60,7 @@ pub(crate) async fn unmount(req: Req, mounts: &mut crate::DaemonMounts) {
     )
     .await
 }
-#[cfg(not(unix))]
-pub(crate) async fn unmount(req: Req, _mounts: &mut crate::DaemonMounts) {
-    drop(req);
-}
 
-#[cfg(unix)]
 pub(crate) async fn list_mounts(req: Req, mounts: &crate::DaemonMounts) {
     crate::daemon_ctl::handle_list_mounts(
         req,
@@ -108,12 +70,7 @@ pub(crate) async fn list_mounts(req: Req, mounts: &crate::DaemonMounts) {
     )
     .await
 }
-#[cfg(not(unix))]
-pub(crate) async fn list_mounts(req: Req, _mounts: &crate::DaemonMounts) {
-    drop(req);
-}
 
-#[cfg(unix)]
 pub(crate) async fn mount_health(req: Req, mounts: &crate::DaemonMounts) {
     crate::daemon_ctl::handle_mount_health(
         req,
@@ -122,10 +79,6 @@ pub(crate) async fn mount_health(req: Req, mounts: &crate::DaemonMounts) {
         crate::host_impl::cli_log().as_ref(),
     )
     .await
-}
-#[cfg(not(unix))]
-pub(crate) async fn mount_health(req: Req, _mounts: &crate::DaemonMounts) {
-    drop(req);
 }
 
 #[cfg(feature = "mount-server")]

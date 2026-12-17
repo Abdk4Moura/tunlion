@@ -1918,18 +1918,11 @@ pub(crate) use recv_daemon::*;
 mod stdin;
 pub(crate) use stdin::{read_stdin_timeout, spawn_stdin, RawStdin};
 
-/// Ask the running daemon for its live L3 state, where this platform has a
-/// control socket. Windows has no unix-domain control socket; there the
-/// PID-checked `l3-state.json` record is the truth instead.
+/// Ask the running daemon for its live L3 state over the control socket.
+/// `None` when no daemon answered; the caller then reads the PID-checked
+/// `l3-state.json` record.
 pub async fn l3_state_over_control() -> Option<serde_json::Value> {
-    #[cfg(unix)]
-    {
-        crate::ctl::try_l3_state().await
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
+    crate::ctl::try_l3_state().await
 }
 
 /// `up --detach` from a caller that captures its output must return: the

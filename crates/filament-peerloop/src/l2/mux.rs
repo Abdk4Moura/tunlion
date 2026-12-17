@@ -1183,7 +1183,7 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
     recheck: Option<StreamRecheck>,
 ) -> StreamEnd {
     // Caller sets TCP_NODELAY where applicable (a unix socket has none); split
-    // generically so the same plumbing serves a TcpStream OR a local UnixStream
+    // generically so the same plumbing serves a TcpStream OR a local control stream
     // (the warm-link reuse path bridges a unix socket to an L2 stream).
     let (rd, wr) = tokio::io::split(sock);
     // `first`: a warm-reuse verify already pulled the first inbound frame off the
@@ -1781,7 +1781,6 @@ mod tests {
         );
         assert!(mux.has_stream(L2_SID_BASE).await, "the holder is untouched");
 
-        #[cfg(unix)]
         {
             let _held = mux.register(L2_SID_BASE | 2).await.expect("held");
             // alloc_sid is at 1 now; take it so the pty open draws 2.
@@ -1837,7 +1836,6 @@ mod tests {
         let v = open_answered_with("connection refused").await;
         assert!(matches!(v, crate::l2::WarmOpen::Refused(ref r) if r.reason == "connection refused"));
 
-        #[cfg(unix)]
         {
             async fn pty_answered_with(reason: &'static str) -> crate::l2::WarmPtyVerdict {
                 let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
@@ -1870,7 +1868,6 @@ mod tests {
         assert!(warm_open_keeps_link(&WarmOpen::Refused(crate::refusal::Refused::plain("no"))));
         assert!(warm_open_keeps_link(&WarmOpen::Unavailable("sid".into())));
         assert!(!warm_open_keeps_link(&WarmOpen::Dead(anyhow::anyhow!("zombie"))));
-        #[cfg(unix)]
         {
             use crate::daemon_ctl::warm_pty_keeps_link;
             use crate::l2::WarmPtyVerdict;
@@ -1892,7 +1889,6 @@ mod tests {
         assert_eq!(mux.live_streams().await, 0);
         assert!(crate::l2::open_stream(&mux, 22).await.is_err());
         assert_eq!(mux.live_streams().await, 0);
-        #[cfg(unix)]
         {
             let verdict = crate::l2::open_pty_stream_verified(
                 &mux, "s", 80, 24, "xterm", "", None, None, Duration::from_millis(50),

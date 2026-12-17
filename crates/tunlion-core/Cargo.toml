@@ -65,6 +65,7 @@ tokio = { version = "1.52.3", features = ["rt", "rt-multi-thread", "sync", "time
 # tunlion-owner-proof uses them.
 tunlion-objects = { path = "../tunlion-objects", version = "0.1.0" }
 tunlion-owner-proof = { path = "../tunlion-owner-proof", version = "0.1.0" }
+tunlion-client = { path = "../tunlion-client", version = "0.1.0" }
 tunlion-access = { path = "../tunlion-access", version = "0.1.0" }
 sha2 = "0.10"
 base64 = "0.22"
