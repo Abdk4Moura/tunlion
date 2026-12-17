@@ -1020,7 +1020,6 @@ impl RecvLoop<'_> {
     pub(in crate::recv::dispatch) fn reap(&mut self) {
         let RecvLoop {
             ref log,
-            #[cfg(unix)]
             ref mut ports,
             ref mut conn,
             ref tx,
@@ -1056,7 +1055,6 @@ impl RecvLoop<'_> {
         }
         // Drop warm-bootstrap waiters whose peer never acked; the client's read
         // hits EOF and falls back to the cold establish.
-        #[cfg(unix)]
         ports.daemon.reap_warm_bootstraps();
     }
 

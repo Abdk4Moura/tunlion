@@ -269,7 +269,6 @@ pub fn in_range(sid: u32, base: u32, n: u32) -> bool {
     sid >= base && sid - base < n.max(1)
 }
 
-#[cfg(unix)]
 pub use imp::handle_warm_send;
 
 /// Why the held `link` may not carry a send to `peer`, if it may not: the
@@ -285,7 +284,6 @@ pub fn key_refusal(
         .then_some("no warm path: the held link has not proved that device's key")
 }
 
-#[cfg(unix)]
 mod imp {
     use super::*;
     use crate::conn::{warm_link_for, Conn};

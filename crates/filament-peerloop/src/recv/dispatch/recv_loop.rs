@@ -45,14 +45,12 @@ pub(super) struct RunArgs<'a> {
     pub(super) keep_open: bool,
     pub(super) timeout: Option<u64>,
     pub(super) expect_sha256: Option<String>,
-    // Read only by the control socket's live reconfigure (Unix).
-    #[cfg(unix)]
+    // Read only by the control socket's live reconfigure.
     pub(super) relay: bool,
     pub(super) remember: Option<String>,
     pub(super) daemon: bool,
     pub(super) output: Option<String>,
     pub(super) shell_user: Option<String>,
-    #[cfg(unix)]
     pub(super) no_proxy_fallback: bool,
     pub(super) transport_context: filament_transport::TransportContext,
     pub(super) report: RecvReport,
@@ -479,7 +477,7 @@ pub(super) fn answer_finished_access_syncs(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod access_sync_waiter_tests {
     use super::*;
 
@@ -489,7 +487,7 @@ mod access_sync_waiter_tests {
     /// request is not finished while a live link has not answered.
     #[tokio::test]
     async fn a_link_that_dies_before_it_answers_is_not_told() {
-        let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (sock, _peer) = crate::control::ControlStream::pair().await.unwrap();
         let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
         let pending = [("pa".to_string(), a), ("pb".to_string(), b), ("pc".to_string(), c)].into_iter().collect();
         let mut w = AccessSyncWaiter {

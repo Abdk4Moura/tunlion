@@ -16,7 +16,6 @@ pub mod forward;
 pub mod mux;
 pub mod policy;
 pub mod warm;
-#[cfg(unix)]
 pub mod warm_exec;
 pub mod warm_send;
 
@@ -54,7 +53,6 @@ pub use mux::{
     serve_stream, wire_sid,
 };
 pub use warm::{open_member_stream, open_stream, open_stream_verified_reason, MemberOpen, WarmOpen};
-#[cfg(unix)]
 pub use warm::{
     open_pty_stream_verified, serve_opened_stream, serve_verified_stream,
     serve_verified_stream_until_close, warm_verify_window, WarmPtyVerdict,

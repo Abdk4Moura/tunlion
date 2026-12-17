@@ -2,7 +2,6 @@
 
 #[cfg(feature = "forward-server")]
 use super::ForwardActivity;
-#[cfg(unix)]
 use super::bridge_streams;
 use super::{
     ForwardRefusal, Mux, WarmOpen, bring_up_to_known, classify_forward_refusal,
@@ -814,7 +813,6 @@ async fn serve_mesh_connect(
     // (which the loopback open cannot reach). Both answers are kept: when the
     // peer refused, that refusal IS the reply, and a cold retry would only turn
     // it into a hang.
-    #[cfg(unix)]
     if crate::ctl::daemon_present().await {
         let deadline = _warm_deadline;
         let mut l2_refusal: Option<filament_peerloop::refusal::Refused> = None;

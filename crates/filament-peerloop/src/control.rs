@@ -10,7 +10,8 @@
 //! WHAT IS NOT HERE: nothing. Every `ReqKind` payload is plain data (`String`,
 //! `u16`, `u64`, `bool`), so no CLI type (`Conn`, `Link`, `DaemonMounts`, a path
 //! type) crosses the crate boundary. `Req` holds only the kind and a
-//! `tokio::net::UnixStream`.
+//! [`ControlStream`] (a unix socket or a Windows named pipe; see
+//! `tunlion_client::transport`).
 //!
 //! WIRE SHAPE: these types are NOT serialized. There is no serde derive here and
 //! there never was; the control protocol is one hand-written JSON request line
@@ -20,8 +21,8 @@
 //! before the move. Moving a type that never touches the wire cannot change it.
 
 use serde_json::Value;
-#[cfg(unix)]
 use tokio::io::AsyncWriteExt;
+pub use tunlion_client::ControlStream;
 
 /// What a warm-reuse client is asking the daemon to do over its warm link.
 #[derive(Clone)]
@@ -223,23 +224,21 @@ impl ReqKind {
 /// A parsed request handed to the daemon's event loop, which owns the link
 /// table and the per-peer muxes. The loop dispatches on `kind` and then
 /// `accept()`s (bridging `sock`) or `reject()`s.
-#[cfg(unix)]
 pub struct Req {
     pub kind: ReqKind,
-    pub sock: tokio::net::UnixStream,
+    pub sock: ControlStream,
 }
 
-#[cfg(unix)]
 impl Req {
     /// Confirm the stream is opening; returns the socket for the bridge.
-    pub async fn accept(mut self) -> tokio::net::UnixStream {
+    pub async fn accept(mut self) -> ControlStream {
         let _ = self.sock.write_all(b"{\"ok\":true}\n").await;
         let _ = self.sock.flush().await;
         self.sock
     }
 
     /// [`Req::accept`], with facts beside `ok` (each of `extra`'s fields).
-    pub async fn accept_with(mut self, extra: &Value) -> tokio::net::UnixStream {
+    pub async fn accept_with(mut self, extra: &Value) -> ControlStream {
         let mut v = serde_json::json!({ "ok": true });
         if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
             for (k, x) in e {
@@ -281,37 +280,10 @@ impl Req {
 
 /// Write one JSON reply line to a DEFERRED-reply socket (a `Bootstrap` request
 /// whose `sock` the daemon stashed until the peer's ack arrived). Best-effort.
-#[cfg(unix)]
-pub async fn send_reply(sock: &mut tokio::net::UnixStream, v: &Value) {
+pub async fn send_reply(sock: &mut ControlStream, v: &Value) {
     if let Ok(mut line) = serde_json::to_vec(v) {
         line.push(b'\n');
         let _ = sock.write_all(&line).await;
         let _ = sock.flush().await;
-    }
-}
-
-/// Warm-link reuse needs a unix-domain socket, which this platform lacks, so
-/// `Req` is uninhabited: the daemon never spawns `serve`, the channel never
-/// receives, and the fast paths (gated on `cfg(unix)`) never call `try_open`.
-/// Keeping the type lets the daemon loop and handler compile unchanged.
-#[cfg(not(unix))]
-pub enum Req {}
-
-#[cfg(not(unix))]
-impl Req {
-    /// Uninhabited here, so this is never called; it exists so the daemon
-    /// loop's reply to a parked revocation-sync compiles on every target.
-    pub async fn reply(self, _v: &Value) {
-        match self {}
-    }
-
-    /// Uninhabited here, so this is never called; the control loop still names
-    /// the refusal path on every target.
-    pub async fn reject(self, _err: &str) {
-        match self {}
-    }
-
-    pub async fn reject_refused(self, _refused: &crate::refusal::Refused) {
-        match self {}
     }
 }

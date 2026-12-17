@@ -4473,8 +4473,10 @@ name = "tunlion-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "serde_json",
  "tokio",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4499,6 +4501,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tunlion-access",
+ "tunlion-client",
  "tunlion-objects",
  "tunlion-owner-proof",
  "tunlion-peerloop",
@@ -4596,6 +4599,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tunlion-access",
+ "tunlion-client",
  "tunlion-fleet",
  "tunlion-lan",
  "tunlion-objects",

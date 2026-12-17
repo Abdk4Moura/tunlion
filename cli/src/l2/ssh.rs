@@ -239,7 +239,6 @@ async fn bootstrap_key(
     relay: bool,
     ssh_port: u16,
 ) -> Result<BootstrapInfo> {
-    #[cfg(unix)]
     if !relay {
         if let Some(answer) = crate::ctl::try_bootstrap(peer, ssh_port, crate::login_target::requested().as_deref())
             .await
@@ -794,10 +793,7 @@ fn ssh_failed_hint(peer: &str, outcome: &SshOutcome) {
 async fn ensure_sshd(peer: &str, rport: u16, reported: Option<bool>) -> anyhow::Result<()> {
     let sshd = match reported {
         Some(b) => Some(b),
-        #[cfg(unix)]
         None => probe_sshd_warm(peer, rport).await,
-        #[cfg(not(unix))]
-        None => None,
     };
     if sshd != Some(false) {
         return Ok(());
@@ -830,7 +826,6 @@ async fn ensure_sshd(peer: &str, rport: u16, reported: Option<bool>) -> anyhow::
 /// (no listener); any bytes (the SSH banner) mean a listener is there. No warm
 /// link or no banner in time -> `None` (unknown, caller proceeds). Works against
 /// any peer version, since it relies only on the old l2-open/l2-close path.
-#[cfg(unix)]
 async fn probe_sshd_warm(peer: &str, rport: u16) -> Option<bool> {
     use tokio::io::AsyncReadExt;
     let mut s = crate::ctl::try_open(peer, rport).await?;

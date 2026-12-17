@@ -267,11 +267,9 @@ use identity_lifecycle::{
 // Still reached from this crate root by recv_cmd; it is the crate's resolver
 // re-exported by identity_lifecycle, so it stays visible here.
 pub(crate) use identity_lifecycle::resolve_peer_identity;
-// DaemonMounts/WarmPtys/sshd_listening exist on every target (handle_warm_req
-// has a not(unix) stub); the rest are unix-only, so they need the gate their
-// definitions carry. Call sites stay byte-identical to the monolith.
+// Every handler exists on every target. Call sites stay byte-identical to the
+// monolith.
 use daemon_ctl::{DaemonMounts, WarmPtys, handle_warm_req, sshd_listening};
-#[cfg(unix)]
 use daemon_ctl::{
     PendingBootstraps, complete_warm_bootstrap, handle_list_mounts, handle_list_warm,
     handle_mount, handle_mount_health, handle_unmount, handle_warm_bootstrap,

@@ -104,9 +104,8 @@ pub(crate) use filament_peerloop::l2::MuxMap;
 // so every caller and test here keeps its path.
 #[allow(unused_imports)]
 pub(crate) use filament_peerloop::l2::{open_stream, open_stream_verified_reason, WarmOpen};
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use filament_peerloop::l2::warm::open_stream_verified;
-#[cfg(unix)]
 #[allow(unused_imports)]
 pub(crate) use filament_peerloop::l2::{
     open_pty_stream_verified, serve_opened_stream, serve_verified_stream, warm_verify_window,
@@ -2003,8 +2002,7 @@ async fn open_mount_stream(
 /// "session over" semantics the cold netcat path has. Its OWN `tokio::io::stdin()`
 /// is fine here because netcat is a single-shot ProxyCommand (one process, one
 /// attach, no reconnect): the singleton is created once and never handed off.
-#[cfg(unix)]
-async fn pump_stdio_over(sock: tokio::net::UnixStream) -> Result<()> {
+async fn pump_stdio_over(sock: tunlion_client::ControlStream) -> Result<()> {
     let (mut rd, mut wr) = tokio::io::split(sock);
     let writer = tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();
@@ -2023,7 +2021,6 @@ async fn pump_stdio_over(sock: tokio::net::UnixStream) -> Result<()> {
 /// `netcat`; also an ssh ProxyCommand for an overlay-exposed sshd). Goes through the
 /// local daemon, which resolves the peer to its verified overlay address and dials
 /// it, so it works from a userspace node with no kernel route.
-#[cfg(unix)]
 pub async fn dial_cmd(peer: &str, port: u16) -> Result<()> {
     match crate::ctl::try_dial(peer, port).await {
         Some(sock) => pump_stdio_over(sock).await,
@@ -2031,11 +2028,6 @@ pub async fn dial_cmd(peer: &str, port: u16) -> Result<()> {
             "could not dial {peer}:{port} over the overlay (is the daemon up, the peer paired, and the port expose'd on it?)"
         ),
     }
-}
-
-#[cfg(not(unix))]
-pub async fn dial_cmd(_peer: &str, _port: u16) -> Result<()> {
-    bail!("tunlion: `forward` needs the local daemon's control socket (unix only)")
 }
 
 /// `tunlion netcat <peer> <rport>`: wire this process's stdio to one L2 stream.
@@ -2046,8 +2038,6 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
     // ride it (no signaling, no establishment, ~1s saved). Skipped under --relay
     // (the user forced a relay path; a warm link may be direct) and self-heals: any
     // miss / no daemon / dead stream falls through to a fresh establish below.
-    // Unix-only: the control socket is a unix-domain socket (no-op elsewhere).
-    #[cfg(unix)]
     if !relay {
         match crate::ctl::try_open_reason(peer, rport).await {
             Ok(sock) => {
@@ -2195,13 +2185,12 @@ fn port_in_use_msg(lport: u16, peer: &str, rport: u16) -> String {
     )
 }
 
-/// Bidirectionally copy an accepted local TCP connection and a warm-reuse unix
-/// socket (the daemon bridges the unix socket to an L2 stream over its existing
-/// link). One copy per direction; either side's EOF ends the pair. Unix-only.
-#[cfg(unix)]
+/// Bidirectionally copy an accepted local TCP connection and a warm-reuse
+/// control stream (the daemon bridges it to an L2 stream over its existing
+/// link). One copy per direction; either side's EOF ends the pair.
 async fn bridge_streams<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut tcp: S,
-    mut unix: tokio::net::UnixStream,
+    mut unix: tunlion_client::ControlStream,
 ) -> std::io::Result<()> {
     tokio::io::copy_bidirectional(&mut tcp, &mut unix)
         .await
@@ -2588,11 +2577,8 @@ pub async fn forward_cmd(
     // connections are then instant and open NO new presence on the peer (the
     // daemon is the one connected), and the daemon reports its own link state.
     // Probed once, up front.
-    #[cfg(unix)]
     let via_daemon = !relay && crate::ctl::daemon_present().await;
-    #[cfg(not(unix))]
-    let via_daemon = false;
-    let warm = via_daemon; // per-connection warm attempts (unix only)
+    let warm = via_daemon; // per-connection warm attempts
 
     // Cold link (no daemon): managed by a background task that establishes it,
     // WATCHES its liveness, and reconnects on loss, reporting into the view.
@@ -2794,7 +2780,6 @@ pub async fn forward_cmd(
         let deadline = tokio::time::Instant::now() + cold_link_bound();
         // Warm path: bridge this connection straight to the daemon's link. Retried
         // per connection so it is used whenever the daemon holds a warm link.
-        #[cfg(unix)]
         if warm {
             match tokio::time::timeout_at(deadline, crate::ctl::try_open_reason(peer, rport))
                 .await
