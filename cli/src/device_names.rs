@@ -157,11 +157,11 @@ pub(crate) fn name_in_use_by_a_member(name: &str, by_owner_key: bool) -> String 
     }
 }
 
-/// The key of the device a warm link calls `name`, when the link proved one.
-/// A device that joined with a group key has no owner-given name: the name it
-/// goes by is the one it announced on its link. Pure.
-pub(crate) fn warm_link_key_named(name: &str, warm: Option<&serde_json::Value>) -> Option<[u8; 32]> {
-    filament_peerloop::warm_view::WarmView::parse(warm?).key_named(name)
+/// What the daemon's held links add to the known devices: a device that
+/// joined with a group key has no owner-given name, so the name it goes by is
+/// the one it announced on its link. Read by the one resolver, [`key_named`].
+fn warm_link_known(warm: Option<&serde_json::Value>) -> Vec<Known> {
+    warm.map(|w| filament_peerloop::warm_view::WarmView::parse(w).as_known()).unwrap_or_default()
 }
 
 /// [`name_in_use_by_a_member`] for `name` typed on the command line: Some when
@@ -172,7 +172,9 @@ pub(crate) fn warm_link_key_named(name: &str, warm: Option<&serde_json::Value>) 
 pub(crate) fn member_named_refusal(name: &str, warm: Option<&serde_json::Value>) -> Option<String> {
     use filament_peerloop::access_store::Standing;
     let given = given_names_here();
-    let key = key_named(&known_devices(), &given, name).or_else(|| warm_link_key_named(name, warm))?;
+    let mut known = known_devices();
+    known.extend(warm_link_known(warm));
+    let key = key_named(&known, &given, name)?;
     // A member in good standing: the owner's own device, or one that joined
     // with a group key (its standing reads Outside: no owner enrolment).
     let member = standing_here(&key) != Standing::Removed

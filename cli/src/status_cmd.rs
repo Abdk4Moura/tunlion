@@ -774,9 +774,11 @@ mod status_exit_tests {
         assert!(crate::device_names::name_in_use_by_a_member("dev-c", true).contains("already one of your devices"));
         // A group-key member has no owner-given name: its link's name counts.
         let warm = serde_json::json!({"links": [{"name": "0404", "said": "dev-c", "key": hex::encode([4u8; 32])}, {"name": "x"}]});
-        assert_eq!(crate::device_names::warm_link_key_named("dev-c", Some(&warm)), Some([4u8; 32]));
-        assert_eq!(crate::device_names::warm_link_key_named("x", Some(&warm)), None, "a link with no proven key names no device");
-        assert_eq!(crate::device_names::warm_link_key_named("dev-c", None), None);
+        let links = filament_peerloop::warm_view::WarmView::parse(&warm).as_known();
+        let given = std::collections::HashMap::new();
+        let named = |n: &str| crate::device_names::key_named(&links, &given, n);
+        assert_eq!(named("dev-c"), Some([4u8; 32]));
+        assert_eq!(named("x"), None, "a link with no proven key names no device");
     }
 
     #[test]
