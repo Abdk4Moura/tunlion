@@ -392,6 +392,18 @@ mod tests {
         assert_eq!(grant["root"].as_str().unwrap(), hex::encode(ps.store().root()));
     }
 
+    /// Name this device by a local certificate record (only an enrolled
+    /// member retires a pairing, so the hook asks which device this is).
+    fn name_this_device(dir: &Path, me: [u8; 32]) {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let cert = filament_id::DeviceCert::certify_with(&kp, me, 1, u64::MAX / 2).unwrap();
+        crate::recv::store::DeviceStore::open(dir)
+            .write_local_device_cert_record(&json!({"name": "me", "cert": cert.to_json()}))
+            .unwrap();
+    }
+
     fn write_pairing(dir: &Path, records: &[([u8; 32], &str)]) {
         let body: Vec<Value> = records
             .iter()
@@ -405,6 +417,13 @@ mod tests {
     #[test]
     fn enrolling_a_device_retires_the_owner_side_pairing_for_its_key() {
         let (dir, mut ps, door) = rooted();
+        // This device (the owner's, [6; 32]) is itself an enrolled member.
+        let me = [6u8; 32];
+        let sk = door.phrase.signing_key();
+        for o in [Object::Mesh { window: 86_400, until: None }, Object::Enrol { device: me, until: None, name: Some("owner-box".into()) }] {
+            ps.insert_signed(&tunlion_objects::Signed::sign(o, sk.public_key(), |m| sk.sign(m).to_vec())).unwrap();
+        }
+        name_this_device(dir.path(), me);
         write_pairing(dir.path(), &[([7; 32], "peer"), ([8; 32], "bystander")]);
         let store = crate::recv::store::DeviceStore::open(dir.path());
         assert!(store.pairing_for_key(&[7; 32]).is_some(), "the fixture holds the pairing");
@@ -446,6 +465,7 @@ mod tests {
         grant["owner_cert"] = filament_id::DeviceCert::certify_with(&fleet, owner_device, 1_000, 3_600).unwrap().to_json();
 
         let joiner_dir = tempfile::tempdir().unwrap();
+        name_this_device(joiner_dir.path(), joiner);
         write_pairing(joiner_dir.path(), &[(owner_device, "owner-box"), ([8; 32], "bystander")]);
         assert!(store_granted_mesh(joiner_dir.path(), &joiner, &grant, 1_000).unwrap());
         let store = crate::recv::store::DeviceStore::open(joiner_dir.path());
