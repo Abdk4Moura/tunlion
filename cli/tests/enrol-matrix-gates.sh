@@ -98,6 +98,17 @@ print('')
 " "$name"
 }
 
+# The owner's access store enrols KEY: `id --json` on an owner lists the
+# devices its store enrolled with owner proof (the store says who is a member;
+# no certificate does), each under its device key.
+store_enrols() {  # $1 owner config dir, $2 device key (hex)
+  TUNLION_CONFIG_DIR="$1" "$BIN" id --json 2>/dev/null | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+sys.exit(0 if d.get('role') == 'owner' and any(x.get('devicePub') == sys.argv[1] for x in d.get('devices', [])) else 1)
+" "$2"
+}
+
 device_count() {
   local cfg="$1"
   TUNLION_CONFIG_DIR="$cfg" "$BIN" devices --json 2>/dev/null | python3 -c "
@@ -235,6 +246,9 @@ else
 fi
 
 # --- C6: owner-Mac-shaped fixture (access/owner-device.pkcs8 + identity/device-cert.json only) -> fresh CLI ---
+# Membership is the owner store's signed Enrol, so C6 asserts that, on the
+# joiner's own key; the stray certificate is only the shape of the owner's
+# config dir, which the fixture checks before the ceremony.
 say "C6: owner-Mac-shaped fixture (registry only, identity/ has only device-cert.json) -> fresh CLI"
 DO="$WORK/owner-registry-only"
 DJ2="$WORK/cli-mesh-joiner"
@@ -243,17 +257,20 @@ timeout -k 5 30 env TUNLION_CONFIG_DIR="$DO" "$BIN" setup --posture files --prim
 mkdir -p "$DO/identity"
 cp "$DJ/identity/device-cert.json" "$DO/identity/device-cert.json"
 timeout -k 5 15 env TUNLION_CONFIG_DIR="$DJ2" "$BIN" set name cli-mesh-joiner > /dev/null 2>&1 || true
+C6_SHAPE="$(ls -1 "$DO/identity" 2>/dev/null | tr '\n' ' ')"
+[ -f "$DO/access/owner-device.pkcs8" ] && [ "$C6_SHAPE" = "device-cert.json " ] \
+  || fixture_die "C6 setup: the owner is not Mac-shaped (owner-device.pkcs8 present=$([ -f "$DO/access/owner-device.pkcs8" ] && echo yes || echo no), identity/='$C6_SHAPE')"
 T_C6_START=$(date +%s%3N)
 if own_device_by_code "$DO" "$DJ2" c6; then A_RC=0; J_RC=0; else A_RC=1; J_RC=1; tail -5 "$WORK/c6.owner.log" "$WORK/c6.join.log" 2>/dev/null; fi
 T_C6_DONE=$(date +%s%3N)
 T_INV="$(device_tier "$DO" "cli-mesh-joiner")"
 T_JOIN="$(device_tier "$DJ2" "owner-mesh")"
-ID_FILES="$(ls -1 "$DO/identity" 2>/dev/null | tr '\n' ' ')"
+if store_enrols "$DO" "$(access_key "$DJ2")"; then ENROLLED=yes; else ENROLLED=no; fi
 if [ "$A_RC" -eq 0 ] && [ "$J_RC" -eq 0 ] && [ "$T_INV" = "FLEET" ] && [ "$T_JOIN" = "FLEET" ] \
-   && [ -f "$DO/access/owner-device.pkcs8" ] && [ "$ID_FILES" = "device-cert.json " ]; then
-  ok "C6: FLEET on both sides with owner-Mac fixture (total=$((T_C6_DONE - T_C6_START))ms inv=$T_INV join=$T_JOIN)"
+   && [ -f "$DO/access/owner-device.pkcs8" ] && [ "$ENROLLED" = yes ]; then
+  ok "C6: FLEET on both sides with owner-Mac fixture, the owner's store enrols the joiner's key (total=$((T_C6_DONE - T_C6_START))ms inv=$T_INV join=$T_JOIN)"
 else
-  bad "C6: expected FLEET on both sides and identity/=[device-cert.json] (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN id_files='$ID_FILES')"
+  bad "C6: expected FLEET on both sides and the joiner's key enrolled in the owner's store (A_RC=$A_RC J_RC=$J_RC inv=$T_INV join=$T_JOIN enrolled=$ENROLLED)"
 fi
 
 # --- C7: dovm-shaped fixture (existing overlay.ed25519 + stale device-cert.json from old owner, no reset) -> new owner ---
