@@ -26,8 +26,9 @@
 //! status is a frame, not a process signal, so stdout, stderr and the status stay
 //! exactly what the cold path produces.
 //!
-//! PLATFORM: Unix control socket only. Windows has no control socket yet; the
-//! CLI's warm client returns `NoPath` there and every exec uses the cold path.
+//! PLATFORM: every platform. The control channel is a unix socket or a
+//! Windows named pipe (`tunlion_client::transport`); this module sees only
+//! its byte stream.
 
 use crate::conn::{warm_link_for, Conn};
 use crate::control;

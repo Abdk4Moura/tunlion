@@ -934,9 +934,8 @@ impl Core {
             Cmd::Extend { device, capability, window } => {
                 use common::grants::{self as g, Outcome};
                 let t = Duration::from_secs(20);
-                let me = self.snap.me.clone().unwrap_or_default();
                 let end = common::length::window_secs(&window).map(|s| common::now_secs() + s);
-                let old = common::run_json(&["grants", "--json"], t).and_then(|v| g::parse(&v)).and_then(|all| g::for_cap(&all, &device, &me, &capability).cloned());
+                let old = common::run_json(&["grants", "--json"], t).and_then(|v| g::parse(&v)).and_then(|all| g::for_cap(&all, &device, &capability).cloned());
                 let run = |a: Vec<String>| {
                     let a: Vec<&str> = a.iter().map(String::as_str).collect();
                     let r = common::run_cli(&a, t);

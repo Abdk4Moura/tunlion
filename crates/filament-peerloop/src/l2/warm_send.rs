@@ -35,8 +35,9 @@
 //! keys streams by link and sid), so the daemon hands each session its own
 //! range from the low (file) half of the sid space.
 //!
-//! PLATFORM: the session handler needs the Unix control socket. The routing
-//! table is platform-neutral (it is empty where no session can start).
+//! PLATFORM: every platform. The session handler rides the control channel
+//! (a unix socket or a Windows named pipe); the routing table is
+//! platform-neutral.
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};

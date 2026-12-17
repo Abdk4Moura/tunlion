@@ -76,23 +76,59 @@ pub(crate) fn enrol_hint(name: Option<&str>) -> String {
 
 use filament_peerloop::owner_words::grant_verb_name as grant_verb_word;
 
-fn grantee_text(g: &Grantee) -> String {
-    match g {
-        Grantee::Device(d) => label(d),
-        Grantee::Group(n) => format!("group {n}"),
-        Grantee::All => "everyone".into(),
-        Grantee::Mesh(m) => format!("mesh {}", &hash_id(m)[..12]),
+/// Who a grant is for, or what it is on: its kind, the device key when it
+/// names one device, and the name.
+struct Party {
+    kind: &'static str,
+    key: Option<DeviceKey>,
+    name: String,
+    /// The service, for a grant on one service of a device.
+    service: Option<String>,
+}
+
+impl Party {
+    /// The words the sentence says it in.
+    fn words(&self) -> String {
+        let n = &self.name;
+        match (self.kind, &self.service) {
+            ("group", _) => format!("group {n}"),
+            ("mesh", _) => format!("mesh {n}"),
+            ("service-group", _) => format!("services in {n}"),
+            (_, Some(s)) => format!("{n}/{s}"),
+            _ => n.clone(),
+        }
+    }
+
+
+    fn json(&self) -> Value {
+        json!({
+            "kind": self.kind,
+            "key": self.key.map(hex::encode),
+            "name": crate::access_target::shown(&self.name),
+            "service": self.service.as_deref().map(crate::access_target::shown),
+        })
     }
 }
 
-fn target_text(t: &Target) -> String {
-    match t {
-        Target::Device(d) => label(d),
-        Target::All => "all devices".into(),
-        Target::Group(n) => format!("group {n}"),
-        Target::Service(d, s) => format!("{}/{s}", label(d)),
-        Target::ServiceGroup(n) => format!("services in {n}"),
-    }
+fn grantee_party(g: &Grantee) -> Party {
+    let (kind, key, name) = match g {
+        Grantee::Device(d) => ("device", Some(*d), label(d)),
+        Grantee::Group(n) => ("group", None, n.clone()),
+        Grantee::All => ("everyone", None, "everyone".into()),
+        Grantee::Mesh(m) => ("mesh", None, hash_id(m)[..12].to_string()),
+    };
+    Party { kind, key, name, service: None }
+}
+
+fn target_party(t: &Target) -> Party {
+    let (kind, key, name, service) = match t {
+        Target::Device(d) => ("device", Some(*d), label(d), None),
+        Target::All => ("all", None, "all devices".into(), None),
+        Target::Group(n) => ("group", None, n.clone(), None),
+        Target::Service(d, s) => ("service", Some(*d), label(d), Some(s.clone())),
+        Target::ServiceGroup(n) => ("service-group", None, n.clone(), None),
+    };
+    Party { kind, key, name, service }
 }
 
 fn until_text(u: Option<u64>) -> String {
@@ -102,15 +138,66 @@ fn until_text(u: Option<u64>) -> String {
     }
 }
 
+/// A grant's facts: the one producer of its sentence and of the fields
+/// `grants --json` carries beside it, so a reader never parses the one to
+/// recover the other.
+struct GrantFacts {
+    grantee: Party,
+    /// `files`, `folders`, `shell`, `connect` or `route:<cidr>`.
+    verb: String,
+    verb_words: String,
+    target: Party,
+    accounts: String,
+    until: Option<u64>,
+}
+
+impl GrantFacts {
+    fn of(g: &Grant) -> GrantFacts {
+        GrantFacts {
+            grantee: grantee_party(&g.from),
+            verb: grant_verb_word(&g.verb),
+            verb_words: verb_text(&g.verb),
+            target: target_party(&g.target),
+            accounts: filament_peerloop::owner_words::accounts_words(&g.accounts),
+            until: g.until,
+        }
+    }
+
+    /// "from laptops may open a shell on servers until revoked".
+    fn sentence(&self) -> String {
+        crate::access_target::shown(&format!(
+            "from {} may {} on {}{} {}",
+            self.grantee.words(),
+            self.verb_words,
+            self.target.words(),
+            self.accounts,
+            until_text(self.until)
+        ))
+    }
+
+    /// The fields beside the sentence. `ends_at` is the end as RFC 3339
+    /// (UTC), null when it has none (until revoked); `until` is the same end
+    /// in Unix seconds. `this_device` says the target is this device.
+    fn json_fields(&self, me: &DeviceKey, out: &mut Value) {
+        let mut target = self.target.json();
+        target["this_device"] = json!(self.target.key.as_ref() == Some(me));
+        out["verb"] = json!(self.verb);
+        out["grantee"] = self.grantee.json();
+        out["target"] = target;
+        out["until"] = json!(self.until);
+        out["ends_at"] = json!(self.until.and_then(rfc3339));
+    }
+}
+
+/// A Unix time as RFC 3339 in UTC, to the second. Pure.
+fn rfc3339(at: u64) -> Option<String> {
+    chrono::DateTime::from_timestamp(i64::try_from(at).ok()?, 0)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
 /// "from laptops may open a shell on servers until revoked".
 pub(crate) fn grant_text(g: &Grant) -> String {
-    crate::access_target::shown(&format!(
-        "from {} may {} on {} {}",
-        grantee_text(&g.from),
-        verb_text(&g.verb),
-        format!("{}{}", target_text(&g.target), filament_peerloop::owner_words::accounts_words(&g.accounts)),
-        until_text(g.until)
-    ))
+    GrantFacts::of(g).sentence()
 }
 
 /// `--on builder,root@device`: the accounts before the last `@`, the target
@@ -400,17 +487,22 @@ fn report_queued(action: &str, text: &str, added: usize, count: usize, review: b
 use filament_peerloop::owner_plan::grant_state as row_state;
 
 fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
-    json!({
-        "name": hash_id(&r.name),
-        "summary": grant_text(&r.grant),
-        // Its own end, Unix seconds; null when it has none (until revoked).
-        // The app window's Undo re-grants exactly this end.
-        "until": r.grant.until,
+    let facts = GrantFacts::of(&r.grant);
+    let id = hash_id(&r.name);
+    let mut v = json!({
+        // The name `revoke` takes; `id` is the same, by its own word.
+        "name": id,
+        "id": id,
+        "summary": facts.sentence(),
         "state": row_state(r),
         "counts": r.counts(),
         "signed_by_this_device": r.signer.device_key().as_ref() == Some(me),
         "signer": filament_peerloop::access_store::cred_id(&r.signer),
-    })
+    });
+    // Its own end, Unix seconds and RFC 3339; null when it has none (until
+    // revoked). The app window's Undo re-grants exactly this end.
+    facts.json_fields(me, &mut v);
+    v
 }
 
 /// The one line under the grants list, with the command that does it: C4's
@@ -601,6 +693,42 @@ mod tests {
         let v = row_json(&r, &me);
         assert_eq!(v["until"], 1_796_398_200u64);
         assert_eq!(v["signed_by_this_device"], true);
+    }
+
+    /// `grants --json` carries a grant's facts (its id, verb, grantee, target
+    /// and end) beside its sentence, from the one builder of both, so the
+    /// desktop's End now, Extend and Undo never read them back from words.
+    #[test]
+    fn grants_json_carries_the_facts_the_sentence_is_made_of() {
+        let _cfg = crate::tests::scratch_config_dir("grants_json_carries_the_facts");
+        let (me, sam) = ([1u8; 32], [2u8; 32]);
+        let mut r = row(Target::Device(me), PublicKey::ed25519(me));
+        r.grant.from = Grantee::Device(sam);
+        r.grant.verb = GrantVerb::Use(Verb::Shell);
+        r.grant.until = Some(1_796_398_200);
+        let v = row_json(&r, &me);
+        assert_eq!(v["id"], hash_id(&r.name));
+        assert_eq!(v["id"], v["name"], "the id is the name revoke takes");
+        assert_eq!(v["verb"], "shell");
+        assert_eq!(v["grantee"]["kind"], "device");
+        assert_eq!(v["grantee"]["key"], hex::encode(sam));
+        assert_eq!(v["target"]["kind"], "device");
+        assert_eq!(v["target"]["key"], hex::encode(me));
+        assert_eq!(v["target"]["this_device"], true);
+        assert_eq!(v["ends_at"], "2026-12-04T15:30:00Z");
+        assert_eq!(v["until"], 1_796_398_200u64);
+        // The sentence is made of exactly these names.
+        let (who, on) = (v["grantee"]["name"].as_str().unwrap(), v["target"]["name"].as_str().unwrap());
+        assert!(v["summary"].as_str().unwrap().starts_with(&format!("from {who} may open a shell on {on} ")), "{v}");
+        // A group grantee names no key; a grant on another device is not this device's.
+        r.grant.from = Grantee::Group("laptops".into());
+        r.grant.target = Target::Device(sam);
+        r.grant.until = None;
+        let v = row_json(&r, &me);
+        assert_eq!((v["grantee"]["kind"].as_str(), v["grantee"]["name"].as_str()), (Some("group"), Some("laptops")));
+        assert_eq!(v["grantee"]["key"], Value::Null);
+        assert_eq!(v["target"]["this_device"], false);
+        assert_eq!(v["ends_at"], Value::Null, "no end: null, never absent");
     }
 
     /// The observed bug: revoking an already revoked grant was accepted and

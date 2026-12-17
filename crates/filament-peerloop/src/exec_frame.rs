@@ -15,9 +15,9 @@
 //! with an unknown kind is ignored, not guessed at, so a newer peer cannot make
 //! an older one act on a shape it does not understand.
 //!
-//! This module is platform-neutral on purpose: the Unix control socket is the
-//! only current transport, but the framing itself is just bytes and stays
-//! reusable if a named-pipe transport is added later.
+//! This module is platform-neutral on purpose: the framing is just bytes, the
+//! same over the unix socket and the Windows named pipe the control channel
+//! rides.
 
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};

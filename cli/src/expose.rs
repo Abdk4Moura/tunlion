@@ -525,8 +525,8 @@ pub async fn expose_cmd(
         ));
     };
 
-    // The unix control socket is a fast wake; the bound record is the truth on
-    // every platform (Windows has no control socket).
+    // The control channel is a fast wake; the bound record is the truth on
+    // every platform, whether or not the wake was heard.
     notify_daemon().await;
     let state = wait_for_bind(daemon, &binding, std::time::Duration::from_secs(6)).await;
     match state {

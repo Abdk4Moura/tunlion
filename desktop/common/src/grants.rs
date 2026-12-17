@@ -23,6 +23,14 @@ pub struct Grant {
     /// counts, revoked, ended, signer cut.
     pub state: String,
     pub counts: bool,
+    /// `files`, `folders`, `shell`, `connect` or `route:<cidr>`; None when
+    /// the CLI did not say (older than the field), which matches nothing.
+    pub verb: Option<String>,
+    /// The device it is for, by the name tunlion knows it by; None for a
+    /// group, everyone, or a CLI that did not say.
+    pub grantee_device: Option<String>,
+    /// The grant is on this device (`target.this_device`).
+    pub on_this_device: bool,
     /// Its own end: Some(Some(t)) ends at t, Some(None) has no end (until
     /// revoked), None when the CLI did not say.
     pub until: Option<Option<u64>>,
@@ -44,6 +52,11 @@ pub fn parse(v: &Value) -> Option<Vec<Grant>> {
                     summary: crate::plain_keys(g["summary"].as_str().unwrap_or_default()),
                     state: g["state"].as_str().unwrap_or_default().to_string(),
                     counts: g["counts"].as_bool().unwrap_or(false),
+                    verb: g["verb"].as_str().map(str::to_string),
+                    grantee_device: (g.pointer("/grantee/kind").and_then(Value::as_str) == Some("device"))
+                        .then(|| g.pointer("/grantee/name").and_then(Value::as_str).map(str::to_string))
+                        .flatten(),
+                    on_this_device: g.pointer("/target/this_device").and_then(Value::as_bool) == Some(true),
                     until: match g.get("until") {
                         Some(Value::Null) => Some(None),
                         Some(t) => t.as_u64().map(Some),
@@ -65,38 +78,26 @@ pub fn verb(cap: &str) -> &str {
     }
 }
 
-/// The verb as a grant's summary says it.
-fn verb_text(verb: &str) -> String {
-    match verb {
-        "files" => "send files".into(),
-        "folders" => "open folders".into(),
-        "shell" => "open a shell".into(),
-        "connect" => "connect".into(),
-        other => other.replacen(':', " ", 1),
-    }
-}
-
-/// The grants that count for `device` on this device (`here`, its name): the
-/// ones the window shows on that device's line, and exactly what End now
-/// revokes. A grant to a group or to everyone is not this device's alone and
-/// is left alone.
-pub fn of_device<'a>(all: &'a [Grant], device: &str, here: &str) -> Vec<&'a Grant> {
-    let from = format!("from {device} may ");
+/// The grants that count for `device` on this device: the ones the window
+/// shows on that device's line, and exactly what End now revokes. A grant to
+/// a group or to everyone is not this device's alone and is left alone. Read
+/// from the fields `grants --json` carries, never from its sentence.
+pub fn of_device<'a>(all: &'a [Grant], device: &str) -> Vec<&'a Grant> {
     all.iter()
-        .filter(|g| g.counts && g.summary.starts_with(&from))
-        .filter(|g| g.summary.contains(&format!(" on {here} ")) || g.summary.contains(" on this device "))
+        .filter(|g| g.counts && g.on_this_device && g.grantee_device.as_deref() == Some(device))
         .collect()
 }
 
 /// The grant for `device` and `cap` on this device, if one counts.
-pub fn for_cap<'a>(all: &'a [Grant], device: &str, here: &str, cap: &str) -> Option<&'a Grant> {
-    let v = format!(" may {} on ", verb_text(verb(cap)));
-    of_device(all, device, here).into_iter().find(|g| g.summary.contains(&v))
+pub fn for_cap<'a>(all: &'a [Grant], device: &str, cap: &str) -> Option<&'a Grant> {
+    let v = verb(cap);
+    of_device(all, device).into_iter().find(|g| g.verb.as_deref() == Some(v))
 }
 
-/// The cap a grant's summary names (for Undo): files, folders, shell.
+/// The cap a grant is for (for Undo): files, folders, shell, connect. None
+/// for a verb Undo cannot name (a route).
 pub fn cap_of(g: &Grant) -> Option<&'static str> {
-    ["files", "folders", "shell", "connect"].into_iter().find(|v| g.summary.contains(&format!(" may {} on ", verb_text(v))))
+    ["files", "folders", "shell", "connect"].into_iter().find(|v| g.verb.as_deref() == Some(*v))
 }
 
 /// `grant DEVICE VERB --until WHEN --json`: WHEN is Unix seconds (an exact
@@ -158,13 +159,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn row(name: &str, who: serde_json::Value, verb: &str, here: bool, state: &str) -> serde_json::Value {
+        json!({"name": name, "summary": "words the app never reads", "state": state, "counts": state == "counts",
+               "verb": verb, "grantee": who, "target": {"kind": "device", "this_device": here}})
+    }
+
     fn rows() -> Vec<Grant> {
+        let sam = json!({"kind": "device", "name": "sam"});
         parse(&json!({"ok": true, "grants": [
-            {"name": "aa11", "summary": "from sam may send files on macbook until 4 Dec 15:30", "state": "counts", "counts": true},
-            {"name": "bb22", "summary": "from sam may open a shell on dvps until revoked", "state": "counts", "counts": true},
-            {"name": "cc33", "summary": "from group home may send files on macbook until revoked", "state": "counts", "counts": true},
-            {"name": "dd44", "summary": "from sam may open folders on macbook until revoked", "state": "revoked", "counts": false},
-            {"name": "ee55", "summary": "from samuel may send files on macbook until revoked", "state": "counts", "counts": true}
+            row("aa11", sam.clone(), "files", true, "counts"),
+            row("bb22", sam.clone(), "shell", false, "counts"),
+            row("cc33", json!({"kind": "group", "name": "home"}), "files", true, "counts"),
+            row("dd44", sam.clone(), "folders", true, "revoked"),
+            row("ee55", json!({"kind": "device", "name": "samuel"}), "files", true, "counts"),
+            row("ff66", json!({"kind": "group", "name": "sam"}), "shell", true, "counts")
         ]}))
         .unwrap()
     }
@@ -172,12 +180,56 @@ mod tests {
     #[test]
     fn end_now_names_exactly_the_devices_own_grants_here() {
         let r = rows();
-        let mine: Vec<&str> = of_device(&r, "sam", "macbook").iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(mine, ["aa11"], "not on another device, not a group's, not revoked, not a longer name");
-        assert_eq!(for_cap(&r, "sam", "macbook", "transfer").map(|g| g.name.as_str()), Some("aa11"));
-        assert_eq!(for_cap(&r, "sam", "macbook", "shell"), None);
+        let mine: Vec<&str> = of_device(&r, "sam").iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(mine, ["aa11"], "not on another device, not a group's (even one called sam), not revoked, not a longer name");
+        assert_eq!(for_cap(&r, "sam", "transfer").map(|g| g.name.as_str()), Some("aa11"));
+        assert_eq!(for_cap(&r, "sam", "shell"), None);
         assert_eq!(cap_of(&r[0]), Some("files"));
         assert_eq!(parse(&json!({"ok": false})), None, "no grants command: not available");
+        // A CLI that did not say the fields matches nothing: no button acts on a guess.
+        let old = parse(&json!({"ok": true, "grants": [
+            {"name": "aa11", "summary": "from sam may send files on macbook until revoked", "state": "counts", "counts": true}
+        ]}))
+        .unwrap();
+        assert!(of_device(&old, "sam").is_empty());
+        assert_eq!(cap_of(&old[0]), None);
+    }
+
+    /// The grant buttons read `grants --json` fields and never the sentence:
+    /// no desktop source matches words of a grant's summary. The scan cuts
+    /// this test module out of this file, so its own needles do not count.
+    #[test]
+    fn no_desktop_source_parses_a_grant_sentence() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let needles = [".summary.contains(", ".summary.starts_with(", ".summary.find(", ".summary.split", " may {", "\" may \"", "from {device} may"];
+        let mut hits = Vec::new();
+        let mut stack = vec![root.clone()];
+        let mut seen = 0;
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = e.path();
+                let skip = p.file_name().is_some_and(|n| n == "target" || n == "node_modules" || n.to_string_lossy().starts_with('.'));
+                if skip {
+                    continue;
+                }
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let mut src = std::fs::read_to_string(&p).unwrap();
+                    if p.ends_with("common/src/grants.rs") {
+                        src.truncate(src.find("#[cfg(test)]").expect("this file has its test module"));
+                    }
+                    seen += 1;
+                    for n in needles {
+                        if src.contains(n) {
+                            hits.push(format!("{}: {n}", p.display()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen > 10, "the scan read {seen} files under {}", root.display());
+        assert!(hits.is_empty(), "grant sentences parsed: {hits:#?}");
     }
 
     /// A grant's own end, for Undo: a time, no end (null), or not said

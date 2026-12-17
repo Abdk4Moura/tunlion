@@ -1129,10 +1129,10 @@ async fn recv_run(
     let last_state_ping = Instant::now();
     // The state ping in flight per link (`spawn_state_ping`).
     let state_pings: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    // Cross-platform `expose` apply: the control socket is unix-only, so on
-    // Windows an `expose` in a sibling process could only write expose.json and
-    // believe it. Reconcile on a short tick wherever an L3 endpoint exists, and
-    // let expose-bound.json be the truth the CLI waits for.
+    // Cross-platform `expose` apply: the control channel's wake is a fast
+    // path a sibling `expose` may miss, and expose.json is what it writes.
+    // Reconcile on a short tick wherever an L3 endpoint exists, and let
+    // expose-bound.json be the truth the CLI waits for.
     let last_expose_tick = Instant::now();
     // Refresh the published L3 state every second: a stalled/removed endpoint
     // must downgrade `ready`, and a live one must keep the file fresh enough

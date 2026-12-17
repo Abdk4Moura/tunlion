@@ -2573,7 +2573,7 @@ pub async fn forward_cmd(
     // other commands keep printing it.
     crate::ui::demote_to_debug("l2: link reader exited");
 
-    // Ride a local `up` daemon's warm link when one exists (unix control socket):
+    // Ride a local `up` daemon's warm link when one exists (control channel):
     // connections are then instant and open NO new presence on the peer (the
     // daemon is the one connected), and the daemon reports its own link state.
     // Probed once, up front.

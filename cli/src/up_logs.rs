@@ -704,9 +704,6 @@ impl LaunchAsk {
 /// (`launch`). Every value is the EFFECTIVE one (flag, env or settings), the
 /// same form `LaunchAsk` is compared in. `dir` and `shell_user` are the live
 /// values (`tunlion set` can change both without a restart).
-// Only the unix control socket serves `cap-status`; on other platforms the
-// sole caller is compiled out, which is not a reason to fork this function.
-#[allow(dead_code)]
 pub(crate) fn launch_report(
     server: &str,
     dir: &std::path::Path,

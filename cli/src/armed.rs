@@ -3,9 +3,9 @@
 //!
 //! #205/#211 taught the hard way that this must be a FILE, not process memory.
 //! In memory it lived in the daemon alone, so the only way a mint could tell
-//! the daemon "an invitation is outstanding" was IPC, and IPC is the one thing
-//! with no portable form (a unix socket on unix, nothing on Windows, a bind
-//! race everywhere). File-backed, the mint writes `armed.json` and the daemon's
+//! the daemon "an invitation is outstanding" was IPC, and IPC was then the one
+//! thing with no portable form (a unix socket on unix, nothing on Windows, a
+//! bind race everywhere). File-backed, the mint writes `armed.json` and the daemon's
 //! per-tick arm-gate reads it; no IPC, no platform branch, no race, and a
 //! daemon restart no longer silently disarms every outstanding invitation.
 //!

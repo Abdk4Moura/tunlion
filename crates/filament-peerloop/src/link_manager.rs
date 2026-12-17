@@ -15,10 +15,6 @@
 //! prober, each with its own copy of the eligibility rules. They are gathered
 //! here unchanged: this module changes WHERE a rule is written, not what it says.
 
-// Warm reuse (the only placement caller today) is unix-only, like the control
-// socket it serves.
-#![cfg_attr(not(unix), allow(dead_code))]
-
 pub mod liveness;
 
 /// A non-direct (relay/WebRTC) link has no QUIC keepalive, so an idle one may be

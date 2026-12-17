@@ -114,9 +114,9 @@ pub fn read_file_for(daemon: Option<u32>) -> Value {
         "mode": v["mode"].as_str().unwrap_or("none"),
         "reason": v.get("reason").cloned().unwrap_or(Value::Null),
     });
-    // The record is the ONLY source on Windows (no control socket there), so
-    // a missing native IPv4 has to survive this read, or `addr` reports a
-    // kernel endpoint as fine on exactly the platform of the incident.
+    // The record is the source whenever the daemon is not asked (and on
+    // Windows, where the incident was), so a missing native IPv4 has to
+    // survive this read, or `addr` reports a kernel endpoint as fine.
     if let Some(problem) = v.get("v4Problem").and_then(Value::as_str) {
         out["v4Problem"] = json!(problem);
     }
