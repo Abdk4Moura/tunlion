@@ -60,8 +60,9 @@ const POST_CLAIM_IDLE: Duration = Duration::from_secs(900);
 pub enum SendMode {
     /// Mint a one-time code and wait for its claimer.
     Code { word: Option<String> },
-    /// A known, paired device by petname.
-    Device { name: String },
+    /// A paired device, found by its key. `label` is what the caller called it,
+    /// for messages only.
+    Device { key: [u8; 32], label: String },
 }
 
 /// One one-shot send request. Paths are regular files; directories/stdin remain
@@ -369,14 +370,13 @@ pub async fn drive(
     // Resolve a known device BEFORE any network work: an unknown petname is a
     // usage error, not "the server is unreachable".
     let known_target: Option<(String, String)> = match &request.mode {
-        SendMode::Device { name } => ports
+        SendMode::Device { key, label } => ports
             .host
-            .known_by_secret()
-            .into_iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .pairing_for_key(key)
+            .map(|p| (p.label, p.secret))
             .ok_or_else(|| {
                 SendFailure::usage(format!(
-                    "send to '{name}': no known device by that name; pair it first"
+                    "send to '{label}': no pairing with that device; pair it first"
                 ))
             })
             .map(Some)?,

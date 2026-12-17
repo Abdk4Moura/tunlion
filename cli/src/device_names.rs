@@ -70,25 +70,7 @@ pub(crate) fn ambiguous_msg(input: &str, hits: &[String]) -> String {
     )
 }
 
-/// A device this machine can address: the name it goes by here and, when
-/// known, its device key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Known {
-    pub(crate) name: String,
-    pub(crate) key: Option<[u8; 32]>,
-    /// The name a request for this device is sent under, when it is not
-    /// `name`: the key name of a member through a join key that a local
-    /// record names but no pairing proves (the daemon places it by its key).
-    pub(crate) addr: Option<String>,
-    /// This device itself: addressable by its name, key, key name and `self`.
-    pub(crate) is_self: bool,
-}
-
-impl Known {
-    pub(crate) fn named(name: &str) -> Known {
-        Known { name: name.to_string(), key: None, addr: None, is_self: false }
-    }
-}
+pub(crate) use filament_peerloop::device_name::Known;
 
 /// The access store's members through a join key, other than this device;
 /// empty when this device holds no access store.
@@ -376,40 +358,7 @@ fn member_keys_here() -> Vec<[u8; 32]> {
     union_member_keys(&enrolled_members_here(), &keys)
 }
 
-/// The device key `name` addresses: a name the owner gave, or a
-/// known device's own name or key name. A name that is not a known device's is
-/// None. Pure over the two lists, so `expose --peer`, owner commands and every
-/// verb turn a name into a key the same way.
-pub(crate) fn key_named(
-    known: &[Known],
-    given: &std::collections::HashMap<[u8; 32], String>,
-    name: &str,
-) -> Option<[u8; 32]> {
-    let norm = crate::sanitize_device_name(name);
-    let same = |n: &str| n == name || crate::sanitize_device_name(n) == norm;
-    let mut named: Vec<([u8; 32], &String)> = given.iter().map(|(k, n)| (*k, n)).collect();
-    named.sort();
-    named
-        .into_iter()
-        .find(|(_, n)| same(n))
-        .map(|(k, _)| k)
-        .or_else(|| {
-            known
-                .iter()
-                .find(|k| same(&k.name) || k.addr.as_deref().is_some_and(|a| same(a)))
-                .and_then(|k| k.key)
-        })
-        .or_else(|| {
-            // Every form the listing prints for a device resolves back to it:
-            // its key name, the spaced label, any hex prefix (one device only).
-            let mut hits = known
-                .iter()
-                .filter_map(|k| k.key)
-                .filter(|key| filament_peerloop::device_ref::DeviceRef::typed_matches_key(name, key));
-            let first = hits.next()?;
-            hits.all(|k| k == first).then_some(first)
-        })
-}
+pub(crate) use filament_peerloop::device_name::key_named;
 
 /// Every device this machine knows: each stored record (with or without a
 /// pair secret) and each device
