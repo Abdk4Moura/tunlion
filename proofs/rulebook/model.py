@@ -55,6 +55,7 @@ class Dev:
     renames: int = 0
     reset_clean: bool = True         # config dir state after the last reset
     ghost: bool = False              # an earlier incarnation, reset and not removed, still holds this name
+    inviter: str = ""                # a delegated device: the owner device whose invitation it claimed
 
 
 @dataclass(frozen=True)
@@ -147,7 +148,10 @@ def r_legacy_join(s, d):
     p = _joinable(s, d, "legacy")
     _need(s.d(d).version == PREVIOUS, f"{d} is not on the previous build, which alone joins by invitation file")
     _need([x for x in p if s.d(x).version == PREVIOUS], "no previous-build owner-key device to make the invitation")
-    return s.with_dev(d, replace(s.d(d), hist=DELEGATED, name=host_name(d)))
+    # The invitation is made on the owner device the person is at: the first
+    # online owner-key device, as the real driver picks it (`owner_of`).
+    inviter = next(x for x in s.labels if s.d(x).hist == PRIMARY and s.d(x).online)
+    return s.with_dev(d, replace(s.d(d), hist=DELEGATED, name=host_name(d), inviter=inviter))
 
 
 def r_upgrade(s, d):
@@ -344,7 +348,11 @@ def expect(s: State) -> dict:
             # product's answer, found by the group_join journey).
             reach = a in on and b in on and not separated(s, a, b) and GROUP not in (s.d(a).hist, s.d(b).hist)
             l3[k] = reach
-            dns[k] = reach
+            # A name is not reach: a member's signed name keeps resolving
+            # while a partition cuts the link (the responder serves each
+            # remembered device that is still a member, names_svc merge_known),
+            # so dns ignores the partition; L3 does not.
+            dns[k] = a in on and b in on and GROUP not in (s.d(a).hist, s.d(b).hist)
             links[k] = "up" if reach else "down"
             execs[k] = _why(s, a, b, need_grant=True)
             sends[k] = _why(s, a, b, need_grant=False)
@@ -386,8 +394,10 @@ def _why(s, a, b, need_grant):
     """The outcome of an action from a to b, with the real reason."""
     if s.d(a).hist == REVOKED or s.d(b).hist == REVOKED:
         return "revoked"
-    held = lambda x: is_member(s, x) or s.d(x).hist == DELEGATED   # a delegated device holds its own grant
-    if not held(a) or not held(b):
+    # A delegated device holds its own grant toward the device that invited it
+    # and nothing toward anyone else: to every other device it is no member.
+    held = lambda x, other: is_member(s, x) or (s.d(x).hist == DELEGATED and s.d(x).inviter == other)
+    if not held(a, b) or not held(b, a):
         return "not-member"
     if not s.d(a).online:
         return "offline"
