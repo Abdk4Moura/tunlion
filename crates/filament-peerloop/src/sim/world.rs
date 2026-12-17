@@ -109,6 +109,8 @@ pub struct L3Routes {
     pub hashes: u64,
     /// Transport resources held at this moment (`SimNetwork::live_transports`).
     pub transports: usize,
+    /// The transports this node alone holds open.
+    pub node_transports: usize,
 }
 
 #[derive(Clone, Default)]
@@ -1887,7 +1889,14 @@ impl SimWorld {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .l3_routes
-                                .push(L3Routes { at_ms, node: name, peers, hashes: tunlion_objects::hash_count::get(), transports: net.live_transports() });
+                                .push(L3Routes {
+                                    at_ms,
+                                    node_transports: net.live_transports_of(&name),
+                                    node: name,
+                                    peers,
+                                    hashes: tunlion_objects::hash_count::get(),
+                                    transports: net.live_transports(),
+                                });
                         }
                     }
                     Action::InjectInlineStall(stall_ms) => {

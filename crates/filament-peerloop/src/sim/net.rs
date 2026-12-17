@@ -731,6 +731,12 @@ impl SimNetwork {
         open + g.direct_waiters.len() + waiting_webrtc
     }
 
+    /// Transports `node` holds open (not yet closed).
+    pub fn live_transports_of(&self, node: &str) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_closers.get(node).map_or(0, |v| v.iter().filter(|c| !c.load(Ordering::Acquire)).count())
+    }
+
     pub fn partition_count(&self) -> usize {
         self.inner
             .lock()

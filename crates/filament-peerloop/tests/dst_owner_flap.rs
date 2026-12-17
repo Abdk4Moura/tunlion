@@ -165,3 +165,60 @@ fn a_refused_stranger_redials_less_often_as_it_goes() {
     assert!(early > 0, "the stranger never dialled");
     assert!(late * 2 <= early, "no backoff: {early} dials in the first two minutes, {late} in the last two");
 }
+
+fn with_sampling(mut cfg: SimConfig) -> SimConfig {
+    for i in 0..40u64 {
+        cfg.l3_queries.push(("s".to_string(), 35_000 + i * 7_000));
+    }
+    cfg
+}
+
+/// A refused stranger gives its transports back: its own held transports go
+/// back to nothing between attempts, and never pile up.
+#[test]
+fn a_refused_strangers_transports_are_released_between_attempts() {
+    let out = SimWorld::run(with_sampling(stranger(3, 6)));
+    let mut held: Vec<(u64, usize)> =
+        out.l3_routes.iter().filter(|r| r.node == "s").map(|r| (r.at_ms, r.node_transports)).collect();
+    held.sort();
+    assert!(held.iter().all(|(_, n)| *n <= 4), "transports piled up on the stranger: {held:?}");
+    for w in held.chunks(10) {
+        assert!(w.iter().any(|(_, n)| *n == 0), "no refusal released its transports within 70 s: {w:?}");
+    }
+}
+
+/// Chaos on top: dropped, doubled and reordered messages (hello nonce retries)
+/// and a hang in the member's peer connect. The members still count each other
+/// members, the stranger is still refused, and nothing piles up.
+#[test]
+fn nonce_retries_and_a_hung_connect_do_not_change_who_is_a_member() {
+    use filament_peerloop::sim::{HangSite, MessageChaosPolicy};
+    for seed in 0..12u64 {
+        let mut cfg = with_sampling(stranger(seed, 6));
+        cfg.schedule.push(ScheduledFault {
+            at_ms: 0,
+            fault: Fault::SetMessageChaos { policy: MessageChaosPolicy { drop_pct: 15, duplicate_pct: 15, reorder_max_delay_ms: 300 } },
+        });
+        cfg.schedule.push(ScheduledFault {
+            at_ms: 100_000,
+            fault: Fault::Hang { node: "a".to_string(), site: HangSite::PeerConnect, duration_ms: 20_000 },
+        });
+        let out = SimWorld::run(cfg);
+        // The refusals that are right: a member's line about the stranger, and
+        // the stranger's lines about the members (to it they are another owner's).
+        let names: Vec<String> = ["a", "b", "s"].iter().map(|n| n.to_string()).collect();
+        let fleet = filament_peerloop::sim::fleet::SimFleet::new(seed, &names).expect("sim fleet");
+        let s_key = hex::encode(fleet.member("s").expect("s").device_pub())[..20].to_string();
+        let wrong: Vec<_> = out
+            .events
+            .iter()
+            .filter(|e| e.node != "s" && WRONG.iter().any(|w| e.message.contains(w)) && !e.message.contains(&s_key))
+            .map(|e| format!("{}ms {}: {}", e.at_ms, e.node, e.message))
+            .collect();
+        assert!(wrong.is_empty(), "seed {seed}: membership verdict broke:\n{}", wrong.join("\n"));
+        let held: Vec<usize> = out.l3_routes.iter().filter(|r| r.node == "s").map(|r| r.node_transports).collect();
+        assert!(held.iter().all(|n| *n <= 6), "seed {seed}: transports piled up: {held:?}");
+        let hashes: Vec<u64> = out.l3_routes.iter().map(|r| r.hashes).collect();
+        eprintln!("seed {seed}: hashes {:?}..{:?}", hashes.iter().min(), hashes.iter().max());
+    }
+}
