@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # The Linux end of .github/workflows/macos-utun-helper.yml: a throwaway owner
 # with a kernel L3 daemon, and a probe server the Mac reaches over the overlay.
+# A second daemon in its own network namespace is a device that is NOT one of
+# the owner's: it joins the owner's mesh with a group join key (a temporary
+# member, so it has no overlay route to the owner's devices), and the Mac's
+# inbound checks use it as the peer that must not get in. The owner's own
+# devices reach services on the tunlion interface without `expose`, by design.
 #
 #   $1 = start|wait   $2 = tunlion binary   $3 = work dir (evidence: $3/evidence)
 #
@@ -10,6 +15,10 @@
 #   GET /probe/<addr>/<port>  runs `curl` from THIS box to http://<addr>:<port>/
 #                             and returns {"rc": <curl exit>, "out": ...}, so
 #                             the Mac can test its own inbound gate from a peer
+#   GET /outsider/<addr>/<port>  the same curl from the non-owner's namespace,
+#                             with its L3 state and its unrouted-packet counter
+#                             before and after: {"rc", "out", "state", "mode",
+#                             "joined", "no_route_before", "no_route_after"}
 #   GET /claimed              the Mac joined (the invitation artifact can go)
 #   GET /done                 the Mac finished
 #
@@ -24,6 +33,10 @@ mkdir -p "$EV" "$CFG" "$INV"
 # Disposable runner, no --shell.
 T() { sudo env TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" "$@"; }
 PEER_NAME="${PEER_NAME:-ci-linux-owner}"; MAC_NAME="${MAC_NAME:-mac-utun}"
+# The non-owner: a group-key member in its own namespace (its own kernel TUN
+# and routes), with its own config dir.
+NS=tlout; OUT_NAME="${OUT_NAME:-ci-outsider}"; CFG2="$WORK/config-outsider"
+T2() { sudo ip netns exec "$NS" env TUNLION_CONFIG_DIR="$CFG2" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 "$BIN" "$@"; }
 REPO="${GITHUB_REPOSITORY:?}"; RUN="${GITHUB_RUN_ID:?}"
 log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$EV/peer.log"; }
 die() { log "FAIL: $*"; tail -60 "$EV/daemon.log" 2>/dev/null; exit 1; }
@@ -51,8 +64,20 @@ log "overlay v4=$V4 v6=$V6"
 TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf 'tunlion-macos-utun %s\n' "$TOKEN" > "$WORK/token.txt"
 cat > "$WORK/probe.py" <<'PY'
-import http.server, ipaddress, json, subprocess, sys
+import http.server, ipaddress, json, os, subprocess, sys
 TOKEN = open(sys.argv[1], "rb").read()
+BIN, CFG2, NS, OUTDIR = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+def outsider_status():
+    p = subprocess.run(["sudo", "ip", "netns", "exec", NS, "env", f"TUNLION_CONFIG_DIR={CFG2}", "TUNLION_COLOR=never",
+                        BIN, "status", "--json"], capture_output=True, text=True)
+    try:
+        d = json.loads(p.stdout)
+    except ValueError:
+        return {}, p.stdout[-300:] + p.stderr[-300:]
+    return d, ""
+def curl(argv, host, port):
+    return subprocess.run(argv + ["curl", "-sS", "--max-time", "6", "-g", f"http://{host}:{port}/"],
+                          capture_output=True, text=True)
 class H(http.server.BaseHTTPRequestHandler):
     def reply(self, body, ctype="text/plain"):
         self.send_response(200); self.send_header("Content-Type", ctype)
@@ -66,14 +91,30 @@ class H(http.server.BaseHTTPRequestHandler):
         if len(parts) == 3 and parts[0] == "probe":
             addr = ipaddress.ip_address(parts[1]); port = int(parts[2])
             host = f"[{addr}]" if addr.version == 6 else str(addr)
-            p = subprocess.run(["curl", "-sS", "--max-time", "6", "-g", f"http://{host}:{port}/"],
-                               capture_output=True, text=True)
+            p = curl([], host, port)
             return self.reply(json.dumps({"rc": p.returncode, "out": (p.stdout + p.stderr)[-300:]}).encode(),
                               "application/json")
+        if len(parts) == 3 and parts[0] == "outsider":
+            addr = ipaddress.ip_address(parts[1]); port = int(parts[2])
+            host = f"[{addr}]" if addr.version == 6 else str(addr)
+            before, err = outsider_status()
+            p = curl(["sudo", "ip", "netns", "exec", NS], host, port)
+            after, err2 = outsider_status()
+            l3b, l3a = before.get("l3") or {}, after.get("l3") or {}
+            joined = open(os.path.join(OUTDIR, "joined")).read().strip() if os.path.exists(os.path.join(OUTDIR, "joined")) else ""
+            return self.reply(json.dumps({
+                "rc": p.returncode, "out": (p.stdout + p.stderr)[-300:],
+                "state": l3a.get("state"), "mode": l3a.get("mode"), "joined": joined,
+                "role": after.get("role"), "membership": after.get("membership"),
+                "no_route_before": (l3b.get("access") or {}).get("no_route"),
+                "no_route_after": (l3a.get("access") or {}).get("no_route"),
+                "status_error": err + err2,
+            }).encode(), "application/json")
         self.send_response(404); self.end_headers()
 http.server.ThreadingHTTPServer(("127.0.0.1", 9766), H).serve_forever()
 PY
-nohup python3 "$WORK/probe.py" "$WORK/token.txt" >"$EV/http.log" 2>&1 </dev/null &
+mkdir -p "$WORK/outsider"
+nohup python3 "$WORK/probe.py" "$WORK/token.txt" "$BIN" "$CFG2" "$NS" "$WORK/outsider" >"$EV/http.log" 2>&1 </dev/null &
 sleep 1
 curl -fsS --max-time 5 http://127.0.0.1:9766/token.txt >/dev/null || die "probe server not answering"
 # `expose` binds the v6 overlay address only, so the v4 arm gets its own
@@ -82,6 +123,57 @@ mkdir -p "$WORK/www" && cp "$WORK/token.txt" "$WORK/www/token.txt"
 ( cd "$WORK/www" && nohup python3 -m http.server 8766 --bind "$V4" >"$EV/http-v4.log" 2>&1 </dev/null & )
 # The owner is explicit-only by default: share the port, as a person would.
 T expose 8766 --to 127.0.0.1:9766 --peer mine >>"$EV/peer.log" 2>&1 || die "expose 8766"
+
+# The non-owner: a namespace with NAT to the internet (signaling, STUN), its
+# own kernel L3, joined to the owner's mesh with a single-use group key (no
+# terminal: it joins as a temporary member). Failures here are recorded, not
+# fatal: the Mac's inbound checks report them.
+outsider() {
+  sudo ip netns add "$NS" || return 1
+  sudo ip link add tlout0 type veth peer name tlout1 || return 1
+  sudo ip link set tlout1 netns "$NS"
+  sudo ip addr add 10.231.0.1/24 dev tlout0 && sudo ip link set tlout0 up
+  sudo ip netns exec "$NS" ip addr add 10.231.0.2/24 dev tlout1
+  sudo ip netns exec "$NS" ip link set tlout1 up
+  sudo ip netns exec "$NS" ip link set lo up
+  sudo ip netns exec "$NS" ip route add default via 10.231.0.1 || return 1
+  sudo sysctl -qw net.ipv4.ip_forward=1
+  local dev; dev=$(ip route show default | awk '{print $5; exit}')
+  sudo iptables -t nat -A POSTROUTING -s 10.231.0.0/24 -o "$dev" -j MASQUERADE
+  # Docker on the runner sets FORWARD to DROP.
+  sudo iptables -I FORWARD -s 10.231.0.0/24 -j ACCEPT
+  sudo iptables -I FORWARD -d 10.231.0.0/24 -j ACCEPT
+  sudo mkdir -p "/etc/netns/$NS" && echo "nameserver 8.8.8.8" | sudo tee "/etc/netns/$NS/resolv.conf" >/dev/null
+  sudo ip netns exec "$NS" curl -sS -o /dev/null --max-time 15 https://github.com || { log "outsider namespace has no internet"; return 1; }
+  sudo mkdir -p "$CFG2"
+  sudo cat "$WORK/rec.txt" | T join-key create --group ci-outsiders --expires 2h --phrase-file - --json >"$WORK/out-key.json" 2>>"$EV/peer.log" \
+    || { log "join-key create --group failed"; return 1; }
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$WORK/out-key.json" > "$WORK/out.key" || return 1
+  T2 set l3-mode kernel >>"$EV/outsider.log" 2>&1 || return 1
+  T2 --name-as "$OUT_NAME" up --join-key-file - --detach <"$WORK/out.key" >>"$EV/outsider.log" 2>&1 \
+    || { log "outsider: up with the group key failed"; return 1; }
+  local oj=""
+  for _ in $(seq 1 60); do
+    oj=$(T2 addr --json 2>/dev/null) || true
+    printf '%s' "$oj" | python3 -c 'import json,sys; l=json.load(sys.stdin).get("l3") or {}; sys.exit(0 if l.get("state")=="ready" else 1)' 2>/dev/null && break
+    sleep 2
+  done
+  printf '%s\n' "$oj" > "$EV/outsider-addr.json"
+  T2 status --json > "$EV/outsider-status.json" 2>&1
+  echo ok > "$WORK/outsider/joined"
+  log "outsider $OUT_NAME up: $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("role"), d.get("membership"), (d.get("l3") or {}).get("state"), (d.get("l3") or {}).get("mode"))' "$EV/outsider-status.json" 2>&1)"
+}
+outsider || { log "outsider setup failed"; echo "setup failed (see peer.log, outsider.log)" > "$WORK/outsider/joined"; }
+
+# The mesh's names are the owner's: a local mesh name, signed here with the
+# recovery phrase, reaches the Mac by gossip; the Mac runs no `setup`.
+MESH="cimesh$(printf '%05d' $((RANDOM % 100000)))"
+T set mesh-name "$MESH" >>"$EV/peer.log" 2>&1 || die "set mesh-name $MESH"
+sudo cat "$WORK/rec.txt" | T pending confirm --phrase-file - --yes >>"$EV/peer.log" 2>&1 || die "pending confirm (mesh name)"
+T status --json > "$EV/status-names.json" 2>&1
+LABEL=$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("names") or {}).get("label") or "")' "$EV/status-names.json")
+[ -n "$LABEL" ] || die "the owner has no mesh label"
+log "mesh label $LABEL, local mesh name $MESH"
 
 # The Mac becomes one of the owner's devices (a member, so it gets the overlay
 # route and the names) with an owned join key, signed with the recovery phrase;
@@ -92,6 +184,7 @@ python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$WOR
 chmod 600 "$INV/mac.key"
 printf '%s\n' "$V4" > "$INV/peer-v4.txt"; printf '%s\n' "$V6" > "$INV/peer-v6.txt"
 printf '%s\n' "$PEER_NAME" > "$INV/peer-name.txt"
+printf '%s\n' "$LABEL" > "$INV/mesh-label.txt"; printf '%s\n' "$MESH" > "$INV/mesh-name.txt"
 sha256sum "$WORK/token.txt" | cut -d' ' -f1 > "$INV/token.sha256"
 sudo chown -R "$(id -u):$(id -g)" "$INV"
 log "invitation written; the workflow publishes it"
@@ -118,7 +211,9 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   sleep 10
 done
 T devices >>"$EV/peer.log" 2>&1
+T2 status --json > "$EV/outsider-status-end.json" 2>&1
+sudo cp "$CFG2/daemon.log" "$EV/outsider-daemon.log" 2>/dev/null; sudo chmod a+r "$EV/outsider-daemon.log" 2>/dev/null
 grep -E 'GET ' "$EV/http.log" | sed 's/^/  http: /' | tee -a "$EV/peer.log"
-pkill -f "$WORK/probe.py" 2>/dev/null; sudo pkill -f "$BIN up" 2>/dev/null
+pkill -f "$WORK/probe.py" 2>/dev/null; T2 down --yes >/dev/null 2>&1; sudo pkill -f "$BIN up" 2>/dev/null
 [ -n "$finished" ] || die "the Mac never reached /done"
 log "Mac acceptance reached /done"

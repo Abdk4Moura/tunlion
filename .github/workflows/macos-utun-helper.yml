@@ -5,6 +5,10 @@
 #   linux-peer   the owner. Kernel L3 (sudo) and a probe server shared on its
 #                overlay port 8766: it serves a token and, on request, runs
 #                curl from Linux to a port on the Mac's overlay address.
+#                A second daemon in a network namespace there is a device
+#                that is NOT the owner's (a group-key member, no overlay
+#                route): the Mac's inbound checks use it as the peer that must
+#                not get in, since the owner's own devices need no expose.
 #   macos        installs the helper with `up --install --yes`, runs the daemon
 #                as the normal user, and asserts the utun handoff, curl to the
 #                peer over the utun, the inbound gate (allowed, denied, and the
