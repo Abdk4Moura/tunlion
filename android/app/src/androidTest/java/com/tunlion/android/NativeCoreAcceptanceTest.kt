@@ -45,6 +45,7 @@ class NativeCoreAcceptanceTest {
         val config = File(context.cacheDir, "native-devices-${UUID.randomUUID()}")
         try {
             CoreSession.open(config.absolutePath).use { core ->
+                File(config, "devices.format").writeText("pairings-by-key-1")
                 File(config, "devices.json").writeText(
                     """[{"name":"external","secret":"must-not-cross-ffi","caps":["shell"]},""" +
                         """{"name":"worker","ephemeral":true,"principalExpires":1}]""")
@@ -59,6 +60,7 @@ class NativeCoreAcceptanceTest {
                 assertFalse(File(config, "access").exists())
                 assertFalse(File(config, "overlay.ed25519").exists())
                 assertFalse(devices.toString().contains("must-not-cross-ffi"))
+                File(config, "devices.format").writeText("pairings-by-key-1")
                 File(config, "devices.json").writeText("[")
                 assertThrows(CoreException.Config::class.java) { core.devices() }
             }

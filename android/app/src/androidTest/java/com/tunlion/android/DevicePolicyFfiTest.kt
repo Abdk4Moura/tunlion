@@ -33,6 +33,7 @@ class DevicePolicyFfiTest {
 
     private fun writeDelegated(root: File) {
         root.mkdirs()
+        File(root, "devices.format").writeText("pairings-by-key-1")
         File(root, "devices.json").writeText(
             """[{"name":"guest","secret":"${"s".repeat(64)}",""" +
                 """"principalKind":"delegated","principalCeiling":["shell"],"principalExpires":4102444800}]""",
