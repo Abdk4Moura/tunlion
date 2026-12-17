@@ -277,9 +277,16 @@ mod tests {
     #[test]
     fn a_ping_reply_reads_as_the_cli_reads_it() {
         let direct = json!({"ok": true, "warm": true, "direct": true, "route": "direct-quic", "rtt_ms": 12, "path": null});
+        // The route reaches the phone as its kind, read once by the daemon's rule.
         assert_eq!(
             link_probe_from_reply(&direct.to_string()),
-            LinkProbe::Link { relayed: false, route: "direct-quic".into(), rtt_ms: Some(12) }
+            LinkProbe::Link { relayed: false, route: "direct".into(), rtt_ms: Some(12) }
+        );
+        let punched = json!({"ok": true, "direct": true, "route": "holepunched", "rtt_ms": 20});
+        assert_eq!(
+            link_probe_from_reply(&punched.to_string()),
+            LinkProbe::Link { relayed: false, route: "direct".into(), rtt_ms: Some(20) },
+            "a hole-punched link is direct, as on every other surface"
         );
         let relay = json!({"ok": true, "direct": false, "route": "relay", "rtt_ms": null});
         assert_eq!(
