@@ -142,9 +142,11 @@ mod imp {
 
     pub async fn try_pty_reason(
         peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
+        resume_from: Option<u64>,
     ) -> std::result::Result<ControlStream, Option<tunlion_client::DaemonNo>> {
-        let ask = crate::access_ask::pty_ask().map(|ask| ask.to_json());
-        client().try_pty_reason(peer, session, cols, rows, term, cmd, keep, ask, crate::login_target::requested().as_deref()).await
+        // A reattach asks for nothing: the session was granted when it opened.
+        let ask = crate::access_ask::pty_ask().filter(|_| resume_from.is_none()).map(|ask| ask.to_json());
+        client().try_pty_reason(peer, session, cols, rows, term, cmd, keep, ask, crate::login_target::requested().as_deref(), resume_from).await
     }
 
     pub async fn warm_pty_end_reason(session: &str) -> Option<super::WarmPtyEnd> {
@@ -428,7 +430,8 @@ mod imp {
                         let ask = filament_peerloop::consent::Ask::from_json(&v["ask"]);
                         let keep = v["keep"].as_bool().unwrap_or(false);
                         let account = v["as"].as_str().filter(|a| tunlion_objects::account_name_ok(a)).map(str::to_string);
-                        ReqKind::Pty { peer, session, cols, rows, term, cmd, ask, keep, account }
+                        let resume_from = v["resume_from"].as_u64();
+                        ReqKind::Pty { peer, session, cols, rows, term, cmd, ask, keep, account, resume_from }
                     }
                     Some("stream") => {
                         let Some(peer) = v["peer"].as_str().filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_string) else { return };

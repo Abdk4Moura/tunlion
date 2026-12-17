@@ -361,6 +361,7 @@ mod imp {
             peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
             ask: Option<Value>,
             account: Option<&str>,
+            resume_from: Option<u64>,
         ) -> std::result::Result<ControlStream, Option<DaemonNo>> {
             if reuse_disabled() {
                 return Err(None);
@@ -370,6 +371,11 @@ mod imp {
             // #927: a named session outlives its client; the bridge detaches it.
             if keep {
                 req["keep"] = json!(true);
+            }
+            // A reattach of a session this client already showed `n` bytes of:
+            // resume-only (never a fresh shell), replaying only what it missed.
+            if let Some(n) = resume_from {
+                req["resume_from"] = json!(n);
             }
             if !cmd.is_empty() {
                 req["cmd"] = json!(cmd);

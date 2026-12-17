@@ -822,10 +822,12 @@ pub async fn handle_warm_pty(
         ask,
         keep,
         account,
+        resume_from,
     } = &req.kind
     else {
         return;
     };
+    let resume_from = *resume_from;
     let (peer, session, cols, rows, term, cmd, ask, keep, account) = (
         peer.clone(),
         session.clone(),
@@ -858,7 +860,7 @@ pub async fn handle_warm_pty(
     // blocks the event loop (F8).
     tokio::spawn(async move {
         let verdict =
-            crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, ask, account.as_deref(), verify)
+            crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, ask, account.as_deref(), resume_from, verify)
                 .await;
         if !warm_pty_keeps_link(&verdict) {
             let _ = tx.send(filament_transport::net::Ev::DropLink(pid.clone()));

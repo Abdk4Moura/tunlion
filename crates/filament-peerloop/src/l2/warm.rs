@@ -11,9 +11,9 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::l2::mux::{serve_stream, Mux, PipeItem};
+use crate::l2::mux::{serve_stream, Mux, OpenOutcome, PipeItem};
 
 /// How long warm-reuse waits for the first inbound frame proving a held link
 /// still delivers, before treating it as a zombie. A healthy link answers in ~1
@@ -242,10 +242,10 @@ pub async fn serve_verified_stream_until_close<S: AsyncRead + AsyncWrite + Unpin
     mux: Arc<Mux>,
     sid: u32,
     sock: S,
-    first: PipeItem,
+    first: Option<PipeItem>,
     rx: mpsc::Receiver<PipeItem>,
 ) -> crate::l2::mux::StreamEnd {
-    crate::l2::mux::serve_stream_until_close(mux, sid, sock, rx, Some(first), None, None).await
+    crate::l2::mux::serve_stream_until_close(mux, sid, sock, rx, first, None, None).await
 }
 
 /// WARM pty (daemon side): open a PTY on the peer over an EXISTING link's `mux`,
@@ -262,28 +262,57 @@ async fn open_pty_stream(
     cmd: &str,
     ask: Option<crate::consent::Ask>,
     account: Option<&str>,
-) -> std::result::Result<(u32, mpsc::Receiver<PipeItem>), PtyOpenError> {
+    resume_from: Option<u64>,
+) -> std::result::Result<(u32, mpsc::Receiver<PipeItem>, oneshot::Receiver<OpenOutcome>), PtyOpenError> {
     let sid = mux.alloc_sid();
     let Some(rx) = mux.register(sid).await else {
         return Err(PtyOpenError::Local(format!("pty open: sid {sid:#x} already in use")));
     };
+    // Armed before the send, so the acceptor's ack (or refusal) cannot race
+    // past it.
+    let acked = mux.arm_open_ack(sid).await;
+    let ctl = pty_open_frame(sid, session, cols, rows, term, cmd, ask, account, resume_from);
+    if mux.transport().send_control(&ctl).await.is_err() {
+        mux.drop_stream(sid).await;
+        return Err(PtyOpenError::Send);
+    }
+    Ok((sid, rx, acked))
+}
+
+/// The `pty-open` frame the daemon sends for a warm shell. A reattach
+/// (`resume_from`: the bytes its client already showed) is RESUME-ONLY, the
+/// same frame the cold reattach sends: the acceptor reattaches the live
+/// session and replays only what was missed, or answers "no such session"
+/// and never starts a fresh shell in its place. Pure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pty_open_frame(
+    sid: u32,
+    session: &str,
+    cols: u16,
+    rows: u16,
+    term: &str,
+    cmd: &str,
+    ask: Option<crate::consent::Ask>,
+    account: Option<&str>,
+    resume_from: Option<u64>,
+) -> serde_json::Value {
     let mut ctl = json!({
         "type": "pty-open", "sid": sid, "session": session, "cols": cols, "rows": rows, "term": term
     });
     if !cmd.is_empty() {
         ctl["cmd"] = json!(cmd);
     }
-    if let Some(ask) = ask {
+    if let Some(n) = resume_from {
+        ctl["resume"] = json!(true);
+        ctl["resume_from"] = json!(n);
+    } else if let Some(ask) = ask {
+        // A reattach asks for nothing: the session was granted when it opened.
         ctl["ask"] = ask.to_json();
     }
     if let Some(account) = account {
         ctl["as"] = json!(account);
     }
-    if mux.transport().send_control(&ctl).await.is_err() {
-        mux.drop_stream(sid).await;
-        return Err(PtyOpenError::Send);
-    }
-    Ok((sid, rx))
+    ctl
 }
 
 /// Why [`open_pty_stream`] did not open: a local sid refusal (link untouched)
@@ -308,11 +337,28 @@ enum PtyOpenError {
 ///   `true`), never a denial: the caller accepts and closes at once so
 ///   the client reads EOF as a clean exit, mirroring the cold path.
 pub enum WarmPtyVerdict {
-    Opened(u32, PipeItem, mpsc::Receiver<PipeItem>),
+    Opened(u32, Option<PipeItem>, mpsc::Receiver<PipeItem>),
     Refused(crate::refusal::Refused),
     LinkDead,
     Unavailable(String),
     Silent,
+}
+
+/// What answered a warm pty open first.
+enum PtyAnswer {
+    Frame(Option<PipeItem>),
+    Ack(Option<OpenOutcome>),
+}
+
+/// The peer closed the open with `reason`: a crossed sid is bookkeeping (fall
+/// back, keep the link), anything else is its definitive refusal.
+async fn pty_refused(mux: &Arc<Mux>, sid: u32, reason: crate::refusal::Refused) -> WarmPtyVerdict {
+    if reason.reason == crate::l2::mux::SID_IN_USE {
+        WarmPtyVerdict::Unavailable(sid_in_use_on_peer(sid))
+    } else {
+        mux.drop_stream(sid).await;
+        WarmPtyVerdict::Refused(reason)
+    }
 }
 
 pub async fn open_pty_stream_verified(
@@ -324,31 +370,47 @@ pub async fn open_pty_stream_verified(
     cmd: &str,
     ask: Option<crate::consent::Ask>,
     account: Option<&str>,
+    resume_from: Option<u64>,
     verify: std::time::Duration,
 ) -> WarmPtyVerdict {
-    let (sid, mut rx) = match open_pty_stream(mux, session, cols, rows, term, cmd, ask, account).await {
-        Ok(v) => v,
-        // A local sid refusal is bookkeeping on this end: fall back without
-        // touching the link (it may carry live shells). A send failure means
-        // the link is already gone. Neither is a refusal the peer sent.
-        Err(PtyOpenError::Local(why)) => return WarmPtyVerdict::Unavailable(why),
-        Err(PtyOpenError::Send) => return WarmPtyVerdict::LinkDead,
-    };
-    // Same wait as verify_first_frame (kept inline so the verdict, which
-    // needs the sid, is decided here; mount keeps the shared helper).
-    match tokio::time::timeout(verify, rx.recv()).await {
-        Ok(Some(first)) => WarmPtyVerdict::Opened(sid, first, rx),
-        Ok(None) => {
+    let (sid, mut rx, mut acked) =
+        match open_pty_stream(mux, session, cols, rows, term, cmd, ask, account, resume_from).await {
+            Ok(v) => v,
+            // A local sid refusal is bookkeeping on this end: fall back without
+            // touching the link (it may carry live shells). A send failure means
+            // the link is already gone. Neither is a refusal the peer sent.
+            Err(PtyOpenError::Local(why)) => return WarmPtyVerdict::Unavailable(why),
+            Err(PtyOpenError::Send) => return WarmPtyVerdict::LinkDead,
+        };
+    // The link delivered when the acceptor ANSWERED: its `pty-open-ack` or the
+    // first output frame, whichever arrives first. The first frame alone is
+    // not an answer a reattach always gets: a session whose program printed
+    // nothing since its client last read has nothing to replay, and waiting
+    // for output there read a live link as a zombie and dropped it.
+    let answer = tokio::time::timeout(verify, async {
+        tokio::select! {
+            item = rx.recv() => PtyAnswer::Frame(item),
+            outcome = &mut acked => PtyAnswer::Ack(outcome.ok()),
+        }
+    })
+    .await;
+    match answer {
+        Ok(PtyAnswer::Frame(Some(first))) => {
+            // Disarm the ack: a later close is then recorded as the
+            // session's reason, never handed to a waiter nobody reads.
+            let _ = mux.take_open_ack(sid).await;
+            WarmPtyVerdict::Opened(sid, Some(first), rx)
+        }
+        Ok(PtyAnswer::Ack(Some(OpenOutcome::Opened(_)))) => WarmPtyVerdict::Opened(sid, None, rx),
+        Ok(PtyAnswer::Ack(Some(OpenOutcome::Refused(reason)))) => pty_refused(mux, sid, reason).await,
+        Ok(PtyAnswer::Frame(None)) | Ok(PtyAnswer::Ack(_)) => {
             // Pipe closed with no frames: a recorded close reason means the
             // peer answered (refusal); a dead link means the verify raced a
             // flap (the mux entry dies with the link) -- fall back. Silent
             // close on a live link stays the legacy refusal.
+            let _ = mux.take_open_ack(sid).await;
             if let Some(reason) = mux.take_close_err(sid).await {
-                if reason.reason == crate::l2::mux::SID_IN_USE {
-                    WarmPtyVerdict::Unavailable(sid_in_use_on_peer(sid))
-                } else {
-                    WarmPtyVerdict::Refused(reason)
-                }
+                pty_refused(mux, sid, reason).await
             } else if !mux.transport().is_alive() {
                 WarmPtyVerdict::LinkDead
             } else {

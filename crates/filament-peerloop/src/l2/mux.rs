@@ -1789,6 +1789,7 @@ mod tests {
                 "",
                 None,
                 None,
+                None,
                 Duration::from_millis(50),
             )
             .await;
@@ -1842,7 +1843,7 @@ mod tests {
                     m.on_close(L2_SID_BASE, Some(crate::refusal::Refused::plain(reason))).await;
                 });
                 crate::l2::open_pty_stream_verified(
-                    &mux, "s", 80, 24, "xterm", "", None, None, Duration::from_secs(5),
+                    &mux, "s", 80, 24, "xterm", "", None, None, None, Duration::from_secs(5),
                 )
                 .await
             }
@@ -1873,6 +1874,46 @@ mod tests {
         }
     }
 
+    /// A warm REATTACH is resume-only from the bytes its client already
+    /// showed, and the acceptor's ack verifies it: a session whose program
+    /// printed nothing since has nothing to replay, and a verify that waited
+    /// for output read that live link as a zombie and dropped it.
+    #[tokio::test]
+    async fn a_warm_reattach_is_resume_only_and_verified_by_the_ack() {
+        let t = MockTransport::new();
+        let mux = Mux::new(t.clone(), Arc::new(NoHost));
+        let m = mux.clone();
+        tokio::spawn(async move {
+            while !m.has_stream(L2_SID_BASE).await {
+                tokio::task::yield_now().await;
+            }
+            // The acceptor reattached; no output follows.
+            loop {
+                if let Some(tx) = m.take_open_ack(L2_SID_BASE).await {
+                    let _ = tx.send(OpenOutcome::Opened(json!({ "type": "pty-open-ack", "sid": L2_SID_BASE })));
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let verdict = crate::l2::open_pty_stream_verified(
+            &mux, "s", 80, 24, "xterm", "", None, None, Some(42), Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            matches!(verdict, crate::l2::WarmPtyVerdict::Opened(sid, None, _) if sid == L2_SID_BASE),
+            "an acked reattach with nothing to replay is open"
+        );
+        assert!(crate::daemon_ctl::warm_pty_keeps_link(&verdict));
+        let sent = t.controls.lock().unwrap().clone();
+        let open = sent.iter().find(|c| c["type"] == "pty-open").expect("a pty-open was sent");
+        assert_eq!(open["resume"], json!(true), "a reattach never starts a fresh shell: {open}");
+        assert_eq!(open["resume_from"], json!(42), "the replay starts where the client is: {open}");
+        // A first open is not a reattach.
+        let frame = crate::l2::warm::pty_open_frame(1, "s", 80, 24, "xterm", "", None, None, None);
+        assert!(frame.get("resume").is_none() && frame.get("resume_from").is_none(), "{frame}");
+    }
+
     /// An open whose send fails releases the sid it registered: nothing is
     /// left in the table for a stream that never left.
     #[tokio::test]
@@ -1886,7 +1927,7 @@ mod tests {
         assert_eq!(mux.live_streams().await, 0);
         {
             let verdict = crate::l2::open_pty_stream_verified(
-                &mux, "s", 80, 24, "xterm", "", None, None, Duration::from_millis(50),
+                &mux, "s", 80, 24, "xterm", "", None, None, None, Duration::from_millis(50),
             )
             .await;
             assert!(matches!(verdict, crate::l2::WarmPtyVerdict::LinkDead));
