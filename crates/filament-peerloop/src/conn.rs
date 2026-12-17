@@ -1155,6 +1155,8 @@ pub enum WarmDial {
 pub struct KeptPeer {
     pub name: String,
     pub dial: WarmDial,
+    /// The pair secret of a pairing (None for a mesh member).
+    pub secret: Option<String>,
 }
 
 /// The device store facts `Conn` asks while it binds and adopts links (the
@@ -2835,7 +2837,7 @@ impl Conn {
     pub fn kept_warm_peers(&self, devices: &[(String, String)]) -> Vec<KeptPeer> {
         let mut kept: Vec<KeptPeer> = devices
             .iter()
-            .map(|(n, _)| KeptPeer { name: n.clone(), dial: WarmDial::Pair })
+            .map(|(n, sec)| KeptPeer { name: n.clone(), dial: WarmDial::Pair, secret: Some(sec.clone()) })
             .collect();
         for (pid, l) in &self.links {
             if !l.fleet_admitted()
@@ -2850,7 +2852,7 @@ impl Conn {
             if kept.iter().any(|k| k.name.eq_ignore_ascii_case(&name)) {
                 continue;
             }
-            kept.push(KeptPeer { name, dial: WarmDial::Fleet });
+            kept.push(KeptPeer { name, dial: WarmDial::Fleet, secret: None });
         }
         kept.sort_by(|a, b| a.name.cmp(&b.name));
         kept

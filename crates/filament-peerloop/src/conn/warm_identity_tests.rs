@@ -1045,8 +1045,8 @@ async fn kept_warm_peers_is_pairings_plus_live_mesh_members() {
     assert_eq!(
         kept,
         vec![
-            KeptPeer { name: "member".into(), dial: WarmDial::Fleet },
-            KeptPeer { name: "paired".into(), dial: WarmDial::Pair },
+            KeptPeer { name: "member".into(), dial: WarmDial::Fleet, secret: None },
+            KeptPeer { name: "paired".into(), dial: WarmDial::Pair, secret: Some("s3cret".into()) },
         ]
     );
     let dialled = conn.warm_hold_tick().await;
