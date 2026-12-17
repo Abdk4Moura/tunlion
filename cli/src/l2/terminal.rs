@@ -937,7 +937,7 @@ async fn try_warm_pty(
             if resume_from.is_some() {
                 return Some(match warm_resume_refused(&refused.reason) {
                     None => Ok(WarmEnd::Exited),
-                    Some(why) => Err(anyhow!("'{peer}' refused the shell: {why}")),
+                    Some(why) => Err(anyhow!("{}", crate::refusal::head(peer, "the shell", &why))),
                 });
             }
             return Some(Err(crate::access_ask::refused_from("a shell", peer, &refused)));
