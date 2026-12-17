@@ -2400,7 +2400,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 let s = c.st.borrow();
                 let Some(d) = s.device(&s.sel) else { return };
                 let Some(all) = s.grants.as_ref() else { return };
-                let steps = extend_steps(all, d, &s.me, s.now);
+                let steps = extend_steps(all, d, s.now);
                 (d.name.clone(), steps)
             };
             if steps.is_empty() {
@@ -2688,10 +2688,10 @@ fn pick_folder(cmds: &[(String, Vec<String>)]) -> Option<String> {
 
 /// Extend 1 hour for `d`: for each of its grants here with an end, a new
 /// grant an hour later, then the old one revoked by name.
-fn extend_steps(all: &[common::grants::Grant], d: &wm::Device, me: &str, now: u64) -> Vec<Vec<String>> {
+fn extend_steps(all: &[common::grants::Grant], d: &wm::Device, now: u64) -> Vec<Vec<String>> {
     let mut steps = vec![];
     for cap in &d.caps {
-        let (Some(end), Some(old)) = (wm::cap_end(d, cap), common::grants::for_cap(all, &d.name, me, cap)) else { continue };
+        let (Some(end), Some(old)) = (wm::cap_end(d, cap), common::grants::for_cap(all, &d.name, cap)) else { continue };
         steps.push(common::grants::grant_args(&d.name, cap, Some(end.max(now) + 3600)));
         steps.push(common::grants::revoke_args(&old.name));
     }
