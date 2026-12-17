@@ -56,10 +56,10 @@ async function resolveDeclineCode(arg) {
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log('[page-error]', String(e).slice(0, 200)));
   const trace = [];
-  page.on('console', (m) => trace.push(`${new Date().toISOString().slice(11, 23)} ${m.type()}: ${m.text().slice(0, 300)}`));
+  page.on('console', (m) => m.text().includes('heartbeat ACK') || trace.push(`${new Date().toISOString().slice(11, 23)} ${m.type()}: ${m.text().slice(0, 300)}`));
   failDump = async () => {
     console.log('[pw] page text at failure:\n' + (await page.innerText('body').catch(() => '')).slice(0, 1500));
-    console.log('[pw] last console lines:\n' + trace.slice(-120).join('\n'));
+    console.log('[pw] last console lines:\n' + trace.slice(-300).join('\n'));
   };
   const known = () => page.evaluate((k) => { try { return JSON.parse(localStorage.getItem(k) || '[]') } catch { return [] } }, KNOWN);
   const names = async () => (await known()).map((d) => d.name);

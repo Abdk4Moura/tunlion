@@ -82,6 +82,51 @@ pub fn match_key(name: &str) -> String {
     label(name).unwrap_or_default().replace('-', "")
 }
 
+/// What a typed device name resolves to among the known names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    /// Typed exactly as stored.
+    Exact(String),
+    /// Not exact, but exactly one known name has the same key.
+    Unique(String),
+    /// Several known names share the key: the person must say which.
+    Ambiguous(Vec<String>),
+    /// Nothing matches; the verb's own unknown-device answer applies.
+    NoMatch,
+}
+
+/// Resolve `input` against `known`. Pure.
+pub fn resolve(input: &str, known: &[String]) -> Resolution {
+    if let Some(n) = known.iter().find(|n| n.as_str() == input) {
+        return Resolution::Exact(n.clone());
+    }
+    let key = match_key(input);
+    if key.is_empty() {
+        return Resolution::NoMatch;
+    }
+    let mut hits: Vec<String> = Vec::new();
+    for n in known {
+        if match_key(n) == key && !hits.contains(n) {
+            hits.push(n.clone());
+        }
+    }
+    match hits.len() {
+        0 => Resolution::NoMatch,
+        1 => Resolution::Unique(hits.remove(0)),
+        _ => Resolution::Ambiguous(hits),
+    }
+}
+
+/// Do two known devices with different keys go by `name`? (Two key members
+/// whose keys share their first 80 bits.) Pure.
+pub fn names_two_keys(name: &str, known: &[Known]) -> bool {
+    let mut keys = known.iter().filter(|k| k.name == name).filter_map(|k| k.key);
+    match keys.next() {
+        Some(first) => keys.any(|k| k != first),
+        None => false,
+    }
+}
+
 /// A name a join-key member says of itself, as it may be shown: the label
 /// rule, and never a run of 20 or more hex characters (which reads as a key).
 /// Pure.
@@ -205,6 +250,18 @@ impl Known {
     }
 }
 
+/// Does the device name `device` answer the typed `typed`? The one comparison
+/// of a name against a device's name: equal, or equal once cleaned the way a
+/// stored name is. Names are DNS-like, so the case a name is typed in never
+/// decides it. [`key_named`] is built on it, and a place that has only one
+/// device's name in hand (a link's proven name) asks it here rather than
+/// comparing itself.
+pub fn name_matches(device: &str, typed: &str) -> bool {
+    device.eq_ignore_ascii_case(typed)
+        || crate::recv::store::sanitize_device_name(device)
+            .eq_ignore_ascii_case(&crate::recv::store::sanitize_device_name(typed))
+}
+
 /// The device key `name` addresses: a name the owner gave, or a
 /// known device's own name or key name. A name that is not a known device's is
 /// None. Pure over the two lists, so `expose --peer`, owner commands and every
@@ -214,8 +271,7 @@ pub fn key_named(
     given: &std::collections::HashMap<[u8; 32], String>,
     name: &str,
 ) -> Option<[u8; 32]> {
-    let norm = crate::recv::store::sanitize_device_name(name);
-    let same = |n: &str| n == name || crate::recv::store::sanitize_device_name(n) == norm;
+    let same = |n: &str| name_matches(n, name);
     let mut named: Vec<([u8; 32], &String)> = given.iter().map(|(k, n)| (*k, n)).collect();
     named.sort();
     named
@@ -223,10 +279,14 @@ pub fn key_named(
         .find(|(_, n)| same(n))
         .map(|(k, _)| k)
         .or_else(|| {
-            known
+            // A name two different devices answer is no device's: the clash is
+            // refused here, not first-match.
+            let mut keys = known
                 .iter()
-                .find(|k| same(&k.name) || k.addr.as_deref().is_some_and(|a| same(a)))
-                .and_then(|k| k.key)
+                .filter(|k| same(&k.name) || k.addr.as_deref().is_some_and(|a| same(a)))
+                .map(|k| k.key);
+            let first = keys.next()?;
+            keys.all(|k| k == first).then_some(first).flatten()
         })
         .or_else(|| {
             // Every form the listing prints for a device resolves back to it:
@@ -259,6 +319,29 @@ pub fn pairing_key_named(
 
 #[cfg(test)]
 mod tests {
+
+    /// One matcher for a typed name: the case a person types a name in does
+    /// not decide whether it names the device. `expose --peer HomeBox` and
+    /// `send --to HomeBox` reach the device every other verb calls `homebox`.
+    #[test]
+    fn a_name_two_devices_answer_names_neither() {
+        let known = [
+            Known { name: "box".into(), key: Some([1; 32]), addr: None, is_self: false },
+            Known { name: "Box".into(), key: Some([2; 32]), addr: None, is_self: false },
+        ];
+        assert_eq!(key_named(&known, &std::collections::HashMap::new(), "box"), None);
+    }
+
+    #[test]
+    fn a_typed_name_matches_whatever_its_case() {
+        let known = [Known { name: "homebox".into(), key: Some([5; 32]), addr: None, is_self: false }];
+        let given: std::collections::HashMap<[u8; 32], String> = [([6; 32], "Desk".to_string())].into();
+        let none = std::collections::HashMap::new();
+        assert_eq!(key_named(&known, &none, "HomeBox"), Some([5; 32]), "a known name, typed with capitals");
+        assert_eq!(key_named(&known, &none, "HOMEBOX"), Some([5; 32]));
+        assert_eq!(key_named(&[], &given, "desk"), Some([6; 32]), "a name the owner gave, typed in lower case");
+        assert_eq!(key_named(&known, &none, "homeboxes"), None, "a different name stays unmatched");
+    }
 
     #[test]
     fn a_name_the_owner_gave_finds_the_pairing_by_its_key() {

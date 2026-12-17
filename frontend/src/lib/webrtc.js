@@ -1625,6 +1625,9 @@ export class PeerLink {
     this._upgrade.disarm() // P5: disarm the relay→direct upgrade prober
     if (this._closed) return
     this._closed = true
+    // Who closed this link: the one question a duplicate or vanished link
+    // raises. Debug level, so it costs nothing unless the log is turned up.
+    log.debug('rtc: link closed', String(this.id).slice(-6), String(new Error().stack || '').split('\n').slice(2, 5).map((l) => l.trim().replace(/^at /, '')).join(' < '))
     try { this.onClose(this.fingerprints()) } catch {}
     clearTimeout(this._dcTimer)
     clearTimeout(this._watchdog)
