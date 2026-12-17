@@ -787,7 +787,7 @@ impl Conn {
         // Carry the proven identity into the fresh relay link so the post-channel
         // pair-proof still binds to the same device (set after establish creates
         // the Link below).
-        if let Err(e) = self.establish_as(info, Some(false)).await {
+        if let Err(e) = self.establish_relay_rescue(info, Some(false)).await {
             self.log.debug(&format!("  relay-only re-establish for {pid} failed: {e}"));
         }
         // Honest, loud: the user must know this session is now on a relay.

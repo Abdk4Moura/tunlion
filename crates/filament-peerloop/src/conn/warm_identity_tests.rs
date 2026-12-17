@@ -4261,6 +4261,40 @@ async fn relay_escalation_keeps_the_pair_binding() {
     );
 }
 
+/// A direct link whose data path is frozen but whose heartbeat still answers
+/// is not retired by the stall ladder (the verdict gate refuses
+/// `StallTeardown` against Up). The relay escalation must then build its
+/// relay beside it: `relay_committed` plus the surviving incumbent used to
+/// make `prepare_build` return no plan, so the relay was never built and the
+/// transfer sat on the black-holed direct path (CI relay upgrade gate, RUN F).
+#[tokio::test(flavor = "current_thread")]
+async fn relay_escalation_builds_beside_a_frozen_heartbeat_live_direct_link() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-escalate-frozen";
+    let frozen = FakeQuic::with(25_000, None, true, false, false);
+    let mut incumbent = direct_link(pid, "peer", "peer", frozen);
+    incumbent.generation = 7;
+    conn.links.insert(pid.into(), incumbent);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(
+        matches!(
+            conn.link_liveness(pid),
+            crate::link_manager::liveness::Liveness::Up { .. }
+        ),
+        "premise: the frozen incumbent's verdict is Up"
+    );
+    assert!(!conn.link_flowing(pid), "premise: the incumbent's data is not flowing");
+    test_inline::set(false);
+    conn.escalate_to_relay(pid).await;
+    test_inline::set(true);
+    assert!(conn.links.contains_key(pid), "the gate must keep a heartbeat-live incumbent");
+    assert!(
+        conn.builds.builds.contains_key(pid) || conn.builds.build_deferred.contains_key(pid),
+        "no relay build was started beside the frozen direct link"
+    );
+}
+
 /// Peer-left cancels a candidate that has no installed link, matching the
 /// live forget/revoke sweep.
 #[tokio::test]
@@ -10540,6 +10574,62 @@ async fn adopted_link_at_verdict_down_rolls_back_to_held_relay() {
     assert!(relay_ready, "rollback did not re-announce the relay link");
 }
 
+/// Install a locally built candidate for `pid` over whatever link is there;
+/// true when it took the slot.
+async fn install_candidate_over(
+    conn: &mut Conn,
+    pid: &str,
+    generation: u32,
+    replace: Replace,
+) -> bool {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    conn.builds.builds.insert(
+        pid.to_string(),
+        super::builds::BuildState {
+            generation,
+            cancel: Arc::new(super::builds::BuildCancel::new()),
+            handle: tokio::spawn(async {}),
+            started: Instant::now(),
+            signals: std::collections::VecDeque::new(),
+            signal_bytes: 0,
+            early: std::collections::VecDeque::new(),
+            early_bytes: 0,
+            events_rx: std::sync::Mutex::new(rx),
+            binding: None,
+        },
+    );
+    conn.builds.current_intent.insert(pid.to_string(), generation);
+    let peer = net::Peer::connect(
+        pid.to_string(),
+        conn.my_uid.clone(),
+        true,
+        Vec::new(),
+        false,
+        conn.sio.clone(),
+        conn.tx.clone(),
+        generation,
+    )
+    .await
+    .expect("local candidate");
+    let source = peer.source();
+    conn.apply_built_peer(BuiltPeer {
+        peer_id: pid.to_string(),
+        generation,
+        source,
+        peer,
+        info: json!({ "id": pid, "name": "peer" }),
+        name: "peer".to_string(),
+        uid: None,
+        carried_secret: None,
+        active_on_apply: false,
+        replace,
+        caller: std::panic::Location::caller(),
+        prior_generation: Some(7),
+    });
+    let _ = tx;
+    conn.links.get(pid).is_some_and(|l| l.source == source)
+}
+
 /// Install guard vs a frozen incumbent: a candidate build must not be
 /// discarded merely because the incumbent's heartbeat verdict is Up when
 /// its DATA path is frozen (idle past the flowing bound). That discard
@@ -10549,60 +10639,6 @@ async fn adopted_link_at_verdict_down_rolls_back_to_held_relay() {
 /// the protection.
 #[tokio::test]
 async fn install_guard_discards_only_a_flowing_incumbent() {
-    async fn install_over(
-        conn: &mut Conn,
-        pid: &str,
-        generation: u32,
-        replace: Replace,
-    ) -> bool {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
-        conn.builds.builds.insert(
-            pid.to_string(),
-            super::builds::BuildState {
-                generation,
-                cancel: Arc::new(super::builds::BuildCancel::new()),
-                handle: tokio::spawn(async {}),
-                started: Instant::now(),
-                signals: std::collections::VecDeque::new(),
-                signal_bytes: 0,
-                early: std::collections::VecDeque::new(),
-                early_bytes: 0,
-                events_rx: std::sync::Mutex::new(rx),
-                binding: None,
-            },
-        );
-        conn.builds.current_intent.insert(pid.to_string(), generation);
-        let peer = net::Peer::connect(
-            pid.to_string(),
-            conn.my_uid.clone(),
-            true,
-            Vec::new(),
-            false,
-            conn.sio.clone(),
-            conn.tx.clone(),
-            generation,
-        )
-        .await
-        .expect("local candidate");
-        let source = peer.source();
-        conn.apply_built_peer(BuiltPeer {
-            peer_id: pid.to_string(),
-            generation,
-            source,
-            peer,
-            info: json!({ "id": pid, "name": "peer" }),
-            name: "peer".to_string(),
-            uid: None,
-            carried_secret: None,
-            active_on_apply: false,
-            replace,
-            caller: std::panic::Location::caller(),
-            prior_generation: Some(7),
-        });
-        let _ = tx;
-        conn.links.get(pid).is_some_and(|l| l.source == source)
-    }
-
     // Frozen incumbent: verdict Up (heartbeat acks flow) but data idle.
     {
         let (mut conn, _far, _rx) = test_conn().await;
@@ -10622,7 +10658,7 @@ async fn install_guard_discards_only_a_flowing_incumbent() {
         );
         assert!(!conn.link_flowing(pid), "premise: incumbent not flowing");
         assert!(
-            install_over(&mut conn, pid, 8, Replace::NeverLive).await,
+            install_candidate_over(&mut conn, pid, 8, Replace::NeverLive).await,
             "candidate discarded over a frozen Up incumbent (relay rescue blocked)"
         );
     }
@@ -10645,8 +10681,44 @@ async fn install_guard_discards_only_a_flowing_incumbent() {
         );
         assert!(conn.link_flowing(pid), "premise: incumbent flowing");
         assert!(
-            !install_over(&mut conn, pid, 8, Replace::NeverLive).await,
+            !install_candidate_over(&mut conn, pid, 8, Replace::NeverLive).await,
             "candidate replaced a flowing Up incumbent"
+        );
+    }
+}
+
+/// The stall ladder's relay rescue installs over its own incumbent whatever
+/// that incumbent's idle clock reads. The ladder's stall threshold can sit
+/// below the flowing bound (`TUNLION_STALL_MS` under `TUNLION_ADOPT_ACTIVE_MS`)
+/// and the receiving end parks its partial, which clears the episode, so the
+/// receiver's relay candidate was discarded as "the incumbent is up" while the
+/// sender's installed: the sender dropped the direct link for a relay the
+/// receiver never answered (CI relay upgrade gate, RUN F). Any other build
+/// still yields to a flowing incumbent.
+#[tokio::test]
+async fn a_relay_rescue_installs_over_the_incumbent_it_was_built_to_replace() {
+    for (replace, installs) in [(Replace::RelayRescue, true), (Replace::NeverLive, false)] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let pid = "sid-rescue-over-flowing";
+        // Idle 2 s: under the 3 s flowing bound.
+        let incumbent_transport = FakeQuic::with(2_000, None, true, false, false);
+        let mut incumbent = direct_link(pid, "peer", "peer", incumbent_transport);
+        incumbent.generation = 7;
+        conn.links.insert(pid.into(), incumbent);
+        conn.observe_heartbeats();
+        conn.observe_heartbeats();
+        assert!(
+            matches!(
+                conn.link_liveness(pid),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            ),
+            "premise: the incumbent's verdict is Up"
+        );
+        assert!(conn.link_flowing(pid), "premise: the idle clock reads it as flowing");
+        assert_eq!(
+            install_candidate_over(&mut conn, pid, 8, replace).await,
+            installs,
+            "{replace:?} over a flowing Up incumbent"
         );
     }
 }

@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Which existing link an establish may replace. Two values, not a bool, so a
-/// call site says what it means.
+/// Which existing link an establish may replace. Named values, not a bool, so
+/// a call site says what it means.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Replace {
     /// Every caller but one: an existing live link satisfies the request and
@@ -29,6 +29,10 @@ pub(super) enum Replace {
     NeverLive,
     /// The retry ladder rebuilding the stuck attempt it was scheduled for.
     StuckAttempt,
+    /// The stall ladder's relay escalation. The direct incumbent's data path
+    /// is proven wedged, yet its heartbeat still answers, so the verdict gate
+    /// keeps it. The relay builds beside it and replaces it at install.
+    RelayRescue,
 }
 
 /// `ice_config` reuses a config younger than this without asking again.
@@ -503,6 +507,23 @@ impl Conn {
         }
     }
 
+    /// The stall ladder's relay escalation: build the relay beside a direct
+    /// link whose data path is wedged but whose heartbeat the verdict gate
+    /// keeps Up. `relay_committed` and that surviving incumbent otherwise
+    /// make `prepare_build` return no plan, and the relay never forms.
+    #[track_caller]
+    pub(super) fn establish_relay_rescue(
+        &mut self,
+        info: Value,
+        force_polite: Option<bool>,
+    ) -> impl std::future::Future<Output = Result<()>> + '_ {
+        let caller = std::panic::Location::caller();
+        async move {
+            self.establish_as_inner(info, force_polite, caller, Replace::RelayRescue)
+                .await
+        }
+    }
+
     /// The retry ladder's rebuild of a STUCK link (`on_retry_due`): the only
     /// establish allowed to replace a link `has_live_transport` still counts as
     /// live. A stuck WebRTC attempt is exactly that shape (its peer is still
@@ -630,7 +651,12 @@ impl Conn {
         {
             return Ok(None);
         }
-        if self.resil.relay_committed.contains(&peer_id) && self.links.contains_key(&peer_id) {
+        let rescues_direct = replace == Replace::RelayRescue
+            && self.links.get(&peer_id).is_some_and(|l| l.direct);
+        if self.resil.relay_committed.contains(&peer_id)
+            && self.links.contains_key(&peer_id)
+            && !rescues_direct
+        {
             return Ok(None);
         }
         if replace == Replace::NeverLive && self.has_live_transport(&peer_id) {
@@ -1165,10 +1191,18 @@ impl Conn {
         // data path is frozen (idle past the flowing bound) must not block
         // the rescue candidate - that discard strands relay establishment
         // behind a heartbeat-alive, data-dead link.
-        if matches!(
-            self.link_liveness(&built.peer_id),
-            crate::link_manager::liveness::Liveness::Up { .. }
-        ) && self.link_flowing(&built.peer_id)
+        //
+        // The stall ladder's own relay rescue is exempt: it was built because
+        // the ladder judged this incumbent wedged, and the idle clock can still
+        // read "flowing" (the ladder's threshold sits below the flowing bound
+        // under `TUNLION_STALL_MS`; a receiver that parked its partial has no
+        // episode left). Discarding it there strands the rescue.
+        if built.replace != Replace::RelayRescue
+            && matches!(
+                self.link_liveness(&built.peer_id),
+                crate::link_manager::liveness::Liveness::Up { .. }
+            )
+            && self.link_flowing(&built.peer_id)
         {
             self.log.debug(&format!(
                 "tunlion: ESTABLISH-REFUSED peer={} caller={}: the incumbent link is up",
@@ -1185,7 +1219,7 @@ impl Conn {
         if live
             && (newer
                 || (self.link_flowing(&built.peer_id)
-                    && built.replace != Replace::StuckAttempt))
+                    && !matches!(built.replace, Replace::StuckAttempt | Replace::RelayRescue)))
         {
             self.log.debug(&format!(
                 "tunlion: ESTABLISH-REFUSED peer={} caller={}: a newer link won the race",
@@ -1203,7 +1237,7 @@ impl Conn {
             return;
         }
         debug_assert!(
-            built.replace == Replace::StuckAttempt
+            matches!(built.replace, Replace::StuckAttempt | Replace::RelayRescue)
                 || !live
                 || !self.link_flowing(&built.peer_id),
             "apply_built_peer must never drop a link with a live, flowing transport"
