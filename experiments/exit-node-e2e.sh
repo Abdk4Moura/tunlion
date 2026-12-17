@@ -175,7 +175,7 @@ ok "the two machines exit from different addresses, so a change is visible"
 [ "${STOP_AFTER_BASELINE:-0}" = "1" ] && { echo "  (stopping after baseline as requested)"; exit 0; }
 
 say "4. owner identity + receiver daemon"
-own init --yes --name "$MYNAME" --recovery-file "$W/rec.txt" 2>&1 | tail -1
+own setup --posture files --primary-device --yes --name "$MYNAME" --phrase-out "$W/rec.txt" 2>&1 | tail -1
 own id >/dev/null 2>&1 || { echo "SETUP: no owner identity"; exit 2; }
 own set accept-routes true 2>&1 | tail -1
 ip netns exec srr env TUNLION_CONFIG_DIR="$W/rtr" TUNLION_LOG="${FLOG:-info}" setsid nohup "$BIN" up --name-as "$MYNAME" >"$W/rtr.log" 2>&1 &

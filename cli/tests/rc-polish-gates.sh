@@ -69,7 +69,7 @@ PPID3=$(cat "$DP/up.pid" 2>/dev/null)
 env TUNLION_CONFIG_DIR="$DP" "$BIN" down -y >/dev/null 2>&1
 [ -n "$PPID3" ] && kill "$PPID3" 2>/dev/null
 echo "## up --detach rc=$rn1, up rc=$rn2, control (paired, no identity) rc=$rn3 pid=${PPID3:-none}"
-if [ "$rn1" = 9 ] && [ "$rn2" = 9 ] && grep -q "tunlion init" "$WORK/n1.log" && grep -q "tunlion init" "$WORK/n2.log" \
+if [ "$rn1" = 9 ] && [ "$rn2" = 9 ] && grep -q "tunlion setup" "$WORK/n1.log" && grep -q "tunlion setup" "$WORK/n2.log" \
    && [ ! -e "$DN/up.pid" ] && [ "$rn3" = 0 ] && [ -n "$PPID3" ]; then
   ok "N: up and up --detach with no identity and nothing paired exit 9 naming init; a code-paired device's up --detach still runs"
 else

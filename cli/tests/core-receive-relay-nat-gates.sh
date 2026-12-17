@@ -211,7 +211,7 @@ S="$WORK/sender"; R="$WORK/receiver"; INBOX="$WORK/inbox"
 mkdir -p "$S" "$R" "$INBOX"
 bounded_init() {
   local dir="$1" name="$2" rc
-  timeout -k 5 30 env TUNLION_CONFIG_DIR="$dir" "$BIN" init --name "$name" \
+  timeout -k 5 30 env TUNLION_CONFIG_DIR="$dir" "$BIN" setup --posture files --primary-device --name "$name" \
     --phrase-out "$dir.rec.txt" --yes >"$WORK/init-$name.log" 2>&1
   rc=$?
   if [ "$rc" -eq 124 ]; then

@@ -47,7 +47,7 @@ printf '  %-20s %s KB\n' "/bin/true (floor)" "$(/usr/bin/time -f '%M' /bin/true 
 
 echo
 echo "=== DAEMON AT IDLE  (the number that decides if this fits on a small box)"
-TUNLION_CONFIG_DIR="$CFG" "$BIN" init --yes --name footprint --recovery-file "$CFG/rec" >/dev/null 2>&1
+TUNLION_CONFIG_DIR="$CFG" "$BIN" setup --posture files --primary-device --yes --name footprint --phrase-out "$CFG.rec" >/dev/null 2>&1
 TUNLION_CONFIG_DIR="$CFG" setsid nohup "$BIN" up >"$CFG/up.log" 2>&1 &
 sleep 25
 P=""

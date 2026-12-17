@@ -468,7 +468,7 @@ jobs:
           $inst = Join-Path $env:LOCALAPPDATA "tunlion-desktop"
           if (-not (Test-Path "$inst/tunlion-desktop.exe")) { $inst = Join-Path $env:LOCALAPPDATA "tunlion" }
           Get-ChildItem $inst | Format-Table Name, Length, LastWriteTime
-          & "$inst/tunlion.exe" init --json --yes --name ci-update --recovery-file "$env:RUNNER_TEMP/recovery.txt" | Out-Null
+          & "$inst/tunlion.exe" setup --posture files --primary-device --json --yes --name ci-update --phrase-out "$env:RUNNER_TEMP/recovery.txt" | Out-Null
           # NSIS keeps each file's build timestamp, so the version the
           # installed main binary reports is the proof, not a file time.
           $before = (Get-Item "$inst/tunlion-desktop.exe").VersionInfo.ProductVersion
