@@ -2078,3 +2078,81 @@ fn the_pairings_snapshot_is_shared_until_a_write_changes_the_records() {
     assert_eq!(third.len(), 1);
     assert_eq!(third[0].secret, "pair-secret");
 }
+
+/// One key, one relationship, from the pairing side: a device the owner has
+/// already enrolled is reached as a member, so a pairing bound to its key is
+/// not kept. The remember ceremony says so in one sentence; any other write
+/// that binds the key leaves no pairing.
+mod enrolled_keys_are_not_paired {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    use tunlion_objects::{Object, Signed};
+
+    /// This device's own key in the fixture mesh.
+    const ME: [u8; 32] = [0x30; 32];
+
+    fn kp() -> Ed25519KeyPair {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+    }
+
+    /// A store whose mesh already enrols `member`; returns its dir.
+    fn mesh_enrolling(member: [u8; 32]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fil-st-enrolled-{}-{}", std::process::id(), member[0]));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let mut ps = crate::access_store::PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        let cred = tunlion_objects::Credential {
+            kind: tunlion_objects::CredKind::Phrase,
+            key: pk.clone(),
+            label: "phrase".into(),
+            held_on: None,
+        };
+        for o in [
+            Object::Genesis { cred },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: member, until: None, name: Some("member".into()) },
+            Object::Enrol { device: ME, until: None, name: Some("this device".into()) },
+        ] {
+            ps.insert_signed(&Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec())).unwrap();
+        }
+        ps.mark_setup_complete_and_activate(&ME).unwrap();
+        dir
+    }
+
+    fn cert_for(device: [u8; 32]) -> DeviceCert {
+        DeviceCert::certify_with(&kp(), device, now_secs(), 3_600).unwrap()
+    }
+
+    #[test]
+    fn a_remember_for_an_enrolled_key_is_refused_with_one_sentence() {
+        let member = [0x31u8; 32];
+        let dir = mesh_enrolling(member);
+        let store = DeviceStore::open(&dir);
+        let name = store.devices_store("laptop", "secret-laptop").unwrap();
+        let err = store.devices_set_remembered_cert(&name, "secret-laptop", &cert_for(member)).unwrap_err().to_string();
+        assert!(err.contains("already a member of your mesh"), "{err}");
+        assert!(!err.contains('\n'), "one sentence: {err}");
+        assert!(store.pairing_for_key(&member).is_none(), "no pairing is written for a member");
+    }
+
+    #[test]
+    fn any_other_write_that_binds_an_enrolled_key_leaves_no_pairing() {
+        let member = [0x32u8; 32];
+        let other = [0x33u8; 32];
+        let dir = mesh_enrolling(member);
+        let store = DeviceStore::open(&dir);
+        store
+            .devices_upsert_atomic("laptop", Some("secret-laptop"), Some(&cert_for(member)), None, None, None, None, false)
+            .unwrap();
+        store
+            .devices_upsert_atomic("phone", Some("secret-phone"), Some(&cert_for(other)), None, None, None, None, false)
+            .unwrap();
+        assert!(store.pairing_for_key(&member).is_none(), "the enrolled key keeps no pairing");
+        assert!(store.pairing_for_key(&other).is_some(), "a device the mesh does not enrol is paired as before");
+    }
+}
