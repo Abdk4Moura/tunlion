@@ -403,7 +403,7 @@ impl RecvLoop<'_> {
                             // The same admission as the live announce
                             // (`announce_store_check`): a route is for an
                             // owner's device, or a link with a pair secret.
-                            admission: if crate::recv::fleet::pair_link(&conn, &pid, ports.identity.fleet_rv().as_deref()) {
+                            admission: if crate::recv::fleet::secret_is_pairing(&host.pairings(), conn.link(&pid).and_then(|l| l.pair_secret())) {
                                 crate::access_gate::OverlayAdmission::Route
                             } else {
                                 access_cache.overlay_admission_now(&pending.pubkey)

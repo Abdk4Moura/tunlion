@@ -147,6 +147,16 @@ fn a_member_refuses_a_device_of_another_owner_and_holds_nothing_for_it() {
     }
     let held: Vec<usize> = out.l3_routes.iter().map(|r| r.transports).collect();
     assert!(held.iter().all(|h| *h <= held[0]), "transports grew: {held:?}");
+}
+
+/// A refused device costs the members no object hashing: the access store is not
+/// reloaded and re-verified for each attempt. RED: each refused hello reaches
+/// `DeviceStore::sibling_admissible`, which reopens the access store
+/// (`mesh_reader`, then `PersistentAccessStore::open`, then `load_own_log`) and
+/// hashes every object in the log again, about 40 hashes per attempt here.
+#[test]
+fn a_refused_stranger_costs_the_members_no_object_hashing() {
+    let out = stranger_run();
     let hashes: Vec<u64> = out.l3_routes.iter().map(|r| r.hashes).collect();
     assert!(hashes.windows(2).all(|w| w[0] == w[1]), "a refused stranger made the members re-hash: {hashes:?}");
 }
@@ -323,3 +333,4 @@ fn a_relay_only_stranger_redials_less_often_as_it_goes() {
     assert!(early > 0, "the stranger never dialled");
     assert!(late * 2 <= early, "no backoff over the relay: {early} dials in the first two minutes, {late} in the last two");
 }
+
