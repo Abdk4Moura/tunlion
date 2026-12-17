@@ -816,6 +816,10 @@ mod owner_grant_ended_tests {
         assert_eq!(r(Reason::NoChain).code, Code::NotGranted);
         assert_eq!(r(Reason::Never).code, Code::Revoked);
         assert_eq!(r(Reason::OwnerShell).code, Code::OwnerShell);
+        // A primary device with no shell grant is lifted by the grant an
+        // approval makes there, so its refusal is askable, as it was while it
+        // traveled as `NotGranted`.
+        assert!(askable(Code::OwnerShell));
         assert_eq!(r(Reason::Lockdown).code, Code::Lockdown);
         // Lockdown files no request, by either path: no card, no request.
         assert!(!askable(Code::Lockdown));

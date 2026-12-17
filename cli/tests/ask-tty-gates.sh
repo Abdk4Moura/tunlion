@@ -4,7 +4,10 @@
 #
 #   TUNLION_BIN=/path/to/tunlion ./ask-tty-gates.sh
 #
-# boxb serves shells and boxa holds no grant there. In a tmux pane on boxa:
+# boxb serves shells; boxa (and boxd) are devices of boxb's mesh made by the
+# code ceremony, with no grant, each running its own daemon (a member is
+# reached over the link its daemon holds, never dialed cold). In a tmux pane
+# on boxa:
 #   T1  `tunlion shell boxb` offers the three-choice menu (1 hour h, No end n,
 #       Custom… c, esc cancel); esc cancels: exit 4, nothing asked on boxb
 #   T2  h asks for 1h: one waiting line names the request; a bare
@@ -29,7 +32,16 @@ PORT=8262
 SERVER="http://127.0.0.1:$PORT"
 PYV="${TUNLION_TEST_VENV:-python3}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/wt-ask-tty.XXXXXX")"
-SOCK="ask-tty-$$"
+SOCK="ask-tty-$$-0"
+ARM=0
+# fresh_server: end this arm's tmux server and use a new socket for the next.
+# A `new-session` on the socket of a server that `kill-server` is still taking
+# down can reach the dying server ("server exited unexpectedly") and leave the
+# arm with no pane at all.
+fresh_server() {
+  tmux -L "$SOCK" kill-server 2>/dev/null
+  ARM=$((ARM + 1)); SOCK="ask-tty-$$-$ARM"
+}
 PASS=0; FAIL=0; FAILED=""
 say() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
 ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
@@ -52,19 +64,30 @@ for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; exit 2; }
 
 DA="$WORK/A"; DB="$WORK/B"; DD="$WORK/D"; mkdir -p "$DA" "$DB" "$DD" "$WORK/Bdrop"
-# Paired identities with no grant; boxb has an access store, so an approved
-# ask is a grant boxb signs on itself. boxd asks for no end in T6, apart from
-# boxa's 1h grant in T2 (a grant cannot be withdrawn between arms yet).
-access_pair "$DA" boxa "$DB" boxb || { echo "setup: pairing boxa and boxb failed"; exit 2; }
-access_pair "$DD" boxd "$DB" boxb || { echo "setup: pairing boxd and boxb failed"; exit 2; }
-# Enrolled in boxb's mesh with no grant: a refusal is then a missing grant
-# (not an unknown device), and an approved ask counts.
+# boxb holds the access store, so an approved ask is a grant boxb signs on
+# itself. boxd asks for no end in T6, apart from boxa's 1h grant in T2 (a grant
+# cannot be withdrawn between arms yet).
+access_identity "$DB" boxb || { echo "setup: boxb's identity failed"; exit 2; }
+access_root "$DB" || { echo "setup: access store on boxb failed"; exit 2; }
+# Enrolled in boxb's mesh by the ceremony alone, with no grant: a refusal is
+# then a missing grant (not an unknown device), and an approved ask counts.
+# (Pairing them first only for the ceremony to reset them left boxb a second,
+# dead record under each name.)
+for d in "$DA:boxa" "$DD:boxd"; do
+  env TUNLION_CONFIG_DIR="${d%%:*}" "$BIN" set name "${d##*:}" >/dev/null 2>&1 \
+    || { echo "setup: naming ${d##*:} failed"; exit 2; }
+done
 access_allow "$DB" "$DA" >"$WORK/enrol.log" 2>&1 && access_allow "$DB" "$DD" >>"$WORK/enrol.log" 2>&1 \
   || { echo "setup: enrolling boxa and boxd on boxb failed"; cat "$WORK/enrol.log"; exit 2; }
 env TUNLION_L2=1 TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb \
   "$BIN" up --dir "$WORK/Bdrop" --server "$SERVER" >"$WORK/upB.log" 2>&1 &
 pids+=($!)
-sleep 3
+# Each member's own daemon, and its link to boxb, before any arm asks.
+for d in "$DA:boxa" "$DD:boxd"; do
+  access_daemon_up "${d%%:*}" "${d##*:}" "$WORK/up-${d##*:}.log" || { echo "setup: ${d##*:}'s daemon did not start"; exit 2; }
+  pids+=("$ACCESS_DAEMON_PID")
+  access_link_up "${d%%:*}" "$DB" || { echo "setup: ${d##*:} holds no link to boxb"; tail -5 "$WORK/up-${d##*:}.log"; exit 2; }
+done
 B() { env TUNLION_CONFIG_DIR="$DB" "$BIN" "$@" </dev/null; }
 
 newest_id() {
@@ -82,12 +105,24 @@ r=[x for x in json.load(open(sys.argv[1])) if x.get('id')==int(sys.argv[2] or 0)
 print(r[0].get(sys.argv[3]) if r else '')" "$DB/requests.json" "$1" "$2" 2>/dev/null
 }
 pane() { tmux -L "$SOCK" capture-pane -p -t t; }
-wait_for() { # wait_for REGEX SECONDS
-  for _ in $(seq 1 $((${2:-20} * 4))); do pane | grep -qE "$1" && return 0; sleep 0.25; done
+# wait_for REGEX SECONDS: until the pane shows REGEX, or the command in it has
+# ended (its RC= line) without showing it: nothing more can appear then, so
+# that is the answer, not the full bound. (Every arm used to sit out each of
+# its bounds after a command that had already exited, and the arms together
+# outlasted the suite's 300 s per-gate limit.)
+wait_for() {
+  local p
+  for _ in $(seq 1 $((${2:-20} * 4))); do
+    # No pane (its server is gone): nothing more can appear either.
+    p=$(pane 2>/dev/null) || return 1
+    grep -qE "$1" <<<"$p" && return 0
+    grep -q "RC=" <<<"$p" && return 1
+    sleep 0.25
+  done
   return 1
 }
 run_a() { # run_a ROWS CMD...: a fresh pane running CMD as boxa (AS_DIR/AS_NAME), then `rc=$?` printed
-  tmux -L "$SOCK" kill-server 2>/dev/null
+  fresh_server
   tmux -L "$SOCK" new-session -d -s t -x 110 -y "$1" \
     "env TUNLION_CONFIG_DIR=${AS_DIR:-$DA} TUNLION_NAME=${AS_NAME:-boxa} TUNLION_ASK_WAIT_SECS=${WAITS:-60} $BIN --server $SERVER ${*:2}; echo RC=\$?; sleep 600"
 }
@@ -182,7 +217,7 @@ WAITS=3 run_a 30 shell boxb
 wait_for "Ask for:" 30; key n
 wait_for "RC=" 30; ID=$(newest_id)
 B requests >"$WORK/T6-list.out" 2>&1
-tmux -L "$SOCK" kill-server 2>/dev/null
+fresh_server
 tmux -L "$SOCK" new-session -d -s t -x 110 -y 30 "env TUNLION_CONFIG_DIR=$DB $BIN requests approve $ID; echo RC=\$?; sleep 600"
 if wait_for "Grant with no end" 15; then
   key y
@@ -190,8 +225,8 @@ if wait_for "Grant with no end" 15; then
   NOEND=$(B devices --json 2>/dev/null | python3 -c "
 import json,sys
 rows=json.load(sys.stdin)['data']['devices']
-r=[d for d in rows if d.get('name')=='boxd']
-print('yes' if r and 'shell' in (r[0].get('caps') or []) and 'shell' not in (r[0].get('capEnds') or {}) else 'no')")
+r=[d for d in rows if d.get('key')==sys.argv[1]]
+print('yes' if len(r)==1 and 'shell' in (r[0].get('caps') or []) and 'shell' not in (r[0].get('capEnds') or {}) else 'no')" "$(access_key "$DD")")
   if pane | grep -q "RC=0" && [ "$NOEND" = yes ] && grep -q "NO END" "$WORK/T6-list.out"; then
     ok "gateT6: the row said NO END; y on the confirm granted shell with no end"
   else
@@ -209,7 +244,7 @@ DC="$WORK/C"; mkdir -p "$DC"
 env TUNLION_CONFIG_DIR="$DC" "$BIN" setup --posture files --primary-device --name boxc --phrase-out "$DC.rec.txt" --yes >/dev/null 2>&1 </dev/null \
   || echo "## init failed"
 for rows in 10 30; do
-  tmux -L "$SOCK" kill-server 2>/dev/null
+  fresh_server
   # A bare `tunlion` (no arguments) is what shows the home list.
   tmux -L "$SOCK" new-session -d -s t -x 100 -y "$rows" "env TUNLION_CONFIG_DIR=$DC TUNLION_SERVER=$SERVER $BIN; echo RC=\$?; sleep 600"
   if wait_for "choose" 20; then
