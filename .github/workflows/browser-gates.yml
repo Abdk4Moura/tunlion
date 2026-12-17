@@ -331,7 +331,7 @@ jobs:
       - name: pair identity
         env:
           TUNLION_TEST_VENV: python3
-          PID_TURN: "1"
+          TUNLION_TURN: "1"
         run: node frontend/tests/pair-identity.spec.cjs
       # No TURN configured: chromium has nothing but the direct path, so it
       # must connect directly, whatever the watchdog would have escalated to.
@@ -349,6 +349,7 @@ jobs:
         env:
           TUNLION_TEST_VENV: python3
           PSR_RUNS: "10"
+          TUNLION_TURN: "1"
         run: node frontend/tests/pair-same-room.spec.cjs
 
       # The relay's generation/rename/close semantics, independent of a browser.

@@ -22,6 +22,7 @@
 //   node frontend/tests/pair-identity.spec.cjs   (dist built same-origin)
 
 const { spawn, spawnSync } = require('child_process');
+const { startTurn, turnEnv, stopTurn } = require('./lib/turn.cjs');
 const http = require('http');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -41,32 +42,12 @@ const KEY = 'filament-known-devices';
 
 let backend = null;
 let backendLog = '';
-// A TURN relay on loopback (PID_TURN=1), as the relay upgrade gate runs one.
-// Without it two pages on one machine have only host candidates, and WebKit
-// hides those behind mDNS names it may not resolve: whether the pairing links
-// would then be decided by the runner's multicast, not by the product. With it
-// the link that never connects direct escalates to the relay (useTunlion's
-// stuck ladder), and chromium still pairs over the direct path first.
-const TURN_PORT = Number(process.env.PID_TURN_PORT || 3490);
-const TURN_SECRET = 'pair-identity-turn-secret';
-let turn = null;
 function fail(msg) { console.error('[pair-identity] FAIL:', msg); cleanup(); process.exit(1); }
 function ok(msg) { console.log('[pair-identity] OK:', msg); }
 function cleanup() {
   try { backend && backend.kill('SIGKILL'); } catch {}
-  try { turn && turn.kill('SIGKILL'); } catch {}
+  stopTurn();
 }
-function startTurn() {
-  if (process.env.PID_TURN !== '1') return;
-  turn = spawn('turnserver', [
-    '-n', '--no-tls', '--no-dtls', '--no-cli', '--listening-ip=127.0.0.1', '--relay-ip=127.0.0.1',
-    `--listening-port=${TURN_PORT}`, '--min-port=49300', '--max-port=49400', '--realm=tunlion.sim',
-    '--lt-cred-mech', '--fingerprint', '--allow-loopback-peers', `--static-auth-secret=${TURN_SECRET}`,
-  ], { stdio: 'ignore' });
-  turn.on('error', (e) => fail(`turnserver did not start: ${e.message} (install coturn, or unset PID_TURN)`));
-}
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
 function startBackend() {
   backend = spawn(PY, ['app.py'], {
     cwd: BACKEND,
@@ -74,9 +55,7 @@ function startBackend() {
       ...process.env, PORT: String(PORT), FIL_ASYNC_MODE: 'threading',
       FIL_CLAIM_LIMIT: '1000000', FIL_PING_TIMEOUT: '120', FIL_PING_INTERVAL: '25',
       FIL_SECRET: 'pair-identity-test-secret',
-      ...(process.env.PID_TURN === '1' ? {
-        FIL_TURN_HOST: `turn:127.0.0.1:${TURN_PORT}?transport=udp`, FIL_TURN_SECRET: TURN_SECRET, FIL_TURN_TTL: '3600',
-      } : {}),
+      ...turnEnv(),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -328,7 +307,7 @@ const IPAD = devices['iPad (gen 7)'] || {
     console.log(`[pair-identity] ${engine} PASSED`);
     process.exit(0);
   }
-  startTurn();
+  startTurn(fail);
   startBackend();
   if (!(await waitHealth(30000))) fail('backend never healthy:\n' + backendLog.slice(-2000));
   for (const engine of (process.env.PID_ENGINES || 'chromium,webkit-ipad').split(',').map((s) => s.trim())) {
