@@ -3854,6 +3854,56 @@ async fn a_sid_that_leaves_during_the_backoff_is_not_rebuilt() {
     assert!(conn.sid_retired(pid));
 }
 
+/// The device restarted: a newer sid of the same device is up, so the ladder
+/// toward its older sid ends at the due retry instead of building another
+/// peer connection (ICE host and STUN sockets) toward a process that is gone.
+/// Supersession by the device is the signal, not a timer.
+#[tokio::test(flavor = "current_thread")]
+async fn a_newer_sid_of_the_same_device_ends_the_ladder_toward_its_older_sid() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let old = "sid-before-restart";
+    let g = answering_link(&mut conn, old).await;
+    let uid = conn.links[old].uid.clone().expect("the stuck link carries its device's uid");
+    conn.stage_signal(&sdp_from(old));
+    conn.on_stuck(old, g, "connection lost").await.unwrap();
+    assert!(conn.builds.stuck_retry.contains_key(old), "premise: a retry is scheduled");
+    // The same device, after its restart, on a new sid whose link is up.
+    let t: Arc<dyn Transport> = FakeQuic::relay(0, 0);
+    conn.links.insert("sid-after-restart".into(), linked_direct("sid-after-restart", "x", &uid, t));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(matches!(
+        conn.link_liveness("sid-after-restart"),
+        crate::link_manager::liveness::Liveness::Up { .. }
+    ));
+    conn.on_retry_due(old, g).await.unwrap();
+    assert!(!conn.links.contains_key(old), "the older sid's link was rebuilt");
+    assert!(!conn.builds.builds.contains_key(old), "a rebuild is in flight toward the older sid");
+    assert!(!conn.builds.stuck_retry.contains_key(old), "the ladder is still scheduled");
+    assert!(conn.links.contains_key("sid-after-restart"), "the newer sid's link was touched");
+}
+
+/// A different device's live link does not end it: the ladder climbs.
+#[tokio::test(flavor = "current_thread")]
+async fn another_devices_live_link_does_not_end_the_ladder() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-stuck";
+    let g = answering_link(&mut conn, pid).await;
+    conn.stage_signal(&sdp_from(pid));
+    conn.on_stuck(pid, g, "connection lost").await.unwrap();
+    let t: Arc<dyn Transport> = FakeQuic::relay(0, 0);
+    conn.links.insert("sid-other".into(), linked_direct("sid-other", "x", "uid-another-device", t));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    test_inline::set(false);
+    conn.on_retry_due(pid, g).await.unwrap();
+    test_inline::set(true);
+    assert!(
+        conn.links.contains_key(pid) || conn.builds.builds.contains_key(pid),
+        "a stuck link was dropped because an unrelated device is up"
+    );
+}
+
 /// Mode A is lifted by the sid itself: a signal from it means it is there,
 /// and the ladder climbs as before.
 #[tokio::test(flavor = "current_thread")]
