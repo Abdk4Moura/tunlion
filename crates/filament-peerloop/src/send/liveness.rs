@@ -39,6 +39,35 @@ pub fn receiver_gone_message(secs: u64, by_code: bool) -> String {
     format!("the receiver is unreachable: it disconnected and did not come back within {secs}s. {way_on}")
 }
 
+/// The error when every byte of the send left and the receiver then went away
+/// without confirming. The sender cannot know it is unreachable: the receiver
+/// may hold the whole file, and only it can say. So the sentence says that and
+/// what to check, and never "unreachable".
+pub fn receiver_gone_after_sending_message(secs: u64, by_code: bool) -> String {
+    let way_on = if by_code {
+        "The code is used up: if the file is not there, run the same `tunlion send` again for a new code"
+    } else {
+        "If the file is not there, run the same `tunlion send` again; it continues from what the receiver kept"
+    };
+    format!(
+        "delivery not confirmed: every byte of this send left, then the receiver disconnected and did not \
+         come back within {secs}s, and it did not confirm. It may have the whole file: check on the receiving device first. {way_on}"
+    )
+}
+
+/// The one decision for a receiver that left and did not return in time:
+/// `all_bytes_sent` is whether every unfinished transfer had put all of its
+/// bytes on the wire. Then the receiver may well hold the file and the
+/// sentence says so; otherwise the send never reached it and the receiver is
+/// unreachable.
+pub fn receiver_gone_outcome(secs: u64, by_code: bool, all_bytes_sent: bool) -> String {
+    if all_bytes_sent {
+        receiver_gone_after_sending_message(secs, by_code)
+    } else {
+        receiver_gone_message(secs, by_code)
+    }
+}
+
 /// The error when the receiver stayed connected but made no progress on what
 /// this send owed it for the whole window: its words arrived, what this send
 /// wrote did not, or it could not act on it. Not "disconnected": the link
@@ -434,6 +463,23 @@ pub fn still_waiting_line(
 
 #[cfg(test)]
 mod tests {
+
+    /// Every byte of the send left, then the receiver went away before it
+    /// confirmed. The sender does not know the receiver is unreachable: the
+    /// receiver may hold the whole file. The sentence says that, and what to
+    /// check, and never "unreachable".
+    #[test]
+    fn a_send_whose_bytes_all_left_never_calls_the_receiver_unreachable() {
+        let m = receiver_gone_after_sending_message(25, false);
+        assert!(!m.contains("unreachable"), "{m}");
+        assert!(m.contains("may have") && m.contains("did not confirm"), "{m}");
+        assert!(m.contains("receiving device"), "{m}");
+        let code = receiver_gone_after_sending_message(25, true);
+        assert!(code.contains("code is used up") && !code.contains("unreachable"), "{code}");
+        // The decision: all bytes sent picks this sentence; otherwise the old one.
+        assert_eq!(receiver_gone_outcome(25, false, true), m);
+        assert!(receiver_gone_outcome(25, false, false).contains("unreachable"));
+    }
     use super::*;
 
     #[test]
