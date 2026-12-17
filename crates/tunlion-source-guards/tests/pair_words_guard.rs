@@ -3,7 +3,7 @@
 //! them, and no other file spells them. Regenerate the JSON with
 //! `cargo test -p filament-pair print_pair_words -- --ignored --nocapture`.
 
-use filament_pair::pair_words::{table_json, ALL, sentence};
+use filament_pair::pair_words::{remedy, seen, table_json, ALL};
 
 #[test]
 fn the_browsers_table_is_the_one_table() {
@@ -22,11 +22,12 @@ fn no_other_file_spells_a_pair_error_sentence() {
         }
         let prod = tunlion_source_scan::production(&text);
         for f in ALL {
-            let s = sentence(f);
-            // The distinctive lead of each sentence, before the first full stop.
-            let lead = s.split(". ").next().unwrap_or(s);
-            if prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(lead)) {
-                stray.push(format!("{rel}: {lead}"));
+            // What was seen, and what to do: neither is spelled elsewhere.
+            for part in [seen(f), remedy(f)] {
+                let lead = part.split(". ").next().unwrap_or(part);
+                if prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(lead)) {
+                    stray.push(format!("{rel}: {lead}"));
+                }
             }
         }
         let in_code = |needle: &str| prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(needle));
@@ -42,8 +43,10 @@ fn the_browser_page_looks_the_words_up() {
     let page = tunlion_source_scan::workspace_read("frontend/src/lib/useTunlion.js");
     assert!(page.contains("pairWords.json"), "the page must import the table");
     for f in ALL {
-        let lead = sentence(f).split(". ").next().unwrap_or("");
-        assert!(!page.contains(lead), "the page spells a refusal sentence itself: {lead}");
+        for part in [seen(f), remedy(f)] {
+            let lead = part.split(". ").next().unwrap_or("");
+            assert!(!page.contains(lead), "the page spells a refusal sentence itself: {lead}");
+        }
     }
     for old in ["may be mistyped, expired, or already used", "left before you paired", "that code is not valid"] {
         assert!(!page.contains(old), "old browser wording left in the page: {old}");

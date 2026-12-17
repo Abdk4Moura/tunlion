@@ -58,27 +58,42 @@ pub fn key(f: PairFailure) -> &'static str {
     }
 }
 
-/// The sentence. Every one says what was observed and that nothing was joined.
-pub fn sentence(f: PairFailure) -> &'static str {
+/// What was seen, without a remedy.
+pub fn seen(f: PairFailure) -> &'static str {
     match f {
-        PairFailure::BadNameplate => {
-            "That code is not valid. Check it and enter it again (a full code looks like brave-otter-ruby-3141). Nothing was joined."
-        }
-        PairFailure::SenderGone => {
-            "That code is not waiting for anyone any more. Ask the other device for a fresh one. Nothing was joined."
-        }
-        PairFailure::Unknown => {
-            "That code does not match a waiting device. It may be mistyped, expired or already used, and a code works once. Ask for a fresh one. Nothing was joined."
-        }
+        PairFailure::BadNameplate => "That code is not valid.",
+        PairFailure::SenderGone => "That code is not waiting for anyone any more.",
+        PairFailure::Unknown => "That code does not match a waiting device. It may be mistyped, expired or already used.",
         PairFailure::Taken => CODE_ALREADY_USED,
-        PairFailure::SlowDown => "Too many tries just now. Wait a moment, then try again. Nothing was joined.",
-        PairFailure::UpdateRequired => "This server needs a newer app for joining with a code. Nothing was joined.",
-        PairFailure::Other => "The code was not accepted. Nothing was joined.",
+        PairFailure::SlowDown => "Too many tries just now.",
+        PairFailure::UpdateRequired => "This server needs a newer app for joining with a code.",
+        PairFailure::Other => "The code was not accepted.",
     }
 }
 
+/// What to do next, in words every surface can say.
+pub fn remedy(f: PairFailure) -> &'static str {
+    match f {
+        PairFailure::BadNameplate => "Check the words and number (a full code looks like brave-otter-ruby-3141), then enter it again.",
+        PairFailure::SenderGone => "Ask the other device for a fresh code.",
+        PairFailure::Unknown | PairFailure::Taken | PairFailure::Other => {
+            "A code works once and expires after 10 minutes, so ask for a fresh one."
+        }
+        PairFailure::SlowDown => "Wait a moment, then try again.",
+        PairFailure::UpdateRequired => "Update the app, then try again.",
+    }
+}
+
+/// What every surface prints: what was seen, the remedy and, unless the code
+/// was already used (then it is the other device that joined), that nothing was
+/// joined.
+pub fn sentence(f: PairFailure) -> String {
+    let tail = if f == PairFailure::Taken { "" } else { " Nothing was joined." };
+    format!("{} {}{tail}", seen(f), remedy(f))
+}
+
 /// The sentence for a server `pair-error`.
-pub fn pair_error_sentence(error: &str, why: &str) -> &'static str {
+pub fn pair_error_sentence(error: &str, why: &str) -> String {
     sentence(classify(error, why))
 }
 
@@ -117,6 +132,7 @@ mod tests {
         for f in ALL {
             let s = sentence(f);
             assert!(s.ends_with("Nothing was joined.") || f == PairFailure::Taken, "{f:?}: {s}");
+            assert!(s.contains(remedy(f)), "{f:?} says what to do");
             for raw in ["sender-gone", "bad-nameplate", "update-required", "slow-down"] {
                 assert!(!s.contains(raw), "a raw server token reached the person: {s}");
             }
@@ -132,10 +148,10 @@ mod tests {
     /// Already-used is claimed only when the server said taken or used.
     #[test]
     fn already_used_is_claimed_only_when_the_server_said_so() {
-        assert_eq!(pair_error_sentence("taken", ""), CODE_ALREADY_USED);
-        assert_eq!(pair_error_sentence("invalid", "used"), CODE_ALREADY_USED);
+        assert!(pair_error_sentence("taken", "").starts_with(CODE_ALREADY_USED));
+        assert!(pair_error_sentence("invalid", "used").starts_with(CODE_ALREADY_USED));
         for (e, w) in [("invalid", "unknown"), ("invalid", "sender-gone"), ("slow-down", ""), ("?", "")] {
-            assert_ne!(pair_error_sentence(e, w), CODE_ALREADY_USED, "{e} {w}");
+            assert!(!pair_error_sentence(e, w).starts_with(CODE_ALREADY_USED), "{e} {w}");
         }
     }
 

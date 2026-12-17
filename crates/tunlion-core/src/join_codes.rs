@@ -1330,7 +1330,7 @@ async fn run_redeem(
             Ev::PairError(v) => {
                 let why = v["why"].as_str().unwrap_or_default();
                 let error = v["error"].as_str().unwrap_or_default();
-                return Err(failed(filament_pair::pair_words::pair_error_sentence(error, why).to_string()));
+                return Err(failed(filament_pair::pair_words::pair_error_sentence(error, why)));
             }
             Ev::PairCode(_) => {
                 return Err(failed("this server returned a legacy code; update the server or the other device to pair securely".into()));
