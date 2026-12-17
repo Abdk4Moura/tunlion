@@ -88,6 +88,15 @@ pub struct ResilienceState {
     /// Sids that left signaling while a direct link to them was up
     /// (`Conn::note_sid_departed`): the link's end is not counted as a strike.
     pub departed: SimHashSet<String>,
+    /// The device key a link proved, by the presence name its peer announced
+    /// (lowercased). A HINT for choosing WebRTC over direct when a dial has no
+    /// proved key yet: a restarted peer comes back as a new sid with a new
+    /// install uid, and a fleet sibling's dial has no pairing (the fleet
+    /// rendezvous secret keys it), so the name is all that carries across.
+    /// Written only from a proved key, read only to cool the dial to that
+    /// sid, never to admit, address or authorize: a peer announcing someone
+    /// else's name can only steer its own dial to WebRTC.
+    pub name_devices: SimHashMap<String, [u8; 32]>,
 }
 
 /// The flap memory's tunables: `FlapParams::DEFAULT`. A `--features
@@ -704,8 +713,8 @@ impl Conn {
             let info = l.info.clone();
             let was_active = self.is_active(pid);
             self.retire_link(pid, DropReason::StallTeardown); // gate-refused while verdict Up: candidate then builds alongside
-            if let Some((name, secret)) = known {
-                self.start_direct(pid, &secret).await;
+            if let Some(binding) = known {
+                self.redial_direct(pid, &binding).await;
                 if was_active {
                     // start_direct creates no Link yet; keep the slot pointed here
                     // so adopt_direct's ChannelReady re-offers to the right target.
@@ -1712,14 +1721,26 @@ fn release_retiring(retiring: RetiringLink) {
 // existing relay commitment and upgrade prober.
 // ============================================================================
 impl Conn {
+    /// The presence name `pid` announced, lowercased: its roster entry's, else
+    /// its link's own.
+    fn shown_name_of(&self, pid: &str) -> Option<String> {
+        self.roster
+            .get(pid)
+            .and_then(|r| r["name"].as_str().map(str::to_string))
+            .or_else(|| self.links.get(pid).map(|l| l.name.clone()))
+            .filter(|n| !n.is_empty())
+            .map(|n| n.to_ascii_lowercase())
+    }
+
     /// The flap-memory key of the device behind `pid` (`link_manager::flap_keys`):
     /// the device key the link to `pid` resolved to; for a dial that has no
     /// link yet, the key of the pairing that holds pair secret `secret`.
-    /// Never the name or the uid itself.
+    /// The name hint (`name_devices`) only cools a dial.
     pub(super) fn flap_keys_for(&self, pid: &str, secret: Option<&str>) -> Vec<String> {
         let link = self.links.get(pid);
         let device = link
             .and_then(|l| l.identity_device_pub.or(l.announced_device_pub))
+            .or_else(|| self.shown_name_of(pid).and_then(|n| self.resil.name_devices.get(&n).copied()))
             .or_else(|| {
             let secret = secret.or_else(|| link.and_then(|l| l.pair_secret()))?;
             self.host.pairing_by_secret(secret).map(|p| p.key())
@@ -1780,6 +1801,20 @@ impl Conn {
             end = DirectEnd::Neutral;
         }
         let now = filament_transport::clock::now_ms();
+        if let Some(device) = l.identity_device_pub.or(l.announced_device_pub) {
+            let shown = self
+                .roster
+                .get(pid)
+                .and_then(|v| v["name"].as_str().map(str::to_string))
+                .unwrap_or_else(|| l.name.clone())
+                .to_ascii_lowercase();
+            if !shown.is_empty() {
+                if self.resil.name_devices.len() >= 512 && !self.resil.name_devices.contains_key(&shown) {
+                    self.resil.name_devices.clear();
+                }
+                self.resil.name_devices.insert(shown, device);
+            }
+        }
         for key in self.flap_keys_for(pid, None) {
             let st = self.resil.direct_flap.get(&key).copied().unwrap_or_default();
             let (next, entered) = note_direct_end(st, end, now, &p);

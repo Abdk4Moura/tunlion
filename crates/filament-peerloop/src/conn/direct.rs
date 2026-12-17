@@ -1202,6 +1202,21 @@ impl Conn {
             .await
     }
 
+    /// Dial again the device a link was bound to: the binding it was born with
+    /// (`Link::expected_secret`), which is a pairing's (label, pair secret) or,
+    /// for a same-owner sibling met on the fleet channel, the fleet label and
+    /// the fleet rendezvous secret. No record holds the second, so it goes the
+    /// fleet way; every re-dial of a held binding (heartbeat Down, a wedged
+    /// link's rebuild, a ladder rung) asks this, so a sibling's direct path
+    /// comes back the way it was made.
+    pub(super) async fn redial_direct(&mut self, pid: &str, binding: &(String, String)) {
+        if binding.0 == FLEET_LINK_NAME {
+            self.start_direct_fleet(pid, &binding.1).await;
+        } else {
+            self.start_direct(pid, &binding.1).await;
+        }
+    }
+
     /// The label of the record that holds pair secret `secret`: from the
     /// event's store view when one is set, else the host. Display only.
     pub(crate) fn label_for_secret(&self, secret: &str) -> Option<String> {
