@@ -40,6 +40,9 @@ fn an_overlay_admission_asks_the_store_for_the_pairing() {
                     hits.push(format!("{rel}:{}: `paired` is not read through secret_is_pairing", i + 1));
                 }
             }
+            if t.contains("shaped_link(") && !t.contains("fn shaped_link") && (t.contains("rv") || t.contains("fleet_rv")) {
+                hits.push(format!("{rel}:{}: shaped_link takes the store's pairings, not the rendezvous secret", i + 1));
+            }
             for old in OLD_RULES {
                 if t.contains(old) {
                     hits.push(format!("{rel}:{}: {old} infers a pairing from a bound secret", i + 1));

@@ -322,7 +322,7 @@ impl RecvLoop<'_> {
                 "fleet-hello decision pid={pid}: rv={} pending={} shaped={} verified={} cb={} secret={:?}",
                 ports.identity.fleet_rv().is_some(),
                 fleet_pending.contains(&pid),
-                crate::recv::fleet::shaped_link(&conn, &pid, ports.identity.fleet_rv().as_deref()),
+                crate::recv::fleet::shaped_link(&conn, &pid, &host.pairings()),
                 fleet_verified.contains(&pid),
                 t.channel_binding().is_some(),
                 conn.link(&pid)
@@ -338,11 +338,7 @@ impl RecvLoop<'_> {
             && (!fleet_verified.contains(&pid) || fleet_standing.hello_owed(&pid, installed))
             && ports.identity.fleet_rv().is_some()
             && (fleet_pending.contains(&pid)
-                || crate::recv::fleet::shaped_link(
-                    &conn,
-                    &pid,
-                    ports.identity.fleet_rv().as_deref(),
-                ))
+                || crate::recv::fleet::shaped_link(&conn, &pid, &host.pairings()))
         {
             // Mark it, so the L3 gate and the drop-cleanup track this link
             // even when it arrived via warm-hold rather than presence.

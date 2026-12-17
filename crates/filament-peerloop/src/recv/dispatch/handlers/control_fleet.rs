@@ -266,11 +266,7 @@ impl RecvLoop<'_> {
         let cross_owner = identity::DeviceCert::from_json(&v["cert"])
             .zip(ports.identity.fleet_owner_pub())
             .is_some_and(|(c, owner)| c.user_pub != owner);
-        let sibling_link = crate::recv::fleet::shaped_link(
-            &conn,
-            &pid,
-            ports.identity.fleet_rv().as_deref(),
-        );
+        let sibling_link = crate::recv::fleet::shaped_link(&conn, &pid, &host.pairings());
         // Asked only for another owner's hello on a fleet-shaped link: the key
         // that hello proved on THIS link, when its certificate VERIFIES as
         // another owner's (signed by the user key it names, which is not

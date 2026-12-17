@@ -47,6 +47,7 @@ use filament_cap::capability::now_secs as cap_now_secs;
 use filament_id::{now_secs, DeviceCert};
 use serde_json::{json, Value};
 use std::io;
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -911,7 +912,47 @@ impl DeviceStore {
     /// written before its certificate) is not listed; it becomes a pairing
     /// when a link proves its key.
     pub fn pairings(&self) -> Vec<Pairing> {
-        self.devices_records().iter().filter_map(Pairing::from_record).collect()
+        self.pairings_shared().as_ref().clone()
+    }
+
+    /// The pairings as one shared snapshot: read once, then handed out until a
+    /// write changes the device records or the access files that judge a
+    /// sibling's standing (the files' identity, one stat each), or a few
+    /// seconds pass (a standing is judged at a time). The loop asks per event;
+    /// it does not read and parse the store each time.
+    pub fn pairings_shared(&self) -> Arc<Vec<Pairing>> {
+        use std::time::{Duration, Instant};
+        type Print = ([Option<(Option<u64>, u64, Option<std::time::SystemTime>)>; 2], crate::access_store::SharedFingerprint);
+        type Entry = (Print, Instant, Arc<Vec<Pairing>>, u64);
+        static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Entry>>> = std::sync::Mutex::new(None);
+        const FRESH: Duration = Duration::from_secs(5);
+        let one = |name: &str| {
+            let path = self.root.join(name);
+            let meta = std::fs::metadata(&path).ok()?;
+            Some((None, meta.len(), meta.modified().ok()))
+        };
+        let print: Print = ([one(DEVICES_FILE), one(FORMAT_FILE)], crate::access_store::shared_fingerprint(&self.root));
+        {
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((seen, at, pairings, used)) = guard.as_mut().and_then(|m| m.get_mut(&self.root)) {
+                if *seen == print && at.elapsed() < FRESH {
+                    *used = now_tick;
+                    return pairings.clone();
+                }
+            }
+        }
+        let pairings: Arc<Vec<Pairing>> = Arc::new(self.devices_records().iter().filter_map(Pairing::from_record).collect());
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(Default::default);
+        if map.len() >= 128 && !map.contains_key(&self.root) {
+            if let Some(oldest) = map.iter().min_by_key(|(_, (_, _, _, used))| *used).map(|(k, _)| k.clone()) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(self.root.clone(), (print, Instant::now(), pairings.clone(), now_tick));
+        pairings
     }
 
     /// `(label, secret)` of records with a pair secret and no proven device

@@ -8,6 +8,7 @@ impl RecvLoop<'_> {
     pub(in crate::recv::dispatch) async fn fleet_gates(&mut self) -> Result<()> {
         let RecvLoop {
             ref log,
+            ref host,
             ref mut ports,
             ref mut conn,
             ref mut st,
@@ -90,7 +91,8 @@ impl RecvLoop<'_> {
         // Unverified watchdog, once per link: a fleet-shaped link that has been
         // up this long without a verified hello says what it is still waiting
         // on. Diagnostic only; it changes no state the handshake reads.
-        if let Some(rv) = ports.identity.fleet_rv() {
+        if ports.identity.fleet_rv().is_some() {
+            let pairings = host.pairings();
             let stale: Vec<(String, u32, u64)> = conn
                 .links
                 .iter()
@@ -103,7 +105,7 @@ impl RecvLoop<'_> {
                 })
                 .collect();
             for (p, generation, age) in stale {
-                if !crate::recv::fleet::shaped_link(&conn, &p, Some(rv.as_str())) {
+                if !crate::recv::fleet::shaped_link(&conn, &p, &pairings) {
                     continue;
                 }
                 fleet_unverified_said.insert((p.clone(), generation));

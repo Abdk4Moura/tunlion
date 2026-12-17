@@ -2053,3 +2053,28 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The pairings are one shared snapshot until a write changes the records: the
+/// second ask is the same one, and a write is seen by the next.
+#[test]
+fn the_pairings_snapshot_is_shared_until_a_write_changes_the_records() {
+    let dir = std::env::temp_dir().join(format!("fil-st-pairings-{}-{}", std::process::id(), line!()));
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::recv::store::write_devices_json(&dir, b"[]").unwrap();
+    let store = DeviceStore::open(&dir);
+    let first = store.pairings_shared();
+    let second = store.pairings_shared();
+    assert!(Arc::ptr_eq(&first, &second), "no write between: the same snapshot");
+    assert!(first.is_empty());
+
+    let key = "ab".repeat(32);
+    crate::recv::store::write_devices_json(
+        &dir,
+        format!(r#"[{{"label":"laptop","secret":"pair-secret","deviceKey":"{key}"}}]"#),
+    )
+    .unwrap();
+    let third = store.pairings_shared();
+    assert!(!Arc::ptr_eq(&first, &third), "a write: a fresh read");
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].secret, "pair-secret");
+}

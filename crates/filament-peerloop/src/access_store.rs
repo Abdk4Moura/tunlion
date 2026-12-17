@@ -4034,6 +4034,32 @@ impl PersistentAccessStore {
         Self::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))
     }
 
+    /// This store with its local state read again from disk; the verified
+    /// objects are kept. For a change that touched no object.
+    fn with_fresh_local(&self) -> Result<Self> {
+        let local_state = {
+            let _lock = AccessLock::acquire(&self.lock_path)
+                .with_context(|| format!("lock {}", self.lock_path.display()))?;
+            read_local_state(&self.local_path)?
+        };
+        Ok(PersistentAccessStore {
+            dir: self.dir.clone(),
+            lock_path: self.lock_path.clone(),
+            objects_path: self.objects_path.clone(),
+            log_gen_path: self.log_gen_path.clone(),
+            local_path: self.local_path.clone(),
+            verifier: self.verifier.clone(),
+            store: self.store.clone(),
+            cached_store: self.cached_store.clone(),
+            local_state,
+            loaded_log_offset: self.loaded_log_offset,
+            loaded_log_gen: self.loaded_log_gen,
+            loaded_log_ino: self.loaded_log_ino,
+            last_truncated_bytes: self.last_truncated_bytes,
+            revision: self.revision.saturating_add(1),
+        })
+    }
+
     /// The verified store at `config_dir` for a reader that only reads: opened
     /// and verified once per process, then handed out until a write changes the
     /// files (this process's or another's). The daemon's reads (the mesh
@@ -4043,26 +4069,42 @@ impl PersistentAccessStore {
     /// modification time of the log, its generation and the local state, and the
     /// active marker), never by hashing.
     pub fn open_shared(config_dir: &Path) -> Result<Arc<PersistentAccessStore>> {
-        type Entry = (SharedFingerprint, Arc<PersistentAccessStore>);
+        type Entry = (SharedFingerprint, Arc<PersistentAccessStore>, u64);
         static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Entry>>> = std::sync::Mutex::new(None);
+        static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let print = shared_fingerprint(config_dir);
+        let mut local_only: Option<Arc<PersistentAccessStore>> = None;
         {
-            let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((seen, ps)) = guard.as_ref().and_then(|m| m.get(config_dir)) {
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((seen, ps, used)) = guard.as_mut().and_then(|m| m.get_mut(config_dir)) {
                 if *seen == print {
+                    *used = now_tick;
                     return Ok(ps.clone());
+                }
+                // Only the local state (or the active marker) changed: the
+                // verified objects stand, so they are not read or checked again.
+                if seen[0] == print[0] && seen[1] == print[1] {
+                    local_only = Some(ps.clone());
                 }
             }
         }
         // Read after the fingerprint: a write between the two is read here and
         // seen by the next call's fingerprint, never missed.
-        let ps = Arc::new(Self::open(config_dir)?);
+        let ps = match local_only.and_then(|old| old.with_fresh_local().ok()) {
+            Some(fresh) => Arc::new(fresh),
+            None => Arc::new(Self::open(config_dir)?),
+        };
         let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(Default::default);
-        if map.len() >= 16 && !map.contains_key(config_dir) {
-            map.clear();
+        // Room for every store a process reads (a daemon reads one; a test
+        // process several): when full, the one used least recently goes.
+        if map.len() >= 128 && !map.contains_key(config_dir) {
+            if let Some(oldest) = map.iter().min_by_key(|(_, (_, _, used))| *used).map(|(k, _)| k.clone()) {
+                map.remove(&oldest);
+            }
         }
-        map.insert(config_dir.to_path_buf(), (print, ps.clone()));
+        map.insert(config_dir.to_path_buf(), (print, ps.clone(), now_tick));
         Ok(ps)
     }
 
@@ -4924,9 +4966,9 @@ fn takes_authority_away(obj: &Object) -> bool {
 /// Returns how many objects were ignored.
 /// What [`PersistentAccessStore::open_shared`] compares: the identity of each
 /// file a write changes (`None`: the file is not there).
-type SharedFingerprint = [Option<(Option<u64>, u64, Option<std::time::SystemTime>)>; 4];
+pub(crate) type SharedFingerprint = [Option<(Option<u64>, u64, Option<std::time::SystemTime>)>; 4];
 
-fn shared_fingerprint(config_dir: &Path) -> SharedFingerprint {
+pub(crate) fn shared_fingerprint(config_dir: &Path) -> SharedFingerprint {
     let dir = config_dir.join(ACCESS_DIR);
     let one = |name: &str| {
         let path = dir.join(name);
@@ -5559,7 +5601,7 @@ mod tests {
         writer.set_root([2u8; 32]).unwrap();
         let third = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
         assert!(!Arc::ptr_eq(&first, &third), "a write: a new read");
-        assert_eq!(opens_in_process() - before, 2);
+        assert_eq!(opens_in_process() - before, 1, "only the local state changed: the verified objects are kept");
         assert_ne!(first.local_state().root_hash().unwrap(), third.local_state().root_hash().unwrap());
     }
 
