@@ -24,7 +24,7 @@ impl RecvLoop<'_> {
         // link; a paired device must still hold its record when the write runs.
         let who = conn
             .link(&pid)
-            .and_then(|l| crate::lan_glue::hello_identity(l).map(|n| (n.to_string(), !l.trusted, l.identity_device_pub)));
+            .and_then(|l| crate::lan_glue::hello_identity(l).map(|n| (n.to_string(), !l.trusted, crate::access_gate::peer_device_key(l))));
         match (conn.lan.clone(), who) {
             (Some(svc), Some((name, sibling, key))) => {
                 // Answer a sibling once per link: our own hello may have

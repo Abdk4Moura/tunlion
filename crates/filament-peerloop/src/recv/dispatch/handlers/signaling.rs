@@ -990,7 +990,7 @@ impl RecvLoop<'_> {
                 let known = conn
                     .links
                     .get(&from)
-                    .and_then(|l| l.identity_device_pub.or(l.announced_device_pub))
+                    .and_then(crate::access_gate::peer_device_key)
                     .and_then(|k| host.pairing_for_key(&k))
                     .map(|p| (p.label, p.secret));
                 // The re-arm below can take this peer's arm slot and
