@@ -80,10 +80,7 @@ fn fixture(dir: &std::path::Path) {
     // Heard from the mesh just now, so outsiders are not paused.
     ps.record_heard(now).unwrap();
     ps.mark_setup_complete_and_activate(&me).unwrap();
-    std::fs::write(
-        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string_pretty(&records).unwrap(),
-    )
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string_pretty(&records).unwrap())
     .unwrap();
 }
 

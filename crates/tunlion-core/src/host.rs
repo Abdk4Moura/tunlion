@@ -1104,10 +1104,7 @@ mod tests {
     fn the_core_daemon_reports_the_real_store_snapshot_and_prunes_held_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        std::fs::write(
-            root.join(filament_peerloop::recv::store::DEVICES_FILE),
-            r#"[{"name":"a","secret":"s-a"}]"#,
-        )
+        filament_peerloop::recv::store::write_devices_json(&root, r#"[{"name":"a","secret":"s-a"}]"#)
         .unwrap();
         let daemon = CoreDaemon::new(
             root.clone(),

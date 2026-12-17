@@ -73,6 +73,11 @@ pub use records::{
 
 /// The device store's file name, relative to the root.
 pub const DEVICES_FILE: &str = "devices.json";
+/// Marks a `devices.json` written once pairings were keyed by device key.
+const FORMAT_FILE: &str = "devices.format";
+const FORMAT_CURRENT: &str = "pairings-by-key-1";
+/// Where an older `devices.json` is kept when pairing starts a new store.
+pub const OLD_FORMAT_ASIDE: &str = "devices.json.before-pairings-by-key";
 /// The cross-process lock sidecar used for `devices.json` writes.
 pub const DEVICES_LOCK_FILE: &str = "devices.json.lock";
 /// The local device certificate record, relative to the root.
@@ -757,7 +762,28 @@ impl DeviceStore {
     /// cannot lose each other's update. The closure runs on the freshly-read
     /// array; if it returns Err the file is NOT written, and if the store cannot
     /// be read or parsed the write is skipped too.
+    /// Why this store cannot be read, when it was written by a tunlion that
+    /// matched devices by name: one sentence naming the way back. `None` for a
+    /// fresh store, a current one, or one with no records.
+    pub fn format_refusal(&self) -> Option<String> {
+        let raw = std::fs::read_to_string(self.devices_path()).ok()?;
+        let has_records = serde_json::from_str::<Vec<Value>>(&raw).is_ok_and(|a| !a.is_empty());
+        let marked = std::fs::read_to_string(self.root.join(FORMAT_FILE)).is_ok_and(|m| m.trim() == FORMAT_CURRENT);
+        (has_records && !marked).then(|| {
+            "This device's pairings were saved by an older tunlion that matched devices by name, so they are not read: run `tunlion add` to pair each device again.".to_string()
+        })
+    }
+
     pub fn with_devices_mut<T>(&self, f: impl FnOnce(&mut Vec<Value>) -> Result<T>) -> Result<T> {
+        if self.format_refusal().is_some() {
+            std::fs::rename(self.devices_path(), self.root.join(OLD_FORMAT_ASIDE))
+                .context("move the old devices.json aside")?;
+        }
+        if !self.root.join(FORMAT_FILE).exists() {
+            create_private_dir_all(&self.root)?;
+            secret_write::SecretFile::write_str(&self.root.join(FORMAT_FILE), FORMAT_CURRENT)
+                .context("write the store format marker")?;
+        }
         self.with_json_array_mut(
             &self.devices_path(),
             &self.devices_lock_path(),
@@ -773,6 +799,9 @@ impl DeviceStore {
     /// mistaken for "no record to remove" (the tolerant [`devices_records`]
     /// remains for read-only display paths).
     pub fn devices_snapshot(&self) -> Result<Vec<Value>> {
+        if self.format_refusal().is_some() {
+            return Ok(Vec::new());
+        }
         read_json_array_checked(&self.devices_path(), "devices.json")
     }
 
@@ -798,6 +827,9 @@ impl DeviceStore {
     /// contract every existing caller had).
     pub fn devices_records(&self) -> Vec<Value> {
         crate::test_hooks::trace_store_read("devices_records");
+        if self.format_refusal().is_some() {
+            return Vec::new();
+        }
         let path = self.devices_path();
         let raw = match snapshot_read(&path) {
             Some(raw) => raw,
@@ -1737,6 +1769,15 @@ mod port_impl {
         }
 
     }
+}
+
+/// Write `devices.json` in `dir` together with the format marker, as the store
+/// itself does. For fixtures that need a store with given records already in it.
+pub fn write_devices_json(dir: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let dir = dir.as_ref();
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(FORMAT_FILE), FORMAT_CURRENT)?;
+    std::fs::write(dir.join(DEVICES_FILE), data)
 }
 
 /// One pairing: the peer's device key, the secret both sides hold, and the

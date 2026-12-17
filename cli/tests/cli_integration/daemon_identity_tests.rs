@@ -85,10 +85,7 @@ fn daemon_is_found_by_executable_and_an_unrelated_pid_is_rejected() {
     // One code-paired device, so this is the receive-only daemon `up` still
     // starts without an identity. With nothing paired and no identity, `up`
     // now refuses with exit 9 (it would serve no one), before any pidfile.
-    std::fs::write(
-        cfg.join(filament_peerloop::recv::store::DEVICES_FILE),
-        format!(r#"[{{"name":"peer","secret":"{}"}}]"#, "ab".repeat(32)),
-    )
+    filament_peerloop::recv::store::write_devices_json(&cfg, format!(r#"[{{"name":"peer","secret":"{}"}}]"#, "ab".repeat(32)))
     .unwrap();
 
     // Spawn the real daemon under the renamed binary (retry briefly on

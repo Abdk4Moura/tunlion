@@ -52,10 +52,7 @@ impl ConfigDir {
     }
 
     fn write_devices(&self, records: &Value) {
-        std::fs::write(
-            self.path.join(filament_peerloop::recv::store::DEVICES_FILE),
-            serde_json::to_string_pretty(records).unwrap(),
-        )
+        filament_peerloop::recv::store::write_devices_json(&self.path, serde_json::to_string_pretty(records).unwrap())
         .unwrap();
     }
 
@@ -1019,7 +1016,7 @@ async fn join_loop_retries_a_bad_notice_and_persists_the_right_host() {
 async fn a_store_failure_ends_the_join_without_another_candidate() {
     let _guard = lock_test_config();
     let cfg = ConfigDir::new("store-failure");
-    std::fs::write(cfg.path().join(filament_peerloop::recv::store::DEVICES_FILE), "not a JSON list")
+    filament_peerloop::recv::store::write_devices_json(&cfg.path(), "not a JSON list")
         .expect("seed an unreadable device store");
 
     let host_dir = unique_dir("store-failure-host");

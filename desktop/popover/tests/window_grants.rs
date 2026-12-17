@@ -99,7 +99,7 @@ impl Fake {
     fn arm(&self, mode: &str, after_grant_counts: bool) {
         std::fs::write(self.dir.join("mode"), mode).unwrap();
         std::fs::write(self.dir.join("grants.json"), &self.grants).unwrap();
-        std::fs::write(self.dir.join("devices.json"), &self.devices).unwrap();
+        filament_peerloop::recv::store::write_devices_json(&self.dir, &self.devices).unwrap();
         let _ = std::fs::remove_file(self.dir.join("no-grants"));
         let state = if after_grant_counts { ("counts", true) } else { ("revoked", false) };
         let after = self.grants.replace("\"state\":\"counts\"", &format!("\"state\":\"{}\"", state.0)).replace("\"counts\":true", &format!("\"counts\":{}", state.1));

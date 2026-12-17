@@ -363,10 +363,7 @@ mod tests {
 
     fn write_record(root: &Path, record: Value) {
         let store = DeviceStore::open(root);
-        std::fs::write(
-            store.root().join(filament_peerloop::recv::store::DEVICES_FILE),
-            serde_json::to_string(&json!([record])).unwrap(),
-        )
+        filament_peerloop::recv::store::write_devices_json(&store.root(), serde_json::to_string(&json!([record])).unwrap())
         .unwrap();
     }
 

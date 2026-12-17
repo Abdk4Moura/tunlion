@@ -1664,10 +1664,7 @@ mod tests {
         // The name comes from this phone's own record for the key.
         let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
         let cert = filament_id::DeviceCert::certify_with(&owner, laptop, filament_id::now_secs(), 86_400).unwrap();
-        std::fs::write(
-            dir.path().join(filament_peerloop::recv::store::DEVICES_FILE),
-            serde_json::json!([{"name": "laptop\u{202E}", "deviceCert": cert.to_json()}]).to_string(),
-        )
+        filament_peerloop::recv::store::write_devices_json(&dir.path(), serde_json::json!([{"name": "laptop\u{202E}", "deviceCert": cert.to_json()}]).to_string())
         .unwrap();
         let before = chip.prompts.lock().unwrap().len();
         let r = enrol_device(dir.path(), &laptop, &chip).unwrap();

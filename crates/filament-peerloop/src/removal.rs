@@ -710,10 +710,7 @@ mod tests {
     }
 
     fn write_devices(root: &Path, records: &[Value]) {
-        std::fs::write(
-            root.join(crate::recv::store::DEVICES_FILE),
-            serde_json::to_string_pretty(&json!(records)).unwrap(),
-        )
+        crate::recv::store::write_devices_json(&root, serde_json::to_string_pretty(&json!(records)).unwrap())
         .unwrap();
     }
 
@@ -948,7 +945,7 @@ mod tests {
         let store = root.store();
         let owner = [0x22u8; 32];
         let cert = cert(0x11, [0x22u8; 32], 1_000);
-        std::fs::write(root.path().join(crate::recv::store::DEVICES_FILE), "{not json").unwrap();
+        crate::recv::store::write_devices_json(&root.path(), "{not json").unwrap();
         let plan = plan_removal(
             &record("beta", &cert, false),
             Some(&cert),
@@ -969,10 +966,7 @@ mod tests {
         );
 
         // A corrupt key list also fails closed, and leaves the record in place.
-        std::fs::write(
-            root.path().join(crate::recv::store::DEVICES_FILE),
-            serde_json::to_string(&json!([record("beta", &cert, false)])).unwrap(),
-        )
+        crate::recv::store::write_devices_json(&root.path(), serde_json::to_string(&json!([record("beta", &cert, false)])).unwrap())
         .unwrap();
         std::fs::write(root.path().join(KEY_REVOCATIONS_FILE), "{not json").unwrap();
         let error = store.apply_removal(&plan).unwrap_err();

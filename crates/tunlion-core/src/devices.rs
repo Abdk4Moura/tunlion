@@ -837,7 +837,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let core = Core::open(root.path()).unwrap();
         assert!(core.devices().unwrap().is_empty());
-        std::fs::write(root.path().join(filament_peerloop::recv::store::DEVICES_FILE), json!([
+        filament_peerloop::recv::store::write_devices_json(&root.path(), json!([
             {"name":"external", "secret":"must-not-cross-ffi", "caps":["shell"]},
             {"name":"worker", "ephemeral":true, "principalExpires":1},
         ]).to_string()).unwrap();
@@ -859,7 +859,7 @@ mod tests {
     fn malformed_store_is_not_reported_as_an_empty_fleet() {
         let root = tempfile::tempdir().unwrap();
         let core = Core::open(root.path()).unwrap();
-        std::fs::write(root.path().join(filament_peerloop::recv::store::DEVICES_FILE), "[").unwrap();
+        filament_peerloop::recv::store::write_devices_json(&root.path(), "[").unwrap();
         assert!(core.devices().is_err());
     }
 
@@ -955,10 +955,7 @@ mod tests {
             issued: 0,
             sig: [0; 64],
         };
-        std::fs::write(
-            root.path().join(filament_peerloop::recv::store::DEVICES_FILE),
-            json!([{"name":"beta", "secret":"s".repeat(64), "deviceCert":cert.to_json()}]).to_string(),
-        )
+        filament_peerloop::recv::store::write_devices_json(&root.path(), json!([{"name":"beta", "secret":"s".repeat(64), "deviceCert":cert.to_json()}]).to_string())
         .unwrap();
         std::fs::write(
             root.path().join(filament_peerloop::recv::store::KEY_REVOCATIONS_FILE),

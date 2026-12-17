@@ -597,10 +597,7 @@ fn cert_only_upsert_preserves_principal_ceiling() {
             "sig": hex::encode([0u8; 64]),
         },
     });
-    std::fs::write(
-        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string(&vec![rec]).unwrap(),
-    )
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&vec![rec]).unwrap())
     .unwrap();
     // Renewal-shaped write: new cert, everything else None.
     let fresh = cert_for(0x11, 0xa1, 9_999_999_998);
@@ -650,7 +647,7 @@ fn upsert_refuses_cert_reanchor_under_existing_name() {
         },
     });
     let before = serde_json::to_string(&vec![victim]).unwrap();
-    std::fs::write(dir.join(filament_peerloop::recv::store::DEVICES_FILE), &before).unwrap();
+    filament_peerloop::recv::store::write_devices_json(&dir, &before).unwrap();
     // Attacker's cert: same name, different device key -- plus the
     // sanitization-bypass spellings (trailing space, control char) that
     // must land on the same record after sanitizing, not slip past it.
@@ -830,9 +827,7 @@ fn require_known_device_names_the_known_devices() {
     unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
     let sec = "b".repeat(64);
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
-    std::fs::write(
-        &p,
-        serde_json::to_string(&json!([
+    filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&json!([
             {"name": "homebox", "secret": sec},
             {"name": "pixel", "secret": "c".repeat(64)},
         ]))
@@ -945,14 +940,11 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
     let dir = std::env::temp_dir().join(format!("fil-names-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
-    std::fs::write(
-        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string(&json!([
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&json!([
             {"name": "home-box", "secret": "b".repeat(64)},
             {"name": "old box", "secret": "c".repeat(64)},
         ]))
-        .unwrap(),
-    )
+        .unwrap())
     .unwrap();
     let shell = |p: &str| match canonicalize_cmd(Cmd::Shell { peer: Some(p.into()), ssh: false, request: false, for_: None, args: vec![] }) {
         Ok(Cmd::Shell { peer, .. }) => Ok(peer.unwrap()),
@@ -977,14 +969,11 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
         _ => unreachable!(),
     }
     // Two devices sharing the key: refused with both names, exit 3.
-    std::fs::write(
-        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string(&json!([
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&json!([
             {"name": "home-box", "secret": "b".repeat(64)},
             {"name": "home-b-ox", "secret": "c".repeat(64)},
         ]))
-        .unwrap(),
-    )
+        .unwrap())
     .unwrap();
     let err = shell("HomeBox").unwrap_err();
     assert_eq!(crate::exit_codes::classify(&err).code(), 3, "{err}");
@@ -1038,9 +1027,7 @@ fn revoked_reader_absent_field_is_not_revoked_but_missing_record_is() {
     let clean = [0x11u8; 32];
     let revoked = [0x22u8; 32];
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
-    std::fs::write(
-        &p,
-        serde_json::to_string(&json!([
+    filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&json!([
             {"name": "cleanbox", "secret": "b".repeat(64), "v": 2, "caps": ["transfer"],
              "deviceCert": {"devicePub": hex::encode(clean)}},
             {"name": "revokedbox", "secret": "b".repeat(64), "v": 2, "caps": ["transfer"],
@@ -1083,12 +1070,12 @@ fn corrupt_store_fails_closed_to_revoked() {
         !device_cert_revoked(&any),
         "a NON-EXISTENT store means no records; the device is unknown, not revoked"
     );
-    std::fs::write(dir.join(filament_peerloop::recv::store::DEVICES_FILE), "not valid json {").unwrap();
+    filament_peerloop::recv::store::write_devices_json(&dir, "not valid json {").unwrap();
     assert!(
         device_cert_revoked(&any),
         "an EXISTING unparseable store must fail closed to revoked"
     );
-    std::fs::write(dir.join(filament_peerloop::recv::store::DEVICES_FILE), "[]").unwrap();
+    filament_peerloop::recv::store::write_devices_json(&dir, "[]").unwrap();
     assert!(
         !device_cert_revoked(&any),
         "a parseable store without the device means unknown, not revoked"
@@ -1672,9 +1659,7 @@ fn periodic_observation_keeps_idle_connected_device_live() {
     // Serialize: tests mutate the process-global TUNLION_CONFIG_DIR.
     unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
-    std::fs::write(
-        &p,
-        serde_json::to_string(&json!([
+    filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&json!([
             {
                 "name": "quietbox",
                 "secret": "b".repeat(64),
@@ -1924,9 +1909,7 @@ fn revoked_record_is_not_revivable_by_enrollment() {
     std::fs::create_dir_all(&dir).unwrap();
     unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
-    std::fs::write(
-        &p,
-        serde_json::to_string(&serde_json::json!([{
+    filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&serde_json::json!([{
             "name": "quietbox",
             "secret": "b".repeat(64),
             "v": 2,
@@ -3441,9 +3424,7 @@ fn revoked_device_survives_cert_renewal() {
     };
     let cert_a = mk_cert(0xa1);
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
-    std::fs::write(
-        &p,
-        serde_json::to_string(&serde_json::json!([{
+    filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&serde_json::json!([{
             "name": "quietbox",
             "secret": "b".repeat(64),
             "v": 2,
@@ -3501,9 +3482,7 @@ fn mark_lapsed_now_frees_slot_and_keeps_evidence() {
     std::fs::create_dir_all(&dir).unwrap();
     unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
     let p = dir.join(filament_peerloop::recv::store::DEVICES_FILE);
-    std::fs::write(
-        &p,
-        serde_json::to_string(&serde_json::json!([{
+    filament_peerloop::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&serde_json::json!([{
             "name": "quietbox",
             "secret": "b".repeat(64),
             "v": 2,
@@ -3569,14 +3548,11 @@ fn joined_owner_record_finds_the_owner_not_self() {
         .unwrap(),
     )
     .unwrap();
-    std::fs::write(
-        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string(&serde_json::json!([
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&serde_json::json!([
             { "name": "self",      "secret": "b".repeat(64), "deviceCert": mine.to_json() },
             { "name": "ownerbox",  "secret": "c".repeat(64), "deviceCert": owner_cert.to_json() },
         ]))
-        .unwrap(),
-    )
+        .unwrap())
     .unwrap();
     let owner = joined_owner_record();
     assert_eq!(
@@ -4096,14 +4072,11 @@ fn the_relink_chain_runs_against_a_store_and_keeps_the_old_key_revoked() {
         .unwrap();
     let old = identity::DeviceCert::certify_with(&uk, [0x51u8; 32], now, 30 * 86_400).unwrap();
     let new = identity::DeviceCert::certify_with(&uk, [0x52u8; 32], now, 30 * 86_400).unwrap();
-    std::fs::write(
-        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string(&serde_json::json!([
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&serde_json::json!([
             { "name": "p9-b",   "secret": "a".repeat(64), "deviceCert": old.to_json() },
             { "name": "p9-b-2", "secret": "b".repeat(64), "deviceCert": new.to_json() },
         ]))
-        .unwrap(),
-    )
+        .unwrap())
     .unwrap();
     assert!(!device_cert_revoked(&old.device_pub));
 
@@ -4382,7 +4355,7 @@ fn c1_seed(dir: &std::path::Path) -> String {
         "caps": ["transfer", "shell", "mount"],
     }]))
     .unwrap();
-    std::fs::write(dir.join(filament_peerloop::recv::store::DEVICES_FILE), &before).unwrap();
+    filament_peerloop::recv::store::write_devices_json(&dir, &before).unwrap();
     before
 }
 
@@ -4504,16 +4477,13 @@ fn fleet_pair_fixture(
     let now = identity::now_secs();
     let laptop = identity::DeviceCert::certify_with(&uk, [0x11u8; 32], now, 86400).unwrap();
     let desktop = identity::DeviceCert::certify_with(&uk, [0x22u8; 32], now, 86400).unwrap();
-    std::fs::write(
-        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string(&json!([
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&json!([
             {"name": "laptop", "secret": "a".repeat(64), "v": 2, "caps": ["transfer"],
              "userKey": hex::encode(uk_pub), "deviceCert": laptop.to_json()},
             {"name": "desktop", "secret": "b".repeat(64), "v": 2, "caps": ["transfer"],
              "userKey": hex::encode(uk_pub), "deviceCert": desktop.to_json()},
         ]))
-        .unwrap(),
-    )
+        .unwrap())
     .unwrap();
     (dir, uk, laptop, desktop)
 }
@@ -4893,14 +4863,11 @@ fn every_printed_relink_chain_runs_against_a_store() {
             .unwrap();
         let old = identity::DeviceCert::certify_with(&uk, [0x61u8; 32], now, 30 * 86_400).unwrap();
         let new = identity::DeviceCert::certify_with(&uk, [0x62u8; 32], now, 30 * 86_400).unwrap();
-        std::fs::write(
-            dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-            serde_json::to_string(&serde_json::json!([
+        filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&serde_json::json!([
                 { "name": "p9-b",   "secret": "a".repeat(64), "deviceCert": old.to_json() },
                 { "name": "p9-b-2", "secret": "b".repeat(64), "deviceCert": new.to_json() },
             ]))
-            .unwrap(),
-        )
+            .unwrap())
         .unwrap();
         (dir, now, old, new)
     };
@@ -5043,13 +5010,10 @@ fn every_reenrolment_recipe_runs_as_printed_in_a_script() {
         let uk = test_ed25519_key(0x59);
         let now = identity::now_secs();
         let live = identity::DeviceCert::certify_with(&uk, [0x63u8; 32], now, 30 * 86_400).unwrap();
-        std::fs::write(
-            dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-            serde_json::to_string(&serde_json::json!([
+        filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&serde_json::json!([
                 { "name": "p9-b", "secret": "c".repeat(64), "deviceCert": live.to_json() },
             ]))
-            .unwrap(),
-        )
+            .unwrap())
         .unwrap();
         let forget = &cmds[0];
         let argv: Vec<&str> = forget.split_whitespace().collect();

@@ -17,7 +17,7 @@ fn stale_provisional_identities_are_collected_and_fresh_ones_kept() {
     write("peer-old", now - PROVISIONAL_TTL_SECS - 1);
     write("peer-older", 1);
     write("peer-fresh", now - 5);
-    std::fs::write(dir.join(DEVICES_FILE), b"[]").unwrap();
+    crate::recv::store::write_devices_json(&dir, b"[]").unwrap();
     assert_eq!(sweep_stale_provisional(&dir, now), 2);
     assert!(
         dir.join("provisional_peer-fresh.json").exists(),
@@ -147,10 +147,7 @@ mod receive_history_tests {
         assert_eq!(store.prune_held(&mut held).len(), 2);
         assert!(held.is_empty());
 
-        std::fs::write(
-            root.path().join(DEVICES_FILE),
-            r#"[{"name":"a","secret":"s-a"}]"#,
-        )
+        crate::recv::store::write_devices_json(&root.path(), r#"[{"name":"a","secret":"s-a"}]"#)
         .unwrap();
         let mut held = vec![("a".into(), "s-a".into()), ("b".into(), "s-b".into())];
         assert_eq!(
@@ -163,16 +160,13 @@ mod receive_history_tests {
 
         // A rename of the same secret follows the current name; it is not a
         // removal and must not leave the old name authorizing the new record.
-        std::fs::write(
-            root.path().join(DEVICES_FILE),
-            r#"[{"name":"renamed","secret":"s-a"}]"#,
-        )
+        crate::recv::store::write_devices_json(&root.path(), r#"[{"name":"renamed","secret":"s-a"}]"#)
         .unwrap();
         let mut held = vec![("a".into(), "s-a".into())];
         assert!(store.prune_held(&mut held).is_empty());
         assert_eq!(held, vec![("renamed".to_string(), "s-a".to_string())]);
 
-        std::fs::write(root.path().join(DEVICES_FILE), "not-json").unwrap();
+        crate::recv::store::write_devices_json(&root.path(), "not-json").unwrap();
         let mut held = vec![("a".into(), "s-a".into())];
         assert_eq!(store.revocation_snapshot(), None);
         assert!(store.prune_held(&mut held).is_empty());
@@ -374,7 +368,7 @@ mod store_guards {
         std::fs::create_dir_all(&root).unwrap();
         let p = root.join(DEVICES_FILE);
         let garbage = b"{garbage";
-        std::fs::write(&p, garbage).unwrap();
+        crate::recv::store::write_devices_json(p.parent().unwrap(), garbage).unwrap();
         let store = DeviceStore::open(&root);
         let error = store.devices_remove("alpha").unwrap_err();
         assert!(error.downcast_ref::<CorruptStore>().is_some());
@@ -392,7 +386,7 @@ mod store_guards {
         let store = DeviceStore::open(&root);
         let p = store.devices_path();
         let (gone, kept) = ("ab".repeat(32), "cd".repeat(32));
-        std::fs::write(&p, serde_json::to_string(&json!([
+        crate::recv::store::write_devices_json(p.parent().unwrap(), serde_json::to_string(&json!([
             {"name": "declinedev", "secret": gone},
             {"name": "laptop", "secret": kept},
             {"name": "browser-only"},
@@ -1233,9 +1227,7 @@ mod sibling_mesh_standing {
             .unwrap();
         let sib = [2u8; 32];
         let sib_cert = DeviceCert::certify_with(&owner, sib, now, 3600).unwrap();
-        std::fs::write(
-            store.devices_path(),
-            serde_json::to_string(&json!([
+        crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
                 {"name": "sib", "deviceCert": sib_cert.to_json(), "caps": []},
             ]))
             .unwrap(),
@@ -1561,9 +1553,7 @@ mod forget_admission_precedence {
         let store = DeviceStore::open(&root);
         let key = [0x5au8; 32];
         let now = now_secs();
-        std::fs::write(
-            store.devices_path(),
-            serde_json::to_string(&json!([
+        crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
                 {"name": "guest", "deviceCert": {"devicePub": hex::encode(key)}, "caps": []},
             ]))
             .unwrap(),
@@ -1590,9 +1580,7 @@ mod forget_admission_precedence {
         // A device revoked in place: the record stays, marked
         // certRevoked, and no block is written. That is still a revocation.
         std::fs::remove_file(revocations.path()).unwrap();
-        std::fs::write(
-            store.devices_path(),
-            serde_json::to_string(&json!([
+        crate::recv::store::write_devices_json(store.root(), serde_json::to_string(&json!([
                 {
                     "name": "guest",
                     "deviceCert": {"devicePub": hex::encode(key)},
@@ -1851,6 +1839,63 @@ mod pairing_by_key {
             .devices_upsert_atomic("page", Some(&"cd".repeat(32)), None, Some(&["transfer".to_string()]), None, None, None, false)
             .unwrap();
         assert!(store.pairings().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+mod store_format {
+    use super::*;
+
+    fn old_store(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        // Written by hand, without the marker a current store carries.
+        std::fs::write(
+            dir.join(DEVICES_FILE),
+            serde_json::json!([{"name": "laptop", "secret": "ab".repeat(32), "caps": ["transfer"]}]).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// A `devices.json` written before pairings were keyed by device key is
+    /// not read: no record of it is visible, and the refusal is one sentence
+    /// that names `tunlion add`.
+    #[test]
+    fn an_old_store_is_refused_in_one_sentence_naming_tunlion_add() {
+        let dir = std::env::temp_dir().join(format!("fil-fmt-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        old_store(&dir);
+        let store = DeviceStore::open(&dir);
+        let why = store.format_refusal().expect("an old store is refused");
+        assert!(why.contains("tunlion add"), "{why}");
+        assert_eq!(why.matches('.').count(), 1, "one sentence: {why}");
+        assert!(store.devices_records().is_empty(), "no reader for the old shape");
+        assert!(store.pairings().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pairing again starts a new store. The old file is moved aside, not
+    /// deleted, and the new record is the only one visible.
+    #[test]
+    fn pairing_again_starts_a_new_store_and_keeps_the_old_file_aside() {
+        let dir = std::env::temp_dir().join(format!("fil-fmt-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        old_store(&dir);
+        let store = DeviceStore::open(&dir);
+        store
+            .devices_upsert_atomic("new", Some(&"cd".repeat(32)), None, Some(&["transfer".to_string()]), None, None, None, false)
+            .unwrap();
+        assert!(store.format_refusal().is_none());
+        assert_eq!(store.devices_load(), vec![("new".to_string(), "cd".repeat(32))]);
+        assert!(dir.join(OLD_FORMAT_ASIDE).exists(), "the old store is kept aside");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_or_current_store_is_not_refused() {
+        let dir = std::env::temp_dir().join(format!("fil-fmt-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        assert!(store.format_refusal().is_none(), "no file, nothing to refuse");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

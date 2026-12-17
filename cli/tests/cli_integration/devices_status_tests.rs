@@ -42,7 +42,7 @@ fn devices_shows_table_headers() {
     // Create a minimal devices.json with a test device
     std::fs::create_dir_all(&config_dir).unwrap();
     let devices_json = config_dir.join(filament_peerloop::recv::store::DEVICES_FILE);
-    std::fs::write(&devices_json, r#"[
+    filament_peerloop::recv::store::write_devices_json(devices_json.parent().unwrap(), r#"[
         {
             "name": "test-device",
             "secret": "abc123def456",
@@ -123,7 +123,7 @@ fn devices_json_includes_new_fields() {
     // Create a minimal devices.json with a test device
     std::fs::create_dir_all(&config_dir).unwrap();
     let devices_json = config_dir.join(filament_peerloop::recv::store::DEVICES_FILE);
-    std::fs::write(&devices_json, r#"[
+    filament_peerloop::recv::store::write_devices_json(devices_json.parent().unwrap(), r#"[
         {
             "name": "test-device",
             "secret": "abc123def456",

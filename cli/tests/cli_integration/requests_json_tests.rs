@@ -29,10 +29,7 @@ fn requests_json_is_one_line_from_the_stores() {
         ),
     )
     .unwrap();
-    std::fs::write(
-        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        r#"[{"name": "web-vps", "secret": "abc123def456", "lastSeen": 1700000000, "overlayV6": "fd00::1"}]"#,
-    )
+    filament_peerloop::recv::store::write_devices_json(&dir, r#"[{"name": "web-vps", "secret": "abc123def456", "lastSeen": 1700000000, "overlayV6": "fd00::1"}]"#)
     .unwrap();
 
     let out = Command::new(bin())

@@ -2010,6 +2010,11 @@ fn main_inner() -> std::process::ExitCode {
     }
     ui::exit_quietly_on_broken_pipe();
     ui::set_closed_pipe_verb(verb_on_command_line().as_deref());
+    // A store saved before pairings were keyed by device key is not read; say so
+    // once, on stderr, before the command shows an empty list.
+    if let Some(why) = crate::devices_store::store().format_refusal() {
+        eprintln!("{why}");
+    }
     let first = std::env::args().nth(1);
     // A bare launch at a terminal is the menu, and the menu leads straight into
     // network actions (and pre-connects signaling while it waits for a key), so

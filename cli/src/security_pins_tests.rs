@@ -45,10 +45,7 @@ fn with_cfg<T>(f: impl FnOnce(&Path) -> T) -> T {
 }
 
 fn write_devices(dir: &Path, v: Value) {
-    std::fs::write(
-        dir.join(filament_peerloop::recv::store::DEVICES_FILE),
-        serde_json::to_string_pretty(&v).unwrap(),
-    )
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string_pretty(&v).unwrap())
     .unwrap();
 }
 

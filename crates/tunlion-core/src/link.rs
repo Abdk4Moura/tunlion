@@ -381,9 +381,7 @@ mod tests {
             issued: 0,
             sig: [0; 64],
         };
-        std::fs::write(
-            root.path().join(filament_peerloop::recv::store::DEVICES_FILE),
-            json!([
+        filament_peerloop::recv::store::write_devices_json(&root.path(), json!([
                 {
                     "name": "beta",
                     "secret": "s".repeat(64),
@@ -394,8 +392,7 @@ mod tests {
                 },
                 {"name": "gamma", "secret": "t".repeat(64)},
             ])
-            .to_string(),
-        )
+            .to_string())
         .unwrap();
 
         assert_eq!(
