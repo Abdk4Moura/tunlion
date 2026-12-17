@@ -344,6 +344,41 @@ fn test_fleet_daemons_verify_each_others_hello() {
     assert!(verified >= 2, "no fleet-hello was verified");
 }
 
+/// A mesh member whose link drops is redialled, within a bound, once it can
+/// be reached again: "which peers this device keeps linked" includes its
+/// fleet members, whatever dial holds them. alpha and bravo are partitioned
+/// for a stretch long enough to retire their link, then healed; a fresh
+/// admission between them must follow the heal.
+#[test]
+fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
+    let heal_ms = 22_000u64;
+    let bound_ms = 15_000u64;
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 60_000;
+    cfg.schedule.push(ScheduledFault {
+        at_ms: 10_000,
+        fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
+    });
+    cfg.schedule.push(ScheduledFault {
+        at_ms: heal_ms,
+        fault: Fault::HealPartition { a: "alpha".into(), b: "bravo".into() },
+    });
+    let out = SimWorld::run(cfg);
+    let admitted = |from: u64, to: u64| {
+        out.events
+            .iter()
+            .filter(|e| e.at_ms >= from && e.at_ms < to)
+            .filter(|e| (e.node == "alpha" || e.node == "bravo") && (e.message.contains("step=admitted") || e.message.contains("step=verified")))
+            .count()
+    };
+    println!("before the partition: {}, after the heal: {}", admitted(0, 10_000), admitted(heal_ms, heal_ms + bound_ms));
+    assert!(admitted(0, 10_000) > 0, "alpha and bravo never linked: the world is vacuous");
+    assert!(
+        admitted(heal_ms, heal_ms + bound_ms) > 0,
+        "the dropped member link was not redialled within {bound_ms} ms of the heal"
+    );
+}
+
 /// A slow disk makes a durable write ON the loop visible to the loop-budget
 /// oracle, and leaves an off-loop write alone: on clean main every periodic
 /// store write runs on a blocking thread, so a slow disk alone trips nothing

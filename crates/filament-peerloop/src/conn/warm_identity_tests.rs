@@ -1024,6 +1024,37 @@ fn cert_only_sibling(pid: &str, name: &str, t: Arc<dyn Transport>) -> Link {
     l
 }
 
+/// "Which peers this device keeps linked" is one fact: pairings plus the
+/// members of its mesh, each with the dial that holds it (the pair dial for a
+/// pairing, the fleet dial, which redials on presence, for a member). A member
+/// with a live admitted link is in the set; warm-hold neither dials it nor
+/// closes its link, and a pairing keeps its pair dial.
+#[tokio::test]
+async fn kept_warm_peers_is_pairings_plus_live_mesh_members() {
+    let host = Arc::new(TestHost {
+        devices: vec![("paired".to_string(), "s3cret".to_string())],
+        ..Default::default()
+    });
+    let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+    let t = FakeQuic::live();
+    conn.links.insert("sid-m".into(), cert_only_sibling("sid-m", "member", t.clone()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let devices = conn.store_devices();
+    let kept = conn.kept_warm_peers(&devices);
+    assert_eq!(
+        kept,
+        vec![
+            KeptPeer { name: "member".into(), dial: WarmDial::Fleet, secret: None },
+            KeptPeer { name: "paired".into(), dial: WarmDial::Pair, secret: Some("s3cret".into()) },
+        ]
+    );
+    let dialled = conn.warm_hold_tick().await;
+    assert!(!dialled.contains(&"member".to_string()), "a member was pair-dialled");
+    assert!(conn.links.contains_key("sid-m"), "the member's link was closed");
+    assert_eq!(t.closes.load(Ordering::Relaxed), 0);
+}
+
 /// The pair-link rule as every fleet arm site reads it, on real links: a
 /// pair link whose secret the store still holds blocks the arm; the same
 /// link after the device was forgotten (secret no longer held) does not;

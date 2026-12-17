@@ -152,7 +152,12 @@ pub fn fleet_arm_blocked_by_pair_link(conn: &Conn, pid: &str, devices: &[(String
     );
     let trusted = link.map(|l| l.trusted).unwrap_or(false);
     let expected = link.and_then(|l| l.expected_secret.as_ref().map(|(_, s)| s.as_str()));
-    let held = expected.is_some_and(|s| devices.iter().any(|(_, d)| d == s));
+    // Whether the link's secret is a pairing this device keeps is read from the
+    // one set of kept peers, never from the device list directly.
+    let kept = conn.kept_warm_peers(devices);
+    let held = expected.is_some_and(|s| {
+        kept.iter().any(|k| k.dial == crate::conn::WarmDial::Pair && k.secret.as_deref() == Some(s))
+    });
     live && fleet_arm_skips_pair_link(trusted, expected, held)
 }
 
