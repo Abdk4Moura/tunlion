@@ -7,7 +7,6 @@
 //! re-exports the engine's.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 const PAIRS: &[(&str, &str)] = &[
     ("cli/src/recv_files.rs", "crates/filament-peerloop/src/recv/files.rs"),
@@ -20,8 +19,8 @@ const PAIRS: &[(&str, &str)] = &[
 
 /// Names the file defines in production code that are not trivially shared.
 fn fns(rel: &str) -> BTreeSet<String> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let text = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    let root = tunlion_source_scan::workspace_root();
+    let text = tunlion_source_scan::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
     let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
     let mut out = BTreeSet::new();
     for line in code.lines() {
@@ -55,27 +54,11 @@ fn no_function_is_defined_in_both_the_cli_and_the_engine() {
 /// 0x36 only appears in the one.
 #[test]
 fn hmac_sha256_is_written_once() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let root = tunlion_source_scan::workspace_root();
     let mut hits = Vec::new();
-    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().to_string();
-            if p.is_dir() {
-                if !matches!(name.as_str(), "target" | "tests" | "node_modules" | ".git") {
-                    walk(&p, out);
-                }
-            } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") && name != "tests.rs" {
-                out.push(p);
-            }
-        }
-    }
-    let mut files = Vec::new();
-    for d in ["cli/src", "crates"] {
-        walk(&root.join(d), &mut files);
-    }
+    let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["cli/src", "crates"]).into_iter().filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs")).map(|(_, p)| p).collect();
     for f in files {
-        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        let text = tunlion_source_scan::read_to_string(&f).unwrap_or_default();
         let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         if code.contains("^ 0x36") || code.contains("^ 0x5c") {
             let rel = f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().to_string();

@@ -1103,7 +1103,7 @@ mod stub {
             &self,
             _peer: &str,
             _rport: u16,
-        ) -> Option<std::result::Result<(), String>> {
+        ) -> Option<std::result::Result<(), PeerRefusal>> {
             None
         }
 

@@ -6,41 +6,24 @@
 //! the host definitions and the composer itself. A new mount request asks it too
 //! (`access::request_admission`).
 
-use std::path::Path;
 
-fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        let name = e.file_name().to_string_lossy().to_string();
-        if p.is_dir() {
-            if !matches!(name.as_str(), "target" | "tests" | "node_modules" | ".git") {
-                walk(&p, out);
-            }
-        } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") && name != "tests.rs" {
-            out.push(p);
-        }
-    }
-}
 
 #[test]
 fn serving_loops_ask_the_composed_session_end() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let root = tunlion_source_scan::workspace_root();
     let allow = [
         "crates/filament-peerloop/src/liveness.rs",
         "crates/filament-peerloop/src/host.rs",
         "cli/src/host_impl.rs",
     ];
-    let mut files = Vec::new();
-    for d in ["cli/src", "crates"] {
-        walk(&root.join(d), &mut files);
-    }
+    let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["cli/src", "crates"]).into_iter().filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs")).map(|(_, p)| p).collect();
     let mut hits = Vec::new();
     for f in files {
         let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
         if allow.contains(&rel.as_str()) {
             continue;
         }
-        let text = std::fs::read_to_string(&f).unwrap();
+        let text = tunlion_source_scan::read_to_string(&f).unwrap();
         let body = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (i, l) in body.lines().enumerate() {
             let t = l.trim_start();

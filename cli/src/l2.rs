@@ -104,7 +104,7 @@ pub(crate) use filament_peerloop::l2::MuxMap;
 // so every caller and test here keeps its path.
 #[allow(unused_imports)]
 pub(crate) use filament_peerloop::l2::{open_stream, open_stream_verified_reason, WarmOpen};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use filament_peerloop::l2::warm::open_stream_verified;
 #[cfg(unix)]
 #[allow(unused_imports)]

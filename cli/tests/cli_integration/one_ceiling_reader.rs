@@ -6,34 +6,17 @@
 //! `filament_peerloop::recv::store::records::delegated_ceiling`; nothing else
 //! reads the field's array. (Writers, which assign the field, are fine.)
 
-use std::path::Path;
 
-fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        let name = e.file_name().to_string_lossy().to_string();
-        if p.is_dir() {
-            if !matches!(name.as_str(), "target" | "tests" | "node_modules" | ".git") {
-                walk(&p, out);
-            }
-        } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") && name != "tests.rs" {
-            out.push(p);
-        }
-    }
-}
 
 #[test]
 fn only_the_records_module_reads_the_ceiling_array() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let root = tunlion_source_scan::workspace_root();
     let owner = "crates/filament-peerloop/src/recv/store/records.rs";
-    let mut files = Vec::new();
-    for d in ["cli/src", "crates"] {
-        walk(&root.join(d), &mut files);
-    }
+    let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["cli/src", "crates"]).into_iter().filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs")).map(|(_, p)| p).collect();
     let mut hits = Vec::new();
     for f in files {
         let rel = f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().to_string();
-        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        let text = tunlion_source_scan::read_to_string(&f).unwrap_or_default();
         let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (n, _) in code.match_indices("[\"principalCeiling\"]") {
             let after = &code[n + 20..code.len().min(n + 60)];
@@ -52,7 +35,7 @@ fn only_the_records_module_reads_the_ceiling_array() {
 /// hand is the second way.
 #[test]
 fn only_the_records_module_tests_ceiling_containment() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let root = tunlion_source_scan::workspace_root();
     let owner = "crates/filament-peerloop/src/recv/store/records.rs";
     // The files that decide a device's ceiling (an invitation's own capability
     // list, in invitation.rs and ephemeral.rs, is a different list).
@@ -66,7 +49,7 @@ fn only_the_records_module_tests_ceiling_containment() {
     let mut hits = Vec::new();
     for rel in deciders {
         let f = root.join(rel);
-        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        let text = tunlion_source_scan::read_to_string(&f).unwrap_or_default();
         let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (i, line) in code.lines().enumerate() {
             let l = line.trim();
@@ -86,8 +69,8 @@ fn only_the_records_module_tests_ceiling_containment() {
 /// device's granted caps, is a different question, so the file is not scanned).
 #[test]
 fn grant_vs_ceiling_asks_ceiling_covers() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let text = std::fs::read_to_string(root.join("cli/src/pair_cmd.rs")).unwrap();
+    let root = tunlion_source_scan::workspace_root();
+    let text = tunlion_source_scan::read_to_string(root.join("cli/src/pair_cmd.rs")).unwrap();
     let body = text.split("fn grant_vs_ceiling").nth(1).unwrap().split("\n}\n").next().unwrap();
     assert!(body.contains("ceiling_covers("), "grant_vs_ceiling tests containment by hand");
 }
@@ -97,14 +80,14 @@ fn grant_vs_ceiling_asks_ceiling_covers() {
 /// shell.rs, exec_server.rs).
 #[test]
 fn the_parked_on_deny_staleness_closure_is_written_once() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let root = tunlion_source_scan::workspace_root();
     let mut hits = Vec::new();
     for rel in [
         "crates/filament-peerloop/src/recv/servers.rs",
         "crates/filament-peerloop/src/recv/servers/shell.rs",
         "crates/filament-peerloop/src/shell/exec_server.rs",
     ] {
-        let text = std::fs::read_to_string(root.join(rel)).unwrap();
+        let text = tunlion_source_scan::read_to_string(root.join(rel)).unwrap();
         let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (i, l) in code.lines().enumerate() {
             if l.contains(".delegated_access_for(p)") {

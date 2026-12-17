@@ -858,7 +858,7 @@ mod tests {
         // Personal and external invitations both have delegated bounds; those
         // bounds are not a relationship classification.
         let personal = json!({"name":"personal", "deviceCert":cert.to_json(), "principalKind":"delegated", "secret":"pair"});
-        assert_eq!(project(&personal, &store, 3).unwrap().relationship, DeviceRelationship::Fleet);
+        assert_eq!(relationship_with(&personal, &store, true), DeviceRelationship::Fleet);
         // ...while an invited (delegated) device does expire with its certificate.
         assert_eq!(project(&personal, &store, 3).unwrap().actions[1].state, AccessState::Blocked);
         let external = json!({"name":"external", "deviceCert":cert.to_json(), "principalKind":"delegated", "invitedAs":"person", "secret":"pair"});

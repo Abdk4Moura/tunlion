@@ -7,42 +7,25 @@
 //! (it reports the bit, it decides nothing) and the L3 packet gate (a packet
 //! rule keyed by the lockdown generation).
 
-use std::path::Path;
 
-fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        let name = e.file_name().to_string_lossy().to_string();
-        if p.is_dir() {
-            if !matches!(name.as_str(), "target" | "tests" | "node_modules" | ".git") {
-                walk(&p, out);
-            }
-        } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") && name != "tests.rs" {
-            out.push(p);
-        }
-    }
-}
 
 #[test]
 fn nobody_but_the_engine_decides_what_lockdown_refuses() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let root = tunlion_source_scan::workspace_root();
     let allow = [
         "crates/filament-peerloop/src/access_gate.rs",
         "crates/filament-peerloop/src/lockdown_remote.rs",
         "crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs",
         "crates/filament-peerloop/src/l3/gate.rs",
     ];
-    let mut files = Vec::new();
-    for d in ["cli/src", "crates"] {
-        walk(&root.join(d), &mut files);
-    }
+    let files: Vec<std::path::PathBuf> = tunlion_source_scan::workspace_files(&["cli/src", "crates"]).into_iter().filter(|(rel, _)| !rel.contains("/tests/") && !rel.ends_with("_tests.rs") && !rel.ends_with("/tests.rs")).map(|(_, p)| p).collect();
     let mut hits = Vec::new();
     for f in files {
         let rel = f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().to_string();
         if allow.contains(&rel.as_str()) {
             continue;
         }
-        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        let text = tunlion_source_scan::read_to_string(&f).unwrap_or_default();
         let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         for (i, line) in code.lines().enumerate() {
             let l = line.trim();
