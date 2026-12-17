@@ -286,13 +286,13 @@ def self_test() -> int:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="action", required=True)
     k = sub.add_parser("key")
     k.add_argument("--variant", required=True)
     k.add_argument("--target", required=True)
     k.add_argument("--profile", required=True)
     k.add_argument("--features", default="")
-    k.add_argument("--cmd", required=True)
+    k.add_argument("--cmd", dest="build_cmd", required=True)
     s = sub.add_parser("seal")
     s.add_argument("--variant", required=True)
     s.add_argument("--dir", required=True)
@@ -307,24 +307,24 @@ def main(argv: list[str]) -> int:
     v.add_argument("--dir", required=True)
     sub.add_parser("self-test")
     a = ap.parse_args(argv)
-    if a.cmd == "key":
-        inp = inputs(a.variant, a.target, a.profile, a.features, a.cmd)
+    if a.action == "key":
+        inp = inputs(a.variant, a.target, a.profile, a.features, a.build_cmd)
         _inputs_file(a.variant).write_text(json.dumps(inp, sort_keys=True))
         print(json.dumps(inp, indent=1, sort_keys=True))
         key = key_of(inp)
         _out(key=key, name=artifact_name(a.variant, key))
         return 0
-    if a.cmd == "seal":
+    if a.action == "seal":
         d = Path(a.dir)
         inp = json.loads(_inputs_file(a.variant).read_text())
         (d / MANIFEST).write_text(json.dumps({"inputs": inp, "files": _digests(d)}, indent=1, sort_keys=True))
         print(f"sealed {d} under key {key_of(inp)[:16]}")
         return 0
-    if a.cmd == "find":
+    if a.action == "find":
         return cmd_find(a)
-    if a.cmd == "verify":
+    if a.action == "verify":
         return cmd_verify(a)
-    if a.cmd == "self-test":
+    if a.action == "self-test":
         return self_test()
     return 2
 
