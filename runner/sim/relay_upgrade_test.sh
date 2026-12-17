@@ -271,10 +271,11 @@ dump_attempt() {
   local tag="$1" DG="$WORK/$1-drop"
   echo "    --- $tag: send rc=$A_RC; drop dir:" >&2
   ls -la "$DG" 2>&1 | sed 's/^/        /' >&2
-  echo "    --- $tag send log (tail):" >&2
-  tail -n 25 "$WORK/$tag-send.log" 2>&1 | cut -c1-220 | sed 's/^/        /' >&2
-  echo "    --- $tag up log (tail):" >&2
-  tail -n 25 "$WORK/$tag-up.log" 2>&1 | cut -c1-220 | sed 's/^/        /' >&2
+  local f
+  for f in send up; do
+    echo "    --- $tag $f log ($(wc -l <"$WORK/$tag-$f.log") lines; first 120):" >&2
+    head -n 120 "$WORK/$tag-$f.log" 2>&1 | cut -c1-240 | sed 's/^/        /' >&2
+  done
 }
 
 # RUN U: re-seat only when the setup (freeze + fall-to-relay) didn't materialize —
@@ -307,7 +308,7 @@ run_flaky() {
       return 0
     fi
     echo "    (flaky attempt $try: froze=$A_FROZE relayed=$A_RELAYED noflap=$A_NOFLAP upgraded=$A_UPGRADED — re-seating)" >&2
-    [ "$try" -le 2 ] && dump_attempt "$tag"
+    [ "$try" -le 1 ] && dump_attempt "$tag"
   done
   return 1
 }
