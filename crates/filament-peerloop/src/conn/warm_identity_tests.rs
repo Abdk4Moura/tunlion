@@ -975,7 +975,7 @@ async fn warm_hold_tick_keeps_a_live_direct_link_named_by_petname() {
     );
 
     for _ in 0..3 {
-        let dialled = conn.warm_hold_tick(true).await;
+        let dialled = conn.warm_hold_tick().await;
         assert!(dialled.is_empty(), "warm-hold dialled {dialled:?} over a live link");
     }
     let l = conn.links.get("sid-1").expect("the live direct link must survive");
@@ -1066,7 +1066,7 @@ async fn a_completed_receive_warms_its_certificate_only_sender() {
 
     // Nothing completed yet: not warm, and the tick says nothing of it.
     assert!(!conn.warm_hold.peers_to_connect().iter().any(|p| p == "charlie"));
-    assert!(conn.warm_hold_tick(true).await.is_empty());
+    assert!(conn.warm_hold_tick().await.is_empty());
     assert!(
         !log.take().iter().any(|(_, l)| l.contains("warm-hold: skip 'charlie'")),
         "the tick named a sender before any transfer completed"
@@ -1077,7 +1077,7 @@ async fn a_completed_receive_warms_its_certificate_only_sender() {
         conn.warm_hold.peers_to_connect().iter().any(|p| p == "charlie"),
         "the completed sender is not warm"
     );
-    let dialled = conn.warm_hold_tick(true).await;
+    let dialled = conn.warm_hold_tick().await;
     assert!(dialled.is_empty(), "warm-hold dialled {dialled:?} over a live link");
     let lines = log.take();
     assert!(
@@ -1685,7 +1685,7 @@ async fn warm_hold_skips_a_departed_sid_and_rewarms_a_new_one() {
     conn.roster.insert("sid-old".into(), entry("sid-old"));
     conn.digest.suppressed_digest_adoptions.insert("sid-old".into());
     for _ in 0..3 {
-        assert!(conn.warm_hold_tick(true).await.is_empty());
+        assert!(conn.warm_hold_tick().await.is_empty());
     }
     assert!(!conn.links.contains_key("sid-old"), "warm-hold dialled a sid its ladder gave up on");
     assert!(conn.direct_pending.is_empty(), "warm-hold armed a direct dial to it");
@@ -1694,13 +1694,13 @@ async fn warm_hold_skips_a_departed_sid_and_rewarms_a_new_one() {
     // Missing from the last digest (presence says it is gone).
     conn.digest.suppressed_digest_adoptions.clear();
     conn.digest.roster_absent.insert("sid-old".into(), 1);
-    assert!(conn.warm_hold_tick(true).await.is_empty());
+    assert!(conn.warm_hold_tick().await.is_empty());
     assert!(!conn.links.contains_key("sid-old"), "warm-hold dialled a sid presence dropped");
     assert!(conn.direct_pending.is_empty());
 
     // The device is back on a new sid: re-warmed.
     conn.roster.insert("sid-new".into(), entry("sid-new"));
-    conn.warm_hold_tick(true).await;
+    conn.warm_hold_tick().await;
     assert!(conn.warm_hold.auto.contains("visitor-4"));
     assert!(
         conn.links.contains_key("sid-new") || conn.direct_pending.contains_key("sid-new"),
@@ -9285,7 +9285,7 @@ async fn a_command_link_does_not_keep_warm_hold_from_dialling_the_daemon() {
     conn.links.insert("sid-cli".into(), cli);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
-    conn.warm_hold_tick(true).await;
+    conn.warm_hold_tick().await;
     assert!(
         conn.links.contains_key("sid-daemon") || conn.direct_pending.contains_key("sid-daemon"),
         "warm-hold did not dial the device's daemon"
@@ -9298,7 +9298,7 @@ async fn a_command_link_does_not_keep_warm_hold_from_dialling_the_daemon() {
     conn.links.insert("sid-daemon".into(), mac_direct("sid-daemon", FlapQuic::healthy()));
     conn.observe_heartbeats();
     conn.observe_heartbeats();
-    assert!(conn.warm_hold_tick(true).await.is_empty());
+    assert!(conn.warm_hold_tick().await.is_empty());
     assert!(
         !conn.links.contains_key("sid-ghost") && !conn.direct_pending.contains_key("sid-ghost"),
         "warm-hold dialled past a held daemon link"

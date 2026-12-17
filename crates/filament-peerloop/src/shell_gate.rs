@@ -114,11 +114,11 @@ impl TerminalSessionScope {
     /// worker): `Some(why)` when the engine no longer allows this terminal's
     /// device a shell, in the engine's words; `None` while it does, and when
     /// the store is busy or the check cannot run (no answer).
-    pub async fn withdrawn_off_thread(&self, host: std::sync::Arc<dyn HostServices>) -> Option<String> {
+    pub async fn withdrawn_off_thread(&self, host: std::sync::Arc<dyn HostServices>) -> Option<Refusal> {
         let me = self.clone();
         crate::sim_rt::run_blocking(move || {
             let v = access_gate::decide_for_recheck(host.as_ref(), &me.cache, me.device, &access_gate::use_ask(Verb::Shell))?;
-            (!v.allowed).then(|| Refusal::from_verdict(v, "shell", me.name.clone()).reason)
+            (!v.allowed).then(|| Refusal::from_verdict(v, "shell", me.name.clone()))
         })
         .await
         .ok()
@@ -126,13 +126,13 @@ impl TerminalSessionScope {
     }
 
     /// Why a withdrawn terminal closes, in the engine's words.
-    pub fn withdrawn_reason(&self, host: &dyn HostServices) -> String {
+    pub fn withdrawn_reason(&self, host: &dyn HostServices) -> Refusal {
         let v = self.verdict(host);
         if v.allowed {
             // Raced with a grant: report the generic withdrawal, never "allowed".
-            return Verdict::refused(Reason::NoGrant).text("shell");
+            return Refusal::from_verdict(Verdict::refused(Reason::NoGrant), "shell", self.name.clone());
         }
-        Refusal::from_verdict(v, "shell", self.name.clone()).reason
+        Refusal::from_verdict(v, "shell", self.name.clone())
     }
 }
 
@@ -516,7 +516,7 @@ mod tests {
         let _ = &ticks;
         drop(held);
         rig.mesh.owner(Object::Revoke { grant });
-        assert!(scope.withdrawn_off_thread(host.clone()).await.is_some_and(|why| why.contains("not granted")));
+        assert!(scope.withdrawn_off_thread(host.clone()).await.is_some_and(|why| why.reason.contains("not granted")));
         ticker.abort();
     }
 
@@ -530,7 +530,7 @@ mod tests {
         assert!(!scope.withdrawn(host.as_ref()));
         rig.mesh.owner(Object::Revoke { grant });
         assert!(scope.withdrawn(host.as_ref()), "the revoked grant ends the terminal");
-        assert!(scope.withdrawn_reason(host.as_ref()).contains("not granted"));
+        assert!(scope.withdrawn_reason(host.as_ref()).reason.contains("not granted"));
     }
 }
 

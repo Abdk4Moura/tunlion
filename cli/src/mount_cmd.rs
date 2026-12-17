@@ -193,7 +193,7 @@ pub(crate) fn resolve_mount_plan(
     // The device's ceiling lives on its record; a peer with no delegated
     // ceiling (an owner device or a plain pair) is not restricted here.
     if let Some(caps) = principal_ceiling_for(&peer) {
-        if !caps.iter().any(|c| c == "mount") {
+        if !filament_peerloop::recv::store::ceiling_covers(Some(&caps), "mount") {
             bail!("{}", crate::identity_state::ceiling_refusal_here("mount", &peer, "mount", &caps));
         }
     }
@@ -298,7 +298,7 @@ pub(crate) async fn mount_fuse_cmd(
             MountResult::Err(e) => {
                 // An expiry or a revoke reads, and is remedied, exactly as
                 // exec, forward and send say it.
-                if let Some(code) = crate::refusal::code_from_reason(&e.msg) {
+                if let Some(code) = e.refusal.as_deref().and_then(crate::refusal::Code::from_wire) {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Denied,
                         crate::refusal::explain("mount", peer, &e.msg, Some(code), None),

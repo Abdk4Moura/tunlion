@@ -37,7 +37,7 @@ pub(crate) struct MemberStream {
 pub(crate) enum Opened {
     Stream(MemberStream),
     /// The peer refused, in its words. Final.
-    Refused(String),
+    Refused(filament_peerloop::refusal::Refused),
     /// No daemon or no usable link: the cause as the daemon said it.
     NoPath(String),
 }
@@ -88,7 +88,7 @@ pub(crate) async fn open(peer: &str, open: &Value, after: impl FnOnce(&Value) ->
     use tunlion_client::StreamOpen;
     match crate::ctl::try_stream(peer, open).await {
         StreamOpen::NoPath(why) => Opened::NoPath(why),
-        StreamOpen::Refused(reason) => Opened::Refused(reason),
+        StreamOpen::Refused(said) => Opened::Refused(crate::refusal::from_client(said)),
         StreamOpen::Opened(mut sock, ack) => {
             let line = match after(&ack) {
                 Some(frame) => serde_json::json!({ "control": frame }),

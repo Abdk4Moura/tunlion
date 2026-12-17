@@ -2123,7 +2123,7 @@ mod tests {
         let cli_keys: Vec<&str> = v.as_array().unwrap().iter().filter(|r| r["scope"] == "global").map(|r| r["key"].as_str().unwrap()).collect();
         let rows = settings(&v);
         assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), cli_keys, "no key dropped or reordered");
-        assert!(rows.len() >= 26, "{} settings", rows.len());
+        assert!(rows.len() >= 25, "{} settings", rows.len());
         for r in &rows {
             assert!(!r.help.is_empty(), "{} has no help", r.key);
             assert!(["bool", "enum", "list", "path", "text"].contains(&r.kind.as_str()), "{}: kind {}", r.key, r.kind);

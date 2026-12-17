@@ -64,7 +64,7 @@ pub use invitations::{
 pub use revocations::{KEY_REVOCATIONS_FILE, KEY_REVOCATIONS_LOCK_FILE, RevocationStore};
 pub use transfers::{MAX_TRANSFERS_RECORDS, TRANSFERS_FILE, TransferStore};
 pub use records::{
-    effective_principal_deadline, ephemeral_record_ended, free_device_name,
+    ceiling_covers, delegated_ceiling, effective_principal_deadline, ephemeral_record_ended, free_device_name,
     insert_new_peer_record, place_joined_owner, principal_from_records, record_is_ephemeral,
     principal_revoked, record_is_revoked, refuse_unowned_rewrite, reinvite_from_record, sanitize_device_name,
     sibling_record_ended, sweep_lapsed, sweep_stale_provisional,
@@ -950,10 +950,7 @@ impl DeviceStore {
             // No record to refuse it by: the access store is the answer. A key
             // the owner cut (removed or frozen) stays refused after its record
             // is gone; a stranger is not "revoked", it was never admitted.
-            None => matches!(
-                self.mesh_standing(device_pub, now),
-                crate::access_store::Standing::Removed | crate::access_store::Standing::Frozen
-            ),
+            None => self.mesh_standing(device_pub, now).is_cut(),
             Some(d) => record_is_revoked(d) || self.sibling_record_delisted(d, now),
         }
     }

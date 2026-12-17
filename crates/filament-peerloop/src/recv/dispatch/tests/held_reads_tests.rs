@@ -530,7 +530,7 @@ fn the_warm_hold_tick_runs_on_a_read_made_off_the_loop() {
         assert!(inline.is_none(), "the warm-hold phase reads the store inline: {banned}");
     }
     let scope = phase.find("let warm_scope = conn.scope_store_view(Some(Arc::new(view)));").expect("the tick's scope");
-    let tick = phase.find("conn.warm_hold_tick_with(&settings, auto_warm).await;").expect("the tick");
+    let tick = phase.find("conn.warm_hold_tick_with(&settings).await;").expect("the tick");
     let dropped = phase.find("drop(warm_scope);").expect("the scope dropped");
     assert!(scope < tick && tick < dropped, "the tick runs inside its read's scope");
     assert!(phase[..scope].contains("if let Some((_, view, settings)) = warm_ready.take() {"), "the tick runs only on a read that came back");

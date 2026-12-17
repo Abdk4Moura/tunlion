@@ -29,7 +29,7 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
         "Shell",
         &["shell-user", "shell-program", "gate.settle_ms"],
     ),
-    ("Connections", &["relay", "server", "prefer", "avoid", "only", "auto-warm", "warm-max", "warm-peers"]),
+    ("Connections", &["relay", "server", "prefer", "avoid", "only", "warm-max", "warm-peers"]),
     (
         "Network",
         &[

@@ -59,7 +59,6 @@ use filament_fleet::session as fleet_session;
 use filament_transfer::{
     pwrite_at, record_range, safe_incoming_name, 
 };
-mod fleet_enrollment;
 mod enrollment_review;
 mod fleet_renewal;
 mod exit_route;
@@ -203,7 +202,7 @@ mod fleet_support;
 mod revocation_live;
 /// Used invitations, kept on disk apart from any device record.
 mod invite_burn;
-pub(crate) use fleet_support::{apply_reconfigure, fleet_identity_pending, fleet_indexed_name, fleet_route_ok, fleet_shaped_link, fleet_share_root, sweep_completed_streams, sweep_lapsed};
+pub(crate) use fleet_support::{apply_reconfigure, fleet_identity_pending, fleet_indexed_name, fleet_route_ok, fleet_shaped_link, fleet_share_root, sweep_lapsed};
 /// Identity creation, joining and the state behind them.
 mod identity_flow;
 pub(crate) use identity_flow::{join_cmd, local_device_cert, open_enrollment};
@@ -284,7 +283,7 @@ use recv_files::unique_path;
 #[cfg(test)]
 use recv_files::full_hash;
 use recv_files::{
-    IncomingFile, finalize_incoming, safe_create_part, safe_resume_part,
+    IncomingFile, safe_create_part, safe_resume_part,
     verify_incoming,
 };
 /// Connection state lifted out of this file (slice 1a of the decomposition):
@@ -1335,7 +1334,7 @@ pub(crate) fn request_bar_in(arr: &[Value], peer: &str, device: Option<&[u8; 32]
         // with no key to judge is forgotten.
         return match key {
             Some(key) if crate::devices_store::store().device_cert_revoked(&key, now) => Some(RequestBar::Revoked),
-            Some(_) => None,
+            Some(key) => crate::device_names::standing_here(&key).is_cut().then_some(RequestBar::Revoked),
             None => Some(RequestBar::Forgotten),
         };
     };
@@ -1376,6 +1375,16 @@ pub(crate) fn withdraw_requests_for(peer: &str) {
 }
 
 
+/// The engine's verb for a requestable capability word.
+fn request_verb(cap: &str) -> Option<tunlion_access::Verb> {
+    match cap {
+        "transfer" => Some(tunlion_access::Verb::Files),
+        "mount" => Some(tunlion_access::Verb::Folders),
+        "shell" => Some(tunlion_access::Verb::Shell),
+        _ => None,
+    }
+}
+
 /// Enqueue a consent request for a denied action from an identified peer.
 /// No-op if the peer is unidentified, the cap is not requestable, or a
 /// duplicate (same peer+cap) is already pending (dedup).
@@ -1392,7 +1401,7 @@ fn enqueue_if_requestable(dev_petname: &str, device: [u8; 32], cap: &str) {
     }
     // Lockdown files no request for what it refuses (requests spec 2.6: no
     // card, no request); files are not refused by it.
-    if cap != "transfer" && filament_peerloop::access_gate::lockdown() {
+    if filament_peerloop::access_gate::lockdown_refuses(request_verb(cap)) {
         return;
     }
     // A revoked, forgotten or expired device's refusals are final: no grant

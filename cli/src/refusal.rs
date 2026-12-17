@@ -25,7 +25,7 @@ use serde_json::Value;
 // old path through this re-export; the remedy/explain text below stays here,
 // because it names commands only the CLI accepts.
 pub(crate) use filament_peerloop::refusal::{
-    Code, Refusal, Reinvite, UNRECOGNIZED_REASON, code_from_reason, expires_text, from_frame,
+    Code, Refusal, Reinvite, UNRECOGNIZED_REASON, expires_text, from_frame,
     name_from_reason, reinvite_from_frame, reinvite_from_reason, reinvite_suffix,
 };
 
@@ -171,6 +171,49 @@ pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
     )
 }
 
+/// The peer's refusal as the daemon relayed it, as a typed [`Refused`]: its
+/// words and the code and name its frame carried.
+pub(crate) fn from_client(said: tunlion_client::PeerRefusal) -> filament_peerloop::refusal::Refused {
+    filament_peerloop::refusal::Refused {
+        reason: said.reason,
+        code: said.code.as_deref().and_then(Code::from_wire),
+        as_name: said.as_name,
+    }
+}
+
+/// [`explain`] for a refusal the peer sent: its own code and name.
+pub(crate) fn explain_refused(verb: &str, peer: &str, refused: &filament_peerloop::refusal::Refused) -> String {
+    explain(verb, peer, &refused.reason, refused.code, refused.as_name.as_deref().or(name_from_reason(&refused.reason).as_deref()))
+}
+
+/// The refusal heads: the only place the words "refused" and "denied by" are
+/// put in front of a reason. `'peer' refused verb: why`, as printed when a
+/// peer said no; `verb refused by 'peer'`, the title of a problem block; and
+/// `verb refused: why`, for a path that has no peer name in hand.
+pub(crate) fn head(peer: &str, verb: &str, why: &str) -> String {
+    format!("'{peer}' refused {verb}: {why}")
+}
+
+/// `'peer' refused: why`, for a refusal before any verb was asked.
+pub(crate) fn refused_before_any_verb(peer: &str, why: &str) -> String {
+    format!("'{peer}' refused: {why}")
+}
+
+/// `'peer' refused what`: a sentence with its reason on the next line.
+pub(crate) fn refused_what(peer: &str, what: &str) -> String {
+    format!("'{peer}' refused {what}")
+}
+
+/// `verb refused by 'peer'`: the title over a refusal's remedy.
+pub(crate) fn refused_by(verb: &str, peer: &str) -> String {
+    format!("{verb} refused by '{peer}'")
+}
+
+/// `verb refused: why`, with no peer to name.
+pub(crate) fn bare(verb: &str, why: &str) -> String {
+    format!("{verb} refused: {why}")
+}
+
 /// The remedy for a refusal by `peer`: (what to do, the exact command, if any).
 /// The command is always one the CLI accepts (see the parse test below).
 /// `me` is the name `peer` knows this device by (the acceptor's `as`), else
@@ -183,23 +226,7 @@ pub(crate) fn remedy(code: Code, peer: &str, me: &str) -> (String, Option<String
 /// [`remedy`], with the re-invite read from the refusal's reason string: the
 /// one form every path has, so every path gives the same remedy.
 pub(crate) fn remedy_from_reason(code: Code, peer: &str, me: &str, reason: &str) -> (String, Option<String>) {
-    if let Some(text) = owner_device_shell_text(reason, peer, me) {
-        return (text, None);
-    }
     remedy_with(code, peer, me, reinvite_from_reason(reason).as_ref())
-}
-
-/// The remedy for a shell an owner device refused for want of a grant: in
-/// prose, naming both devices, with no command (the grant is made on that
-/// device, by its owner). `None` for any other reason. Pure.
-pub(crate) fn owner_device_shell_text(reason: &str, peer: &str, me: &str) -> Option<String> {
-    let text = filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::OwnerShell).text("x");
-    let why = text.strip_prefix("x refused: ")?;
-    reason.trim().ends_with(why).then(|| {
-        format!(
-            "'{peer}' is a primary device: it opens a shell only to a device granted one on '{peer}' itself. Its owner can grant '{me}' a shell there; nothing on this device needs to change."
-        )
-    })
 }
 
 /// [`remedy`], with what the acceptor said about an ended invitation.
@@ -338,6 +365,12 @@ pub(crate) fn remedy_for(
         // `add --for <me> --allow shell` alone dead-ended on this device. The
         // steps that work are the full re-enrolment, each on the machine that
         // runs it (cli/tests/reenrol-advice-gates.sh follows them).
+        Code::OwnerShell => (
+            format!(
+                "'{peer}' is a primary device: it opens a shell only to a device granted one on '{peer}' itself. Its owner can grant '{me}' a shell there; nothing on this device needs to change."
+            ),
+            None,
+        ),
         Code::Ceiling => (
             format!(
                 "shell is outside this device's invitation ceiling, and a grant cannot widen one. \
@@ -394,8 +427,8 @@ pub(crate) fn lockdown_lines(peer: &str) -> [String; 2] {
 }
 
 /// The lockdown text when `reason` is a lockdown refusal, else `None`.
-pub(crate) fn lockdown_refusal(peer: &str, reason: &str) -> Option<[String; 2]> {
-    (code_from_reason(reason) == Some(Code::Lockdown)).then(|| lockdown_lines(peer))
+pub(crate) fn lockdown_refusal(peer: &str, refused: &filament_peerloop::refusal::Refused) -> Option<[String; 2]> {
+    (refused.code == Some(Code::Lockdown)).then(|| lockdown_lines(peer))
 }
 
 fn lockdown_text_raw(peer: &str) -> String {
@@ -495,7 +528,7 @@ pub(crate) fn reinvite_steps(peer: &str, me: &str, r: Option<&Reinvite>) -> Vec<
 /// again. Never the revoked-certificate text, which is for a revoke. Pure.
 pub(crate) fn ended_text(verb: &str, peer: &str, action: &str, at: u64, now: u64) -> String {
     let when = filament_peerloop::consent::clock_text(at, now);
-    let head = format!("'{peer}' refused {verb}: your {action} access on '{peer}' ended at {when}");
+    let head = head(peer, verb, &format!("your {action} access on '{peer}' ended at {when}"));
     let ask = if action == "shell" && verb == "exec" {
         format!("run the same exec again with --request after the device name, or:\n    {}", crate::access_ask::ask_cmd(peer))
     } else if action == "shell" {
@@ -531,8 +564,8 @@ pub(crate) fn explain_with(
     // Requests go by key; the sentence names the device.
     let shown = crate::device_names::address_shown(peer);
     let peer = shown.as_str();
-    let Some(code) = code.or_else(|| code_from_reason(reason)) else {
-        return format!("'{peer}' refused {verb}: {reason}");
+    let Some(code) = code else {
+        return head(peer, verb, &reason);
     };
     // Lockdown: the spec's sentence replaces the wire's "this device is in
     // lockdown" (here the target is, not this device), with no remedy list.
@@ -541,7 +574,7 @@ pub(crate) fn explain_with(
     }
     // One sentence: the lock that refused, from the acceptor's own words.
     if code == Code::Account {
-        return format!("'{peer}' refused {verb}: {reason}");
+        return head(peer, verb, &reason);
     }
     // An older peer's "serving is off" carried its own (wrong) command, which
     // would sit above the right one; say the cause in this build's words.
@@ -554,7 +587,7 @@ pub(crate) fn explain_with(
     if let Some((action, at)) = filament_peerloop::refusal::grant_ended_from_reason(&reason) {
         return ended_text(verb, peer, &action, at, crate::capability::now_secs());
     }
-    let head = format!("'{peer}' refused {verb}: {reason}");
+    let head = head(peer, verb, &reason);
     let fallback = crate::display_name();
     let me = as_name
         .map(str::to_string)
@@ -563,9 +596,6 @@ pub(crate) fn explain_with(
     // The frame's fields when it had them, else what the reason carries:
     // the same acceptor record either way.
     let reinvite = reinvite.cloned().or_else(|| reinvite_from_reason(&reason));
-    if let Some(text) = owner_device_shell_text(&reason, peer, &me) {
-        return format!("{head}\n  {text}");
-    }
     match remedy_with(code, peer, &me, reinvite.as_ref()) {
         (text, Some(cmd)) => format!("{head}\n  {text}\n    {cmd}"),
         (text, None) => format!("{head}\n  {text}"),
@@ -576,12 +606,13 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 13] = [
+    const ALL: [Code; 14] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
         Code::Revoked,
         Code::CertRevoked,
+        Code::OwnerShell,
         Code::Ceiling,
         Code::UserDropUnavailable,
         Code::Account,
@@ -620,7 +651,6 @@ mod tests {
             None,
         );
         assert_eq!(wire.code, Code::Lockdown);
-        assert_eq!(code_from_reason(&wire.reason), Some(Code::Lockdown), "{}", wire.reason);
     }
 
     #[test]
@@ -632,7 +662,6 @@ mod tests {
             Some("dvps".into()),
         );
         assert_eq!(r.code, Code::Expired);
-        assert_eq!(code_from_reason(&r.reason), Some(Code::Expired));
         let (text, cmd) =
             remedy_for_device(r.code, "e6d8ea7639d488fdb004", "dvps", reinvite_from_reason(&r.reason).as_ref(), true);
         assert!(cmd.is_none());
@@ -676,7 +705,7 @@ mod tests {
         let _cfg = crate::tests::scratch_config_dir("an_owner_device_refusal_names_devices_an");
         let v = filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::OwnerShell);
         let r = filament_peerloop::refusal::Refusal::from_verdict(v, "shell", Some("laptop".into()));
-        assert_eq!(r.code, Code::NotGranted);
+        assert_eq!(r.code, Code::OwnerShell);
         let text = explain("exec", "desk", &r.reason, Some(r.code), Some("laptop"));
         let want = "'desk' is a primary device: it opens a shell only to a device granted one on 'desk' itself. Its owner can grant 'laptop' a shell there; nothing on this device needs to change.";
         assert_eq!(text.lines().nth(1).map(str::trim), Some(want), "{text}");
@@ -689,7 +718,8 @@ mod tests {
             "shell",
             Some("laptop".into()),
         );
-        assert_eq!(owner_device_shell_text(&none.reason, "desk", "laptop"), None);
+        assert_eq!(none.code, Code::NotGranted);
+        assert_ne!(remedy_from_reason(none.code, "desk", "laptop", &none.reason).0, want);
     }
 
     #[test]
@@ -736,14 +766,14 @@ mod tests {
             "'mac' refused exec: your shell access on 'mac' ended at 09:55 UTC"
         );
         // The live close for a withdrawn grant: a revoke of the grant.
-        let withdrawn = explain("exec", "mac", crate::capability::REVOKED_REASON, None, Some("dvps"));
+        let withdrawn = explain("exec", "mac", crate::capability::REVOKED_REASON, Some(Code::Revoked), Some("dvps"));
         assert!(withdrawn.contains("shell for this device was revoked on 'mac'"), "{withdrawn}");
         assert!(!withdrawn.contains("froze"), "{withdrawn}");
         // A freeze or revoked certificate, and only that, says so.
-        let cert = explain("exec", "mac", "device revoked", None, Some("dvps"));
+        let cert = explain("exec", "mac", "device revoked", Some(Code::CertRevoked), Some("dvps"));
         assert!(cert.contains("froze or revoked this device") && cert.contains("owner proof"), "{cert}");
         // Never granted: the plain missing grant.
-        let never = explain("exec", "mac", "shell not granted to 'dvps' here", None, None);
+        let never = explain("exec", "mac", "shell not granted to 'dvps' here", Some(Code::NotGranted), None);
         assert!(!never.contains("ended at") && !never.contains("froze"), "{never}");
         // The heads-up a command prints before an end.
         let note = crate::exec_send::ends_soon_line("mac", now + 8 * 60, now);
@@ -776,16 +806,6 @@ mod tests {
             } else {
                 assert!(msg.contains("share that port"), "{msg}");
             }
-        }
-        // What older peers send is still the same cause.
-        for legacy in [
-            "shell serving is off there; run `tunlion up --shell` on that device",
-            "tunnelling is off there; run `tunlion up --shell` (or set TUNLION_L2=1) on that device",
-        ] {
-            assert!(code_from_reason(legacy).is_some(), "{legacy}");
-            let msg = explain("exec", "beta", legacy, None, Some("alpha"));
-            assert!(!msg.contains(" --on "), "no owner-proof grant for a device outside the mesh: {msg}");
-            assert!(!msg.contains("up --shell"), "{msg}");
         }
     }
 
@@ -866,9 +886,9 @@ mod tests {
         let _cfg = crate::tests::scratch_config_dir("an_expiry_has_one_remedy_with_or_without");
         use clap::Parser;
         let reason = crate::capability::expired_reason(1_760_384_363);
-        let with = explain_with("exec", "owner-a", &reason, None, Some("guest-b"),
+        let with = explain_with("exec", "owner-a", &reason, Some(Code::Expired), Some("guest-b"),
             Some(&Reinvite { ceiling: vec!["transfer".into()], lifetime: 240 }));
-        let without = explain("forward", "owner-a", &reason, None, Some("guest-b"));
+        let without = explain("forward", "owner-a", &reason, Some(Code::Expired), Some("guest-b"));
         let cmds = |m: &str| -> Vec<String> {
             m.lines().filter_map(|l| l.find("tunlion ").map(|i| l[i..].to_string())).collect()
         };
@@ -899,13 +919,12 @@ mod tests {
         let inv = Reinvite { ceiling: vec!["transfer".into(), "shell".into()], lifetime: 120 };
         let reason = format!("{}{}", crate::capability::expired_reason(1_760_384_363), reinvite_suffix(&inv));
         assert_eq!(reinvite_from_reason(&reason), Some(inv.clone()));
-        assert_eq!(code_from_reason(&reason), Some(Code::Expired));
         assert_eq!(crate::capability::expired_at_from_reason(&reason), Some(1_760_384_363));
         // exec: the frame's fields. send/forward/mount: the reason alone.
         let mut f = Refusal::expired(1_760_384_363, Some("guest".into()), Some(inv.clone())).close_frame(3);
         f["err"] = serde_json::json!(reason.clone());
         let by_frame = explain_frame("exec", "owner", &f, "err");
-        let by_reason = explain("send", "owner", &reason, None, Some("guest"));
+        let by_reason = explain("send", "owner", &reason, Some(Code::Expired), Some("guest"));
         let adds = |m: &str| m.lines().find(|l| l.contains("tunlion add ")).map(|l| l.trim().to_string());
         assert_eq!(adds(&by_frame), adds(&by_reason), "{by_frame}\n---\n{by_reason}");
         assert!(adds(&by_reason).unwrap().contains("--allow transfer,shell --expires 2m"), "{by_reason}");

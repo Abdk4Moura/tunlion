@@ -1450,7 +1450,7 @@ fn the_set_menu_flips_a_toggle_and_a_pipe_still_reads_rows() {
     assert!(t.wait_for_from(at, &format!("{MARK}> "), 10), "Esc did not leave the menu; screen:\n{}", tail(&t.text()));
     let at = t.text().len();
     t.send(&format!("\"{exe}\" set | cat\r"));
-    assert!(t.wait_for_from(at, "auto-warm", 20), "a pipe did not get the readout; screen:\n{}", tail(&t.text()));
+    assert!(t.wait_for_from(at, "warm-max", 20), "a pipe did not get the readout; screen:\n{}", tail(&t.text()));
     t.settle(300, 3);
     // A pty may expand tabs, so read the row by its fields.
     let row: Vec<String> = t.text()[at..]

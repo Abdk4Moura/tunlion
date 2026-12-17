@@ -252,35 +252,6 @@ pub struct ExecSessionAuthz {
     pub ends: Option<u64>,
 }
 
-/// Why a live command closes: the cut's own reason (revoked certificate,
-/// expiry, forgotten) when there is one; the withdrawn grant's reason
-/// (`withdrawn`, which names an end only when the end is the cause) when the
-/// grant re-check failed; else (a narrowed ceiling, a lapsed deadline) the
-/// revoked reason, never "ended at". Pure.
-pub fn live_close_reason(cut: Option<String>, grant_gone: bool, withdrawn: impl FnOnce() -> String) -> String {
-    match cut {
-        Some(r) => r,
-        None if grant_gone => withdrawn(),
-        None => filament_cap::capability::REVOKED_REASON.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod live_close_reason_tests {
-    use super::live_close_reason;
-
-    /// #881 review: only the withdrawn-grant path may name an end; a
-    /// narrowed ceiling or a lapsed deadline never reads as one.
-    #[test]
-    fn a_ceiling_or_deadline_close_is_never_called_an_end() {
-        let ended = || crate::refusal::owner_grant_ended_reason("shell", 1000);
-        assert_eq!(live_close_reason(None, true, ended), ended());
-        assert_eq!(live_close_reason(None, false, ended), filament_cap::capability::REVOKED_REASON);
-        assert_eq!(live_close_reason(Some("device revoked".into()), true, ended), "device revoked");
-    }
-}
-
-
 /// `ends` when it falls within [`crate::consent::WARN_BEFORE_END_SECS`] of
 /// `now`; else None (no end, or later). Pure.
 fn ends_soon(now: u64, ends: Option<u64>) -> Option<u64> {
@@ -716,7 +687,6 @@ pub async fn serve_exec(
                 // reason instead of hanging or rendering a clean exit.
                 // Revocation and the delegated deadline, from the one live
                 // re-check every serving loop shares.
-                let cut = host.live_session_cut(authz.idev.as_ref());
                 // The engine no longer allows this terminal's device a shell.
                 // Asked off the async threads (the store wait is bounded,
                 // but must not hold a worker).
@@ -724,20 +694,13 @@ pub async fn serve_exec(
                     Some(scope) => scope.withdrawn_off_thread(host.clone()).await,
                     None => None,
                 };
-                let grant_gone = withdrawn.is_some();
-                // A lapsed deadline (cert expiry, absolute stop, offline
-                // budget) ends it too; unresolvable identity is no opinion.
-                let lapsed = matches!(host.peer_liveness_alive(authz.idev.as_ref()), Some(false));
-                if cut.is_some() || grant_gone || lapsed {
-                    // The close names the cause: an expiry must read as one
-                    // (the initiator exits 4 and prints the re-invite), not as
-                    // a revocation the owner never made.
-                    // Only a WITHDRAWN grant may read as one that ended on
-                    // schedule; a narrowed ceiling or a lapsed certificate
-                    // keeps the revoked reason (#881 review).
-                    let reason = live_close_reason(cut.as_ref().map(|c| c.reason.clone()), grant_gone, || {
-                        withdrawn.clone().unwrap_or_else(|| crate::refusal::REVOKED_REASON.to_string())
-                    });
+                // The record's half and the engine's half, composed once.
+                // Only a WITHDRAWN grant may read as one that ended on
+                // schedule; a narrowed ceiling or a lapsed certificate keeps
+                // the revoked reason (#881 review).
+                if let Some(end) = crate::liveness::session_end(host.as_ref(), authz.idev.as_ref(), withdrawn) {
+                    let cut = end.cut.clone();
+                    let reason = end.reason.clone();
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired) {
                         log.critical("exec: peer access expired, closing live session");
                     } else if reason.starts_with("access ended at") {
@@ -775,14 +738,13 @@ pub async fn serve_exec(
                         mux.drop_stream(err_sid).await;
                         return;
                     }
-                    let mut close = json!({
-                        "type": "l2-close",
-                        "sid": sid,
-                        "err": reason,
-                    });
+                    // Typed, so the initiator prints the cause and its remedy
+                    // without reading the sentence: the code is the end's own.
+                    let mut close = end.close_frame(sid);
+                    if let Some(name) = authz.dev_name.as_deref() {
+                        close["as"] = json!(name);
+                    }
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Forgotten) {
-                        // Typed, so the initiator prints "not recognized" and
-                        // its remedy without parsing the sentence.
                         let r = Refusal::new(Code::Unrecognized, authz.dev_name.clone());
                         r.annotate(&mut close);
                     }
@@ -935,10 +897,7 @@ pub async fn handle_exec_open(
             // attributable to it; otherwise the live verdict stands.
             let known = |p: &[u8; 32]| host.device_key_known(p);
             let revoked = |p: &[u8; 32]| host.cert_revoked_for(Some(p));
-            let delegated = |p: &[u8; 32]| {
-                host.delegated_access_for(p)
-                    .is_some_and(|a| a.expired(filament_id::now_secs()))
-            };
+            let delegated = |p: &[u8; 32]| crate::recv::dispatch::park::delegated_expired(&*host, p);
             if d.refusal.code != crate::refusal::Code::StaleCert
                 && park_on_deny(
                     &known,

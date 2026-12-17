@@ -92,15 +92,7 @@ pub fn principal_from_records(
             return (PrincipalKind::OwnerDevice, None, None, None);
         }
         if record["principalKind"].as_str() == Some("delegated") {
-            let caps = record["principalCeiling"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let caps = delegated_ceiling(record).unwrap_or_default();
             let expires = record["principalExpires"].as_u64().unwrap_or(0);
             let max_offline = record["principalMaxOffline"].as_u64();
             let last_seen = record["lastSeen"].as_u64();
@@ -132,23 +124,38 @@ pub fn principal_from_records(
     (PrincipalKind::OwnerDevice, None, None, None)
 }
 
+/// The capability ceiling of a device record: `Some(words)` for a delegated
+/// (joined) device, `None` for every other record (an owner's device, a plain
+/// pair), which is not ceiling-restricted. A delegated record whose ceiling
+/// cannot be read is `Some(empty)`, which fails closed for every capability.
+/// The ONE reader of `principalCeiling`; a guard fails on a second. Pure.
+pub fn delegated_ceiling(record: &Value) -> Option<Vec<String>> {
+    if record["principalKind"].as_str() != Some("delegated") {
+        return None;
+    }
+    Some(
+        record["principalCeiling"]
+            .as_array()
+            .map(|items| items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+    )
+}
+
+/// Does a ceiling name the capability? Exact words (the writers only ever
+/// store the lowercase ones); the one containment test, beside the one reader.
+/// A `None` ceiling (not delegated) names everything: it is not restricted.
+pub fn ceiling_covers(ceiling: Option<&[String]>, capability: &str) -> bool {
+    ceiling.map_or(true, |c| c.iter().any(|x| x == capability))
+}
+
 /// What to re-invite an expired delegated device with: the ceiling it was
 /// admitted with and the lifetime its invitation granted (`principalIssued`,
 /// stamped at enrolment, to `principalExpires`). Pure.
 pub fn reinvite_from_record(record: &Value) -> Option<crate::refusal::Reinvite> {
-    if record["principalKind"].as_str() != Some("delegated") {
-        return None;
-    }
-    let ceiling: Vec<String> = record["principalCeiling"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|i| i.as_str().map(str::to_string))
-                .filter(|c| !c.starts_with("route:"))
-                .collect()
-        })
-        .unwrap_or_default();
+    let ceiling: Vec<String> = delegated_ceiling(record)?
+        .into_iter()
+        .filter(|c| !c.starts_with("route:"))
+        .collect();
     let end = record["principalExpires"].as_u64()?;
     let start = record["principalIssued"]
         .as_u64()

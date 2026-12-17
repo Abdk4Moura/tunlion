@@ -29,7 +29,7 @@ What is here:
 - **`identity`** -- `resolve_peer_identity`, which applies a proven name to a
   `Link` through the injected host.
 - **`warm::WarmHold`** -- the warm-hold decision machine. Which peers are worth a
-  proactive link (explicitly configured, auto-warmed, or recently used), their
+  proactive link (explicitly configured, in the auto tier, or recently used), their
   exponential reconnect backoff, and when a peer goes dormant and gets one probe
   per retry window instead of never.
 - **`sync`** -- inbound `sync-open` admission: drop-root confinement through

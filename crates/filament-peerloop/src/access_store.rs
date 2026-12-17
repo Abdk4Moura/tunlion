@@ -998,6 +998,34 @@ pub enum Standing {
     Outside,
 }
 
+impl Standing {
+    /// Cut by the owner: removed or frozen. The one test of the pair.
+    pub fn is_cut(self) -> bool {
+        matches!(self, Standing::Removed | Standing::Frozen)
+    }
+
+    /// The word a listing or a state field says of a cut device; `None` for
+    /// one in good standing or outside.
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            Standing::Removed => Some("removed"),
+            Standing::Frozen => Some("frozen"),
+            Standing::InMesh | Standing::Outside => None,
+        }
+    }
+
+    /// The sentence about `subject` ("laptop", "this device") when the owner
+    /// cut it, in the cause's own words: what a command refusal, `status` and
+    /// `devices` all say. `None` while it is in good standing. Pure.
+    pub fn said_of(self, subject: &str) -> Option<String> {
+        match self {
+            Standing::Removed => Some(format!("{subject} was removed from this mesh by its owner; it comes back only as a new device")),
+            Standing::Frozen => Some(format!("{subject} is frozen by its owner; nothing reaches it until it is unfrozen")),
+            Standing::InMesh | Standing::Outside => None,
+        }
+    }
+}
+
 pub fn standing_of(
     store: &Store,
     local_device: Option<&DeviceKey>,
@@ -1016,6 +1044,24 @@ pub fn standing_of(
     } else {
         Standing::Outside
     }
+}
+
+/// When an owner device's `Enrol` ends, as the engine counts it: `Some(at)` for
+/// a device with a bounded enrolment (`at` at or before now means it has lapsed),
+/// `None` for one enrolled with no end and for a device with no enrolment at all.
+/// A certificate's lapse is not an access fact for an owner device; this is.
+pub fn owner_enrol_end(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    peer: &DeviceKey,
+    clock_now: u64,
+) -> Option<u64> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let end = engine.owner_enrolled_until(&device_id(peer));
+    (end != 0 && end != tunlion_access::FOREVER).then(|| end.max(0) as u64)
 }
 
 /// Every device enrolled with owner proof, live and not cut, in `store`, in
@@ -10018,5 +10064,24 @@ mod tests {
         assert!(at.elapsed() < std::time::Duration::from_secs(1), "{:?}", at.elapsed());
         go_tx.send(()).unwrap();
         t.join().unwrap();
+    }
+
+    /// The words for a device the owner cut are written once, here.
+    #[test]
+    fn a_cut_standing_has_its_one_word_and_its_one_sentence() {
+        assert!(Standing::Removed.is_cut() && Standing::Frozen.is_cut());
+        assert!(!Standing::InMesh.is_cut() && !Standing::Outside.is_cut());
+        assert_eq!(Standing::Removed.word(), Some("removed"));
+        assert_eq!(Standing::Frozen.word(), Some("frozen"));
+        assert_eq!(Standing::InMesh.word(), None);
+        assert_eq!(
+            Standing::Removed.said_of("this device").as_deref(),
+            Some("this device was removed from this mesh by its owner; it comes back only as a new device")
+        );
+        assert_eq!(
+            Standing::Frozen.said_of("laptop").as_deref(),
+            Some("laptop is frozen by its owner; nothing reaches it until it is unfrozen")
+        );
+        assert_eq!(Standing::Outside.said_of("x"), None);
     }
 }

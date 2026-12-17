@@ -540,6 +540,40 @@ pub fn lockdown() -> bool {
     })
 }
 
+/// Whether lockdown refuses `verb` now: every verb but files, and a port
+/// (`None`). The one rule for "lockdown refuses this"; the engine applies the
+/// same rule through `apply_lockdown`, and the places that cannot ask the
+/// engine (a live sync, a request being filed, temporary access before a
+/// store exists) ask here. A guard fails on a hand-written check.
+pub fn lockdown_refuses(verb: Option<tunlion_access::Verb>) -> bool {
+    lockdown() && verb != Some(tunlion_access::Verb::Files)
+}
+
+/// What becomes of a file offer the engine refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Refuse it, without asking anyone.
+    Decline,
+    /// Take it exactly when the person consented (`-y`, a code, a pair).
+    OnConsent,
+}
+
+/// The one rule for a person's consent over an engine refusal of a file offer.
+/// A daemon has nobody to ask; a frozen or removed device is never asked about;
+/// and this device's own `never files` switch is not something a consent flag
+/// lifts (the person switched it off here, for every sender). Every other
+/// refusal (no grant, an outsider, a mesh not heard from) is a sender nobody
+/// has said yes to, and the person present may. Pure.
+pub fn offer_after_refusal(reason: tunlion_access::Reason, daemon: bool, consent: bool) -> Offer {
+    use tunlion_access::Reason;
+    let _ = consent;
+    if daemon || matches!(reason, Reason::Freeze | Reason::Never) {
+        Offer::Decline
+    } else {
+        Offer::OnConsent
+    }
+}
+
 /// Moves whenever this device's lockdown changes.
 pub fn lockdown_generation() -> u64 {
     with_lock(|l| {
@@ -812,10 +846,7 @@ pub enum OverlayAdmission {
 pub fn peer_overlay_in(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> OverlayAdmission {
     // A device the owner removed or froze is itself outside the mesh: it has
     // no members to route to, whoever it still holds a link to.
-    if matches!(
-        access_store::standing_of(store, Some(self_key), local, self_key, clock_now),
-        access_store::Standing::Removed | access_store::Standing::Frozen
-    ) {
+    if access_store::standing_of(store, Some(self_key), local, self_key, clock_now).is_cut() {
         return OverlayAdmission::NotMember;
     }
     use access_store::GossipPeerScope::{OwnerEnrolled, Outsider};
@@ -2250,4 +2281,19 @@ mod introduction_tests {
         assert!(!d.ask(&browser, Verb::Folders, t + 3601).allowed);
         assert!(introduce_in(&mut d.store(), d.me, &d.sign(), d.me, t + 1, &[Verb::Shell]).is_err(), "no self pair");
     }
+
+    /// Consent lifts a refusal for want of a grant, never this device's own
+    /// `never files`, a freeze, or a daemon with nobody to ask.
+    #[test]
+    fn consent_lifts_a_missing_grant_and_nothing_the_person_switched_off() {
+        use tunlion_access::Reason::*;
+        for r in [NoGrant, NoChain, Outsider, FailClosed, Cascade] {
+            assert_eq!(offer_after_refusal(r, false, true), Offer::OnConsent, "{r:?}");
+        }
+        for r in [Freeze, Never] {
+            assert_eq!(offer_after_refusal(r, false, true), Offer::Decline, "{r:?}");
+        }
+        assert_eq!(offer_after_refusal(NoGrant, true, true), Offer::Decline, "a daemon asks nobody");
+    }
 }
+

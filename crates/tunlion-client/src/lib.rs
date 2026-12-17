@@ -31,6 +31,52 @@ pub fn reuse_disabled() -> bool {
     std::env::var("TUNLION_NO_WARM_REUSE").map(|v| v == "1").unwrap_or(false)
 }
 
+/// A refusal the peer sent, as the daemon relayed it: the words, and the typed
+/// code (wire name) and device name its frame carried. The code is never read
+/// back out of the words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRefusal {
+    pub reason: String,
+    pub code: Option<String>,
+    pub as_name: Option<String>,
+}
+
+impl PeerRefusal {
+    pub fn plain(reason: impl Into<String>) -> Self {
+        PeerRefusal { reason: reason.into(), code: None, as_name: None }
+    }
+
+    /// The typed parts of a daemon reply carrying `reason`.
+    pub(crate) fn with_parts(reason: &str, v: &serde_json::Value) -> Self {
+        PeerRefusal {
+            reason: reason.to_string(),
+            code: v["code"].as_str().map(str::to_string),
+            as_name: v["as"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        }
+    }
+}
+
+/// Why the daemon said no to an open: the PEER's refusal (definitive: the
+/// peer answered, a cold retry would only ask again) or the daemon's own words
+/// (no warm path, link unresponsive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonNo {
+    Peer(PeerRefusal),
+    Daemon(String),
+}
+
+impl DaemonNo {
+    /// A daemon's `{"ok":false,"err":..,"code":..}` reply. The peer's refusals
+    /// are the replies whose `err` is `refused: <words>`.
+    pub(crate) fn from_reply(v: &serde_json::Value) -> DaemonNo {
+        let err = v["err"].as_str().unwrap_or("rejected");
+        match err.strip_prefix("refused:") {
+            Some(words) => DaemonNo::Peer(PeerRefusal::with_parts(words.trim(), v)),
+            None => DaemonNo::Daemon(err.to_string()),
+        }
+    }
+}
+
 /// How a finished warm PTY bridge ended, as the daemon recorded it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WarmPtyEnd {
@@ -38,7 +84,7 @@ pub enum WarmPtyEnd {
     /// is done and must not reattach.
     Exited,
     /// The peer's scoped close reason (a revoke, an expiry).
-    Reason(String),
+    Reason(PeerRefusal),
 }
 
 /// Read a `warm-pty-reason` reply. Pure. `None` is "nothing recorded", which
@@ -51,7 +97,7 @@ pub fn parse_warm_pty_end(v: &serde_json::Value) -> Option<WarmPtyEnd> {
     if v["exited"].as_bool() == Some(true) {
         return Some(WarmPtyEnd::Exited);
     }
-    v["reason"].as_str().map(|r| WarmPtyEnd::Reason(r.to_string()))
+    v["reason"].as_str().map(|r| WarmPtyEnd::Reason(PeerRefusal::with_parts(r, v)))
 }
 
 #[derive(Clone)]
@@ -96,7 +142,7 @@ pub enum StreamOpen {
     /// The peer acked; the socket now carries the stream.
     Opened(tokio::net::UnixStream, serde_json::Value),
     /// The peer refused, with its reason.
-    Refused(String),
+    Refused(PeerRefusal),
     /// No daemon, or it holds no usable link to the peer; the text says which.
     NoPath(String),
 }
@@ -104,7 +150,7 @@ pub enum StreamOpen {
 // --------------------------------------------------------------- unix impl ----
 #[cfg(unix)]
 mod imp {
-    use super::{reuse_disabled, Client, StreamOpen};
+    use super::{reuse_disabled, Client, DaemonNo, PeerRefusal, StreamOpen};
     use anyhow::{anyhow, Result};
     use serde_json::{json, Value};
     use std::path::Path;
@@ -230,7 +276,7 @@ mod imp {
             &self,
             peer: &str,
             port: u16,
-        ) -> std::result::Result<UnixStream, Option<String>> {
+        ) -> std::result::Result<UnixStream, Option<DaemonNo>> {
             if reuse_disabled() {
                 return Err(None);
             }
@@ -245,7 +291,7 @@ mod imp {
             if v["ok"].as_bool() == Some(true) {
                 return Ok(s);
             }
-            Err(Some(v["err"].as_str().unwrap_or("rejected").to_string()))
+            Err(Some(DaemonNo::from_reply(&v)))
         }
 
         /// Try to open an L2 stream to `peer:rport` THROUGH a local daemon's warm
@@ -266,7 +312,7 @@ mod imp {
             &self,
             peer: &str,
             rport: u16,
-        ) -> std::result::Result<UnixStream, Option<String>> {
+        ) -> std::result::Result<UnixStream, Option<DaemonNo>> {
             if reuse_disabled() {
                 return Err(None);
             }
@@ -281,18 +327,16 @@ mod imp {
             if v["ok"].as_bool() == Some(true) {
                 return Ok(s);
             }
-            Err(Some(v["err"].as_str().unwrap_or("rejected").to_string()))
+            Err(Some(DaemonNo::from_reply(&v)))
         }
 
         /// One probe open of `peer`:`rport` through the daemon's warm link, closed
         /// at once. `Some(Ok)` = the peer accepted, `Some(Err(reason))` = the peer
         /// refused, `None` = no warm path to ask through (unknown).
-        pub async fn forward_probe(&self, peer: &str, rport: u16) -> Option<std::result::Result<(), String>> {
+        pub async fn forward_probe(&self, peer: &str, rport: u16) -> Option<std::result::Result<(), PeerRefusal>> {
             match self.try_open_reason(peer, rport).await {
                 Ok(_sock) => Some(Ok(())), // dropping it closes the bridged stream
-                Err(Some(r)) if r.starts_with("refused:") => {
-                    Some(Err(r.trim_start_matches("refused:").trim().to_string()))
-                }
+                Err(Some(DaemonNo::Peer(r))) => Some(Err(r)),
                 Err(_) => None,
             }
         }
@@ -316,7 +360,7 @@ mod imp {
             peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
             ask: Option<Value>,
             account: Option<&str>,
-        ) -> std::result::Result<UnixStream, Option<String>> {
+        ) -> std::result::Result<UnixStream, Option<DaemonNo>> {
             if reuse_disabled() {
                 return Err(None);
             }
@@ -344,7 +388,7 @@ mod imp {
             if v["ok"].as_bool() == Some(true) {
                 return Ok(s);
             }
-            Err(Some(v["err"].as_str().unwrap_or("rejected").to_string()))
+            Err(Some(DaemonNo::from_reply(&v)))
         }
 
         pub async fn try_pty(&self, peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str) -> Option<UnixStream> {
@@ -447,7 +491,7 @@ mod imp {
             }
             let err = v["err"].as_str().unwrap_or("refused").to_string();
             match err.strip_prefix("refused: ") {
-                Some(reason) => StreamOpen::Refused(reason.to_string()),
+                Some(reason) => StreamOpen::Refused(crate::PeerRefusal::with_parts(reason, &v)),
                 None => StreamOpen::NoPath(err),
             }
         }
@@ -1147,7 +1191,7 @@ mod tests {
         assert_eq!(parse_warm_pty_end(&json!({"ok": true, "exited": true})), Some(WarmPtyEnd::Exited));
         assert_eq!(
             parse_warm_pty_end(&json!({"ok": true, "reason": "revoked"})),
-            Some(WarmPtyEnd::Reason("revoked".into()))
+            Some(WarmPtyEnd::Reason(PeerRefusal::plain("revoked")))
         );
         assert_eq!(parse_warm_pty_end(&json!({"ok": true})), None);
         assert_eq!(parse_warm_pty_end(&json!({"ok": false, "exited": true})), None);
@@ -1208,7 +1252,7 @@ mod tests {
         let p = scratch_sock("refuse");
         let srv = one_shot(&p, "{\"ok\":false,\"err\":\"refused: not allowed\"}\n").await;
         let r = Client::at(&p).forward_probe("box", 22).await;
-        assert_eq!(r, Some(Err("not allowed".to_string())));
+        assert_eq!(r, Some(Err(PeerRefusal::plain("not allowed"))));
         assert_eq!(parsed(srv.await.unwrap()), json!({"op": "open", "peer": "box", "rport": 22}));
     }
 }

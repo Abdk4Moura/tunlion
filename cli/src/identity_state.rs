@@ -62,7 +62,7 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
     // refused in the owner's words before anything is dialled, for every verb
     // that asks here, whether or not a record of it is left.
     if let Some(why) = crate::device_names::named_standing_refusal(name) {
-        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, format!("'{name}' refused: {why}")));
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, crate::refusal::refused_before_any_verb(name, &why)));
     }
     if devices.iter().any(|k| k.name == name || k.addr.as_deref() == Some(name)) {
         return Ok(());
@@ -258,20 +258,7 @@ pub(crate) fn principal_ceiling_for(name: &str) -> Option<Vec<String>> {
     let record = arr
         .iter()
         .find(|d| d["name"].as_str() == Some(name))?;
-    if record["principalKind"].as_str() != Some("delegated") {
-        return None;
-    }
-    Some(
-        record["principalCeiling"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
-    )
+    filament_peerloop::recv::store::delegated_ceiling(record)
 }
 
 
@@ -299,13 +286,7 @@ impl DelegatedAccess {
 /// enrolled without an end). A delegated record with no readable certificate
 /// has already ended: fail closed.
 pub(crate) fn delegated_access_from_record(record: &Value) -> Option<DelegatedAccess> {
-    if record["principalKind"].as_str() != Some("delegated") {
-        return None;
-    }
-    let ceiling: Vec<String> = record["principalCeiling"]
-        .as_array()
-        .map(|items| items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
+    let ceiling: Vec<String> = filament_peerloop::recv::store::delegated_ceiling(record)?;
     let cert_expires = identity::DeviceCert::from_json(&record["deviceCert"])
         .map(|c| c.expires)
         .unwrap_or(0);
@@ -362,7 +343,7 @@ pub(crate) enum LiveCut {
 
 impl LiveCut {
     /// The reason the acceptor sends with the close, which the initiator maps
-    /// to its exit code and remedy (`refusal::code_from_reason`).
+    /// to its exit code and remedy (the close frame carries the code of the cause).
     pub(crate) fn reason(self) -> String {
         match self {
             // The words the gate refuses a revoked device with at open
@@ -403,9 +384,18 @@ pub(crate) fn live_session_cut(idev: Option<&[u8; 32]>) -> Option<LiveCut> {
         return Some(LiveCut::Revoked);
     }
     match delegated_access_for(idev) {
-        Some(a) if a.expired(crate::identity::now_secs()) => Some(LiveCut::Expired(a.deadline)),
-        _ => None,
+        Some(a) if a.expired(crate::identity::now_secs()) => return Some(LiveCut::Expired(a.deadline)),
+        Some(_) => return None,
+        None => {}
     }
+    // An owner device ends when its Enrol's end passes, as the engine counts it
+    // (never because a certificate lapsed): the same rule the device list shows.
+    enrol_lapsed(crate::device_names::owner_enrol_end_here(idev), crate::identity::now_secs())
+}
+
+/// The cut for an owner device whose `Enrol` ended at `end` (None: it has no end).
+fn enrol_lapsed(end: Option<u64>, now: u64) -> Option<LiveCut> {
+    end.filter(|at| *at <= now).map(LiveCut::Expired)
 }
 
 /// Liveness re-check for live sessions: recompose the delegated deadline
@@ -473,6 +463,15 @@ pub(crate) fn mark_lapsed_now(device_pub: &[u8; 32]) -> Option<String> {
 }
 #[cfg(test)]
 mod tests {
+    /// An owner device is cut when its Enrol's end passed, and not before, and
+    /// never for want of an end.
+    #[test]
+    fn an_owner_device_is_cut_when_its_enrol_ended() {
+        assert!(matches!(super::enrol_lapsed(Some(50), 100), Some(super::LiveCut::Expired(50))));
+        assert!(super::enrol_lapsed(Some(500), 100).is_none());
+        assert!(super::enrol_lapsed(None, 100).is_none());
+    }
+
     use crate::{cert_revoked_for, sanitize_device_name};
 
     #[test]
@@ -598,16 +597,12 @@ mod live_cut_wording_tests {
             crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None).reason
         );
         assert!(reason.contains("not recognized"), "{reason}");
-        assert_eq!(
-            crate::refusal::code_from_reason(&reason),
-            Some(crate::refusal::Code::Unrecognized),
-            "{reason}"
+        // The cause is the typed code, not the words: a forget is the one
+        // cut that is neither a revoke nor an expiry.
+        let end = filament_peerloop::liveness::session_end(
+            &crate::host_impl::CliHost, None, Some(crate::refusal::Refusal::new(crate::refusal::Code::Unrecognized, None)),
         );
-        assert_ne!(
-            crate::refusal::code_from_reason(&reason),
-            Some(crate::refusal::Code::CertRevoked),
-            "{reason}"
-        );
+        assert_eq!(end.map(|e| e.code), Some(crate::refusal::Code::Unrecognized));
     }
 }
 

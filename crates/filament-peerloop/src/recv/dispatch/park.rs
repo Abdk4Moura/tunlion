@@ -112,16 +112,14 @@ pub(super) async fn deny_unsettled(
         .await;
 }
 
-/// The decline for an offer the gate refused. A refusal with a known cause
-/// (access expired, device revoked, outside the ceiling) travels as a TYPED
-/// refusal carrying the reason, so the sender prints why ("access expired at
-/// ...") instead of a bare "declined" that reads as a person saying no. A
-/// plain no stays a plain decline. Pure.
-pub fn policy_decline_msg(id: &str, reason: Option<&str>) -> Value {
-    match reason.and_then(|r| crate::refusal::code_from_reason(r).map(|c| (c, r))) {
-        Some((code, r)) => protocol::refuse_msg(id, code.as_wire(), r),
-        None => protocol::decline_msg(id),
-    }
+/// The decline for an offer the gate refused, as a TYPED refusal carrying the
+/// reason (access expired, device revoked, outside the ceiling), so the sender
+/// prints why ("access expired at ...") instead of a bare "declined" that
+/// reads as a person saying no. A person's plain no is `decline_msg`. Pure.
+pub fn refused_decline_msg(id: &str, refusal: &crate::refusal::Refusal) -> Value {
+    let mut m = protocol::refuse_msg(id, refusal.code.as_wire(), &refusal.reason);
+    refusal.annotate(&mut m);
+    m
 }
 
 /// May a parked open's re-drive overturn this deny once the peer proves its
@@ -143,6 +141,13 @@ pub fn deny_is_proof_attributable(engine: Option<tunlion_access::Reason>) -> boo
 /// explicitly denied (durable states keep their live verdict), and budget
 /// remains. Returns true when the caller must return immediately, having
 /// either parked or sent the fast deny itself.
+/// Whether a delegated device's access is over now: the staleness the
+/// parked-on-deny rule asks about a device whose deny may rest on an old view.
+/// The one closure the four servers each typed.
+pub fn delegated_expired(host: &dyn crate::host::HostServices, device: &[u8; 32]) -> bool {
+    host.delegated_access_for(device).is_some_and(|a| a.expired(filament_id::now_secs()))
+}
+
 pub async fn park_on_deny(
     known_device: &(dyn Fn(&[u8; 32]) -> bool + Send + Sync),
     revoked: &(dyn Fn(&[u8; 32]) -> bool + Send + Sync),

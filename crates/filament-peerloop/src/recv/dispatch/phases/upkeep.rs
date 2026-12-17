@@ -816,14 +816,10 @@ impl RecvLoop<'_> {
         // read on the read lane; the tick runs on the pass that applies the
         // read (StoreDone::WarmRead), against that read and nothing else.
         if let Some((_, view, settings)) = warm_ready.take() {
-            // Warm-all is the DEFAULT (auto-warm setting, opt-out). L3 forces it on:
-            // the overlay routes over these links, opting out must not break L3.
-            let auto_warm = l3.is_some() || settings.auto_warm;
-            if let Some(said) = conn.warm_hold.overlay_override_notice(settings.auto_warm, l3.is_some()) {
-                log.say(&format!("  {said}"));
-            }
+            // Every online paired peer is kept warm (capped by warm-max); the
+            // overlay routes over these links.
             let warm_scope = conn.scope_store_view(Some(Arc::new(view)));
-            let _ = conn.warm_hold_tick_with(&settings, auto_warm).await;
+            let _ = conn.warm_hold_tick_with(&settings).await;
             // Members the registry vouches for have no pairing record, so the
             // tick above cannot see them: it asks the same function the registry
             // does when it learns members.

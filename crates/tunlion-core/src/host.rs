@@ -116,18 +116,7 @@ fn trusted_owner_pub(store: &DeviceStore, overlay: &OverlayKey) -> Option<[u8; 3
 
 fn delegated_access_for(store: &DeviceStore, device_pub: &[u8; 32]) -> Option<DelegatedAccess> {
     let record = store.devices_find_by_device_pub(device_pub)?;
-    if record["principalKind"].as_str() != Some("delegated") {
-        return None;
-    }
-    let ceiling = record["principalCeiling"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let ceiling = filament_peerloop::recv::store::delegated_ceiling(&record)?;
     let cert_expires = DeviceCert::from_json(&record["deviceCert"])
         .map(|c| c.expires)
         .unwrap_or(0);
@@ -243,20 +232,7 @@ impl HostServices for CoreHost {
             .devices_records()
             .into_iter()
             .find(|d| d["name"].as_str() == Some(name))?;
-        if record["principalKind"].as_str() != Some("delegated") {
-            return None;
-        }
-        Some(
-            record["principalCeiling"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        )
+        filament_peerloop::recv::store::delegated_ceiling(&record)
     }
 
 

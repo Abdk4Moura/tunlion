@@ -132,7 +132,7 @@ async fn shell_bootstrap(
                 // reaches for when the first attempt fails.
                 Some("l2-close") => {
                     if let Some(why) = v["err"].as_str() {
-                        break Err(anyhow!("shell refused by '{peer}': {why}"));
+                        break Err(anyhow!("{}: {why}", crate::refusal::refused_by("shell", peer)));
                     }
                     continue;
                 }
@@ -200,7 +200,7 @@ fn bootstrap_denied(peer: &str, v: &serde_json::Value) -> anyhow::Error {
     } else {
         format!(" For a shell on '{peer}': {}", crate::refusal::shell_remedy_command(peer))
     };
-    anyhow!("shell refused by '{peer}': {why}.{fix}")
+    anyhow!("{}: {why}.{fix}", crate::refusal::refused_by("shell", peer))
 }
 
 /// What this device's daemon answered to a relayed `shell-bootstrap`: the host
