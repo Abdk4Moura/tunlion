@@ -38,7 +38,7 @@
 #       (host keys sent; nothing is written on the owner)
 #   (the owner freezes the spoke)
 #   C   NEGATIVE exec    -- refused, nonzero, "revoked" on both ends
-#   D   NEGATIVE shell   -- refused, nonzero, owner names the reason
+#   D   NEGATIVE shell   -- refused, nonzero, for the freeze (locally or by the owner)
 #   E   NEGATIVE ssh     -- `shell --ssh` refused with the revoked reason and
 #       NO further host keys are sent
 #   F   no ssh key was installed anywhere by A3/E (authorized_keys byte-equal)
@@ -260,6 +260,8 @@ frozen_count() { grep -c "frozen or removed in access store" "$1" 2>/dev/null ||
 # locally ("this device is frozen"), or by the owner (its "frozen or removed"
 # line, the client told "revoked").
 frozen_here() { grep -q "this device is frozen by its owner" "$1"; }
+# Which end refused, for the pass line.
+refused_where() { if frozen_here "$1"; then echo "refused locally: frozen"; else echo "refused by the owner"; fi; }
 say "C: the revoked spoke's exec is refused"
 FZ_C=$(frozen_count "$WORK/up.log")
 OUTC=$(timeout 60 "${S_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo SHOULD-NOT-RUN 2>"$WORK/C.err" </dev/null)
@@ -268,7 +270,7 @@ echo "## (exec after revoke) rc=$rcC out='$OUTC'"
 if [ "$rcC" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTC" \
    && { frozen_here "$WORK/C.err" || { grep -qi "revoked" "$WORK/C.err" && [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_C" ]; }; }; then
-  ok "gateC: the frozen spoke's exec was REFUSED (nonzero, reason on both ends)"
+  ok "gateC: the frozen spoke's exec was REFUSED (nonzero, $(refused_where "$WORK/C.err"))"
 else
   echo "-- C.err --"; cat "$WORK/C.err"
   echo "-- owner log --"; grep -i "refused" "$WORK/up.log" | tail -5
@@ -284,7 +286,7 @@ echo "## (shell after revoke) rc=$rcD"
 if [ "$rcD" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTD" \
    && { frozen_here "$WORK/D.err" || [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_D" ]; }; then
-  ok "gateD: the frozen spoke's shell was REFUSED (nonzero, owner names the reason)"
+  ok "gateD: the frozen spoke's shell was REFUSED (nonzero, $(refused_where "$WORK/D.err"))"
 else
   echo "-- D.err --"; cat "$WORK/D.err"
   echo "-- owner log --"; grep -i "refused" "$WORK/up.log" | tail -5
@@ -312,7 +314,7 @@ if [ "$rcE" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" "$WORK/E.out" \
    && { frozen_here "$WORK/E.err" || tail -n +"$E_OWNER_START" "$WORK/up.log" | grep -qE "(frozen or removed in access store|shell bootstrap refused: ($SPOKE|<unverified>): (device revoked|identity-not-proven))"; } \
    && [ "$SENT_AFTER" = "$SENT_BEFORE" ]; then
-  ok "gateE: revoked certificate REFUSED shell --ssh and sent no host keys"
+  ok "gateE: revoked certificate REFUSED shell --ssh and sent no host keys ($(refused_where "$WORK/E.err"))"
 else
   echo "-- E.err --"; tail -5 "$WORK/E.err"
   echo "-- owner log (ssh) --"; grep -i "bootstrap\|host keys" "$WORK/up.log" | tail -5
@@ -736,13 +738,14 @@ rcAC=$?
 ac_reason_after=$(frozen_count "$WORK/up-auth.log")
 echo "## (authoritative exec after revoke) revoke rc=$rcRevAC exec rc=$rcAC out='$OUTAC' owner revoked-refusals: $ac_reason_before -> $ac_reason_after"
 # A nonzero exit alone is satisfied by any failure (a link that never came up,
-# a timeout). Like gateC, require the reason on both ends: the client says
-# revoked, and the owner logged a new "frozen or removed in access store".
+# a timeout). Like gateC, require the freeze as the reason: said locally by
+# the frozen device, or by the owner (the client told revoked, the owner
+# logging a new "frozen or removed in access store").
 if [ "$rcRevAC" = "0" ] \
    && [ "$rcAC" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTAC" \
    && { frozen_here "$WORK/AC.err" || { grep -qi "revoked" "$WORK/AC.err" && [ "$ac_reason_after" -gt "$ac_reason_before" ]; }; }; then
-  ok "gateRESTART-C: frozen spoke refused after an owner restart (nonzero, reason on both ends)"
+  ok "gateRESTART-C: frozen spoke refused after an owner restart (nonzero, $(refused_where "$WORK/AC.err"))"
 else
   echo "-- revoke-auth.log --"; cat "$WORK/revoke-auth.log"
   echo "-- AC.err --"; cat "$WORK/AC.err"
