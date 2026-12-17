@@ -63,6 +63,8 @@ mod one_lockdown_predicate;
 mod one_session_end;
 #[path = "cli_integration/one_fixture_flags.rs"]
 mod one_fixture_flags;
+#[path = "cli_integration/one_grant_words.rs"]
+mod one_grant_words;
 #[path = "cli_integration/one_refusal_code.rs"]
 mod one_refusal_code;
 #[path = "cli_integration/one_refusal_heads.rs"]

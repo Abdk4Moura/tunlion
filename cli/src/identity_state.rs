@@ -418,13 +418,7 @@ pub(crate) fn peer_liveness_alive(idev: Option<&[u8; 32]>) -> Option<bool> {
 }
 
 pub(crate) fn capability_list_summary(caps: &[String]) -> String {
-    caps.iter()
-        .map(|cap| match cap.as_str() {
-            "shell" => "OWNER-EQUIVALENT shell (can act as you)".to_string(),
-            other => other.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    filament_peerloop::owner_words::capability_summary(caps)
 }
 
 pub(crate) fn mint_capability(raw: &str) -> Result<String> {

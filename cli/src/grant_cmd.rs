@@ -49,9 +49,7 @@ pub(crate) fn grant_until(raw: Option<&str>, now: u64) -> Result<Option<u64>> {
 
 fn verb_text(v: &GrantVerb) -> String {
     match v {
-        GrantVerb::Use(Verb::Files) => "send files".into(),
-        GrantVerb::Use(Verb::Folders) => "open folders".into(),
-        GrantVerb::Use(Verb::Shell) => "open a shell".into(),
+        GrantVerb::Use(v) => filament_peerloop::owner_words::verb_action(v).into(),
         GrantVerb::Connect => "connect".into(),
         GrantVerb::Route(p) => format!("route {}/{}", p.addr(), p.len()),
     }
