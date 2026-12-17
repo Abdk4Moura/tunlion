@@ -9106,9 +9106,56 @@ async fn flap_conn() -> (Conn, tokio::net::TcpStream, mpsc::UnboundedReceiver<Ev
 /// Two direct paths to the mac's daemon lost 23 s and 26 s after setup.
 fn two_early_deaths(conn: &mut Conn) {
     for (pid, lived) in [("sid-d1", 23_000), ("sid-d2", 26_000)] {
+        conn.roster.insert(pid.into(), mac_entry(pid));
         conn.links.insert(pid.into(), mac_direct(pid, FlapQuic::lost_after(lived)));
         conn.drop_link(pid, DropReason::VerdictDown);
     }
+}
+
+/// A fleet sibling that restarted comes back as a new sid. Its dial has no
+/// pairing (the fleet rendezvous secret keys it) and no link yet, so the only
+/// thing that says whose device the sid is is the presence name its roster
+/// entry carries, which a link of that device proved a key for. The cooldown the
+/// device earned is not forgotten by the restart: the new sid's dial goes to
+/// WebRTC (#892 gate F6).
+#[tokio::test]
+async fn a_restarted_fleet_sibling_in_cooldown_is_dialed_on_webrtc() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    two_early_deaths(&mut conn);
+    conn.roster.insert("sid-new".into(), mac_entry("sid-new"));
+    conn.start_direct_fleet("sid-new", "fleet-rendezvous-secret").await;
+    assert!(
+        conn.resil.relay_committed.contains("sid-new"),
+        "the restarted device's new sid was dialed direct inside its cooldown"
+    );
+    assert!(!conn.direct_pending.contains_key("sid-new"));
+}
+
+/// A sibling met on the fleet channel is bound to the fleet label and the
+/// fleet rendezvous secret; no pairing holds that secret. Re-dialling its
+/// binding (heartbeat Down, a wedged link's rebuild, a ladder rung) dials it
+/// the fleet way: it is not dropped as "no record holds the pair secret"
+/// (#892 gate F1: the second early death never came because the first one's
+/// re-dial was never made).
+#[tokio::test]
+async fn a_fleet_sibling_binding_is_redialled_as_a_fleet_dial() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    conn.roster.insert("sid-f".into(), mac_entry("sid-f"));
+    conn.redial_direct("sid-f", &(crate::limits::FLEET_LINK_NAME.to_string(), "fleet-rendezvous-secret".into())).await;
+    assert!(conn.direct_pending.contains_key("sid-f"), "a fleet binding was not re-dialled");
+}
+
+/// The name is a hint to cool a dial, never an identity: a peer announcing
+/// a name no proved link carried is not cooled.
+#[tokio::test]
+async fn an_unknown_name_is_not_cooled() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    two_early_deaths(&mut conn);
+    let mut e = mac_entry("sid-x");
+    e["name"] = json!("user@someone-else");
+    conn.roster.insert("sid-x".into(), e);
+    conn.start_direct_fleet("sid-x", "fleet-rendezvous-secret").await;
+    assert!(!conn.resil.relay_committed.contains("sid-x"));
 }
 
 /// #892: the first early death changes nothing; the second puts the device

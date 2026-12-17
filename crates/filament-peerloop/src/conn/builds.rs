@@ -2068,7 +2068,7 @@ impl Conn {
                     && !self.resil.relay_committed.contains(pid)
                     && self.direct.buffered_offers.contains_key(pid)
             });
-            if let Some((name, secret)) = binding {
+            if let Some(binding) = binding {
                 // `retire_link` discards the buffered offer and the target
                 // slot: carry both across. The offer goes back exactly as it
                 // was staged (its link and intent tags guard every later
@@ -2087,7 +2087,7 @@ impl Conn {
                     self.direct.buffered_offers.insert(pid.to_string(), staged);
                 }
                 self.builds.detour_attempts.insert(pid.to_string(), rung);
-                self.start_direct(pid, &secret).await;
+                self.redial_direct(pid, &binding).await;
                 if self.direct_pending.contains_key(pid) {
                     self.log.debug(&format!(
                         "tunlion: STALL-NO-OFFER peer={pid} attempts={rung} reason={why}: \

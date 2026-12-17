@@ -190,8 +190,8 @@ impl Conn {
                     "heartbeat: link {pid} down; retiring it and redialling direct"
                 ));
                 self.drop_link(pid, DropReason::VerdictDown);
-                if let Some((name, secret)) = binding {
-                    self.start_direct(pid, &secret).await;
+                if let Some(binding) = binding {
+                    self.redial_direct(pid, &binding).await;
                 }
             }
             _ => {}
