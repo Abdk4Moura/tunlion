@@ -1271,6 +1271,93 @@ fn backend_tel(h: &Harness) -> Vec<Value> {
         .collect()
 }
 
+/// A device the owner renamed is still the same pairing: a send to its new
+/// name lands. The name is a label the owner signed; the pairing is the key.
+/// Pairing and enrolment are real (`access_allow`, which makes A a member of
+/// B's mesh); B's daemon is not needed: the sender is one-shot.
+#[test]
+fn a_renamed_paired_device_still_receives_a_send() {
+    let mut h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    let loopback_only = std::env::var("TUNLION_DIRECT_LOOPBACK_ONLY").unwrap_or_else(|_| "1".into());
+    let env = [
+        ("TUNLION_DIRECT", "0"),
+        ("TUNLION_DIRECT_LOOPBACK_ONLY", loopback_only.as_str()),
+        ("TUNLION_L3_USERSPACE", "1"),
+    ];
+    // `access_allow` pairs A with B by code ceremony and then makes it a member:
+    // one key under one name. (An earlier `live_pair` would leave B holding the
+    // key A had before it re-joined, under the same name.)
+    access_allow(&bin, &server, &h.b_dir, &h.a_dir, &[]);
+    let (daemon_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
+    h.daemon_a = Some(daemon_a);
+    h.daemon_a_log = log_a;
+    // B reaches a member over the link its own daemon holds with it.
+    let (daemon_b, log_b) = spawn_daemon_inner(&bin, &server, "test-b", &h.b_dir);
+    h.daemon_b = Some(daemon_b);
+    h.daemon_b_log = log_b;
+    assert!(
+        wait_for_line(&h.daemon_b_log, "established connection to 'test-a'", Duration::from_secs(90))
+            || wait_for_line(&h.daemon_b_log, "warm-hold: skip 'test-a'", Duration::from_secs(0)),
+        "B's daemon held no link to 'test-a' within 90s:\n{}",
+        h.daemon_b_log.lock().unwrap().join("\n")
+    );
+
+    // CONTROL: before the rename, a send to `test-a` lands, so a failure after
+    // it is the rename's and not the transport's.
+    let control = h.work_dir.join("rename-control.bin");
+    std::fs::write(&control, b"bytes before the rename").unwrap();
+    let before = run_send_to(&bin, &server, &env, &h.b_dir, "test-a", &control);
+    assert!(
+        wait_for_file(&h.a_dir.join("drops").join("rename-control.bin"), Duration::from_secs(30)),
+        "UNCLASSIFIED: the control send to test-a did not land, so nothing can be said of the rename.\nsend:\n{}{}",
+        before.stdout,
+        before.stderr
+    );
+
+    // The owner (B) names A's key `renamed-a`.
+    let a_key = device_key_hex(&h.a_dir);
+    let phrase = access_root(&bin, &h.b_dir);
+    let renamed = Command::new(&bin)
+        .env("TUNLION_CONFIG_DIR", &h.b_dir)
+        .args(["devices", "rename", "test-a", "renamed-a"])
+        .output()
+        .expect("rename");
+    let out = format!("exit {:?}\n{}{}", renamed.status.code(), String::from_utf8_lossy(&renamed.stdout), String::from_utf8_lossy(&renamed.stderr));
+    if renamed.status.code() == Some(17) {
+        let words = std::fs::read(&phrase).expect("read phrase");
+        let (_, confirmed) = access_cli_ok(
+            &bin,
+            &h.b_dir,
+            &["pending", "confirm", "--phrase-file", "-", "--yes", "--json"],
+            Some(&words),
+            &[0],
+        );
+        eprintln!("RENAME_CONFIRM {confirmed}");
+    }
+    let listed = Command::new(&bin)
+        .env("TUNLION_CONFIG_DIR", &h.b_dir)
+        .arg("devices")
+        .output()
+        .expect("devices");
+    let listing = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(listing.contains("renamed-a"), "the owner's listing shows the device as renamed-a:\n{listing}\nrename output: {out}\nkey {a_key}");
+
+    // A send to the new name reaches the same device.
+    let payload = h.work_dir.join("renamed-payload.bin");
+    std::fs::write(&payload, b"bytes for the renamed device").unwrap();
+    let sent = run_send_to(&bin, &server, &env, &h.b_dir, "renamed-a", &payload);
+    let landed = h.a_dir.join("drops").join("renamed-payload.bin");
+    assert!(
+        wait_for_file(&landed, Duration::from_secs(30)),
+        "a send to the renamed device did not land.\nsend:\n{}{}\nA's daemon log:\n{}",
+        sent.stdout,
+        sent.stderr,
+        h.daemon_a_log.lock().unwrap().join("\n")
+    );
+}
+
 /// A `join` claimer must end up in the creator's room and stay there: nothing
 /// it sends may name any other room once it has claimed.
 ///
