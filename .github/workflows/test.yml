@@ -1021,6 +1021,13 @@ jobs:
           set -euo pipefail
           cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-peerloop/Cargo.toml 'shell::exec_server::tests::'
           cargo test --profile ci-test --locked --doc --manifest-path crates/filament-peerloop/Cargo.toml 'shell::exec_server::tests::'
+      # The interface listing is GetAdaptersAddresses plus the Network List
+      # Manager on Windows: its own enumerator, run only here.
+      - name: Test the interface listing (Windows adapters)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-transport/Cargo.toml 'lan::tests::the_os_listing_has_the_loopback' 'lan::tests::an_adapter_name_reads_as_its_guid'
       # Windows trusts SSL_CERT_FILE / SSL_CERT_DIR by ADDING them to the OS
       # store (Linux replaces the default locations), so the private-CA
       # signaling test has a Windows-only arm that runs nowhere else.
