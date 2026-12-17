@@ -139,8 +139,6 @@ pair_dirs() {
   access_identity "$1/A" boxa >"$1/pair.log" 2>&1 \
     && access_allow "$1/A" "$1/B" >>"$1/pair.log" 2>&1 \
     || { echo "setup: pairing in $1 failed"; tail -5 "$1/pair.log"; exit 2; }
-  env TUNLION_CONFIG_DIR="$1/A" "$BIN" set auto-warm on >>"$WORK/set.log" 2>&1 || true
-  env TUNLION_CONFIG_DIR="$1/B" "$BIN" set auto-warm on >>"$WORK/set.log" 2>&1 || true
 }
 
 # A's links to boxb, sampled every 0.5 s: "<epoch> <direct-flags>", where a

@@ -89,7 +89,6 @@ start_b() {
   BPID=$!; pids+=($BPID)
 }
 start_b
-env TUNLION_CONFIG_DIR="$DA" "$BIN" set auto-warm on >"$WORK/set.log" 2>&1 || true
 start_a() {
   env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa \
     "$BIN" up --dir "$WORK/Adrop" --server "$SERVER" >>"$WORK/upA.log" 2>&1 &

@@ -899,7 +899,7 @@ pub struct RejoinState {
 }
 
 /// Auto-warm size guard: warm at most this many roster peers (see `warm-max`).
-/// Must stay under MAX_LINKS (16) so warm-all can never starve on-demand,
+/// Must stay under MAX_LINKS (16) so the auto tier can never starve on-demand,
 /// inbound, or upgrade-probe links of link-table slots.
 fn warm_max(host: &dyn HostServices) -> usize {
     host.settings_get_str("warm-max")
@@ -909,8 +909,8 @@ fn warm_max(host: &dyn HostServices) -> usize {
         .min(MAX_LINKS - 2)
 }
 
-/// The settings one warm-hold tick decides on (`warm-peers`, `warm-max`,
-/// `auto-warm`), read in one go. Each is a read of the config file, so a
+/// The settings one warm-hold tick decides on (`warm-peers`, `warm-max`),
+/// read in one go. Each is a read of the config file, so a
 /// daemon loop that must not wait for the disk reads them off the loop with
 /// the tick's [`StoreView`] and hands both to [`Conn::warm_hold_tick_with`].
 #[derive(Debug, Clone, Default)]
@@ -919,8 +919,6 @@ pub struct WarmSettings {
     pub warm_peers: Option<String>,
     /// `warm-max`, already bounded.
     pub warm_max: usize,
-    /// `auto-warm`.
-    pub auto_warm: bool,
 }
 
 impl WarmSettings {
@@ -929,7 +927,6 @@ impl WarmSettings {
         WarmSettings {
             warm_peers: host.settings_get_str("warm-peers"),
             warm_max: warm_max(host),
-            auto_warm: host.settings_get_bool("auto-warm"),
         }
     }
 }
@@ -2750,9 +2747,8 @@ impl Conn {
     /// Called periodically from the daemon event loop. Returns the list of
     /// peers we attempted to connect to.
     ///
-    /// `auto_warm`: sync the auto tier (ALL online paired devices). Default ON
-    /// (`auto-warm` setting); forced on while L3 is up. When off, the auto tier
-    /// is cleared and only configured + recent peers stay warm.
+    /// Syncs the auto tier (ALL online paired devices, capped by `warm-max`)
+    /// along with the configured and recent peers.
     ///
     /// KEYED BY DEVICE, not by display name. Every tier is a devices.json
     /// PETNAME (the known-peer arrival, `note_warm_use` and `warm-peers` all
@@ -2768,61 +2764,54 @@ impl Conn {
     /// This reads its settings and the device store inline. The daemon loop
     /// never calls it: it reads both off the loop and calls
     /// [`Conn::warm_hold_tick_with`] under the read's [`StoreView`].
-    pub async fn warm_hold_tick(&mut self, auto_warm: bool) -> Vec<String> {
+    pub async fn warm_hold_tick(&mut self) -> Vec<String> {
         let settings = WarmSettings::read(&*self.host);
-        self.warm_hold_tick_with(&settings, auto_warm).await
+        self.warm_hold_tick_with(&settings).await
     }
 
     /// [`Conn::warm_hold_tick`] on settings already read. Every store fact
     /// it, and the dials it starts, decides on comes from the [`StoreView`]
     /// in scope (`Conn::scope_store_view`) when one is set, else is read now.
-    pub async fn warm_hold_tick_with(&mut self, settings: &WarmSettings, auto_warm: bool) -> Vec<String> {
+    pub async fn warm_hold_tick_with(&mut self, settings: &WarmSettings) -> Vec<String> {
         // Reload configured peers from settings to stay in sync
         self.apply_warm_peers(settings.warm_peers.as_deref());
         let devices = self.store_devices();
-        if auto_warm {
-            let mut online: Vec<(String, Option<Instant>)> = devices
-                .iter()
-                .filter(|(name, secret)| {
-                    let channel = self.host.channel_of(secret);
-                    self.roster.iter().any(|(pid, v)| {
-                        v["channel"].as_str() == Some(channel.as_str()) && self.warm_dialable(pid)
-                    })
-                        || self.links.iter().any(|(pid, l)| {
-                            matches!(
-                                self.link_liveness(pid),
-                                crate::link_manager::liveness::Liveness::Up { .. }
-                            ) && link_petname(l).is_some_and(|p| p.eq_ignore_ascii_case(name))
-                        })
+        let mut online: Vec<(String, Option<Instant>)> = devices
+            .iter()
+            .filter(|(name, secret)| {
+                let channel = self.host.channel_of(secret);
+                self.roster.iter().any(|(pid, v)| {
+                    v["channel"].as_str() == Some(channel.as_str()) && self.warm_dialable(pid)
                 })
-                .map(|(n, _)| (n.clone(), self.warm_hold.last_use.get(n).copied()))
-                .collect();
-            // Change 4 size guard: over warm-max, keep the most recently USED peers
-            // warm (never-used peers rank last; name tie-break keeps it deterministic).
-            let cap = settings.warm_max;
-            if online.len() > cap {
-                online.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                online.truncate(cap);
-            }
-            let mut current: Vec<String> = online.into_iter().map(|(n, _)| n).collect();
-            // By name, so the log (and the sim's trace) never follows a
-            // hasher's order.
-            current.sort();
-            current.dedup();
-            for name in &current {
-                if !self.warm_hold.auto.contains(name) {
-                    self.warm_hold.auto.insert(name.clone());
-                    self.log.debug(&format!("warm-hold: auto-warming peer '{name}'"));
-                }
-            }
-            // Drop peers that went offline (or fell over the warm-max recency cut)
-            self.warm_hold.auto.retain(|name| current.contains(name));
-        } else {
-            if !self.warm_hold.auto.is_empty() {
-                self.log.debug("warm-hold: auto-warm off, clearing auto tier");
-                self.warm_hold.auto.clear();
+                    || self.links.iter().any(|(pid, l)| {
+                        matches!(
+                            self.link_liveness(pid),
+                            crate::link_manager::liveness::Liveness::Up { .. }
+                        ) && link_petname(l).is_some_and(|p| p.eq_ignore_ascii_case(name))
+                    })
+            })
+            .map(|(n, _)| (n.clone(), self.warm_hold.last_use.get(n).copied()))
+            .collect();
+        // Change 4 size guard: over warm-max, keep the most recently USED peers
+        // warm (never-used peers rank last; name tie-break keeps it deterministic).
+        let cap = settings.warm_max;
+        if online.len() > cap {
+            online.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            online.truncate(cap);
+        }
+        let mut current: Vec<String> = online.into_iter().map(|(n, _)| n).collect();
+        // By name, so the log (and the sim's trace) never follows a
+        // hasher's order.
+        current.sort();
+        current.dedup();
+        for name in &current {
+            if !self.warm_hold.auto.contains(name) {
+                self.warm_hold.auto.insert(name.clone());
+                self.log.debug(&format!("warm-hold: auto-warming peer '{name}'"));
             }
         }
+        // Drop peers that went offline (or fell over the warm-max recency cut)
+        self.warm_hold.auto.retain(|name| current.contains(name));
         let mut connected = Vec::new();
         let peers = self.warm_hold.peers_to_connect();
         // At most ONE peer per tick: each attempt may gather candidates, and

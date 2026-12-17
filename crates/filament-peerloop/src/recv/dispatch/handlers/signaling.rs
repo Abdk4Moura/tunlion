@@ -613,16 +613,13 @@ impl RecvLoop<'_> {
             .find(|(_, s)| host.channel_of(s) == v["channel"].as_str().unwrap_or(""))
         {
             let pid = v["id"].as_str().unwrap_or_default().to_string();
-            // WARM-HOLD: a known peer just came online. Under auto-warm, adopt it
+            // WARM-HOLD: a known peer just came online. Adopt it
             // into the auto tier NOW (don't wait up to 10s for the tick) and clear
             // any dormancy/backoff so the reconnect loop owns it from t=0. The
             // start_direct/maybe_adopt below already dial immediately; this makes
             // warm-hold RETRY if that first dial fails or the link later drops.
             // Do NOT add to recent-LRU (that's for ACTUAL use only).
-            let auto_warm = l3.is_some() || host.settings_get_bool("auto-warm");
-            if auto_warm {
-                conn.warm_hold.auto.insert(n.clone());
-            }
+            conn.warm_hold.auto.insert(n.clone());
             if conn.warm_hold.should_connect(n) {
                 conn.warm_hold.resume(n);
                 // Pull the next warm tick forward: the event loop wakes at least every

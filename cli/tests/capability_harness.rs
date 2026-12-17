@@ -1707,7 +1707,6 @@ fn set_with_piped_streams_keeps_the_scripted_contract() {
             "TUNLION_SERVER",
             "TUNLION_SHELL",
             "TUNLION_WARM_PEERS",
-            "TUNLION_AUTO_WARM",
             "TUNLION_WARM_MAX",
             "TUNLION_AUTO_PROXY",
             "TUNLION_LOG",
@@ -1951,7 +1950,7 @@ fn warm_all_makes_first_contact_warm() {
     access_allow(&bin, &h.server_url(), &h.b_dir, &h.a_dir, &["shell"]);
 
     // Phase 2: Restart daemons so they come up with each other as known devices.
-    // Stock config: no tun-addr, no warm-peers, no TUNLION_AUTO_WARM override.
+    // Stock config: no tun-addr, no warm-peers.
     eprintln!("warm_all: restarting daemons with stock config");
     if let Some(ref mut c) = h.daemon_a { let _ = c.kill(); let _ = c.wait(); }
     if let Some(ref mut c) = h.daemon_b { let _ = c.kill(); let _ = c.wait(); }
@@ -1988,7 +1987,7 @@ fn warm_all_makes_first_contact_warm() {
     assert!(
         link_held,
         "warm-hold did not establish a link to 'test-b' within 60s — \
-         the auto-warm setting may not be defaulting to ON"
+         every online paired peer is meant to be held"
     );
 
     // Wait for BOTH sides to have discovered each other before running ping.
@@ -2053,73 +2052,6 @@ fn warm_all_makes_first_contact_warm() {
     let ping_json2: serde_json::Value = serde_json::from_str(&ping_stdout2)
         .expect("ping 2 --json output is not valid JSON");
     assert_eq!(ping_json2["warm"], true, "second ping should still be warm, got: {ping_json2}");
-
-    // Phase 3: NEGATIVE CONTROL — auto-warm OFF
-    eprintln!("warm_all: testing negative control (auto-warm off)");
-    if let Some(ref mut c) = h.daemon_a { let _ = c.kill(); let _ = c.wait(); }
-    h.daemon_a = None;
-    std::thread::sleep(Duration::from_secs(3));
-
-    // Spawn auto-warm-OFF daemon via custom Command (spawn_daemon_inner doesn't
-    // support TUNLION_AUTO_WARM override).
-    // No L3 overlay on this daemon: the overlay forces warm-all on (the
-    // routes ride those links, upkeep.rs), so the opt-out only holds without it.
-    let mut daemon_a_off = Command::new(&bin)
-        .env("TUNLION_CONFIG_DIR", &h.a_dir)
-        .env("TUNLION_LOG", "trace")
-        .env("TUNLION_AUTO_WARM", "0")
-        .env(
-            "TUNLION_DIRECT_LOOPBACK_ONLY",
-            std::env::var("TUNLION_DIRECT_LOOPBACK_ONLY")
-                .unwrap_or_else(|_| "1".into()),
-        )
-        .env("TUNLION_NAME", "test-a")
-        .arg("up")
-        .arg("--server")
-        .arg(&server)
-        .arg("--relay")
-        .arg("--dir")
-        .arg(h.a_dir.join("drops").to_str().unwrap())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn daemon a (auto-warm off)");
-    let log_a_off: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let log_a_off_clone = log_a_off.clone();
-    if let Some(stderr) = daemon_a_off.stderr.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                if let Ok(l) = line {
-                    eprintln!("[daemon-a-off stderr] {l}");
-                    if let Ok(mut log) = log_a_off_clone.lock() {
-                        log.push(l);
-                    }
-                }
-            }
-        });
-    }
-    if let Some(stdout) = daemon_a_off.stdout.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if let Ok(l) = line { eprintln!("[daemon-a-off] {l}"); }
-            }
-        });
-    }
-    h.daemon_a = Some(daemon_a_off);
-
-    // A device of a mesh runs the overlay (default: kernel TUN when available,
-    // else userspace), and the overlay routes over live links, so it keeps
-    // peers warm whatever `auto-warm` says. The product says so once, in the
-    // daemon's log, rather than silently ignoring the setting.
-    std::thread::sleep(Duration::from_secs(35));
-    assert!(
-        wait_for_line(
-            &log_a_off,
-            "auto-warm is off, but the overlay is on",
-            Duration::from_secs(0),
-        ),
-        "auto-warm off on a mesh member: the daemon says the overlay keeps links warm"
-    );
 
     eprintln!("warm_all: all assertions passed ✓");
 }
