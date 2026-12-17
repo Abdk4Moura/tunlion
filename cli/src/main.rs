@@ -2013,7 +2013,7 @@ fn main_inner() -> std::process::ExitCode {
     // A store saved before pairings were keyed by device key is not read; say so
     // once, on stderr, before the command shows an empty list.
     if let Some(why) = crate::devices_store::store().format_refusal() {
-        eprintln!("{why}");
+        ui::critical(&why);
     }
     let first = std::env::args().nth(1);
     // A bare launch at a terminal is the menu, and the menu leads straight into
