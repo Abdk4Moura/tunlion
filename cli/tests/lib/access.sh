@@ -18,6 +18,12 @@
 # Every call talks to $BIN with --server "$SERVER"; HOME stays the gate's.
 # Sourced by gates; nothing here starts a daemon.
 
+# A test daemon never takes the host's shared SOCKS range (127.0.0.1:1080-1089):
+# a gate's daemons do not start the automatic proxy unless that gate tests it
+# and says so (TUNLION_AUTO_PROXY=1 on that daemon). One place for every gate
+# that sources the fixture.
+export TUNLION_AUTO_PROXY="${TUNLION_AUTO_PROXY:-0}"
+
 source "$(dirname "${BASH_SOURCE[0]}")/ceremony.sh"
 
 access_key() {

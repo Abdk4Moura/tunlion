@@ -298,7 +298,7 @@ DX="$WORK/cfg-socks"; mkdir -p "$DX"
 env TUNLION_CONFIG_DIR="$DX" "$BIN" setup --posture files --primary-device --name socksy --phrase-out "$WORK/socks-rec.txt" --yes >/dev/null 2>&1
 env TUNLION_CONFIG_DIR="$DX" "$BIN" set l3-mode userspace >/dev/null 2>&1
 env TUNLION_CONFIG_DIR="$DX" "$BIN" set auto-proxy on >/dev/null 2>&1
-env TUNLION_CONFIG_DIR="$DX" timeout 30 "$BIN" --server "$SERVER" up --detach --dir "$WORK/socks-drop" >/dev/null 2>&1
+env TUNLION_CONFIG_DIR="$DX" TUNLION_AUTO_PROXY=1 timeout 30 "$BIN" --server "$SERVER" up --detach --dir "$WORK/socks-drop" >/dev/null 2>&1
 for _ in $(seq 1 20); do grep -q "SOCKS5 proxy" "$DX/daemon.log" 2>/dev/null && break; sleep 0.5; done
 grep -i "socks5" "$DX/daemon.log" 2>/dev/null | sed 's/^/    /' | head -5
 if grep -qE "started SOCKS5 proxy on 127\.0\.0\.1:10(8[1-9]) \(1080 was taken\)" "$DX/daemon.log" 2>/dev/null \
