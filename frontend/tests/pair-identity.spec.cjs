@@ -93,8 +93,40 @@ const rowState = async (page, name) => {
   return { label: await r.getAttribute('aria-label'), note: (await r.getByTestId('one-sided-note').count()) > 0 };
 };
 
+// Phase timing: the app's own connection telemetry (the beacons it sends to
+// /api/telemetry: peer status transitions, PAKE steps, the remember offer)
+// merged with the marks this script takes. Printed on pass and on fail, so a
+// slow engine shows WHICH phase was slow, not only that the wait ran out.
+const timeline = [];
+const mark = (who, ev, extra = '') => timeline.push({ t: Date.now(), who, ev, extra });
+async function dumpTimeline(pages, tag) {
+  for (const [who, p] of pages) {
+    // The app flushes its queue on a visibility change.
+    try { await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); } catch {}
+  }
+  await sleep(1500);
+  const t0 = timeline.length ? Math.min(...timeline.map((e) => e.t)) : 0;
+  console.log(`[pair-identity][timing] ${tag}`);
+  for (const e of [...timeline].sort((a, b) => a.t - b.t)) {
+    console.log(`[pair-identity][timing]   +${String(e.t - t0).padStart(6)}ms ${e.who.padEnd(4)} ${e.ev}${e.extra ? ' ' + e.extra : ''}`);
+  }
+}
+const KEEP_EVENTS = /^(session-open|pair-create-click|peer-status|pake-|pair-keep|pair-claim)/;
+
 async function device(browser, ctxOpts, name, route, seedRecords) {
   const ctx = await browser.newContext({ ...ctxOpts, serviceWorkers: 'block' });
+  await ctx.route('**/api/telemetry', async (r) => {
+    try {
+      for (const e of JSON.parse(r.request().postData() || '[]')) {
+        if (KEEP_EVENTS.test(e.ev)) {
+          const { ev, t, s, n, ...rest } = e;
+          mark(name === "Alice's iPad" ? 'A' : 'B', ev, JSON.stringify(rest).replace(/^{}$/, ''));
+          timeline[timeline.length - 1].t = t;
+        }
+      }
+    } catch {}
+    await r.continue();
+  });
   await ctx.addInitScript(([n, key, recs]) => {
     try { if (!localStorage.getItem('tunlion.deviceName')) localStorage.setItem('tunlion.deviceName', n) } catch {}
     try { if (recs && !localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(recs)) } catch {}
@@ -113,17 +145,29 @@ async function runEngine(engine, browser, ctxOpts) {
   const B = await device(browser, ctxOpts, 'Robin Laptop', '/rooms/pid-' + engine + '-' + Date.now());
   const codeInputSel = narrow ? '#tl-code-n' : '#tl-code-w';
 
+  mark('node', 'A create-code click');
   await A.page.getByTestId('create-code').click();
   const codeEl = A.page.getByTestId('room-code');
   await codeEl.waitFor({ timeout: 40000 });
   const code = (await codeEl.innerText()).trim();
+  mark('node', 'A code shown');
   await B.page.getByRole('radio', { name: 'Remember a device' }).first().click();
   await B.page.locator(codeInputSel).fill(code);
   await B.page.getByTestId('code-connect').first().click();
+  mark('node', 'B code-connect click');
 
   const banner = (p) => p.getByRole('region', { name: 'Remember this device?' }).first();
-  await banner(A.page).waitFor({ timeout: 45000 });
-  await banner(B.page).waitFor({ timeout: 45000 });
+  try {
+    await banner(A.page).waitFor({ timeout: 45000 });
+    mark('node', 'A banner shown');
+    await banner(B.page).waitFor({ timeout: 45000 });
+    mark('node', 'B banner shown');
+  } catch (e) {
+    mark('node', 'banner wait failed', String(e.message).split('\n')[0]);
+    await dumpTimeline([['A', A.page], ['B', B.page]], `${tag} FAILED waiting for the remember banner`);
+    throw e;
+  }
+  await dumpTimeline([['A', A.page], ['B', B.page]], `${tag} remember banner phases`);
   const suggested = await banner(A.page).locator('input').inputValue();
   if (suggested !== 'Robin Laptop 2') fail(`${tag} A's banner suggests ${JSON.stringify(suggested)} (a different device already has "Robin Laptop")`);
   ok(`${tag} the new pairing suggests "Robin Laptop 2", not the taken name`);
