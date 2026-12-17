@@ -35,6 +35,37 @@ impl PassGap {
     }
 }
 
+/// The link verdicts as the receive loop last said them, for the tasks that
+/// ride a link detached from the loop (a warm exec session). One writer (the
+/// loop, each pass), many readers; a reader never judges liveness by a timer
+/// of its own.
+#[derive(Debug, Clone, Default)]
+pub struct VerdictBoard(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, filament_proto::link_liveness::Liveness>>>);
+
+impl VerdictBoard {
+    /// Replace the board with the loop's verdicts now. A link not in `now` is
+    /// gone and reads as lost.
+    pub fn publish(&self, now: Vec<(String, filament_proto::link_liveness::Liveness)>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = now.into_iter().collect();
+    }
+
+    /// Record one link's verdict (at placement, before the loop's next pass).
+    pub fn note(&self, pid: &str, v: filament_proto::link_liveness::Liveness) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(pid.to_string(), v);
+    }
+
+    /// Has the registry given `pid` up (Down), or has the link gone from the
+    /// loop's set since it was noted? Suspect and Proving keep the session:
+    /// the peer's repair swaps a transport under it.
+    pub fn lost(&self, pid: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pid)
+            .is_none_or(|v| !v.usable_for_continuity())
+    }
+}
+
 #[cfg(test)]
 mod pass_gap_tests {
     use super::*;
@@ -249,4 +280,25 @@ fn verified_identity(
                 &|secret| conn.store_secret_revoked(secret),
             )
             .is_some()
+}
+
+#[cfg(test)]
+mod verdict_board_tests {
+    use super::*;
+    use filament_proto::link_liveness::Liveness;
+
+    #[test]
+    fn the_board_says_lost_for_down_and_for_a_link_that_left_and_keeps_the_rest() {
+        let b = VerdictBoard::default();
+        b.note("a", Liveness::Up { rtt_ms: 3 });
+        assert!(!b.lost("a"));
+        for kept in [Liveness::Suspect, Liveness::Proving, Liveness::Dialing] {
+            b.publish(vec![("a".into(), kept)]);
+            assert!(!b.lost("a"), "{kept:?} keeps the session");
+        }
+        b.publish(vec![("a".into(), Liveness::Down)]);
+        assert!(b.lost("a"));
+        b.publish(vec![]);
+        assert!(b.lost("a"), "a link that left the loop's set is lost");
+    }
 }

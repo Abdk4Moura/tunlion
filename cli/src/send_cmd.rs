@@ -1252,7 +1252,8 @@ pub(crate) async fn send_cmd(
                     warm_link
                         .as_ref()
                         .and_then(|t| t.end_reason())
-                        .unwrap_or_else(|| filament_peerloop::link_end::WARM_LINK_DIED.to_string())
+                        .unwrap_or_else(|| filament_peerloop::link_end::End::link_died("during the send"))
+                        .text()
                 };
                 ui::debug(&format!(
                     "send: the local daemon's warm link ended ({why}); asking it for the repaired one"

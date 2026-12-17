@@ -382,6 +382,7 @@ impl RecvLoop<'_> {
         // redial intent acts at once (revalidated there), not at the next
         // warm-hold scan.
         let intents = self.conn.observe_heartbeats();
+        self.conn.verdict_board.publish(self.conn.link_verdicts());
         if let Some(l3) = self.mesh.l3.as_ref() {
             l3.note_link_verdicts(self.conn.link_verdicts());
         }
