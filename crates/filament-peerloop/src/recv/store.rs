@@ -883,7 +883,7 @@ impl DeviceStore {
 
     /// The pairing for `key`, whatever its label is now.
     pub fn pairing_for_key(&self, key: &[u8; 32]) -> Option<Pairing> {
-        self.pairings().into_iter().find(|p| &p.device_key == key)
+        self.pairings().into_iter().find(|p| &p.key() == key)
     }
 
     pub fn device_cert_for(&self, name: &str) -> Option<DeviceCert> {
@@ -1784,24 +1784,45 @@ pub fn write_devices_json(dir: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std:
     std::fs::write(dir.join(DEVICES_FILE), data)
 }
 
-/// One pairing: the peer's device key, the secret both sides hold, and the
+/// A device key a pairing is bound to. There is no public constructor: a
+/// pairing is bound only where a record that holds the key is read (this
+/// module), or by a simulated store through [`Pairing::bind`], which a guard
+/// confines to the simulator. The key never changes once bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BoundKey([u8; 32]);
+
+impl BoundKey {
+    pub fn bytes(&self) -> [u8; 32] {
+        self.0
+    }
+}
+
+/// One pairing: the peer's device key, the secret both sides share, and the
 /// label this device shows for it. The label is display only and is never
-/// matched against.
+/// matched against. A record whose key no link has proven is not a pairing yet
+/// (see `pending_records`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pairing {
-    pub device_key: [u8; 32],
+    key: BoundKey,
     pub secret: String,
     pub label: String,
 }
 
 impl Pairing {
+    /// The key this pairing is bound to.
+    pub fn key(&self) -> [u8; 32] {
+        self.key.0
+    }
+
+    /// A pairing bound to `key`. For a store that holds the key from a proof;
+    /// the simulator's store is the only caller outside this module.
+    pub fn bind(key: [u8; 32], secret: String, label: String) -> Self {
+        Self { key: BoundKey(key), secret, label }
+    }
+
     fn from_record(d: &Value) -> Option<Self> {
         let key = hex::decode(d["deviceCert"]["devicePub"].as_str()?).ok()?;
-        Some(Self {
-            device_key: key.try_into().ok()?,
-            secret: d["secret"].as_str()?.to_string(),
-            label: d["name"].as_str()?.to_string(),
-        })
+        Some(Self::bind(key.try_into().ok()?, d["secret"].as_str()?.to_string(), d["name"].as_str()?.to_string()))
     }
 }
 

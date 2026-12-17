@@ -1596,7 +1596,7 @@ fn joined_owner_record() -> Option<(String, String)> {
     let mine = local_device_cert()?;
     crate::devices_store::store().pairings().into_iter().find_map(|p| {
         let cert = crate::devices_store::store()
-            .devices_find_by_device_pub(&p.device_key)
+            .devices_find_by_device_pub(&p.key())
             .and_then(|r| identity::DeviceCert::from_json(&r["deviceCert"]))?;
         (cert.user_pub == mine.user_pub && cert.device_pub != mine.device_pub).then_some((p.label, p.secret))
     })

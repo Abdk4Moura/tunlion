@@ -1853,6 +1853,24 @@ mod pairing_by_key {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Binding happens once. A second key that knows the pair secret cannot take
+    /// a record that is already bound; the first key keeps it.
+    #[test]
+    fn a_bound_pairing_is_not_rebound_by_another_key_that_knows_the_secret() {
+        let dir = std::env::temp_dir().join(format!("fil-pk-rebind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::open(&dir);
+        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000).unwrap();
+        let secret = "ab".repeat(32);
+        store.devices_store_new("page", &secret, None).unwrap();
+        store.devices_set_remembered_cert("page", &secret, &cert(0x11)).unwrap();
+        assert!(store.devices_set_remembered_cert("page", &secret, &cert(0x22)).is_err(), "another key knows the secret");
+        assert_eq!(store.pairing_for_key(&[0x11; 32]).map(|p| p.label), Some("page".to_string()));
+        assert!(store.pairing_for_key(&[0x22; 32]).is_none(), "the second key holds nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A record with no proven device key (a browser pairing, or a secret
     /// written before its certificate) is not a pairing yet: it is not listed
     /// and no key finds it.

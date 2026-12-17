@@ -250,10 +250,10 @@ pub fn pairing_key_named(
 ) -> Option<[u8; 32]> {
     let known: Vec<Known> = pairings
         .iter()
-        .map(|p| Known { name: p.label.clone(), key: Some(p.device_key), addr: None, is_self: false })
+        .map(|p| Known { name: p.label.clone(), key: Some(p.key()), addr: None, is_self: false })
         .collect();
     let held: std::collections::HashMap<[u8; 32], String> =
-        given.iter().filter(|(k, _)| pairings.iter().any(|p| &p.device_key == *k)).map(|(k, n)| (*k, n.clone())).collect();
+        given.iter().filter(|(k, _)| pairings.iter().any(|p| &p.key() == *k)).map(|(k, n)| (*k, n.clone())).collect();
     key_named(&known, &held, name)
 }
 
@@ -263,8 +263,8 @@ mod tests {
     #[test]
     fn a_name_the_owner_gave_finds_the_pairing_by_its_key() {
         use crate::recv::store::Pairing;
-        let laptop = Pairing { device_key: [1; 32], secret: "s1".into(), label: "laptop".into() };
-        let box_ = Pairing { device_key: [2; 32], secret: "s2".into(), label: "box".into() };
+        let laptop = Pairing::bind([1; 32], "s1".into(), "laptop".into());
+        let box_ = Pairing::bind([2; 32], "s2".into(), "box".into());
         let pairings = [laptop.clone(), box_.clone()];
         let given: std::collections::HashMap<[u8; 32], String> = [([1; 32], "desk".to_string())].into();
         assert_eq!(pairing_key_named(&pairings, &given, "desk"), Some([1; 32]), "the name the owner gave");

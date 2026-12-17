@@ -266,7 +266,7 @@ impl HostServices for TestHost {
     fn pairings(&self) -> Vec<crate::host::Pairing> {
         self.devices
             .iter()
-            .map(|(label, secret)| crate::host::Pairing { device_key: key_of(label), secret: secret.clone(), label: label.clone() })
+            .map(|(label, secret)| crate::host::Pairing::bind(key_of(label), secret.clone(), label.clone()))
             .collect()
     }
     fn device_record_revoked(&self, name: &str) -> bool {

@@ -266,11 +266,7 @@ impl HostServices for SimHost {
     fn pairings(&self) -> Vec<crate::host::Pairing> {
         self.peers
             .iter()
-            .map(|(label, secret)| crate::host::Pairing {
-                device_key: sim_device_key(label),
-                secret: secret.clone(),
-                label: label.clone(),
-            })
+            .map(|(label, secret)| crate::host::Pairing::bind(sim_device_key(label), secret.clone(), label.clone()))
             .collect()
     }
 

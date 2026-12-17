@@ -389,7 +389,7 @@ pub trait HostServices: Send + Sync + 'static {
     fn pairings(&self) -> Vec<Pairing>;
     /// The pairing for `key`, whatever its label is now.
     fn pairing_for_key(&self, key: &[u8; 32]) -> Option<Pairing> {
-        self.pairings().into_iter().find(|p| &p.device_key == key)
+        self.pairings().into_iter().find(|p| &p.key() == key)
     }
     /// `(label, secret)` of records whose key no link has proven yet.
     fn pending_records(&self) -> Vec<(String, String)> {
