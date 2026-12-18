@@ -100,6 +100,22 @@ thread_local! {
 pub fn opens_in_process() -> u64 {
     OPENS.with(|n| n.get())
 }
+
+// How many logged objects this thread has handed to signature verification
+// while reading a store: a whole log on a full read, the appended objects on
+// a refresh. What a guard counts to hold a reader to "verified once".
+thread_local! {
+    static VERIFIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The logged objects the calling thread has verified while reading stores.
+pub fn objects_verified_in_process() -> u64 {
+    VERIFIED.with(|n| n.get())
+}
+
+fn note_verified(n: usize) {
+    VERIFIED.with(|c| c.set(c.get() + n as u64));
+}
 const OBJECTS_LOG: &str = "objects.log";
 const LOG_GEN_FILE: &str = "log.gen";
 const LOCAL_FILE: &str = "local.json";
@@ -4340,6 +4356,7 @@ impl PersistentAccessStore {
                 read_object_log_from(&self.objects_path, self.loaded_log_offset, true)?;
             self.last_truncated_bytes = truncated;
             if !raws.is_empty() {
+                note_verified(raws.len());
                 let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
                 let refused = self.store.insert_many(&refs, self.verifier.as_ref());
                 if let Some((idx, reason)) = refused.first() {
@@ -5098,6 +5115,7 @@ fn load_own_log<B: AsRef<[u8]>>(
     if raws.is_empty() {
         return Ok(0);
     }
+    note_verified(raws.len());
     let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_ref()).collect();
     let refused = store.insert_many(&refs, verifier);
     let Some(first) = refused.first().copied() else { return Ok(0) };
@@ -5753,6 +5771,48 @@ mod tests {
         other.update_local_settings(|l| l.departed_at = Some(1234)).unwrap();
         let after = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap().local_state().departed_at;
         assert_eq!(after, Some(1234), "a local-state write by another handle was not seen");
+    }
+
+    /// A change to the object log verifies only what was appended: a store
+    /// this process already verified is brought forward, never read and
+    /// verified whole again. Twenty appends by another handle, each read
+    /// straight after: no second full read, and exactly the twenty new
+    /// objects verified. Before, each append made the next shared read open
+    /// and verify the whole log (the daemon's idle spin on a fleet whose log
+    /// moves).
+    #[test]
+    fn an_append_verifies_only_the_appended_objects() {
+        let dir = TempDir::new("shared-append");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let cred = |key| Credential { kind: CredKind::Phrase, key, label: "k".into(), held_on: None };
+        let mut other = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        other.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        other.insert_signed(&sign_phrase(&phrase, Object::Genesis { cred: cred(phrase_pk.clone()) })).unwrap();
+        other.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 3600, until: None })).unwrap();
+        for _ in 0..10 {
+            let (_, dev) = gen_ed25519();
+            other.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev, until: None, name: None })).unwrap();
+        }
+        let first = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+        assert_eq!(first.store().of_kind(Kind::Enrol).count(), 10);
+
+        let (opens, verified) = (opens_in_process(), objects_verified_in_process());
+        for n in 1..=20usize {
+            let (_, dev) = gen_ed25519();
+            other.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev, until: None, name: None })).unwrap();
+            let seen = PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+            assert_eq!(seen.store().of_kind(Kind::Enrol).count(), 10 + n, "append {n} not seen");
+        }
+        assert_eq!(opens_in_process() - opens, 0, "an append made a shared read open the whole store again");
+        assert_eq!(objects_verified_in_process() - verified, 20, "only the twenty appended objects are verified");
+
+        // Nothing changed: nothing is read or verified.
+        let verified = objects_verified_in_process();
+        for _ in 0..50 {
+            PersistentAccessStore::open_shared(dir.0.as_path()).unwrap();
+        }
+        assert_eq!(objects_verified_in_process() - verified, 0, "an unchanged store was verified again");
     }
 
     struct TempDir(PathBuf);
