@@ -50,5 +50,14 @@ jobs:
           python3 -m pip install --quiet pyyaml==6.0.2
           python3 scripts/check_ci_paths.py --self-test
           python3 scripts/check_ci_paths.py
+      # The CI speed machinery must never drop a cell or reuse a result it
+      # did not earn: shard plans cover their suites exactly once, a build is
+      # reused only on identical inputs, and a change in any declared input of
+      # a suite forces that suite to run.
+      - name: CI shards, build store and suite reuse self-tests
+        run: |
+          python3 scripts/ci_shards.py self-test
+          python3 scripts/ci_build_store.py self-test
+          python3 scripts/ci_suite_reuse.py self-test
       - name: Release channel rule
         run: bash scripts/release-channel.sh --self-test

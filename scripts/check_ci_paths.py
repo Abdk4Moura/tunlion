@@ -288,8 +288,12 @@ def self_test() -> int:
            "a CLI-only change runs every shard (peerloop guard scans cli/src)")
     expect(run(["cli/src/cli_def.rs"])["peerloop"] is True,
            "peerloop's include_str! of cli/src/cli_def.rs makes that file a peerloop input")
-    expect(run(["crates/tunlion-core/src/lib.rs"]) == {"peerloop": False, "crates_rest": True, "windows_crates": False},
-           "a tunlion-core change runs only the shard that tests it")
+    # filament-transport (in every shard's closure) has a test, src/net/
+    # tests.rs, that walks the whole repository from `../..` looking for the
+    # raw channel primitive, so every path is an input of every closure that
+    # holds it. ci_impact used to drop that root input and skip shards.
+    expect(run(["crates/tunlion-core/src/lib.rs"]) == every,
+           "a path a closure crate's test walks to (the repo root) runs the shards")
     expect(run(["crates/filament-peerloop/src/lib.rs"])["crates_rest"] is True,
            "tunlion-core depends on peerloop, so a peerloop change runs the rest shard too")
 

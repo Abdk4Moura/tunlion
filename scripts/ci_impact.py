@@ -200,6 +200,10 @@ def crate_inputs(crate_dir: str) -> tuple[set[str], list[str]]:
 
 
 def _under(path: str, prefix: str) -> bool:
+    # An input that resolves to the repository root (a `../..` that climbs out
+    # of the crates, e.g. a test that walks the whole tree) covers every path.
+    if prefix.strip("/") == "":
+        return True
     return path == prefix or path.startswith(prefix.rstrip("/") + "/") or prefix.startswith(path.rstrip("/") + "/")
 
 

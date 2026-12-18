@@ -27,7 +27,7 @@ jobs:
 
   graph:
     needs: changes
-    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop_mesh != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -44,25 +44,37 @@ jobs:
 
   compile:
     needs: changes
-    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop_mesh != 'false') }}
     name: peerloop (${{ matrix.profile }})
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.hosted_baseline) && 'ubuntu-latest' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"')) || 'ubuntu-latest' }}
+    # Hosted, not HEAVY_LINUX_RUNS_ON: measured on the CI-speed runs (d367c3f
+    # and its after-run), the eight heavy runners are shared with every other
+    # branch and this job queued 9 to 22 minutes for one, while hosted Linux
+    # jobs started in about a minute. It needs no sudo and no warm cache.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         profile: [minimal, default, dispatch, mesh-nofleet]
     env:
-      CARGO_BUILD_JOBS: "2"
       # Separate jobs and target directories prevent workspace/CLI feature
       # unification from hiding a broken mesh-disabled build.
       CARGO_TARGET_DIR: target/peerloop-${{ matrix.profile }}
       CARGO_INCREMENTAL: "0"
       PROFILE: ${{ matrix.profile }}
+    # The rustc each profile ran with, for the reuse record below.
+    outputs:
+      rustc_minimal: ${{ steps.rustc.outputs.rustc_minimal }}
+      rustc_default: ${{ steps.rustc.outputs.rustc_default }}
+      rustc_dispatch: ${{ steps.rustc.outputs.rustc_dispatch }}
+      rustc_mesh-nofleet: ${{ steps.rustc.outputs.rustc_mesh-nofleet }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - id: rustc
+        shell: bash
+        run: echo "rustc_${PROFILE}=$(rustc -V)" >> "$GITHUB_OUTPUT"
       - name: Compile all peerloop targets and retain source tests
         shell: bash
         run: |
@@ -88,3 +100,32 @@ jobs:
             cargo test --locked -p tunlion-peerloop --lib "${flags[@]}"
             cargo test --locked -p tunlion-peerloop --doc "${flags[@]}"
           fi
+
+  # Reuse record (scripts/ci_suite_reuse.py): every job of this suite passed on
+  # these inputs, so a later run with the same input fingerprint may skip it.
+  record:
+    needs: [changes, graph, compile]
+    if: ${{ !cancelled() && needs.graph.result == 'success' && needs.compile.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The compile jobs ran on their own runners: record the rustc THEY ran,
+      # and only when all four agree.
+      - id: rustc
+        shell: bash
+        env:
+          V: ${{ toJSON(needs.compile.outputs) }}
+        run: |
+          one=$(python3 -c 'import json,os; v=set(json.loads(os.environ["V"]).values()); print(v.pop() if len(v)==1 else "")')
+          echo "rustc=$one" >> "$GITHUB_OUTPUT"
+      - name: Record the pass for reuse
+        if: steps.rustc.outputs.rustc != ''
+        uses: ./.github/actions/suite-pass
+        with:
+          suite: peerloop-mesh
+          fingerprints: ${{ needs.changes.outputs.fingerprints }}
+          rustc: ${{ steps.rustc.outputs.rustc }}
+

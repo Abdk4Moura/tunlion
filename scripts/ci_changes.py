@@ -122,11 +122,50 @@ def changed_paths() -> tuple[list[str] | None, str]:
         # crate changed.
         return _git("diff", "--name-only", "--no-renames", f"{base}...{head}").splitlines(), f"{event} {base[:8]}...{head[:8]}"
     if event == "push":
-        before, after = payload.get("before", ""), payload.get("after", "")
-        if not (_has_commit(before) and _has_commit(after)):
-            return None, "push has no usable 'before' commit (new branch or force push)"
-        return _git("diff", "--name-only", "--no-renames", before, after).splitlines(), f"push {before[:8]}..{after[:8]}"
+        after = payload.get("after", "")
+        # Diff against the LAST FULLY-TESTED commit, not `before`: on main the
+        # next merge cancels a push run, so `before` is often a commit no run
+        # finished on, and a diff from it would let its untested changes skip.
+        # The base is the head of the newest SUCCESSFUL run of this same
+        # workflow on this branch that is an ancestor of `after`. No such run
+        # (or any API doubt) runs everything.
+        base, why = last_fully_tested(after)
+        if not base:
+            return None, f"push: {why}"
+        return _git("diff", "--name-only", "--no-renames", base, after).splitlines(), f"push {base[:8]}..{after[:8]} ({why})"
     return None, f"event '{event or 'unknown'}' always runs everything"
+
+
+def last_fully_tested(after: str) -> tuple[str, str]:
+    """(sha, why): the newest commit this workflow passed on this branch, an ancestor of `after`."""
+    import urllib.parse  # noqa: PLC0415
+    import urllib.request  # noqa: PLC0415
+
+    if not _has_commit(after):
+        return "", "the pushed commit is not in the checkout"
+    ref = os.environ.get("GITHUB_WORKFLOW_REF", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    branch = os.environ.get("GITHUB_REF_NAME", "")
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if not (ref and repo and branch and token):
+        return "", "cannot look up the last fully-tested commit (no workflow ref, branch or token)"
+    wf = ref.split("@", 1)[0].rsplit("/", 1)[-1]
+    q = urllib.parse.urlencode({"branch": branch, "status": "success", "per_page": 20})
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    req = urllib.request.Request(f"{api}/repos/{repo}/actions/workflows/{wf}/runs?{q}", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "ci-changes"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            runs = json.load(r).get("workflow_runs", [])
+    except Exception as e:  # noqa: BLE001 - fail open
+        return "", f"run lookup failed ({e!r})"
+    for run in runs:
+        sha = run.get("head_sha", "")
+        if run.get("event") not in ("push", "schedule", "workflow_dispatch") or not _has_commit(sha):
+            continue
+        if subprocess.run(["git", "merge-base", "--is-ancestor", sha, after]).returncode == 0:
+            return sha, f"last fully-tested commit: {wf} run {run.get('id')} passed on {sha[:8]}"
+    return "", f"no successful {wf} run on {branch} is an ancestor of {after[:8]}"
 
 
 def shard_outputs(paths: list[str] | None) -> dict[str, str]:
@@ -168,14 +207,19 @@ def main() -> int:
         f"rust={'true' if rust else 'false'}",
         f"core_web={'true' if core_web else 'false'}",
     ]
-    try:
-        lines += [f"{k}={v}" for k, v in shard_outputs(paths).items()]
-    except Exception as e:  # fail open: no shard output means the shard runs
-        print(f"crate shards: could not decide ({e!r}); every shard runs")
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a") as f:
             f.write("".join(line + "\n" for line in lines))
+    # Per-suite skips: only a suite that already PASSED on the same input
+    # fingerprint is skipped (scripts/ci_suite_reuse.py). A path diff no
+    # longer skips a crate shard: its base may hold changes no run tested.
+    # Fail open: no output means the suite runs.
+    try:
+        from ci_suite_reuse import cmd_decide  # noqa: PLC0415
+        cmd_decide()
+    except Exception as e:  # noqa: BLE001
+        print(f"suite reuse: could not decide ({e!r}); every suite runs")
     return 0
 
 
