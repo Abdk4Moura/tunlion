@@ -256,9 +256,11 @@ for line in open(os.path.join(w, "exec.windows")):
     # Served on the pass its request woke the loop for: no new pass of the
     # member's loop between waking for the request and sending the open.
     m1_seen = [who for _, who in seen if who.startswith("m1 ")]
-    if "m1 exec loop-ctl" in m1_seen and "m1 exec daemon-req" in m1_seen:
-        a, b = m1_seen.index("m1 exec loop-ctl"), m1_seen.index("m1 exec daemon-req")
-        if "m1 exec loop-heartbeats" in m1_seen[a:b]:
+    if "m1 exec daemon-req" in m1_seen:
+        b = m1_seen.index("m1 exec daemon-req")
+        a = max((k for k, who in enumerate(m1_seen[:b]) if who == "m1 exec loop-ctl"), default=-1)
+        # The last wake for a control request before the open: the exec's.
+        if a < 0 or "m1 exec loop-heartbeats" in m1_seen[a:b]:
             later.append(i)
     else:
         later.append(i)
