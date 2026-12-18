@@ -314,8 +314,8 @@ fn the_loop_ties_each_read_to_what_queued_it() {
     assert!(text[handler + end..].starts_with("drop(store_scope);\n        Ok(step)\n"));
     assert_eq!(
         text.matches("scope_store_view(").count(),
-        3,
-        "a store view is set only by the handler, by each served warm-link request and by the warm-hold tick"
+        4,
+        "a store view is set only by the handler, by each warm-link request served on arrival (from the loop's facts) or after its read, and by the warm-hold tick"
     );
     assert!(text.contains("revocation_answers.release(oldest_read)"), "revocation answers wait for earlier reads");
 }
@@ -444,7 +444,7 @@ fn the_loop_backs_off_after_a_lost_read() {
     }
     // Each read is queued with its loss ladder, at every site, however the
     // site spells its other arguments.
-    for (call, ladder, n) in [("start_held_read(", "&read_losses.held", 5), ("start_ctl_read(", "&read_losses.ctl", 4)] {
+    for (call, ladder, n) in [("start_held_read(", "&read_losses.held", 5), ("start_ctl_read(", "&read_losses.ctl", 3)] {
         let mut sites = 0;
         for (at, _) in text.match_indices(call) {
             if text[..at].ends_with("fn ") {
