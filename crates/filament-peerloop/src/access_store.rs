@@ -3240,15 +3240,6 @@ pub struct AccessLock {
     _file: File,
 }
 
-/// How many `access.lock`s this process holds right now. While it holds one
-/// no other process can (the lock is exclusive), which is what lets an
-/// admission tell its own process's write from another's.
-static LOCKS_HELD_HERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Does this process hold an `access.lock` right now?
-pub fn access_lock_held_here() -> bool {
-    LOCKS_HELD_HERE.load(std::sync::atomic::Ordering::SeqCst) > 0
-}
 
 /// How long a DECISION waits for the access store (its in-process cache and
 /// the cross-process `access.lock`). Decisions run on async threads, the
@@ -3434,14 +3425,12 @@ impl AccessLock {
         }
         #[cfg(not(any(unix, windows)))]
         let _ = wait;
-        LOCKS_HELD_HERE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Some(AccessLock { _file: file }))
     }
 }
 
 impl Drop for AccessLock {
     fn drop(&mut self) {
-        LOCKS_HELD_HERE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -3672,19 +3661,9 @@ pub struct SharedAccessStore {
     /// and never touch disk or lock files.
     decision: Arc<RwLock<Option<Arc<DecisionSnapshot>>>>,
     decision_revision: Arc<std::sync::atomic::AtomicU64>,
-    /// Writes in flight that change no decision ([`SharedAccessStore::soft_write`]).
-    soft_writes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// A write in flight that changes no access decision; see
-/// [`SharedAccessStore::soft_write`].
-pub struct SoftWrite(Arc<std::sync::atomic::AtomicUsize>);
 
-impl Drop for SoftWrite {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
 
 impl SharedAccessStore {
     pub fn new() -> Self {
@@ -4080,30 +4059,6 @@ impl SharedAccessStore {
         }
     }
 
-    /// Mark a write this process makes that changes no access decision (a
-    /// history record of what was admitted, the liveness stamps) for as long
-    /// as the returned guard lives. An admission does not wait behind it.
-    pub fn soft_write(&self) -> SoftWrite {
-        self.soft_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        SoftWrite(self.soft_writes.clone())
-    }
-
-    /// Is a write that changes no decision in flight in this process?
-    pub fn soft_write_in_flight(&self) -> bool {
-        self.soft_writes.load(std::sync::atomic::Ordering::SeqCst) > 0
-    }
-
-    /// The decisions last published, whatever the files say now. Only for an
-    /// admission while this process holds the store for a write that changes
-    /// no decision: every change made before that write began was published
-    /// when the write reloaded the store (`with_guard`), so these are the
-    /// current decisions.
-    pub fn published_decision(&self) -> Option<Arc<DecisionSnapshot>> {
-        match self.decision.read() {
-            Ok(g) => g.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
-    }
 
     pub fn invalidate(&self) {
         if let Ok(mut guard) = self.inner.lock() {

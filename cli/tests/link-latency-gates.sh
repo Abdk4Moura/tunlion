@@ -27,6 +27,8 @@
 #   L5 silent    a warm shell running a command that prints nothing until
 #                typed to (`cat`) opens and carries input
 #   L6 size      a client terminal that reports 0x0 is served 80x24
+#   L7 refused   an exec right after an access change (a freeze) made on the
+#                device by another process returned is refused
 #
 # Needs root (a network namespace, netem on its loopback, a tmpfs over
 # /etc/ssh in the gate's own mount namespace). Never touches the host's
@@ -287,6 +289,25 @@ if python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get('ok') 
   ok "L6 size: a terminal that cannot tell its size is served 80x24"
 else
   bad "L6 size: a 0x0 terminal was not served 80x24: $zout"
+fi
+
+# ----------------------------------------------------------------------- L7 --
+# Removed means refused: the moment an access change made on a device by
+# another process returns (the owner freezing m1, on the owner's device), the
+# daemon there refuses m1, with no window. Admissions decide over the loop's
+# facts; the command returns only after the daemon's facts hold its change.
+access_grant "$DA" "$WORK/m1" "$DA" shell >>"$WORK/grant.log" 2>&1 || fixture_die "setup: the grant on the owner failed"
+admitted=0
+for _ in $(seq 1 20); do
+  if "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- true </dev/null >/dev/null 2>"$WORK/l7-before.err"; then admitted=1; break; fi
+done
+[ "$admitted" = 1 ] || fixture_die "setup: m1 was never admitted on the owner: $(tail -2 "$WORK/l7-before.err")"
+access_freeze "$DA" "$WORK/m1" >"$WORK/freeze.log" 2>&1 || fixture_die "setup: the freeze failed: $(tail -3 "$WORK/freeze.log")"
+"${M1_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- true </dev/null >/dev/null 2>"$WORK/l7-after.err"; rc=$?
+if [ "$rc" != 0 ] && [ "$rc" != 124 ]; then
+  ok "L7 refused: an exec right after the freeze returned was refused (exit $rc)"
+else
+  bad "L7 refused: an exec right after the freeze returned was admitted (exit $rc): $(tail -2 "$WORK/l7-after.err")"
 fi
 
 # LINK_LATENCY_HOLD=1 keeps the fleet up for a person to look (until the

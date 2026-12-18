@@ -944,9 +944,6 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
     let cache = access_cache.clone();
     let log = log.clone();
     store_lane.write("access history record", move || {
-        // A record of what was admitted changes no decision: admissions do
-        // not wait behind it (`SharedAccessStore::soft_write`).
-        let _soft = cache.soft_write();
         let messages = match cache.with_store(&config_dir, |ps| {
             let now = crate::access_store::now_utc_secs();
             let mut sign_err: Option<String> = None;

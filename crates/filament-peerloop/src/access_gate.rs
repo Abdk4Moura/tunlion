@@ -962,6 +962,10 @@ pub fn shell_cover_for(host: &dyn HostServices, cache: &SharedAccessStore, peer:
         return none;
     }
     let now = host.now_secs();
+    // The same store the admission decided over (see `decide_or_busy`).
+    if let Some(ps) = crate::recv::store::loop_facts::serve_store(&dir) {
+        return shell_cover_in_at(ps.store(), ps.local_state(), &self_key, &peer, now);
+    }
     match cache.decision_snapshot(&dir) {
         Some(snap) => shell_cover_in_at(&snap.store, &snap.local, &self_key, &peer, now),
         None => cache
@@ -1031,14 +1035,16 @@ fn decide_or_busy(
     // snapshot (or a stale one) means this handle has not published
     // yet: open and reload here, which publishes for the next caller. In
     // the daemon that cold path is unreachable after startup.
-    // A write this process holds the store for that changes no decision (a
-    // history record, a liveness stamp) is not a writer whose outcome is
-    // missing: no other writer can hold the lock meanwhile, and everything
-    // written before it was published when it reloaded. The admission
-    // decides on the published decisions instead of waiting behind it.
-    let snap = if cache.soft_write_in_flight() && access_store::access_lock_held_here() {
-        cache.decision_snapshot(&dir).or_else(|| cache.published_decision())
-    } else if admission && !cache.lock_free(&dir) {
+    // On the daemon's loop the decision is made over the loop's facts: the
+    // store as the shared reader holds it, refreshed every pass a write
+    // finished and every `FACTS_EVERY`, and before any access change made by
+    // another process is acknowledged (`access-sync`, which every command
+    // that changed the store sends before it returns). One way to decide,
+    // and it never waits on the store's lock or on a write queued behind it.
+    if let Some(ps) = crate::recv::store::loop_facts::serve_store(&dir) {
+        return Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own));
+    }
+    let snap = if admission && !cache.lock_free(&dir) {
         None
     } else {
         cache.decision_snapshot(&dir)
@@ -2085,13 +2091,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A write this process makes that changes no decision (the history
-    /// record of an exec it admitted, the liveness stamps) holds the store's
-    /// lock with an fsync; the next exec-open's admission must not wait
-    /// behind it. It waited up to `DECISION_WAIT`, which was every outlier of
-    /// a warm exec on a busy disk (40-200 ms fsyncs in front of the spawn).
-    #[test]
-    fn an_admission_does_not_wait_behind_a_write_that_changes_no_decision() {
+    /// On the daemon's loop an admission decides over the loop's facts and
+    /// never waits for the store: a write holding the store's lock (the
+    /// history record of an exec it admitted, a liveness stamp) does not make
+    /// the next exec-open wait. It waited up to `DECISION_WAIT`, which was
+    /// every outlier of a warm exec on a busy disk.
+    #[tokio::test]
+    async fn an_admission_on_the_loop_does_not_wait_for_the_store() {
         use super::test_store::TestMesh;
         const ME: [u8; 32] = [0x41; 32];
         const PEER: [u8; 32] = [0x42; 32];
@@ -2099,17 +2105,19 @@ mod tests {
         m.grant(PEER, tunlion_objects::Verb::Shell);
         let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
         let cache = SharedAccessStore::new();
-        assert!(decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell)).allowed, "granted");
-        // The lane holds the lock for a history record.
-        let soft = cache.soft_write();
+        let facts = crate::recv::store::loop_facts::LoopFacts::new();
+        facts.want_store(&m.dir);
+        facts.refresh();
         let held = access_store::AccessLock::acquire(&m.dir.join("access").join("access.lock")).unwrap();
-        let at = std::time::Instant::now();
-        let v = decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell));
-        let took = at.elapsed();
+        let (v, took) = crate::recv::store::loop_facts::scope(facts.clone(), async {
+            let at = std::time::Instant::now();
+            let v = decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell));
+            (v, at.elapsed())
+        })
+        .await;
         drop(held);
-        drop(soft);
-        assert!(v.allowed, "admitted on the published decisions");
-        assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} behind a write that changes nothing");
+        assert!(v.allowed, "admitted over the loop's facts");
+        assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} for the store");
     }
 
     #[test]
