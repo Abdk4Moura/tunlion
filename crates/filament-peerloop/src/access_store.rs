@@ -4073,6 +4073,13 @@ impl PersistentAccessStore {
         self.revision
     }
 
+    /// Which object log this store holds: the log's inode, the offset read
+    /// up to and its generation. Two stores with the same identity and the
+    /// same local state hold the same objects and decide the same.
+    pub fn log_identity(&self) -> (Option<u64>, u64, u64) {
+        (self.loaded_log_ino, self.loaded_log_offset, self.loaded_log_gen)
+    }
+
     pub fn is_self_enrolled(&self, self_key: &DeviceKey) -> bool {
         store_has_enrol(&self.store, self_key)
     }

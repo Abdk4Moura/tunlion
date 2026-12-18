@@ -2160,3 +2160,33 @@ mod enrolled_keys_are_not_paired {
         assert!(store.pairing_for_key(&other).is_some(), "a device the mesh does not enrol is paired as before");
     }
 }
+
+/// One read per change: the device records are read from disk once while
+/// the file is unchanged, however often they are asked for, and a write (a
+/// rename, as every writer makes) is read at the next ask. The daemon asked
+/// for them about 110 times a second at rest and opened the file each time.
+#[test]
+fn device_records_are_read_once_per_change() {
+    let dir = std::env::temp_dir().join(format!("fil-state-once-{}-{}", std::process::id(), line!()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_devices_json(&dir, r#"[{"label":"a","secret":"s-a"}]"#).unwrap();
+    let store = DeviceStore::open(&dir);
+    assert_eq!(store.devices_records().len(), 1);
+    let reads = state_reads_in_thread();
+    for _ in 0..100 {
+        assert_eq!(store.devices_records().len(), 1);
+        assert!(store.format_refusal().is_none());
+        let _ = store.pending_records();
+        let _ = store.devices_snapshot().unwrap();
+    }
+    assert_eq!(state_reads_in_thread() - reads, 0, "an unchanged devices.json was read again");
+    store
+        .with_devices_mut(|arr| {
+            arr.push(json!({"label": "b", "secret": "s-b"}));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.devices_records().len(), 2, "a write is seen by the next read");
+    assert_eq!(state_reads_in_thread() - reads, 1, "one read for the one change");
+    let _ = std::fs::remove_dir_all(&dir);
+}
