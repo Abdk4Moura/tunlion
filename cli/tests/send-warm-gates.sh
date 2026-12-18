@@ -193,17 +193,27 @@ mid_transfer() {
   kill "$tpid" 2>/dev/null; exec {tfd}<&-
   return $rc
 }
-# Large enough that the transfer is still streaming when its first progress
-# event (at most every 250 ms) arrives, on any machine.
+# The first progress event is not time based: the stream ticks the bar every
+# 8 chunks (crates/filament-peerloop/src/send/stream.rs, `chunk_idx % 8`), so
+# on the warm link (1 MiB chunks) the first event says 8 MiB, about 8 s in at
+# TUNLION_TEST_TRANSFER_STALL_MS=60 (60 ms per 64 KiB, about 1.07 MB/s).
+# S4 ends the send at the kill, so its file only has to outlast that event.
 MID_SIZE=200000000
+# S6 must also FINISH the file inside the send's own `timeout 120`, after the
+# kill, the dead-link verdict (about 11-14 s) and the repair. At 1.07 MB/s
+# 200 MB is about 190 s of streaming, so S6 on MID_SIZE could only end in
+# rc 124 (fresh-mesh 1a5aff55/62cb6b59: 115 MiB landed when timeout fired).
+# 24 MiB: the event at 8 MiB is a third of the way, and the whole send is
+# about 45 s.
+S6_SIZE=25165824
 
 # ===================================================================== S6 ======
 say "S6: the receiver restarts mid-transfer"
-head -c "$MID_SIZE" /dev/urandom >"$WORK/s6.bin"
+head -c "$S6_SIZE" /dev/urandom >"$WORK/s6.bin"
 ( TUNLION_TEST_TRANSFER_STALL_MS=60 timeout 120 "${A_ENV[@]}" "$BIN" --server "$SERVER" -v send "$WORK/s6.bin" --to boxb --json \
     >"$WORK/s6.json" 2>"$WORK/s6.err" </dev/null; echo $? >"$WORK/s6.rc" ) &
 P6=$!
-mid_transfer "$WORK/s6.json" "$MID_SIZE" 60 || echo "## the send reported no progress part way"
+mid_transfer "$WORK/s6.json" "$S6_SIZE" 60 || echo "## the send reported no progress part way"
 echo "## killing boxb's daemon with $(stat -c %s "$WORK/Bdrop/s6.bin.part" 2>/dev/null || echo '?') bytes in its partial"
 kill -9 "$BPID" 2>/dev/null
 sleep 1
