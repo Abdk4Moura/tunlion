@@ -1905,13 +1905,15 @@ mod tests {
             m.on_stream_open_ack(L2_SID_BASE, json!({ "type": "pty-open-ack", "sid": L2_SID_BASE })).await;
         });
         let verdict = crate::l2::open_pty_stream_verified(
-            &mux, "s", 80, 24, "xterm", "cat", None, None, Duration::from_millis(500),
+            &mux, "s", 80, 24, "xterm", "cat", None, None, None, Duration::from_millis(500),
         )
         .await;
         assert!(
             matches!(verdict, crate::l2::WarmPtyVerdict::Opened(sid, _, _) if sid == L2_SID_BASE),
             "an acked pty that has printed nothing is open"
         );
+    }
+
     /// A warm REATTACH is resume-only from the bytes its client already
     /// showed, and the acceptor's ack verifies it: a session whose program
     /// printed nothing since has nothing to replay, and a verify that waited
