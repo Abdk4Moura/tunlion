@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tunlion_objects::{CredKind, DeviceKey, Grant, GrantVerb, Grantee, Kind, Object, PublicKey, Store, Target};
+use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Kind, Object, Store, Target};
 
 use crate::access_store::{
     added_by_device, device_id, effective_now, hash_id, now_utc_secs, AddedItem, GrantRow, PersistentAccessStore,
@@ -83,7 +83,7 @@ pub fn plan_keep(
 /// removal is re-signed at rank 2 or more, so it does not lapse with a
 /// rank-1 key (design section 4). `objects[0]` is the removal itself. Pure.
 pub fn needs_rank2(objects: &[Object]) -> bool {
-    objects.iter().skip(1).any(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. } | Object::CredRm { .. }))
+    objects.iter().skip(1).any(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. }))
 }
 
 /// This device and every device holding a live owner credential.
@@ -108,29 +108,6 @@ pub fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet
     out
 }
 
-
-/// The owner credentials that are held ON `device` and still live: what a
-/// removal of the device retires with it. A device that is reset keeps its
-/// credential listed live in the mesh log for ever, its key destroyed, unless
-/// the removal that follows says so. Pure over the store.
-pub fn retired_credentials(ps: &PersistentAccessStore, me: &DeviceKey, device: &DeviceKey) -> Vec<PublicKey> {
-    let clock = now_utc_secs();
-    let now = effective_now(clock, ps.store(), Some(me), ps.local_state());
-    let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), clock);
-    let e = b.engine(now);
-    let mut out: Vec<PublicKey> = Vec::new();
-    for (_, s) in ps.store().iter() {
-        let (Object::Genesis { cred } | Object::CredAdd { cred }) = &s.object else { continue };
-        if cred.kind == CredKind::Phrase || cred.held_on != Some(*device) || out.contains(&cred.key) {
-            continue;
-        }
-        let (live, declared) = e.credential(&crate::access_store::cred_id(&cred.key));
-        if live && declared.and_then(|(_, h)| h) == Some(device_id(device)) {
-            out.push(cred.key.clone());
-        }
-    }
-    out
-}
 
 /// The `Rename` the owner signs: `want` cleaned to a label, made distinct from
 /// every other device's name. None when no usable name is left. Pure over `taken`.
@@ -189,12 +166,10 @@ pub fn removal_items(
         .collect()
 }
 
-/// What the one confirmation signs: the removal, the retirement of every
-/// owner credential held on the device (`retired`, from
-/// [`retired_credentials`]), then each kept item once. Pure.
-pub fn removal_objects(device: DeviceKey, retired: &[PublicKey], items: &[PlanItem], keeps: &[bool]) -> Vec<Object> {
+/// What the one confirmation signs: the removal, then each kept item once.
+/// Pure.
+pub fn removal_objects(device: DeviceKey, items: &[PlanItem], keeps: &[bool]) -> Vec<Object> {
     let mut objects = vec![Object::Remove { device }];
-    objects.extend(retired.iter().map(|key| Object::CredRm { key: key.clone(), keep: Vec::new() }));
     for (it, k) in items.iter().zip(keeps) {
         if *k && !objects.contains(&it.item.object) {
             objects.push(it.item.object.clone());
@@ -486,7 +461,7 @@ mod tests {
         let it = |n: u8, o: Object| PlanItem { item: AddedItem { name: [n; 32], object: o, signer: PublicKey::ed25519([9; 32]) }, keepable: true, keep: false, why_not: None };
         let fr = Object::Freeze { device: [2; 32] };
         let items = vec![it(1, fr.clone()), it(2, fr.clone()), it(3, Object::Remove { device: [3; 32] })];
-        let got = removal_objects([1; 32], &[], &items, &[true, true, false]);
+        let got = removal_objects([1; 32], &items, &[true, true, false]);
         assert_eq!(got, vec![Object::Remove { device: [1; 32] }, fr]);
     }
 }

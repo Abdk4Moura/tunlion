@@ -18,7 +18,7 @@ use std::path::Path;
 use filament_peerloop::access_store::{device_id, hash_id, now_utc_secs, PersistentAccessStore};
 use filament_peerloop::authkey_access::list_auth_keys;
 use filament_peerloop::owner_plan::{
-    find_grant, freeze_objects, grant_object, grant_refusal, keys_created_on, removal_items, removal_objects, retired_credentials, revoke_refusal, use_verb,
+    find_grant, freeze_objects, grant_object, grant_refusal, keys_created_on, removal_items, removal_objects, revoke_refusal, use_verb,
 };
 use filament_peerloop::owner_words::{offset_minutes, sentence, Names};
 use tunlion_objects::{BatchItem, DeviceKey, GrantVerb, Grantee, Object, Target};
@@ -240,7 +240,6 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
         OwnerActionKind::Revoke => unreachable!("a revoke is planned above"),
         OwnerActionKind::Remove => {
             let items = removal_items(&ps, &me, &device, &[], true);
-            let retired = retired_credentials(&ps, &me, &device);
             let names = Names::for_objects(items.iter().map(|p| &p.item.object), |dk| owner_key::record_name(dir, dk));
             let rows: Vec<OwnerActionItem> = items
                 .iter()
@@ -270,7 +269,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
             let ids: Vec<(String, bool)> = items.iter().map(|p| (hash_id(&p.item.name), p.keepable)).collect();
             Ok(Plan {
                 me,
-                objects_for: Box::new(move |keeps| removal_objects(device, &retired, &items, keeps)),
+                objects_for: Box::new(move |keeps| removal_objects(device, &items, keeps)),
                 items: ids,
                 screen,
                 done: Box::new(move |kept| {
