@@ -109,6 +109,43 @@ fn probe_envelope(p: &Probe) -> Value {
     })
 }
 
+/// How this device reaches `peer` now: THE decision `reach` and `doctor`
+/// share, and the one `exec`, `shell` and `send` follow (the daemon places
+/// each of them with `warm_link_for`, the rule its `ping` answer uses).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Reached {
+    /// The daemon holds a link to it at the Up verdict (its peer answers): every
+    /// verb rides it. The daemon's `ping` reply: route, RTT, path, verified name.
+    Daemon(Value),
+    /// No such link, and a cold path exists (a pairing here): a verb dials it.
+    Cold,
+    /// No such link and no cold path: a member is reached only over the
+    /// daemon's link, so there is nothing a fresh dial could try.
+    MemberNoLink,
+}
+
+/// [`Reached`] from what is known. `relay` forces a fresh relayed dial, so it
+/// never reads the daemon's link. Pure.
+pub(crate) fn reached_from(daemon_link: Option<Value>, relay: bool, paired: bool, member_only: bool) -> Reached {
+    match daemon_link.filter(|_| !relay) {
+        Some(v) => Reached::Daemon(v),
+        None if crate::l2::dials_cold(paired, member_only) => Reached::Cold,
+        None => Reached::MemberNoLink,
+    }
+}
+
+/// [`Reached`] for `peer` now: the daemon's answer, then the cold-dial rule
+/// (`l2::dials_cold`, the gate every verb's own dial passes).
+pub(crate) async fn how_reached(peer: &str, relay: bool) -> Reached {
+    let daemon_link = if relay { None } else { crate::ctl::try_ping(peer).await };
+    reached_from(
+        daemon_link,
+        relay,
+        crate::device_names::pairing_of(peer).is_some(),
+        crate::device_names::is_key_member_only(peer),
+    )
+}
+
 /// `reach <device>`. Exit 0 when the peer answered (warm link, or a cold probe
 /// that established), 6 (`ExitKind::Unreachable`) when it did not, 7 when the
 /// tunlion server itself could not be reached. `timeout` bounds the cold probe.
@@ -122,24 +159,25 @@ pub async fn ping_cmd(
 ) -> Result<()> {
     let count = count.max(1);
 
-    // Warm path: ask a local `up` daemon about its held link. Synchronous and
-    // exact (quinn already measured RTT/addr). A miss → None → cold probe below.
-    let warm = if relay { None } else { crate::ctl::try_ping(peer).await };
+    // The daemon's link (synchronous and exact: quinn already measured
+    // RTT/addr), else the cold dial a pairing allows, else nothing: a member
+    // has no cold path.
+    let way = how_reached(peer, relay).await;
 
     if json_out {
-        return ping_json(server, peer, relay, warm, timeout).await;
+        return ping_json(server, peer, relay, way, timeout).await;
     }
 
     crate::render::ping_header(peer, None);
 
-    match warm {
-        Some(mut v) => {
+    match way {
+        Reached::Daemon(mut v) => {
             for i in 0..count {
                 if i > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                     // Re-sample so repeated pings show live RTT drift (quinn keeps
                     // it fresh via the keepalive); keep the prior facts on a miss.
-                    if let Some(nv) = crate::ctl::try_ping(peer).await {
+                    if let Reached::Daemon(nv) = how_reached(peer, relay).await {
                         v = nv;
                     }
                 }
@@ -148,12 +186,28 @@ pub async fn ping_cmd(
             print_warm_verdict(peer, &v);
             Ok(())
         }
-        None => match print_cold(server, peer, relay, timeout).await {
+        Reached::Cold => match print_cold(server, peer, relay, timeout).await {
             None => Ok(()),
             // The lines above already said why; exit with the kind, quietly.
             Some(kind) => Err(exit_codes::reported(kind)),
         },
+        Reached::MemberNoLink => {
+            let (kind, why) = crate::l2::key_member_error_now(peer).await;
+            ui::critical(&format!(
+                "  {}   {}",
+                ui::paint(Tone::Err, "✗ unreachable"),
+                ui::paint(Tone::Dim, &shown_text(&why))
+            ));
+            Err(exit_codes::reported(kind))
+        }
     }
+}
+
+/// A sentence from a lower layer that names devices by the address a verb
+/// used (a key name), shown with their names: the one display edge
+/// (`device_names::named_for_display`).
+pub(crate) fn shown_text(text: &str) -> String {
+    crate::device_names::named_for_display(text, &crate::device_names::known_shown())
 }
 
 /// `reach <sibling>`: a same-owner device this one never paired with.
@@ -191,15 +245,16 @@ pub async fn reach_sibling(peer: &str, json_out: bool, timeout: Option<u64>) -> 
         }
         None => {
             let running = crate::ctl::daemon_present().await;
+            let shown = crate::device_names::shown(peer);
             let why = if running {
                 format!(
-                    "'{peer}' is in your mesh, but this device has no connection to it right now. \
+                    "'{shown}' is in your mesh, but this device has no connection to it right now. \
                      Sibling devices connect through the background service on both ends; check \
-                     that `tunlion up` is running on '{peer}'."
+                     that `tunlion up` is running on '{shown}'."
                 )
             } else {
                 format!(
-                    "'{peer}' is in your mesh, and sibling devices connect through the background \
+                    "'{shown}' is in your mesh, and sibling devices connect through the background \
                      service. Start it here with `tunlion up`."
                 )
             };
@@ -239,7 +294,10 @@ pub async fn reach_until_direct(
     // has no control socket), so the same error covers "not running" and
     // "cannot run here" without a platform branch in this file.
     if !crate::ctl::daemon_present().await {
-        bail!("no local `tunlion up` daemon: `--until-direct` watches the daemon's link to {peer}. Start `tunlion up` first.");
+        bail!(
+            "no local `tunlion up` daemon: `--until-direct` watches the daemon's link to {}. Start `tunlion up` first.",
+            crate::device_names::shown(peer)
+        );
     }
     if !json_out {
         crate::render::ping_header(peer, Some(&format!("(until direct, {timeout_s}s)")));
@@ -271,7 +329,10 @@ pub async fn reach_until_direct(
     if !json_out {
         let verdict = match kind {
             ExitKind::StillRelayed => format!("still on relay after {timeout_s}s"),
-            _ => format!("no link to {peer} after {timeout_s}s (offline, or not running `tunlion up`)"),
+            _ => format!(
+                "no link to {} after {timeout_s}s (offline, or not running `tunlion up`)",
+                crate::device_names::shown(peer)
+            ),
         };
         ui::critical(&format!("  {}", ui::paint(Tone::Warn, &verdict)));
     }
@@ -358,6 +419,12 @@ fn fmt_ms(ms: u64) -> String {
 /// stated as data, not guessed). A relay/TURN path has no line of sight, so it
 /// reads "relay" with the encrypted caveat instead of an interface.
 fn print_warm_line(v: &Value) {
+    ui::critical(&warm_line(v));
+}
+
+/// The warm line itself: the one rendering `reach` and `doctor` print for the
+/// daemon's link to a device.
+pub(crate) fn warm_line(v: &Value) -> String {
     let p = probe_from_warm(v);
     let verified = v["verified"].as_str();
     let path = &v["path"];
@@ -385,7 +452,7 @@ fn print_warm_line(v: &Value) {
         line.push_str(&format!("   {}", ui::paint(Tone::Ok, &verified_mark(name, &crate::device_names::given_names_here()))));
     }
     line.push_str(&format!("   {}", ui::paint(Tone::Brand, "⚡ warm")));
-    ui::critical(&line);
+    line
 }
 
 /// The verified-name mark of a warm line. The daemon names a link by the
@@ -401,7 +468,7 @@ fn print_warm_verdict(peer: &str, v: &Value) {
     if is_relay(route) {
         crate::render::ping_relay_warn();
     }
-    crate::render::dim_indented(&warm_verdict_line(peer, is_relay(route)));
+    crate::render::dim_indented(&warm_verdict_line(&crate::device_names::shown(peer), is_relay(route)));
 }
 
 /// What a warm link buys, without promising what this device may not do. A
@@ -409,14 +476,14 @@ fn print_warm_verdict(peer: &str, v: &Value) {
 /// are ALLOWED is the peer's grant, which this side does not hold: `reach`
 /// used to say "ssh/pty to beta will be instant" to a device beta then
 /// refused. So the shell verbs are named with their condition.
-fn warm_verdict_line(peer: &str, relayed: bool) -> String {
+fn warm_verdict_line(shown: &str, relayed: bool) -> String {
     let how = if relayed {
         "over the relay"
     } else {
         "warm direct link"
     };
     format!(
-        "─ {how}: transfers to {peer} start at once; so do shell, exec and ssh where {peer} has granted this device shell"
+        "─ {how}: transfers to {shown} start at once; so do shell, exec and ssh where {shown} has granted this device shell"
     )
 }
 
@@ -424,6 +491,7 @@ fn warm_verdict_line(peer: &str, relayed: bool) -> String {
 /// number (that IS what ssh/pty would pay), via the same establish-then-drop
 /// probe `tunlion doctor` uses.
 async fn print_cold(server: &str, peer: &str, relay: bool, timeout: Option<u64>) -> Option<ExitKind> {
+    let shown = crate::device_names::shown(peer);
     match crate::l2::establish_probe_within(server, peer, relay, timeout).await {
         Ok(o) if o.established => {
             ui::critical(&format!(
@@ -435,9 +503,9 @@ async fn print_cold(server: &str, peer: &str, relay: bool, timeout: Option<u64>)
             // advice was to start what was already running. A running daemon
             // just has no link to this peer yet.
             let advice = if crate::daemon_alive().is_some() {
-                format!("─ ssh/pty to {peer} would establish a fresh link; the running daemon holds no link to it yet")
+                format!("─ ssh/pty to {shown} would establish a fresh link; the running daemon holds no link to it yet")
             } else {
-                format!("─ ssh/pty to {peer} would establish a fresh link; run `tunlion up` to keep it warm")
+                format!("─ ssh/pty to {shown} would establish a fresh link; run `tunlion up` to keep it warm")
             };
             crate::render::dim_indented(&advice);
             None
@@ -454,7 +522,7 @@ async fn print_cold(server: &str, peer: &str, relay: bool, timeout: Option<u64>)
                 crate::render::dim_indented(line);
             } else {
                 let own = own_link_state(&o).await;
-                crate::render::dim_indented(&format!("─ {}", unreachable_hint(peer, o.failed_phase, own)));
+                crate::render::dim_indented(&format!("─ {}", unreachable_hint(&shown, o.failed_phase, own)));
             }
             Some(kind)
         }
@@ -462,7 +530,7 @@ async fn print_cold(server: &str, peer: &str, relay: bool, timeout: Option<u64>)
             ui::critical(&format!(
                 "  {}   {}",
                 ui::paint(Tone::Err, "✗ unreachable"),
-                ui::paint(Tone::Dim, &exit_codes::human_message(&e))
+                ui::paint(Tone::Dim, &shown_text(&exit_codes::human_message(&e)))
             ));
             ui::debug(&format!("  cause: {e:#}"));
             Some(exit_codes::classify(&e))
@@ -483,12 +551,16 @@ async fn ping_json(
     server: &str,
     peer: &str,
     relay: bool,
-    warm: Option<Value>,
+    way: Reached,
     timeout: Option<u64>,
 ) -> Result<()> {
-    let (out, kind) = match warm {
-        Some(v) => (reach_json_warm(v), None),
-        None => match crate::l2::establish_probe_within(server, peer, relay, timeout).await {
+    let (out, kind) = match way {
+        Reached::Daemon(v) => (reach_json_warm(v), None),
+        Reached::MemberNoLink => {
+            let (kind, why) = crate::l2::key_member_error_now(peer).await;
+            (reach_json_cold(false, 0, None, Some(&shown_text(&why)), Some(kind), None), Some(kind))
+        }
+        Reached::Cold => match crate::l2::establish_probe_within(server, peer, relay, timeout).await {
             Ok(o) => {
                 let kind = (!o.established).then(|| probe_outcome_kind(&o));
                 (
@@ -641,10 +713,10 @@ pub(crate) async fn own_link_state(o: &crate::l2::ProbeOutcome) -> Option<OwnLin
 /// The sentence for a presence failure while this machine's own link to the
 /// server was slow or down: the peer may be fine. Never the reset/forget
 /// advice. Pure.
-pub(crate) fn own_link_hint(peer: &str, own: OwnLink) -> String {
+pub(crate) fn own_link_hint(shown: &str, own: OwnLink) -> String {
     let why = own_link_why(own);
     format!(
-        "{peer} did not appear on the tunlion server in time, but {why}, so {peer} may be fine: check this \
+        "{shown} did not appear on the tunlion server in time, but {why}, so {shown} may be fine: check this \
          machine's network, then retry. `tunlion doctor` checks it"
     )
 }
@@ -667,9 +739,9 @@ pub(crate) fn own_link_why(own: OwnLink) -> String {
 /// offline, or `tunlion up` is not running there") blamed a peer that was up:
 /// the chaos fuzzer found it with 50% loss and 400 ms delay on the exec side.
 /// Pure.
-pub(crate) fn exec_silent_peer_own_link(peer: &str, secs: u64, own: OwnLink) -> String {
+pub(crate) fn exec_silent_peer_own_link(shown: &str, secs: u64, own: OwnLink) -> String {
     format!(
-        "'{peer}' did not answer within {secs}s, but {}, so '{peer}' may be fine: check this machine's \
+        "'{shown}' did not answer within {secs}s, but {}, so '{shown}' may be fine: check this machine's \
          network, then retry. `tunlion doctor` checks it",
         own_link_why(own)
     )
@@ -682,22 +754,52 @@ pub(crate) fn exec_silent_peer_own_link(peer: &str, secs: u64, own: OwnLink) -> 
 /// Failing earlier with our OWN server link over budget points at this
 /// machine first: the fuzzer found that too, with loss and 1.5 s delay on the
 /// machine running reach. Otherwise the peer really may be offline. Pure.
-pub(crate) fn unreachable_hint(peer: &str, failed_phase: Option<crate::diag::Phase>, own: Option<OwnLink>) -> String {
+pub(crate) fn unreachable_hint(shown: &str, failed_phase: Option<crate::diag::Phase>, own: Option<OwnLink>) -> String {
     use crate::diag::Phase;
     match (failed_phase, own) {
         (Some(Phase::Establishing | Phase::Ready | Phase::L2Open | Phase::Up), _) => format!(
-            "{peer} is listed on the tunlion server, but no connection to it came up: a firewall may block \
+            "{shown} is listed on the tunlion server, but no connection to it came up: a firewall may block \
              every path between you (direct UDP, and the relay), or it went offline just now. \
              `tunlion doctor {}` shows which paths were tried",
-            crate::refusal::word(peer)
+            crate::refusal::word(shown)
         ),
-        (_, Some(own)) => own_link_hint(peer, own),
-        _ => format!("{peer} may be offline, or not running `tunlion up` / `--shell`"),
+        (_, Some(own)) => own_link_hint(shown, own),
+        _ => format!("{shown} may be offline, or not running `tunlion up` / `--shell`"),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// How a device is reached is one decision: the daemon's answering link
+    /// first, whatever the device is; else a cold dial only where a pairing
+    /// gives one; a member with no daemon link has no cold path at all.
+    /// `--relay` never reads the daemon's link.
+    #[test]
+    fn how_a_device_is_reached_is_one_decision() {
+        use super::{reached_from, Reached};
+        let link = serde_json::json!({ "ok": true, "warm": true, "route": "direct-quic" });
+        // A member the daemon holds a link to: that link, never a cold probe.
+        assert_eq!(reached_from(Some(link.clone()), false, false, true), Reached::Daemon(link.clone()));
+        // A paired device with a daemon link: the same link.
+        assert_eq!(reached_from(Some(link.clone()), false, true, false), Reached::Daemon(link.clone()));
+        // No daemon link: a pairing dials cold, a member has nothing to dial.
+        assert_eq!(reached_from(None, false, true, false), Reached::Cold);
+        assert_eq!(reached_from(None, false, true, true), Reached::Cold, "a member that is also paired dials its pairing");
+        assert_eq!(reached_from(None, false, false, true), Reached::MemberNoLink);
+        // --relay forces a fresh relayed dial: never the daemon's link, and a
+        // member still has no cold path.
+        assert_eq!(reached_from(Some(link.clone()), true, true, false), Reached::Cold);
+        assert_eq!(reached_from(Some(link), true, false, true), Reached::MemberNoLink);
+    }
+
+    /// The warm verdict names the device as shown, never its key.
+    #[test]
+    fn the_warm_verdict_names_the_device() {
+        let line = super::warm_verdict_line("build-1", false);
+        assert!(line.contains("transfers to build-1 start at once"), "{line}");
+        assert!(line.contains("where build-1 has granted"), "{line}");
+    }
+
     #[test]
     fn a_warm_line_names_the_device_by_its_given_name_not_its_key() {
         let key = [0x3d; 32];

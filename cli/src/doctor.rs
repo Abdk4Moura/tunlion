@@ -60,18 +60,51 @@ async fn probe_mode(
     // Resolve the run count: --repeat wins; else --watch => WATCH_DEFAULT_REPEAT;
     // else a single probe.
     let runs = repeat.filter(|n| *n > 0).unwrap_or(if watch { WATCH_DEFAULT_REPEAT } else { 1 });
+    let shown = crate::device_names::shown(device);
+
+    // How this device is reached is ONE decision, the one `reach` makes
+    // (`ping::how_reached`): the daemon's link when it holds one that answers,
+    // a fresh dial only where a cold path exists (a pairing). A member has
+    // none: a cold probe of it could only fail, while reach and shell rode
+    // the daemon's link to it at the same moment.
+    match crate::ping::how_reached(device, relay).await {
+        crate::ping::Reached::Daemon(v) => return daemon_link_mode(device, &shown, v, runs, json_out).await,
+        crate::ping::Reached::MemberNoLink => {
+            let (kind, why) = crate::l2::key_member_error_now(device).await;
+            let why = crate::ping::shown_text(&why);
+            if json_out {
+                ui::json_out(&json!({
+                    "ok": false,
+                    "kind": "tunlion-doctor-probe",
+                    "device": shown,
+                    "established": false,
+                    "via": "none",
+                    "error": verb_error(kind, Some(&why)),
+                    "verdict": { "healthy": false, "culprit": Value::Null, "text": why },
+                }));
+            } else {
+                crate::outln!();
+                crate::outln!("{}", ui::paint(Tone::Bold, &format!("tunlion doctor: '{shown}'")));
+                crate::outln!();
+                crate::outln!("  {} {}", ui::paint(Tone::Bold, "verdict:"), ui::paint(Tone::Err, &format!("unreachable: {why}")));
+                crate::outln!();
+            }
+            return Err(exit_codes::reported(kind));
+        }
+        crate::ping::Reached::Cold => {}
+    }
 
     if runs == 1 {
         // Say what is happening before the wait: a probe to an offline or reset
         // device sat silent for its whole 30 s bound, then printed FAILED.
         if !json_out {
-            ui::say(&probe_progress_line(device, crate::l2::doctor_probe_secs(timeout)));
+            ui::say(&probe_progress_line(&shown, crate::l2::doctor_probe_secs(timeout)));
         }
         let outcome = crate::l2::establish_probe_within(server, device, relay, timeout).await?;
         if json_out {
-            ui::json_out(&single_json(device, &outcome));
+            ui::json_out(&single_json(&shown, &outcome));
         } else {
-            print_ladder(device, &outcome);
+            print_ladder(&shown, &outcome);
             // Ask the daemon about our own link only when the probe failed.
             let own = if outcome.established { None } else { crate::ping::own_link_state(&outcome).await };
             print_reset_hint(device, &outcome, own);
@@ -83,7 +116,7 @@ async fn probe_mode(
     let mut outcomes = Vec::with_capacity(runs as usize);
     for i in 0..runs {
         if !json_out {
-            ui::say(&format!("tunlion doctor: probe {}/{} to '{device}'...", i + 1, runs));
+            ui::say(&format!("tunlion doctor: probe {}/{} to '{shown}'...", i + 1, runs));
         }
         let outcome = crate::l2::establish_probe_within(server, device, relay, timeout).await?;
         if !json_out {
@@ -100,14 +133,112 @@ async fn probe_mode(
     }
 
     if json_out {
-        ui::json_out(&repeat_json(device, &outcomes));
+        ui::json_out(&repeat_json(&shown, &outcomes));
     } else {
-        print_distribution(device, &outcomes);
+        print_distribution(&shown, &outcomes);
         if let Some(failed) = outcomes.iter().find(|o| !o.established) {
             print_reset_hint(device, failed, crate::ping::own_link_state(failed).await);
         }
     }
     probe_result(&outcomes)
+}
+
+/// `doctor <device>` when the daemon holds a link to it that answers: the
+/// report is that link (the same `ping` answer `reach` prints, through the
+/// same line), its route, and its verdict. No cold probe: the verbs ride this
+/// link, so it is what there is to diagnose. With `--repeat`/`--watch`, one
+/// sample of the link per run; a run that finds no link fails like reach.
+async fn daemon_link_mode(device: &str, shown: &str, first: Value, runs: u32, json_out: bool) -> Result<()> {
+    let mut samples = vec![Some(first)];
+    for _ in 1..runs {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        samples.push(crate::ctl::try_ping(device).await);
+    }
+    let lost = samples.iter().filter(|s| s.is_none()).count();
+    if json_out {
+        let detail: Vec<Value> = samples.iter().map(|s| daemon_link_json(shown, s.as_ref())).collect();
+        if detail.len() == 1 {
+            ui::json_out(&detail[0]);
+        } else {
+            ui::json_out(&json!({
+                "ok": lost == 0,
+                "kind": "tunlion-doctor-repeat",
+                "device": shown,
+                "via": "daemon-link",
+                "runs": detail.len(),
+                "established": detail.len() - lost,
+                "runs_detail": detail,
+            }));
+        }
+    } else {
+        crate::outln!();
+        crate::outln!("{}", ui::paint(Tone::Bold, &format!("tunlion doctor: '{shown}' over this device's daemon link")));
+        crate::outln!();
+        for s in &samples {
+            match s {
+                Some(v) => crate::outln!("{}", crate::ping::warm_line(v)),
+                None => crate::outln!("  {}", ui::paint(Tone::Err, &crate::ping::probe_line(&crate::ping::Probe::NoLink))),
+            }
+        }
+        crate::outln!();
+        let line = daemon_link_verdict(shown, samples.last().and_then(|s| s.as_ref()), lost, samples.len());
+        let tone = if lost == 0 { Tone::Ok } else { Tone::Err };
+        crate::outln!("  {} {}", ui::paint(Tone::Bold, "verdict:"), ui::paint(tone, &line));
+        crate::outln!();
+    }
+    if lost == 0 {
+        Ok(())
+    } else {
+        Err(exit_codes::reported(ExitKind::Unreachable))
+    }
+}
+
+/// The verdict line for a device reached over the daemon's link: what reach
+/// says of the same link. Pure.
+fn daemon_link_verdict(shown: &str, last: Option<&Value>, lost: usize, runs: usize) -> String {
+    if lost > 0 {
+        return format!("the daemon's link to {shown} was gone in {lost} of {runs} samples");
+    }
+    let Some(v) = last else {
+        return format!("no link to {shown}");
+    };
+    let r = filament_peerloop::daemon_ctl::warm_reach(v);
+    let route = filament_peerloop::route_kind::RouteKind::reach_words(&r.route);
+    let rtt = r.rtt_ms.map(|ms| format!(", {ms} ms")).unwrap_or_default();
+    let how = if r.relayed { "over the relay" } else { "directly" };
+    format!(
+        "healthy: {shown} answers {how} over the link this device's daemon holds ({route}{rtt}); every verb rides it"
+    )
+}
+
+/// One daemon-link sample as JSON. Pure.
+fn daemon_link_json(shown: &str, sample: Option<&Value>) -> Value {
+    match sample {
+        Some(v) => {
+            let r = filament_peerloop::daemon_ctl::warm_reach(v);
+            json!({
+                "ok": true,
+                "kind": "tunlion-doctor-probe",
+                "device": shown,
+                "established": true,
+                "via": "daemon-link",
+                "route": r.route,
+                "relayed": r.relayed,
+                "rtt_ms": r.rtt_ms,
+                "addr": r.addr,
+                "path": v["path"].clone(),
+                "verdict": { "healthy": true, "culprit": Value::Null, "text": daemon_link_verdict(shown, Some(v), 0, 1) },
+            })
+        }
+        None => json!({
+            "ok": false,
+            "kind": "tunlion-doctor-probe",
+            "device": shown,
+            "established": false,
+            "via": "daemon-link",
+            "error": verb_error(ExitKind::Unreachable, Some(&format!("no link to {shown}"))),
+        }),
+    }
 }
 
 /// Every state-file problem under `dir`, one line each: the corrupt-state
@@ -134,9 +265,9 @@ pub(crate) fn daemon_log_facts(path: &std::path::Path) -> Value {
     }
 }
 
-fn probe_progress_line(device: &str, secs: u64) -> String {
+fn probe_progress_line(shown: &str, secs: u64) -> String {
     format!(
-        "tunlion doctor: probing '{device}' (signaling, presence, establishing; gives up after {secs}s)..."
+        "tunlion doctor: probing '{shown}' (signaling, presence, establishing; gives up after {secs}s)..."
     )
 }
 
@@ -147,7 +278,7 @@ fn probe_progress_line(device: &str, secs: u64) -> String {
 fn print_reset_hint(device: &str, o: &crate::l2::ProbeOutcome, own: Option<crate::ping::OwnLink>) {
     let names: Vec<String> = crate::devices_store::paired_labels();
     if let Some(hint) = reset_hint_for(device, o, &names, own) {
-        ui::say(&format!("  {hint}"));
+        ui::say(&format!("  {}", crate::ping::shown_text(&hint)));
     }
 }
 
@@ -232,9 +363,9 @@ fn verdict(o: &crate::l2::ProbeOutcome) -> Verdict {
 
 /// Render one probe's phase ladder + verdict to stdout (the house style: an
 /// aligned, colored listing like `tunlion devices`).
-fn print_ladder(device: &str, o: &crate::l2::ProbeOutcome) {
+fn print_ladder(shown: &str, o: &crate::l2::ProbeOutcome) {
     crate::outln!();
-    crate::outln!("{}", ui::paint(Tone::Bold, &format!("tunlion doctor: probe to '{device}'")));
+    crate::outln!("{}", ui::paint(Tone::Bold, &format!("tunlion doctor: probe to '{shown}'")));
     crate::outln!();
     // Column widths: phase label (longest is "establishing" = 12) + time.
     for t in &o.timings {
@@ -266,7 +397,7 @@ fn print_ladder(device: &str, o: &crate::l2::ProbeOutcome) {
     crate::outln!();
     let v = verdict(o);
     let tone = if v.healthy { Tone::Ok } else { Tone::Err };
-    crate::outln!("  {} {}", ui::paint(Tone::Bold, "verdict:"), ui::paint(tone, &v.line));
+    crate::outln!("  {} {}", ui::paint(Tone::Bold, "verdict:"), ui::paint(tone, &crate::ping::shown_text(&v.line)));
     crate::outln!();
 }
 
@@ -308,12 +439,12 @@ fn fmt_path(p: &crate::net::PathInfo) -> String {
 
 /// Render the distribution across N probes: per-phase min/median/max, the stall
 /// rate per phase, and the overall established rate.
-fn print_distribution(device: &str, outcomes: &[crate::l2::ProbeOutcome]) {
+fn print_distribution(shown: &str, outcomes: &[crate::l2::ProbeOutcome]) {
     let n = outcomes.len();
     crate::outln!();
     crate::outln!(
         "{}",
-        ui::paint(Tone::Bold, &format!("tunlion doctor: {n} probes to '{device}'"))
+        ui::paint(Tone::Bold, &format!("tunlion doctor: {n} probes to '{shown}'"))
     );
     crate::outln!();
 
@@ -1121,6 +1252,26 @@ fn median(sorted: &[u64]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// A device reached over the daemon's link is reported as that link: the
+    /// verdict says healthy, names the device as shown, and the route reach
+    /// shows for the same reply.
+    #[test]
+    fn a_daemon_link_verdict_is_healthy_and_names_the_route() {
+        let v = serde_json::json!({
+            "ok": true, "warm": true, "route": "direct over wlo1", "rtt_ms": 12,
+            "path": { "remote": "46.62.187.220:42894" },
+        });
+        let line = super::daemon_link_verdict("build-1", Some(&v), 0, 1);
+        assert!(line.starts_with("healthy: build-1 answers directly"), "{line}");
+        assert!(line.contains("12 ms"), "{line}");
+        let j = super::daemon_link_json("build-1", Some(&v));
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["via"], "daemon-link");
+        assert_eq!(j["device"], "build-1");
+        let lost = super::daemon_link_verdict("build-1", None, 1, 3);
+        assert!(lost.contains("gone in 1 of 3"), "{lost}");
+    }
+
     use super::*;
 
     /// The doctor names the daemon's log: its path, and whether it holds
