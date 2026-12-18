@@ -290,7 +290,8 @@ pub(crate) fn row_verdict(f: &RowFacts, now: u64) -> (Option<fleet_ui::devices::
         return (v("revoked", ui::Tone::Err, true), String::new());
     }
     if f.removed_by_owner {
-        return (v("removed", ui::Tone::Err, true), "by your owner".to_string());
+        let word = filament_peerloop::access_store::Standing::Removed.word().expect("a removed device has a word");
+        return (v(word, ui::Tone::Err, true), "by your owner".to_string());
     }
     if let Some(at) = f.own_access_ended {
         return (v("expired", ui::Tone::Err, true), own_access_expired_label(at));
@@ -433,7 +434,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     let self_dev = crate::overlay::existing_pubkey_bytes();
     // Told by the owner it was removed: the roster it still holds is not a
     // mesh it is in (`own_standing_here` is the one reading of that).
-    let removed_here = crate::device_names::own_standing_here().is_some_and(|(state, _)| state == "removed");
+    let removed_here = crate::device_names::own_standing_here().is_some_and(|(state, _)| Some(state) == filament_peerloop::access_store::Standing::Removed.word());
     let records: Vec<Value> = crate::listing_snapshot::device_records();
     // The device key each record names, by the one resolver: a record made
     // by a code ceremony holds no certificate, so the key is not read from one.

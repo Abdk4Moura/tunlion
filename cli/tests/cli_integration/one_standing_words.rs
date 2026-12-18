@@ -41,3 +41,28 @@ fn the_cut_standings_are_named_in_one_place() {
     }
     assert!(hits.is_empty(), "ask Standing::is_cut / word / said_of: {hits:#?}");
 }
+
+/// The surfaces that show a device's standing (the CLI's device rows and
+/// `devices`, the core's device model) do not spell the two cut words:
+/// `Standing::word` does. A row that says "removed" for one cause and a client
+/// that says "frozen" for every cut device is how the two drifted.
+#[test]
+fn no_surface_spells_a_cut_word_itself() {
+    let files = ["cli/src/device_view.rs", "cli/src/device_names.rs", "crates/tunlion-core/src/devices.rs"];
+    let mut hits = Vec::new();
+    for rel in files {
+        let text = tunlion_source_scan::workspace_read(rel);
+        let body = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(body.lines().count() > 100, "{rel}: the production body was cut short, the scan would see nothing");
+        for (i, l) in body.lines().enumerate() {
+            let t = l.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.contains("\"removed\"") || t.contains("\"frozen\"") {
+                hits.push(format!("{rel}:{}: {}", i + 1, t.chars().take(90).collect::<String>()));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "ask Standing::word, never spell the cut word: {hits:#?}");
+}

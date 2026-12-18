@@ -164,6 +164,10 @@ pub struct DevicePolicy {
     pub relationship: DeviceRelationship,
     pub expires_at: Option<u64>,
     pub revoked: bool,
+    /// Why the owner cut it: "removed" or "frozen" (`Standing::word`, the one
+    /// list of those words); none while it is in good standing. `revoked` says
+    /// that it is cut, this says which, so no client picks the word itself.
+    pub cut: Option<String>,
     pub presence: DevicePresence,
     pub enrollment: EnrollmentState,
     pub delivery: DeliveryState,
@@ -184,6 +188,8 @@ pub struct DeviceAccess {
     pub relationship: DeviceRelationship,
     pub expires_at: Option<u64>,
     pub revoked: bool,
+    /// The owner's word for why it is cut ("removed" or "frozen"); see `DevicePolicy::cut`.
+    pub cut: Option<String>,
     pub presence: DevicePresence,
     pub actions: Vec<EffectiveAction>,
     /// This phone offers to send to the device: the send action is allowed or
@@ -431,7 +437,7 @@ fn project(record: &Value, store: &DeviceStore, now: u64) -> Result<DeviceAccess
         None,
         &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
         &|_: &[u8; 32]| false,
-        &|_: &[u8; 32]| false,
+        &|_: &[u8; 32]| None,
         &|_: &[u8; 32]| None,
         now,
         &ProfileFacts::reduced(),
@@ -447,7 +453,7 @@ fn project_with(
     granted: &dyn Fn(&[u8; 32], &str) -> Verdict,
     enrolled: &dyn Fn(&[u8; 32]) -> bool,
     // The access engine cuts this device now (frozen, or cut for good): the list says so.
-    cut: &dyn Fn(&[u8; 32]) -> bool,
+    cut: &dyn Fn(&[u8; 32]) -> Option<&'static str>,
     // When the engine ends this owner device's Enrol (None: no end, or none).
     enrol_end: &dyn Fn(&[u8; 32]) -> Option<u64>,
     now: u64,
@@ -462,7 +468,8 @@ fn project_with(
     let key_blocked = key
         .as_ref()
         .is_some_and(|key| store.device_cert_revoked(key, filament_peerloop::access_store::now_utc_secs()));
-    let engine_cut = key.as_ref().is_some_and(|key| cut(key));
+    let cut_word = key.as_ref().and_then(|key| cut(key));
+    let engine_cut = cut_word.is_some();
     // The record's facts, read once (`device_verdict`), and composed with the
     // engine's verdict for each action by the one `decide`.
     let enrol_until = key.as_ref().and_then(|k| enrol_end(k));
@@ -602,6 +609,7 @@ fn project_with(
         relationship,
         expires_at,
         revoked,
+        cut: cut_word.map(String::from),
         presence: DevicePresence::Unknown,
         enrollment: enrollment_state(record, relationship),
         delivery: profile.delivery.clone(),
@@ -621,6 +629,7 @@ fn access_from_policy(policy: DevicePolicy) -> DeviceAccess {
         relationship: policy.relationship,
         expires_at: policy.expires_at,
         revoked: policy.revoked,
+        cut: policy.cut,
         presence: policy.presence,
         actions: policy
             .actions
@@ -684,7 +693,7 @@ pub(crate) fn delegated_ceiling(record: &Value) -> Vec<String> {
 /// No store, no device key, or an unreadable store: nothing is held.
 fn engine_access(
     dir: &std::path::Path,
-) -> (impl Fn(&[u8; 32], &str) -> Verdict, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> Option<u64>) {
+) -> (impl Fn(&[u8; 32], &str) -> Verdict, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> Option<&'static str>, impl Fn(&[u8; 32]) -> Option<u64>) {
     use filament_peerloop::access_store::PersistentAccessStore;
     use std::sync::Arc;
     let opened = Arc::new(
@@ -734,14 +743,17 @@ fn engine_access(
     };
     let cut = move |subject: &[u8; 32]| {
         let (Some(ps), Some(me)) = (opened_for_cut.as_ref().as_ref(), self_for_cut.as_ref()) else {
-            return false;
+            return None;
         };
-        let clock = filament_id::now_secs();
-        let now = filament_peerloop::access_store::effective_now(clock, ps.store(), Some(me), ps.local_state());
-        let bridge = ps.bridge(Some(me), Default::default(), Default::default(), Vec::new(), clock);
-        let engine = bridge.engine(now);
-        let id = filament_peerloop::access_store::device_id(subject);
-        engine.is_frozen(&id) || engine.is_cut_final(&id)
+        // The one standing answer; its word is the cause a client shows.
+        let peer = filament_peerloop::access_store::standing_of(
+            ps.store(),
+            Some(me),
+            ps.local_state(),
+            subject,
+            filament_id::now_secs(),
+        );
+        peer.word()
     };
     let enrol_end = move |subject: &[u8; 32]| {
         let (Some(ps), Some(me)) = (opened_for_end.as_ref().as_ref(), self_key.as_ref()) else {
@@ -776,6 +788,7 @@ mod tests {
             relationship: DeviceRelationship::Paired,
             expires_at: None,
             revoked: false,
+            cut: None,
             presence: DevicePresence::Unknown,
             actions: vec![],
             may_send: false,
@@ -826,7 +839,7 @@ mod tests {
             None,
             &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
             &move |_: &[u8; 32]| enrolled,
-            &|_: &[u8; 32]| false,
+            &|_: &[u8; 32]| None,
             &|_: &[u8; 32]| None,
             3,
             &ProfileFacts::reduced(),
@@ -904,7 +917,7 @@ mod tests {
                 Verdict::refused(tunlion_access::Reason::NoGrant)
             }
         };
-        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| false, &|_: &[u8; 32]| None, 10, &profile, None).unwrap();
+        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| None, &|_: &[u8; 32]| None, 10, &profile, None).unwrap();
         let terminal = &policy.actions[2];
         assert_eq!(terminal.action, ActionKind::Terminal);
         assert_eq!(terminal.state, AccessState::Pending);
@@ -932,7 +945,7 @@ mod tests {
             None,
             &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
             &|_: &[u8; 32]| false,
-            &|_: &[u8; 32]| false,
+            &|_: &[u8; 32]| None,
             &|_: &[u8; 32]| None,
             10,
             &ProfileFacts::reduced(),
@@ -975,7 +988,7 @@ mod tests {
                 None,
                 &move |_: &[u8; 32], _: &str| Verdict::refused(reason),
                 &|_: &[u8; 32]| false,
-                &|_: &[u8; 32]| false,
+                &|_: &[u8; 32]| None,
                 &|_: &[u8; 32]| None,
                 10,
                 &serving,
@@ -1171,6 +1184,17 @@ mod tests {
     /// record no Enrol names), so no client shows a cut device as fine.
     #[test]
     fn a_frozen_device_is_listed_as_revoked_even_when_only_a_pairing_record_holds_it() {
+        listed_cut_by(|device| tunlion_objects::Object::Freeze { device }, "frozen");
+    }
+
+    /// Removed is a different cause with its own word: a client that shows
+    /// "frozen" for every cut device says the wrong thing about this one.
+    #[test]
+    fn a_removed_device_is_listed_as_revoked_with_the_word_removed() {
+        listed_cut_by(|device| tunlion_objects::Object::Remove { device }, "removed");
+    }
+
+    fn listed_cut_by(cut_object: impl Fn([u8; 32]) -> tunlion_objects::Object, word: &str) {
         use tunlion_objects::{CredKind, Credential, Object, Signed};
         use tunlion_owner_proof::phrase::RecoveryPhrase;
         let dir = tempfile::tempdir().unwrap();
@@ -1204,10 +1228,13 @@ mod tests {
         .unwrap();
         let core = Core::open(dir.path()).unwrap();
         assert!(!core.devices().unwrap()[0].revoked, "not frozen yet");
-        ps.insert_signed(&by_owner(Object::Freeze { device: legacy })).unwrap();
+        ps.insert_signed(&by_owner(cut_object(legacy))).unwrap();
         drop(ps);
         let list = core.devices().unwrap();
         assert!(list[0].revoked, "the engine cut it, the list says so: {:?}", list[0]);
         assert!(core.device_policy("build-1").unwrap().revoked);
+        // The cause is the owner's word for it (`Standing::word`), never a client's.
+        assert_eq!(list[0].cut.as_deref(), Some(word), "{:?}", list[0]);
+        assert_eq!(core.device_policy("build-1").unwrap().cut.as_deref(), Some(word));
     }
 }
