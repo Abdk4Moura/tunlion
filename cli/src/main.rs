@@ -1187,6 +1187,7 @@ pub(crate) fn prompt_secret(prompt: &str) -> Result<String> {
 }
 
 fn answer_line(prompt: &str, hidden: bool) -> Result<String> {
+    let _open = ui::PromptOpen::new();
     match codeentry::read_line(prompt, codeentry::LineOpts { hidden, ..Default::default() })? {
         codeentry::LineAnswer::Line(line) => {
             // A hidden answer is a secret: the untrimmed copy is wiped too.

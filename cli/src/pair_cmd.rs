@@ -1480,6 +1480,7 @@ async fn pair_with_purpose(
     // `add --internal` reporting success on the owner side while the device stayed
     // EXTERNAL.
     let mut enrol_settled = false;
+    let _progress = ui::ProgressScope;
     // Set when the owner's enrol-grant was persisted: this device JOINED the
     // owner's mesh, so the peer is not someone else's device after all.
     let mut joined_mesh = false;
@@ -2796,7 +2797,7 @@ async fn pair_with_purpose(
                         got_hold = true;
                         enrol_deadline = Some((Instant::now() + ENROL_HOLD_WAIT).min(deadline));
                         let owner = conn.link(&from).map(|l| l.name.clone()).unwrap_or_else(|| "the other device".into());
-                        ui::say(&ui::paint(
+                        ui::progress(&ui::paint(
                             ui::Tone::Dim,
                             &format!("  \u{b7} waiting for {owner} to confirm this is one of its owner's devices"),
                         ));
@@ -2833,6 +2834,7 @@ async fn pair_with_purpose(
                 if data["type"].as_str() == Some("enrol-decline") {
                     if !enrol_settled && pake_peer.as_deref() == Some(from.as_str()) {
                         enrol_settled = true;
+                        ui::progress_end();
                         enrol_declined = true;
                     }
                     continue;
@@ -2845,6 +2847,7 @@ async fn pair_with_purpose(
                 if data["type"].as_str() == Some("enrol-grant") {
                     if let Some(k) = cer.k() {
                         enrol_settled = true;
+                        ui::progress_end();
                         // Stored, or refused with the reason: the owner is told
                         // either way (`enrol-ack` / `enrol-nack`), never left to
                         // time out on a certificate this device dropped.
