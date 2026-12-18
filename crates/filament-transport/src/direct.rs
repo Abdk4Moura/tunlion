@@ -63,9 +63,15 @@ pub fn direct_enabled() -> bool {
 
 /// Test-only: force the direct race to fail (simulate a blocked direct path)
 /// so the fallback gate can assert WebRTC still completes WITH the flag ON.
-/// Not a product knob, only the fallback gate sets it.
+/// `1` blocks for the process's life; `file:<path>` blocks while that file
+/// exists, read at each race, so a gate can unblock a running daemon (the
+/// relayed-to-direct upgrade gate). Not a product knob, only gates set it.
 fn test_block() -> bool {
-    std::env::var("TUNLION_DIRECT_TEST_BLOCK").map(|v| v == "1").unwrap_or(false)
+    match std::env::var("TUNLION_DIRECT_TEST_BLOCK") {
+        Ok(v) if v == "1" => true,
+        Ok(v) => v.strip_prefix("file:").is_some_and(|p| std::path::Path::new(p).exists()),
+        Err(_) => false,
+    }
 }
 
 /// Test-only: `TUNLION_TEST_DIRECT_DELAY_MS=N` holds an authenticated direct

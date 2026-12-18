@@ -22,6 +22,11 @@
 #   T4 punch cost: a cold send to an open (direct) peer is not slower with
 #                  hole-punching on (the default) than off: the offer's STUN
 #                  never holds it up (median of 3 each, within 250 ms).
+#   U1 upgrade   : two daemons linked over the relay while direct is blocked
+#                  (TUNLION_DIRECT_TEST_BLOCK=file:..., punching off); a large
+#                  send runs over that link; direct is unblocked; the link must
+#                  be upgraded to direct within 30 s, make before break, while
+#                  the send is still running, and the send completes byte-exact.
 #   T3 beside    : the relay races beside rung 1 instead of after it, so a
 #                  relayed cold send (direct blocked) costs the direct one plus
 #                  the relay's own setup and the race's relay grace (1 s), not
@@ -147,6 +152,54 @@ else
   echo "  rc=$CELL_RC exact=$(exact && echo yes || echo no)"
   grep -h "DIRECT-\|route\|HOLEPUNCH\|punch" "$WORK/p1-send.log" | head -20
 fi
+
+say "U1: a relayed link upgrades to direct when direct appears, mid-transfer"
+BLOCK="$WORK/direct-blocked"; touch "$BLOCK"
+# 2 GB: long enough on loopback (about 80 MB/s through the fixture) to be in
+# flight across the first probe, the verify window and the switch.
+HUGE="$WORK/huge.bin"; head -c 2000000000 /dev/urandom >"$HUGE"; H_HUGE=$(hashof "$HUGE")
+UENV="TUNLION_DIRECT_TEST_BLOCK=file:$BLOCK TUNLION_HOLEPUNCH=0"
+mkdir -p "$WORK/u1drop" "$WORK/u1Adrop"
+LA=$(wc -l <"$DA/daemon.log" 2>/dev/null || echo 0); LB=$(wc -l <"$DB/daemon.log" 2>/dev/null || echo 0)
+# shellcheck disable=SC2086
+env TUNLION_CONFIG_DIR="$DB" TUNLION_LOG=debug $UENV "$BIN" up --detach --dir "$WORK/u1drop" --server "$SERVER" >"$WORK/u1-upB.log" 2>&1
+# shellcheck disable=SC2086
+env TUNLION_CONFIG_DIR="$DA" TUNLION_LOG=debug $UENV "$BIN" up --detach --dir "$WORK/u1Adrop" --server "$SERVER" >"$WORK/u1-upA.log" 2>&1
+dlogs() { tail -n +"$((LA + 1))" "$DA/daemon.log" 2>/dev/null; tail -n +"$((LB + 1))" "$DB/daemon.log" 2>/dev/null; }
+# The daemons link to each other over the relay; the send then rides boxa's
+# daemon link (the warm path), the link the daemons' prober upgrades.
+U1_RELAYED=no
+for _ in $(seq 1 120); do
+  if tail -n +"$((LA + 1))" "$DA/daemon.log" 2>/dev/null | grep -q "verdict Proving -> Up.*name=\"boxb\".*route=relay via"; then U1_RELAYED=yes; break; fi
+  sleep 0.25
+done
+# shellcheck disable=SC2086
+env TUNLION_CONFIG_DIR="$DA" $UENV timeout 240 "$BIN" -v send "$HUGE" --to boxb --server "$SERVER" >"$WORK/u1-send.log" 2>&1 &
+U1_SEND=$!; FIX_PIDS+=("$U1_SEND")
+for _ in $(seq 1 40); do grep -q "warm" "$WORK/u1-send.log" && break; sleep 0.25; done
+rm -f "$BLOCK"; U0=$(date +%s%N)
+U1_UP=""; U1_RUNNING=no
+for _ in $(seq 1 120); do
+  if dlogs | grep -q "upgraded back to a direct path"; then
+    U1_UP=$(( ($(date +%s%N) - U0) / 1000000 ))
+    kill -0 "$U1_SEND" 2>/dev/null && U1_RUNNING=yes
+    break
+  fi
+  sleep 0.25
+done
+wait "$U1_SEND"; U1_RC=$?
+U1_WARM=$(grep -q "no warm link" "$WORK/u1-send.log" && echo no || echo yes)
+echo "  relayed first: $U1_RELAYED; send on the daemon link: $U1_WARM; upgraded ${U1_UP:-never} ms after direct opened; send still running then: $U1_RUNNING; send rc=$U1_RC"
+if [ "$U1_RELAYED" = yes ] && [ "$U1_WARM" = yes ] && [ -n "$U1_UP" ] && [ "$U1_UP" -le 30000 ] && [ "$U1_RUNNING" = yes ] \
+   && [ "$U1_RC" -eq 0 ] && [ -f "$WORK/u1drop/huge.bin" ] && [ "$(hashof "$WORK/u1drop/huge.bin")" = "$H_HUGE" ]; then
+  ok "U1 relayed link upgraded to direct in ${U1_UP} ms mid-transfer, byte-exact"
+else
+  bad "U1 relayed link did not upgrade to direct mid-transfer"
+  dlogs | grep -h "UPGRADE\|upgraded\|DIRECT-CONNECT\|DIRECT-BLOCKED" | tail -12
+fi
+env TUNLION_CONFIG_DIR="$DA" "$BIN" down --yes >>"$WORK/u1-upA.log" 2>&1
+env TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >>"$WORK/u1-upB.log" 2>&1
+rm -f "$HUGE" "$WORK/u1drop/huge.bin"
 
 # Cold sends of a small file to boxb's daemon, one wall time (ms) per line.
 # $1 env (KEY=VAL ...), $2 flags, $3 count.
