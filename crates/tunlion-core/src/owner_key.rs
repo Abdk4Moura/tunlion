@@ -1901,6 +1901,24 @@ mod tests {
             0,
             "owner authority re-verified an unchanged store"
         );
+        // A History record (what this device admitted) changes no decision:
+        // the answers stand, nothing is computed again. Every served command
+        // appends one, and each used to recompute them.
+        let computed = filament_peerloop::owner_authority::answers_computed_in_thread();
+        ps.append_history(&me, filament_id::now_secs(), [7u8; 32], "shell", "allowed", |m| {
+            store.overlay_key().sign(m).unwrap().to_vec()
+        })
+        .unwrap()
+        .expect("a history record was appended");
+        for _ in 0..5 {
+            assert_eq!(owner_pub(dir.path()), Some(dev_pub));
+            assert_eq!(owner_authority(dir.path()), OwnerAuthority::OwnerDevice);
+        }
+        assert_eq!(
+            filament_peerloop::owner_authority::answers_computed_in_thread() - computed,
+            0,
+            "an audit record made owner authority compute its answers again"
+        );
 
         // Touch ID Passkey `held_on` this device is live in the registry.
         let ps = PersistentAccessStore::open(dir.path()).unwrap();

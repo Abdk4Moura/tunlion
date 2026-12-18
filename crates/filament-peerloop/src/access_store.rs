@@ -90,6 +90,16 @@ pub const MAX_OUTSIDER_OBJECTS_PER_SIGNER: usize = 32;
 const ACCESS_DIR: &str = "access";
 const LOCK_FILE: &str = "access.lock";
 
+/// Does an object of `kind` change any access decision? The one place this is
+/// said. A History record (what was admitted, signed by the device that
+/// admitted it) is audit only: the engine never reads it. Every cache of a
+/// decision, and of anything derived from the store's decisions, keys on the
+/// objects this says yes to ([`PersistentAccessStore::decision_print`]), so
+/// the record each served command appends recomputes nothing.
+pub fn changes_decisions(kind: Kind) -> bool {
+    !matches!(kind, Kind::History)
+}
+
 /// How many times this thread has opened (read and verified) an access
 /// store: what a guard counts to hold a command to one read.
 thread_local! {
@@ -4123,6 +4133,26 @@ impl PersistentAccessStore {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// What this store's decisions are computed from: the objects that change
+    /// decisions ([`changes_decisions`]) and the local state, its audit
+    /// bookkeeping (history heads held, tamper alerts) left out. Two stores
+    /// with the same print decide alike, whatever audit records either holds.
+    pub fn decision_print(&self) -> Hash {
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        for (hash, signed) in self.store.iter() {
+            if changes_decisions(signed.object.kind()) {
+                h.update(hash);
+            }
+        }
+        let mut local = self.local_state.clone();
+        local.held_heads.clear();
+        local.tamper_alerts.clear();
+        local.history_full = false;
+        h.update(serde_json::to_vec(&local).unwrap_or_default());
+        h.finalize().into()
     }
 
     /// Which object log this store holds: the log's inode, the offset read

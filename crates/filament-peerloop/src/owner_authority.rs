@@ -222,6 +222,15 @@ impl AnswerInputs {
 /// this often.
 const ANSWER_FRESH: std::time::Duration = std::time::Duration::from_secs(5);
 
+thread_local! {
+    static ANSWERS_COMPUTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many answers the calling thread computed rather than remembered.
+pub fn answers_computed_in_thread() -> u64 {
+    ANSWERS_COMPUTED.with(|n| n.get())
+}
+
 type Answers<T> = std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (AnswerInputs, std::time::Instant, T)>>>;
 
 /// The answer `compute` gives for this store and these files, computed once
@@ -239,6 +248,7 @@ fn remembered<T: Clone>(answers: &'static Answers<T>, dir: &Path, ps: &Persisten
             }
         }
     }
+    ANSWERS_COMPUTED.with(|n| n.set(n.get() + 1));
     let answer = compute();
     let mut guard = answers.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(Default::default);
