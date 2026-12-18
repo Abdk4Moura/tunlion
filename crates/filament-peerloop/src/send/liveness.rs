@@ -39,6 +39,29 @@ pub fn receiver_gone_message(secs: u64, by_code: bool) -> String {
     format!("the receiver is unreachable: it disconnected and did not come back within {secs}s. {way_on}")
 }
 
+/// Does the send's clock read the link to its receiver as down? The one
+/// reading of "lost" exec uses ([`Liveness::usable_for_continuity`]): Down is
+/// lost; a link short of Up (Dialing, Proving, Suspect) that holds a transport
+/// is not. `has_transport`: the link has a transport at all; `heard_ms`: how
+/// long ago the transport last heard its receiver (None when it tracks
+/// nothing; `u64::MAX` when it is dead). A link with no transport is down
+/// unless its verdict is Up: a dialing link the stall ladder put in place of
+/// a dead one must not restart the clock on every repair (gate 11).
+pub fn link_reads_down(
+    verdict: filament_proto::link_liveness::Liveness,
+    has_transport: bool,
+    heard_ms: Option<u64>,
+    window: std::time::Duration,
+) -> bool {
+    use filament_proto::link_liveness::Liveness;
+    if !has_transport {
+        return !matches!(verdict, Liveness::Up { .. });
+    }
+    !verdict.usable_for_continuity()
+        || heard_ms == Some(u64::MAX)
+        || heard_ms.is_some_and(|ms| ms > window.as_millis() as u64)
+}
+
 /// The error when every byte of the send left and the receiver then went away
 /// without confirming. The sender cannot know it is unreachable: the receiver
 /// may hold the whole file, and only it can say. So the sentence says that and
@@ -463,6 +486,33 @@ pub fn still_waiting_line(
 
 #[cfg(test)]
 mod tests {
+
+    /// The send's clock reads the link the way exec does (`Liveness::
+    /// usable_for_continuity`): a link that holds a transport its receiver was
+    /// heard on is not down because its verdict is still Proving or Dialing. A
+    /// room or code link has no key to prove, so its verdict never reaches Up
+    /// for the whole send; reading "not Up" as down ended every send at the
+    /// window, whatever it was carrying.
+    #[test]
+    fn a_heard_transport_is_not_down_for_its_verdict_being_short_of_up() {
+        use filament_proto::link_liveness::Liveness::*;
+        let w = std::time::Duration::from_secs(45);
+        let heard = |ms| Some(ms);
+        // A transport heard 1 s ago: Proving, Dialing, Suspect and Up all keep going.
+        for v in [Proving, Dialing, Suspect, Up { rtt_ms: 20 }] {
+            assert!(!link_reads_down(v, true, heard(1_000), w), "{v:?} with a heard transport");
+        }
+        // Heard 60 s ago, past the window: down, whatever the verdict says.
+        assert!(link_reads_down(Proving, true, heard(60_000), w));
+        // A dead transport (u64::MAX) is down.
+        assert!(link_reads_down(Up { rtt_ms: 20 }, true, heard(u64::MAX), w));
+        // The verdict Down is down, even with a transport.
+        assert!(link_reads_down(Down, true, heard(1_000), w));
+        // No transport: only an Up verdict is not down (a Dialing link the
+        // stall ladder is replacing must keep the clock running, gate 11).
+        assert!(link_reads_down(Dialing, false, None, w));
+        assert!(link_reads_down(Proving, false, None, w));
+    }
 
     /// Every byte of the send left, then the receiver went away before it
     /// confirmed. The sender does not know the receiver is unreachable: the

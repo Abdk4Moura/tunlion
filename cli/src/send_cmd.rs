@@ -1379,17 +1379,12 @@ pub(crate) async fn send_cmd(
         );
         let (transport_down, silent) = match conn.active.as_deref() {
             Some(p) => {
-                let up = matches!(
-                    conn.link_liveness(p),
-                    filament_peerloop::link_manager::liveness::Liveness::Up { .. }
-                );
+                let verdict = conn.link_liveness(p);
                 match conn.transport_of(p) {
                     Some(t) => {
                         let heard = t.heard_ms();
                         (
-                            !up
-                                || heard == Some(u64::MAX)
-                                || heard.is_some_and(|ms| ms > conn.rejoin.rejoin_window.as_millis() as u64),
+                            crate::send_liveness::link_reads_down(verdict, true, heard, conn.rejoin.rejoin_window),
                             match (t.keepalive_silence_ms(), heard) {
                                 (Some(ms), _) => Some(Duration::from_millis(ms)),
                                 // Tracks nothing itself: what this loop heard on it.
@@ -1401,7 +1396,7 @@ pub(crate) async fn send_cmd(
                             },
                         )
                     }
-                    None => (!up, None),
+                    None => (crate::send_liveness::link_reads_down(verdict, false, None, conn.rejoin.rejoin_window), None),
                 }
             }
             None => (established, None),

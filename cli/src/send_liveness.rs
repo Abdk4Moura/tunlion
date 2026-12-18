@@ -6,7 +6,7 @@
 #![allow(unused_imports)]
 
 pub(crate) use filament_peerloop::send::liveness::{
-    disconnect_line, ladder_exhausted_message, link_down_window, receiver_gone_message, receiver_gone_outcome,
+    disconnect_line, ladder_exhausted_message, link_down_window, link_reads_down, receiver_gone_message, receiver_gone_outcome,
     receiver_stalled_message, still_waiting_line, link_identity, DownClock, LinkHeard,
     OwedProgress, HEARTBEAT,
 };
