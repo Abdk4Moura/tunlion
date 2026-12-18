@@ -640,6 +640,11 @@ jobs:
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
 
+      # The echo probe L4 uses times a keystroke to its own echo, never to a
+      # prompt redraw that holds the same character.
+      - name: Echo probe self-test
+        run: bash cli/tests/echo-probe-selftest.sh
+
       - name: Link latency gates
         run: |
           set -euo pipefail
