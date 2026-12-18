@@ -181,6 +181,33 @@ pub fn relay_servers(ice: &[RTCIceServer]) -> Vec<RelayServer> {
     out
 }
 
+/// The relays to allocate on, in the order to try them (decision 8.2: our
+/// coturn, then Cloudflare): `all` split into one group per relay (same name
+/// and credentials), each with all its legs, in the config's order. The
+/// daemon tries the next group only when the one before allocated nothing.
+pub fn relay_groups(all: &[RelayServer]) -> Vec<Vec<RelayServer>> {
+    let mut groups: Vec<Vec<RelayServer>> = Vec::new();
+    for r in all {
+        match groups
+            .iter_mut()
+            .find(|g| g[0].name == r.name && g[0].creds == r.creds)
+        {
+            Some(g) => g.push(r.clone()),
+            None => groups.push(vec![r.clone()]),
+        }
+    }
+    groups
+}
+
+/// The static route label a peer's relay candidate names (`via`), if it is
+/// one of ours ([`route_label`]).
+pub fn parse_route_label(via: &str) -> Option<&'static str> {
+    [RelayName::Tunlion, RelayName::Cloudflare]
+        .into_iter()
+        .flat_map(|n| [Leg::Udp, Leg::Tcp, Leg::Tls].map(|l| route_label(n, l)))
+        .find(|l| *l == via)
+}
+
 /// The servers a relay-to-relay pair may use: the first relay in the config
 /// that forwards to itself, all its legs. Empty when no such relay is
 /// configured.
@@ -261,4 +288,25 @@ mod tests {
         assert!(relay_to_relay_servers(&all).is_empty());
     }
 
+    #[test]
+    fn relays_are_tried_ours_first_each_with_all_its_legs() {
+        let all = relay_servers(&[
+            ice(&["turn:162.35.114.254:3478", "turns:162.35.114.254:443?transport=tcp"], "u"),
+            ice(&["turn:turn.cloudflare.com:3478", "turn:turn.cloudflare.com:80?transport=tcp"], "cf"),
+        ]);
+        let groups = relay_groups(&all);
+        assert_eq!(groups.len(), 2);
+        assert!(groups[0].iter().all(|r| r.name == RelayName::Tunlion));
+        assert_eq!(groups[0].len(), 2);
+        assert!(groups[1].iter().all(|r| r.name == RelayName::Cloudflare));
+        assert_eq!(groups[1].len(), 2);
+        assert!(relay_groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_relay_candidate_names_one_of_our_labels() {
+        assert_eq!(parse_route_label("relay via cloudflare"), Some("relay via cloudflare"));
+        assert_eq!(parse_route_label("relay via tunlion over tls"), Some("relay via tunlion over tls"));
+        assert_eq!(parse_route_label("relay via elsewhere"), None);
+    }
 }

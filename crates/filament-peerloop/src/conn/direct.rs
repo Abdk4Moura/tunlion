@@ -409,17 +409,48 @@ pub struct DirectGathered {
 
 /// The `relay` candidate in a transport-offer's `addrs`: a JSON entry, like
 /// the same-machine `tcp-localhost` one, so rung-1 (which dials only
-/// `ip:port` entries) never dials it from a plain socket.
+/// `ip:port` entries) never dials it as a direct candidate. `r2r` says the
+/// relay forwards between two of its own allocations (relay to relay).
 pub(super) fn relay_candidate(path: &filament_transport::relay::path::RelayPath) -> String {
-    json!({ "type": "relay", "addr": path.relayed().to_string(), "via": path.route_label() }).to_string()
+    json!({
+        "type": "relay",
+        "addr": path.relayed().to_string(),
+        "via": path.route_label(),
+        "r2r": path.server.name.relays_to_itself(),
+    })
+    .to_string()
 }
 
-/// The peer's relayed address from its offer's `relay` candidate.
-pub(super) fn peer_relay_addr(cands: &[String]) -> Option<std::net::SocketAddr> {
+/// The peer's relay candidate from its offer, if it names one of our relay
+/// labels.
+pub(super) fn peer_relay_cand(cands: &[String]) -> Option<filament_transport::relay::leg::PeerRelayCand> {
     cands.iter().find_map(|c| {
         let v: Value = serde_json::from_str(c).ok()?;
-        (v["type"] == "relay").then(|| v["addr"].as_str()?.parse().ok()).flatten()
+        if v["type"] != "relay" {
+            return None;
+        }
+        Some(filament_transport::relay::leg::PeerRelayCand {
+            addr: v["addr"].as_str()?.parse().ok()?,
+            label: filament_transport::relay::servers::parse_route_label(v["via"].as_str()?)?,
+            to_relay: v["r2r"].as_bool().unwrap_or(false),
+        })
     })
+}
+
+/// The IPs a peer's plain socket may reach our relayed address from: its
+/// offer's host candidates, server-reflexive and server-asserted addresses.
+/// Our allocation permits them (the half-relay shape). Wire data, but a
+/// permission only lets that IP's packets reach a QUIC endpoint that still
+/// authenticates them.
+fn peer_ips(cands: &[String], srflx: Option<&str>, server_public: Option<&str>) -> Vec<std::net::IpAddr> {
+    cands
+        .iter()
+        .map(String::as_str)
+        .chain(srflx)
+        .chain(server_public)
+        .filter_map(|a| a.parse::<std::net::SocketAddr>().ok())
+        .map(|a| a.ip())
+        .collect()
 }
 
 /// Everything `gather_and_offer` needs, owned, so it runs off the loop.
@@ -1368,10 +1399,10 @@ impl Conn {
         if self.transport_context.direct_backend().is_some() {
             return None;
         }
-        let cached = super::builds::lock_ice(&self.builds.ice_cache).cfg.clone().map(|(_, cfg)| {
-            use filament_transport::relay::servers::{relay_servers, relay_to_relay_servers};
-            relay_to_relay_servers(&relay_servers(&cfg.ice_servers))
-        });
+        let cached = super::builds::lock_ice(&self.builds.ice_cache)
+            .cfg
+            .clone()
+            .map(|(_, cfg)| filament_transport::relay::servers::relay_servers(&cfg.ice_servers));
         self.direct.relay_pool.start(self.transport_context.clone(), self.server.clone(), cached);
         Some(self.direct.relay_pool.clone())
     }
@@ -1791,7 +1822,7 @@ impl Conn {
         };
         // The relay leg: a re-emitted offer may carry the peer's relay candidate the
         // first one did not (trickle).
-        p.peer_relay.note(peer_relay_addr(&peer_cands));
+        p.peer_relay.note(peer_relay_cand(&peer_cands));
         if p.racing {
             return;
         }
@@ -1836,6 +1867,7 @@ impl Conn {
         // The relay leg: our allocation and the peer's relayed address.
         let relay_pool = self.direct.relay_pool.clone();
         let peer_relay = p.peer_relay.clone();
+        let relay_peer_ips = peer_ips(&peer_cands, peer_srflx.as_deref(), p.peer_server_public.as_deref());
         let peer_srflx_addr = peer_srflx
             .as_deref()
             .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
@@ -1897,7 +1929,7 @@ impl Conn {
             // race from both endpoint identity tuples, so the connector and
             // offer-receiver cannot drift via caller literals.
             let legs = if relay_pool.started() {
-                vec![filament_transport::relay::leg::race_leg(relay_pool, peer_relay, direct::DIRECT_BUDGET)]
+                filament_transport::relay::leg::race_legs(relay_pool, peer_relay, relay_peer_ips, direct::DIRECT_BUDGET)
             } else {
                 Vec::new()
             };

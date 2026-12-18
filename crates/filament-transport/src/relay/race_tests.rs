@@ -184,3 +184,112 @@ async fn one_allocation_carries_two_links_at_once() {
     assert!(!a.socket.lost());
     srv.close().await.expect("close");
 }
+
+/// The Cloudflare shape (design 4.1, section 10): a relay that does not
+/// forward between two of its own allocations still carries a link, as a
+/// peer's plain socket to the other's relayed address. Both ends hold an
+/// allocation on such a relay and no direct candidate; the race comes out on
+/// one QUIC link through one relay hop, never relay to relay, and frames
+/// cross both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_cannot_relay_to_itself_carries_the_half_relay_shape() {
+    use super::leg::{race_legs, PeerRelay, PeerRelayCand};
+    use super::pool::RelayPool;
+    use super::servers::RelayName;
+
+    let (srv, addr) = server().await;
+    // The in-process server named as Cloudflare: the race must treat it as a
+    // relay that cannot carry relay to relay.
+    let mut servers = relay_servers(&config(addr));
+    for s in &mut servers {
+        s.name = RelayName::Cloudflare;
+    }
+    assert!(!RelayName::Cloudflare.relays_to_itself());
+    let alloc = || async {
+        tokio::time::timeout(BOUND, allocate_first(servers.clone()))
+            .await
+            .expect("bounded")
+            .expect("allocation")
+    };
+    let (a, b) = (alloc().await, alloc().await);
+    let (ra, rb) = (a.relayed(), b.relayed());
+    assert_eq!(a.route_label(), "relay via cloudflare");
+
+    let ctx = crate::TransportContext::default();
+    let (txa, _rxa) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    let (txb, _rxb) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    let secret = "pair-secret-for-the-half-relay";
+    let cand = |p: &super::path::RelayPath| PeerRelayCand {
+        addr: p.relayed(),
+        label: p.route_label(),
+        to_relay: p.server.name.relays_to_itself(),
+    };
+    let end = |me: super::path::RelayPath, other: PeerRelayCand, my: &'static str, peer: &'static str, tx| {
+        let ctx = ctx.clone();
+        async move {
+            let pool = RelayPool::default();
+            pool.set(Some(me));
+            let peer_relay = PeerRelay::default();
+            peer_relay.note(Some(other));
+            let (ep, _) = crate::direct::bind_endpoint().expect("shared endpoint");
+            #[cfg(feature = "sim")]
+            let ep = crate::direct::BoundEndpoint::Real(ep);
+            crate::direct::race_connect_legs(
+                &ctx,
+                ep,
+                Vec::new(),
+                secret,
+                format!("pid-{peer}"),
+                AttemptId::next(),
+                format!("uid-{my}"),
+                format!("uid-{peer}"),
+                format!("id-{my}"),
+                tx,
+                "direct-quic",
+                true,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                race_legs(pool, peer_relay, vec!["127.0.0.1".parse().unwrap()], BOUND),
+            )
+            .await
+        }
+    };
+    let (wa, wb) = tokio::time::timeout(BOUND, async {
+        let (ca, cb) = (cand(&a), cand(&b));
+        tokio::join!(end(a, cb, "a", "b", txa.clone()), end(b, ca, "b", "a", txb.clone()))
+    })
+    .await
+    .expect("race bounded");
+    let ((wa, la), (wb, lb)) = (wa.expect("a won the race"), wb.expect("b won the race"));
+    assert_eq!((la, lb), ("relay via cloudflare", "relay via cloudflare"));
+
+    let mut ta: Option<Arc<dyn Transport>> = None;
+    let mut tb: Option<Arc<dyn Transport>> = None;
+    wa.announce(&txa, |t| {
+        ta = Some(t);
+        Ev::BuildWake
+    });
+    wb.announce(&txb, |t| {
+        tb = Some(t);
+        Ev::BuildWake
+    });
+    let (ta, tb) = (ta.expect("a's transport"), tb.expect("b's transport"));
+    assert!(ta.relayed() && tb.relayed(), "a half-relayed link says it is relayed");
+    // One hop: exactly one end sees the other's relayed address, the other
+    // sees a plain socket. Relay to relay would show both relayed addresses.
+    let (sa, sb) = (ta.remote_addr().expect("a's remote"), tb.remote_addr().expect("b's remote"));
+    assert!(
+        (sa == rb) != (sb == ra),
+        "not one relay hop: a sees {sa} (b relayed {rb}), b sees {sb} (a relayed {ra})"
+    );
+    ta.send_control(&serde_json::json!({"type": "hello-over-half-relay"}))
+        .await
+        .expect("a sends");
+    tb.send_control(&serde_json::json!({"type": "hello-back"}))
+        .await
+        .expect("b sends");
+    ta.force_close();
+    tb.force_close();
+    srv.close().await.expect("close");
+}

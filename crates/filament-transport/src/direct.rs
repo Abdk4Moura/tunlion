@@ -1705,18 +1705,22 @@ fn preferred_grace(rtt: std::time::Duration) -> std::time::Duration {
 }
 
 /// The kind of path a connection in the race runs over, best first: rung 1's
-/// candidates from the shared endpoint, then relay to relay through TURN
-/// (design 4.4). A direct path ranks above a relayed one, as it does for
-/// links (peerloop's `path_rank`; its guard test ties the two orders).
+/// candidates from the shared endpoint; one end's plain socket to the other's
+/// relayed address (half relay, one TURN hop, the only shape a relay that
+/// cannot forward between its own allocations carries); relay to relay (two
+/// hops) (design 4.1, 4.4). A direct path ranks above a relayed one, as it
+/// does for links (peerloop's `path_rank`; its guard test ties the two
+/// orders).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RacePath {
     Direct = 0,
-    RelayToRelay = 1,
+    HalfRelay = 1,
+    RelayToRelay = 2,
 }
 
 impl RacePath {
     pub fn relayed(self) -> bool {
-        matches!(self, RacePath::RelayToRelay)
+        matches!(self, RacePath::HalfRelay | RacePath::RelayToRelay)
     }
 }
 
@@ -1853,7 +1857,9 @@ pub struct RaceLeg {
 
 /// A race leg ready to run (see [`RaceLeg`]).
 pub struct LegReady {
-    pub endpoint: Endpoint,
+    /// The endpoint the leg dials and accepts on; `None` dials from the
+    /// race's shared endpoint (a plain socket to a peer's relayed address).
+    pub endpoint: Option<Endpoint>,
     /// Dialed from `endpoint`: the address, the path it is, its route label.
     pub dials: Vec<(SocketAddr, RacePath, &'static str)>,
     /// How many inbound connections `endpoint` accepts, at most one per
@@ -2267,16 +2273,19 @@ pub async fn race_connect_legs(
     let mut streams: Vec<Leg<'_>> = vec![Box::pin(futs.into_iter().collect::<FuturesUnordered<_>>())];
     for leg in legs {
         let handshook = handshook.clone();
+        let shared_ep = endpoint.clone();
         streams.push(Box::pin(
             stream::once(leg.ready)
                 .map(move |ready| {
                     let set: FuturesUnordered<Attempt<'_>> = FuturesUnordered::new();
                     if let Some(r) = ready {
+                        let shared = r.endpoint.is_none();
+                        let ep = r.endpoint.unwrap_or_else(|| shared_ep.clone());
                         for _ in 0..r.accepts {
                             set.push(Box::pin(accept_one(
                                 context,
-                                r.endpoint.clone(),
-                                false,
+                                ep.clone(),
+                                shared,
                                 tkey,
                                 exchange,
                                 r.inbound.clone(),
@@ -2286,8 +2295,8 @@ pub async fn race_connect_legs(
                         for (addr, path, label) in r.dials {
                             set.push(Box::pin(dial_one(
                                 context,
-                                r.endpoint.clone(),
-                                false,
+                                ep.clone(),
+                                shared,
                                 addr,
                                 path,
                                 label,

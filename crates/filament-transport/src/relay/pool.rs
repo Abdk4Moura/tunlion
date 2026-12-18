@@ -1,9 +1,10 @@
 //! The daemon's one TURN allocation (docs/design/quic-over-turn.md 4.1), made
 //! ahead of time so a direct attempt's offer never waits for it.
 //!
-//! [`RelayPool::start`] spawns a keeper: it reads the relay-to-relay capable
-//! servers from `/api/config`, allocates on the first that answers
-//! (`path::allocate_first`), keeps the allocation (its socket refreshes it),
+//! [`RelayPool::start`] spawns a keeper: it reads the relays from
+//! `/api/config`, allocates on the first that answers, in the relays' order
+//! (`servers::relay_groups`: our coturn, then Cloudflare; `path::allocate_first`
+//! within one), keeps the allocation (its socket refreshes it),
 //! and when it is lost reads the config again (fresh credentials) and
 //! allocates anew. Every relayed link of the process rides the current
 //! allocation through its own view. [`RelayPool::current`] never waits: an
@@ -16,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::path::{allocate_first, RelayPath};
-use super::servers::{relay_servers, relay_to_relay_servers, RelayServer};
+use super::servers::{relay_groups, relay_servers, RelayServer};
 
 /// After a round that found no server or no allocation, the next try.
 pub const RETRY_AFTER: Duration = Duration::from_secs(20);
@@ -93,7 +94,7 @@ impl RelayPool {
 
 async fn servers_from_config(context: &crate::TransportContext, server: &str) -> Vec<RelayServer> {
     match crate::net::fetch_config(context, server).await {
-        Ok(cfg) => relay_to_relay_servers(&relay_servers(&cfg.ice_servers)),
+        Ok(cfg) => relay_servers(&cfg.ice_servers),
         Err(_) => Vec::new(),
     }
 }
@@ -109,11 +110,15 @@ async fn keeper(
             Some(s) => s,
             None => servers_from_config(&context, &server).await,
         };
-        let got = if servers.is_empty() {
-            None
-        } else {
-            allocate_first(servers).await
-        };
+        // Our relay first, the next one only when it allocated nothing
+        // (decision 8.2, `relay_groups`).
+        let mut got = None;
+        for group in relay_groups(&servers) {
+            got = allocate_first(group).await;
+            if got.is_some() {
+                break;
+            }
+        }
         let Some(inner) = pool.upgrade() else {
             if let Some(p) = got {
                 let _ = p.socket.release().await;

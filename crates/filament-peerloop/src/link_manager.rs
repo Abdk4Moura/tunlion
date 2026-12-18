@@ -1443,7 +1443,11 @@ mod path_rank_tests {
     #[test]
     fn the_race_and_link_order_rank_paths_alike() {
         use filament_transport::direct::{race_rank, RacePath};
-        let cases = [("direct-quic", RacePath::Direct), ("relay via tunlion", RacePath::RelayToRelay)];
+        let cases = [
+            ("direct-quic", RacePath::Direct),
+            ("relay via cloudflare", RacePath::HalfRelay),
+            ("relay via tunlion", RacePath::RelayToRelay),
+        ];
         for (la, pa) in cases {
             for (lb, pb) in cases {
                 let (a, b) = (link("a", true, la, 1), link("b", true, lb, 1));

@@ -296,13 +296,34 @@ impl RelaySocket {
         let mut v = self.views.lock().expect("views");
         match peer {
             Some(p) => {
-                v.by_peer.insert(p, tx);
+                v.by_peer.insert(p, tx.clone());
             }
-            None => v.any = Some(tx),
+            None => v.any = Some(tx.clone()),
         }
         Arc::new(RelayView {
             sock: self.clone(),
             peer,
+            tx,
+            rx: Mutex::new(rx),
+        })
+    }
+
+    /// A view that receives what a peer sends from any port of these IPs:
+    /// the peer's plain socket dialing our relayed address (the half-relay
+    /// shape), whose port the server sees only when its first packet
+    /// arrives. The first address heard from is pinned to this view, so a
+    /// later view for the same IP does not take its packets. Add the peer's
+    /// relayed address with [`RelayView::receive_from`] once it is known.
+    pub fn view_from(self: &Arc<Self>, ips: &[IpAddr]) -> Arc<RelayView> {
+        let (tx, rx) = mpsc::channel(VIEW_QUEUE);
+        let mut v = self.views.lock().expect("views");
+        for ip in ips {
+            v.by_ip.insert(*ip, tx.clone());
+        }
+        Arc::new(RelayView {
+            sock: self.clone(),
+            peer: None,
+            tx,
             rx: Mutex::new(rx),
         })
     }
@@ -342,7 +363,13 @@ impl RelaySocket {
     /// Hand a peer's datagram to the view that receives it; dropped when the
     /// view's queue is full or nothing receives it, as UDP would.
     fn deliver(&self, from: SocketAddr, data: Vec<u8>) {
-        let v = self.views.lock().expect("views");
+        let mut v = self.views.lock().expect("views");
+        if !v.by_peer.contains_key(&from) {
+            if let Some(tx) = v.by_ip.get(&from.ip()).cloned() {
+                // Pin the address to the view that took it (`view_from`).
+                v.by_peer.insert(from, tx);
+            }
+        }
         let tx = v.by_peer.get(&from).or(v.any.as_ref());
         if let Some(tx) = tx {
             let _ = tx.try_send((from, data));
@@ -356,6 +383,8 @@ const VIEW_QUEUE: usize = 1024;
 #[derive(Default)]
 struct Views {
     by_peer: HashMap<SocketAddr, mpsc::Sender<(SocketAddr, Vec<u8>)>>,
+    /// A view for a peer's plain socket, by IP (`RelaySocket::view_from`).
+    by_ip: HashMap<IpAddr, mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     any: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
 }
 
@@ -415,6 +444,8 @@ async fn reader(io: Arc<UdpSocket>, sock: Weak<RelaySocket>, mut stop: oneshot::
 pub struct RelayView {
     sock: Arc<RelaySocket>,
     peer: Option<SocketAddr>,
+    /// This view's queue, to register more addresses for it.
+    tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     rx: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
 }
 
@@ -433,16 +464,29 @@ impl RelayView {
     pub fn socket(&self) -> &Arc<RelaySocket> {
         &self.sock
     }
+
+    /// Receive what `addr` sends too (a peer's relayed address learned
+    /// after the view was made).
+    pub fn receive_from(&self, addr: SocketAddr) {
+        self.sock
+            .views
+            .lock()
+            .expect("views")
+            .by_peer
+            .insert(addr, self.tx.clone());
+    }
 }
 
 impl Drop for RelayView {
+    /// Unregister every address this view receives from, and only where a
+    /// later view has not taken it over.
     fn drop(&mut self) {
         let mut v = self.sock.views.lock().expect("views");
-        match self.peer {
-            Some(p) => {
-                v.by_peer.remove(&p);
-            }
-            None => v.any = None,
+        let mine = |tx: &mpsc::Sender<(SocketAddr, Vec<u8>)>| tx.same_channel(&self.tx);
+        v.by_peer.retain(|_, tx| !mine(tx));
+        v.by_ip.retain(|_, tx| !mine(tx));
+        if v.any.as_ref().is_some_and(mine) {
+            v.any = None;
         }
     }
 }

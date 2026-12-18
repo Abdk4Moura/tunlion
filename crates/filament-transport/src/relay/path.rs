@@ -53,12 +53,20 @@ impl RelayPath {
     /// `RelaySocket::view`), configured as the direct race's endpoints are
     /// (`direct::bind_endpoint`).
     pub fn endpoint(&self, peer: Option<SocketAddr>) -> anyhow::Result<quinn::Endpoint> {
+        self.endpoint_on(self.socket.view(peer))
+    }
+
+    /// A quinn endpoint over `view`, a view of this allocation.
+    pub fn endpoint_on(
+        &self,
+        view: Arc<super::socket::RelayView>,
+    ) -> anyhow::Result<quinn::Endpoint> {
         let runtime =
             quinn::default_runtime().ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
         let mut ep = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(crate::direct::server_config()?),
-            self.socket.view(peer),
+            view,
             runtime,
         )?;
         ep.set_default_client_config(crate::direct::client_config()?);

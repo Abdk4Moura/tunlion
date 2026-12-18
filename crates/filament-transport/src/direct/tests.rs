@@ -808,6 +808,11 @@ fn race_rank_puts_every_direct_connection_above_every_relayed_one() {
         }
         assert!(race_rank(RacePath::Direct, true) < race_rank(RacePath::Direct, false));
     }
+    for d in [true, false] {
+        for r in [true, false] {
+            assert!(race_rank(RacePath::HalfRelay, d) < race_rank(RacePath::RelayToRelay, r), "one relay hop before two");
+        }
+    }
     assert_eq!(race_rank(RacePath::Direct, true), 0, "the one connection taken at once");
     let ms = std::time::Duration::from_millis;
     assert_eq!(hold_grace(RacePath::RelayToRelay, ms(1)), RELAY_GRACE);
