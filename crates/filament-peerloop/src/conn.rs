@@ -1009,6 +1009,8 @@ pub struct Conn {
     /// Moves whenever a link's verdict changes or a link leaves: what the
     /// overlay route ([`Conn::l3_route_link`]) is derived again on.
     link_epoch: u64,
+    /// Warm exec requests held for a link still in flight (`hold_exec`).
+    held_execs: std::sync::Mutex<HeldExecs>,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1306,11 +1308,63 @@ impl Conn {
 /// past this is not about to prove anything.
 pub const PROOF_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// The miss a warm request gets while a live daemon link is still proving
-/// which device it is: the target may be behind it. A client may ask again
-/// for a short while (`exec`: up to 3 s) before falling back. It starts with
-/// `no warm path` so an older client takes it as a plain miss.
-pub const WARM_MISS_PROVING: &str = "no warm path: a live link is still proving its key";
+/// How long the daemon holds a warm exec request for a link still in flight
+/// before it answers "no warm path" (the client's reply wait is 15 s).
+pub const WARM_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The requests held, and the link epoch they were last checked at.
+#[derive(Default)]
+struct HeldExecs {
+    held: Vec<crate::control::Req>,
+    checked_at: u64,
+}
+
+impl Conn {
+    /// Hold a warm exec request for a link that is still in flight. It is
+    /// served again (`take_ready_execs`) when a warm path exists or the
+    /// in-flight link is gone, and given up on at `WARM_HOLD`.
+    pub fn hold_exec(&self, mut req: crate::control::Req) {
+        if let crate::control::ReqKind::Exec { hold_until, .. } = &mut req.kind {
+            hold_until.get_or_insert_with(|| Instant::now() + WARM_HOLD);
+        }
+        let mut held = self.held_execs.lock().unwrap_or_else(|e| e.into_inner());
+        held.held.push(req);
+        // Checked at the epoch the caller saw it in flight at.
+        held.checked_at = self.link_epoch;
+    }
+
+    /// How many requests are held for a link in flight.
+    pub fn held_exec_count(&self) -> usize {
+        self.held_execs.lock().unwrap_or_else(|e| e.into_inner()).held.len()
+    }
+
+    /// The held requests that can be served again now: a warm path to their
+    /// peer exists, nothing is in flight any more, or the hold ran out.
+    pub fn take_ready_execs(&self, now: Instant) -> Vec<crate::control::Req> {
+        let mut guard = self.held_execs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.held.is_empty() {
+            return Vec::new();
+        }
+        // Looked at again when a link's own state moved (its verdict changed,
+        // a link left, its key or caps arrived: the link epoch) or a hold's
+        // deadline came, and not otherwise.
+        let deadline = guard.held.iter().any(|req| matches!(&req.kind,
+            crate::control::ReqKind::Exec { hold_until: Some(u), .. } if now >= *u));
+        if guard.checked_at == self.link_epoch && !deadline {
+            return Vec::new();
+        }
+        guard.checked_at = self.link_epoch;
+        let in_flight = proof_in_flight(self, now);
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut guard.held).into_iter().partition(|req| match &req.kind {
+            crate::control::ReqKind::Exec { peer, hold_until, .. } => {
+                !in_flight || hold_until.is_some_and(|u| now >= u) || warm_link_for(self, peer).is_some()
+            }
+            _ => true,
+        });
+        guard.held = waiting;
+        ready
+    }
+}
 
 /// Is a live link to a device's daemon still proving which device it is? A
 /// link re-made after a network change is live seconds before its identity
@@ -1412,6 +1466,7 @@ impl Conn {
     pub fn note_announced_key(&mut self, pid: &str, key: [u8; 32]) {
         if let Some(l) = self.links.get_mut(pid) {
             l.announced_device_pub = Some(key);
+            self.bump_link_epoch();
         }
     }
 
@@ -1422,6 +1477,7 @@ impl Conn {
         if let Some(l) = self.links.get_mut(pid) {
             if l.identity_device_pub.is_none() {
                 l.bind_mesh_member_key(key);
+                self.bump_link_epoch();
             }
         }
     }
@@ -1433,6 +1489,7 @@ impl Conn {
         if caps["daemon"].as_bool() == Some(true) {
             if let Some(l) = self.links.get_mut(pid) {
                 l.peer_daemon = true;
+                self.bump_link_epoch();
             }
         }
     }
@@ -1558,10 +1615,14 @@ fn with_link_observations<R>(
             identity_known: l.trusted || l.identity_binding == BindingStrength::Proven,
             lan_device_name: lan_device_name.as_deref(),
             has_transport: l.transport.is_some(),
-            // Placement reads the manager verdict: Up only. An Up link's
+            // Placement reads the manager verdict: Up, or Suspect (a missed
+            // heartbeat means keep going; only Down is lost). An Up link's
             // last ACK is younger than the suspect bound, inside the
             // relay stale window, so its observed idle is 0.
-            alive: conn.link_liveness(pid).answering(),
+            alive: {
+                let v = conn.link_liveness(pid);
+                v.answering() || v == crate::link_manager::liveness::Liveness::Suspect
+            },
             direct: l.direct,
             idle_ms: if conn.link_liveness(pid).answering() {
                 0
@@ -1616,6 +1677,7 @@ impl Conn {
             pass_gap: heartbeat::PassGap::default(),
             verdict_board: VerdictBoard::default(),
             link_epoch: 0,
+            held_execs: std::sync::Mutex::new(HeldExecs::default()),
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,

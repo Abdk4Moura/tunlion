@@ -71,6 +71,10 @@ pub enum ReqKind {
         ask: Option<crate::consent::Ask>,
         /// The account asked for (`account@device`); the acceptor decides.
         account: Option<String>,
+        /// When the daemon stops holding this request for a link that is
+        /// still in flight (set by the daemon the first time it holds it; a
+        /// client never sends it).
+        hold_until: Option<filament_transport::clock::Instant>,
     },
     /// Carry a one-shot `send` over the daemon's existing direct link to `peer`
     /// (see `l2::warm_send`). `ids` are the transfer ids the client will offer;
