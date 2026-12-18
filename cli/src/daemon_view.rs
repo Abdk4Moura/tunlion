@@ -35,23 +35,16 @@ pub(crate) struct View {
     pub records: Vec<Value>,
 }
 
+const STANDINGS: [Standing; 4] = [Standing::InMesh, Standing::Frozen, Standing::Removed, Standing::Outside];
+
+/// The wire word of a standing: a cut one by its one word
+/// ([`Standing::word`]), the two uncut ones by theirs.
 fn word(s: Standing) -> &'static str {
-    match s {
-        Standing::InMesh => "in-mesh",
-        Standing::Frozen => "frozen",
-        Standing::Removed => "removed",
-        Standing::Outside => "outside",
-    }
+    s.word().unwrap_or(if matches!(s, Standing::InMesh) { "in-mesh" } else { "outside" })
 }
 
 fn standing_of_word(w: &str) -> Option<Standing> {
-    Some(match w {
-        "in-mesh" => Standing::InMesh,
-        "frozen" => Standing::Frozen,
-        "removed" => Standing::Removed,
-        "outside" => Standing::Outside,
-        _ => return None,
-    })
+    STANDINGS.into_iter().find(|s| word(*s) == w)
 }
 
 fn key_of(hex_key: &str) -> Option<[u8; 32]> {
