@@ -257,6 +257,40 @@ impl ReadLost {
 }
 
 impl StoreDone {
+    /// The variant's name, for a mark that names a slow application.
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "fleet")]
+            StoreDone::FleetIndexed { .. } => "FleetIndexed",
+            StoreDone::LanLearned { .. } => "LanLearned",
+            StoreDone::LanDialPlanned { .. } => "LanDialPlanned",
+            StoreDone::CtlRead { .. } => "CtlRead",
+            StoreDone::ArmGateRead { .. } => "ArmGateRead",
+            StoreDone::FactsRefreshed { .. } => "FactsRefreshed",
+            StoreDone::HeldRead { .. } => "HeldRead",
+            StoreDone::DevicesScanned { .. } => "DevicesScanned",
+            StoreDone::WarmRead { .. } => "WarmRead",
+            StoreDone::ReadLost { .. } => "ReadLost",
+            StoreDone::Departed { .. } => "Departed",
+            StoreDone::CertRenewed { .. } => "CertRenewed",
+            StoreDone::CertAdopted { .. } => "CertAdopted",
+            StoreDone::ProvisionalCleared { .. } => "ProvisionalCleared",
+            StoreDone::IdentityExposed { .. } => "IdentityExposed",
+            StoreDone::Swept { .. } => "Swept",
+            StoreDone::RecvCompleted { .. } => "RecvCompleted",
+            StoreDone::GossipApplied { .. } => "GossipApplied",
+            StoreDone::GossipOutbound { .. } => "GossipOutbound",
+            StoreDone::Recorded { .. } => "Recorded",
+            StoreDone::AccessTick { .. } => "AccessTick",
+            StoreDone::AccessSynced { .. } => "AccessSynced",
+            StoreDone::ReconfigureSynced { .. } => "ReconfigureSynced",
+            StoreDone::AuthKeyHandled { .. } => "AuthKeyHandled",
+            StoreDone::AuthKeyDeparted { .. } => "AuthKeyDeparted",
+            #[cfg(feature = "mesh")]
+            StoreDone::L3AnnounceChecked { .. } => "L3AnnounceChecked",
+        }
+    }
+
     /// Did the job that finished change what the loop's facts hold, so they
     /// are rebuilt on the next pass? The reads, and the facts' own rebuild,
     /// change nothing.

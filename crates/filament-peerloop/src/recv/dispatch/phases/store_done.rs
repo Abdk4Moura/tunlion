@@ -8,6 +8,25 @@ use super::*;
 /// CLI) can be on the loop.
 const FACTS_EVERY: Duration = Duration::from_secs(1);
 
+/// Marks (`TUNLION_TEST_LATMARK`) one finished lane job's application on
+/// the loop when it took more than a few ms.
+struct ApplyMark(&'static str, Instant);
+
+impl ApplyMark {
+    fn new(label: &'static str) -> Self {
+        Self(label, Instant::now())
+    }
+}
+
+impl Drop for ApplyMark {
+    fn drop(&mut self) {
+        let took = self.1.elapsed();
+        if took >= Duration::from_millis(5) {
+            crate::test_hooks::latmark(&format!("exec applied {} {}ms", self.0, took.as_millis()));
+        }
+    }
+}
+
 impl RecvLoop<'_> {
     /// Queue the rebuild of the loop's store facts on the store lane, no more
     /// often than `FACTS_EVERY` (budget phase `facts`).
@@ -150,6 +169,8 @@ impl RecvLoop<'_> {
             if done.marks_facts_due() {
                 *facts_read = None;
             }
+            // A gate names an application that holds the loop (test hooks).
+            let _applying = ApplyMark::new(done.label());
             match done {
                 #[cfg(feature = "mesh")]
                 StoreDone::L3AnnounceChecked(checked) => {
