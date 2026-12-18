@@ -8945,11 +8945,11 @@ mod tests {
         assert!(after.subject_cut && !after.counts(), "{after:?}");
     }
 
-    /// Owner-run: a removed (or reset) device's owner credential stayed listed
-    /// live. Removing the device retires every credential held on it, in the
-    /// same batch, signed by the phrase doing the removal.
+    /// Owner-run: a reset device's owner credential stays listed live until
+    /// the device is removed. Removing the device cuts every credential held
+    /// on it, with no CredRm of its own (driven on real binaries too).
     #[test]
-    fn removing_a_device_retires_the_owner_credentials_held_on_it() {
+    fn removing_a_device_cuts_the_owner_credentials_held_on_it() {
         let dir = TempDir::new("remove-retires-credentials");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
@@ -8977,23 +8977,13 @@ mod tests {
         ps.insert_signed(&sign_phrase(&phrase, Object::CredAdd { cred: cred(mac_owner_pub, mac_dev) })).unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::CredAdd { cred: cred(other_owner_pub, other_dev) })).unwrap();
 
-        let retired = crate::owner_plan::retired_credentials(&ps, &srv_dev, &mac_dev);
-        assert_eq!(retired, vec![PublicKey::ed25519(mac_owner_pub)], "only the credential held on that device");
-
-        let objects = crate::owner_plan::removal_objects(mac_dev, &retired, &[], &[]);
-        assert!(matches!(objects[0], Object::Remove { .. }));
-        assert!(matches!(&objects[1], Object::CredRm { key, keep } if *key == PublicKey::ed25519(mac_owner_pub) && keep.is_empty()));
-        assert!(crate::owner_plan::needs_rank2(&objects), "a credential removal is rank 2");
-        for o in &objects {
-            ps.insert_signed(&sign_phrase(&phrase, o.clone())).unwrap();
-        }
+        ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: mac_dev })).unwrap();
         let b = ps.bridge(Some(&srv_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
         let e = Engine::new(&b.objects, &b.local, &b.world, 100);
         let (live, _) = e.credential(&cred_id(&PublicKey::ed25519(mac_owner_pub)));
-        assert!(!live, "the removed device's credential is retired");
+        assert!(!live, "the removed device's credential is cut");
         let (other_live, _) = e.credential(&cred_id(&PublicKey::ed25519(other_owner_pub)));
         assert!(other_live, "another device's credential is untouched");
-        assert!(crate::owner_plan::retired_credentials(&ps, &srv_dev, &mac_dev).is_empty(), "nothing left to retire");
     }
 
     #[test]
