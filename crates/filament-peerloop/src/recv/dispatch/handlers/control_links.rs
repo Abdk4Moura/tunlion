@@ -1027,14 +1027,40 @@ mod audit_record_tests {
     /// audit only (`access_store::changes_decisions`): it does not make the
     /// loop rebuild its facts. It did, after every warm exec: a full reread
     /// of the store and the wanted files on the daemon that served it.
+    /// This device, with a key it signs with.
+    struct SigningHost {
+        dir: std::path::PathBuf,
+        key: tunlion_owner_proof::phrase::PhraseKey,
+    }
+
+    impl HostServices for SigningHost {
+        fn settings_get_str(&self, key: &str) -> Option<String> { crate::host::NoHost.settings_get_str(key) }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
+        fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
+        fn rejoin_unwarned(&self) -> std::time::Duration { crate::host::NoHost.rejoin_unwarned() }
+        fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
+        fn relay_forbidden(&self) -> bool { crate::host::NoHost.relay_forbidden() }
+        fn channel_of(&self, secret: &str) -> String { crate::host::NoHost.channel_of(secret) }
+        fn fleet_rv_present(&self) -> bool { false }
+        fn config_dir(&self) -> std::path::PathBuf { self.dir.clone() }
+        fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { self.key.public_key().device_key() }
+        fn device_sign_bytes(&self, msg: &[u8]) -> Result<[u8; 64], String> { Ok(self.key.sign(msg)) }
+        fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
+    }
+
     #[tokio::test]
     async fn an_audit_record_does_not_make_the_facts_due() {
         use crate::access_gate::test_store::TestMesh;
-        const ME: [u8; 32] = [0x51; 32];
         const PEER: [u8; 32] = [0x52; 32];
-        let m = TestMesh::new(ME, &[PEER]);
-        let host: Arc<dyn HostServices> =
-            Arc::new(crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME });
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let key = phrase.signing_key();
+        let me = key.public_key().device_key().unwrap();
+        let m = TestMesh::new(me, &[PEER]);
+        let ps = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap();
+        ps.activate_for(&me).unwrap();
+        let objects = ps.store().iter().count();
+        drop(ps);
+        let host: Arc<dyn HostServices> = Arc::new(SigningHost { dir: m.dir.clone(), key });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let lane = StoreLane::start(tx);
         let cache = crate::access_store::SharedAccessStore::new();
@@ -1042,6 +1068,8 @@ mod audit_record_tests {
         record_access_history_with(&host, &lane, &cache, &log, Vec::new(), PEER, "shell", "allowed");
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.expect("the job finished");
         let done = lane.take_done();
+        let after = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap().store().iter().count();
+        assert_eq!(after, objects + 1, "a History record was appended");
         assert_eq!(done.len(), 1, "one result");
         assert!(!done[0].marks_facts_due(), "an audit record made the loop's facts due");
     }
