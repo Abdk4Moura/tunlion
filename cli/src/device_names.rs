@@ -60,6 +60,9 @@ pub(crate) fn key_members_here() -> Vec<filament_peerloop::authkey_access::KeyMe
 /// this device holds no active access store.
 pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
     use filament_peerloop::access_store::{is_owner_enrolled, owner_enrolled_devices, PersistentAccessStore};
+    if let Some(view) = crate::daemon_view::get() {
+        return view.enrolled_members.clone();
+    }
     let now = crate::identity::now_secs();
     // A look never makes this device's key: no key, no owner devices to list.
     let Some(me) = crate::overlay::existing_pubkey_bytes() else { return Vec::new() };
@@ -83,6 +86,9 @@ pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
 /// holds no access store: it has no opinion.
 pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::Standing {
     use filament_peerloop::access_store::{standing_of, PersistentAccessStore, Standing};
+    if let Some(view) = crate::daemon_view::get() {
+        return view.standing(key);
+    }
     let now = crate::identity::now_secs();
     let me = crate::overlay::existing_pubkey_bytes();
     let read = |ps: &PersistentAccessStore| standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now);
@@ -212,6 +218,9 @@ pub(crate) fn named_standing_refusal(name: &str) -> Option<String> {
 /// a device announces about itself over a link is never one.
 pub(crate) fn given_names_here() -> std::collections::HashMap<[u8; 32], String> {
     use filament_peerloop::access_store::{owner_given_names, PersistentAccessStore};
+    if let Some(view) = crate::daemon_view::get() {
+        return view.given_names.clone();
+    }
     let now = crate::identity::now_secs();
     let me = crate::overlay::existing_pubkey_bytes();
     let read = |ps: &PersistentAccessStore| -> std::collections::HashMap<[u8; 32], String> {
@@ -363,6 +372,9 @@ pub(crate) fn is_mesh_member_key(key: &[u8; 32]) -> bool {
 }
 
 fn member_keys_here() -> Vec<[u8; 32]> {
+    if let Some(view) = crate::daemon_view::get() {
+        return union_member_keys(&view.enrolled_members, &view.key_member_keys);
+    }
     let keys: Vec<[u8; 32]> = key_members_here().iter().map(|m| m.device).collect();
     union_member_keys(&enrolled_members_here(), &keys)
 }
@@ -512,6 +524,9 @@ pub(crate) async fn links_for(cmd: &Cmd) -> Option<serde_json::Value> {
         return None;
     }
     let warm = crate::ctl::try_list_warm().await;
+    // The daemon's answers about this device's access store, so this command
+    // reads none of it itself (daemon_view.rs).
+    crate::daemon_view::install(warm.as_ref());
     // What the daemon was refused is part of why a device is not found: kept for
     // the unknown-device answer (`identity_state::require_known_device`).
     let _ = DAEMON_REFUSALS.set(crate::daemon_health::refused_links(warm.as_ref()).unwrap_or_default());

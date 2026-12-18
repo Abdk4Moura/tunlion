@@ -152,7 +152,15 @@ pub(crate) fn install(reply: Option<&Value>) {
 
 /// The daemon's answers this command took, if any.
 pub(crate) fn get() -> Option<&'static View> {
-    None
+    #[cfg(test)]
+    {
+        if let Some(v) = TEST_VIEW.with(|t| *t.borrow()) {
+            return Some(v);
+        }
+        return None;
+    }
+    #[cfg(not(test))]
+    VIEW.get()
 }
 
 /// Install answers for the calling test's thread only.
