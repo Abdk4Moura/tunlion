@@ -1,80 +1,549 @@
 //! A TURN allocation as quinn's UDP socket (docs/design/quic-over-turn.md,
-//! 4.1 and 4.2). Not built yet: the gate in `socket_tests` is red.
+//! 4.1 and 4.2).
+//!
+//! quinn sees an ordinary socket whose local address is our relayed address and
+//! whose peers are addressed by their own addresses (a peer's relayed address,
+//! or the plain address of a peer that sends to ours). Underneath, every QUIC
+//! datagram is one ChannelData message to the TURN server:
+//!
+//! - `try_send` frames the datagram for the channel bound to its destination.
+//!   A destination with no channel yet has its packets held (at most
+//!   [`HELD_MAX`]) while the control task binds one, then sent in order. Never a
+//!   Send indication: its 36 bytes would break the MTU budget (4.2).
+//! - `poll_recv` is the socket's only reader. ChannelData becomes a datagram
+//!   from the channel's peer; a Data indication (a peer we permitted but have no
+//!   channel for, typically the first packets of a peer dialing our relayed
+//!   address) becomes a datagram from its sender and starts a binding for it;
+//!   a STUN response goes to the control transaction waiting for it.
+//! - The control task owns the [`Session`]: it binds channels, installs
+//!   permissions, refreshes the allocation at half its lifetime, rebinds
+//!   channels and permissions before they lapse, and releases the allocation.
+//!
+//! Control answers arrive through `poll_recv`, so the socket must be under a
+//! quinn `Endpoint` (whose driver always polls it) before [`RelaySocket::permit`],
+//! [`RelaySocket::bind`] or [`RelaySocket::release`] is awaited.
+//!
+//! Loss of the allocation latches [`RelaySocket::lost`]: a refresh or rebind the
+//! server refused or never answered, or the server's port refusing our packets.
+//! The link above reads it as a dead path (4.7).
+//!
+//! No ECN (a TURN server does not carry it between its legs), one datagram per
+//! send and receive (no GSO or GRO), and `may_fragment` is true unless the
+//! server granted DONT-FRAGMENT, which also decides whether quinn runs path MTU
+//! discovery at all.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{ready, Context, Poll};
+use std::time::Duration;
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
+use tokio::io::ReadBuf;
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+use webrtc::stun::message::{
+    Message, Setter, METHOD_CHANNEL_BIND, METHOD_CREATE_PERMISSION, METHOD_REFRESH,
+};
+use webrtc::turn::proto::lifetime::Lifetime;
 
-use super::turn_client::{Credentials, TurnError};
+use super::turn_client::{
+    channel_bind_attrs, decode_channel_data, encode_channel_data, granted_lifetime,
+    parse_data_indication, parse_response, permission_attrs, Allocation, Credentials, Session,
+    TurnClient, TurnError, CHANNEL_DATA_HEADER, FIRST_CHANNEL, RTO,
+};
 
-pub struct RelaySocket;
+/// Packets held for one destination while its channel is being bound.
+pub const HELD_MAX: usize = 64;
+/// The last channel number this socket hands out (RFC 8656 allows up to 0x4FFF).
+const LAST_CHANNEL: u16 = 0x4FFF;
+/// A channel binding lasts 10 minutes; rebind at 5 (the turn crate's choice).
+const REBIND_EVERY: Duration = Duration::from_secs(300);
+/// A permission lasts 5 minutes; reinstall at 4.
+const REPERMIT_EVERY: Duration = Duration::from_secs(240);
 
-impl fmt::Debug for RelaySocket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RelaySocket")
+enum Cmd {
+    /// Bind a channel to this peer (from `try_send` or an indication).
+    Bind(SocketAddr),
+    /// Bind a channel to this peer and say when it is done.
+    BindNow(SocketAddr, oneshot::Sender<Result<(), TurnError>>),
+    Permit(Vec<IpAddr>, oneshot::Sender<Result<(), TurnError>>),
+    Release(oneshot::Sender<Result<(), TurnError>>),
+    Check(oneshot::Sender<Result<(), TurnError>>),
+}
+
+#[derive(Default)]
+struct Channels {
+    by_peer: HashMap<SocketAddr, u16>,
+    by_number: HashMap<u16, SocketAddr>,
+    /// Packets waiting for a channel, by destination. A key here means a bind
+    /// is in flight for it.
+    held: HashMap<SocketAddr, Vec<Vec<u8>>>,
+    next: u16,
+}
+
+impl Channels {
+    fn number_for(&mut self, peer: SocketAddr) -> Option<u16> {
+        if let Some(n) = self.by_peer.get(&peer) {
+            return Some(*n);
+        }
+        let n = if self.next == 0 {
+            FIRST_CHANNEL
+        } else {
+            self.next
+        };
+        if n > LAST_CHANNEL {
+            return None;
+        }
+        self.next = n + 1;
+        Some(n)
     }
 }
 
-fn not_built() -> TurnError {
-    TurnError::Protocol("the relay socket is not built yet".into())
+/// See the module docs.
+pub struct RelaySocket {
+    io: UdpSocket,
+    server: SocketAddr,
+    allocation: Allocation,
+    channels: Mutex<Channels>,
+    waiters: Mutex<HashMap<[u8; 12], oneshot::Sender<Message>>>,
+    control: mpsc::UnboundedSender<Cmd>,
+    lost: AtomicBool,
+    why: Mutex<Option<String>>,
+}
+
+impl fmt::Debug for RelaySocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelaySocket")
+            .field("server", &self.server)
+            .field("relayed", &self.allocation.relayed)
+            .field("lost", &self.lost())
+            .finish_non_exhaustive()
+    }
 }
 
 impl RelaySocket {
+    /// Allocate a UDP relay on `server` and wrap it. Asks for DONT-FRAGMENT
+    /// and allocates without it when the server refuses with 420.
     pub async fn allocate(
         server: SocketAddr,
         creds: Credentials,
     ) -> Result<Arc<RelaySocket>, TurnError> {
-        let _ = (server, creds);
-        Err(not_built())
+        let mut client = TurnClient::connect(server, creds).await?;
+        let allocation = match client.allocate(true, None).await {
+            Err(TurnError::Refused { code: 420, .. }) => client.allocate(false, None).await?,
+            other => other?,
+        };
+        let (io, session, _early) = client.into_parts();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sock = Arc::new(RelaySocket {
+            io,
+            server,
+            allocation,
+            channels: Mutex::new(Channels::default()),
+            waiters: Mutex::new(HashMap::new()),
+            control: tx,
+            lost: AtomicBool::new(false),
+            why: Mutex::new(None),
+        });
+        tokio::spawn(control(
+            Arc::downgrade(&sock),
+            session,
+            rx,
+            allocation.lifetime,
+        ));
+        Ok(sock)
     }
+
+    /// Our relayed address: what peers send to.
     pub fn relayed(&self) -> SocketAddr {
-        unimplemented!()
+        self.allocation.relayed
     }
+
+    /// The TURN server this allocation is on.
+    pub fn server(&self) -> SocketAddr {
+        self.server
+    }
+
+    /// Whether the server granted DONT-FRAGMENT.
     pub fn dont_fragment(&self) -> bool {
-        unimplemented!()
+        self.allocation.dont_fragment
     }
+
+    /// The allocation is gone (see the module docs). Never unlatches.
     pub fn lost(&self) -> bool {
-        unimplemented!()
+        self.lost.load(Ordering::Relaxed)
     }
+
+    /// Why it was lost, once it was.
     pub fn lost_reason(&self) -> Option<String> {
-        unimplemented!()
+        self.why.lock().expect("why").clone()
     }
-    pub async fn permit(&self, _ips: Vec<IpAddr>) -> Result<(), TurnError> {
-        Err(not_built())
+
+    /// Install permissions for these peer IPs: a peer that will send to our
+    /// relayed address from a port we do not know yet.
+    pub async fn permit(&self, ips: Vec<IpAddr>) -> Result<(), TurnError> {
+        self.ask(|tx| Cmd::Permit(ips, tx)).await
     }
+
+    /// Bind a channel to `peer` now, before the first packet to it.
+    pub async fn bind(&self, peer: SocketAddr) -> Result<(), TurnError> {
+        if self
+            .channels
+            .lock()
+            .expect("channels")
+            .by_peer
+            .contains_key(&peer)
+        {
+            return Ok(());
+        }
+        self.ask(|tx| Cmd::BindNow(peer, tx)).await
+    }
+
+    /// Ask the server whether the allocation is still there, by refreshing it
+    /// now. A refusal or no answer latches [`Self::lost`]. For a path that went
+    /// quiet: the server never says it dropped an allocation.
     pub async fn check(&self) -> Result<(), TurnError> {
-        Err(not_built())
+        self.ask(Cmd::Check).await
     }
+
+    /// Release the allocation (Refresh with lifetime 0). The socket is lost
+    /// afterwards.
     pub async fn release(&self) -> Result<(), TurnError> {
-        Err(not_built())
+        self.ask(Cmd::Release).await
     }
-    pub fn channel(&self, _peer: SocketAddr) -> Option<u16> {
-        None
+
+    /// The channel number bound to `peer`, if any.
+    pub fn channel(&self, peer: SocketAddr) -> Option<u16> {
+        self.channels
+            .lock()
+            .expect("channels")
+            .by_peer
+            .get(&peer)
+            .copied()
+    }
+
+    async fn ask(
+        &self,
+        cmd: impl FnOnce(oneshot::Sender<Result<(), TurnError>>) -> Cmd,
+    ) -> Result<(), TurnError> {
+        let (tx, rx) = oneshot::channel();
+        self.control
+            .send(cmd(tx))
+            .map_err(|_| TurnError::Io("relay control task ended".into()))?;
+        rx.await
+            .map_err(|_| TurnError::Io("relay control task ended".into()))?
+    }
+
+    fn mark_lost(&self, why: String) {
+        if !self.lost.swap(true, Ordering::Relaxed) {
+            *self.why.lock().expect("why") = Some(why);
+        }
+    }
+
+    /// Ask the control task for a channel to `peer` unless one is bound or in
+    /// flight.
+    fn want_channel(&self, peer: SocketAddr) {
+        let mut ch = self.channels.lock().expect("channels");
+        if ch.by_peer.contains_key(&peer) || ch.held.contains_key(&peer) {
+            return;
+        }
+        ch.held.insert(peer, Vec::new());
+        let _ = self.control.send(Cmd::Bind(peer));
     }
 }
 
 impl AsyncUdpSocket for RelaySocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        unimplemented!()
+        Box::pin(Poller(self))
     }
-    fn try_send(&self, _t: &Transmit) -> io::Result<()> {
-        Err(io::Error::other("not built"))
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        if self.lost() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "TURN allocation lost",
+            ));
+        }
+        let dest = transmit.destination;
+        let channel = {
+            let mut ch = self.channels.lock().expect("channels");
+            match ch.by_peer.get(&dest) {
+                Some(n) => *n,
+                None => {
+                    let first = !ch.held.contains_key(&dest);
+                    let held = ch.held.entry(dest).or_default();
+                    if held.len() < HELD_MAX {
+                        held.push(transmit.contents.to_vec());
+                    }
+                    drop(ch);
+                    if first {
+                        let _ = self.control.send(Cmd::Bind(dest));
+                    }
+                    return Ok(());
+                }
+            }
+        };
+        let mut out = Vec::with_capacity(CHANNEL_DATA_HEADER + transmit.contents.len());
+        encode_channel_data(channel, transmit.contents, &mut out);
+        self.io.try_send(&out).map(|_| ())
     }
+
     fn poll_recv(
         &self,
-        _cx: &mut Context,
-        _b: &mut [IoSliceMut<'_>],
-        _m: &mut [RecvMeta],
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        Poll::Pending
+        let buf: &mut [u8] = &mut bufs[0];
+        loop {
+            let n = {
+                let mut rb = ReadBuf::new(&mut *buf);
+                match ready!(self.io.poll_recv(cx, &mut rb)) {
+                    Ok(()) => rb.filled().len(),
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                        // The server's port refused us: nothing there any more.
+                        self.mark_lost(format!("TURN server {} refused: {e}", self.server));
+                        continue;
+                    }
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            };
+            if let Some((number, data)) = decode_channel_data(&buf[..n]) {
+                let len = data.len();
+                let peer = self
+                    .channels
+                    .lock()
+                    .expect("channels")
+                    .by_number
+                    .get(&number)
+                    .copied();
+                let Some(peer) = peer else { continue };
+                buf.copy_within(CHANNEL_DATA_HEADER..CHANNEL_DATA_HEADER + len, 0);
+                meta[0] = RecvMeta {
+                    addr: peer,
+                    len,
+                    stride: len,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                return Poll::Ready(Ok(1));
+            }
+            if let Some((from, data)) = parse_data_indication(&buf[..n]) {
+                let len = data.len();
+                buf[..len].copy_from_slice(&data);
+                self.want_channel(from);
+                meta[0] = RecvMeta {
+                    addr: from,
+                    len,
+                    stride: len,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                return Poll::Ready(Ok(1));
+            }
+            if let Some(res) = parse_response(&buf[..n]) {
+                if let Some(w) = self
+                    .waiters
+                    .lock()
+                    .expect("waiters")
+                    .remove(&res.transaction_id.0)
+                {
+                    let _ = w.send(res);
+                }
+            }
+        }
     }
+
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        Err(io::Error::other("not built"))
+        Ok(self.allocation.relayed)
+    }
+
+    fn may_fragment(&self) -> bool {
+        !self.allocation.dont_fragment
+    }
+}
+
+#[derive(Debug)]
+struct Poller(Arc<RelaySocket>);
+
+impl UdpPoller for Poller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        self.0.io.poll_send_ready(cx)
+    }
+}
+
+/// One request through the socket: the answer arrives via `poll_recv`.
+async fn transact(
+    sock: &RelaySocket,
+    session: &mut Session,
+    method: webrtc::stun::message::Method,
+    attrs: Vec<Box<dyn Setter + Send>>,
+) -> Result<Message, TurnError> {
+    let name = super::turn_client::method_name(method);
+    let mut retries = 0;
+    loop {
+        let msg = session.build(method, &attrs)?;
+        let id = msg.transaction_id.0;
+        let (tx, mut rx) = oneshot::channel();
+        sock.waiters.lock().expect("waiters").insert(id, tx);
+        let mut answer = None;
+        for wait in RTO {
+            if let Err(e) = sock.io.send(&msg.raw).await {
+                sock.waiters.lock().expect("waiters").remove(&id);
+                return Err(TurnError::Io(e.to_string()));
+            }
+            match tokio::time::timeout(wait, &mut rx).await {
+                Ok(Ok(m)) => {
+                    answer = Some(m);
+                    break;
+                }
+                Ok(Err(_)) => break,
+                Err(_) => {}
+            }
+        }
+        sock.waiters.lock().expect("waiters").remove(&id);
+        let res = answer.ok_or(TurnError::Timeout { method: name })?;
+        if let Some(ok) = session.answer(method, res, &mut retries)? {
+            return Ok(ok);
+        }
+    }
+}
+
+/// Bind `peer`'s channel, then send what was held for it.
+async fn bind_one(
+    sock: &RelaySocket,
+    session: &mut Session,
+    peer: SocketAddr,
+) -> Result<(), TurnError> {
+    let number = sock.channels.lock().expect("channels").number_for(peer);
+    let Some(number) = number else {
+        sock.channels.lock().expect("channels").held.remove(&peer);
+        return Err(TurnError::Protocol("no channel numbers left".into()));
+    };
+    let r = transact(
+        sock,
+        session,
+        METHOD_CHANNEL_BIND,
+        channel_bind_attrs(number, peer),
+    )
+    .await;
+    let held = {
+        let mut ch = sock.channels.lock().expect("channels");
+        if r.is_ok() {
+            ch.by_peer.insert(peer, number);
+            ch.by_number.insert(number, peer);
+        }
+        ch.held.remove(&peer).unwrap_or_default()
+    };
+    r?;
+    let mut out = Vec::new();
+    for p in held {
+        encode_channel_data(number, &p, &mut out);
+        let _ = sock.io.send(&out).await;
+    }
+    Ok(())
+}
+
+/// Refresh the allocation; any failure latches it lost.
+async fn refresh_once(
+    sock: &RelaySocket,
+    session: &mut Session,
+    lifetime: Duration,
+) -> Result<(), TurnError> {
+    let attrs: Vec<Box<dyn Setter + Send>> = vec![Box::new(Lifetime(lifetime))];
+    match transact(sock, session, METHOD_REFRESH, attrs).await {
+        Ok(res) if granted_lifetime(&res).is_some_and(|l| l.is_zero()) => {
+            sock.mark_lost("refresh granted no lifetime".into());
+            Err(TurnError::Protocol("refresh granted no lifetime".into()))
+        }
+        Ok(_) => Ok(()),
+        Err(e) => {
+            sock.mark_lost(format!("refresh: {e}"));
+            Err(e)
+        }
+    }
+}
+
+/// The control task. Holds the socket weakly: it ends when the socket is
+/// dropped (its command sender goes with it).
+async fn control(
+    sock: Weak<RelaySocket>,
+    mut session: Session,
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
+    lifetime: Duration,
+) {
+    let refresh_every = (lifetime / 2).max(Duration::from_secs(30));
+    let mut refresh =
+        tokio::time::interval_at(tokio::time::Instant::now() + refresh_every, refresh_every);
+    let mut rebind =
+        tokio::time::interval_at(tokio::time::Instant::now() + REBIND_EVERY, REBIND_EVERY);
+    let mut repermit =
+        tokio::time::interval_at(tokio::time::Instant::now() + REPERMIT_EVERY, REPERMIT_EVERY);
+    let mut permitted: HashSet<IpAddr> = HashSet::new();
+    loop {
+        tokio::select! {
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { return };
+                let Some(s) = sock.upgrade() else { return };
+                match cmd {
+                    Cmd::Bind(peer) => {
+                        let _ = bind_one(&s, &mut session, peer).await;
+                    }
+                    Cmd::BindNow(peer, done) => {
+                        let r = if s.channel(peer).is_some() { Ok(()) } else {
+                            s.channels.lock().expect("channels").held.entry(peer).or_default();
+                            bind_one(&s, &mut session, peer).await
+                        };
+                        let _ = done.send(r);
+                    }
+                    Cmd::Permit(ips, done) => {
+                        let r = transact(&s, &mut session, METHOD_CREATE_PERMISSION, permission_attrs(&ips)).await;
+                        if r.is_ok() {
+                            permitted.extend(ips);
+                        }
+                        let _ = done.send(r.map(|_| ()));
+                    }
+                    Cmd::Check(done) => {
+                        let _ = done.send(refresh_once(&s, &mut session, lifetime).await);
+                    }
+                    Cmd::Release(done) => {
+                        let attrs: Vec<Box<dyn Setter + Send>> = vec![Box::new(Lifetime(Duration::ZERO))];
+                        let r = transact(&s, &mut session, METHOD_REFRESH, attrs).await;
+                        s.mark_lost("released".into());
+                        let _ = done.send(r.map(|_| ()));
+                        return;
+                    }
+                }
+            }
+            _ = refresh.tick() => {
+                let Some(s) = sock.upgrade() else { return };
+                let _ = refresh_once(&s, &mut session, lifetime).await;
+            }
+            _ = rebind.tick() => {
+                let Some(s) = sock.upgrade() else { return };
+                let bound: Vec<(SocketAddr, u16)> =
+                    s.channels.lock().expect("channels").by_peer.iter().map(|(p, n)| (*p, *n)).collect();
+                for (peer, number) in bound {
+                    if let Err(e) = transact(&s, &mut session, METHOD_CHANNEL_BIND, channel_bind_attrs(number, peer)).await {
+                        s.mark_lost(format!("channel rebind for {peer}: {e}"));
+                    }
+                }
+            }
+            _ = repermit.tick() => {
+                let Some(s) = sock.upgrade() else { return };
+                if !permitted.is_empty() {
+                    let ips: Vec<IpAddr> = permitted.iter().copied().collect();
+                    if let Err(e) = transact(&s, &mut session, METHOD_CREATE_PERMISSION, permission_attrs(&ips)).await {
+                        s.mark_lost(format!("permission refresh: {e}"));
+                    }
+                }
+            }
+        }
     }
 }
