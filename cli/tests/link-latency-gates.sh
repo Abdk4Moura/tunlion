@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# A warm link is as fast as ssh over a reused connection, and a daemon at rest
+# is at rest. Three devices of one owner (the owner's own device holds the
+# owner key; two members), linked over loopback in a network namespace of the
+# gate's own whose loopback carries an emulated round trip (netem), the way
+# the fleet does over the internet.
+#
+#   sudo TUNLION_BIN=/path/to/tunlion TUNLION_TEST_VENV=/path/to/python ./link-latency-gates.sh
+#   (the `--features test-hooks` binary; RTT_MS=100 by default)
+#
+# The field shape (2026-12-18, fleet on 563d2e3c): every daemon used 47-57% of
+# a core at rest, re-reading and re-verifying its whole access log several
+# times a second; a warm `exec -- true` took 1.1-4.8 s over a 103 ms path
+# where ssh reusing its connection takes 222-237 ms; a keystroke in a shell
+# took about 2 s to echo over 250 ms.
+#
+# Gates (RTT is measured by ping over the emulated path, not assumed):
+#   L1 idle      each daemon's CPU (user + system) over a 20 s window at rest
+#                is under IDLE_PCT of a core
+#   L2 reads     at rest no daemon reads its access log (no open of
+#                access/objects.log in the window: nothing changed, so nothing
+#                is read or verified) and none reads devices.json
+#   L3 exec      20 consecutive warm `exec <member> -- true` from a member:
+#                each one <= 2 RTT + 50 ms
+#   L4 echo      a keystroke typed into a warm `shell <member> cat` is echoed
+#                within RTT + 20 ms, 20 keystrokes
+#
+# Needs root (a network namespace, netem on its loopback, a tmpfs over
+# /etc/ssh in the gate's own mount namespace). Never touches the host's
+# network, its daemon or its config: every config dir is under $WORK.
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CLI_DIR="$(dirname "$HERE")"
+
+if [ -z "${LINK_LATENCY_INSIDE:-}" ]; then
+  if [ "$(id -u)" != 0 ]; then echo "SKIP: the gate needs root (a network namespace and netem)"; exit 0; fi
+  command -v tc >/dev/null && command -v unshare >/dev/null || { echo "SKIP: needs tc and unshare"; exit 0; }
+  exec env LINK_LATENCY_INSIDE=1 unshare --net --mount --propagation private "$0" "$@"
+fi
+
+# Inside: our own network and mount namespaces.
+mount -t tmpfs none /etc/ssh 2>/dev/null || { echo "setup: could not cover /etc/ssh"; exit 2; }
+ip link set lo up
+modprobe sch_netem 2>/dev/null
+
+BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
+case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
+PORT=8197
+SERVER="http://127.0.0.1:$PORT"
+PYV="${TUNLION_TEST_VENV:-python3}"
+WORK="$(mktemp -d "${TMPDIR:-/var/tmp}/wt-link-latency.XXXXXX")"
+export HOME="$WORK/home"; mkdir -p "$HOME"
+RTT_MS=${RTT_MS:-100}
+IDLE_PCT=${IDLE_PCT:-3}
+WINDOW_SECS=20
+CALLS=20
+DA="$WORK/owner"
+
+# shellcheck source=cli/tests/lib/fixture.sh
+source "$HERE/lib/fixture.sh"
+trap fixture_cleanup EXIT
+# Returns when REGEX is in FILE, by blocking on the file's own writes.
+wait_line() { grep -qE "$2" < <(timeout "$3" tail -n +1 -F "$1" 2>/dev/null); }
+# A measurement interval, not a readiness wait.
+interval() { timeout "$1" tail -f /dev/null; return 0; }
+
+start_backend
+# The owner's device holds the owner key; m1 and m2 are devices it made, and
+# m1 may run commands on m2 (exec rides the shell grant). The member pair is
+# the fleet's dovm -> build-1 shape: neither end holds the owner key.
+init_owner "$DA"
+start_acceptor "$DA"
+O_PID=${FIX_PIDS[-1]}
+enroll_delegate m1
+enroll_delegate m2
+up_member() {  # $1 name
+  mkdir -p "$WORK/$1-drop"
+  env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG=debug "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
+    >"$WORK/up-$1.log" 2>&1 &
+  FIX_PIDS+=($!)
+}
+up_member m1; M1_PID=${FIX_PIDS[-1]}
+up_member m2; M2_PID=${FIX_PIDS[-1]}
+access_grant "$DA" "$WORK/m1" "$WORK/m2" shell >"$WORK/grant.log" 2>&1 || fixture_die "setup: the shell grant failed: $(tail -3 "$WORK/grant.log")"
+access_store_reached "$DA" "$WORK/m2" 60 "$WORK/up-m2.log" || fixture_die "setup: m2 never held the grant"
+access_link_up "$WORK/m1" "$WORK/m2" || fixture_die "setup: m1 has no direct link to m2"
+M1_ENV=(env TUNLION_CONFIG_DIR="$WORK/m1")
+"${M1_ENV[@]}" "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/first.err" \
+  || fixture_die "setup: the first exec m1 -> m2 failed: $(cat "$WORK/first.err")"
+
+# The emulated path: every loopback packet waits RTT/2, so a round trip is RTT.
+tc qdisc add dev lo root netem delay "$((RTT_MS / 2))ms" || { echo "SKIP: netem is not available"; exit 0; }
+rtt=$(ping -c 5 -i 0.2 -q 127.0.0.1 | awk -F/ '/rtt|round-trip/ {print $5}')
+echo "## emulated path: ping RTT ${rtt} ms (asked ${RTT_MS})"
+# The links carry on over the slower path; one exec proves it before measuring.
+"${M1_ENV[@]}" "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/warm.err" \
+  || fixture_die "setup: exec over the emulated path failed: $(cat "$WORK/warm.err")"
+
+# ------------------------------------------------------------------ L1 + L2 --
+cpu_ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
+hz=$(getconf CLK_TCK)
+# Counts opens of the named files under each config dir while the window runs
+# (inotify: the daemons are not traced or slowed).
+cat >"$WORK/opens.py" <<'PY'
+import ctypes, os, struct, sys, select, time, json
+libc = ctypes.CDLL(None, use_errno=True)
+IN_OPEN = 0x20
+secs = float(sys.argv[1]); dirs = sys.argv[2:]
+fd = libc.inotify_init1(os.O_NONBLOCK)
+wd = {}
+for d in dirs:
+    for sub in ("access", ""):
+        p = os.path.join(d, sub) if sub else d
+        w = libc.inotify_add_watch(fd, p.encode(), IN_OPEN)
+        if w >= 0: wd[w] = (d, sub)
+counts = {}
+end = time.monotonic() + secs
+buf = b""
+while True:
+    left = end - time.monotonic()
+    if left <= 0: break
+    r, _, _ = select.select([fd], [], [], left)
+    if not r: continue
+    try:
+        data = os.read(fd, 65536)
+    except BlockingIOError:
+        continue
+    i = 0
+    while i < len(data):
+        w, mask, cookie, ln = struct.unpack_from("iIII", data, i)
+        name = data[i+16:i+16+ln].rstrip(b"\0").decode(errors="replace")
+        i += 16 + ln
+        d, sub = wd.get(w, ("?", ""))
+        key = os.path.basename(d) + ":" + (sub + "/" if sub else "") + name
+        counts[key] = counts.get(key, 0) + 1
+print(json.dumps(counts))
+PY
+python3 "$WORK/opens.py" "$WINDOW_SECS" "$DA" "$WORK/m1" "$WORK/m2" >"$WORK/opens.json" &
+opens_pid=$!
+declare -A c0
+for n in O M1 M2; do p_var="${n}_PID"; c0[$n]=$(cpu_ticks "${!p_var}"); done
+t0=$(date +%s.%N)
+interval "$WINDOW_SECS"
+t1=$(date +%s.%N)
+wait "$opens_pid"
+worst=0; line=""
+for n in O M1 M2; do
+  p_var="${n}_PID"; c1=$(cpu_ticks "${!p_var}")
+  pct=$(python3 -c "print(round(($c1 - ${c0[$n]}) / $hz / ($t1 - $t0) * 100, 1))")
+  line="$line $n=${pct}%"
+  worst=$(python3 -c "print(max($worst, $pct))")
+done
+echo "## at rest for ${WINDOW_SECS}s:$line of a core (budget ${IDLE_PCT}%)"
+if python3 -c "import sys; sys.exit(0 if $worst < $IDLE_PCT else 1)"; then
+  ok "L1 idle:$line of a core, each under ${IDLE_PCT}%"
+else
+  bad "L1 idle:$line of a core, budget ${IDLE_PCT}%"
+fi
+echo "## opens at rest: $(cat "$WORK/opens.json")"
+reads=$(python3 -c "
+import json,sys
+c=json.load(open(sys.argv[1]))
+print(' '.join(f'{k}={v}' for k,v in sorted(c.items()) if k.endswith('access/objects.log') or k.endswith(':devices.json')))" "$WORK/opens.json")
+if [ -z "$reads" ]; then
+  ok "L2 reads: no daemon opened its access log or devices.json in ${WINDOW_SECS}s at rest"
+else
+  bad "L2 reads: at rest the daemons read $reads in ${WINDOW_SECS}s"
+fi
+
+# ----------------------------------------------------------------------- L3 --
+rtt_int=$(python3 -c "print(round(float('$rtt')))")
+exec_budget=$((2 * rtt_int + 50))
+times=()
+fails=0
+for ((i = 1; i <= CALLS; i++)); do
+  s=$(date +%s%N)
+  "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/exec.$i.err" || fails=$((fails + 1))
+  e=$(date +%s%N)
+  times+=($(( (e - s) / 1000000 )))
+done
+echo "## warm exec m1 -> m2 x${CALLS} (ms): ${times[*]}"
+over=$(for t in "${times[@]}"; do [ "$t" -gt "$exec_budget" ] && echo "$t"; done | wc -l)
+if [ "$fails" = 0 ] && [ "$over" = 0 ]; then
+  ok "L3 exec: ${CALLS} warm execs each <= ${exec_budget} ms (2 RTT + 50), max $(printf '%s\n' "${times[@]}" | sort -n | tail -1) ms"
+else
+  bad "L3 exec: ${over} of ${CALLS} warm execs over ${exec_budget} ms (2 RTT + 50), ${fails} failed: ${times[*]}"
+fi
+
+# ----------------------------------------------------------------------- L4 --
+cat >"$WORK/echo.py" <<'PY'
+import os, pty, select, sys, time, json
+argv = sys.argv[2:]; n = int(sys.argv[1])
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(argv[0], argv)
+def read_until(want, secs):
+    buf = b""; end = time.monotonic() + secs
+    while want not in buf:
+        left = end - time.monotonic()
+        if left <= 0: return None
+        r, _, _ = select.select([fd], [], [], left)
+        if r:
+            try: chunk = os.read(fd, 65536)
+            except OSError: return None
+            if not chunk: return None
+            buf += chunk
+    return buf
+# The remote `cat` is up when its terminal answers a first line.
+os.write(fd, b"ready\r")
+if read_until(b"ready\r\nready", 30) is None:
+    print(json.dumps({"error": "no remote terminal"})); sys.exit(1)
+lat = []
+for i in range(n):
+    ch = bytes([ord("a") + i % 26])
+    t = time.monotonic(); os.write(fd, ch)
+    if read_until(ch, 10) is None:
+        print(json.dumps({"error": f"keystroke {i} not echoed", "ms": lat})); sys.exit(1)
+    lat.append(round((time.monotonic() - t) * 1000, 1))
+os.write(fd, b"\x04\x04")
+print(json.dumps({"ms": lat}))
+PY
+echo_budget=$((rtt_int + 20))
+eout=$(timeout 120 python3 "$WORK/echo.py" "$CALLS" "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 cat 2>"$WORK/echo.err")
+echo "## keystroke echo over a warm shell (ms): $eout"
+if python3 -c "
+import json,sys
+d=json.loads(sys.argv[1]); ms=d.get('ms',[])
+sys.exit(0 if 'error' not in d and len(ms)==$CALLS and max(ms) <= $echo_budget else 1)" "$eout" 2>/dev/null; then
+  ok "L4 echo: ${CALLS} keystrokes each echoed within ${echo_budget} ms (RTT + 20)"
+else
+  bad "L4 echo: keystrokes over ${echo_budget} ms (RTT + 20) or not echoed: $eout"
+fi
+
+echo
+echo "link-latency gates: $PASS passed, $FAIL failed${FAILED:+ ($FAILED)}"
+[ "$FAIL" = 0 ]
