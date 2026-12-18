@@ -313,6 +313,9 @@ pub(super) struct Ticks {
     /// When the arm gate's last read was queued (or came back): the next one
     /// waits out `ARM_GATE_EVERY`. `None` before the first.
     pub(super) arm_gate_read: Option<Instant>,
+    /// When the loop's store facts were last queued for a refresh (or came
+    /// back): the next refresh waits out `FACTS_EVERY`.
+    pub(super) facts_read: Option<Instant>,
     pub(super) lan_beacon_planning: HashMap<String, Instant>,
     pub(super) last_renewal_check: Instant,
     pub(super) last_route_reconcile: Instant,
@@ -337,6 +340,8 @@ pub(super) struct RecvLoop<'a> {
     pub(super) st: &'a mut RecvState,
     pub(super) sio: filament_signal::Client,
     pub(super) sess: Session,
+    /// The store facts this loop reads (recv/store/loop_facts.rs).
+    pub(super) loop_facts: Arc<crate::recv::store::loop_facts::LoopFacts>,
     pub(super) tx: mpsc::UnboundedSender<Ev>,
     pub(super) rx: mpsc::UnboundedReceiver<Ev>,
     pub(super) ctl_rx: mpsc::UnboundedReceiver<Req>,
@@ -437,6 +442,7 @@ impl RecvLoop<'_> {
             Woke::Event(ev) => ev,
         };
         let (ev, ready_view) = self.admit_event(ev, from_ready, ready_view);
+        self.facts_refresh();
         self.store_lane().await?;
         self.l3_routes().await;
         self.ctl_ready().await;

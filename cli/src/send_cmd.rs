@@ -2175,10 +2175,7 @@ pub(crate) async fn send_cmd(
                         }
                         // Liveness-aware: skip only if a healthy link already exists.
                         // If the link is dead or absent, re-establish (reconnect-after-loss).
-                        let link_alive = matches!(
-                            conn.link_liveness(&pid),
-                            filament_peerloop::link_manager::liveness::Liveness::Up { .. }
-                        );
+                        let link_alive = conn.link_liveness(&pid).usable_for_continuity();
                         if link_alive {
                             if !saw_known_peer.contains(n) {
                                 saw_known_peer.insert(n.clone());
@@ -2536,10 +2533,7 @@ pub(crate) async fn send_cmd(
                 // clock ended the send with its receiver online and linked
                 // (chaos corpus send-lan-link-lost-during-server-outage, 12/12).
                 let active_lost = conn.active.as_ref().is_none_or(|a| {
-                    !matches!(
-                        conn.link_liveness(a),
-                        filament_peerloop::link_manager::liveness::Liveness::Up { .. }
-                    )
+                    !conn.link_liveness(a).usable_for_continuity()
                 });
                 if !conn.is_active(&pid) && (!established || warm_fell_back || active_lost) && !use_code && !fleet_target {
                     // A pair-proof link matches on `expected_secret`; a LAN link

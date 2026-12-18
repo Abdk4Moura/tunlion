@@ -285,7 +285,10 @@ if want 0; then
 # ---------------------------------------------------------------- gate 0 ----
 say "0: unit tests"
 if ( cd "$CLI_DIR" && cargo test -q ) >"$WORK/g0.log" 2>&1; then ok "unit tests"; else
-  bad "unit tests"
+  # Name the failing tests on the verdict line itself: the ratchet job prints
+  # only that line, and a log with no test name sent the reader hunting.
+  names=$(awk '/^failures:$/{f=1;next} f&&/^    [A-Za-z0-9_:]+$/{printf "%s ",$1} f&&/^test result:/{exit}' "$WORK/g0.log")
+  bad "unit tests (failed: ${names:-see the unit job log})"
   # The failing tests' own output (the panic and, for the terminal-driven cells,
   # both terminals' tails) sits in the "failures:" section, not in the last five
   # lines: printing only those left a failed shard with just "15 passed; 1 failed".

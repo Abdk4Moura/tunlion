@@ -151,7 +151,7 @@ impl Conn {
             // in flight is neither: a retry ladder that is mid-attempt at every
             // digest used to reset this count each time, so the entry of a
             // departed sid outlived it and warm-hold kept dialling it.
-            if present || matches!(self.link_liveness(&pid), Liveness::Up { .. }) {
+            if present || self.link_liveness(&pid).answering() {
                 self.digest.roster_absent.remove(&pid);
                 continue;
             }
@@ -366,10 +366,7 @@ impl Conn {
     pub(super) fn digest_link_active(&self, pid: &str) -> bool {
         // The one verdict: a link is active for roster purposes only while
         // its identity is proven and its heartbeat is answering.
-        matches!(
-            self.link_liveness(pid),
-            crate::link_manager::liveness::Liveness::Up { .. }
-        )
+        self.link_liveness(pid).answering()
     }
 
     /// The sid is present again in a digest: nothing is deferred for it. The

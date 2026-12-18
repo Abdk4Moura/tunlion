@@ -313,6 +313,7 @@ pub fn bootstrap_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32
                 );
                 ps.insert_signed(&signed)
                     .map_err(|e| CoreError::Io(format!("record owner-device credential: {e}")))?;
+                let _ = tunlion_client::tell_daemon_access_changed(dir);
                 Ok(*ps.store().root())
             })();
             if res.is_err() && !had_access {
@@ -399,6 +400,7 @@ pub fn recover_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32],
         completed
             .insert_signed(&signed)
             .map_err(|e| CoreError::Io(format!("record owner-device credential: {e}")))?;
+        let _ = tunlion_client::tell_daemon_access_changed(dir);
         return Ok(*completed.store().root());
     }
     Ok(*ps.store().root())
@@ -654,6 +656,8 @@ pub(crate) fn enrol(
     drop(phrase);
 
     ps.insert_signed(&approved).map_err(|e| CoreError::Refused(format!("the addition was not recorded: {e}")))?;
+    // The daemon running here decides on the store: tell it what changed.
+    let _ = tunlion_client::tell_daemon_access_changed(dir);
     // The phrase's declaration decides; the key's own agrees with it. A
     // refusal here leaves the key counting, so it is not an error.
     let _ = ps.insert_signed(&own);
@@ -850,6 +854,8 @@ pub(crate) fn enrol_device_checked(
     ps.reload_incremental().map_err(|e| CoreError::Engine(e.to_string()))?;
     still_valid(&ps)?;
     ps.insert_signed(&signed).map_err(|e| CoreError::Refused(format!("the addition was not recorded: {e}")))?;
+    // The daemon running here decides on the store: tell it what changed.
+    let _ = tunlion_client::tell_daemon_access_changed(dir);
     Ok(EnrolReceipt { name: shown, object_hash: filament_peerloop::access_store::hash_id(&signed.hash()) })
 }
 

@@ -786,7 +786,7 @@ impl L3 {
     }
 
     fn link_is_up(&self, pid: &str) -> bool {
-        matches!(self.verdicts.lock().unwrap_or_else(|e| e.into_inner()).get(pid), Some(Liveness::Up { .. }))
+        self.verdicts.lock().unwrap_or_else(|e| e.into_inner()).get(pid).is_some_and(|v| v.answering())
     }
 
     /// True if `addr` is a verified overlay peer: a route is installed for it

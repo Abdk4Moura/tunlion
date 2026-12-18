@@ -10,6 +10,7 @@ impl RecvLoop<'_> {
             ref log,
             ref cleanup,
             ref host,
+            ref loop_facts,
             ref mut ports,
             ref mut conn,
             ref mut sio,
@@ -145,10 +146,7 @@ impl RecvLoop<'_> {
                     let host_now = host.now_secs();
                     let mut connected: Vec<(String, [u8; 32])> = Vec::new();
                     for (pid, l) in &conn.links {
-                        if !matches!(
-                            conn.link_liveness(pid),
-                            crate::link_manager::liveness::Liveness::Up { .. }
-                        ) {
+                        if !conn.link_liveness(pid).answering() {
                             continue;
                         }
                         let dk = crate::access_gate::peer_device_key(l);
@@ -157,7 +155,11 @@ impl RecvLoop<'_> {
                         }
                     }
                     let cache = access_cache.clone();
+                    let facts = loop_facts.clone();
                     priority_lane.write("access sync", move || {
+                        // The change the caller made is in the store: the
+                        // loop's facts hold it before this request is answered.
+                        facts.refresh();
                         if config_dir.as_os_str().is_empty()
                             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
                         {
@@ -319,10 +321,7 @@ impl RecvLoop<'_> {
                     }
                     for frame in &depart_frames {
                         for (pid, l) in &conn.links {
-                            if !matches!(
-                                conn.link_liveness(pid),
-                                crate::link_manager::liveness::Liveness::Up { .. }
-                            ) {
+                            if !conn.link_liveness(pid).answering() {
                                 continue;
                             }
                             let Some(t) = l.transport.as_ref() else {

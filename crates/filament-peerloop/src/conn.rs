@@ -1615,18 +1615,16 @@ fn with_link_observations<R>(
             identity_known: l.trusted || l.identity_binding == BindingStrength::Proven,
             lan_device_name: lan_device_name.as_deref(),
             has_transport: l.transport.is_some(),
-            // Placement reads the manager verdict: Up only. An Up link's
+            // Placement reads the manager verdict: Up, or Suspect (a missed
+            // heartbeat means keep going; only Down is lost). An Up link's
             // last ACK is younger than the suspect bound, inside the
             // relay stale window, so its observed idle is 0.
-            alive: matches!(
-                conn.link_liveness(pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            ),
+            alive: {
+                let v = conn.link_liveness(pid);
+                v.answering() || v == crate::link_manager::liveness::Liveness::Suspect
+            },
             direct: l.direct,
-            idle_ms: if matches!(
-                conn.link_liveness(pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            ) {
+            idle_ms: if conn.link_liveness(pid).answering() {
                 0
             } else {
                 l.transport.as_ref().map_or(u64::MAX, |t| t.idle_ms())
@@ -1904,7 +1902,10 @@ impl Conn {
         // The registry's verdict, and nothing read off the transport here: Up
         // means the peer's daemon answered a heartbeat within the window, and
         // a transport that is closed, dead or half-closed is never Up.
-        let usable = matches!(self.link_liveness(pid), crate::link_manager::liveness::Liveness::Up { .. });
+        // Answering, not merely usable: a fresh link replacing a Suspect one
+        // is an "is the peer answering now" decision, so a link that missed
+        // its heartbeat is replaced.
+        let usable = self.link_liveness(pid).answering();
         if !usable {
             return false;
         }
@@ -2569,11 +2570,10 @@ impl Conn {
         // refusals, impostors, identity-mismatch drops), OwnerCut and
         // ReplacementProven, plus the test-only repro; everything else needs
         // the verdict below Up.
+        // Answering: a drop of a link whose peer answers now is refused; one
+        // that stopped answering (Suspect) may be dropped for its repair.
         if !reason.immediate()
-            && matches!(
-                self.link_liveness(pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            )
+            && self.link_liveness(pid).answering()
         {
             self.log.debug(&format!(
                 "drop_link refused for {pid}: verdict is Up (reason {reason:?})"
@@ -2932,10 +2932,7 @@ impl Conn {
             .collect();
         for (pid, l) in &self.links {
             if !l.fleet_admitted()
-                || !matches!(
-                    self.link_liveness(pid),
-                    crate::link_manager::liveness::Liveness::Up { .. }
-                )
+                || !self.link_liveness(pid).answering()
             {
                 continue;
             }
@@ -2990,10 +2987,7 @@ impl Conn {
                     v["channel"].as_str() == Some(channel.as_str()) && self.warm_dialable(pid)
                 })
                     || self.links.iter().any(|(pid, l)| {
-                        matches!(
-                            self.link_liveness(pid),
-                            crate::link_manager::liveness::Liveness::Up { .. }
-                        ) && link_petname(l).is_some_and(|p| p.eq_ignore_ascii_case(name))
+                        self.link_liveness(pid).answering() && link_petname(l).is_some_and(|p| p.eq_ignore_ascii_case(name))
                     })
             })
             .map(|(n, _)| (n.clone(), self.warm_hold.last_use.get(n).copied()))
@@ -3046,10 +3040,7 @@ impl Conn {
                     .links
                     .iter()
                     .map(|(pid, l)| {
-                        let up = matches!(
-                            self.link_liveness(pid),
-                            crate::link_manager::liveness::Liveness::Up { .. }
-                        );
+                        let up = self.link_liveness(pid).answering();
                         WarmLinkView {
                             pid: pid.as_str(),
                             petname: link_petname(l),
@@ -3084,10 +3075,7 @@ impl Conn {
                 WarmDecision::Skip { pid } => {
                     // A link still mid-attempt is not a result yet; one that
                     // carries traffic settles a started warm build as a success.
-                    if matches!(
-                        self.link_liveness(&pid),
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                    ) {
+                    if self.link_liveness(&pid).answering() {
                         self.warm_hold.settle_pending(&peer, true);
                     }
                     // The live link's principal rides along, so a gate can see
@@ -3157,10 +3145,7 @@ impl Conn {
                     // The backoff is settled on what the link CARRIES: an
                     // attempt still in flight is only started, and the next
                     // look decides whether it came up.
-                    let up = matches!(
-                        self.link_liveness(&pid),
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                    );
+                    let up = self.link_liveness(&pid).answering();
                     if up {
                         self.warm_hold.note_success(&peer);
                     } else {
@@ -3207,10 +3192,7 @@ impl Conn {
         // in flight toward a sid the server just reported gone cannot finish
         // (its signals are refused), and keeping the entry for it is what let
         // warm-hold re-dial a departed visitor from that entry forever.
-        if matches!(
-            self.link_liveness(pid),
-            crate::link_manager::liveness::Liveness::Up { .. }
-        ) {
+        if self.link_liveness(pid).answering() {
             return false;
         }
         // An attempt toward it is still standing: its retry ladder ends at the

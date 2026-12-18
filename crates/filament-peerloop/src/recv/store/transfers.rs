@@ -29,7 +29,7 @@ impl TransferStore {
     /// Read all recorded transfers, oldest first. Tolerant: returns empty when
     /// absent or unreadable.
     pub fn load(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.path())
+        super::loop_facts::fs_read_to_string(&self.path())
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v.as_array().cloned())
@@ -66,7 +66,7 @@ impl TransferStore {
         create_private_dir_all(&self.root)?;
         let path = self.path();
         let _lock = StoreLock::acquire(&path.with_extension("json.lock"))?;
-        let mut rows: Vec<Value> = match std::fs::read(&path) {
+        let mut rows: Vec<Value> = match super::loop_facts::fs_read(&path) {
             Ok(raw) => serde_json::from_slice(&raw)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),

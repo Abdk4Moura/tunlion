@@ -9,7 +9,10 @@ args=(--mesh netns --service "$service" --tunlion "$PWD/bin/tunlion" --backend-p
 run() { sudo env "PATH=$PATH" RULEBOOK_UID="$(id -u)" RULEBOOK_DIAG="$PWD/mesh-out/diag" RULEBOOK_L3="${RULEBOOK_L3:-kernel}" python3 -m "$@"; }
 case "$mode" in
   journeys) prev=(); [ -x "$PWD/bin-prev/tunlion" ] && prev=(--previous-tunlion "$PWD/bin-prev/tunlion" --require-previous)
-            run proofs.rulebook.run --journey all "${args[@]}" "${prev[@]}" --lane "$lane" --out "mesh-out/journeys-$lane.json"; rc=$? ;;
+            run proofs.rulebook.run --journey all "${args[@]}" "${prev[@]}" --lane "$lane" --out "mesh-out/journeys-$lane.json"; rc=$?
+            # A remove is followed at once by a refused exec: no settle wait between them.
+            run proofs.rulebook.gate_remove_refuses --mesh netns --service "$service" --tunlion "$PWD/bin/tunlion" --backend-py "$MESH_PY" --backend-dir "$PWD/backend" \
+              | tee "mesh-out/remove-refuses-$lane.txt"; [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1 ;;
   fuzz) run proofs.rulebook.fuzz "${args[@]}" --seqs "${SEQS_PER_SHARD:-20}" --len "${RULEBOOK_LEN:-8}" \
           --seed "$((shard * 1000 + $(date +%s) % 1000))" --lane "$lane" --out "mesh-out/fuzz-$lane-$shard.json"; rc=$? ;;
 esac

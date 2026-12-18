@@ -4,83 +4,9 @@ use std::path::{Path, PathBuf};
 
 // ----------------------------------------------------------- control socket --
 
-/// The longest control-socket path we bind. `sun_path` holds 108 bytes on
-/// Linux and 104 on macOS, NUL included; the margin keeps us clear of both.
-pub const SOCKET_PATH_MAX: usize = 100;
-
-/// Where the control socket lives: `preferred` (in the config directory) when it
-/// fits in `sun_path`, otherwise a short per-user directory, `$XDG_RUNTIME_DIR/
-/// tunlion-<uid>/` or `/tmp/tunlion-<uid>/`, with a name derived from the config
-/// directory so two configs never share a socket.
-///
-/// A deep HOME used to leave the daemon with no socket at all while `up` and
-/// `status` reported "ok"; only daemon.log said "control socket unavailable".
-/// The daemon and every client compute this the same way, so they meet.
-///
-/// A short directory that exists but is not private to this user (another
-/// owner, writable by others, a symlink) is never used: `preferred` comes back
-/// instead, which cannot bind, so the daemon fails loudly rather than serve or
-/// be reached through a directory someone else controls.
-pub fn control_socket_path(preferred: &Path, config_dir: &Path) -> PathBuf {
-    if preferred.as_os_str().len() < SOCKET_PATH_MAX {
-        return preferred.to_path_buf();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt;
-        let key = config_dir_key(config_dir);
-        let uid = unsafe { libc::geteuid() };
-        // Every short directory the socket may live in, in order of preference.
-        // `/run/user/<uid>` is listed even when XDG_RUNTIME_DIR is not set,
-        // because it is where XDG_RUNTIME_DIR points for a daemon started from
-        // a login session or a user service, while `sudo`, cron and a bare ssh
-        // command run without the variable.
-        let mut bases: Vec<PathBuf> = Vec::new();
-        if let Some(x) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-            if x.is_absolute() && x.is_dir() {
-                bases.push(x);
-            }
-        }
-        let run_user = PathBuf::from(format!("/run/user/{uid}"));
-        if run_user.is_dir() && !bases.contains(&run_user) {
-            bases.push(run_user);
-        }
-        bases.push(PathBuf::from("/tmp"));
-        let candidates: Vec<PathBuf> = bases
-            .into_iter()
-            .map(|base| base.join(format!("tunlion-{uid}")).join(format!("{key}.sock")))
-            .filter(|sock| sock.as_os_str().len() < SOCKET_PATH_MAX)
-            .filter(|sock| {
-                let dir = sock.parent().unwrap_or(Path::new("/"));
-                !dir.exists() || private_dir_check(dir).is_ok()
-            })
-            .collect();
-        // The daemon and its clients must MEET. A client whose environment
-        // differs from the daemon's (XDG_RUNTIME_DIR set for one and not the
-        // other) used to compute a different directory and report a healthy
-        // daemon as "not responding" at a path that never existed. A socket
-        // that already exists for THIS config (the name is this config dir's
-        // key, so another config's socket can never match) is the one a daemon
-        // bound; the newest wins when an old one lingers. With none, the first
-        // candidate, which is where a starting daemon binds and creates it.
-        let existing = candidates
-            .iter()
-            .filter_map(|sock| {
-                let md = std::fs::symlink_metadata(sock).ok()?;
-                md.file_type().is_socket().then(|| (md.modified().ok(), sock))
-            })
-            .max_by_key(|(mtime, _)| *mtime)
-            .map(|(_, sock)| sock.clone());
-        existing
-            .or_else(|| candidates.first().cloned())
-            .unwrap_or_else(|| preferred.to_path_buf())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = config_dir;
-        preferred.to_path_buf()
-    }
-}
+pub use tunlion_client::socket_path::{control_socket_path, SOCKET_PATH_MAX};
+#[cfg(unix)]
+pub(super) use tunlion_client::socket_path::private_dir_check;
 
 /// The system service's runtime directory (systemd `RuntimeDirectory=tunlion`)
 /// and the read socket in it: the one place another local account looks.
@@ -140,43 +66,6 @@ pub fn prepare_socket_dir(sock: &Path) -> std::io::Result<()> {
     {
         Ok(())
     }
-}
-
-/// Err unless `dir` is a directory (not a symlink) owned by this user and not
-/// writable by group or others. Root may use a directory another user owns: a
-/// daemon run with sudo against that user's TUNLION_CONFIG_DIR (the
-/// `--shell-user` setup) binds its socket there, and root can already do
-/// anything that user can.
-#[cfg(unix)]
-pub(super) fn private_dir_check(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(dir)?;
-    let uid = unsafe { libc::geteuid() };
-    let owner_ok = meta.uid() == uid || uid == 0;
-    if !meta.is_dir() || !owner_ok || meta.mode() & 0o022 != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "{} is not a private directory owned by this user (owner uid {}, mode {:o}); refusing to put the control socket there",
-                dir.display(),
-                meta.uid(),
-                meta.mode() & 0o7777
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// A short stable name for a config directory (FNV-1a over its path bytes).
-#[cfg(unix)]
-pub(super) fn config_dir_key(dir: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in dir.as_os_str().as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h:016x}")
 }
 
 // ------------------------------------------------------------ serving user --
