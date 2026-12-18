@@ -88,10 +88,30 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
+      # sccache on R2, read-only outside main (the same scoping as test.yml).
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     steps:
       - uses: actions/checkout@v4
         with: {ref: "${{ github.sha }}", persist-credentials: false}
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Fall back to uncached builds if the cache backend is down
+        run: |
+          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
+            echo "::warning::sccache unavailable; building without it"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
       - uses: actions/cache@v4
         with:
           path: |
@@ -110,6 +130,8 @@ jobs:
   build-previous:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      CI_BUILD_STORE_ROOT: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
@@ -123,14 +145,52 @@ jobs:
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - run: git checkout --detach "${{ steps.ref.outputs.ref }}"
       - uses: dtolnay/rust-toolchain@stable
+      # The previous build is the SAME binary on every run until PREVIOUS_BUILD
+      # moves: its key (scripts/ci_build_store.py) names that commit, not this
+      # run's, so a build stored by any earlier run of this repository is
+      # reused after its manifest and digests verify. Anything else builds.
+      # The store script is read from this run's commit, not the previous one.
+      - name: Build store key (previous build)
+        id: key
+        run: |
+          git show "${{ github.sha }}:scripts/ci_build_store.py" > "$RUNNER_TEMP/ci_build_store.py"
+          python3 "$RUNNER_TEMP/ci_build_store.py" key --variant mesh-prev --target x86_64-unknown-linux-gnu \
+            --profile fuzz --cmd "cargo build --locked --profile fuzz -p tunlion --bin tunlion" \
+            --commit "$(git rev-parse HEAD)"
+      - name: Find the stored previous build
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$RUNNER_TEMP/ci_build_store.py" find --variant mesh-prev --name "${{ steps.key.outputs.name }}" --any-head --wait-minutes 0
+      - name: Fetch the stored previous build
+        id: fetch
+        if: steps.find.outputs.run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          d="$RUNNER_TEMP/prev-in"
+          if gh run download "${{ steps.find.outputs.run_id }}" -R "$GITHUB_REPOSITORY" -n "${{ steps.key.outputs.name }}" -D "$d" \
+             && python3 "$RUNNER_TEMP/ci_build_store.py" verify --variant mesh-prev --dir "$d"; then
+            mkdir -p target/fuzz && cp "$d/tunlion" target/fuzz/tunlion && chmod +x target/fuzz/tunlion
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "previous build reused from run ${{ steps.find.outputs.run_id }}" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/cache@v4
+        if: steps.fetch.outputs.ok != 'true'
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
           key: mesh-matrix-prev-${{ steps.ref.outputs.ref }}
-      - run: cargo build --locked --profile fuzz -p tunlion --bin tunlion
+      - if: steps.fetch.outputs.ok != 'true'
+        run: |
+          cargo build --locked --profile fuzz -p tunlion --bin tunlion
+          mkdir -p "$RUNNER_TEMP/prev-out" && cp target/fuzz/tunlion "$RUNNER_TEMP/prev-out/tunlion"
+          python3 "$RUNNER_TEMP/ci_build_store.py" seal --variant mesh-prev --dir "$RUNNER_TEMP/prev-out"
+      - if: steps.fetch.outputs.ok != 'true'
+        uses: actions/upload-artifact@v4
+        with: {name: "${{ steps.key.outputs.name }}", path: "${{ runner.temp }}/prev-out", retention-days: 14}
       - uses: actions/upload-artifact@v4
         with: {name: tunlion-prev-bin, path: target/fuzz/tunlion, retention-days: 3}
 
