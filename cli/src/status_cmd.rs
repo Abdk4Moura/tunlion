@@ -1129,7 +1129,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                             };
                             ui::say(&format!(
                                 "{} {}",
-                                fleet_ui::requests::render_approve_success(peer, cap, &expiry),
+                                fleet_ui::requests::render_approve_success(&crate::device_names::DeviceAddr::new(peer), cap, &expiry),
                                 ui::paint(ui::Tone::Dim, &format!("({why_window})"))
                             ));
                             // The earliest end applies: an invitation's
@@ -1180,7 +1180,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             match reply {
                 Some(_) => {
                     if let Some(peer) = peer {
-                        ui::say(&fleet_ui::requests::render_deny_success(&peer));
+                        ui::say(&fleet_ui::requests::render_deny_success(&crate::device_names::DeviceAddr::new(peer.as_str())));
                     } else {
                         ui::say(&format!(
                             "  {} request {id} denied",

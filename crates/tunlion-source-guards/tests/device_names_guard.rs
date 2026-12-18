@@ -268,6 +268,11 @@ const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
     ("cli/src/access_ask.rs", "pub(crate) fn refused_from("),
     ("cli/src/access_ask.rs", "pub(crate) fn queued_text("),
     ("cli/src/access_ask.rs", "pub(crate) fn ask_cmd("),
+    ("cli/src/pair_cmd.rs", "pub(crate) fn expose_unmet_msg("),
+    ("cli/src/pair_cmd.rs", "pub(crate) fn external_pairing_notice("),
+    ("cli/src/pair_cmd.rs", "pub(crate) fn enrolled_final_line("),
+    ("cli/src/fleet_ui/pair_ui.rs", "pub fn render_same_person_banner("),
+    ("cli/src/fleet_ui/requests.rs", "pub fn render_approve_success("),
 ];
 
 /// `DeviceAddr` carries a device's address and can reach output only through
