@@ -264,10 +264,16 @@ class LocalMesh:
         import pty
         pid, fd = pty.fork()
         if pid == 0:
-            os.environ.update(self.env(d))
-            os.environ.pop("TUNLION_NONINTERACTIVE", None)
-            argv = self.prefix(d) + [self.bin_of(d), *args]
-            os.execvp(argv[0], argv)
+            # A child that cannot start the command ends here: falling out of
+            # this branch would run the rest of the oracle in the child.
+            try:
+                os.environ.update(self.env(d))
+                os.environ.pop("TUNLION_NONINTERACTIVE", None)
+                argv = self.prefix(d) + [self.bin_of(d), *args]
+                os.execvp(argv[0], argv)
+            except BaseException as e:
+                os.write(2, f"cannot start: {e}\n".encode())
+            os._exit(127)
         return pid, fd
 
     @staticmethod
@@ -545,10 +551,25 @@ class LocalMesh:
         self._kill(dev)
         rc, out = self.run(dev, ["reset", "--yes"])
         left = [f for f in os.listdir(dev.dir)]
+        # The device that held an owner credential says, on its own screen, that
+        # the credential stays listed until another owner device removes it.
+        self.last["reset_says"] = {d: "owner credential stays listed" in out}
         dev.phrase = None
         dev.addr = None    # a reset device has a new key, so a new address
         self.last["reset_empty"] = {d: not left}
         # A fresh device again: its leftovers are gone.
+
+    def do_remove_ghost(self, st, d):
+        """The owner removes the OLD device a reset left behind, by the name it
+        was listed under."""
+        owner = self.owner_of(st)
+        self._ceremony(owner, ["remove", min(st.d(d).held_creds)], r"now\? \[y/N\]", "remove of the reset device's old self")
+
+    @staticmethod
+    def _creds(out):
+        """`credentials:  N/M live` of `owner list`, as "N/M" (None when the screen has none)."""
+        got = re.search(r"credentials:\s+(\d+)/(\d+) live", out)
+        return f"{got.group(1)}/{got.group(2)}" if got else None
 
     # probes
     def do_exec(self, st, a, b):
@@ -695,6 +716,10 @@ class LocalMesh:
                     members.add(v) if st.d(v).hist in m.MEMBER else None
                 names[v] = seen
             obs["names"], obs["members"] = names, sorted(members)
+            # `owner list` on each owner-key device that is online: the
+            # credentials it counts live and in all.
+            if want.get("creds"):
+                obs["creds"] = {v: self._creds(self.run(self.devs[v], ["owner", "list"])[1]) for v in want["creds"] if v in up}
             if any(st.d(l).hist in m.MEMBER and not st.d(l).online for l in st.labels):
                 del obs["members"]      # an offline member cannot report: not observable, not compared
             l3, dns = {}, {}
@@ -718,6 +743,7 @@ class LocalMesh:
             # link or name to wait on at all).
             if time.time() > deadline or (oracle.settled(want, l3, names)
                                           and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])
+                                          and all(want["creds"].get(v) == c for v, c in (obs.get("creds") or {}).items())
                                           and all(obs["listing"][k] == want["listing"][k]
                                                   for k in obs["listing"] if k in want.get("listing", {}))):
                 break

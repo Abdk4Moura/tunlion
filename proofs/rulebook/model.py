@@ -60,6 +60,11 @@ class Dev:
     held: frozenset = frozenset()
     inviter: str = ""                # a delegated device: the owner device whose invitation it claimed
     was: str = ""                    # a removed device: the history it was removed from
+    # Of the earlier incarnations in `held`, the names of those reset while they
+    # held an owner credential: that credential stays live until the owner
+    # removes the old device (by that name).
+    held_creds: frozenset = frozenset()
+    reset_cred: bool = False         # the last reset was of a device holding an owner credential (its screen says it stays listed)
 
     @property
     def ghost(self) -> bool:
@@ -83,6 +88,7 @@ class State:
     # from memory are the names of devices it has had a verified link to
     # (names_svc `remember`, `merge_known`).
     met: frozenset = frozenset()
+    cut_creds: int = 0               # owner credentials cut by a removal (`owner list` counts them in its total)
 
     def d(self, label) -> Dev:
         return dict(self.devs)[label]
@@ -226,8 +232,10 @@ def r_remove(s, d):
     by = remover(s, d)
     _need(by, "removing needs another online owner-key device")
     g = frozenset(x for x in s.grants if d not in x)
+    # The credential held on the device is cut with it.
+    cut = s.cut_creds + (1 if s.d(d).hist == PRIMARY else 0)
     # The removal is the remover's own until a live link carries it (spread).
-    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED, was=s.d(d).hist)), grants=g,
+    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED, was=s.d(d).hist)), grants=g, cut_creds=cut,
                    knows=s.knows | {(by, ("out", d))})
 
 
@@ -279,9 +287,25 @@ def r_reset_device(s, d):
     g = frozenset(x for x in s.grants if d not in x)
     knows = frozenset((v, f) for v, f in s.knows if v != d and not concerns(f, d))
     met = frozenset(p for p in s.met if d not in p)
-    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0,
-                                                 held=s.d(d).held | ({s.d(d).name} if s.d(d).hist not in (GROUP, REVOKED) else set()))),
+    was = s.d(d)
+    keeps = was.hist not in (GROUP, REVOKED)
+    cred = was.hist == PRIMARY
+    return replace(s.with_dev(d, replace(was, hist=FRESH, name="", reset_clean=True, renames=0,
+                                         held=was.held | ({was.name} if keeps else set()),
+                                         held_creds=was.held_creds | ({was.name} if cred else set()),
+                                         reset_cred=cred)),
                    grants=g, knows=knows, met=met)
+
+
+def r_remove_ghost(s, d):
+    """The owner removes an OLD device a reset left behind, by the name it is
+    listed under: one that held an owner credential (live until now, cut with
+    it). Its name is freed with it."""
+    _need(s.d(d).held_creds, f"{d} left no owner credential behind")
+    _need(primaries_online(s), "no owner-key device is online to sign it")
+    old = min(s.d(d).held_creds)
+    x = s.d(d)
+    return replace(s.with_dev(d, replace(x, held=x.held - {old}, held_creds=x.held_creds - {old})), cut_creds=s.cut_creds + 1)
 
 
 def _probe(s, a, b):
@@ -299,6 +323,7 @@ RULES = {
     "owner_add": (("d",), r_owner_add),
     "rename": (("d",), r_rename),
     "remove": (("d",), r_remove),
+    "remove_ghost": (("d",), r_remove_ghost),
     "grant": (("a", "b"), r_grant),
     "revoke": (("a", "b"), r_revoke),
     "restart": (("d",), r_restart),
@@ -541,7 +566,15 @@ def expect(s: State) -> dict:
     # What the viewers' listings add up to, with every member itself: a
     # removed device still listed by a viewer that has not heard is counted.
     counted = sorted(set(members) | {b for k, v in listing.items() if v for b in [k.split(">")[1]]})
+    # `owner list` on an owner-key device: `credentials: N/M live`. The phrase,
+    # each owner-key device and each reset owner device not yet removed are live;
+    # each credential a removal cut counts in the total. Unobservable while a
+    # partition or an offline member keeps a viewer from hearing the others.
+    live = 1 + sum(1 for _, x in s.devs if x.hist == PRIMARY) + sum(len(x.held_creds) for _, x in s.devs)
+    heard = not s.partition and all(s.d(l).online for l in members)
+    creds = {a: f"{live}/{live + s.cut_creds}" for a in on if s.d(a).hist == PRIMARY} if heard else {}
     return {
+        "creds": creds,
         "members": counted,
         "owner_actions": owner_actions,
         "listing": listing, "notice": notice, "ignored": ignored,
@@ -549,6 +582,8 @@ def expect(s: State) -> dict:
         "names": names,
         "exec": execs, "send": sends,
         "reset_empty": {l: True for l in ls if s.d(l).hist == FRESH},
+        # A reset device that held an owner credential says it stays listed.
+        "reset_says": {l: s.d(l).reset_cred for l in ls if s.d(l).hist == FRESH},
         # A look (status, devices, id, ...) makes nothing on a fresh device.
         "looks_empty": {l: True for l in ls if s.d(l).hist == FRESH},
     }

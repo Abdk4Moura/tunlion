@@ -396,3 +396,61 @@ class ToldOfRemoval(unittest.TestCase):
         self.assertFalse(m.told_of_removal(cut, "c", "a"), "cut off from c: told when it returns")
         offline = m.apply(s, "offline", {"d": "a"})
         self.assertFalse(m.told_of_removal(offline, "c", "a"), "offline: told when it returns")
+
+
+class OwnerCredentials(unittest.TestCase):
+    """`owner list` shows `credentials: N/M live`. The model had no credential
+    state, so "a removed or reset device's credential stays listed" could be
+    neither confirmed nor refuted: a real run showed `remove` cuts the
+    credential held on the device, and a `reset` leaves it live until that
+    removal (the reset says so on its own screen)."""
+
+    def run_(self, *steps):
+        s = m.initial(["a", "b", "c"])
+        for name, args in steps:
+            s = m.apply(s, name, args)
+        return s
+
+    BASE = [("setup", {"d": "c"}), ("code_join", {"d": "a"}), ("owner_add", {"d": "a"})]
+
+    def test_every_owner_key_device_and_the_phrase_is_a_live_credential(self):
+        want = m.expect(self.run_(*self.BASE))
+        self.assertEqual(want["creds"], {"a": "3/3", "c": "3/3"}, "the phrase, c's and a's")
+
+    def test_a_code_joined_device_holds_no_credential(self):
+        want = m.expect(self.run_(("setup", {"d": "c"}), ("code_join", {"d": "a"})))
+        self.assertEqual(want["creds"], {"c": "2/2"})
+
+    def test_removing_the_device_cuts_its_credential_and_the_total_keeps_it(self):
+        want = m.expect(self.run_(*self.BASE, ("remove", {"d": "a"})))
+        self.assertEqual(want["creds"], {"c": "2/3"})
+
+    def test_a_reset_owner_device_leaves_its_credential_live_until_it_is_removed(self):
+        s = self.run_(*self.BASE, ("reset_device", {"d": "a"}))
+        self.assertEqual(m.expect(s)["creds"], {"c": "3/3"}, "reset is not a removal")
+        self.assertIn(("remove_ghost", {"d": "a"}), m.enabled(s))
+        after = m.apply(s, "remove_ghost", {"d": "a"})
+        self.assertEqual(m.expect(after)["creds"], {"c": "2/3"})
+        self.assertNotIn(("remove_ghost", {"d": "a"}), m.enabled(after), "nothing left to remove")
+
+    def test_a_reset_device_that_held_no_credential_leaves_nothing_to_remove(self):
+        s = self.run_(("setup", {"d": "c"}), ("code_join", {"d": "a"}), ("reset_device", {"d": "a"}))
+        self.assertNotIn(("remove_ghost", {"d": "a"}), m.enabled(s))
+        self.assertEqual(m.expect(s)["creds"], {"c": "2/2"})
+
+    def test_a_partition_or_an_offline_member_leaves_the_count_unobservable(self):
+        self.assertEqual(m.expect(self.run_(*self.BASE, ("partition", {"d": "a"})))["creds"], {})
+        self.assertEqual(m.expect(self.run_(*self.BASE, ("offline", {"d": "a"})))["creds"], {})
+
+    def test_the_count_is_compared_per_viewer(self):
+        s = self.run_(*self.BASE)
+        bad = oracle.compare(s, {"creds": {"a": "3/3", "c": "2/3"}})
+        self.assertEqual([b["what"] for b in bad], ["creds c"])
+
+    def test_a_reset_says_the_credential_stays_listed_only_when_it_held_one(self):
+        owner = self.run_(*self.BASE, ("reset_device", {"d": "a"}))
+        self.assertTrue(m.expect(owner)["reset_says"]["a"])
+        member = self.run_(("setup", {"d": "c"}), ("code_join", {"d": "a"}), ("reset_device", {"d": "a"}))
+        self.assertFalse(m.expect(member)["reset_says"]["a"])
+        bad = oracle.compare(owner, {"reset_says": {"a": False}})
+        self.assertEqual([b["what"] for b in bad], ["reset_says a"])

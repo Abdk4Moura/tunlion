@@ -92,7 +92,9 @@
         {
           "surface": "crates",
           "pattern": "principalState\"\\]\\.as_str\\(\\)\\s*==\\s*Some\\((crate::)?PRINCIPAL_STATE_REVOKED",
-          "allow": ["crates/filament-peerloop/src/recv/store/records.rs::principal_revoked"],
+          "allow": [
+            "crates/filament-peerloop/src/recv/store/records.rs::principal_revoked"
+          ],
           "why": "a record's revoked state read inline instead of record_is_revoked (certRevoked or a durable device revoke: one reading)"
         },
         {
@@ -358,6 +360,7 @@
         "r_remove",
         "remover",
         "signer",
+        "r_remove_ghost",
         "r_grant",
         "r_revoke",
         "r_restart",
@@ -901,6 +904,8 @@
     "send": "exec_send_outcome",
     "name": "device_ref",
     "reset_empty": "rules",
-    "looks_empty": "rules"
+    "looks_empty": "rules",
+    "creds": "owner_authority",
+    "reset_says": "owner_authority"
   }
 }

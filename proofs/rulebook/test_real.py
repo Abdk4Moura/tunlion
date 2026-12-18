@@ -209,3 +209,65 @@ class JoinKeyToken(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnerListCredentials(unittest.TestCase):
+    def test_the_live_and_total_counts_are_read_from_the_owner_list_screen(self):
+        out = "Owner keys (mesh 1a613b3eed7e)\n  [rank 3] phrase   recovery-phrase    c3a30dfab04108a3 (live)\n  objects:      10\n  credentials:  2/3 live\n"
+        self.assertEqual(LocalMesh._creds(out), "2/3")
+        self.assertIsNone(LocalMesh._creds("Error: no store\n"))
+
+
+class RemoveOwner(unittest.TestCase):
+    """A device with an owner key is removed by ANOTHER owner device: the model
+    needs one (`r_remove`: others online), so the driver must not pick the
+    target as the signer. With setup c, code_join a, owner_add a, remove a the
+    first owner by label is a: the driver asked a to remove a, got no name for
+    it, and the failure showed up as a TypeError inside a forked terminal child
+    that went on running the oracle."""
+
+    def mesh(self):
+        mesh = LocalMesh.__new__(LocalMesh)
+        mesh.devs = {l: type("Dev", (), {"label": l})() for l in "abc"}
+        return mesh
+
+    def state(self):
+        from . import model as m
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "c"}), ("code_join", {"d": "a"}), ("owner_add", {"d": "a"})]:
+            s = m.apply(s, name, args)
+        return s
+
+    def test_the_owner_that_removes_a_device_is_another_one(self):
+        from . import model as m
+        s = self.state()
+        self.assertEqual(m.signer(s), "a", "the first owner device by label")
+        self.assertEqual(m.remover(s, "a"), "c", "not the one being removed")
+        mesh = self.mesh()
+        asked = []
+        mesh._ceremony = lambda owner, argv, q, what: asked.append(owner)
+        mesh._name_seen = lambda owner, d: "dev-a"
+        mesh.do_remove(m.apply(s, "partition", {"d": "a"}), "a")
+        self.assertEqual(asked, [mesh.devs["c"]], "the driver removes from the model's remover")
+
+    def test_no_other_owner_refuses_the_removal_in_the_model(self):
+        from . import model as m
+        s = m.apply(m.initial(["a", "b", "c"]), "setup", {"d": "c"})
+        self.assertIsNone(m.remover(s, "c"))
+        with self.assertRaises(m.Refused):
+            m.apply(s, "remove", {"d": "c"})
+
+
+class ChildThatCannotExec(unittest.TestCase):
+    def test_a_terminal_child_that_cannot_start_the_command_exits_it_does_not_run_the_oracle(self):
+        mesh = LocalMesh.__new__(LocalMesh)
+        mesh.env = lambda d: {}
+        mesh.prefix = lambda d: []
+        mesh.bin_of = lambda d: "/nonexistent/tunlion"
+        pid, fd = mesh._pty(object(), ["x"])
+        try:
+            ended, status, text = LocalMesh._finish(pid, fd, 5)
+        finally:
+            os.close(fd)
+        self.assertTrue(ended)
+        self.assertEqual(status, 127, text)
