@@ -36,9 +36,21 @@ def read_until(want, secs):
 os.write(fd, b"echo RE''ADY\r")
 if read_until(b"READY", 30) is None:
     print(json.dumps({"error": "no remote terminal", "seen": seen.decode(errors="replace")})); sys.exit(1)
+# Each keystroke is a character no prompt, path, host name or terminal
+# control sequence holds, and none is typed twice: the probe matches only the
+# echo of the key it just typed. A probe that typed letters counted the
+# shell's redraw of a prompt holding that letter ("runner@fv-az...") as the
+# echo: 0.5 ms over a 100 ms path.
+MARKERS = [bytes([c]) for c in b"{}|^<>=+_*&()',\"!%`\\"]
+if n > len(MARKERS):
+    print(json.dumps({"error": f"at most {len(MARKERS)} keystrokes (one marker each)"})); sys.exit(1)
+prompt = seen[seen.rfind(b"READY") + len(b"READY"):]  # after the first command's output
+in_prompt = [m.decode() for m in MARKERS[:n] if m in prompt]
+if in_prompt:
+    print(json.dumps({"error": f"the remote prompt holds a marker: {in_prompt}", "seen": seen.decode(errors="replace")})); sys.exit(1)
 lat = []
 for i in range(n):
-    ch = bytes([ord("a") + i % 26])
+    ch = MARKERS[i]
     t = time.monotonic(); os.write(fd, ch)
     if read_until(ch, 10) is None:
         print(json.dumps({"error": f"keystroke {i} not echoed", "ms": lat})); sys.exit(1)

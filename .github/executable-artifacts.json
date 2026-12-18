@@ -188,6 +188,17 @@
       ]
     },
     {
+      "path": "cli/tests/echo-probe-selftest.sh",
+      "disposition": "required",
+      "entrypoint": "bash cli/tests/echo-probe-selftest.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/direct-flap-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/debug/tunlion bash cli/tests/direct-flap-gates.sh",
@@ -1542,6 +1553,14 @@
       ],
       "activation": "manual",
       "invoked_by": []
+    },
+    {
+      "path": "cli/tests/lib/echo_probe.py",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/link-latency-gates.sh",
+        "cli/tests/echo-probe-selftest.sh"
+      ]
     },
     {
       "path": "cli/tests/lib/pty_steps.py",
