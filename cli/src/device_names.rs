@@ -335,7 +335,30 @@ pub(crate) fn add_record_names(taken: &mut std::collections::HashMap<[u8; 32], S
 /// none. Reads the names given so far itself.
 pub(crate) fn enrol_named(device: [u8; 32], until: Option<u64>, want: &str) -> tunlion_objects::Object {
     let mut taken: std::collections::BTreeMap<[u8; 32], String> = taken_names_here().into_iter().collect();
-    enrol_named_among(&mut taken, device, until, want)
+    let held = held_name_line(&taken, Some(&device), &enrol_label(&device, want));
+    let enrol = enrol_named_among(&mut taken, device, until, want);
+    if let Some(line) = held {
+        ui::say(&format!("  {line}"));
+    }
+    enrol
+}
+
+/// The one line the name rule says when `want` is held by another device in
+/// `taken` (ONE NAME RULE, [`filament_peerloop::access_store::name_holder`]):
+/// the name the new device is listed under and the `tunlion remove` that
+/// frees it. `device` is None while the device's key is not known (an owned
+/// key being signed). None when the name is free. Pure.
+pub(crate) fn held_name_line(taken: &std::collections::BTreeMap<[u8; 32], String>, device: Option<&[u8; 32]>, want: &str) -> Option<String> {
+    use filament_peerloop::access_store::{name_holder, unique_device_name};
+    let holder = name_holder(taken, device, want)?;
+    let given = device.map(|d| unique_device_name(taken, d, want));
+    Some(filament_pair::pair_words::name_held(want, &taken[&holder], given.as_deref()))
+}
+
+/// The label an `Enrol` asks for `device`: `want` cleaned, else the name the
+/// device would give itself (`device-1bec`). Pure.
+fn enrol_label(device: &[u8; 32], want: &str) -> String {
+    filament_peerloop::device_name::label(want).unwrap_or_else(|| filament_peerloop::device_name::own_name(None, "", Some(device)))
 }
 
 /// [`enrol_named`] among the `taken` names, which it extends (one batch of
@@ -348,8 +371,7 @@ pub(crate) fn enrol_named_among(
 ) -> tunlion_objects::Object {
     // An `Enrol` always carries a name: what was asked for, else the name the
     // device would give itself with nothing else to go on (`device-1bec`).
-    let wanted = filament_peerloop::device_name::label(want)
-        .unwrap_or_else(|| filament_peerloop::device_name::own_name(None, "", Some(&device)));
+    let wanted = enrol_label(&device, want);
     let name = filament_peerloop::access_store::unique_device_name(taken, &device, &wanted);
     taken.insert(device, name.clone());
     tunlion_objects::Object::Enrol { device, until, name: Some(name) }
@@ -1500,8 +1522,24 @@ mod own_cut_tests {
 
 #[cfg(test)]
 mod record_names_tests {
-    use super::{add_record_names, enrol_named_among};
+    use super::{add_record_names, enrol_named_among, held_name_line};
     use serde_json::json;
+
+    /// ONE NAME RULE: a code join under a held name is signed the suffixed
+    /// name, and says the same line an owned key for that name says, with the
+    /// name it was given and the command that frees the held one.
+    #[test]
+    fn a_held_name_is_given_suffixed_with_one_line_naming_the_remedy() {
+        let (old, new) = ([0x11u8; 32], [0x22u8; 32]);
+        let mut taken: std::collections::BTreeMap<[u8; 32], String> = [(old, "dev-c".to_string())].into();
+        let line = held_name_line(&taken, Some(&new), "dev-c").expect("held");
+        let obj = enrol_named_among(&mut taken, new, None, "dev-c");
+        let tunlion_objects::Object::Enrol { name: Some(given), .. } = &obj else { panic!("{obj:?}") };
+        assert_ne!(given, "dev-c");
+        assert_eq!(line, filament_pair::pair_words::name_held("dev-c", "dev-c", Some(given)));
+        assert!(line.contains("`tunlion remove dev-c`"), "{line}");
+        assert_eq!(held_name_line(&taken, Some(&old), "dev-c"), None, "a device holds its own name");
+    }
 
     /// A reset device re-joining under its old name, while a pairing record
     /// still holds that name for the old key, is named apart from it: the

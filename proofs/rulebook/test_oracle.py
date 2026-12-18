@@ -128,17 +128,6 @@ class GroupViewerOfOwnerDevices(unittest.TestCase):
         self.assertTrue(m.expect(m.apply(s, "heal", {}))["listing"]["c>b"])
 
 
-class OwnedKeyNameHeld(unittest.TestCase):
-    def test_an_owned_key_is_not_signed_for_a_name_an_earlier_self_holds(self):
-        # fuzz (root, 2) seed 2570: join-key create refused --name dev-b.
-        s = m.initial(["a", "b", "c"])
-        for name, args in [("setup", {"d": "b"}), ("code_join", {"d": "a"}), ("owner_add", {"d": "a"}), ("reset_device", {"d": "b"})]:
-            s = m.apply(s, name, args)
-        with self.assertRaises(m.Refused):
-            m.apply(s, "owned_join", {"d": "b"})
-        m.apply(s, "code_join", {"d": "b"})
-
-
 class JoinSettle(unittest.TestCase):
     def test_a_join_listed_later_than_the_bound_is_a_divergence(self):
         s = m.initial(["a", "b", "c"])
@@ -207,15 +196,9 @@ class FleetHistories(unittest.TestCase):
         self.assertEqual(m.expect(s)["names"]["a"]["c"], "dev-c")
 
     def test_a_reset_named_member_still_leaves_its_name_behind(self):
-        # Its earlier self holds dev-c: an owned key cannot be signed for that
-        # name (join-key create refuses it, mesh-matrix fuzz seeds 2570 and
-        # 1611), and a code join is listed under the suffixed name.
         s = m.initial(["a", "b", "c"])
-        for name, args in [("setup", {"d": "a"}), ("code_join", {"d": "c"}), ("reset_device", {"d": "c"})]:
+        for name, args in [("setup", {"d": "a"}), ("code_join", {"d": "c"}), ("reset_device", {"d": "c"}), ("owned_join", {"d": "c"})]:
             s = m.apply(s, name, args)
-        with self.assertRaises(m.Refused):
-            m.apply(s, "owned_join", {"d": "c"})
-        s = m.apply(s, "code_join", {"d": "c"})
         self.assertEqual(m.expect(s)["names"]["a"]["c"], "dev-c" + m.NAME_SUFFIX)
 
     def test_the_oracle_flags_an_owner_action_the_core_does_not_offer(self):

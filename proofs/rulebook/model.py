@@ -155,11 +155,9 @@ def r_group_join(s, d):
 
 def r_owned_join(s, d):
     _joinable(s, d, "ownedkey")
-    # The key's name is signed at creation; here it is the label. A name is one
-    # device's: while a reset device's earlier self still holds it, the owner
-    # cannot sign it for another key (join-key create refuses "a device of
-    # this mesh already has that name").
-    _need(not s.d(d).ghost, f"the name {host_name(d)} is held by {d}'s earlier self")
+    # The key's name is signed at creation; here it is the label. ONE NAME
+    # RULE: while a reset device's earlier self holds it, the new device is
+    # listed under the suffixed name, as a code join is (ghost stays set).
     return s.with_dev(d, replace(s.d(d), hist=OWNEDKEY, name=host_name(d)))
 
 

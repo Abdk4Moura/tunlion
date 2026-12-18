@@ -642,8 +642,13 @@ pub fn enrol_owned_devices(
     clock_now: u64,
 ) -> Vec<DeviceKey> {
     let due = owned_enrols_due(ps.store(), local_device, ps.local_state(), clock_now);
+    // The name the one name rule gave the device (the key's name, suffixed
+    // when another device holds it), never the key's raw name: the Enrol
+    // outranks the key, so it must not undo the rule.
+    let given = crate::access_store::owner_given_names(ps.store(), local_device, ps.local_state(), clock_now);
     let mut done = Vec::new();
-    for (device, name) in due {
+    for (device, key_name) in due {
+        let name = given.get(&device).cloned().unwrap_or(key_name);
         let enrol = Object::Enrol { device, until: None, name: Some(name) };
         if ps.insert_signed(&Signed::sign(enrol, signer.clone(), &sign)).is_ok() {
             done.push(device);

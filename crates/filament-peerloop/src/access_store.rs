@@ -1145,17 +1145,36 @@ pub fn owner_given_names(
     let now = effective_now(clock_now, store, local_device, local_state);
     let bridged = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let engine = Engine::new(&bridged.objects, &bridged.local, &bridged.world, now.min(i64::MAX as u64) as i64);
-    let by_key: Vec<(Hash, DeviceKey, String)> = enrolled
+    // ONE NAME RULE: the key's name was signed before the device's key was
+    // known, so the clash rule a code join meets at signing
+    // ([`unique_device_name`]) is met here, by the same function, against the
+    // names other devices hold (a removed one holds none), in the order the
+    // keys were redeemed.
+    let redeemed_at = |d: &DeviceKey| {
+        store
+            .of_kind(Kind::Redeem)
+            .filter_map(|(_, s)| match &s.object {
+                Object::Redeem { device, at, .. } if device == d => Some(*at),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    };
+    let owned: Vec<(DeviceKey, String, u64)> = enrolled
         .iter()
-        .filter_map(|d| engine.owned_name(&device_id(d)).map(|n| ([0u8; 32], *d, n.clone())))
+        .filter_map(|d| engine.owned_name(&device_id(d)).map(|n| (*d, n.clone(), redeemed_at(d))))
+        .collect();
+    let removed: BTreeSet<DeviceKey> = enrolled
+        .iter()
+        .filter(|d| matches!(standing_of(store, local_device, local_state, d, clock_now), Standing::Removed))
+        .copied()
         .collect();
     let enrols = store
         .of_kind(Kind::Enrol)
         .filter_map(|(h, s)| match &s.object {
             Object::Enrol { device, name: Some(n), .. } => Some((*h, *device, n.clone())),
             _ => None,
-        })
-        .chain(by_key);
+        });
     let batched = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
         Object::Batch { items } => items
             .iter()
@@ -1182,7 +1201,27 @@ pub fn owner_given_names(
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     });
-    given_names(&enrolled, enrols.chain(batched).collect(), renames.chain(batched_renames).collect())
+    let mut names = given_names(&enrolled, enrols.chain(batched).collect(), renames.chain(batched_renames).collect());
+    owned_key_names(&mut names, owned, &removed);
+    names
+}
+
+/// The names owned keys give the devices they admitted (`owned`: device, the
+/// key's name, when it was redeemed), added to `names` (the signed ones). An
+/// `Enrol` or `Rename` of the device outranks its key's name; otherwise the
+/// name goes through [`unique_device_name`] against every name a device not
+/// `removed` holds, earliest redemption first: the name a code join of the
+/// same device would be signed. Pure.
+pub fn owned_key_names(names: &mut BTreeMap<DeviceKey, String>, mut owned: Vec<(DeviceKey, String, u64)>, removed: &BTreeSet<DeviceKey>) {
+    owned.sort_by(|a, b| (a.2, a.0).cmp(&(b.2, b.0)));
+    for (d, want, _) in owned {
+        if names.contains_key(&d) {
+            continue;
+        }
+        let taken: BTreeMap<DeviceKey, String> =
+            names.iter().filter(|(k, _)| !removed.contains(*k)).map(|(k, v)| (*k, v.clone())).collect();
+        names.insert(d, unique_device_name(&taken, &d, &want));
+    }
 }
 
 /// [`owner_given_names`] over the objects' contents. Pure.
@@ -1223,11 +1262,21 @@ pub fn owner_taken_names(
 /// `device`'s key, so one name never means two devices. `taken` is every name
 /// given so far (including to the devices signed in the same batch). Pure.
 pub fn unique_device_name(taken: &BTreeMap<DeviceKey, String>, device: &DeviceKey, want: &str) -> String {
-    if taken.iter().any(|(d, n)| d != device && n == want) {
+    if name_holder(taken, Some(device), want).is_some() {
         format!("{want}-{}", &device_id(device)[..4])
     } else {
         servable_name(want, device)
     }
+}
+
+/// THE decision behind every name a device is given (a code join's `Enrol`, an
+/// owned key's name, `join-key create --own-devices --name`): the device other
+/// than `device` that already holds `want` in `taken`, if one does. The name is
+/// then given with the device's key suffix ([`unique_device_name`]), never
+/// refused; `None` for `device` is a device whose key is not known yet (an
+/// owned key being signed). Pure.
+pub fn name_holder(taken: &BTreeMap<DeviceKey, String>, device: Option<&DeviceKey>, want: &str) -> Option<DeviceKey> {
+    taken.iter().find(|(d, n)| Some(*d) != device && n.as_str() == want).map(|(d, _)| *d)
 }
 
 /// `want` as a name the mesh can serve: itself, or with the first four hex
@@ -8470,6 +8519,51 @@ mod tests {
         // A rename outranks the key's name.
         ps.insert_signed(&sign_phrase(&phrase, Object::Rename { device: boxkey, name: "ci-box".into(), at: 60 })).unwrap();
         assert_eq!(names(&ps).get(&boxkey).map(String::as_str), Some("ci-box"));
+    }
+
+    /// ONE NAME RULE: a reset device rejoins by an owned key under the name
+    /// its earlier self (still a member) holds. It is listed under the same
+    /// suffixed name a code join would sign for it, never as a second dev-c;
+    /// the earlier self keeps dev-c.
+    #[test]
+    fn an_owned_key_for_a_held_name_names_the_device_as_a_code_join_would() {
+        let dir = TempDir::new("owned-key-held-name");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (rec_kp, rec) = gen_ed25519();
+        let (_, old_c) = gen_ed25519();
+        let (_, new_c) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let key_id: KeyId = [0x45; 8];
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None, name: Some("dev-a".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: old_c, until: None, name: Some("dev-c".into()) }),
+            sign_phrase(&phrase, Object::OwnedKey { key_id, public: ak_pub, name: "dev-c".into(), expires: 10_000 }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let taken = owner_taken_names(ps.store(), Some(&rec), ps.local_state(), 100);
+        let by_code = unique_device_name(&taken, &new_c, "dev-c");
+        assert_ne!(by_code, "dev-c", "a code join is named apart from the earlier self");
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &new_c, 1, 50)).as_ref().try_into().unwrap();
+        ps.insert_signed(&sign_ed(&rec_kp, Object::Redeem { key_id, device: new_c, nonce: 1, at: 50, proof })).unwrap();
+        let names = owner_given_names(ps.store(), Some(&rec), ps.local_state(), 100);
+        assert_eq!(names.get(&new_c), Some(&by_code), "the owned key names it as the code join would");
+        assert_eq!(names.get(&old_c).map(String::as_str), Some("dev-c"), "the earlier self keeps its name");
+        // The owner device then signs the device's own Enrol (no prompt): it
+        // carries the name the rule gave, so the name does not change.
+        let sk = phrase.signing_key();
+        let done = crate::authkey_access::enrol_owned_devices(&mut ps, Some(&rec), sk.public_key(), |m| sk.sign(m).to_vec(), 100);
+        assert_eq!(done, vec![new_c], "the owned-key device is enrolled");
+        let names = owner_given_names(ps.store(), Some(&rec), ps.local_state(), 100);
+        assert_eq!(names.get(&new_c), Some(&by_code), "its Enrol carries the name the rule gave");
+        assert_eq!(names.get(&old_c).map(String::as_str), Some("dev-c"));
     }
 
     /// A rename the owner confirmed from the pending queue is signed inside a
