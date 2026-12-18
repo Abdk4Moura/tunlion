@@ -49,7 +49,6 @@ const ADDRESS_BOUNDARY: &[(&str, &str, &str)] = &[
     ("cli/src/l2/proxy.rs", "mesh_peer_known", "peer"),
     ("cli/src/l2/proxy.rs", "serve_mesh_connect", "peer"),
     ("cli/src/l2.rs", "forward_target_is_self", "peer"),
-    ("cli/src/l2.rs", "note_presence", "peer_name"),
     ("cli/src/l2.rs", "note_route", "peer"),
     ("cli/src/l2.rs", "take_route", "peer"),
     ("cli/src/l2/ssh.rs", "l3_mesh_addr", "peer"),
