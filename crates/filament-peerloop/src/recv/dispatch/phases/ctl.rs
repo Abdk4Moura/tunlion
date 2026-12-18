@@ -652,6 +652,12 @@ impl RecvLoop<'_> {
         // Warm-link control requests whose store read is applied: served
         // now, each against that read and nothing else.
         loop_budget.enter("ctl-ready");
+        // Warm exec requests held for a link still in flight: served again
+        // through the same read as a new request once their link is ready,
+        // gone, or the hold ran out.
+        for req in conn.take_ready_execs(filament_transport::clock::Instant::now()) {
+            ctl_reads.push(req);
+        }
         // Requests that arrived while a read was in flight get their own.
         start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl);
         while let Some((req, view)) = ctl_reads.next_ready() {
