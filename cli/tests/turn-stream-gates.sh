@@ -284,11 +284,15 @@ wait_bounded() {
 # as this user (never root: HOME and config are the scratch identity).
 send_in_ns() {
   local log="$1" room="$2"; shift 2
-  local envs=() args=()
+  local envs=() args=() t0; t0="$(date +%s)"
   while [ $# -gt 0 ]; do case "$1" in *=*) envs+=("$1") ;; *) args+=("$1") ;; esac; shift; done
   nsx sudo -n -u "$ME" env HOME="$S" TUNLION_CONFIG_DIR="$S" TUNLION_NONINTERACTIVE=1 "${envs[@]}" \
     "$BIN" --server "$SERVER" send "$PAY" --room "$room" --timeout 90 -vv "${args[@]}" \
     </dev/null >"$log.out" 2>"$log.err"
+  local rc=$?
+  # wall-clock evidence: when the sender started and ended, so a red names the side that was late
+  echo "sender_start=$t0 sender_end=$(date +%s) rc=$rc" >"$log.times"
+  return $rc
 }
 
 # cli_transfer NAME [sender args/env...]: sets T_SRC T_RRC T_HASH LAST_SEND_MS.
