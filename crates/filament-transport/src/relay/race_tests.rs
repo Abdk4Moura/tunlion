@@ -135,10 +135,9 @@ async fn an_unused_relay_path_releases_its_allocation() {
         .expect("a");
     let socket = a.socket.clone();
     drop(a);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !socket.lost() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), socket.until_lost())
+        .await
+        .expect("the drop released the allocation");
     assert!(socket.lost(), "the drop released the allocation");
     srv.close().await.expect("close");
 }

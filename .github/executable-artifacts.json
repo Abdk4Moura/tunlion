@@ -676,6 +676,7 @@
         "cli/tests/net-blockers-gates.sh",
         "cli/tests/pty-resume-gates.sh",
         "cli/tests/pty-revoke-gates.sh",
+        "cli/tests/relay-quic-gates.sh",
         "cli/tests/revocation-live-gates.sh",
         "cli/tests/membership-gates.sh",
         "cli/tests/shell-exit-gates.sh",
@@ -946,6 +947,17 @@
       "disposition": "retired",
       "reason": "Its only consumer was the retired nat-cone-gate.sh emulation.",
       "reference": "https://github.com/Abdk4Moura/tunlion/issues/134"
+    },
+    {
+      "path": "cli/tests/relay-quic-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/ci-test/tunlion TURN_FIXTURE=target/ci-test/turn_fixture bash cli/tests/relay-quic-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
     },
     {
       "path": "cli/tests/transport-gates.sh",

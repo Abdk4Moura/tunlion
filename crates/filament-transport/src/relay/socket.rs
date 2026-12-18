@@ -115,6 +115,8 @@ pub struct RelaySocket {
     control: mpsc::UnboundedSender<Cmd>,
     lost: AtomicBool,
     why: Mutex<Option<String>>,
+    /// Says `true` once, when the socket is latched lost.
+    lost_tx: tokio::sync::watch::Sender<bool>,
     /// A TCP or TLS leg's stream bridge, kept alive as long as the socket.
     bridges: Mutex<Option<Arc<crate::turn_bridge::TurnBridges>>>,
 }
@@ -152,6 +154,7 @@ impl RelaySocket {
             control: tx,
             lost: AtomicBool::new(false),
             why: Mutex::new(None),
+            lost_tx: tokio::sync::watch::channel(false).0,
             bridges: Mutex::new(None),
         });
         tokio::spawn(control(
@@ -252,7 +255,15 @@ impl RelaySocket {
     fn mark_lost(&self, why: String) {
         if !self.lost.swap(true, Ordering::Relaxed) {
             *self.why.lock().expect("why") = Some(why);
+            self.lost_tx.send_replace(true);
         }
+    }
+
+    /// Returns once the socket is lost (at once if it already is): the event
+    /// a link riding it waits on, instead of asking [`Self::lost`] on a timer.
+    pub async fn until_lost(&self) {
+        let mut rx = self.lost_tx.subscribe();
+        let _ = rx.wait_for(|lost| *lost).await;
     }
 
     /// Ask the control task for a channel to `peer` unless one is bound or in
