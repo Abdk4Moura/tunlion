@@ -440,7 +440,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
     // Iterate the RAW records, not devices_load(): that helper requires a pair
     // secret, and a fleet sibling is indexed without one, so listing through it
     // would hide exactly the devices this surface exists to show.
-    records
+    let rows = records
         .iter()
         .filter_map(|r| filament_peerloop::recv::store::record_label(&r).map(|n| (n.to_string(), r)))
         .map(|(name, own_record)| {
@@ -448,7 +448,11 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             let record = first.get(name.as_str()).copied();
             let invited_as_person = record.is_some_and(|r| r["invitedAs"].as_str() == Some("person"));
             let ephemeral = record.is_some_and(filament_peerloop::recv::store::record_is_ephemeral);
-            let device_key = cert.as_ref().map(|c| c.device_pub).or_else(|| key_of.get(&name).copied());
+            let device_key = cert
+                .as_ref()
+                .map(|c| c.device_pub)
+                .or_else(|| filament_peerloop::recv::store::record_key(own_record))
+                .or_else(|| key_of.get(&name).copied());
             let owner_enrolled = device_key.is_some_and(|k| {
                 access_store.as_ref().is_some_and(|ps| {
                     filament_peerloop::access_store::is_owner_enrolled(
@@ -466,7 +470,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 list_tier(cert.as_ref(), same_owner.is_some(), owner_enrolled, invited_as_person)
             };
             let (last_seen, _, _) = devices_info(&name).unwrap_or((0, None, None));
-            let online = presence(warm, cert.as_ref().map(|c| c.device_pub));
+            let online = presence(warm, device_key);
             let last_seen = (last_seen > 0).then(|| {
                 let ago = now.saturating_sub(last_seen);
                 if ago < 60 {
@@ -551,7 +555,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 .filter(|(text, _)| !verdict.as_ref().is_some_and(|v| text.starts_with(v.word)))
                 .map(|(text, tone)| ui::paint(tone, &text))
                 .unwrap_or_default();
-            fleet_ui::devices::DeviceEntry {
+            let entry = fleet_ui::devices::DeviceEntry {
                 key: cert.as_ref().map(|c| c.device_pub),
                 name: name.clone(),
                 tier,
@@ -560,17 +564,19 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 // `warm` is None and the row omits the status instead of
                 // rendering "offline" for every device always (`presence`).
                 online,
-                route: crate::warm_device_route(warm, cert.as_ref().map(|c| c.device_pub)),
+                route: crate::warm_device_route(warm, device_key),
                 verdict,
                 detail,
                 countdown,
                 last_seen,
-            }
+            };
+            (entry, device_key)
         })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .chain(enrolled_entries(&records, warm, now))
-        .collect()
+        .collect::<Vec<_>>();
+    // The key each record's row is about, a certless pairing's too: the
+    // enrolled rows below list only the devices none of them claims.
+    let listed: Vec<[u8; 32]> = rows.iter().filter_map(|(_, k)| *k).collect();
+    rows.into_iter().map(|(e, _)| e).chain(enrolled_entries(&records, &listed, warm, now)).collect()
 }
 
 /// Rows for the owner's devices known only by their signed `Enrol` here (no
@@ -581,11 +587,12 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
 /// by its key name.
 fn enrolled_entries(
     records: &[Value],
+    listed: &[[u8; 32]],
     warm: Option<&Value>,
     now: u64,
 ) -> Vec<fleet_ui::devices::DeviceEntry> {
     let enrolled = crate::device_names::enrolled_members_here();
-    let unlisted = crate::device_names::enrolled_unlisted(&enrolled, records);
+    let unlisted = crate::device_names::enrolled_unlisted(&enrolled, records, listed);
     let labels = if unlisted.is_empty() { Default::default() } else { crate::dispatch::devices_view::member_labels_here(warm) };
     unlisted
         .into_iter()
