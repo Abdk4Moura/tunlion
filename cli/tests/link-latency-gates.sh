@@ -22,7 +22,7 @@
 #                is read or verified) and none reads devices.json
 #   L3 exec      20 consecutive warm `exec <member> -- true` from a member:
 #                each one <= 2 RTT + 50 ms
-#   L4 echo      a keystroke typed into a warm `shell <member> cat` is echoed
+#   L4 echo      a keystroke typed into a warm `shell <member>` is echoed
 #                within RTT + 20 ms, 20 keystrokes
 #
 # Needs root (a network namespace, netem on its loopback, a tmpfs over
@@ -82,7 +82,19 @@ up_member() {  # $1 name
 up_member m1; M1_PID=${FIX_PIDS[-1]}
 up_member m2; M2_PID=${FIX_PIDS[-1]}
 access_grant "$DA" "$WORK/m1" "$WORK/m2" shell >"$WORK/grant.log" 2>&1 || fixture_die "setup: the shell grant failed: $(tail -3 "$WORK/grant.log")"
-access_store_reached "$DA" "$WORK/m2" 60 "$WORK/up-m2.log" || fixture_die "setup: m2 never held the grant"
+# A fleet's log is hundreds of objects (dovm's held about 600): the owner
+# signs LOG_GRANTS more, each a grant with its own end, so every daemon holds
+# a log whose re-verification would show (a few ms per hundred objects).
+LOG_GRANTS=${LOG_GRANTS:-200}
+m1key=$(access_key "$WORK/m1"); m2key=$(access_key "$WORK/m2")
+base_until=$(( $(date +%s) + 30 * 86400 ))
+for ((i = 1; i <= LOG_GRANTS; i++)); do
+  access_owner_cmd env TUNLION_CONFIG_DIR="$DA" "$BIN" grant "$m1key" files --on "$m2key" --until "$((base_until + i))" --json \
+    || fixture_die "setup: grant $i of $LOG_GRANTS failed"
+done
+access_confirm "$DA" >>"$WORK/grant.log" 2>&1 || fixture_die "setup: confirming the grants failed"
+access_store_reached "$DA" "$WORK/m2" 120 "$WORK/up-m2.log" || fixture_die "setup: m2 never held the grants"
+echo "## access log: $(stat -c %s "$DA/access/objects.log") bytes at the owner, $(stat -c %s "$WORK/m2/access/objects.log") at m2"
 access_link_up "$WORK/m1" "$WORK/m2" || fixture_die "setup: m1 has no direct link to m2"
 M1_ENV=(env TUNLION_CONFIG_DIR="$WORK/m1")
 "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/first.err" \
@@ -193,9 +205,12 @@ argv = sys.argv[2:]; n = int(sys.argv[1])
 pid, fd = pty.fork()
 if pid == 0:
     os.execvp(argv[0], argv)
+seen = b""
 def read_until(want, secs):
+    global seen
     buf = b""; end = time.monotonic() + secs
-    while want not in buf:
+    wants = want if isinstance(want, tuple) else (want,)
+    while not any(w in buf for w in wants):
         left = end - time.monotonic()
         if left <= 0: return None
         r, _, _ = select.select([fd], [], [], left)
@@ -204,11 +219,13 @@ def read_until(want, secs):
             except OSError: return None
             if not chunk: return None
             buf += chunk
+            seen = (seen + chunk)[-400:]
     return buf
-# The remote `cat` is up when its terminal answers a first line.
-os.write(fd, b"ready\r")
-if read_until(b"ready\r\nready", 30) is None:
-    print(json.dumps({"error": "no remote terminal"})); sys.exit(1)
+# The remote shell is up when it runs a first command (the quotes keep the
+# typed line itself from matching).
+os.write(fd, b"echo RE''ADY\r")
+if read_until(b"READY", 30) is None:
+    print(json.dumps({"error": "no remote terminal", "seen": seen.decode(errors="replace")})); sys.exit(1)
 lat = []
 for i in range(n):
     ch = bytes([ord("a") + i % 26])
@@ -216,11 +233,11 @@ for i in range(n):
     if read_until(ch, 10) is None:
         print(json.dumps({"error": f"keystroke {i} not echoed", "ms": lat})); sys.exit(1)
     lat.append(round((time.monotonic() - t) * 1000, 1))
-os.write(fd, b"\x04\x04")
+os.write(fd, b"\x15exit\r")
 print(json.dumps({"ms": lat}))
 PY
 echo_budget=$((rtt_int + 20))
-eout=$(timeout 120 python3 "$WORK/echo.py" "$CALLS" "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 cat 2>"$WORK/echo.err")
+eout=$(timeout 120 python3 "$WORK/echo.py" "$CALLS" "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 2>"$WORK/echo.err")
 echo "## keystroke echo over a warm shell (ms): $eout"
 if python3 -c "
 import json,sys
@@ -231,6 +248,11 @@ else
   bad "L4 echo: keystrokes over ${echo_budget} ms (RTT + 20) or not echoed: $eout"
 fi
 
+# LINK_LATENCY_HOLD=1 keeps the fleet up for a person to look (until the
+# fifo it names is written).
+if [ -n "${LINK_LATENCY_HOLD:-}" ]; then
+  mkfifo "$WORK/hold"; echo "## holding: write to $WORK/hold to end (pid $$)"; read -r _ <"$WORK/hold"
+fi
 echo
 echo "link-latency gates: $PASS passed, $FAIL failed${FAILED:+ ($FAILED)}"
 [ "$FAIL" = 0 ]
