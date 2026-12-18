@@ -1477,7 +1477,7 @@ async fn recv_run(
     // validity refresh, or a newly-established link.
     let last_gossip = Instant::now();
     let gossip_cursor: usize = 0;
-    let hello_sent: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let hello_sent: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
     let access_cache = crate::access_store::SharedAccessStore::new();
     let _ = access_cache.refresh_cut_snapshot(
         &host.config_dir(),
@@ -1517,6 +1517,8 @@ async fn recv_run(
     let authkey_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let mesh_backoff: HashMap<String, (Instant, u32)> = HashMap::new();
     let gossip_rate: HashMap<String, (Instant, u32)> = HashMap::new();
+    let gossip_owed: HashMap<String, u32> = HashMap::new();
+    let gossip_sent_fp: HashMap<String, tunlion_objects::Hash> = HashMap::new();
     let gossip_last_fp: HashMap<String, tunlion_objects::Hash> = HashMap::new();
     let safety_probe_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let denied_history_rate: HashMap<[u8; 32], Instant> = HashMap::new();
@@ -1668,6 +1670,7 @@ async fn recv_run(
             provisional_held,
             fleet_deferred_offers,
             fleet_unlisted_hellos,
+            fleet_awaiting_enrol: Default::default(),
             fleet_standing,
             brokered,
             brokered_pids,
@@ -1703,6 +1706,8 @@ async fn recv_run(
             store_watch,
             access_cache,
             gossip_rate,
+            gossip_owed,
+            gossip_sent_fp,
             gossip_last_fp,
             safety_probe_rate,
             denied_history_rate,

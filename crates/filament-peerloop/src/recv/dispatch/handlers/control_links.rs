@@ -345,12 +345,17 @@ impl RecvLoop<'_> {
         let Some(mut msg) = crate::access_store::GossipMsg::from_json(&v) else {
             return;
         };
+        // The peer spoke: a fingerprint sent to it before is worth sending again.
+        self.reads.gossip_sent_fp.remove(&pid);
         let mut rate_exempt_candidate: Option<Vec<u8>> = None;
         let cache = self.reads.access_cache.clone();
         let new_state = gossip_carries_new_state(&msg, &mut self.reads.gossip_last_fp, &pid, |objects| {
             cache.carries_unheld(objects)
         });
-        if !allow_gossip_rate(&mut self.reads.gossip_rate, &pid) && !new_state {
+        if !allow_gossip_rate(&mut self.reads.gossip_rate, &pid)
+            && !new_state
+            && !take_gossip_reply(&mut self.reads.gossip_owed, &pid)
+        {
             let Some(candidate) = self
                 .reads
                 .access_cache
@@ -414,6 +419,13 @@ impl RecvLoop<'_> {
                     ));
                 }
                 let inserted = step.inserted.len();
+                // A redemption this gossip brought is enrolled here at once
+                // when this is an owner device (the key carried the consent).
+                if inserted > 0 {
+                    for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, self_key.as_ref(), now) {
+                        log.say(&crate::authkey_access::owned_enrol_line(&dk));
+                    }
+                }
                 let covers = step.peer_covers;
                 let outgoing = step.outgoing.into_iter().map(|m| m.to_json()).collect();
                 let newly_cut_devices = if inserted > 0 {
@@ -587,6 +599,7 @@ impl RecvLoop<'_> {
         let transport = self.conn.transport_of(&pid);
         let connected = self.connected_device_peers();
         let cache = self.reads.access_cache.clone();
+        let log = self.log.clone();
         let admitter = self.reads.authkey_admitter.clone();
         self.reads.store_lane.write("auth-key proof", move || {
             let now = crate::access_store::now_utc_secs();
@@ -608,6 +621,12 @@ impl RecvLoop<'_> {
                 if reply.get("type").and_then(|x| x.as_str())
                     == Some(crate::authkey_access::AUTHKEY_ACK_TYPE)
                 {
+                    // An owned key's device is enrolled the moment its
+                    // redemption is recorded here, not on the next tick: every
+                    // member then counts it as the owner's at once.
+                    for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, Some(&self_key), now) {
+                        log.say(&crate::authkey_access::owned_enrol_line(&dk));
+                    }
                     let cuts = crate::access_store::all_cut_devices(
                         ps.store(),
                         Some(&self_key),
@@ -818,6 +837,49 @@ pub(in crate::recv::dispatch) fn gossip_carries_new_state(
     match msg {
         GossipMsg::Fingerprint { fp, .. } => last_fp.insert(pid.to_string(), *fp) != Some(*fp),
         GossipMsg::Objects { objects, .. } => unheld(objects),
+        _ => false,
+    }
+}
+
+/// Whether to send `msg` to `pid`: a fingerprint this end already sent the
+/// link, unasked for, since the peer last said anything is not sent again
+/// (two store changes, or a change and an answered apply, pushed the same
+/// fingerprint twice and spent the peer's rate limit on repeats). Anything
+/// else goes, and is recorded. `heard_from` clears a link's entry. Pure.
+pub(in crate::recv::dispatch) fn gossip_worth_sending(
+    sent_fp: &mut HashMap<String, tunlion_objects::Hash>,
+    pid: &str,
+    msg: &Value,
+) -> bool {
+    match crate::access_store::GossipMsg::from_json(msg) {
+        Some(crate::access_store::GossipMsg::Fingerprint { fp, want_fp: false, .. }) => {
+            sent_fp.insert(pid.to_string(), fp) != Some(fp)
+        }
+        _ => true,
+    }
+}
+
+/// Most replies a link can be owed: a bound on what an exchange this end
+/// opened lets the peer send past the rate limit.
+const GOSSIP_OWED_MAX: u32 = 64;
+
+/// This end sent `pid` a gossip message: the peer is owed one reply. Pure.
+pub(in crate::recv::dispatch) fn note_gossip_sent(owed: &mut HashMap<String, u32>, pid: &str) {
+    let n = owed.entry(pid.to_string()).or_insert(0);
+    *n = n.saturating_add(1).min(GOSSIP_OWED_MAX);
+}
+
+/// Whether a message from `pid` answers one this end sent it (and counts it
+/// answered). The rate limit is for unsolicited repeats: a reply to an
+/// exchange this end opened is never dropped by it, or the exchange stalls
+/// until the periodic round (a member's admission waited 10 s at the owner's
+/// other devices). One reply per message sent, so nothing is amplified. Pure.
+pub(in crate::recv::dispatch) fn take_gossip_reply(owed: &mut HashMap<String, u32>, pid: &str) -> bool {
+    match owed.get_mut(pid) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
         _ => false,
     }
 }
@@ -1280,5 +1342,46 @@ mod gossip_limit_tests {
         let objs = GossipMsg::Objects { root: [1; 32], objects: vec![vec![0]] };
         assert!(admitted(&mut rate, &mut last, &objs, true), "objects not held here pass");
         assert!(!admitted(&mut rate, &mut last, &objs, false), "objects all held here are limited");
+    }
+}
+
+#[cfg(test)]
+mod gossip_owed_tests {
+    use super::*;
+
+    /// A peer's replies to the messages this end sent are not held behind the
+    /// rate limit; one each, and an unsolicited message gets none.
+    #[test]
+    fn a_reply_to_what_this_end_sent_is_owed_one_for_one() {
+        let mut owed = HashMap::new();
+        assert!(!take_gossip_reply(&mut owed, "p"), "nothing sent: unsolicited");
+        note_gossip_sent(&mut owed, "p");
+        note_gossip_sent(&mut owed, "p");
+        assert!(take_gossip_reply(&mut owed, "p"));
+        assert!(take_gossip_reply(&mut owed, "p"));
+        assert!(!take_gossip_reply(&mut owed, "p"), "one reply per message sent");
+        assert!(!take_gossip_reply(&mut owed, "q"), "per link");
+        for _ in 0..1000 {
+            note_gossip_sent(&mut owed, "p");
+        }
+        assert_eq!(owed["p"], GOSSIP_OWED_MAX, "bounded");
+    }
+
+    /// The same unasked fingerprint is sent a link once until the peer speaks;
+    /// a changed one, or one asking for the peer's, always goes.
+    #[test]
+    fn a_repeated_fingerprint_is_not_sent_until_the_peer_speaks() {
+        use crate::access_store::GossipMsg;
+        let fp = |b: u8, want_fp: bool| {
+            GossipMsg::Fingerprint { root: [0; 32], fp: [b; 32], count: 1, history_head: None, want_fp }.to_json()
+        };
+        let mut sent = HashMap::new();
+        assert!(gossip_worth_sending(&mut sent, "p", &fp(1, false)));
+        assert!(!gossip_worth_sending(&mut sent, "p", &fp(1, false)), "a repeat");
+        assert!(gossip_worth_sending(&mut sent, "q", &fp(1, false)), "per link");
+        assert!(gossip_worth_sending(&mut sent, "p", &fp(1, true)), "an ask always goes");
+        assert!(gossip_worth_sending(&mut sent, "p", &fp(2, false)), "a change goes");
+        sent.remove("p");
+        assert!(gossip_worth_sending(&mut sent, "p", &fp(2, false)), "the peer spoke: again");
     }
 }

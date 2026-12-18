@@ -207,6 +207,19 @@ pub fn browser_paired(peer: &str) -> String {
     format!("{peer} is paired \u{b7} a browser reaches this device through what this pairing granted it, but cannot join your fleet, so it is not one of your devices")
 }
 
+/// ONE NAME RULE: a device is given a name another device of the mesh still
+/// holds (a reset device's earlier self, say). Nothing is refused: the new
+/// device is listed as `given` (the name with its key's first four hex digits;
+/// `None` while its key is not known yet), and the line names the command that
+/// frees the name. Every way a device gets a name says this one line.
+pub fn name_held(name: &str, holder: &str, given: Option<&str>) -> String {
+    let listed = match given {
+        Some(g) => g.to_string(),
+        None => format!("{name}-<first four hex digits of its key>"),
+    };
+    format!("{name} is held by another device of this mesh, so the new device is listed as {listed}; `tunlion remove {holder}` frees the name")
+}
+
 /// Said by a reset on a device that held an owner credential of its own: the
 /// credential stays listed in the mesh until another owner device removes this
 /// one, and the command to run there.
@@ -217,6 +230,13 @@ pub fn reset_credential_stays_listed(own_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_name_says_the_name_given_and_the_command_that_frees_it() {
+        let w = name_held("dev-c", "dev-c", Some("dev-c-1bec"));
+        assert!(w.contains("listed as dev-c-1bec") && w.contains("`tunlion remove dev-c` frees the name"), "{w}");
+        assert!(name_held("dev-c", "dev-c", None).contains("listed as dev-c-<first four hex digits of its key>"));
+    }
 
     #[test]
     fn a_reset_names_the_command_that_retires_the_credential_it_leaves_listed() {

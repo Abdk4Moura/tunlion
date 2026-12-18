@@ -197,6 +197,7 @@ impl RecvLoop<'_> {
                 ref mut fleet_indexing,
                 ref mut fleet_deferred_offers,
                 ref mut fleet_unlisted_hellos,
+                ref mut fleet_awaiting_enrol,
                 ref mut fleet_standing,
                 ..
             },
@@ -291,6 +292,17 @@ impl RecvLoop<'_> {
             None
         };
         let mesh_vouched = vouched_key.is_some();
+        // Another owner's key this store does not know (yet), proved on this
+        // link: the hello is refused and the link dropped, and the device is
+        // greeted again the moment its enrolment arrives (`regreet_enrolled`).
+        let awaiting_key: Option<[u8; 32]> = if sibling_link && cross_owner && !store_owned && !mesh_vouched {
+            owner.as_ref().and_then(|mine| {
+                let now_s = identity::now_secs();
+                hello_cbs.iter().find_map(|cb| fleet::other_owner_hello(&v, cb, mine, now_s).ok())
+            })
+        } else {
+            None
+        };
         match (cb, owner) {
             (Some(cb), owner) if store_owned || owner.is_some() => {
                 let now_s = identity::now_secs();
@@ -841,7 +853,19 @@ impl RecvLoop<'_> {
                         fleet_standing.forget(&pid);
                     }
                     Err(e) => {
-                        log.debug(&format!("fleet-hello from {pid} rejected: {e}"));
+                        match awaiting_key {
+                            // Not silence: the refusal names its reason, and the
+                            // device is remembered to be greeted again.
+                            Some(k) => {
+                                log.say(&format!(
+                                    "fleet-hello from {pid} refused: {} (device {})",
+                                    crate::recv::fleet::UNKNOWN_KEY_REFUSAL,
+                                    &hex::encode(k)[..16]
+                                ));
+                                fleet_awaiting_enrol.insert(pid.clone(), k);
+                            }
+                            None => log.debug(&format!("fleet-hello from {pid} rejected: {e}")),
+                        }
                         fleet_hello_note(
                             log.as_ref(),
                             fleet_trace.as_deref(),
@@ -857,7 +881,7 @@ impl RecvLoop<'_> {
                             &conn,
                             &pid,
                             "dropped",
-                            "verify-failed",
+                            if awaiting_key.is_some() { "unknown-key" } else { "verify-failed" },
                             hello_cb,
                             &claimed_dev,
                         );

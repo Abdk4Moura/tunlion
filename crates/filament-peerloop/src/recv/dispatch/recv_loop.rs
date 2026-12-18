@@ -116,6 +116,10 @@ pub(super) struct FleetLinks {
     pub(super) provisional_held: HashSet<String>,
     pub(super) fleet_deferred_offers: Vec<(String, DeferredControl, Instant)>,
     pub(super) fleet_unlisted_hellos: HashMap<String, DeferredControl>,
+    /// Links whose fleet hello was refused for a key this store did not know
+    /// yet (pid -> that key): greeted again when the key's enrolment arrives
+    /// (phases/upkeep.rs `regreet_enrolled`).
+    pub(super) fleet_awaiting_enrol: HashMap<String, [u8; 32]>,
     pub(super) fleet_standing: fleet_bind::Standing,
     pub(super) brokered: HashMap<String, (String, crate::recv::revocation::BrokeredBy)>,
     pub(super) brokered_pids: HashMap<String, crate::recv::revocation::BrokeredBy>,
@@ -222,6 +226,10 @@ pub(super) struct StoreReads {
     pub(super) store_watch: held_reads::WriteLaneWatch,
     pub(super) access_cache: crate::access_store::SharedAccessStore,
     pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
+    /// Replies each link is owed: one per gossip message sent to it.
+    pub(super) gossip_owed: HashMap<String, u32>,
+    /// The unasked fingerprint last sent to each link since it last spoke.
+    pub(super) gossip_sent_fp: HashMap<String, tunlion_objects::Hash>,
     /// The last gossip fingerprint each link sent: a changed one is new state.
     pub(super) gossip_last_fp: HashMap<String, tunlion_objects::Hash>,
     pub(super) safety_probe_rate: HashMap<String, (Instant, u32)>,
@@ -327,7 +335,7 @@ pub(super) struct Ticks {
     pub(super) gossip_cursor: usize,
     /// The transport each link was last sent a fingerprint hello on: one
     /// hello per link instance, decided in one place (`link_sync`).
-    pub(super) hello_sent: std::collections::HashMap<String, u64>,
+    pub(super) hello_sent: std::collections::HashMap<String, (u64, u64)>,
     pub(super) settle_ticks: u32,
 }
 
@@ -494,6 +502,7 @@ impl RecvLoop<'_> {
         self.cert_renewal().await;
         self.note_link_attempts();
         self.link_sync();
+        self.regreet_enrolled().await;
         self.object_gossip();
         self.mount_health().await;
         self.lan_dial().await;

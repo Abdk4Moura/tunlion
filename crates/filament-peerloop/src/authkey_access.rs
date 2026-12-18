@@ -642,14 +642,48 @@ pub fn enrol_owned_devices(
     clock_now: u64,
 ) -> Vec<DeviceKey> {
     let due = owned_enrols_due(ps.store(), local_device, ps.local_state(), clock_now);
+    // The name the one name rule gave the device (the key's name, suffixed
+    // when another device holds it), never the key's raw name: the Enrol
+    // outranks the key, so it must not undo the rule.
+    let given = crate::access_store::owner_given_names(ps.store(), local_device, ps.local_state(), clock_now);
     let mut done = Vec::new();
-    for (device, name) in due {
+    for (device, key_name) in due {
+        let name = given.get(&device).cloned().unwrap_or(key_name);
         let enrol = Object::Enrol { device, until: None, name: Some(name) };
         if ps.insert_signed(&Signed::sign(enrol, signer.clone(), &sign)).is_ok() {
             done.push(device);
         }
     }
     done
+}
+
+/// [`enrol_owned_devices`] signed by this device's owner-device key, when it
+/// holds one: the one call made wherever a redemption can reach an owner
+/// device (it records one, gossip brings one, the access tick), so a device
+/// an owned key admitted is enrolled the moment an owner device holds its
+/// redemption, not on the next tick. Nothing due, or no owner-device key
+/// here: nothing is signed and the key is not read.
+pub fn enrol_owned_devices_here(
+    config_dir: &Path,
+    ps: &mut PersistentAccessStore,
+    local_device: Option<&DeviceKey>,
+    clock_now: u64,
+) -> Vec<DeviceKey> {
+    if owned_enrols_due(ps.store(), local_device, ps.local_state(), clock_now).is_empty() {
+        return Vec::new();
+    }
+    let Ok(kp) = crate::owner_authority::load_owner_device_signer_in(config_dir, ps) else {
+        return Vec::new();
+    };
+    let Ok(public) = <[u8; 32]>::try_from(kp.public_key().as_ref()) else {
+        return Vec::new();
+    };
+    enrol_owned_devices(ps, local_device, PublicKey::ed25519(public), |m| kp.sign(m).as_ref().to_vec(), clock_now)
+}
+
+/// The line said for each device [`enrol_owned_devices_here`] enrolled.
+pub fn owned_enrol_line(device: &DeviceKey) -> String {
+    format!("enrolled {}, which joined with an owned key", &device_id(device)[..16])
 }
 
 /// What a redemption of `device` made it, now: a group member (its groups), or
@@ -1488,13 +1522,17 @@ mod tests {
         }
 
         fn key(&self, uses: Option<u64>, expires: u64, ephemeral: bool) -> (AuthKeyToken, Signed) {
+            self.key_in("ci", uses, expires, ephemeral)
+        }
+
+        fn key_in(&self, group: &str, uses: Option<u64>, expires: u64, ephemeral: bool) -> (AuthKeyToken, Signed) {
             let tok = AuthKeyToken::generate(&self.root).unwrap();
             let rec = sign_phrase(
                 &self.phrase,
                 Object::AuthKey {
                     key_id: tok.key_id,
                     public: tok.public_key().unwrap(),
-                    groups: vec!["ci".into()],
+                    groups: vec![group.into()],
                     uses,
                     expires,
                     ephemeral,
@@ -2596,16 +2634,21 @@ mod tests {
         assert_eq!(ok["type"], AUTHKEY_CHALLENGE_TYPE);
     }
 
+    /// A joiner is handed its own key's record and the other keys of its
+    /// groups (members of one group see each other, the owner's rule), at the
+    /// join and by gossip alike, and no key of another group.
     #[test]
-    fn a_key_joined_device_holds_only_the_record_of_the_key_it_redeemed() {
+    fn a_key_joined_device_holds_its_keys_record_and_is_shown_only_its_groups_keys() {
         let (adm_kp, adm) = gen_ed25519();
         let (j_kp, j) = gen_ed25519();
         let mesh = Mesh::new(&[adm]);
         let d = TempDir::new("vis");
         let mut ps = mesh.store(&d.0);
         let (tok, rec) = mesh.key(None, 20_000, false);
-        let (_other, other_rec) = mesh.key(None, 20_000, false);
+        let (_mate, mate_rec) = mesh.key(None, 20_000, false);
+        let (_other, other_rec) = mesh.key_in("other", None, 20_000, false);
         ps.insert_signed(&rec).unwrap();
+        ps.insert_signed(&mate_rec).unwrap();
         ps.insert_signed(&other_rec).unwrap();
         let mut state = AdmitterState::default();
         let (ack, root) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j_kp, &j), "v", 1000);
@@ -2613,11 +2656,15 @@ mod tests {
         let dj = TempDir::new("vis-j");
         apply_redeem_ack(&dj.0, &j, &root.unwrap(), &ack, 1001).unwrap();
         let js = PersistentAccessStore::open(&dj.0).unwrap();
-        assert_eq!(js.store().of_kind(Kind::AuthKey).count(), 1, "only the redeemed key's record");
+        let held: Vec<Hash> = js.store().of_kind(Kind::AuthKey).map(|(h, _)| *h).collect();
+        assert!(held.contains(&rec.hash()), "the redeemed key's record");
+        assert!(held.contains(&mate_rec.hash()), "its group's other key");
+        assert!(!held.contains(&other_rec.hash()), "no key of another group");
         // The same rule holds for gossip to that device.
         let scope = crate::access_store::GossipPeerScope::KeyJoined(j);
         let shown = crate::access_store::visible_hashes(ps.store(), scope);
         assert!(shown.contains(&rec.hash()));
-        assert!(!shown.contains(&other_rec.hash()));
+        assert!(shown.contains(&mate_rec.hash()), "another key of its group");
+        assert!(!shown.contains(&other_rec.hash()), "a key of another group");
     }
 }
