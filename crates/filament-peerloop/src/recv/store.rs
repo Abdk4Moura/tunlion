@@ -593,22 +593,10 @@ pub fn state_reads_in_thread() -> u64 {
 /// second; each used to open and parse the file again (dovm: devices.json
 /// about 110 times a second at rest).
 pub(crate) fn read_state_bytes(path: &Path) -> io::Result<Arc<Vec<u8>>> {
-    type Print = (u64, u64, u64, Option<SystemTime>);
-    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (Print, Arc<Vec<u8>>)>>> =
-        std::sync::Mutex::new(None);
     let meta = std::fs::metadata(path)?;
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt as _;
-        (meta.dev(), meta.ino())
-    };
-    // Elsewhere the length and modification time alone: a write there is a
-    // rename as well, which sets a new modification time.
-    #[cfg(not(unix))]
-    let (dev, ino) = (0u64, 0u64);
-    let print: Print = (dev, ino, meta.len(), meta.modified().ok());
+    let print = state_print(&meta);
     {
-        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = STATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((seen, bytes)) = guard.as_ref().and_then(|m| m.get(path)) {
             if *seen == print {
                 return Ok(bytes.clone());
@@ -619,13 +607,46 @@ pub(crate) fn read_state_bytes(path: &Path) -> io::Result<Arc<Vec<u8>>> {
     let bytes = Arc::new(std::fs::read(path)?);
     // Keyed by what was stat'ed BEFORE the read: a write between the two is
     // a new inode, seen by the next call's stat and read then.
-    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    state_cache_insert(path, print, bytes.clone());
+    Ok(bytes)
+}
+
+type StatePrint = (u64, u64, u64, Option<SystemTime>);
+static STATE_CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (StatePrint, Arc<Vec<u8>>)>>> =
+    std::sync::Mutex::new(None);
+
+/// A state file's identity: device, inode, length, modification time.
+fn state_print(meta: &std::fs::Metadata) -> StatePrint {
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.dev(), meta.ino())
+    };
+    // Elsewhere the length and modification time alone: a write there is a
+    // rename as well, which sets a new modification time.
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    (dev, ino, meta.len(), meta.modified().ok())
+}
+
+fn state_cache_insert(path: &Path, print: StatePrint, bytes: Arc<Vec<u8>>) {
+    let mut guard = STATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(Default::default);
     if map.len() >= 1024 && !map.contains_key(path) {
         map.clear();
     }
-    map.insert(path.to_path_buf(), (print, bytes.clone()));
-    Ok(bytes)
+    map.insert(path.to_path_buf(), (print, bytes));
+}
+
+/// Tell the one reader what this process just wrote to `path` (by an atomic
+/// replace, under the file's lock): the next read is answered from it, keyed
+/// on the new file's identity, instead of reading the file back.
+pub(crate) fn note_state_written(path: &Path, bytes: Vec<u8>) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() == bytes.len() as u64 {
+            state_cache_insert(path, state_print(&meta), Arc::new(bytes));
+        }
+    }
 }
 
 /// [`read_state_bytes`] as text.
@@ -841,8 +862,13 @@ pub(super) fn with_json_array_mut_at<T>(
                 }
             }
         }
-        secret_write::SecretFile::write_str(path, &serde_json::to_string_pretty(&arr)?)
+        let text = serde_json::to_string_pretty(&arr)?;
+        secret_write::SecretFile::write_str(path, &text)
             .with_context(|| format!("atomic write {label}"))?;
+        // The writer is a reader too: what it wrote is what the next read
+        // would find, so the one reader holds it now instead of reading it
+        // back.
+        note_state_written(path, text.into_bytes());
     }
     Ok(out)
 }
