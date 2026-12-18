@@ -923,3 +923,20 @@ fn a_forced_devices_scan_rebuilds_the_loop_facts_before_it_reads() {
         "a forced devices scan does not rebuild the loop facts: {body}"
     );
 }
+
+/// `tunlion set <key>` writes the config file in the CLI's process and asks
+/// the daemon to take it live. The daemon reads config through the loop's
+/// facts, so it rebuilds them first, off the loop, and only then applies the
+/// key and answers: otherwise the key is applied against, and every later
+/// read (a mount's share root, say) answers from, the config as it was.
+#[test]
+fn a_reconfigure_rebuilds_the_loop_facts_before_it_applies() {
+    let text = super::source::production();
+    let at = text.find("} else if let ReqKind::Reconfigure { .. } = &req.kind {").expect("the reconfigure request");
+    let branch = &text[at..at + 700];
+    assert!(branch.contains("priority_lane.write(\"reconfigure sync\""), "a reconfigure is not queued behind a facts rebuild: {branch}");
+    assert!(branch.lines().any(|l| l.trim() == "facts.refresh();"), "the reconfigure job does not rebuild the loop facts: {branch}");
+    assert!(!branch.contains("apply_reconfigure("), "the key is applied before the facts are rebuilt: {branch}");
+    let done = text.find("StoreDone::ReconfigureSynced { req } => {").expect("the synced handler");
+    assert!(text[done..done + 700].contains("apply_reconfigure("), "the key is not applied once the facts are rebuilt");
+}

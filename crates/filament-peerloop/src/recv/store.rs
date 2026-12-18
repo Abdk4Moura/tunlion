@@ -579,6 +579,13 @@ fn snapshot_read(path: &Path) -> Option<io::Result<String>> {
 
 /// Read a store file: from the snapshot in force on this thread, else the
 /// process's one reader of that file ([`read_state_bytes`]).
+fn config_line_value(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (k, v) = line.split_once(char::is_whitespace)?;
+        (k == key && !v.trim().is_empty()).then(|| v.trim().to_string())
+    })
+}
+
 pub(crate) fn read_store_text(path: &Path) -> io::Result<String> {
     snapshot_read(path).unwrap_or_else(|| read_state_text(path))
 }
@@ -1986,13 +1993,17 @@ impl DeviceStore {
     /// same rule the CLI's `config_get` used.
     pub fn config_value(&self, key: &str) -> Option<String> {
         crate::test_hooks::trace_store_read("config_value");
-        read_store_text(&self.config_path())
-            .ok()?
-            .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(char::is_whitespace)?;
-                (k == key && !v.trim().is_empty()).then(|| v.trim().to_string())
-            })
+        config_line_value(&read_store_text(&self.config_path()).ok()?, key)
+    }
+
+    /// [`config_value`](Self::config_value) from the disk NOW, never from the
+    /// loop's facts. For a key an operator edits by hand in the config file
+    /// and the daemon reads only when it acts (a mount's share root): the file
+    /// has no writer that tells the daemon, so a held copy would answer with
+    /// the file as it was up to a refresh ago. One small read, at the event.
+    pub fn config_value_now(&self, key: &str) -> Option<String> {
+        let bytes = loop_facts::fs_read(&self.config_path()).ok()?;
+        config_line_value(&String::from_utf8(bytes).ok()?, key)
     }
 
     pub fn device_name(&self) -> Option<String> {

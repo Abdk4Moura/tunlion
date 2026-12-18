@@ -143,6 +143,9 @@ pub(super) enum StoreDone {
         mesh_channel: Option<String>,
         lapsed_devices: Vec<([u8; 32], &'static str)>,
     },
+    /// A `tunlion set` change reached the daemon and the loop's facts were
+    /// rebuilt: apply the key and answer.
+    ReconfigureSynced { req: Req },
     /// Off-loop auth-key challenge/redemption result ready to send to `pid`.
     AuthKeyHandled {
         pid: String,

@@ -389,7 +389,10 @@ pub(crate) fn sweep_lapsed(records: &mut Vec<Value>, now: u64) -> usize {
 /// re-opens this, so the mount server must additionally refuse to traverse
 /// out of the share root at open time (see the beneath-root hardening).
 pub(crate) fn fleet_share_root() -> PathBuf {
-    config_get("share")
+    // From the disk now: `share` is edited by hand in the config file and read
+    // when a mount opens, so no held copy may answer for it.
+    crate::devices_store::store()
+        .config_value_now("share")
         .map(PathBuf::from)
         .unwrap_or_else(|| platform::Paths::home_dir().join("tunlion-share"))
 }
