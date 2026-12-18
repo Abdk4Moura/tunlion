@@ -5109,7 +5109,24 @@ fn read_local_state(path: &Path) -> Result<LocalState> {
     }
 }
 
+/// Did this process write the access store (an object appended, the local
+/// state or the log's generation rewritten)? A command that did tells the
+/// running daemon before it returns (`access-sync`), and the daemon answers
+/// once its facts hold the change: from then on every admission decides on it.
+static WROTE_STORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_store_written() {
+    WROTE_STORE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether this process wrote the access store since the last ask, and
+/// forget it.
+pub fn take_store_written() -> bool {
+    WROTE_STORE.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 fn write_local_state(path: &Path, state: &LocalState) -> Result<()> {
+    note_store_written();
     let raw = serde_json::to_string_pretty(state)?;
     SecretFile::write_str(path, &raw)
         .with_context(|| format!("write {}", path.display()))
@@ -5665,6 +5682,7 @@ fn append_object_log(path: &Path, frames: &[&[u8]]) -> Result<u64> {
     if frames.is_empty() {
         return Ok(0);
     }
+    note_store_written();
     if let Some(parent) = path.parent() {
         crate::recv::store::create_private_dir_all(parent)?;
     }

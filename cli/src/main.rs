@@ -2041,6 +2041,14 @@ fn main_inner() -> std::process::ExitCode {
     let result = match rt {
         Ok(rt) => {
             let r = rt.block_on(async_main());
+            // A command that changed the access store returns only once the
+            // running daemon holds the change (it answers `access-sync` after
+            // its facts do): the moment `remove`, `revoke`, `freeze` or
+            // `lockdown` returns, every admission there decides on it. No
+            // daemon, nothing to tell.
+            if filament_peerloop::access_store::take_store_written() {
+                let _ = rt.block_on(crate::ctl::try_access_sync());
+            }
             // Never let the runtime's drop hold the exit. Dropping a runtime
             // waits for EVERY blocking-pool task, including an uncancellable
             // stdin read that nobody will ever satisfy, and by then the
