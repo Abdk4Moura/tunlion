@@ -18,6 +18,7 @@ impl RecvLoop<'_> {
             ref tx,
             ref mut loop_budget,
             ref mut l2_enabled,
+            ref mut l2_muxes,
             ref sync_tasks,
             ref fleet,
             run: RunArgs {
@@ -41,6 +42,7 @@ impl RecvLoop<'_> {
                 ref mut read_seqs,
                 ref mut held,
                 ref mut ctl_reads,
+                ref mut ctl_view,
                 ref mut read_losses,
                 ref mut lane_watch,
                 ref priority_watch,
@@ -597,11 +599,27 @@ impl RecvLoop<'_> {
                     if let ReqKind::Pty { peer, .. } | ReqKind::Exec { peer, .. } | ReqKind::SendLink { peer, .. } | ReqKind::Stream { peer, .. } = &req.kind {
                         conn.note_warm_use(peer);
                     }
-                    // Served against a store read made after it
-                    // arrived (the warm-link resolver reads the
-                    // device store), in the "ctl-ready" phase.
-                    ctl_reads.push(req);
-                    start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl);
+                    // Served now, on the pass it arrived, against the
+                    // store as the loop's facts hold it (the warm-link
+                    // resolver reads the device store): the view is read
+                    // from the facts once per generation of them, and the
+                    // facts hold any change another process told the
+                    // daemon about before that process returned.
+                    let generation = loop_facts.generation();
+                    let view = match ctl_view.as_ref() {
+                        Some((at, view)) if *at == generation => view.clone(),
+                        _ => {
+                            let view = Arc::new(crate::conn::StoreView::read(host.as_ref()));
+                            *ctl_view = Some((generation, view.clone()));
+                            view
+                        }
+                    };
+                    let _view = conn.scope_store_view(Some(view));
+                    if let ReqKind::FleetRendezvous { name } = req.kind.clone() {
+                        broker_fleet_rendezvous(&conn, &fleet.fleet_verified, log.as_ref(), name, req).await;
+                    } else {
+                        ports.daemon.warm_req(&conn, &mut *l2_muxes, &tx, req).await;
+                    }
                 }
             }
         }

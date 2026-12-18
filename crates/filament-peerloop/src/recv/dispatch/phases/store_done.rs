@@ -20,7 +20,7 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         loop_budget.enter("facts");
-        if facts_read.is_none_or(|t| t.elapsed() >= FACTS_EVERY) {
+        if facts_read.is_none_or(|t| t.elapsed() >= test_hooks::facts_every(FACTS_EVERY)) {
             *facts_read = Some(Instant::now());
             let facts = loop_facts.clone();
             store_lane.write("loop facts", move || {
@@ -142,21 +142,10 @@ impl RecvLoop<'_> {
             .chain(recv_lane.take_done())
             .chain(read_lane.take_done())
         {
-            // A write the lanes finished changed what the loop's facts hold:
-            // they are rebuilt on the next pass, not within `FACTS_EVERY`.
-            // The reads, and the facts' own rebuild, change nothing.
-            if !matches!(
-                done,
-                StoreDone::FactsRefreshed
-                    | StoreDone::ReconfigureSynced { .. }
-                    | StoreDone::ArmGateRead { .. }
-                    | StoreDone::HeldRead { .. }
-                    | StoreDone::CtlRead { .. }
-                    | StoreDone::WarmRead { .. }
-                    | StoreDone::DevicesScanned { .. }
-                    | StoreDone::LanDialPlanned { .. }
-                    | StoreDone::ReadLost(..)
-            ) {
+            // A write the lanes finished that changed what the loop's facts
+            // hold: they are rebuilt on the next pass, not within
+            // `FACTS_EVERY` (`StoreDone::marks_facts_due`).
+            if done.marks_facts_due() {
                 *facts_read = None;
             }
             match done {
@@ -1180,7 +1169,7 @@ impl RecvLoop<'_> {
                     #[cfg(not(feature = "mesh"))]
                     let _ = inserted;
                 }
-                StoreDone::GossipOutbound { messages } => {
+                StoreDone::GossipOutbound { messages } | StoreDone::Recorded { messages, .. } => {
                     spawn_send_controls(conn, messages);
                 }
                 StoreDone::AccessTick {

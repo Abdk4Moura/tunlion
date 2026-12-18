@@ -90,6 +90,16 @@ pub const MAX_OUTSIDER_OBJECTS_PER_SIGNER: usize = 32;
 const ACCESS_DIR: &str = "access";
 const LOCK_FILE: &str = "access.lock";
 
+/// Does an object of `kind` change any access decision? The one place this is
+/// said. A History record (what was admitted, signed by the device that
+/// admitted it) is audit only: the engine never reads it. Every cache of a
+/// decision, and of anything derived from the store's decisions, keys on the
+/// objects this says yes to ([`PersistentAccessStore::decision_print`]), so
+/// the record each served command appends recomputes nothing.
+pub fn changes_decisions(kind: Kind) -> bool {
+    !matches!(kind, Kind::History)
+}
+
 /// How many times this thread has opened (read and verified) an access
 /// store: what a guard counts to hold a command to one read.
 thread_local! {
@@ -1052,6 +1062,45 @@ pub fn standing_of(
     } else {
         Standing::Outside
     }
+}
+
+/// The standing of each of `keys` at `clock_now` ([`standing_of`]), over one
+/// engine, and until when all of them hold: the earliest end of an owner
+/// enrolment among the keys in the mesh (`None`: none of them ends). A cut
+/// is not undone by time passing, and an outside key does not come in by
+/// it; an enrolment's end is the one way time alone changes a standing.
+pub fn standings_until(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    keys: &[DeviceKey],
+    clock_now: u64,
+) -> (Vec<Standing>, Option<u64>) {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine_now = now.min(i64::MAX as u64) as i64;
+    let engine = Engine::new(&b.objects, &b.local, &b.world, engine_now);
+    let mut until: Option<u64> = None;
+    let standings = keys
+        .iter()
+        .map(|peer| {
+            let id = device_id(peer);
+            if !engine.device_ok(&id) {
+                return if engine.is_frozen(&id) { Standing::Frozen } else { Standing::Removed };
+            }
+            let end = engine.owner_enrolled_until(&id);
+            if end > engine_now {
+                if end != tunlion_access::FOREVER {
+                    let end = end.max(0) as u64;
+                    until = Some(until.map_or(end, |u| u.min(end)));
+                }
+                Standing::InMesh
+            } else {
+                Standing::Outside
+            }
+        })
+        .collect();
+    (standings, until)
 }
 
 /// When an owner device's `Enrol` ends, as the engine counts it: `Some(at)` for
@@ -3230,15 +3279,6 @@ pub struct AccessLock {
     _file: File,
 }
 
-/// How many `access.lock`s this process holds right now. While it holds one
-/// no other process can (the lock is exclusive), which is what lets an
-/// admission tell its own process's write from another's.
-static LOCKS_HELD_HERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Does this process hold an `access.lock` right now?
-pub fn access_lock_held_here() -> bool {
-    LOCKS_HELD_HERE.load(std::sync::atomic::Ordering::SeqCst) > 0
-}
 
 /// How long a DECISION waits for the access store (its in-process cache and
 /// the cross-process `access.lock`). Decisions run on async threads, the
@@ -3424,14 +3464,12 @@ impl AccessLock {
         }
         #[cfg(not(any(unix, windows)))]
         let _ = wait;
-        LOCKS_HELD_HERE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Some(AccessLock { _file: file }))
     }
 }
 
 impl Drop for AccessLock {
     fn drop(&mut self) {
-        LOCKS_HELD_HERE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -3662,19 +3700,9 @@ pub struct SharedAccessStore {
     /// and never touch disk or lock files.
     decision: Arc<RwLock<Option<Arc<DecisionSnapshot>>>>,
     decision_revision: Arc<std::sync::atomic::AtomicU64>,
-    /// Writes in flight that change no decision ([`SharedAccessStore::soft_write`]).
-    soft_writes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// A write in flight that changes no access decision; see
-/// [`SharedAccessStore::soft_write`].
-pub struct SoftWrite(Arc<std::sync::atomic::AtomicUsize>);
 
-impl Drop for SoftWrite {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
 
 impl SharedAccessStore {
     pub fn new() -> Self {
@@ -4070,30 +4098,6 @@ impl SharedAccessStore {
         }
     }
 
-    /// Mark a write this process makes that changes no access decision (a
-    /// history record of what was admitted, the liveness stamps) for as long
-    /// as the returned guard lives. An admission does not wait behind it.
-    pub fn soft_write(&self) -> SoftWrite {
-        self.soft_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        SoftWrite(self.soft_writes.clone())
-    }
-
-    /// Is a write that changes no decision in flight in this process?
-    pub fn soft_write_in_flight(&self) -> bool {
-        self.soft_writes.load(std::sync::atomic::Ordering::SeqCst) > 0
-    }
-
-    /// The decisions last published, whatever the files say now. Only for an
-    /// admission while this process holds the store for a write that changes
-    /// no decision: every change made before that write began was published
-    /// when the write reloaded the store (`with_guard`), so these are the
-    /// current decisions.
-    pub fn published_decision(&self) -> Option<Arc<DecisionSnapshot>> {
-        match self.decision.read() {
-            Ok(g) => g.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
-    }
 
     pub fn invalidate(&self) {
         if let Ok(mut guard) = self.inner.lock() {
@@ -4123,6 +4127,26 @@ impl PersistentAccessStore {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// What this store's decisions are computed from: the objects that change
+    /// decisions ([`changes_decisions`]) and the local state, its audit
+    /// bookkeeping (history heads held, tamper alerts) left out. Two stores
+    /// with the same print decide alike, whatever audit records either holds.
+    pub fn decision_print(&self) -> Hash {
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        for (hash, signed) in self.store.iter() {
+            if changes_decisions(signed.object.kind()) {
+                h.update(hash);
+            }
+        }
+        let mut local = self.local_state.clone();
+        local.held_heads.clear();
+        local.tamper_alerts.clear();
+        local.history_full = false;
+        h.update(serde_json::to_vec(&local).unwrap_or_default());
+        h.finalize().into()
     }
 
     /// Which object log this store holds: the log's inode, the offset read

@@ -27,6 +27,12 @@
 #   L5 silent    a warm shell running a command that prints nothing until
 #                typed to (`cat`) opens and carries input
 #   L6 size      a client terminal that reports 0x0 is served 80x24
+#   L7 refused   an exec right after an access change (a freeze) made on the
+#                device by another process returned is refused
+#   L8 same pass a warm exec is served on the member daemon's loop pass its
+#                request arrived in, not after a store read on a later pass
+#   L9 budget    no pass of either daemon's loop is busy over 25 ms while the
+#                warm execs run (TUNLION_TEST_LOOP_BUDGET_MS)
 #
 # Needs root (a network namespace, netem on its loopback, a tmpfs over
 # /etc/ssh in the gate's own mount namespace). Never touches the host's
@@ -72,19 +78,24 @@ start_backend
 # m1 may run commands on m2 (exec rides the shell grant). The member pair is
 # the fleet's dovm -> build-1 shape: neither end holds the owner key.
 init_owner "$DA"
-start_acceptor "$DA"
+# The owner's daemon rebuilds its store facts only when something is due (a
+# write it finished, an access-sync), never on the periodic tick: L7 then
+# sees a change another process made only if that process told the daemon.
+TUNLION_TEST_FACTS_EVERY_MS=600000 start_acceptor "$DA"
 O_PID=${FIX_PIDS[-1]}
 enroll_delegate m1
 enroll_delegate m2
 up_member() {  # $1 name
   mkdir -p "$WORK/$1-drop"
-  env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG=debug "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
+  env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_TEST_LATMARK=1 TUNLION_TEST_LOOP_BUDGET_MS=25 "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
     >"$WORK/up-$1.log" 2>&1 &
   FIX_PIDS+=($!)
 }
 up_member m1; M1_PID=${FIX_PIDS[-1]}
 up_member m2; M2_PID=${FIX_PIDS[-1]}
 access_grant "$DA" "$WORK/m1" "$WORK/m2" shell >"$WORK/grant.log" 2>&1 || fixture_die "setup: the shell grant failed: $(tail -3 "$WORK/grant.log")"
+# And on the owner's device itself, for L7.
+access_grant "$DA" "$WORK/m1" "$DA" shell >>"$WORK/grant.log" 2>&1 || fixture_die "setup: the shell grant on the owner failed: $(tail -3 "$WORK/grant.log")"
 # A fleet's log is hundreds of objects (dovm's held about 600): the owner
 # signs LOG_GRANTS more, each a grant with its own end, so every daemon holds
 # a log whose re-verification would show (a few ms per hundred objects).
@@ -211,11 +222,67 @@ times=()
 fails=0
 for ((i = 1; i <= CALLS; i++)); do
   s=$(date +%s%N)
-  "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/exec.$i.err" || fails=$((fails + 1))
+  "${M1_ENV[@]}" TUNLION_TEST_LATMARK=1 "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/exec.$i.err" || fails=$((fails + 1))
   e=$(date +%s%N)
   times+=($(( (e - s) / 1000000 )))
+  echo "$i $((s / 1000)) $((e / 1000))" >>"$WORK/exec.windows"
 done
 echo "## warm exec m1 -> m2 x${CALLS} (ms): ${times[*]}"
+# Where each call spent its time: the marks of the client (exec.N.err), the
+# member daemon (up-m1.log) and the acceptor (up-m2.log), in ms from the
+# call's start, and the facts rebuilds each daemon ran during the call.
+python3 - "$WORK" <<'PY'
+import sys, os, collections
+w = sys.argv[1]
+def marks(path):
+    out = []
+    try:
+        for line in open(path, errors="replace"):
+            if line.startswith("LATMARK "):
+                _, us, pid, what = line.rstrip("\n").split(" ", 3)
+                out.append((int(us), what))
+    except OSError:
+        pass
+    return out
+m1, m2 = marks(os.path.join(w, "up-m1.log")), marks(os.path.join(w, "up-m2.log"))
+later = []
+over_budget = []
+for line in open(os.path.join(w, "exec.windows")):
+    i, s, e = (int(x) for x in line.split())
+    seen = [(us, "cli " + what) for us, what in marks(os.path.join(w, f"exec.{i}.err"))]
+    seen += [(us, "m1 " + what) for us, what in m1 if s <= us <= e]
+    seen += [(us, "m2 " + what) for us, what in m2 if s <= us <= e]
+    seen.sort()
+    refresh = collections.Counter(who.split()[0] for _, who in seen if who.endswith("FACTS-REFRESH"))
+    steps = " ".join(f"{who.replace('exec ', '')}@{(us - s) / 1000:.0f}" for us, who in seen if not who.endswith("FACTS-REFRESH"))
+    print(f"## phases {i} total={(e - s) / 1000:.0f}ms refresh m1={refresh['m1']} m2={refresh['m2']}: {steps}")
+    # Served on the pass its request woke the loop for: no new pass of the
+    # member's loop between waking for the request and sending the open.
+    over_budget += [f"call {i}: {who}" for _, who in seen if "LOOP-BUDGET-EXCEEDED" in who]
+    m1_seen = [who for _, who in seen if who.startswith("m1 ")]
+    if "m1 exec daemon-req" in m1_seen:
+        b = m1_seen.index("m1 exec daemon-req")
+        a = max((k for k, who in enumerate(m1_seen[:b]) if who == "m1 exec loop-ctl"), default=-1)
+        # The last wake for a control request before the open: the exec's.
+        if a < 0 or "m1 exec loop-heartbeats" in m1_seen[a:b]:
+            later.append(i)
+    else:
+        later.append(i)
+open(os.path.join(w, "exec.later"), "w").write(" ".join(map(str, later)))
+open(os.path.join(w, "exec.overbudget"), "w").write("\n".join(over_budget))
+PY
+later=$(cat "$WORK/exec.later" 2>/dev/null)
+overbudget=$(cat "$WORK/exec.overbudget" 2>/dev/null)
+if [ -z "$overbudget" ]; then
+  ok "L9 budget: no loop pass of either daemon held its loop over 25 ms during the ${CALLS} warm execs"
+else
+  bad "L9 budget: loop passes over 25 ms during warm execs: $(printf '%s' "$overbudget" | head -5 | tr '\n' ';')"
+fi
+if [ -z "$later" ]; then
+  ok "L8 same pass: each of ${CALLS} warm execs was served on the loop pass its request arrived in"
+else
+  bad "L8 same pass: warm execs served a pass later than their request arrived (or unmarked): calls $later"
+fi
 over=$(for t in "${times[@]}"; do [ "$t" -gt "$exec_budget" ] && echo "$t"; done | wc -l)
 if [ "$fails" = 0 ] && [ "$over" = 0 ]; then
   ok "L3 exec: ${CALLS} warm execs each <= ${exec_budget} ms (2 RTT + 50), max $(printf '%s\n' "${times[@]}" | sort -n | tail -1) ms"
@@ -287,6 +354,31 @@ if python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get('ok') 
   ok "L6 size: a terminal that cannot tell its size is served 80x24"
 else
   bad "L6 size: a 0x0 terminal was not served 80x24: $zout"
+fi
+
+# ----------------------------------------------------------------------- L7 --
+# Removed means refused: the moment an access change made on a device by
+# another process returns (the owner freezing m1, on the owner's device), the
+# daemon there refuses m1, with no window. Admissions decide over the loop's
+# facts; an owner-signed change returns only after the daemon answered its
+# access-sync (`membership_confirm::after_change`, from `sign_now_checked`).
+# An end-to-end guard of the property: it does not isolate that sync. With
+# the sync removed it still passed, because any reload of the owner's store
+# (here, gossip arriving from a member) republishes the cut set too.
+"${M1_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- true </dev/null >/dev/null 2>"$WORK/l7-before.err" \
+  || fixture_die "setup: m1 is not admitted on the owner: $(tail -2 "$WORK/l7-before.err")"
+# The owner freezes m1 at the prompt on its own device (confirmed, and signed
+# by the command itself with the owner key the device holds), and nothing in
+# the fixture asks the daemon anything before the exec.
+echo '[{"expect": "Freeze m1 now\\? \\[y/N\\]", "send": "y\r"}]' >"$WORK/freeze.steps"
+env TUNLION_CONFIG_DIR="$DA" python3 "$HERE/lib/pty_steps.py" "$WORK/freeze.log" "$WORK/freeze.steps" -- \
+  "$BIN" freeze "$(access_key "$WORK/m1")" >/dev/null 2>&1 \
+  || fixture_die "setup: the freeze at the prompt failed: $(tail -c 600 "$WORK/freeze.log")"
+"${M1_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- true </dev/null >/dev/null 2>"$WORK/l7-after.err"; rc=$?
+if [ "$rc" != 0 ] && [ "$rc" != 124 ]; then
+  ok "L7 refused: an exec right after the freeze returned was refused (exit $rc)"
+else
+  bad "L7 refused: an exec right after the freeze returned was admitted (exit $rc): $(tail -2 "$WORK/l7-after.err")"
 fi
 
 # LINK_LATENCY_HOLD=1 keeps the fleet up for a person to look (until the

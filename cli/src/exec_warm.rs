@@ -127,9 +127,11 @@ mod imp {
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
     ) -> WarmExec {
+        filament_peerloop::test_latmark("exec cli-ask-support");
         if crate::ctl::reuse_disabled() || !supports_warm_exec_at(path).await {
             return WarmExec::NoPath;
         }
+        filament_peerloop::test_latmark("exec cli-supported");
         let mut sock = match ControlStream::connect(&path).await {
             Ok(s) => s,
             Err(_) => return WarmExec::NoPath,
@@ -172,6 +174,7 @@ mod imp {
         if sock.write_all(&line).await.is_err() || sock.flush().await.is_err() {
             return WarmExec::NoPath;
         }
+        filament_peerloop::test_latmark("exec cli-sent");
         // AFTER the flush the daemon may already have sent `exec-open`. A lost
         // reply is now a failure, never a fallback.
         let reply = match tokio::time::timeout(
@@ -188,6 +191,7 @@ mod imp {
                 )));
             }
         };
+        filament_peerloop::test_latmark("exec cli-acked");
         let v: Value = match serde_json::from_str(&reply) {
             Ok(v) => v,
             Err(e) => return WarmExec::Done(Err(e.into())),

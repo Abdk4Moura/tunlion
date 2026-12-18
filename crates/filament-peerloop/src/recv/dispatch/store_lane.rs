@@ -125,6 +125,12 @@ pub(super) enum StoreDone {
     GossipOutbound {
         messages: Vec<(String, Value)>,
     },
+    /// A record appended of what was served (`kind`: History), and the
+    /// gossip that offers it to the owner's devices.
+    Recorded {
+        kind: tunlion_objects::Kind,
+        messages: Vec<(String, Value)>,
+    },
     /// The periodic access tick: gossip to send, the auth-key and mesh
     /// channels to listen on, and key-joined peers whose membership ended.
     AccessTick {
@@ -243,6 +249,29 @@ impl ReadLost {
             ReadLost::Scan(_) => "devices scan",
             ReadLost::Warm(_) => "warm-hold",
         }
+    }
+}
+
+impl StoreDone {
+    /// Did the job that finished change what the loop's facts hold, so they
+    /// are rebuilt on the next pass? The reads, and the facts' own rebuild,
+    /// change nothing.
+    pub(super) fn marks_facts_due(&self) -> bool {
+        if let StoreDone::Recorded { kind, .. } = self {
+            return crate::access_store::changes_decisions(*kind);
+        }
+        !matches!(
+            self,
+            StoreDone::FactsRefreshed
+                | StoreDone::ReconfigureSynced { .. }
+                | StoreDone::ArmGateRead { .. }
+                | StoreDone::HeldRead { .. }
+                | StoreDone::CtlRead { .. }
+                | StoreDone::WarmRead { .. }
+                | StoreDone::DevicesScanned { .. }
+                | StoreDone::LanDialPlanned { .. }
+                | StoreDone::ReadLost(..)
+        )
     }
 }
 
