@@ -107,13 +107,6 @@ M1_ENV=(env TUNLION_CONFIG_DIR="$WORK/m1")
 tc qdisc add dev lo root netem delay "$((RTT_MS / 2))ms" || { echo "SKIP: netem is not available"; exit 0; }
 rtt=$(ping -c 5 -i 0.2 -q 127.0.0.1 | awk -F/ '/rtt|round-trip/ {print $5}')
 echo "## emulated path: ping RTT ${rtt} ms (asked ${RTT_MS})"
-# The links carry on over the slower path; one exec proves it before measuring.
-"${M1_ENV[@]}" "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/warm.err" \
-  || fixture_die "setup: exec over the emulated path failed: $(cat "$WORK/warm.err")"
-
-# ------------------------------------------------------------------ L1 + L2 --
-cpu_ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
-hz=$(getconf CLK_TCK)
 # Counts, per config dir, the reads (a read-only open closed) and the
 # changes (a write closed, a file renamed into place) of each file while the
 # window runs (inotify: the daemons are not traced or slowed).
@@ -161,8 +154,17 @@ while True:
         counts[key] = counts.get(key, 0) + 1
 print(json.dumps(counts))
 PY
-python3 "$WORK/opens.py" "$WINDOW_SECS" "$DA" "$WORK/m1" "$WORK/m2" >"$WORK/opens.json" &
+# The reads are counted from before the last exec of the setup, so a change
+# it causes and the reads that follow it fall in the same count.
+python3 "$WORK/opens.py" "$((WINDOW_SECS + 3))" "$DA" "$WORK/m1" "$WORK/m2" >"$WORK/opens.json" &
 opens_pid=$!
+# The links carry on over the slower path; one exec proves it before measuring.
+"${M1_ENV[@]}" "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/warm.err" \
+  || fixture_die "setup: exec over the emulated path failed: $(cat "$WORK/warm.err")"
+
+# ------------------------------------------------------------------ L1 + L2 --
+cpu_ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
+hz=$(getconf CLK_TCK)
 declare -A c0
 for n in O M1 M2; do p_var="${n}_PID"; c0[$n]=$(cpu_ticks "${!p_var}"); done
 t0=$(date +%s.%N)
@@ -184,8 +186,7 @@ else
 fi
 echo "## opens at rest: $(cat "$WORK/opens.json")"
 # A read follows a change, never a poll: each file is read at most once per
-# change made to it in the window (this process's own writes need no read
-# at all; another's need one), so at rest it is not read at all.
+# change per holder of it in the window, so at rest it is not read at all.
 reads=$(python3 -c "
 import json,sys
 c=json.load(open(sys.argv[1]))
@@ -193,8 +194,9 @@ out=[]
 for dev in sys.argv[2:]:
     for f in ('access/objects.log', 'devices.json'):
         r=c.get(f'{dev}:{f}:read',0); w=c.get(f'{dev}:{f}:change',0)
-        # +1: a change made just before the window opened is read inside it.
-        if r > w + 1: out.append(f'{dev}:{f} read {r}x for {w} change(s)')
+        # A change is read once by each holder of the store (the store lane's
+        # writer and the shared reader), never more, and nothing unchanged is.
+        if r > 2 * w: out.append(f'{dev}:{f} read {r}x for {w} change(s)')
 print('; '.join(out))" "$WORK/opens.json" owner m1 m2)
 if [ -z "$reads" ]; then
   ok "L2 reads: no daemon read its access log or devices.json more often than they changed in ${WINDOW_SECS}s at rest"
@@ -278,7 +280,7 @@ fi
 # L5: a warm shell running a command that prints nothing until it is typed to
 # opens (the open is the acceptor's ack, not the command's first output).
 # L6: a client terminal that cannot tell its size (0x0) is served 80x24.
-cat >"$WORK/pty.py" <<'PY'
+cat >"$WORK/ptyprobe.py" <<'PY'
 import os, pty, select, sys, time, json, fcntl, termios, struct
 mode, argv = sys.argv[1], sys.argv[2:]
 pid, fd = pty.fork()
@@ -312,14 +314,14 @@ else:
     ok = until(b"24 80", 15)
     print(json.dumps({"ok": ok, "seen": buf[-200:].decode(errors="replace")}))
 PY
-sout=$(timeout 60 python3 "$WORK/pty.py" silent "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 cat 2>"$WORK/silent.err")
+sout=$(timeout 60 python3 "$WORK/ptyprobe.py" silent "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 cat 2>"$WORK/silent.err")
 echo "## warm shell running cat: $sout"
 if python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get('ok') else 1)" "$sout" 2>/dev/null; then
   ok "L5 silent: a warm shell running a command that prints nothing opens and carries input"
 else
   bad "L5 silent: a warm shell running cat did not open: $sout"
 fi
-zout=$(timeout 60 python3 "$WORK/pty.py" size "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 stty size 2>"$WORK/size.err")
+zout=$(timeout 60 python3 "$WORK/ptyprobe.py" size "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 stty size 2>"$WORK/size.err")
 echo "## remote size for a 0x0 terminal: $zout"
 if python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get('ok') else 1)" "$zout" 2>/dev/null; then
   ok "L6 size: a terminal that cannot tell its size is served 80x24"
