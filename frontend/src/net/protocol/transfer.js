@@ -152,3 +152,23 @@ export function sendsToResume(peerTransfers, localSends) {
   }
   return ids
 }
+
+// Receives this link finalized, by stream id. A finalized receive forgets its
+// stream and partial, so a file-end that arrives afterwards (the sender's
+// re-probe, sent when its delivery-ack was lost) would find nothing and go
+// unanswered. Remembering the id lets the receiver say "delivered" again.
+// Bounded: only recent streams can still be waiting on an ack.
+export class CompletedReceives {
+  constructor(max = 32) {
+    this.max = max
+    this.bySid = new Map()
+  }
+  record(sid, id) {
+    this.bySid.delete(sid)
+    this.bySid.set(sid, id)
+    while (this.bySid.size > this.max) this.bySid.delete(this.bySid.keys().next().value)
+  }
+  idFor(sid) {
+    return this.bySid.has(sid) ? this.bySid.get(sid) : null
+  }
+}
