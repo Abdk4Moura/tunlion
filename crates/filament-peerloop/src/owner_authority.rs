@@ -197,6 +197,7 @@ struct AnswerInputs {
     log: (Option<u64>, u64, u64),
     local: crate::access_store::LocalState,
     files: Vec<Option<(u64, Option<std::time::SystemTime>, Option<u64>)>>,
+    records: Option<crate::recv::store::StatePrint>,
 }
 
 impl AnswerInputs {
@@ -212,8 +213,7 @@ impl AnswerInputs {
         let store = DeviceStore::open(dir);
         let mut files: Vec<_> = AUTHORITY_FILES.iter().map(|f| print(dir.join(f))).collect();
         files.push(print(store.overlay_key().path().to_path_buf()));
-        files.push(print(store.devices_path()));
-        AnswerInputs { log: ps.log_identity(), local: ps.local_state().clone(), files }
+        AnswerInputs { log: ps.log_identity(), local: ps.local_state().clone(), files, records: store.records_print() }
     }
 }
 
