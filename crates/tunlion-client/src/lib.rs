@@ -134,6 +134,8 @@ impl Client {
     }
 }
 
+pub mod socket_path;
+pub use socket_path::tell_daemon_access_changed;
 pub mod transport;
 pub use transport::{Access, ControlListener, ControlStream, HangupProbe, Peer};
 

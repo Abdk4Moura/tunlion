@@ -1,3 +1,5 @@
+//! The app's core writes through `tunlion_client::tell_daemon_access_changed`.
+//!
 //! A command that writes the owner's signed objects to the access store tells
 //! the daemon here afterwards (`membership_confirm::after_change`, which sends
 //! access-sync, or a revocation sync), and the daemon rebuilds the loop's
@@ -12,6 +14,9 @@ const WRITERS: &[(&str, &str)] = &[
     ("cli/src/owner_ceremony.rs", "after_change"),
     ("cli/src/roaming.rs", "after_change"),
     ("cli/src/pair_cmd.rs", "tell_daemon"),
+    ("crates/tunlion-core/src/owner_action.rs", "tell_daemon_access_changed"),
+    ("crates/tunlion-core/src/owner_ask.rs", "tell_daemon_access_changed"),
+    ("crates/tunlion-core/src/owner_key.rs", "tell_daemon_access_changed"),
     ("cli/src/owner_proof.rs", "after_change"),
     ("cli/src/auth_keys.rs", "after_change"),
 ];
@@ -19,7 +24,7 @@ const WRITERS: &[(&str, &str)] = &[
 #[test]
 fn a_file_that_writes_signed_objects_tells_the_daemon() {
     let mut writers = Vec::new();
-    for (file, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+    for (file, text) in tunlion_source_scan::workspace_sources(&["cli/src", "crates/tunlion-core/src"]) {
         if file.contains("tests") {
             continue;
         }
