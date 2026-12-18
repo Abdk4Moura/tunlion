@@ -26,7 +26,9 @@
 #                  (TUNLION_DIRECT_TEST_BLOCK=file:..., punching off); a large
 #                  send runs over that link; direct is unblocked; the link must
 #                  be upgraded to direct within 30 s, make before break, while
-#                  the send is still running, and the send completes byte-exact.
+#                  the send is still running, and the send completes byte-exact,
+#                  never restarted from zero (a send riding the daemon's link
+#                  resumes at the acked offset on the upgraded link).
 #   T3 beside    : the relay races beside rung 1 instead of after it, so a
 #                  relayed cold send (direct blocked) costs the direct one plus
 #                  the relay's own setup and the race's relay grace (1 s), not
@@ -170,7 +172,9 @@ dlogs() { tail -n +"$((LA + 1))" "$DA/daemon.log" 2>/dev/null; tail -n +"$((LB +
 # daemon link (the warm path), the link the daemons' prober upgrades.
 U1_RELAYED=no
 for _ in $(seq 1 120); do
-  if tail -n +"$((LA + 1))" "$DA/daemon.log" 2>/dev/null | grep -q "verdict Proving -> Up.*name=\"boxb\".*route=relay via"; then U1_RELAYED=yes; break; fi
+  # grep reads its whole input (no -q): under pipefail an early-exiting grep
+  # fails the pipeline when tail takes SIGPIPE.
+  if tail -n +"$((LA + 1))" "$DA/daemon.log" 2>/dev/null | grep "verdict Proving -> Up.*name=\"boxb\".*route=relay via" >/dev/null; then U1_RELAYED=yes; break; fi
   sleep 0.25
 done
 # shellcheck disable=SC2086
@@ -180,7 +184,7 @@ for _ in $(seq 1 40); do grep -q "warm" "$WORK/u1-send.log" && break; sleep 0.25
 rm -f "$BLOCK"; U0=$(date +%s%N)
 U1_UP=""; U1_RUNNING=no
 for _ in $(seq 1 120); do
-  if dlogs | grep -q "upgraded back to a direct path"; then
+  if dlogs | grep "upgraded back to a direct path" >/dev/null; then
     U1_UP=$(( ($(date +%s%N) - U0) / 1000000 ))
     kill -0 "$U1_SEND" 2>/dev/null && U1_RUNNING=yes
     break
@@ -189,9 +193,14 @@ for _ in $(seq 1 120); do
 done
 wait "$U1_SEND"; U1_RC=$?
 U1_WARM=$(grep -q "no warm link" "$WORK/u1-send.log" && echo no || echo yes)
+# What the switch did to the transfer: moved with no interruption, or resumed
+# at the receiver-acked offset (nothing resent). Never restarted from zero.
+U1_RESUME=$(grep -o "resuming at [^(]*" "$WORK/u1-send.log" | head -1)
+U1_RESTARTED=$(grep -q "resuming at 0 B\|restarting from" "$WORK/u1-send.log" && echo yes || echo no)
+echo "  the transfer across the switch: ${U1_RESUME:-not interrupted}; restarted from zero: $U1_RESTARTED"
 echo "  relayed first: $U1_RELAYED; send on the daemon link: $U1_WARM; upgraded ${U1_UP:-never} ms after direct opened; send still running then: $U1_RUNNING; send rc=$U1_RC"
 if [ "$U1_RELAYED" = yes ] && [ "$U1_WARM" = yes ] && [ -n "$U1_UP" ] && [ "$U1_UP" -le 30000 ] && [ "$U1_RUNNING" = yes ] \
-   && [ "$U1_RC" -eq 0 ] && [ -f "$WORK/u1drop/huge.bin" ] && [ "$(hashof "$WORK/u1drop/huge.bin")" = "$H_HUGE" ]; then
+   && [ "$U1_RESTARTED" = no ] && [ "$U1_RC" -eq 0 ] && [ -f "$WORK/u1drop/huge.bin" ] && [ "$(hashof "$WORK/u1drop/huge.bin")" = "$H_HUGE" ]; then
   ok "U1 relayed link upgraded to direct in ${U1_UP} ms mid-transfer, byte-exact"
 else
   bad "U1 relayed link did not upgrade to direct mid-transfer"

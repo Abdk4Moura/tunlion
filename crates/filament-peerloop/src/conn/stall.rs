@@ -838,6 +838,43 @@ impl Conn {
         self.resil.warm_standby && net::upgrade_prober_enabled() && !self.host.relay_forbidden()
     }
 
+    /// THE question the upgrade prober asks of a pid: is it served over a
+    /// relay, so a direct path should be looked for or a switch to one
+    /// finished? Either the pid is committed to WebRTC's relay (a
+    /// stall-ladder escalation, a flap cooldown, a joined upgrade), or its
+    /// link is a QUIC link over a TURN allocation (the relay leg won the race,
+    /// design 4.4), or an adopted direct link still holds the relay it
+    /// replaced until the proven edge (`switch_pending`). A relayed QUIC
+    /// link needs no commitment: a re-dial of that pid races direct first as
+    /// any dial does, so without the third case the adopted link already
+    /// reads as direct and the prober dropped the held relay with the entry
+    /// before `finish_upgrade_switch` released it. Read by the prober tick
+    /// and by the answer to a peer's probe.
+    pub(super) fn served_on_relay(&self, pid: &str) -> bool {
+        self.resil.relay_committed.contains(pid) || self.on_relayed_quic(pid) || self.switch_pending(pid)
+    }
+
+    /// The pid's link is a QUIC link over a TURN allocation.
+    fn on_relayed_quic(&self, pid: &str) -> bool {
+        self.links
+            .get(pid)
+            .is_some_and(|l| l.direct && l.transport.as_ref().is_some_and(|t| t.relayed()))
+    }
+
+    /// Arm the upgrade prober for a pid whose link is a relayed QUIC link,
+    /// on a session that can run it (`upgrade_eligible`): the link moves to
+    /// direct, make before break, through the same verify window and switch
+    /// as a WebRTC relay link (`judge_upgrade_standby`,
+    /// `finish_upgrade_switch`). Idempotent.
+    pub(super) fn arm_relayed_upgrade(&mut self, pid: &str) {
+        if self.upgrade_eligible() && self.on_relayed_quic(pid) {
+            self.resil
+                .upgrade_probe
+                .entry(pid.to_string())
+                .or_insert_with(UpgradeProbe::armed);
+        }
+    }
+
     /// P5 (GAP-6): a portable network-change-ish event fired (a signaling
     /// reconnect / fresh welcome). Re-probe every relay-committed peer IMMEDIATELY
     /// (reset its backoff to fire now), unless it's already mid-verify on a standby.
@@ -960,7 +997,7 @@ impl Conn {
             // the loop), and disarming here left a #892 cooldown's link with
             // no prober at all, so it never went back to direct.
             let building = self.builds.builds.contains_key(&pid);
-            if !self.resil.relay_committed.contains(&pid) || (!self.links.contains_key(&pid) && !building) {
+            if !self.served_on_relay(&pid) || (!self.links.contains_key(&pid) && !building) {
                 self.resil.upgrade_probe.remove(&pid);
                 let _ = self.take_direct_pending(&pid);
                 continue;

@@ -1968,7 +1968,9 @@ impl Conn {
                     legs.push(holepunch::leg(sock, peer_srflx, log.clone()));
                 }
             }
-            if relay_pool.started() {
+            // An upgrade probe looks for a direct path beside a link that is
+            // already relayed: a relay leg would only win it back.
+            if relay_pool.started() && !is_probe {
                 legs.extend(filament_transport::relay::leg::race_legs(
                     relay_pool,
                     peer_relay,
@@ -2048,7 +2050,10 @@ impl Conn {
                 .flatten()
                 .map(|rv| (FLEET_LINK_NAME.to_string(), rv.to_string()))
         });
-        if !self.resil.relay_committed.contains(pid) {
+        // Our link to it is a relayed QUIC link: answer as a prober of our
+        // own, with no commitment (a re-dial still races direct first).
+        self.arm_relayed_upgrade(pid);
+        if !self.served_on_relay(pid) {
             // The peer is serving us on WebRTC and probing for direct (its own
             // ladder escalated, or its #892 flap cooldown ended), but this end
             // never committed. Join its upgrade: without our transport-offer
@@ -2625,6 +2630,9 @@ impl Conn {
         // so a second replacement still rejects them at the handler gate.
         self.flush_pending_source(source);
         self.discard_held(pid, "the direct path was adopted");
+        // A relayed QUIC link is a way-station: it moves to direct when a
+        // direct path appears (step 3b).
+        self.arm_relayed_upgrade(pid);
         DirectAdoption::Adopted { attempt, tkey }
     }
 
