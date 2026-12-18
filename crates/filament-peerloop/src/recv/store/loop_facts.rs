@@ -134,6 +134,20 @@ impl LoopFacts {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// The access store under `dir` was just written through the daemon's
+    /// cache: the facts take it as written (`store`), so a decision after the
+    /// write sees it. A dir the facts do not hold is left to the next refresh.
+    fn store_rewritten(&self, dir: &Path, store: Arc<PersistentAccessStore>) {
+        let mut held = self.facts.write().unwrap_or_else(|e| e.into_inner());
+        if !held.access.contains_key(dir) {
+            return;
+        }
+        let mut next = Facts { files: held.files.clone(), access: held.access.clone() };
+        next.access.insert(dir.to_path_buf(), Some(store));
+        *held = Arc::new(next);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// How many times the facts were published ([`LoopFacts::refresh`], a
     /// file the loop wrote): what was derived from them at the same
     /// generation is derived from what they hold now.
@@ -261,6 +275,18 @@ pub(crate) fn serve_bytes(path: &Path) -> Option<io::Result<Arc<Vec<u8>>>> {
 /// when the facts hold none for it.
 pub(crate) fn serve_store(dir: &Path) -> Option<Arc<PersistentAccessStore>> {
     LOOP_FACTS.try_with(|f| f.store(dir)).ok().flatten()
+}
+
+/// The access store under `dir` was written through the daemon's cache
+/// (`SharedAccessStore::with_store_within`), on whatever task: the facts that
+/// decide for `dir`, and the loop's own on its task, take `store` at once, as
+/// [`note_written`] does for a state file. Outside a daemon nothing holds it.
+pub(crate) fn note_store_written(dir: &Path, store: Arc<PersistentAccessStore>) {
+    let _ = LOOP_FACTS.try_with(|f| f.store_rewritten(dir, store.clone()));
+    let decider = DECIDERS.lock().unwrap_or_else(|e| e.into_inner()).get(dir).and_then(|w| w.upgrade());
+    if let Some(f) = decider {
+        f.store_rewritten(dir, store);
+    }
 }
 
 /// The loops that answer this process's admissions, by config directory

@@ -2134,6 +2134,45 @@ mod tests {
         assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} for the store");
     }
 
+    /// A write the daemon makes through its cache (an approval's grant,
+    /// signed on the loop) is decided over by the next admission or approval.
+    /// The loop's facts held the store as of their last refresh, so an
+    /// approval just after another read no grant at all: approving 30m under a
+    /// 1d end signed a new 30m grant instead of saying nothing changed.
+    #[tokio::test]
+    async fn a_write_through_the_cache_is_decided_over_at_once() {
+        use super::test_store::TestMesh;
+        const ME: [u8; 32] = [0x45; 32];
+        const PEER: [u8; 32] = [0x46; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
+        let cache = SharedAccessStore::new();
+        let facts = crate::recv::store::loop_facts::LoopFacts::new();
+        facts.serve_decisions(&m.dir);
+        facts.refresh();
+        let sk = m.phrase.signing_key();
+        let grant = Object::Grant(Grant { accounts: None,
+            intro: None,
+            from: Grantee::Device(PEER),
+            verb: GrantVerb::Use(ObjVerb::Shell),
+            target: Target::Device(ME),
+            until: None,
+        });
+        let signed = Signed::sign(grant, sk.public_key(), |b| sk.sign(b).to_vec());
+        let (before, after) = crate::recv::store::loop_facts::scope(facts.clone(), async {
+            let before = decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell)).allowed;
+            cache
+                .with_store_within(&m.dir, access_store::DECISION_WAIT, |ps| {
+                    ps.insert_signed(&signed).map(|_| ()).map_err(|e| anyhow::anyhow!(e.to_string()))
+                })
+                .unwrap();
+            (before, decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell)).allowed)
+        })
+        .await;
+        assert!(!before, "no grant yet");
+        assert!(after, "the grant written through the cache was not decided over");
+    }
+
     /// An admission made off the loop on the daemon (the exec-open and
     /// pty-open of a warm link are decided on their own tasks) decides over
     /// the same facts and does not wait for the store either. It waited up

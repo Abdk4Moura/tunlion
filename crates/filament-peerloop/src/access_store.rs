@@ -4164,9 +4164,16 @@ impl SharedAccessStore {
         // What other processes wrote is published before this write runs,
         // so an admission made while it holds the store decides on it.
         self.publish_decision(ps);
+        let before = ps.revision;
         match f(ps) {
             Ok(v) => {
                 self.publish_decision(ps);
+                // A write made here is in the daemon's facts at once: the
+                // next admission or approval decides over it, not over the
+                // store as of the last refresh (`loop_facts`).
+                if ps.revision != before {
+                    crate::recv::store::loop_facts::note_store_written(config_dir, Arc::new(ps.held_copy()));
+                }
                 Ok(v)
             }
             Err(e) => {
@@ -4297,8 +4304,10 @@ impl PersistentAccessStore {
     /// compaction, a new generation, a replaced file) read whole. The one
     /// step `open_shared` takes after any change, so an object already
     /// verified in this process is never verified again.
-    fn refreshed(&self) -> Result<Self> {
-        let mut next = PersistentAccessStore {
+    /// This store as it is held now, with no read: what the daemon's facts
+    /// take after a write made through its cache.
+    fn held_copy(&self) -> Self {
+        PersistentAccessStore {
             dir: self.dir.clone(),
             lock_path: self.lock_path.clone(),
             objects_path: self.objects_path.clone(),
@@ -4313,7 +4322,11 @@ impl PersistentAccessStore {
             loaded_log_ino: self.loaded_log_ino,
             last_truncated_bytes: self.last_truncated_bytes,
             revision: self.revision,
-        };
+        }
+    }
+
+    fn refreshed(&self) -> Result<Self> {
+        let mut next = self.held_copy();
         next.reload_incremental()?;
         Ok(next)
     }
