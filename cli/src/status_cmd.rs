@@ -1640,7 +1640,6 @@ mod detach_exit_tests {
         assert_eq!(exit_code_of(&mut child), Some(11));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_child_killed_by_a_signal_has_no_code() {
         let mut child = Command::new("sh").args(["-c", "kill -9 $$"]).spawn().unwrap();
