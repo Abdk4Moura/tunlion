@@ -373,6 +373,7 @@ mod imp {
                 Err(_) => continue,
             };
             let tx = tx.clone();
+            filament_peerloop::test_latmark("exec ctl-accepted");
             // Read the request off the loop so a slow/garbage client cannot stall
             // the daemon; only a well-formed request reaches the event loop.
             tokio::spawn(async move {
@@ -504,7 +505,7 @@ mod imp {
                             return;
                         }
                         let any = v["any"].as_bool().unwrap_or(false);
-                        ReqKind::SendLink { peer, ids, any }
+                        ReqKind::SendLink { peer, ids, any, hold_until: None }
                     }
                     Some("bootstrap") => {
                         let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };
@@ -582,6 +583,7 @@ mod imp {
                     }
                     _ => return,
                 };
+                filament_peerloop::test_latmark(&format!("exec ctl-to-loop op={}", v["op"].as_str().unwrap_or("?")));
                 let _ = tx.send(Req { kind, sock });
             });
         }

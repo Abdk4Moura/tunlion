@@ -553,6 +553,7 @@ impl RecvLoop<'_> {
         pid: String,
         v: Value,
     ) -> Result<Step> {
+        crate::test_hooks::latmark("exec acceptor-rx");
         let peer_dk = self.peer_device_key(&pid);
         let sid = l2::wire_sid(&v);
         if let Some(cut) = self.cut_key(&pid) {
@@ -599,6 +600,7 @@ impl RecvLoop<'_> {
                 &mut *parked_opens,
             )
             .await;
+        crate::test_hooks::latmark("exec acceptor-opened");
         let parked = !opened && self.parked_opens.len() > parked_before;
         if let Some(dk) = peer_dk {
             if opened {

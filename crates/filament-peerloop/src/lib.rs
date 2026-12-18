@@ -137,6 +137,12 @@ pub mod sync;
 pub(crate) mod test_hooks;
 mod warm;
 
+/// A latency mark for the gates (`TUNLION_TEST_LATMARK`); nothing without
+/// the `test-hooks` feature.
+pub fn test_latmark(what: &str) {
+    test_hooks::latmark(what);
+}
+
 pub use adoption::{
     AdoptSource, CodeAuthorityRefusal, CodeSession, CodeTransport, active_binding_matches,
     code_authority_check, match_adoption_source, peer_targetable,

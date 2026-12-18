@@ -366,7 +366,7 @@ fn key_member_rows(
             !records.iter().any(|r| filament_peerloop::recv::store::record_key_hex(r) == Some(hex.as_str()))
         })
         .collect();
-    members
+    let mut rows = members
         .iter()
         .map(|m| {
             let device = DeviceRef::resolve(&m.device, labels);
@@ -380,7 +380,34 @@ fn key_member_rows(
             row["name"] = json!(device.label);
             row
         })
-        .collect()
+        .collect::<Vec<_>>();
+    stamp_group_counts(&mut rows);
+    rows
+}
+
+/// Give each join-key member row the count of its own group: `groupTotal`
+/// and `groupOnline` (null when no member's presence is known). The count is
+/// `tunlion_core::tally`, the one that makes every online number, over the
+/// members that share a group (temporary or lasting, same sorted groups);
+/// readers (the text, the popover) show it and count nothing. Pure.
+pub(crate) fn stamp_group_counts(rows: &mut [Value]) {
+    let group = |r: &Value| {
+        let mut g: Vec<&str> = key_member_groups(r);
+        g.sort_unstable();
+        (r["ephemeral"].as_bool() == Some(true), g.join(","))
+    };
+    let tallies: std::collections::HashMap<(bool, String), tunlion_core::Tally> = {
+        let mut by: std::collections::HashMap<(bool, String), Vec<Option<bool>>> = Default::default();
+        for r in rows.iter() {
+            by.entry(group(r)).or_default().push(r["online"].as_bool());
+        }
+        by.into_iter().map(|(k, v)| (k, tunlion_core::tally(v))).collect()
+    };
+    for r in rows.iter_mut() {
+        let t = tallies[&group(r)];
+        r["groupTotal"] = json!(t.total);
+        r["groupOnline"] = json!(t.online);
+    }
 }
 
 type DeviceKey = [u8; 32];
@@ -427,13 +454,13 @@ pub(crate) fn key_members_text(rows: &[Value], w: usize) -> String {
         ui::paint(ui::Tone::Bold, "KEY-JOINED"),
         ui::paint(ui::Tone::Dim, "members through a join key")
     )];
-    let mut temporary: std::collections::BTreeMap<String, (usize, usize)> = std::collections::BTreeMap::new();
+    // One line per group; the group's numbers are the rows' own
+    // (`stamp_group_counts`), read here and never counted again.
+    let mut temporary: std::collections::BTreeMap<String, (u64, Option<u64>)> = std::collections::BTreeMap::new();
     for r in rows {
         let groups = key_member_groups(r);
         if r["ephemeral"].as_bool() == Some(true) {
-            let e = temporary.entry(groups.join(",")).or_default();
-            e.0 += 1;
-            e.1 += usize::from(r["status"].as_str() == Some("online"));
+            temporary.entry(groups.join(",")).or_insert_with(|| (r["groupTotal"].as_u64().unwrap_or(0), r["groupOnline"].as_u64()));
             continue;
         }
         // `doctor`'s shape: name, one status word (the only colour), a
@@ -457,7 +484,8 @@ pub(crate) fn key_members_text(rows: &[Value], w: usize) -> String {
             g if g.contains(',') => format!(", groups {g}"),
             g => format!(", group {g}"),
         };
-        out.push(format!("    {n} {what} (temporary{group}), {online} online"));
+        let online = online.map_or("presence unknown".to_string(), |o| format!("{o} online"));
+        out.push(format!("    {n} {what} (temporary{group}), {online}"));
     }
     if !temporary.is_empty() {
         out.push(ui::paint(ui::Tone::Dim, "    each one: tunlion devices --json"));
@@ -576,11 +604,15 @@ mod split_by_ping_tests {
             .map(|b| key_member_row(&member(b, &["ci"], true), &format!("runner{b}"), Some(b <= 2), None))
             .collect();
         rows.push(key_member_row(&member(9, &["lab"], false), "lab-box", Some(true), None));
+        stamp_group_counts(&mut rows);
         let s = ui::strip_ansi(&key_members_text(&rows, 20));
         assert!(s.contains("6 runners (temporary, group ci), 2 online"), "{s}");
         assert!(!s.contains("runner1"), "no per-runner line: {s}");
         assert!(s.contains("lab-box"), "a standing member keeps its line: {s}");
         assert!(s.contains("tunlion devices --json"), "{s}");
+        // Each row carries its group's count; the text read it, it did not count.
+        assert!(rows.iter().filter(|r| r["ephemeral"] == json!(true)).all(|r| r["groupTotal"] == json!(6) && r["groupOnline"] == json!(2)));
+        assert_eq!(rows.last().unwrap()["groupTotal"], json!(1));
         // The JSON rows still carry every runner, one row each.
         assert_eq!(rows.iter().filter(|r| r["ephemeral"] == json!(true)).count(), 6);
     }

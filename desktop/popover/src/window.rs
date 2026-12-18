@@ -629,14 +629,17 @@ fn render_sidebar(ui: &AppWindow, s: &State) {
         Some(_) => 0,
         None => -1,
     });
-    let mine_all: Vec<&wm::Device> = s.devices.iter().filter(|d| wm::is_mine(d)).collect();
-    let online = mine_all.iter().filter(|d| d.online == Some(true)).count();
     let mut sub = vec![os_word().to_string()];
     if s.fleet.here {
         sub.push("primary device".into());
     }
-    if !mine_all.is_empty() {
-        sub.push(format!("{} devices, {online} online", mine_all.len()));
+    // The headline is the CLI's own count (the owner's own devices), read
+    // from the report: the window counts nothing.
+    if let Some(d) = s.report.as_ref().map(|r| &r.devices).filter(|d| d.total > 0) {
+        sub.push(match d.online {
+            Some(on) => format!("{} devices, {on} online", d.total),
+            None => format!("{} devices", d.total),
+        });
     }
     ui.set_me_sub(sub.join(" · ").into());
     ui.set_fleet_here(s.fleet.here);

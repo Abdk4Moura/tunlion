@@ -2536,18 +2536,18 @@ fn printed_hints_parse_as_typed() {
         PeerFacts { in_mesh: true, key_groups: Some(vec!["ci".into(), "lab".into()]) },
     ];
     let mut rendered = vec![
-        crate::refusal::shell_remedy_command("ci-runner"),
+        crate::refusal::shell_remedy_command(&crate::device_names::DeviceAddr::new("ci-runner")),
         crate::refusal::owner_grant_shell_here("laptop"),
         crate::grant_cmd::never_off_elsewhere("home-box", &[0xab; 32], "shell"),
-        crate::refusal::owner_grant_connect_on("ci-runner"),
-        crate::refusal::shell_remedy_command("ci-runner"),
+        crate::refusal::owner_grant_connect_on(&crate::device_names::DeviceAddr::new("ci-runner")),
+        crate::refusal::shell_remedy_command(&crate::device_names::DeviceAddr::new("ci-runner")),
         crate::refusal::grant_shell_cmd(
             &crate::refusal::word(&crate::display_name()),
-            &crate::refusal::grant_target_for("a1b2c3d4e5f6a7b8c9d0", Some(&["ci".to_string()])),
+            &crate::refusal::grant_target_for(&crate::device_names::DeviceAddr::new("a1b2c3d4e5f6a7b8c9d0"), Some(&["ci".to_string()])),
         ),
-        crate::access_ask::ask_cmd("mac"),
-        crate::exec_send::ends_soon_line("mac", 1_800_000_600, 1_800_000_000),
-        crate::refusal::ended_text("exec", "mac", "shell", 1_800_000_000, 1_800_000_060),
+        crate::access_ask::ask_cmd(&crate::device_names::DeviceAddr::new("mac")),
+        crate::exec_send::ends_soon_line(&crate::device_names::DeviceAddr::new("mac"), 1_800_000_600, 1_800_000_000),
+        crate::refusal::ended_text("exec", &crate::device_names::DeviceAddr::new("mac"), "shell", 1_800_000_000, 1_800_000_060),
         crate::fleet_ui::devices::review_hint(true).to_string(),
         crate::fleet_ui::devices::review_hint(false).to_string(),
         crate::fleet_ui::requests::render_approve_guard(3, "shell"),
@@ -2567,14 +2567,14 @@ fn printed_hints_parse_as_typed() {
     ] {
         for member in [false, true] {
             for f in &shapes {
-                let (text, cmd) = remedy_for(code, "ci-runner", "laptop", None, member, f);
+                let (text, cmd) = remedy_for(code, &crate::device_names::DeviceAddr::new("ci-runner"), "laptop", None, member, f);
                 rendered.push(text);
                 rendered.extend(cmd);
             }
         }
     }
     for f in &shapes {
-        rendered.push(crate::refusal::owner_grant_shell_text("ci-runner", f));
+        rendered.push(crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new("ci-runner"), f));
     }
     // `grant`'s own refusals for a device outside the mesh, both of them.
     {
@@ -4760,7 +4760,7 @@ fn a_send_that_saw_the_peer_blames_the_path_not_the_peer() {
 
 #[test]
 fn a_send_that_never_reached_the_server_blames_this_machine() {
-    let m = crate::send_cmd::unreachable_from_here_message("bravo");
+    let m = crate::send_cmd::unreachable_from_here_message(&crate::device_names::DeviceAddr::new("bravo"));
     assert!(m.contains("can't reach the tunlion server from this machine"), "{m}");
     assert!(m.contains("network connection") && m.contains("`tunlion doctor`"), "{m}");
     // Never the reset advice: the device may be perfectly healthy.
@@ -4823,7 +4823,7 @@ fn a_detached_up_never_follows_its_own_log() {
 fn a_local_ceiling_refusal_says_it_was_decided_here_and_how_to_widen_it() {
     let _cfg = crate::tests::scratch_config_dir("a_local_ceiling_refusal_says_it_was_deci");
     let caps = vec!["transfer".to_string(), "mount".to_string()];
-    let m = crate::identity_state::ceiling_refusal_here("exec", "bravo", "shell", &caps);
+    let m = crate::identity_state::ceiling_refusal_here("exec", &crate::device_names::DeviceAddr::new("bravo"), "shell", &caps);
     assert!(
         m.starts_with("exec refused here, before contacting bravo"),
         "{m}"
@@ -4843,7 +4843,7 @@ fn a_local_ceiling_refusal_says_it_was_decided_here_and_how_to_widen_it() {
     );
     let mount = crate::identity_state::ceiling_refusal_here(
         "mount",
-        "bravo",
+        &crate::device_names::DeviceAddr::new("bravo"),
         "mount",
         &["transfer".to_string()],
     );
@@ -4853,7 +4853,7 @@ fn a_local_ceiling_refusal_says_it_was_decided_here_and_how_to_widen_it() {
 #[test]
 fn the_reenrolment_advice_is_complete_and_keeps_the_ceiling() {
     let s = crate::identity_state::reenrol_steps(
-        "delta",
+        &crate::device_names::DeviceAddr::new("delta"),
         "alpha",
         "shell",
         &["transfer".to_string(), "mount".to_string()],
@@ -4874,7 +4874,7 @@ fn the_reenrolment_advice_is_complete_and_keeps_the_ceiling() {
     assert!(at("devices forget") < at("add --for") && at("add --for") < at("reset -y"));
     assert!(at("reset -y") < at("join --invite-file"));
     // A capability already in the ceiling is not listed twice.
-    let again = crate::identity_state::reenrol_steps("d", "o", "mount", &["mount".to_string()]);
+    let again = crate::identity_state::reenrol_steps(&crate::device_names::DeviceAddr::new("d"), "o", "mount", &["mount".to_string()]);
     assert!(again.contains("--allow mount --out"), "{again}");
 }
 
@@ -4983,7 +4983,7 @@ fn every_printed_relink_chain_runs_against_a_store() {
 
     // send/doctor to the stale name, with a successor: forget, then rename.
     let (dir, now, old, new) = fixture("succ");
-    let hint = crate::reset_hints::offline_hint("p9-b", Some("p9-b-2"));
+    let hint = crate::reset_hints::offline_hint(&crate::device_names::DeviceAddr::new("p9-b"), Some("p9-b-2"));
     let steps = crate::reset_hints::hint_commands(&hint);
     assert!(steps.len() >= 2, "{hint}");
     for step in &steps {
@@ -5005,7 +5005,7 @@ fn every_printed_relink_chain_runs_against_a_store() {
     // No successor yet, and `add <name>` on a taken name: the forget each
     // starts with succeeds and frees the name.
     for hint in [
-        crate::reset_hints::offline_hint("p9-b", None),
+        crate::reset_hints::offline_hint(&crate::device_names::DeviceAddr::new("p9-b"), None),
         crate::reset_hints::name_taken_note("p9-b", Some("1m ago")),
     ] {
         let (dir, now, old, _) = fixture("free");
@@ -5023,7 +5023,7 @@ fn every_printed_relink_chain_runs_against_a_store() {
     // The ceiling re-enrolment starts on the owner with a forget of a live
     // certified device; it must succeed too.
     let (dir, now, _, _) = fixture("ceiling");
-    let first = crate::refusal::ceiling_steps("alpha", "p9-b")[0].clone();
+    let first = crate::refusal::ceiling_steps(&crate::device_names::DeviceAddr::new("alpha"), "p9-b")[0].clone();
     let cmd = &first[first.find("tunlion").unwrap()..];
     run(cmd, now).unwrap_or_else(|e| panic!("`{cmd}` failed: {e}"));
     assert!(crate::device_names::cert_named("p9-b").is_none());
@@ -5061,13 +5061,13 @@ fn every_reenrolment_recipe_runs_as_printed_in_a_script() {
     }
     let refusal = crate::refusal::explain(
         "exec",
-        "alpha",
+        &crate::device_names::DeviceAddr::new("alpha"),
         crate::capability::CEILING_REASON,
         Some(crate::refusal::Code::Ceiling),
         Some("p9-b"),
     );
     let grant = crate::identity_state::reenrol_steps(
-        "p9-b",
+        &crate::device_names::DeviceAddr::new("p9-b"),
         "alpha",
         "shell",
         &["transfer".to_string(), "mount".to_string()],
@@ -5176,7 +5176,7 @@ fn a_join_filed_under_another_name_says_so() {
 fn every_reenrolment_command_runs_in_a_script_as_printed() {
     use clap::Parser;
     let s = crate::identity_state::reenrol_steps(
-        "delta",
+        &crate::device_names::DeviceAddr::new("delta"),
         "alpha",
         "shell",
         &["transfer".to_string(), "mount".to_string()],

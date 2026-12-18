@@ -90,6 +90,16 @@ pub const MAX_OUTSIDER_OBJECTS_PER_SIGNER: usize = 32;
 const ACCESS_DIR: &str = "access";
 const LOCK_FILE: &str = "access.lock";
 
+/// Does an object of `kind` change any access decision? The one place this is
+/// said. A History record (what was admitted, signed by the device that
+/// admitted it) is audit only: the engine never reads it. Every cache of a
+/// decision, and of anything derived from the store's decisions, keys on the
+/// objects this says yes to ([`PersistentAccessStore::decision_print`]), so
+/// the record each served command appends recomputes nothing.
+pub fn changes_decisions(kind: Kind) -> bool {
+    !matches!(kind, Kind::History)
+}
+
 /// How many times this thread has opened (read and verified) an access
 /// store: what a guard counts to hold a command to one read.
 thread_local! {
@@ -1054,6 +1064,45 @@ pub fn standing_of(
     }
 }
 
+/// The standing of each of `keys` at `clock_now` ([`standing_of`]), over one
+/// engine, and until when all of them hold: the earliest end of an owner
+/// enrolment among the keys in the mesh (`None`: none of them ends). A cut
+/// is not undone by time passing, and an outside key does not come in by
+/// it; an enrolment's end is the one way time alone changes a standing.
+pub fn standings_until(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    keys: &[DeviceKey],
+    clock_now: u64,
+) -> (Vec<Standing>, Option<u64>) {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine_now = now.min(i64::MAX as u64) as i64;
+    let engine = Engine::new(&b.objects, &b.local, &b.world, engine_now);
+    let mut until: Option<u64> = None;
+    let standings = keys
+        .iter()
+        .map(|peer| {
+            let id = device_id(peer);
+            if !engine.device_ok(&id) {
+                return if engine.is_frozen(&id) { Standing::Frozen } else { Standing::Removed };
+            }
+            let end = engine.owner_enrolled_until(&id);
+            if end > engine_now {
+                if end != tunlion_access::FOREVER {
+                    let end = end.max(0) as u64;
+                    until = Some(until.map_or(end, |u| u.min(end)));
+                }
+                Standing::InMesh
+            } else {
+                Standing::Outside
+            }
+        })
+        .collect();
+    (standings, until)
+}
+
 /// When an owner device's `Enrol` ends, as the engine counts it: `Some(at)` for
 /// a device with a bounded enrolment (`at` at or before now means it has lapsed),
 /// `None` for one enrolled with no end and for a device with no enrolment at all.
@@ -1145,17 +1194,36 @@ pub fn owner_given_names(
     let now = effective_now(clock_now, store, local_device, local_state);
     let bridged = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let engine = Engine::new(&bridged.objects, &bridged.local, &bridged.world, now.min(i64::MAX as u64) as i64);
-    let by_key: Vec<(Hash, DeviceKey, String)> = enrolled
+    // ONE NAME RULE: the key's name was signed before the device's key was
+    // known, so the clash rule a code join meets at signing
+    // ([`unique_device_name`]) is met here, by the same function, against the
+    // names other devices hold (a removed one holds none), in the order the
+    // keys were redeemed.
+    let redeemed_at = |d: &DeviceKey| {
+        store
+            .of_kind(Kind::Redeem)
+            .filter_map(|(_, s)| match &s.object {
+                Object::Redeem { device, at, .. } if device == d => Some(*at),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    };
+    let owned: Vec<(DeviceKey, String, u64)> = enrolled
         .iter()
-        .filter_map(|d| engine.owned_name(&device_id(d)).map(|n| ([0u8; 32], *d, n.clone())))
+        .filter_map(|d| engine.owned_name(&device_id(d)).map(|n| (*d, n.clone(), redeemed_at(d))))
+        .collect();
+    let removed: BTreeSet<DeviceKey> = enrolled
+        .iter()
+        .filter(|d| matches!(standing_of(store, local_device, local_state, d, clock_now), Standing::Removed))
+        .copied()
         .collect();
     let enrols = store
         .of_kind(Kind::Enrol)
         .filter_map(|(h, s)| match &s.object {
             Object::Enrol { device, name: Some(n), .. } => Some((*h, *device, n.clone())),
             _ => None,
-        })
-        .chain(by_key);
+        });
     let batched = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
         Object::Batch { items } => items
             .iter()
@@ -1182,7 +1250,27 @@ pub fn owner_given_names(
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     });
-    given_names(&enrolled, enrols.chain(batched).collect(), renames.chain(batched_renames).collect())
+    let mut names = given_names(&enrolled, enrols.chain(batched).collect(), renames.chain(batched_renames).collect());
+    owned_key_names(&mut names, owned, &removed);
+    names
+}
+
+/// The names owned keys give the devices they admitted (`owned`: device, the
+/// key's name, when it was redeemed), added to `names` (the signed ones). An
+/// `Enrol` or `Rename` of the device outranks its key's name; otherwise the
+/// name goes through [`unique_device_name`] against every name a device not
+/// `removed` holds, earliest redemption first: the name a code join of the
+/// same device would be signed. Pure.
+pub fn owned_key_names(names: &mut BTreeMap<DeviceKey, String>, mut owned: Vec<(DeviceKey, String, u64)>, removed: &BTreeSet<DeviceKey>) {
+    owned.sort_by(|a, b| (a.2, a.0).cmp(&(b.2, b.0)));
+    for (d, want, _) in owned {
+        if names.contains_key(&d) {
+            continue;
+        }
+        let taken: BTreeMap<DeviceKey, String> =
+            names.iter().filter(|(k, _)| !removed.contains(*k)).map(|(k, v)| (*k, v.clone())).collect();
+        names.insert(d, unique_device_name(&taken, &d, &want));
+    }
 }
 
 /// [`owner_given_names`] over the objects' contents. Pure.
@@ -1223,11 +1311,21 @@ pub fn owner_taken_names(
 /// `device`'s key, so one name never means two devices. `taken` is every name
 /// given so far (including to the devices signed in the same batch). Pure.
 pub fn unique_device_name(taken: &BTreeMap<DeviceKey, String>, device: &DeviceKey, want: &str) -> String {
-    if taken.iter().any(|(d, n)| d != device && n == want) {
+    if name_holder(taken, Some(device), want).is_some() {
         format!("{want}-{}", &device_id(device)[..4])
     } else {
         servable_name(want, device)
     }
+}
+
+/// THE decision behind every name a device is given (a code join's `Enrol`, an
+/// owned key's name, `join-key create --own-devices --name`): the device other
+/// than `device` that already holds `want` in `taken`, if one does. The name is
+/// then given with the device's key suffix ([`unique_device_name`]), never
+/// refused; `None` for `device` is a device whose key is not known yet (an
+/// owned key being signed). Pure.
+pub fn name_holder(taken: &BTreeMap<DeviceKey, String>, device: Option<&DeviceKey>, want: &str) -> Option<DeviceKey> {
+    taken.iter().find(|(d, n)| Some(*d) != device && n.as_str() == want).map(|(d, _)| *d)
 }
 
 /// `want` as a name the mesh can serve: itself, or with the first four hex
@@ -2245,18 +2343,38 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
 }
 
 /// A key-joined device sees the mesh objects it needs, but never history, and
-/// of the auth-key records only the ones it redeemed: a record's public key
-/// is what finds the members answering for that key. Another key's
-/// redemption is then not shown either: its check needs that record
-/// ([`insert_needs`], applied to every scope by [`visible_set_at`]).
+/// of the key records the ones it redeemed plus every auth key of a group it
+/// is in: members of one group see each other whichever key admitted them
+/// (the owner's rule), and a record's public key is what finds the members
+/// answering for that key. A redemption is shown only with its key's record
+/// ([`insert_needs`], applied to every scope by [`visible_set_at`]), so the
+/// members of another group, and the owner's own keys, stay hidden.
 fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
     match &s.object {
         Object::History { .. } | Object::OwnerAsk { .. } => false,
-        Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } => store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| {
-            matches!(&r.object, Object::Redeem { device, .. } if device == peer)
-        }),
+        Object::AuthKey { key_id, groups, .. } => {
+            redeemed_by(store, key_id, peer) || groups.iter().any(|g| key_joined_groups(store, peer).contains(g))
+        }
+        Object::OwnedKey { key_id, .. } => redeemed_by(store, key_id, peer),
         _ => true,
     }
+}
+
+/// Whether `peer` redeemed the key `key_id`. Pure.
+fn redeemed_by(store: &Store, key_id: &KeyId, peer: &DeviceKey) -> bool {
+    store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| matches!(&r.object, Object::Redeem { device, .. } if device == peer))
+}
+
+/// The groups of the auth keys `peer` redeemed. Pure.
+fn key_joined_groups(store: &Store, peer: &DeviceKey) -> BTreeSet<String> {
+    store
+        .of_kind(Kind::AuthKey)
+        .filter_map(|(_, s)| match &s.object {
+            Object::AuthKey { key_id, groups, .. } if redeemed_by(store, key_id, peer) => Some(groups.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
 }
 
 fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
@@ -3230,15 +3348,6 @@ pub struct AccessLock {
     _file: File,
 }
 
-/// How many `access.lock`s this process holds right now. While it holds one
-/// no other process can (the lock is exclusive), which is what lets an
-/// admission tell its own process's write from another's.
-static LOCKS_HELD_HERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Does this process hold an `access.lock` right now?
-pub fn access_lock_held_here() -> bool {
-    LOCKS_HELD_HERE.load(std::sync::atomic::Ordering::SeqCst) > 0
-}
 
 /// How long a DECISION waits for the access store (its in-process cache and
 /// the cross-process `access.lock`). Decisions run on async threads, the
@@ -3424,14 +3533,12 @@ impl AccessLock {
         }
         #[cfg(not(any(unix, windows)))]
         let _ = wait;
-        LOCKS_HELD_HERE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Some(AccessLock { _file: file }))
     }
 }
 
 impl Drop for AccessLock {
     fn drop(&mut self) {
-        LOCKS_HELD_HERE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -3662,19 +3769,12 @@ pub struct SharedAccessStore {
     /// and never touch disk or lock files.
     decision: Arc<RwLock<Option<Arc<DecisionSnapshot>>>>,
     decision_revision: Arc<std::sync::atomic::AtomicU64>,
-    /// Writes in flight that change no decision ([`SharedAccessStore::soft_write`]).
-    soft_writes: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many objects the store held at the last publication: the store is
+    /// append-only, so a change in it is a change in what a peer may lack.
+    objects: Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// A write in flight that changes no access decision; see
-/// [`SharedAccessStore::soft_write`].
-pub struct SoftWrite(Arc<std::sync::atomic::AtomicUsize>);
 
-impl Drop for SoftWrite {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
 
 impl SharedAccessStore {
     pub fn new() -> Self {
@@ -3983,7 +4083,14 @@ impl SharedAccessStore {
         }
     }
 
+    /// How many objects the store held when it was last read or written
+    /// here (0 before that). Lock-free; what link sync compares.
+    pub fn objects_now(&self) -> u64 {
+        self.objects.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn publish_decision(&self, ps: &PersistentAccessStore) {
+        self.objects.store(ps.store.len() as u64, std::sync::atomic::Ordering::SeqCst);
         let revision = ps.revision;
         if self
             .decision_revision
@@ -4070,30 +4177,6 @@ impl SharedAccessStore {
         }
     }
 
-    /// Mark a write this process makes that changes no access decision (a
-    /// history record of what was admitted, the liveness stamps) for as long
-    /// as the returned guard lives. An admission does not wait behind it.
-    pub fn soft_write(&self) -> SoftWrite {
-        self.soft_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        SoftWrite(self.soft_writes.clone())
-    }
-
-    /// Is a write that changes no decision in flight in this process?
-    pub fn soft_write_in_flight(&self) -> bool {
-        self.soft_writes.load(std::sync::atomic::Ordering::SeqCst) > 0
-    }
-
-    /// The decisions last published, whatever the files say now. Only for an
-    /// admission while this process holds the store for a write that changes
-    /// no decision: every change made before that write began was published
-    /// when the write reloaded the store (`with_guard`), so these are the
-    /// current decisions.
-    pub fn published_decision(&self) -> Option<Arc<DecisionSnapshot>> {
-        match self.decision.read() {
-            Ok(g) => g.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
-    }
 
     pub fn invalidate(&self) {
         if let Ok(mut guard) = self.inner.lock() {
@@ -4123,6 +4206,26 @@ impl PersistentAccessStore {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// What this store's decisions are computed from: the objects that change
+    /// decisions ([`changes_decisions`]) and the local state, its audit
+    /// bookkeeping (history heads held, tamper alerts) left out. Two stores
+    /// with the same print decide alike, whatever audit records either holds.
+    pub fn decision_print(&self) -> Hash {
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        for (hash, signed) in self.store.iter() {
+            if changes_decisions(signed.object.kind()) {
+                h.update(hash);
+            }
+        }
+        let mut local = self.local_state.clone();
+        local.held_heads.clear();
+        local.tamper_alerts.clear();
+        local.history_full = false;
+        h.update(serde_json::to_vec(&local).unwrap_or_default());
+        h.finalize().into()
     }
 
     /// Which object log this store holds: the log's inode, the offset read
@@ -7123,6 +7226,48 @@ mod tests {
         };
     }
 
+    /// A member through a join key sees the other members of its group,
+    /// whichever key admitted them: two runners joined with two keys of the
+    /// group `ci` list each other (mesh-matrix fuzz, user lane, seed 1943).
+    /// A key of another group, and its members, stay hidden.
+    #[test]
+    fn a_key_joined_member_sees_its_groups_members_through_other_keys() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (mac_kp, _mac) = gen_ed25519();
+        let (_a_kp, a) = gen_ed25519();
+        let (_c_kp, c) = gen_ed25519();
+        let (_d_kp, d) = gen_ed25519();
+        let (k1_kp, k1_pub) = gen_ed25519();
+        let (k2_kp, k2_pub) = gen_ed25519();
+        let (k3_kp, k3_pub) = gen_ed25519();
+        let (k1, k2, k3): (KeyId, KeyId, KeyId) = ([0x41; 8], [0x42; 8], [0x43; 8]);
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let key = |key_id, public, group: &str| {
+            sign_phrase(&phrase, Object::AuthKey { key_id, public, uses: None, expires: 10_000, ephemeral: false, groups: vec![group.into()] })
+        };
+        let redeem = |kp: &Ed25519KeyPair, key_id: KeyId, device: DeviceKey| {
+            let proof: [u8; 64] = kp.sign(&redeem_bytes(&key_id, &device, 1, 50)).as_ref().try_into().unwrap();
+            sign_ed(&mac_kp, Object::Redeem { key_id, device, nonce: 1, at: 50, proof })
+        };
+        let (key1, key2, key3) = (key(k1, k1_pub, "ci"), key(k2, k2_pub, "ci"), key(k3, k3_pub, "other"));
+        let (a_in, c_in, d_in) = (redeem(&k1_kp, k1, a), redeem(&k2_kp, k2, c), redeem(&k3_kp, k3, d));
+        let mut st = Store::new(owner_fingerprint(&phrase_pk));
+        for o in [&genesis, &key1, &key2, &key3, &a_in, &c_in, &d_in] {
+            st.insert(&o.encode(), &OwnerVerifier::tunlion()).unwrap();
+        }
+        let shown = visible_set_at(&st, GossipPeerScope::KeyJoined(a), 100);
+        for (what, o) in [("its own key", &key1), ("its own redemption", &a_in), ("the group's other key", &key2), ("c's redemption", &c_in)] {
+            assert!(shown.contains(&o.hash()), "a member of ci is shown {what}");
+        }
+        for (what, o) in [("a key of another group", &key3), ("its member's redemption", &d_in)] {
+            assert!(!shown.contains(&o.hash()), "a member of ci is not shown {what}");
+        }
+    }
+
     /// A key-joined member confirms a membership change like any other: what a
     /// member shows it is exactly what it can hold. Another device's
     /// redemption needs that key's record to be held (the store checks its
@@ -8402,6 +8547,51 @@ mod tests {
         // A rename outranks the key's name.
         ps.insert_signed(&sign_phrase(&phrase, Object::Rename { device: boxkey, name: "ci-box".into(), at: 60 })).unwrap();
         assert_eq!(names(&ps).get(&boxkey).map(String::as_str), Some("ci-box"));
+    }
+
+    /// ONE NAME RULE: a reset device rejoins by an owned key under the name
+    /// its earlier self (still a member) holds. It is listed under the same
+    /// suffixed name a code join would sign for it, never as a second dev-c;
+    /// the earlier self keeps dev-c.
+    #[test]
+    fn an_owned_key_for_a_held_name_names_the_device_as_a_code_join_would() {
+        let dir = TempDir::new("owned-key-held-name");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (rec_kp, rec) = gen_ed25519();
+        let (_, old_c) = gen_ed25519();
+        let (_, new_c) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let key_id: KeyId = [0x45; 8];
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None, name: Some("dev-a".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: old_c, until: None, name: Some("dev-c".into()) }),
+            sign_phrase(&phrase, Object::OwnedKey { key_id, public: ak_pub, name: "dev-c".into(), expires: 10_000 }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let taken = owner_taken_names(ps.store(), Some(&rec), ps.local_state(), 100);
+        let by_code = unique_device_name(&taken, &new_c, "dev-c");
+        assert_ne!(by_code, "dev-c", "a code join is named apart from the earlier self");
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &new_c, 1, 50)).as_ref().try_into().unwrap();
+        ps.insert_signed(&sign_ed(&rec_kp, Object::Redeem { key_id, device: new_c, nonce: 1, at: 50, proof })).unwrap();
+        let names = owner_given_names(ps.store(), Some(&rec), ps.local_state(), 100);
+        assert_eq!(names.get(&new_c), Some(&by_code), "the owned key names it as the code join would");
+        assert_eq!(names.get(&old_c).map(String::as_str), Some("dev-c"), "the earlier self keeps its name");
+        // The owner device then signs the device's own Enrol (no prompt): it
+        // carries the name the rule gave, so the name does not change.
+        let sk = phrase.signing_key();
+        let done = crate::authkey_access::enrol_owned_devices(&mut ps, Some(&rec), sk.public_key(), |m| sk.sign(m).to_vec(), 100);
+        assert_eq!(done, vec![new_c], "the owned-key device is enrolled");
+        let names = owner_given_names(ps.store(), Some(&rec), ps.local_state(), 100);
+        assert_eq!(names.get(&new_c), Some(&by_code), "its Enrol carries the name the rule gave");
+        assert_eq!(names.get(&old_c).map(String::as_str), Some("dev-c"));
     }
 
     /// A rename the owner confirmed from the pending queue is signed inside a

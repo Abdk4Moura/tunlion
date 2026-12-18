@@ -76,19 +76,19 @@ pub(crate) fn owned_expiry(raw: Option<&str>, now: u64) -> Result<u64> {
 }
 
 /// The name an owned key gives the device that joins with it, bound when the
-/// owner signs the key: a usable label that no device of the mesh holds now.
-/// Pure over the names `taken`.
-pub(crate) fn owned_key_name(input: &str, taken: &[String]) -> Result<String> {
+/// owner signs the key: a usable label, and, when a device of the mesh holds it
+/// now (`taken`), the one line the name rule says of a held name. Never
+/// refused for being held: the joined device is listed under the suffixed name
+/// a code join gets ([`filament_peerloop::access_store::name_holder`]). Pure.
+pub(crate) fn owned_key_name(input: &str, taken: &std::collections::BTreeMap<[u8; 32], String>) -> Result<(String, Option<String>)> {
     let Some(label) = filament_peerloop::device_name::label(input) else {
         bail_usage!("--name '{input}' has no letters or digits to name a device with; use letters, digits and dashes, e.g. build-2");
     };
     if filament_peerloop::device_ref::DeviceRef::is_key_name(&label) {
         bail_usage!("--name '{label}' is shaped like a device key name; give it a name with other letters, e.g. build-2");
     }
-    if taken.iter().any(|t| t.eq_ignore_ascii_case(&label)) {
-        bail_usage!("--name {label}: a device of this mesh already has that name");
-    }
-    Ok(label)
+    let held = crate::device_names::held_name_line(taken, None, &label);
+    Ok((label, held))
 }
 
 /// The Touch ID prompt's words for an owned key: it names the device it
@@ -244,8 +244,12 @@ pub(crate) async fn key_create_cmd(
     // devices. Neither is a default, and they share no flags.
     let owned_name = match &own {
         Some(raw) => {
-            let taken: Vec<String> = crate::device_names::taken_names_here().into_values().collect();
-            Some(owned_key_name(raw, &taken)?)
+            let taken = crate::device_names::taken_names_here().into_iter().collect();
+            let (name, held) = owned_key_name(raw, &taken)?;
+            if let Some(line) = held {
+                ui::say(&format!("  {line}"));
+            }
+            Some(name)
         }
         None => None,
     };
@@ -680,10 +684,16 @@ mod owned_key_tests {
         assert_eq!(owned_expiry(None, 1_000).unwrap(), 1_000 + 3_600, "one hour by default");
         assert_eq!(owned_expiry(Some("7d"), 1_000).unwrap(), 1_000 + 7 * 86_400);
         assert!(owned_expiry(Some("8d"), 1_000).is_err(), "never more than 7 days");
-        assert_eq!(owned_key_name("Build 2", &[]).unwrap(), "build-2");
-        assert!(owned_key_name("build-2", &["Build-2".to_string()]).is_err(), "a name a device holds is refused");
-        assert!(owned_key_name("???", &[]).is_err());
-        assert!(owned_key_name(&"ab".repeat(10), &[]).is_err(), "not shaped like a key name");
+        let none = std::collections::BTreeMap::new();
+        assert_eq!(owned_key_name("Build 2", &none).unwrap(), ("build-2".to_string(), None));
+        // ONE NAME RULE: a held name is signed as asked; the device is listed
+        // suffixed, as a code join is, and the line names the remedy.
+        let held: std::collections::BTreeMap<[u8; 32], String> = [([7u8; 32], "build-2".to_string())].into();
+        let (name, line) = owned_key_name("Build 2", &held).unwrap();
+        assert_eq!(name, "build-2");
+        assert_eq!(line, Some(filament_pair::pair_words::name_held("build-2", "build-2", None)));
+        assert!(owned_key_name("???", &none).is_err());
+        assert!(owned_key_name(&"ab".repeat(10), &none).is_err(), "not shaped like a key name");
         assert!(owned_key_reason("build-2", 2_000_000_000).contains("one of your own devices, named build-2"));
     }
 }

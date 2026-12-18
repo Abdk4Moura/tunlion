@@ -18,6 +18,7 @@ impl RecvLoop<'_> {
             ref tx,
             ref mut loop_budget,
             ref mut l2_enabled,
+            ref mut l2_muxes,
             ref sync_tasks,
             ref fleet,
             run: RunArgs {
@@ -41,6 +42,7 @@ impl RecvLoop<'_> {
                 ref mut read_seqs,
                 ref mut held,
                 ref mut ctl_reads,
+                ref mut ctl_view,
                 ref mut read_losses,
                 ref mut lane_watch,
                 ref priority_watch,
@@ -126,13 +128,15 @@ impl RecvLoop<'_> {
                             }
                         }
                     }
-                } else if let ReqKind::Reconfigure { key, .. } = &req.kind {
-                    let key = key.clone();
-                    let live = ports.servers.apply_reconfigure(
-                        &key, &mut *dir, &mut *shell_user,
-                        &mut *sess, &sio, &my_uid,
-                    ).await;
-                    req.reply(&json!({ "ok": true, "live": live })).await;
+                } else if let ReqKind::Reconfigure { .. } = &req.kind {
+                    // The CLI wrote the config in its own process: the loop's
+                    // facts are rebuilt (off the loop) before the key is
+                    // applied and the request answered (`ReconfigureSynced`).
+                    let facts = loop_facts.clone();
+                    priority_lane.write("reconfigure sync", move || {
+                        facts.refresh();
+                        StoreDone::ReconfigureSynced { req }
+                    });
                 } else if matches!(&req.kind, ReqKind::RevocationSync) {
                     // `devices forget` / `revoke`: apply the store NOW.
                     // Parked, and answered by the sweep whose store
@@ -595,11 +599,27 @@ impl RecvLoop<'_> {
                     if let ReqKind::Pty { peer, .. } | ReqKind::Exec { peer, .. } | ReqKind::SendLink { peer, .. } | ReqKind::Stream { peer, .. } = &req.kind {
                         conn.note_warm_use(peer);
                     }
-                    // Served against a store read made after it
-                    // arrived (the warm-link resolver reads the
-                    // device store), in the "ctl-ready" phase.
-                    ctl_reads.push(req);
-                    start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl);
+                    // Served now, on the pass it arrived, against the
+                    // store as the loop's facts hold it (the warm-link
+                    // resolver reads the device store): the view is read
+                    // from the facts once per generation of them, and the
+                    // facts hold any change another process told the
+                    // daemon about before that process returned.
+                    let generation = loop_facts.generation();
+                    let view = match ctl_view.as_ref() {
+                        Some((at, view)) if *at == generation => view.clone(),
+                        _ => {
+                            let view = Arc::new(crate::conn::StoreView::read(host.as_ref()));
+                            *ctl_view = Some((generation, view.clone()));
+                            view
+                        }
+                    };
+                    let _view = conn.scope_store_view(Some(view));
+                    if let ReqKind::FleetRendezvous { name } = req.kind.clone() {
+                        broker_fleet_rendezvous(&conn, &fleet.fleet_verified, log.as_ref(), name, req).await;
+                    } else {
+                        ports.daemon.warm_req(&conn, &mut *l2_muxes, &tx, req).await;
+                    }
                 }
             }
         }
@@ -654,7 +674,7 @@ impl RecvLoop<'_> {
         // Warm exec requests held for a link still in flight: served again
         // through the same read as a new request once their link is ready,
         // gone, or the hold ran out.
-        for req in conn.take_ready_execs(filament_transport::clock::Instant::now()) {
+        for req in conn.take_ready_held(filament_transport::clock::Instant::now()) {
             ctl_reads.push(req);
         }
         // Requests that arrived while a read was in flight get their own.

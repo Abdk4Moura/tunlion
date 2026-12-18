@@ -62,7 +62,7 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
     // refused in the owner's words before anything is dialled, for every verb
     // that asks here, whether or not a record of it is left.
     if let Some(why) = crate::device_names::named_standing_refusal(name) {
-        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, crate::refusal::refused_before_any_verb(name, &why)));
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, crate::refusal::refused_before_any_verb(&crate::device_names::DeviceAddr::new(name), &why)));
     }
     if devices.iter().any(|k| k.name == name || k.addr.as_deref() == Some(name)) {
         return Ok(());
@@ -211,18 +211,18 @@ pub(crate) fn certify_local_device(
 ///
 /// `ceiling` is the device's current ceiling: `--allow` REPLACES the default
 /// ceiling, so what it already had is carried over rather than lost.
-pub(crate) fn reenrol_steps(device: &str, owner: &str, capability: &str, ceiling: &[String]) -> String {
+pub(crate) fn reenrol_steps(device: &crate::device_names::DeviceAddr, owner: &str, capability: &str, ceiling: &[String]) -> String {
     let mut caps: Vec<String> = ceiling.to_vec();
     if !caps.iter().any(|c| c == capability) {
         caps.push(capability.to_string());
     }
     let caps = caps.join(",");
-    let invite = format!("{device}-invite.txt");
+    let invite = format!("{device}-invite.txt", device = device.address_form());
     let on_owner = format!("on {owner}:");
-    let on_device = format!("on {device}:");
+    let on_device = format!("on {device}:", device = device.shown());
     let w = on_owner.len().max(on_device.len());
     let pad = " ".repeat(w);
-    let (dw, iw) = (crate::refusal::word(device), crate::refusal::word(&invite));
+    let (dw, iw) = (crate::refusal::word(&device.shown()), crate::refusal::word(&invite));
     format!(
         "To give {device} {capability}, enrol it again with {capability} in its invitation:\n  \
          {on_owner:<w$}  tunlion devices forget {dw} -y\n  \
@@ -232,7 +232,8 @@ pub(crate) fn reenrol_steps(device: &str, owner: &str, capability: &str, ceiling
          {pad}  tunlion reset -y\n  \
          {pad}  tunlion join --invite-file {iw} --name {dw}\n  \
          {pad}  tunlion up --detach\n  \
-         (reset clears {device}'s local tunlion state; the forget freed its name, so it rejoins as {device})"
+         (reset clears {device}'s local tunlion state; the forget freed its name, so it rejoins as {device})",
+         device = device.shown()
     )
 }
 
@@ -242,11 +243,12 @@ pub(crate) fn reenrol_steps(device: &str, owner: &str, capability: &str, ceiling
 /// used to read "exec denied by bravo", and bravo was never asked. The remedy
 /// is the re-enrolment that works (`reenrol_steps`), not a grant, which cannot
 /// widen a ceiling.
-pub(crate) fn ceiling_refusal_here(verb: &str, peer: &str, capability: &str, ceiling: &[String]) -> String {
+pub(crate) fn ceiling_refusal_here(verb: &str, peer: &crate::device_names::DeviceAddr, capability: &str, ceiling: &[String]) -> String {
     format!(
         "{verb} refused here, before contacting {peer}: {peer} joined with an invitation ceiling of ({}), which does not include {capability}, so it cannot serve {verb}. Nothing was sent.\n{}",
         ceiling.join(", "),
-        reenrol_steps(peer, &crate::display_name(), capability, ceiling)
+        reenrol_steps(peer, &crate::display_name(), capability, ceiling),
+        peer = peer.shown()
     )
 }
 

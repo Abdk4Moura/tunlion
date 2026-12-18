@@ -235,13 +235,15 @@ class LocalMesh:
 
     # --------------------------------------------------------------------- rules
     def owner_of(self, state):
-        for l in state.labels:
-            if state.d(l).hist == m.PRIMARY and state.d(l).online:
-                return self.devs[l]
-        raise Unsupported("no online owner-key device")
+        """The owner-key device an owner action is taken on: the model's signer."""
+        by = m.signer(state)
+        if by is None:
+            raise Unsupported("no online owner-key device")
+        return self.devs[by]
 
     def apply(self, name, args, before):
         self.last = {}
+        self.action = name
         self._mark_logs()
         self.iter_prev, self.iter_cur = {}, {}
         getattr(self, "do_" + name)(before, **args)
@@ -485,7 +487,9 @@ class LocalMesh:
         self.devs[d].current_name = new
 
     def do_remove(self, st, d):
-        owner = self.owner_of(st)
+        # The owner-key device the model removes from: the removal is its own
+        # until a live link carries it.
+        owner = self.devs[m.remover(st, d)]
         self._ceremony(owner, ["remove", self._name_seen(owner, d)], r"now\? \[y/N\]", "remove")
         # A device that was online at its removal is told, as signed state, so
         # its own status states its standing (not null: that is also a device
@@ -663,6 +667,8 @@ class LocalMesh:
         key_label = {self._addr(l): l for l in up}
         deadline = time.time() + BOUND
         want = m.expect(st)
+        if getattr(self, "action", None) in m.JOINS:
+            obs["join_listing_after"] = self._join_listing_after(st, up, key_label, want)
         # Poll until the settled claims stop changing or the bound ends: an
         # observation after the bound is what the invariant is about.
         while True:
@@ -723,6 +729,30 @@ class LocalMesh:
             obs["views"] = self._views(up, names)
         obs.update({k: v for k, v in self.last.items()})
         return obs
+
+    def _join_listing_after(self, st, up, key_label, want):
+        """Seconds until every viewer's `devices` agrees with the model after
+        a join: the admission crossing the links that already exist. Read
+        back to back, listings only, until they agree or the join bound has
+        passed (then the time it had reached, which the oracle refuses)."""
+        t0 = time.time()
+        while True:
+            listing = {}
+            for v in up:
+                rows = self._rows(self.devs[v])
+                held = {key_label[r.get("address")] for r in rows
+                        if r.get("address") in key_label and r.get("tier") in ("FLEET", "KEY")}
+                listing.update({f"{v}>{x}": x in held for x in up if x != v})
+            took = round(time.time() - t0, 1)
+            # Every row the model expects, a group viewer's row of an owner
+            # device included: a member that refused a device's fleet hello
+            # greets it again the moment its enrolment arrives, so no row
+            # waits on a link to be rebuilt later.
+            by_store = [k for k in listing if k in want.get("listing", {})]
+            if all(listing[k] == want["listing"][k] for k in by_store):
+                return took
+            if took > m.JOIN_SETTLE_BOUND:
+                return took
 
     def _mark_iter(self):
         """A poll of the observation begins: what a daemon logged before the

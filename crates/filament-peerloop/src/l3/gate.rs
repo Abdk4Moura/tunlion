@@ -54,7 +54,7 @@ struct View {
     now: i64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Key {
     Port(u16),
     /// A port on localhost: one of our loopback addresses, or a port our
@@ -89,7 +89,16 @@ struct State {
     /// a flow we opened), with when they were last seen. Our replies put them
     /// in `ct` too, so under lockdown they are refused here first: lockdown
     /// ends a flow that was established before it.
-    admitted: HashMap<(String, Flow), u64>,
+    admitted: HashMap<(String, Flow), Admit>,
+}
+
+/// A flow a peer opened: when it was last seen and the question the engine
+/// answered when it was admitted. A flow stays admitted only while that
+/// question still has the same answer (see [`revoked`]).
+#[derive(Clone, Copy)]
+struct Admit {
+    seen: u64,
+    ask: Option<Key>,
 }
 
 /// Whose flow a packet on link `pid` is: the peer device's (its proven key)
@@ -118,7 +127,7 @@ pub struct Gate {
 /// What lockdown refuses before the filter: a packet of a flow the peer
 /// opened, a non-first fragment between the same two addresses as one, and an
 /// echo request (a ping the peer starts; the filter otherwise lets it through).
-fn refused_in_lockdown(admitted: &HashMap<(String, Flow), u64>, pid: &str, p: &packet::Packet) -> bool {
+fn refused_in_lockdown(admitted: &HashMap<(String, Flow), Admit>, pid: &str, p: &packet::Packet) -> bool {
     match p.body {
         packet::Body::Echo { request: true, .. } => true,
         packet::Body::Fragment => {
@@ -128,21 +137,52 @@ fn refused_in_lockdown(admitted: &HashMap<(String, Flow), u64>, pid: &str, p: &p
     }
 }
 
+/// What the engine says now about a flow the peer opened earlier: the
+/// question it was admitted under is asked again (`ask`, the same decision a
+/// new flow gets), and a refusal ends the flow, a later fragment of it too.
+/// Conntrack alone would carry it on, since our replies keep it tracked, so a
+/// revoked or expired rule or a removed device would not end an open flow.
+/// Returns the drop reason when the flow is refused.
+fn revoked(
+    admitted: &HashMap<(String, Flow), Admit>,
+    owner: &str,
+    p: &packet::Packet,
+    now: u64,
+    mut ask: impl FnMut(Key) -> bool,
+) -> Option<Drop> {
+    let mut refused = |a: &Admit| match a.ask {
+        Some(k) if !ask(k) => Some(match k {
+            Key::Route(_) => Drop::Route,
+            Key::Port(_) | Key::LoopbackPort(_) => Drop::Port,
+        }),
+        _ => None,
+    };
+    match p.body {
+        packet::Body::Fragment => admitted
+            .iter()
+            .filter(|((o, f), a)| {
+                o == owner && f.remote == p.src && f.local == p.dst && now.saturating_sub(a.seen) <= filter::TCP_IDLE
+            })
+            .find_map(|(_, a)| refused(a)),
+        _ => p.inbound_flow().and_then(|f| admitted.get(&(owner.to_string(), f))).and_then(|a| refused(a)),
+    }
+}
+
 /// Keep `admitted` under `cap`: drop the idle flows, then the oldest. A flow
 /// that leaves it leaves conntrack too, or our replies would keep passing it
 /// as one of ours after lockdown.
-fn make_room(admitted: &mut HashMap<(String, Flow), u64>, ct: &mut Conntrack<String>, now: u64, cap: usize) {
+fn make_room(admitted: &mut HashMap<(String, Flow), Admit>, ct: &mut Conntrack<String>, now: u64, cap: usize) {
     if admitted.len() < cap {
         return;
     }
     let idle: Vec<(String, Flow)> =
-        admitted.iter().filter(|(_, t)| now.saturating_sub(**t) > filter::TCP_IDLE).map(|(k, _)| k.clone()).collect();
+        admitted.iter().filter(|(_, t)| now.saturating_sub(t.seen) > filter::TCP_IDLE).map(|(k, _)| k.clone()).collect();
     for k in idle {
         admitted.remove(&k);
         ct.forget(&k.0, &k.1);
     }
     while admitted.len() >= cap {
-        let Some(oldest) = admitted.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) else { break };
+        let Some(oldest) = admitted.iter().min_by_key(|(_, t)| t.seen).map(|(k, _)| k.clone()) else { break };
         admitted.remove(&oldest);
         ct.forget(&oldest.0, &oldest.1);
     }
@@ -379,22 +419,33 @@ impl Gate {
                         st.cache.clear();
                     }
                     let cache = RefCell::new(std::mem::take(&mut st.cache));
+                    let asked = std::cell::Cell::new(None);
                     let ask = |k: Key| {
+                        asked.set(Some(k));
                         *cache
                             .borrow_mut()
                             .entry((pid.to_string(), k))
                             .or_insert_with(|| view.decide(peer_key, k))
                     };
-                    let v = filter::check(
-                        &owner,
-                        &peer_addrs,
-                        &p,
-                        &st.ct,
-                        &st.own,
-                        now,
-                        |port, localhost| ask(if localhost { Key::LoopbackPort(port) } else { Key::Port(port) }),
-                        |a| ask(Key::Route(a)),
-                    );
+                    // A flow the peer opened is asked again at every packet
+                    // (the answers are cached until the facts change), so a
+                    // revoked or expired rule or a removed device ends it.
+                    let v = match revoked(&st.admitted, &owner, &p, now, &ask) {
+                        Some(d) => Err(d),
+                        None => {
+                            asked.set(None);
+                            filter::check(
+                                &owner,
+                                &peer_addrs,
+                                &p,
+                                &st.ct,
+                                &st.own,
+                                now,
+                                |port, localhost| ask(if localhost { Key::LoopbackPort(port) } else { Key::Port(port) }),
+                                |a| ask(Key::Route(a)),
+                            )
+                        }
+                    };
                     st.cache = cache.into_inner();
                     // Remember a flow the peer opened, and keep it fresh while
                     // it lives. Ours (the return of a flow we opened) is not one.
@@ -405,7 +456,8 @@ impl Gate {
                                 if !st.admitted.contains_key(&key) {
                                     make_room(&mut st.admitted, &mut st.ct, now, filter::MAX_FLOWS);
                                 }
-                                st.admitted.insert(key, now);
+                                let ask = st.admitted.get(&key).and_then(|a| a.ask).or(asked.get());
+                                st.admitted.insert(key, Admit { seen: now, ask });
                             }
                         }
                     }
@@ -673,6 +725,98 @@ mod tests {
         assert!(g.inbound("pid1", &data), "lockdown off: the rules apply again");
     }
 
+    /// Re-read the host facts of `m` into `g`, as the periodic refresh does.
+    fn refreshed(g: &Gate, m: &Mesh, explicit_only: Option<bool>, now_utc: u64) {
+        let host = HostAccess {
+            self_key: Some(m.me),
+            store: Some(Arc::new(m.store.clone())),
+            local: LocalState { last_heard: 2000, explicit_only, ..Default::default() },
+            now_utc,
+        };
+        g.refresh(host, (vec![a(ME4), a("192.168.1.9"), a("127.0.0.1")], vec!["192.168.1.0/24".parse().unwrap()]), &[a(ME4)]);
+    }
+
+    /// Open a flow from the peer to our port 8080 and answer it, so conntrack
+    /// carries it as an established flow. Returns a later packet of the flow.
+    fn open_web_flow(g: &Gate) -> Vec<u8> {
+        assert!(g.inbound("pid1", &syn(8080)), "the grant admits the new flow");
+        g.outbound("pid1", &build::tcp(a(ME4), 8080, a(PEER4), 40000));
+        let data = build::tcp(a(PEER4), 40000, a(ME4), 8080);
+        assert!(g.inbound("pid1", &data), "the established flow passes");
+        data
+    }
+
+    /// A rule revoked while a flow is open ends the flow at its next packet;
+    /// a flow this device opened keeps its replies.
+    #[test]
+    fn revoking_a_rule_ends_a_flow_that_is_already_open() {
+        let mut m = Mesh::new();
+        let (_, out) = gen_kp();
+        let pair = m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
+        m.publish(8080);
+        let grant = m.here(OObject::Grant(OGrant {
+            accounts: None,
+            intro: Some(pair),
+            from: OGrantee::Device(out),
+            verb: OVerb::Connect,
+            target: OTarget::Service(m.me, "web".into()),
+            until: None,
+        }));
+        let g = m.gate(None, out);
+        let data = open_web_flow(&g);
+        g.outbound("pid1", &build::tcp(a(ME4), 50000, a(PEER4), 9090));
+        let reply = build::tcp(a(PEER4), 9090, a(ME4), 50000);
+        m.here(OObject::Revoke { grant });
+        refreshed(&g, &m, None, 2500);
+        assert!(!g.inbound("pid1", &data), "the revoked rule no longer carries the open flow");
+        assert!(!g.inbound("pid1", &syn(8080)), "and admits no new one");
+        assert!(g.inbound("pid1", &reply), "a flow this device opened keeps its replies");
+    }
+
+    /// A rule whose end time passes while a flow is open ends the flow.
+    #[test]
+    fn a_rule_that_expires_ends_a_flow_that_is_already_open() {
+        let mut m = Mesh::new();
+        let (_, out) = gen_kp();
+        let pair = m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
+        m.publish(8080);
+        m.here(OObject::Grant(OGrant {
+            accounts: None,
+            intro: Some(pair),
+            from: OGrantee::Device(out),
+            verb: OVerb::Connect,
+            target: OTarget::Service(m.me, "web".into()),
+            until: Some(3000),
+        }));
+        let g = m.gate(None, out);
+        let data = open_web_flow(&g);
+        refreshed(&g, &m, None, 2900);
+        assert!(g.inbound("pid1", &data), "before its end time the flow passes");
+        refreshed(&g, &m, None, 3100);
+        assert!(!g.inbound("pid1", &data), "after its end time the flow is cut");
+    }
+
+    /// Removing the device ends its open flows, a route flow included.
+    #[test]
+    fn removing_a_device_ends_its_open_flows() {
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
+        m.route("10.66.0.0", 16);
+        let g = m.gate(Some(false), mem);
+        let routed = build::tcp(a(PEER4), 40001, a("10.66.0.5"), 80);
+        assert!(g.inbound("pid1", &syn(22)));
+        assert!(g.inbound("pid1", &routed));
+        g.outbound("pid1", &build::tcp(a(ME4), 22, a(PEER4), 40000));
+        g.outbound("pid1", &build::tcp(a("10.66.0.5"), 80, a(PEER4), 40001));
+        let data = build::tcp(a(PEER4), 40000, a(ME4), 22);
+        assert!(g.inbound("pid1", &data) && g.inbound("pid1", &routed));
+        m.owner(OObject::Remove { device: mem });
+        refreshed(&g, &m, Some(false), 2500);
+        assert!(!g.inbound("pid1", &data), "the removed device's port flow is cut");
+        assert!(!g.inbound("pid1", &routed), "and its route flow");
+    }
+
     /// Under lockdown a ping the peer starts is refused, and so is a later
     /// fragment between the same addresses as a flow the peer opened; a
     /// fragment of anything else is left to the filter.
@@ -680,7 +824,7 @@ mod tests {
     fn lockdown_refuses_a_peer_ping_and_fragments_of_its_flows() {
         let flow = packet::parse(&build::tcp(a(PEER4), 40001, a(ME4), 22)).unwrap().inbound_flow().unwrap();
         let mut admitted = HashMap::new();
-        admitted.insert(("pid1".to_string(), flow), 0u64);
+        admitted.insert(("pid1".to_string(), flow), Admit { seen: 0, ask: None });
         let ping = packet::Packet { src: a(PEER4), dst: a(ME4), body: packet::Body::Echo { id: 1, request: true } };
         let frag = packet::Packet { src: a(PEER4), dst: a(ME4), body: packet::Body::Fragment };
         let other = packet::Packet { src: a(PEER4), dst: a("192.168.1.9"), body: packet::Body::Fragment };
@@ -688,6 +832,21 @@ mod tests {
         assert!(refused_in_lockdown(&admitted, "pid1", &frag));
         assert!(!refused_in_lockdown(&admitted, "pid1", &other));
         assert!(!refused_in_lockdown(&HashMap::new(), "pid1", &frag));
+    }
+
+    /// A later fragment of a flow whose rule is gone is refused with it; a
+    /// fragment between other addresses is left to the filter.
+    #[test]
+    fn a_fragment_of_a_flow_whose_rule_is_gone_is_refused() {
+        let flow = packet::parse(&build::tcp(a(PEER4), 40001, a(ME4), 22)).unwrap().inbound_flow().unwrap();
+        let mut admitted = HashMap::new();
+        admitted.insert(("pid1".to_string(), flow), Admit { seen: 0, ask: Some(Key::Port(22)) });
+        let frag = packet::Packet { src: a(PEER4), dst: a(ME4), body: packet::Body::Fragment };
+        let other = packet::Packet { src: a(PEER4), dst: a("192.168.1.9"), body: packet::Body::Fragment };
+        assert_eq!(revoked(&admitted, "pid1", &frag, 1, |_| false), Some(Drop::Port));
+        assert_eq!(revoked(&admitted, "pid1", &frag, 1, |_| true), None, "while the rule stands");
+        assert_eq!(revoked(&admitted, "pid1", &other, 1, |_| false), None);
+        assert_eq!(revoked(&admitted, "pid1", &frag, 10_000, |_| false), None, "an idle flow does not hold fragments");
     }
 
     /// A flow evicted from the admitted set leaves conntrack too: lockdown
@@ -698,7 +857,7 @@ mod tests {
         let mut ct: Conntrack<String> = Conntrack::default();
         let flow = |p: u16| packet::parse(&build::tcp(a(PEER4), p, a(ME4), 22)).unwrap().inbound_flow().unwrap();
         for (i, port) in [40001u16, 40002].into_iter().enumerate() {
-            admitted.insert(("pid1".to_string(), flow(port)), i as u64);
+            admitted.insert(("pid1".to_string(), flow(port)), Admit { seen: i as u64, ask: None });
             ct.outbound(&"pid1".to_string(), &packet::parse(&build::tcp(a(ME4), 22, a(PEER4), port)).unwrap(), i as u64);
         }
         assert!(ct.tracked(&"pid1".to_string(), &flow(40001), 2));

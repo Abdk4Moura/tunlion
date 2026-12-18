@@ -998,7 +998,7 @@ pub(super) async fn manage_cold_link(
         };
         #[cfg(not(feature = "forward-server"))]
         let role = "init";
-        let mux = match bring_up_to_known(&server, &peer, relay, role).await {
+        let mux = match bring_up_to_known(&server, &crate::device_names::DeviceAddr::new(peer.as_str()), relay, role).await {
             Ok((t, rx, guard, mut diag)) => {
                 guard.forget();
                 diag.up("tunnel", "datachannel-or-direct");
@@ -1029,7 +1029,7 @@ pub(super) async fn manage_cold_link(
                     }
                     _ => {
                         let _ = wait;
-                        crate::ui::status(&format!("tunlion: reaching {peer} failed ({e}), retrying..."))
+                        crate::ui::status(&format!("tunlion: reaching {peer} failed ({e}), retrying...", peer = crate::device_names::shown(&peer)))
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
@@ -1040,7 +1040,7 @@ pub(super) async fn manage_cold_link(
         backoff_ms = 500;
         attempt = 0;
         if had_link && fwd.is_none() {
-            crate::render::proxy_link_recovered(&peer);
+            crate::render::proxy_link_recovered(&crate::device_names::DeviceAddr::new(peer.as_str()));
         }
         // A RE-connected link gets one probe of the far port, off this loop
         // (a probe waits on the peer, the liveness watch must not). The first
@@ -1083,7 +1083,7 @@ pub(super) async fn manage_cold_link(
                         return;
                     }
                     _ => {
-                        crate::ui::critical(&format!("tunlion: {peer} refused this device: {reason}"));
+                        crate::ui::critical(&format!("tunlion: {peer} refused this device: {reason}", peer = crate::device_names::shown(&peer)));
                         return;
                     }
                 }
@@ -1092,7 +1092,7 @@ pub(super) async fn manage_cold_link(
                 match &fwd {
                     #[cfg(feature = "forward-server")]
                     Some((a, _)) => a.view.link_down(1, None),
-                    _ => crate::ui::status(&format!("tunlion: link to {peer} lost, reconnecting...")),
+                    _ => crate::ui::status(&format!("tunlion: link to {peer} lost, reconnecting...", peer = crate::device_names::shown(&peer))),
                 }
                 let _ = tx.send(None);
                 break;

@@ -40,6 +40,28 @@ struct Facts {
     access: HashMap<PathBuf, Option<Arc<PersistentAccessStore>>>,
 }
 
+impl Facts {
+    /// Do these facts hold what `other` holds: the same bytes of every file,
+    /// and stores with the same decisions (an audit record appended is not
+    /// a change of what is derived from the facts)?
+    fn holds_the_same_as(&self, other: &Facts) -> bool {
+        let same_file = |a: &Result<Arc<Vec<u8>>, io::ErrorKind>, b: &Result<Arc<Vec<u8>>, io::ErrorKind>| match (a, b) {
+            (Ok(a), Ok(b)) => Arc::ptr_eq(a, b) || a == b,
+            (Err(a), Err(b)) => a == b,
+            _ => false,
+        };
+        let same_store = |a: &Option<Arc<PersistentAccessStore>>, b: &Option<Arc<PersistentAccessStore>>| match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.decision_print() == b.decision_print(),
+            (None, None) => true,
+            _ => false,
+        };
+        self.files.len() == other.files.len()
+            && self.access.len() == other.access.len()
+            && self.files.iter().all(|(p, a)| other.files.get(p).is_some_and(|b| same_file(a, b)))
+            && self.access.iter().all(|(d, a)| other.access.get(d).is_some_and(|b| same_store(a, b)))
+    }
+}
+
 /// The store facts one daemon loop reads.
 #[derive(Default)]
 pub struct LoopFacts {
@@ -47,6 +69,9 @@ pub struct LoopFacts {
     files: Mutex<BTreeSet<PathBuf>>,
     stores: Mutex<BTreeSet<PathBuf>>,
     misses: AtomicU64,
+    /// Bumped each time the facts are published: anything derived from them
+    /// is current while it was derived at this generation.
+    generation: AtomicU64,
 }
 
 impl LoopFacts {
@@ -64,10 +89,19 @@ impl LoopFacts {
         self.stores.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf());
     }
 
+    /// Hold the access store under this config directory, and answer the
+    /// admissions this process makes for it from these facts, on any task
+    /// (`decision_store`): the daemon's one way to decide.
+    pub fn serve_decisions(self: &Arc<Self>, dir: &Path) {
+        self.want_store(dir);
+        DECIDERS.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf(), Arc::downgrade(self));
+    }
+
     /// Read everything wanted, through the process's readers, and publish it.
     /// Blocking: call it off the loop. With nothing changed since the last
     /// refresh it is a few stats.
     pub fn refresh(&self) {
+        crate::test_hooks::latmark("FACTS-REFRESH");
         let files: Vec<PathBuf> = self.files.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
         let stores: Vec<PathBuf> = self.stores.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
         let mut next = Facts::default();
@@ -78,7 +112,12 @@ impl LoopFacts {
             let opened = PersistentAccessStore::open_shared(&dir).ok();
             next.access.insert(dir, opened);
         }
-        *self.facts.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        let mut held = self.facts.write().unwrap_or_else(|e| e.into_inner());
+        let changed = !next.holds_the_same_as(&held);
+        *held = Arc::new(next);
+        if changed {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// A file the loop's own task just wrote: its facts hold what is on disk
@@ -92,6 +131,14 @@ impl LoopFacts {
         let mut next = Facts { files: held.files.clone(), access: held.access.clone() };
         next.files.insert(path.to_path_buf(), read);
         *held = Arc::new(next);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many times the facts were published ([`LoopFacts::refresh`], a
+    /// file the loop wrote): what was derived from them at the same
+    /// generation is derived from what they hold now.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     /// Reads the loop made that the facts did not hold.
@@ -216,6 +263,22 @@ pub(crate) fn serve_store(dir: &Path) -> Option<Arc<PersistentAccessStore>> {
     LOOP_FACTS.try_with(|f| f.store(dir)).ok().flatten()
 }
 
+/// The loops that answer this process's admissions, by config directory
+/// (`LoopFacts::serve_decisions`).
+static DECIDERS: Mutex<std::collections::BTreeMap<PathBuf, std::sync::Weak<LoopFacts>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The access store an admission for `dir` decides over: the facts of the
+/// loop that serves `dir`'s decisions, from any task. `None` with no such
+/// loop running (a CLI command, a test), or before its first refresh.
+pub(crate) fn decision_store(dir: &Path) -> Option<Arc<PersistentAccessStore>> {
+    if let Some(ps) = serve_store(dir) {
+        return Some(ps);
+    }
+    let facts = DECIDERS.lock().unwrap_or_else(|e| e.into_inner()).get(dir).and_then(|w| w.upgrade())?;
+    facts.current().access.get(dir).cloned().flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +299,28 @@ mod tests {
     /// On the loop the store answers from the facts: a file changed on disk
     /// since the refresh is not seen until the next refresh, a file the facts
     /// do not hold is a counted miss, and off the loop nothing is held back.
+    /// What is derived from the facts (the store view warm-link requests are
+    /// served against) is derived again only when they changed: a refresh
+    /// that found everything as it was is the same generation. Each periodic
+    /// refresh was a new one, so the view was read again for nearly every
+    /// warm exec.
+    #[test]
+    fn a_refresh_that_changed_nothing_is_the_same_generation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = DeviceStore::open(dir.path());
+        put(&dir.path().join("fleet.rv"), &rv('a'));
+        let facts = LoopFacts::new();
+        facts.want_files(store.read_snapshot_paths());
+        facts.refresh();
+        let first = facts.generation();
+        facts.refresh();
+        facts.refresh();
+        assert_eq!(facts.generation(), first, "nothing changed, yet a new generation");
+        put(&dir.path().join("fleet.rv"), &rv('b'));
+        facts.refresh();
+        assert_ne!(facts.generation(), first, "a changed file is a new generation");
+    }
+
     #[tokio::test]
     async fn the_loop_reads_the_facts_not_the_disk() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -259,6 +344,23 @@ mod tests {
         facts.refresh();
         let after = scope(facts.clone(), async { store.fleet_rv() }).await;
         assert_eq!(after, Some(rv('b')), "a refresh brings the facts forward");
+    }
+
+    /// A key an operator edits by hand and the daemon reads when it acts (the
+    /// share root of a mount) is read from the disk at that moment: the file
+    /// has no writer that tells the daemon, so the facts' copy is a refresh old.
+    #[tokio::test]
+    async fn a_hand_edited_config_key_is_read_fresh_on_the_loop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = DeviceStore::open(dir.path());
+        std::fs::write(dir.path().join("config"), "name x\n").unwrap();
+        let facts = LoopFacts::new();
+        facts.want_files(store.read_snapshot_paths());
+        facts.refresh();
+        std::fs::write(dir.path().join("config"), "name x\nshare /srv/share\n").unwrap();
+        let (held, now) = scope(facts.clone(), async { (store.config_value("share"), store.config_value_now("share")) }).await;
+        assert_eq!(held, None, "premise: the facts hold the file as it was");
+        assert_eq!(now.as_deref(), Some("/srv/share"), "the share root was read from a held copy");
     }
 
     /// A file the loop's own task writes is read back as written, without

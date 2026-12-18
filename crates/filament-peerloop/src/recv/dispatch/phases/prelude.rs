@@ -259,7 +259,10 @@ impl RecvLoop<'_> {
             // Warm-link reuse request from a sibling process. Handle it inline
             // (we own `conn`/`l2_muxes` here), then fall through like a tick. For
             // a non-daemon this branch pends forever (ctl_tx held, serve unspawned).
-            req = ctl_rx.recv() => Woke::Ctl(req),
+            req = ctl_rx.recv() => {
+                crate::test_hooks::latmark("exec loop-woke");
+                Woke::Ctl(req)
+            }
             res = tokio::time::timeout(
                 // While opens are parked the loop ticks fast, so a proof
                 // dispatched this iteration is acted on promptly instead of

@@ -77,6 +77,9 @@ def compare(state: m.State, observed: dict) -> list:
         if dev in want["owner_actions"] and sorted(acts) != sorted(want["owner_actions"][dev]):
             bad.append({"what": f"owner_actions {dev}", "model": want["owner_actions"][dev], "real": acts})
     bad += views_disagree(observed.get("views") or {})
+    after = observed.get("join_listing_after")
+    if after is not None and after > m.JOIN_SETTLE_BOUND:
+        bad.append({"what": "settle join listing", "model": f"<= {m.JOIN_SETTLE_BOUND} s", "real": f"{after} s"})
     for b in bad:
         b.setdefault("decision", decision_of(b["what"]))
     return bad

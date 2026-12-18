@@ -111,6 +111,7 @@ fn the_outcome_sentences_are_the_tables_not_the_cli_files() {
             "kept as a pairing",
             "a browser reaches this device through",
             "to join that mesh instead",
+            "is held by another device of this mesh",
         ] {
             if prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(lead)) {
                 stray.push(format!("{rel}: {lead}"));

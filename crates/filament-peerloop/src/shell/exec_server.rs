@@ -381,6 +381,7 @@ pub async fn serve_exec(
         cwd,
         env,
     };
+    crate::test_hooks::latmark("exec spawn");
     let mut child = match process.spawn(spec) {
         Ok(child) => child,
         Err(e) => {
@@ -490,6 +491,7 @@ pub async fn serve_exec(
     loop {
         tokio::select! {
             status = child.wait() => {
+                crate::test_hooks::latmark("exec child-exited");
                 if forwarded.is_some() && child.group_alive() {
                     // The leader's INT trap may have exited while a background
                     // child ignored INT. End that child BEFORE waiting for pipe
@@ -502,6 +504,7 @@ pub async fn serve_exec(
                 }
                 let out_bytes = out_task.await.unwrap_or(0);
                 let err_bytes = err_task.await.unwrap_or(0);
+                crate::test_hooks::latmark("exec output-drained");
                 let mut close = json!({ "type": "exec-close", "sid": sid, "out_bytes": out_bytes, "err_bytes": err_bytes });
                 if let Ok(exit) = status {
                     if let Some(code) = exit.wire_code() {
@@ -879,15 +882,16 @@ pub async fn handle_exec_open(
         shell_user,
     )
     .await;
-    let (login, t, sid, device, device_pub, req) = match admission {
+    let (login, t, sid, device, device_pub, until, req) = match admission {
         ShellAdmission::Admitted {
             login,
             transport,
             sid,
             device,
             device_pub,
+            until,
             plan,
-        } => (login, transport, sid, device, device_pub, plan),
+        } => (login, transport, sid, device, device_pub, until, plan),
         ShellAdmission::Ignored => return false,
         ShellAdmission::Denied(d) => {
             let reason = d.reason.clone();
@@ -985,7 +989,7 @@ pub async fn handle_exec_open(
         terminal_scope: Some(crate::shell_gate::TerminalSessionScope::capture(conn, pid)),
         dev_name,
         idev,
-        ends: crate::shell_gate::shell_gate(conn, pid).verdict.until,
+        ends: until,
     };
     let host = conn.host.clone();
     let log = conn.log.clone();
@@ -2374,6 +2378,36 @@ process.stdout.write('ok\n');
             .unwrap_or_else(|| panic!("expected explicit l2-close refusal, got {controls:?}"));
         assert!(!close["err"].as_str().unwrap_or("").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An admitted exec-open is decided once, on the loop: the end of the
+    /// grant it rides comes from that decision. It was decided a second time
+    /// for the end alone (a full engine build each), which kept the
+    /// acceptor's loop over its budget on every exec.
+    #[tokio::test]
+    async fn an_admitted_exec_open_is_decided_once() {
+        use crate::access_gate::test_store::TestMesh;
+        const ME: [u8; 32] = [0x61; 32];
+        const PEER: [u8; 32] = [0x62; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        crate::access_store::PersistentAccessStore::open(&m.dir).unwrap().mark_setup_complete_and_activate(&ME).unwrap();
+        let host: Arc<dyn crate::host::HostServices> =
+            Arc::new(crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME });
+        let t = Arc::new(TestTransport::new());
+        let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some(PEER), None);
+        link.transport = Some(t.clone());
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host.clone(), link).await;
+        let pid = crate::shell_gate::link_fixture::PID.to_string();
+        let sid = crate::l2::L2_SID_BASE | 5;
+        let open = json!({ "type": "exec-open", "sid": sid, "err_sid": crate::l2::L2_SID_BASE | 6, "argv": ["true"] });
+        let mut muxes = HashMap::new();
+        let mut parked = Vec::new();
+        let before = crate::access_gate::decisions_in_thread();
+        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, Arc::new(NoExec)).await;
+        let decided = crate::access_gate::decisions_in_thread() - before;
+        assert!(opened, "admitted: {:?}", t.controls());
+        assert_eq!(decided, 1, "an admitted exec-open was decided {decided} times");
     }
 
     #[tokio::test]

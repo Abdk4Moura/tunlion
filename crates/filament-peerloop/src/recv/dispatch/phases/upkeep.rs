@@ -420,9 +420,62 @@ impl RecvLoop<'_> {
                 peer_key: self.gossip_peer_key(pid),
             })
             .collect();
-        let due = links_due_hello(&seen, &mut self.ticks.hello_sent);
+        let objects = self.reads.access_cache.objects_now();
+        let due = links_due_hello(&seen, objects, &mut self.ticks.hello_sent);
         for (pid, dk) in due {
             self.queue_gossip_hello(&pid, dk);
+        }
+    }
+
+    /// A device whose fleet hello this member refused for an unknown key is
+    /// greeted again the moment the store vouches for that key (its enrolment
+    /// arrived): dialled when no link holds it, asked for a fresh hello on the
+    /// link that does. Event-driven on the store's state, read lock-free each
+    /// pass; nothing waits for the peer's own redial.
+    pub(in crate::recv::dispatch) async fn regreet_enrolled(&mut self) {
+        if self.fleet.fleet_awaiting_enrol.is_empty() {
+            return;
+        }
+        let (due, gone) = {
+            let cache = &self.reads.access_cache;
+            let conn = &self.conn;
+            let verified = &self.fleet.fleet_verified;
+            crate::recv::fleet::regreet_due(
+                &self.fleet.fleet_awaiting_enrol,
+                |k| cache.mesh_vouches_now(k) || cache.owner_device_now(k),
+                |p| conn.links.contains_key(p),
+                |p| conn.roster.contains_key(p),
+                |p| verified.contains(p),
+            )
+        };
+        for pid in gone {
+            self.fleet.fleet_awaiting_enrol.remove(&pid);
+        }
+        for (pid, how) in due {
+            let Some(key) = self.fleet.fleet_awaiting_enrol.remove(&pid) else { continue };
+            let short = &hex::encode(key)[..16];
+            match how {
+                crate::recv::fleet::Regreet::Dial => {
+                    let Some(presence) = self.conn.roster.get(&pid).cloned() else { continue };
+                    self.log.say(&format!("fleet: device {short} is enrolled now; dialling {pid} again"));
+                    let r = self.conn.maybe_adopt(&presence, true).await;
+                    if let Err(e) = r {
+                        self.log.debug(&format!("fleet: dialling {pid} again failed: {e}"));
+                    }
+                }
+                crate::recv::fleet::Regreet::Hello => {
+                    let (Some(t), Some(nonce)) = (self.conn.transport_of(&pid), self.fleet.bind_ours.get(&pid).cloned()) else {
+                        continue;
+                    };
+                    self.log.say(&format!("fleet: device {short} is enrolled now; asking {pid} for its hello again"));
+                    let _ = t
+                        .send_control(&json!({
+                            "type": "l3-nonce",
+                            "nonce": base64::engine::general_purpose::STANDARD.encode(&nonce),
+                        }))
+                        .await;
+                }
+            }
         }
     }
 
@@ -541,22 +594,8 @@ impl RecvLoop<'_> {
                 // owner device that sees it, with no prompt (the key carried
                 // the owner's consent). A device with no owner key here does
                 // nothing; another owner device will.
-                if let Ok(kp) = crate::owner_authority::load_owner_device_signer_in(&config_dir, ps) {
-                    use ring::signature::KeyPair as _;
-                    if let Ok(public) = <[u8; 32]>::try_from(kp.public_key().as_ref()) {
-                        for dk in crate::authkey_access::enrol_owned_devices(
-                            ps,
-                            self_key.as_ref(),
-                            tunlion_objects::PublicKey::ed25519(public),
-                            |m| kp.sign(m).as_ref().to_vec(),
-                            now,
-                        ) {
-                            log_for_lane.say(&format!(
-                                "enrolled {}, which joined with an owned key",
-                                &crate::access_store::device_id(&dk)[..16]
-                            ));
-                        }
-                    }
+                for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, self_key.as_ref(), now) {
+                    log_for_lane.say(&crate::authkey_access::owned_enrol_line(&dk));
                 }
                 if let Some(sk) = self_key.filter(|_| !signaling_down) {
                     let due = crate::authkey_access::due_ephemeral_departures(
@@ -1379,21 +1418,26 @@ pub(in crate::recv::dispatch) struct LinkSeen {
 /// THE decision that a link can sync: it is Up and its peer's device key is
 /// known (whichever of the two came last, so a key proven after the channel
 /// opened, or on a replacement link, loses nothing), and it has not been sent
-/// a hello on this transport. One fingerprint hello per link instance (pid and
-/// transport); `sent` is updated and forgets links that are gone. The periodic
-/// object gossip is only the backstop. Pure over its inputs.
+/// a hello on this transport since the store last changed. One fingerprint
+/// hello per link instance (pid and transport) and per store content
+/// (`objects`, the store's object count: it only grows): an object written
+/// here, or applied from one peer, reaches every other live link at once
+/// instead of on the rotation of the periodic gossip, which is only the
+/// backstop. `sent` is updated and forgets links that are gone. Pure over its
+/// inputs.
 pub(in crate::recv::dispatch) fn links_due_hello(
     links: &[LinkSeen],
-    sent: &mut std::collections::HashMap<String, u64>,
+    objects: u64,
+    sent: &mut std::collections::HashMap<String, (u64, u64)>,
 ) -> Vec<(String, [u8; 32])> {
     sent.retain(|pid, _| links.iter().any(|l| &l.pid == pid));
     let mut due = Vec::new();
     for l in links {
         let Some(key) = l.peer_key.filter(|_| l.up) else { continue };
-        if sent.get(&l.pid) == Some(&l.transport_id) {
+        if sent.get(&l.pid) == Some(&(l.transport_id, objects)) {
             continue;
         }
-        sent.insert(l.pid.clone(), l.transport_id);
+        sent.insert(l.pid.clone(), (l.transport_id, objects));
         due.push((l.pid.clone(), key));
     }
     due
@@ -1412,14 +1456,29 @@ mod link_sync_tests {
     #[test]
     fn a_link_syncs_when_its_key_is_known_whichever_came_last_and_once() {
         let mut sent = Default::default();
-        assert!(links_due_hello(&[link("p", 1, true, None)], &mut sent).is_empty(), "no key yet");
-        let due = links_due_hello(&[link("p", 1, true, Some(7))], &mut sent);
+        assert!(links_due_hello(&[link("p", 1, true, None)], 1, &mut sent).is_empty(), "no key yet");
+        let due = links_due_hello(&[link("p", 1, true, Some(7))], 1, &mut sent);
         assert_eq!(due, vec![("p".to_string(), [7; 32])]);
-        assert!(links_due_hello(&[link("p", 1, true, Some(7))], &mut sent).is_empty(), "once per link instance");
+        assert!(links_due_hello(&[link("p", 1, true, Some(7))], 1, &mut sent).is_empty(), "once per link instance");
         // A link that is not Up yet waits for it.
         let mut sent = Default::default();
-        assert!(links_due_hello(&[link("q", 1, false, Some(7))], &mut sent).is_empty());
-        assert_eq!(links_due_hello(&[link("q", 1, true, Some(7))], &mut sent).len(), 1);
+        assert!(links_due_hello(&[link("q", 1, false, Some(7))], 1, &mut sent).is_empty());
+        assert_eq!(links_due_hello(&[link("q", 1, true, Some(7))], 1, &mut sent).len(), 1);
+    }
+
+    /// A link that has synced is told again when the store gains an object
+    /// (one written here, or applied from another peer), and only then: a
+    /// group member's admission recorded by the owner reached the group's
+    /// other members only on the periodic gossip's rotation, 21 to 158 s
+    /// later (mesh-matrix fuzz, seed 1943).
+    #[test]
+    fn a_synced_link_is_told_again_when_the_store_gains_an_object() {
+        let mut sent = Default::default();
+        let links = [link("p", 1, true, Some(7)), link("q", 1, true, Some(8))];
+        assert_eq!(links_due_hello(&links, 5, &mut sent).len(), 2);
+        assert!(links_due_hello(&links, 5, &mut sent).is_empty(), "nothing new");
+        assert_eq!(links_due_hello(&links, 6, &mut sent).len(), 2, "one object more: every live link");
+        assert!(links_due_hello(&links, 6, &mut sent).is_empty());
     }
 
     /// A replacement transport on the same pid is a new link instance: it is
@@ -1427,10 +1486,10 @@ mod link_sync_tests {
     #[test]
     fn a_replacement_link_is_a_new_instance_and_a_gone_link_is_forgotten() {
         let mut sent = Default::default();
-        assert_eq!(links_due_hello(&[link("p", 1, true, Some(7))], &mut sent).len(), 1);
-        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], &mut sent).len(), 1, "new transport");
-        assert!(links_due_hello(&[], &mut sent).is_empty());
+        assert_eq!(links_due_hello(&[link("p", 1, true, Some(7))], 1, &mut sent).len(), 1);
+        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], 1, &mut sent).len(), 1, "new transport");
+        assert!(links_due_hello(&[], 1, &mut sent).is_empty());
         assert!(sent.is_empty());
-        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], &mut sent).len(), 1, "back again");
+        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], 1, &mut sent).len(), 1, "back again");
     }
 }

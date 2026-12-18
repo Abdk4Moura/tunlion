@@ -52,9 +52,13 @@ fn requests_json_is_one_line_from_the_stores() {
     assert_eq!(asks[0]["id"], 1);
     assert_eq!(asks[0]["peer"], "web-vps");
     assert_eq!(asks[0]["capability"], "shell");
-    assert_eq!(v["devices"]["total"], 1);
+    // A paired device is not one of the owner's own: the headline says so,
+    // and the paired device is counted under its own label.
+    assert_eq!(v["devices"]["total"], 0);
+    assert_eq!(v["devices"]["paired"]["total"], 1);
     // No daemon answered, so nobody can say who is online.
     assert!(v["devices"]["online"].is_null(), "{v}");
+    assert!(v["devices"]["paired"]["online"].is_null(), "{v}");
     // Read-only: the store is not rewritten (the stale ask stays as stored).
     let stored = std::fs::read_to_string(dir.join("requests.json")).unwrap();
     assert!(stored.contains(r#""timestamp": 1000, "status": "pending""#), "{stored}");

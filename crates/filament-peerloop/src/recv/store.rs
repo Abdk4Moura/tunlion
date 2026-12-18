@@ -579,6 +579,13 @@ fn snapshot_read(path: &Path) -> Option<io::Result<String>> {
 
 /// Read a store file: from the snapshot in force on this thread, else the
 /// process's one reader of that file ([`read_state_bytes`]).
+fn config_line_value(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (k, v) = line.split_once(char::is_whitespace)?;
+        (k == key && !v.trim().is_empty()).then(|| v.trim().to_string())
+    })
+}
+
 pub(crate) fn read_store_text(path: &Path) -> io::Result<String> {
     snapshot_read(path).unwrap_or_else(|| read_state_text(path))
 }
@@ -1353,16 +1360,6 @@ impl DeviceStore {
             .map(|cert| cert.device_pub)
     }
 
-    /// [`Self::mesh_reader`] over a store the caller already opened.
-    fn standing_over<'a>(
-        &self,
-        ps: &'a crate::access_store::PersistentAccessStore,
-        now: u64,
-    ) -> impl Fn(&[u8; 32]) -> crate::access_store::Standing + 'a {
-        let me = self.local_device_pub();
-        move |key: &[u8; 32]| standing_in(ps, me.as_ref(), key, now)
-    }
-
     /// The records a reader sees: a sibling's record is in the list only while
     /// the access store holds its key in the mesh, the moment the store says
     /// (no sweep). Without a store nothing is hidden: no opinion.
@@ -1381,13 +1378,25 @@ impl DeviceStore {
             return records;
         }
         let Some(ps) = opened.filter(|_| PersistentAccessStore::exists(&self.root)) else { return records };
-        let standing = self.standing_over(ps, now);
+        // Every sibling's standing over one engine (`standings_until`).
+        let siblings: Vec<[u8; 32]> = records
+            .iter()
+            .filter(|r| is_sibling(r))
+            .filter_map(|r| DeviceCert::from_json(&r["deviceCert"]).map(|c| c.device_pub))
+            .collect();
+        let me = self.local_device_pub();
+        let (words, _) = crate::access_store::standings_until(ps.store(), me.as_ref(), ps.local_state(), &siblings, now);
+        let in_mesh: std::collections::HashSet<[u8; 32]> = siblings
+            .into_iter()
+            .zip(words)
+            .filter(|(_, w)| *w == crate::access_store::Standing::InMesh)
+            .map(|(k, _)| k)
+            .collect();
         records
             .into_iter()
             .filter(|r| {
                 !is_sibling(r)
-                    || DeviceCert::from_json(&r["deviceCert"])
-                        .is_none_or(|c| standing(&c.device_pub) == crate::access_store::Standing::InMesh)
+                    || DeviceCert::from_json(&r["deviceCert"]).is_none_or(|c| in_mesh.contains(&c.device_pub))
             })
             .collect()
     }
@@ -1986,13 +1995,17 @@ impl DeviceStore {
     /// same rule the CLI's `config_get` used.
     pub fn config_value(&self, key: &str) -> Option<String> {
         crate::test_hooks::trace_store_read("config_value");
-        read_store_text(&self.config_path())
-            .ok()?
-            .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(char::is_whitespace)?;
-                (k == key && !v.trim().is_empty()).then(|| v.trim().to_string())
-            })
+        config_line_value(&read_store_text(&self.config_path()).ok()?, key)
+    }
+
+    /// [`config_value`](Self::config_value) from the disk NOW, never from the
+    /// loop's facts. For a key an operator edits by hand in the config file
+    /// and the daemon reads only when it acts (a mount's share root): the file
+    /// has no writer that tells the daemon, so a held copy would answer with
+    /// the file as it was up to a refresh ago. One small read, at the event.
+    pub fn config_value_now(&self, key: &str) -> Option<String> {
+        let bytes = loop_facts::fs_read(&self.config_path()).ok()?;
+        config_line_value(&String::from_utf8(bytes).ok()?, key)
     }
 
     pub fn device_name(&self) -> Option<String> {

@@ -52,6 +52,93 @@ class CutOff(unittest.TestCase):
         self.assertFalse(any("c" in p for p in s.met))
 
 
+class RemovedWhileCutOff(unittest.TestCase):
+    """mesh-matrix fuzz (root, 1), seed 1275: the only other owner-key device
+    removes a while it is cut off. The removal is its own until a live link
+    carries it; the netns run showed exactly this, and the heal converging."""
+
+    def removed(self):
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "c"}), ("group_join", {"d": "b"}), ("owned_join", {"d": "a"}),
+                           ("partition", {"d": "c"}), ("remove", {"d": "a"})]:
+            s = m.apply(s, name, args)
+        return s
+
+    def test_the_removal_stays_with_the_remover_while_it_is_cut_off(self):
+        want = m.expect(self.removed())
+        self.assertTrue(want["listing"]["b>a"], "b has not heard")
+        self.assertFalse(want["listing"]["c>a"], "the remover has")
+        self.assertTrue(want["dns"]["a>c"], "a has not heard either: it still serves the names it remembers")
+        self.assertEqual(want["members"], ["a", "b", "c"], "b's listing still counts a")
+
+    def test_the_heal_carries_the_removal_and_tells_the_removed_device(self):
+        s = m.apply(self.removed(), "heal", {})
+        want = m.expect(s)
+        self.assertFalse(want["listing"]["b>a"])
+        self.assertEqual(want["members"], ["b", "c"])
+        self.assertIn(("a", ("out", "a")), s.knows, "a is told when c refuses its link")
+        self.assertFalse(any(k.startswith("a>") for k in want["dns"] if want["dns"][k]), "a serves no name")
+
+
+class RenamedWhileCutOff(unittest.TestCase):
+    def test_a_name_signed_while_cut_off_reaches_a_viewer_only_over_a_link(self):
+        # mesh-matrix fuzz (user, 1): the only owner-key device renames itself
+        # while it is cut off; c keeps the name it holds until the heal.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "b"}), ("owned_join", {"d": "c"}), ("grant", {"a": "c", "b": "b"}),
+                           ("partition", {"d": "b"}), ("rename", {"d": "b"})]:
+            s = m.apply(s, name, args)
+        self.assertEqual(m.expect(s)["names"]["c"]["b"], "dev-b")
+        self.assertEqual(m.expect(m.apply(s, "heal", {}))["names"]["c"]["b"], "dev-b-r1")
+
+    def test_a_reset_device_leaves_no_fact_about_it(self):
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("code_join", {"d": "b"}), ("code_join", {"d": "c"}),
+                           ("remove", {"d": "c"}), ("reset_device", {"d": "c"}), ("code_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        self.assertTrue(m.expect(s)["listing"]["a>c"], "the new c is listed: the old removal was about the old key")
+
+
+class SeedsOfPr1336(unittest.TestCase):
+    def run_(self, seq):
+        s = m.initial(["a", "b", "c"])
+        for name, args in seq:
+            s = m.apply(s, name, args)
+        return m.expect(s)
+
+    def test_a_removed_group_member_that_has_not_heard_still_has_no_names(self):
+        # fuzz (root, 1) seed 1110: a group member serves no names, removed or not.
+        want = self.run_([("setup", {"d": "b"}), ("group_join", {"d": "a"}), ("partition", {"d": "b"}), ("remove", {"d": "a"})])
+        self.assertFalse(want["dns"]["a>b"])
+
+    def test_a_send_to_a_reset_devices_name_finds_its_earlier_self_offline(self):
+        # fuzz (root, 1) seed 1110: the name still names the earlier member.
+        want = self.run_([("setup", {"d": "c"}), ("code_join", {"d": "b"}), ("reset_device", {"d": "b"})])
+        self.assertEqual(want["send"]["c>b"], "offline")
+
+
+class GroupViewerOfOwnerDevices(unittest.TestCase):
+    def test_a_group_member_lists_an_owner_device_once_it_has_had_a_link_to_it(self):
+        # fuzz (root, 2) seed 2844: c joined by group key while b was cut off.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("code_join", {"d": "b"}), ("partition", {"d": "b"}), ("group_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        self.assertFalse(m.expect(s)["listing"]["c>b"])
+        self.assertTrue(m.expect(s)["listing"]["c>a"])
+        self.assertTrue(m.expect(m.apply(s, "heal", {}))["listing"]["c>b"])
+
+
+class JoinSettle(unittest.TestCase):
+    def test_a_join_listed_later_than_the_bound_is_a_divergence(self):
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "b"}), ("group_join", {"d": "a"}), ("group_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        bad = oracle.compare(s, {"join_listing_after": 21.3})
+        self.assertEqual([b["what"] for b in bad], ["settle join listing"])
+        self.assertEqual(bad[0]["decision"], "link_sync")
+        self.assertEqual(oracle.compare(s, {"join_listing_after": 0.4}), [])
+
+
 class FleetHistories(unittest.TestCase):
     """The starting states of the real fleet: a build mix and a legacy join."""
 
@@ -107,6 +194,16 @@ class FleetHistories(unittest.TestCase):
         for name, args in [("setup", {"d": "a"}), ("group_join", {"d": "c"}), ("reset_device", {"d": "c"}), ("owned_join", {"d": "c"})]:
             s = m.apply(s, name, args)
         self.assertEqual(m.expect(s)["names"]["a"]["c"], "dev-c")
+
+    def test_a_removed_then_reset_member_leaves_no_name_behind(self):
+        # mesh-matrix fuzz (user, 1) on c2d75906: the owner removed b before it
+        # was reset, so its earlier self holds no name (a removed device's name
+        # is released) and the rejoined b is listed by its plain name.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("group_join", {"d": "b"}), ("remove", {"d": "b"}),
+                           ("reset_device", {"d": "b"}), ("code_join", {"d": "b"})]:
+            s = m.apply(s, name, args)
+        self.assertEqual(m.expect(s)["names"]["a"]["b"], "dev-b")
 
     def test_a_reset_named_member_still_leaves_its_name_behind(self):
         s = m.initial(["a", "b", "c"])

@@ -962,6 +962,10 @@ pub fn shell_cover_for(host: &dyn HostServices, cache: &SharedAccessStore, peer:
         return none;
     }
     let now = host.now_secs();
+    // The same store the admission decided over (see `decide_or_busy`).
+    if let Some(ps) = crate::recv::store::loop_facts::decision_store(&dir) {
+        return shell_cover_in_at(ps.store(), ps.local_state(), &self_key, &peer, now);
+    }
     match cache.decision_snapshot(&dir) {
         Some(snap) => shell_cover_in_at(&snap.store, &snap.local, &self_key, &peer, now),
         None => cache
@@ -1012,6 +1016,8 @@ fn decide_or_busy(
     ask: &Ask,
     admission: bool,
 ) -> std::result::Result<Verdict, StoreBusy> {
+    #[cfg(test)]
+    DECISIONS.with(|n| n.set(n.get() + 1));
     let Some(peer) = peer else { return Ok(Verdict::refused(Reason::NoChain)) };
     if locally_refused(host, &peer) {
         return Ok(Verdict::refused(Reason::Freeze));
@@ -1031,14 +1037,17 @@ fn decide_or_busy(
     // snapshot (or a stale one) means this handle has not published
     // yet: open and reload here, which publishes for the next caller. In
     // the daemon that cold path is unreachable after startup.
-    // A write this process holds the store for that changes no decision (a
-    // history record, a liveness stamp) is not a writer whose outcome is
-    // missing: no other writer can hold the lock meanwhile, and everything
-    // written before it was published when it reloaded. The admission
-    // decides on the published decisions instead of waiting behind it.
-    let snap = if cache.soft_write_in_flight() && access_store::access_lock_held_here() {
-        cache.decision_snapshot(&dir).or_else(|| cache.published_decision())
-    } else if admission && !cache.lock_free(&dir) {
+    // On the daemon, on any task, the decision is made over its loop's
+    // facts: the store as the shared reader holds it, refreshed every pass a
+    // write finished and every `FACTS_EVERY`, and before any access change
+    // made by another process is acknowledged (`access-sync`, which every
+    // command that changed the store sends before it returns). One way to
+    // decide, and it never waits on the store's lock or on a write queued
+    // behind it.
+    if let Some(ps) = crate::recv::store::loop_facts::decision_store(&dir) {
+        return Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own));
+    }
+    let snap = if admission && !cache.lock_free(&dir) {
         None
     } else {
         cache.decision_snapshot(&dir)
@@ -1053,6 +1062,17 @@ fn decide_or_busy(
         Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
         Err(_) => Ok(Verdict::refused(Reason::NoChain)),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DECISIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many access decisions the calling thread made.
+#[cfg(test)]
+pub(crate) fn decisions_in_thread() -> u64 {
+    DECISIONS.with(|n| n.get())
 }
 
 /// The access store was not free within `DECISION_WAIT`.
@@ -2085,13 +2105,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A write this process makes that changes no decision (the history
-    /// record of an exec it admitted, the liveness stamps) holds the store's
-    /// lock with an fsync; the next exec-open's admission must not wait
-    /// behind it. It waited up to `DECISION_WAIT`, which was every outlier of
-    /// a warm exec on a busy disk (40-200 ms fsyncs in front of the spawn).
-    #[test]
-    fn an_admission_does_not_wait_behind_a_write_that_changes_no_decision() {
+    /// On the daemon's loop an admission decides over the loop's facts and
+    /// never waits for the store: a write holding the store's lock (the
+    /// history record of an exec it admitted, a liveness stamp) does not make
+    /// the next exec-open wait. It waited up to `DECISION_WAIT`, which was
+    /// every outlier of a warm exec on a busy disk.
+    #[tokio::test]
+    async fn an_admission_on_the_loop_does_not_wait_for_the_store() {
         use super::test_store::TestMesh;
         const ME: [u8; 32] = [0x41; 32];
         const PEER: [u8; 32] = [0x42; 32];
@@ -2099,17 +2119,73 @@ mod tests {
         m.grant(PEER, tunlion_objects::Verb::Shell);
         let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
         let cache = SharedAccessStore::new();
-        assert!(decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell)).allowed, "granted");
-        // The lane holds the lock for a history record.
-        let soft = cache.soft_write();
+        let facts = crate::recv::store::loop_facts::LoopFacts::new();
+        facts.want_store(&m.dir);
+        facts.refresh();
+        let held = access_store::AccessLock::acquire(&m.dir.join("access").join("access.lock")).unwrap();
+        let (v, took) = crate::recv::store::loop_facts::scope(facts.clone(), async {
+            let at = std::time::Instant::now();
+            let v = decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell));
+            (v, at.elapsed())
+        })
+        .await;
+        drop(held);
+        assert!(v.allowed, "admitted over the loop's facts");
+        assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} for the store");
+    }
+
+    /// An admission made off the loop on the daemon (the exec-open and
+    /// pty-open of a warm link are decided on their own tasks) decides over
+    /// the same facts and does not wait for the store either. It waited up
+    /// to `DECISION_WAIT` behind the history record of the exec before it.
+    #[tokio::test]
+    async fn an_admission_off_the_loop_on_the_daemon_does_not_wait_for_the_store() {
+        use super::test_store::TestMesh;
+        const ME: [u8; 32] = [0x43; 32];
+        const PEER: [u8; 32] = [0x44; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
+        let cache = SharedAccessStore::new();
+        let facts = crate::recv::store::loop_facts::LoopFacts::new();
+        facts.serve_decisions(&m.dir);
+        facts.refresh();
         let held = access_store::AccessLock::acquire(&m.dir.join("access").join("access.lock")).unwrap();
         let at = std::time::Instant::now();
-        let v = decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell));
+        let v = tokio::task::spawn_blocking(move || decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell)))
+            .await
+            .unwrap();
         let took = at.elapsed();
         drop(held);
-        drop(soft);
-        assert!(v.allowed, "admitted on the published decisions");
-        assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} behind a write that changes nothing");
+        assert!(v.allowed, "admitted over the daemon's facts");
+        assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} for the store");
+    }
+
+    /// Time alone changes a standing only where an enrolment ends:
+    /// `standings_until` says the earliest such end among the keys asked
+    /// about, and at that moment the key is no longer in the mesh.
+    #[test]
+    fn standings_hold_until_the_earliest_enrolment_end() {
+        use super::test_store::TestMesh;
+        use crate::access_store::{standings_until, PersistentAccessStore, Standing};
+        const ME: [u8; 32] = [0x45; 32];
+        const FOREVER_M: [u8; 32] = [0x46; 32];
+        const BOUNDED: [u8; 32] = [0x47; 32];
+        const STRANGER: [u8; 32] = [0x48; 32];
+        let m = TestMesh::new(ME, &[FOREVER_M]);
+        let now = access_store::now_utc_secs();
+        m.owner(tunlion_objects::Object::Enrol { device: BOUNDED, until: Some(now + 3600), name: None });
+        let ps = PersistentAccessStore::open(&m.dir).unwrap();
+        let keys = [ME, FOREVER_M, BOUNDED, STRANGER];
+        let (at_now, until) = standings_until(ps.store(), Some(&ME), ps.local_state(), &keys, now);
+        assert_eq!(at_now, vec![Standing::InMesh, Standing::InMesh, Standing::InMesh, Standing::Outside]);
+        assert_eq!(until, Some(now + 3600), "the bounded enrolment's end");
+        let (after, until) = standings_until(ps.store(), Some(&ME), ps.local_state(), &keys, now + 3600);
+        assert_eq!(after[2], Standing::Outside, "lapsed at its end");
+        assert_eq!(until, None, "nothing left that ends");
+        let (unbounded, until) = standings_until(ps.store(), Some(&ME), ps.local_state(), &keys[..2], now);
+        assert_eq!(unbounded, vec![Standing::InMesh, Standing::InMesh]);
+        assert_eq!(until, None);
     }
 
     #[test]

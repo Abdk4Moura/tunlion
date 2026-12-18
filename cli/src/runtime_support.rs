@@ -147,7 +147,7 @@ pub(crate) fn add_pending_request(
     while requests.iter().filter(|r| r.status == "pending").count() >= MAX_PENDING {
         if let Some(pos) = requests.iter().position(|r| r.status == "pending") {
             let evicted = &requests[pos];
-            crate::render::consent_queue_evicted(MAX_PENDING, evicted.id, &evicted.peer, &evicted.capability);
+            crate::render::consent_queue_evicted(MAX_PENDING, evicted.id, &crate::device_names::DeviceAddr::new(evicted.peer.as_str()), &evicted.capability);
             requests.remove(pos);
         } else {
             break;

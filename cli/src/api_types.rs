@@ -234,12 +234,47 @@ pub struct AccessRequest {
 
 /// How many of your own devices this one knows (active, not cut off or
 /// ended, and not a temporary box such as a CI lease), and how many are
-/// online. A device with none of its own counts the ones it paired. `online`
-/// is null when no daemon answered, so nobody can say: never a guessed zero.
+/// online. A device with none of its own has a headline of 0: it never borrows
+/// the paired devices' count (they are `paired`). `online` is null when no
+/// daemon answered, so nobody can say: never a guessed zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCounts {
     pub online: Option<u32>,
+    /// The devices paired with this one (not its owner's own), counted beside
+    /// the headline and shown under their own label.
+    #[serde(default)]
+    pub paired: Tally,
+    /// Temporary guests (a lease, a runner), counted beside the headline.
+    #[serde(default)]
+    pub temporary: Tally,
     pub total: u32,
+}
+
+/// Devices of one kind: how many, and how many are online (null: unknown).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tally {
+    pub online: Option<u32>,
+    pub total: u32,
+}
+
+impl DeviceCounts {
+    /// The other kinds, each under its own label: "2 paired · 3 temporary".
+    /// Empty when there are none. The headline never includes them.
+    pub fn others_words(&self) -> String {
+        let mut parts = vec![];
+        if self.paired.total > 0 {
+            parts.push(format!("{} paired", self.paired.total));
+        }
+        if self.temporary.total > 0 {
+            parts.push(format!("{} temporary", self.temporary.total));
+        }
+        parts.join(" · ")
+    }
+
+    /// Only the headline (the owner's own devices), the rest empty.
+    pub fn own(online: Option<u32>, total: u32) -> Self {
+        DeviceCounts { online, paired: Tally::default(), temporary: Tally::default(), total }
+    }
 }
 
 /// A device whose access here ends within the next 7 days: the EARLIEST end

@@ -1072,7 +1072,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                 ApprovePlan::Grant(w) => w,
                 ApprovePlan::ConfirmNoEnd => {
                     let peer = req.as_ref().map(|r| r.peer.as_str()).unwrap_or("the device");
-                    if confirm_no_end(peer, &allow)? {
+                    if confirm_no_end(&crate::device_names::DeviceAddr::new(peer), &allow)? {
                         filament_peerloop::consent::Ask::NoEnd
                     } else {
                         return Err(crate::exit_codes::err(
@@ -1129,14 +1129,14 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                             };
                             ui::say(&format!(
                                 "{} {}",
-                                fleet_ui::requests::render_approve_success(peer, cap, &expiry),
+                                fleet_ui::requests::render_approve_success(&crate::device_names::DeviceAddr::new(peer), cap, &expiry),
                                 ui::paint(ui::Tone::Dim, &format!("({why_window})"))
                             ));
                             // The earliest end applies: an invitation's
                             // deadline or an owner grant's end before this
                             // one ends the access sooner. Say so.
                             let held = crate::access_held_until(peer, cap, crate::capability::now_secs());
-                            if let Some(line) = clamped_line(peer, granted_expires, held) {
+                            if let Some(line) = clamped_line(&crate::device_names::DeviceAddr::new(peer), granted_expires, held) {
                                 ui::say(&format!("  {line}"));
                             }
                         }
@@ -1180,7 +1180,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             match reply {
                 Some(_) => {
                     if let Some(peer) = peer {
-                        ui::say(&fleet_ui::requests::render_deny_success(&peer));
+                        ui::say(&fleet_ui::requests::render_deny_success(&crate::device_names::DeviceAddr::new(peer.as_str())));
                     } else {
                         ui::say(&format!(
                             "  {} request {id} denied",
@@ -1258,14 +1258,15 @@ pub(crate) fn approve_window(
 /// `granted`: the approval's end (None: no end); `held`: the end the gates
 /// now hold the capability to ([`crate::device_caps::existing_cap_end`]).
 /// Pure.
-pub(crate) fn clamped_line(peer: &str, granted: Option<u64>, held: Option<Option<u64>>) -> Option<String> {
+pub(crate) fn clamped_line(peer: &crate::device_names::DeviceAddr, granted: Option<u64>, held: Option<Option<u64>>) -> Option<String> {
     let Some(Some(t)) = held else { return None };
     if granted.is_some_and(|g| g <= t) {
         return None;
     }
     Some(format!(
         "It ends earlier, at {}: {peer}'s access here ends then, and the earliest end applies.",
-        format_approval_expiry(t)
+        format_approval_expiry(t),
+        peer = peer.shown()
     ))
 }
 
@@ -1298,9 +1299,9 @@ fn approve_can_confirm() -> bool {
 
 /// The two-choice confirm for an asked "no end": y grants it, n (the default)
 /// grants nothing.
-fn confirm_no_end(peer: &str, cap: &str) -> Result<bool> {
+fn confirm_no_end(peer: &crate::device_names::DeviceAddr, cap: &str) -> Result<bool> {
     let what = if cap == "shell" { "OWNER-EQUIVALENT shell" } else { cap };
-    ui::say(&format!("  {peer} asks for {what} with NO END (until you revoke it). Grant with no end?"));
+    ui::say(&format!("  {peer} asks for {what} with NO END (until you revoke it). Grant with no end?", peer = peer.shown()));
     let items = ["Grant with no end".to_string(), "Don't grant".to_string()];
     let picked = crate::codeentry::pick_opts(
         "",
@@ -1657,13 +1658,13 @@ mod approve_window_tests {
     #[test]
     fn an_end_clamped_by_an_earlier_one_says_so() {
         use super::clamped_line;
-        assert_eq!(clamped_line("dvps", Some(NOW + 3600), Some(Some(NOW + 3600))), None);
-        assert_eq!(clamped_line("dvps", Some(NOW + 3600), Some(Some(NOW + 7200))), None);
-        let l = clamped_line("dvps", Some(NOW + 7 * 86400), Some(Some(NOW + 3600))).unwrap();
+        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 3600), Some(Some(NOW + 3600))), None);
+        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 3600), Some(Some(NOW + 7200))), None);
+        let l = clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 7 * 86400), Some(Some(NOW + 3600))).unwrap();
         assert!(l.contains("ends earlier") && l.contains("dvps's access here ends then"), "{l}");
-        assert!(clamped_line("dvps", None, Some(Some(NOW + 3600))).is_some(), "no end, clamped by a deadline");
-        assert_eq!(clamped_line("dvps", None, Some(None)), None);
-        assert_eq!(clamped_line("dvps", Some(NOW + 60), None), None);
+        assert!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), None, Some(Some(NOW + 3600))).is_some(), "no end, clamped by a deadline");
+        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), None, Some(None)), None);
+        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 60), None), None);
     }
 
     /// #881: the CLI's bare approve and every other surface read ONE rule

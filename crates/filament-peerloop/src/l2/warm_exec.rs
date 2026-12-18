@@ -78,6 +78,7 @@ pub async fn handle_warm_exec(
     else {
         return;
     };
+    crate::test_hooks::latmark("exec daemon-req");
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         crate::daemon_ctl::log_warm_miss(conn, &peer);
         // A link that may be this peer is still in flight (proving its key,
@@ -88,7 +89,7 @@ pub async fn handle_warm_exec(
         let held_out = hold_until.is_some_and(|until| now >= until);
         if !held_out && crate::conn::proof_in_flight(conn, now) {
             conn.log.debug(&format!("warm-exec: '{peer}' held, its link is still in flight"));
-            conn.hold_exec(req);
+            conn.hold_request(req);
         } else {
             req.reject("no warm path: no live link to that peer").await;
         }
@@ -196,10 +197,13 @@ async fn run_warm_exec(
             .await;
         return;
     }
+    crate::test_hooks::latmark("exec open-sent");
     // FROM HERE ON an `exec-open` is on the wire: no fallback, except the
     // peer's explicit "sid in use" refusal, which it sends before running
     // anything (see `is_sid_in_use`).
-    let ends = match await_ack(&mux, &mut ctl, &t, sid, &peer).await {
+    let acked = await_ack(&mux, &mut ctl, &t, sid, &peer).await;
+    crate::test_hooks::latmark("exec open-acked");
+    let ends = match acked {
         Ack::Opened(e) => e,
         // The peer refused because the sid we chose is already live on its
         // end (crossed opens on a link whose ends took the same sid role).

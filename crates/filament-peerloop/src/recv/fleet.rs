@@ -94,6 +94,48 @@ pub fn check_hello(
     }
 }
 
+/// Why a member refused another owner's fleet hello whose key its access
+/// store does not know yet: said on the refusal, never silence. The device is
+/// greeted again when its enrolment arrives ([`regreet_due`]).
+pub const UNKNOWN_KEY_REFUSAL: &str = "unknown key, waiting for its enrolment";
+
+/// How a member greets again a device whose hello it refused for an unknown
+/// key, once its store holds that key's enrolment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Regreet {
+    /// No link holds the device's pid: dial it.
+    Dial,
+    /// A link to it is up: ask it for a fresh hello on that link.
+    Hello,
+}
+
+/// The refused devices (`awaiting`: pid -> the key its hello proved) to greet
+/// again NOW, because the store vouches for their key (`vouched`), each with
+/// how; and the entries to forget: a pid a verified hello has admitted since
+/// (`admitted`), or one that neither a link nor the roster holds any more
+/// (`present`), so the map never outgrows the roster. Event-driven: the
+/// caller runs it on every pass, nothing is retried on a timer. Pure; sorted.
+pub fn regreet_due(
+    awaiting: &std::collections::HashMap<String, [u8; 32]>,
+    vouched: impl Fn(&[u8; 32]) -> bool,
+    linked: impl Fn(&str) -> bool,
+    present: impl Fn(&str) -> bool,
+    admitted: impl Fn(&str) -> bool,
+) -> (Vec<(String, Regreet)>, Vec<String>) {
+    let mut due = Vec::new();
+    let mut gone = Vec::new();
+    for (pid, key) in awaiting {
+        if admitted(pid) || !(linked(pid) || present(pid)) {
+            gone.push(pid.clone());
+        } else if vouched(key) {
+            due.push((pid.clone(), if linked(pid) { Regreet::Hello } else { Regreet::Dial }));
+        }
+    }
+    due.sort();
+    gone.sort();
+    (due, gone)
+}
+
 /// What a `fleet-hello` that does not verify for this owner does to its link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectedHello {
@@ -228,6 +270,24 @@ mod admission_wiring_tests {
 #[cfg(test)]
 mod rejected_hello_tests {
     use super::*;
+
+    /// A member that refused a hello for an unknown key greets the device
+    /// again the moment its store vouches for the key: a dial when no link
+    /// holds it, a fresh hello asked on the link that does. Nothing before
+    /// that, and an entry the roster and the links forgot is dropped.
+    #[test]
+    fn a_refused_device_is_greeted_again_when_its_enrolment_arrives() {
+        let (ka, kb, kc) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let awaiting: std::collections::HashMap<String, [u8; 32]> =
+            [("a".to_string(), ka), ("b".to_string(), kb), ("c".to_string(), kc), ("gone".to_string(), ka)].into();
+        let none = regreet_due(&awaiting, |_| false, |p| p == "b", |p| p != "gone", |_| false);
+        assert!(none.0.is_empty(), "no enrolment yet: nothing is greeted");
+        assert_eq!(none.1, ["gone"], "a pid no link and no roster holds is forgotten");
+        let (due, gone) = regreet_due(&awaiting, |k| *k != kc, |p| p == "b", |p| p != "gone", |p| p == "c");
+        assert_eq!(due, [("a".to_string(), Regreet::Dial), ("b".to_string(), Regreet::Hello)]);
+        assert_eq!(gone, ["c", "gone"], "a pid a verified hello admitted since is forgotten");
+        assert!(UNKNOWN_KEY_REFUSAL.contains("waiting for its enrolment"));
+    }
 
     /// A hello that does not verify is dropped only on a sibling link; on a
     /// paired link it is ignored, and the ignoring arm writes notes and

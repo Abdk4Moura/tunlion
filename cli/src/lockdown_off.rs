@@ -55,8 +55,8 @@ pub(crate) fn prompt_line(touch_id: bool) -> &'static str {
 
 /// What the approval approves, as the Touch ID prompt and the phrase prompt
 /// name it. Pure.
-pub(crate) fn approves(device: &str) -> String {
-    format!("turn lockdown off on {device}")
+pub(crate) fn approves(device: &crate::device_names::DeviceAddr) -> String {
+    format!("turn lockdown off on {device}", device = device.shown())
 }
 
 /// An approval as sent to the daemon: the signer's key, its signature over
@@ -188,7 +188,7 @@ pub(crate) fn take_after_check(
 /// started cannot pass for something else.
 fn sign_approval(dir: &std::path::Path, message: &[u8], target: &str, at_terminal: bool) -> Result<(PublicKey, Vec<u8>)> {
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-    let what = approves(target);
+    let what = approves(&crate::device_names::DeviceAddr::new(target));
     dispatch_approval(
         at_terminal,
         touch_id_here(dir),
@@ -339,7 +339,7 @@ fn approve(
     };
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
     let touch_id = touch_id_here(dir);
-    let what = approves(target);
+    let what = approves(&crate::device_names::DeviceAddr::new(target));
     let other_answer = || Err(err(ExitKind::Denied, "refused: the phone answered for something else; nothing was signed"));
     // This device's own check of the phone's approval (defence in depth).
     let vet = crate::owner_proof::phone_vet(dir, crate::overlay::overlay_pubkey_bytes().ok(), &verifier, &payload);
@@ -383,7 +383,7 @@ fn approve(
 /// `tunlion set lockdown off --device <name>`: turn lockdown off on another
 /// of the owner's own devices, approving here. The target verifies the
 /// approval against its own owner credentials.
-pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
+pub(crate) async fn run_remote(device: &crate::device_names::DeviceAddr, json_out: bool) -> Result<()> {
     refuse_served()?;
     let terminal = at_terminal(json_out);
     let dir = crate::settings::config_dir();
@@ -400,35 +400,35 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     // signed, never a self-cert (#1099).
     let owner = crate::identity_role::Role::current().owner_key();
     let recorded = verified_record_key(
-        crate::device_names::cert_named(device).as_ref(),
+        crate::device_names::cert_named(device.address_form()).as_ref(),
         owner.as_ref(),
         crate::identity::now_secs(),
     );
-    if !terminal && (prompt_name(device).is_none() || recorded.is_none()) {
+    if !terminal && (prompt_name(device.address_form()).is_none() || recorded.is_none()) {
         return Err(err(ExitKind::Denied, format!("{NEEDS_A_PERSON_REMOTE} (without a terminal, only a device with a plain name on record here)")));
     }
     if !crate::daemon_running() {
         return Err(err(
             ExitKind::Unreachable,
-            format!("reaching {device} goes through this device's daemon, which is not running:  tunlion up"),
+            format!("reaching {device} goes through this device's daemon, which is not running:  tunlion up", device = device.shown()),
         ));
     }
-    let asked = crate::ctl::try_remote_lockdown(device, None)
+    let asked = crate::ctl::try_remote_lockdown(device.address_form(), None)
         .await
         .ok_or_else(|| err(ExitKind::Unreachable, "this device's daemon did not answer on its control socket"))?;
     let refused = |v: &Value| v["refused"].as_str().or_else(|| v["err"].as_str()).map(str::to_string);
     if asked["ok"].as_bool() != Some(true) {
         let why = refused(&asked).unwrap_or_else(|| "no answer".into());
-        return Err(err(ExitKind::Denied, format!("refused: {device} gave no challenge: {why}")));
+        return Err(err(ExitKind::Denied, format!("refused: {device} gave no challenge: {why}", device = device.shown())));
     }
     let nonce: [u8; 32] = hex::decode(asked["nonce"].as_str().unwrap_or_default())
         .ok()
         .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| err(ExitKind::Denied, format!("{device} gave no challenge to approve")))?;
+        .ok_or_else(|| err(ExitKind::Denied, format!("{device} gave no challenge to approve", device = device.shown())))?;
     let target: [u8; 32] = hex::decode(asked["device"].as_str().unwrap_or_default())
         .ok()
         .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| err(ExitKind::Denied, format!("{device} did not name its key")))?;
+        .ok_or_else(|| err(ExitKind::Denied, format!("{device} did not name its key", device = device.shown())))?;
     // Sign only for the device named: its key must be the one the link to it
     // proved and, where this device has a record of it, that record's key. A
     // sibling relaying another device's challenge is refused here too.
@@ -440,20 +440,20 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     // The target's challenge lives CHALLENGE_TTL (2 minutes) from when it
     // drew it: the phone is waited on only while it can still be spent.
     let deadline = std::time::Instant::now() + REMOTE_CHALLENGE_WINDOW;
-    let (signer, sig) = approve(&dir, &message, device, terminal, &*core, payload, Some(deadline))?;
+    let (signer, sig) = approve(&dir, &message, device.address_form(), terminal, &*core, payload, Some(deadline))?;
     let approval = approval_json(&signer, &sig, &nonce);
-    let done = crate::ctl::try_remote_lockdown(device, Some(&approval))
+    let done = crate::ctl::try_remote_lockdown(device.address_form(), Some(&approval))
         .await
         .ok_or_else(|| err(ExitKind::Unreachable, "this device's daemon did not answer on its control socket"))?;
     if let Err(why) = off_confirmed(&done, &target) {
         let why = refused(&done).unwrap_or(why);
-        return Err(err(ExitKind::Denied, format!("refused: lockdown stays on on {device}: {why}")));
+        return Err(err(ExitKind::Denied, format!("refused: lockdown stays on on {device}: {why}", device = device.shown())));
     }
     if json_out {
-        crate::ui::json_out(&done_json(Some(device)));
+        crate::ui::json_out(&done_json(Some(device.address_form())));
         return Ok(());
     }
-    crate::render::lockdown_device_off(device);
+    crate::render::lockdown_device_off(&device);
     Ok(())
 }
 
@@ -711,7 +711,7 @@ mod tests {
         for bad in ["", "-x", ".x", "a b", "ok\nturn lockdown off on x", "x\u{202e}", &"a".repeat(64)] {
             assert_eq!(prompt_name(bad), None, "{bad:?}");
         }
-        assert_eq!(approves(crate::forward_view::this_machine()), format!("turn lockdown off on {}", crate::forward_view::this_machine()));
+        assert_eq!(approves(&crate::device_names::DeviceAddr::new(crate::forward_view::this_machine())), format!("turn lockdown off on {}", crate::forward_view::this_machine()));
     }
 
     /// A served session is refused before any prompt.
@@ -833,6 +833,6 @@ mod tests {
             prompt_line(true),
             "Turning lockdown off needs your approval. Touch ID to continue, Esc to cancel."
         );
-        assert_eq!(approves("desk"), "turn lockdown off on desk");
+        assert_eq!(approves(&crate::device_names::DeviceAddr::new("desk")), "turn lockdown off on desk");
     }
 }

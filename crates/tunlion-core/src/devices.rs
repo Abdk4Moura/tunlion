@@ -296,24 +296,89 @@ pub(crate) fn signed_name_of_self(dir: &std::path::Path) -> Option<String> {
     owner_given_names(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs()).get(&me).cloned()
 }
 
-/// How many devices this one lists and how many are live now. `online` is
-/// None when no engine answers: unknown, never zero.
+/// Devices of one kind: how many, and how many are live now. `online` is None
+/// when presence is unknown (no engine answered): unknown, never zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
-pub struct DeviceCounts {
+pub struct Tally {
     pub total: u32,
     pub online: Option<u32>,
 }
 
+/// The one count behind every "N of M online". `total` and `online` are the
+/// headline: the owner's OWN devices (the fleet), and nothing else, so a
+/// temporary guest or a paired friend never makes "4 of 6 online". Paired
+/// devices and temporary guests are counted beside it, each under its own
+/// label, and a device with none of its own says so (`total == 0`) instead of
+/// borrowing another kind's count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct DeviceCounts {
+    pub total: u32,
+    pub online: Option<u32>,
+    pub paired: Tally,
+    pub temporary: Tally,
+}
+
+/// Count devices by whether each is online now (`None`: not known). The one
+/// place an online number is made: the headline and every group below it.
+pub fn tally(onlines: impl IntoIterator<Item = Option<bool>>) -> Tally {
+    let mine: Vec<Option<bool>> = onlines.into_iter().collect();
+    let known = mine.iter().any(Option::is_some);
+    Tally { total: mine.len() as u32, online: known.then(|| mine.iter().filter(|on| **on == Some(true)).count() as u32) }
+}
+
+/// Count `rows` (each device's relationship and whether it is online now,
+/// `None` when that is not known). Pure; every surface counts through it.
+pub fn tally_devices(rows: &[(DeviceRelationship, Option<bool>)]) -> DeviceCounts {
+    let tally = |wanted: &dyn Fn(DeviceRelationship) -> bool| {
+        tally(rows.iter().filter(|(r, _)| wanted(*r)).map(|(_, on)| *on))
+    };
+    let own = tally(&|r| r == DeviceRelationship::Fleet);
+    DeviceCounts {
+        total: own.total,
+        online: own.online,
+        paired: tally(&|r| matches!(r, DeviceRelationship::Paired | DeviceRelationship::Unknown)),
+        temporary: tally(&|r| r == DeviceRelationship::Temporary),
+    }
+}
+
 impl Core {
-    /// The one count behind "N of M online": taken from the same list the
-    /// clients draw, so the two cannot disagree.
+    /// The counts of the one device list the clients draw, so the two cannot
+    /// disagree.
     pub fn device_counts(&self) -> Result<DeviceCounts, CoreError> {
         let list = self.devices()?;
         let running = self.engine_state()? == crate::EngineState::Running;
-        Ok(DeviceCounts {
-            total: list.len() as u32,
-            online: running.then(|| list.iter().filter(|d| d.presence == DevicePresence::Live).count() as u32),
-        })
+        let rows: Vec<_> = list
+            .iter()
+            .map(|d| (d.relationship, running.then(|| d.presence == DevicePresence::Live)))
+            .collect();
+        Ok(tally_devices(&rows))
+    }
+}
+
+#[cfg(test)]
+mod tally_tests {
+    use super::*;
+    use DeviceRelationship::*;
+
+    /// One fleet, one answer. Own devices make the headline; a guest online
+    /// and a paired friend do not.
+    #[test]
+    fn the_headline_counts_only_the_owners_own_devices() {
+        let rows = [(Fleet, Some(true)), (Fleet, Some(false)), (Temporary, Some(true)), (Temporary, Some(true)), (Paired, Some(true))];
+        let c = tally_devices(&rows);
+        assert_eq!((c.total, c.online), (2, Some(1)), "own devices only");
+        assert_eq!(c.temporary, Tally { total: 2, online: Some(2) });
+        assert_eq!(c.paired, Tally { total: 1, online: Some(1) });
+    }
+
+    /// No devices of its own is said (0), never filled from another kind; and
+    /// presence nobody answered is unknown, not zero.
+    #[test]
+    fn no_own_devices_is_zero_not_a_borrowed_count_and_unknown_is_not_zero() {
+        let c = tally_devices(&[(Paired, Some(true)), (Temporary, Some(true))]);
+        assert_eq!((c.total, c.online), (0, None));
+        let c = tally_devices(&[(Fleet, None)]);
+        assert_eq!((c.total, c.online), (1, None));
     }
 }
 
@@ -1103,7 +1168,8 @@ mod tests {
         // The device goes by the name its owner signed, not a local one.
         assert_eq!(core.device_name().as_deref(), Some("pixel"));
         // One count, from the same list: no engine runs, so presence is unknown, not zero.
-        assert_eq!(core.device_counts().unwrap(), DeviceCounts { total: 2, online: None });
+        let counts = core.device_counts().unwrap();
+        assert_eq!((counts.total, counts.online), (2, None));
         // A member no record holds resolves through the same list and is refused
         // with the reason: only the owner's key removes it.
         match core.forget_device("dovm") {

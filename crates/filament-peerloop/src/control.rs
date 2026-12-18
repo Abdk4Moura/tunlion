@@ -85,7 +85,15 @@ pub enum ReqKind {
     /// `any`: also accept a held link that is not direct (a relayed one). Sent
     /// only to resume a send whose warm link died, when the daemon's repaired
     /// link is what reaches the device now.
-    SendLink { peer: String, ids: Vec<String>, any: bool },
+    SendLink {
+        peer: String,
+        ids: Vec<String>,
+        any: bool,
+        /// When the daemon stops holding this request for a link still in
+        /// flight (set by the daemon the first time it holds it; a client
+        /// never sends it).
+        hold_until: Option<filament_transport::clock::Instant>,
+    },
     /// ONE stream to a member over the daemon's link, for every verb that
     /// opens a stream the acceptor answers with an `*-open-ack` (`mount-open`,
     /// `sync-open`, ...). `open` is the open frame without its `sid`: the
@@ -190,6 +198,16 @@ pub enum ReqKind {
 }
 
 impl ReqKind {
+    /// A warm request the daemon holds while the link to its peer is still in
+    /// flight: the peer it is for and its hold deadline. One decision for
+    /// every verb that rides a warm link and has sent nothing yet.
+    pub fn holdable(&mut self) -> Option<(&str, &mut Option<filament_transport::clock::Instant>)> {
+        match self {
+            ReqKind::Exec { peer, hold_until, .. } | ReqKind::SendLink { peer, hold_until, .. } => Some((peer.as_str(), hold_until)),
+            _ => None,
+        }
+    }
+
     /// The request's name, for labelling which control request the daemon
     /// loop is handling (the test-hooks loop budget). Exhaustive on purpose.
     pub fn kind(&self) -> &'static str {

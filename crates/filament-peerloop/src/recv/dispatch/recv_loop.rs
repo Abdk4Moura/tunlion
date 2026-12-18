@@ -116,6 +116,10 @@ pub(super) struct FleetLinks {
     pub(super) provisional_held: HashSet<String>,
     pub(super) fleet_deferred_offers: Vec<(String, DeferredControl, Instant)>,
     pub(super) fleet_unlisted_hellos: HashMap<String, DeferredControl>,
+    /// Links whose fleet hello was refused for a key this store did not know
+    /// yet (pid -> that key): greeted again when the key's enrolment arrives
+    /// (phases/upkeep.rs `regreet_enrolled`).
+    pub(super) fleet_awaiting_enrol: HashMap<String, [u8; 32]>,
     pub(super) fleet_standing: fleet_bind::Standing,
     pub(super) brokered: HashMap<String, (String, crate::recv::revocation::BrokeredBy)>,
     pub(super) brokered_pids: HashMap<String, crate::recv::revocation::BrokeredBy>,
@@ -210,6 +214,9 @@ pub(super) struct StoreReads {
     pub(super) revocation_answers: held_reads::AfterReads<(Req, Value)>,
     pub(super) held: held_reads::HeldReads,
     pub(super) ctl_reads: held_reads::ReadBatch<Req>,
+    /// The store view warm-link requests are served against on the pass
+    /// they arrive: read from the loop's facts, at their generation.
+    pub(super) ctl_view: Option<(u64, Arc<crate::conn::StoreView>)>,
     pub(super) read_losses: held_reads::ReadLosses,
     pub(super) lane_watch: held_reads::LaneWatch,
     /// Watches the priority lane's running job (reports only).
@@ -219,6 +226,10 @@ pub(super) struct StoreReads {
     pub(super) store_watch: held_reads::WriteLaneWatch,
     pub(super) access_cache: crate::access_store::SharedAccessStore,
     pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
+    /// Replies each link is owed: one per gossip message sent to it.
+    pub(super) gossip_owed: HashMap<String, u32>,
+    /// The unasked fingerprint last sent to each link since it last spoke.
+    pub(super) gossip_sent_fp: HashMap<String, tunlion_objects::Hash>,
     /// The last gossip fingerprint each link sent: a changed one is new state.
     pub(super) gossip_last_fp: HashMap<String, tunlion_objects::Hash>,
     pub(super) safety_probe_rate: HashMap<String, (Instant, u32)>,
@@ -324,7 +335,7 @@ pub(super) struct Ticks {
     pub(super) gossip_cursor: usize,
     /// The transport each link was last sent a fingerprint hello on: one
     /// hello per link instance, decided in one place (`link_sync`).
-    pub(super) hello_sent: std::collections::HashMap<String, u64>,
+    pub(super) hello_sent: std::collections::HashMap<String, (u64, u64)>,
     pub(super) settle_ticks: u32,
 }
 
@@ -395,6 +406,7 @@ impl RecvLoop<'_> {
         // redial intent acts at once (revalidated there), not at the next
         // warm-hold scan.
         let intents = self.conn.observe_heartbeats();
+        crate::test_hooks::latmark("exec loop-heartbeats");
         self.conn.verdict_board.publish(self.conn.link_verdicts());
         if let Some(l3) = self.mesh.l3.as_ref() {
             l3.note_link_verdicts(self.conn.link_verdicts());
@@ -409,7 +421,9 @@ impl RecvLoop<'_> {
         }
         // A verdict changed: the device whose route rode that link is
         // routed again by the one decision (recv/l3_route.rs).
+        crate::test_hooks::latmark("exec loop-verdicts");
         self.l3_routes().await;
+        crate::test_hooks::latmark("exec loop-routes");
         let retired_any = !intents.is_empty();
         for intent in intents {
             // Pending-switch pids are owned by the prober tick's finish
@@ -436,6 +450,7 @@ impl RecvLoop<'_> {
         }
         let ev = match woke {
             Woke::Ctl(req) => {
+                crate::test_hooks::latmark("exec loop-ctl");
                 self.ctl_request(req).await;
                 None
             }
@@ -487,6 +502,7 @@ impl RecvLoop<'_> {
         self.cert_renewal().await;
         self.note_link_attempts();
         self.link_sync();
+        self.regreet_enrolled().await;
         self.object_gossip();
         self.mount_health().await;
         self.lan_dial().await;

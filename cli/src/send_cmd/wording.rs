@@ -7,27 +7,29 @@ use super::*;
 /// peer was not found on the local network either. Nothing is known about
 /// the peer, so the sentence is about this machine's connection; it never
 /// suggests forgetting or re-pairing the device. Pure.
-pub(crate) fn unreachable_from_here_message(peer: &str) -> String {
+pub(crate) fn unreachable_from_here_message(peer: &crate::device_names::DeviceAddr) -> String {
     format!(
         "can't reach the tunlion server from this machine, and '{peer}' was not found on the local \
          network either: check this machine's network connection (`tunlion doctor` checks it). \
-         Nothing was sent."
+         Nothing was sent.",
+         peer = peer.shown()
     )
 }
 
 /// The answer for a known device that never appeared. Pure.
-pub(crate) fn offline_message(peer: &str, after: Duration) -> String {
+pub(crate) fn offline_message(peer: &crate::device_names::DeviceAddr, after: Duration) -> String {
     offline_message_with(peer, after, None)
 }
 
 /// [`offline_message`], naming `successor` when a newer record looks like the
 /// same machine re-paired after a reset (see reset_hints). Pure.
-pub(crate) fn offline_message_with(peer: &str, after: Duration, successor: Option<&str>) -> String {
+pub(crate) fn offline_message_with(peer: &crate::device_names::DeviceAddr, after: Duration, successor: Option<&str>) -> String {
     format!(
         "{peer} is offline: it did not appear on the tunlion server within {}s. \
          Is `tunlion up` running there? {} Nothing was sent.",
         after.as_secs(),
-        crate::reset_hints::offline_hint(peer, successor)
+        crate::reset_hints::offline_hint(&peer, successor),
+        peer = peer.shown()
     )
 }
 
@@ -62,14 +64,14 @@ pub(crate) fn refusal_text(v: &Value) -> Option<String> {
 /// The remedy for a refusal no retry changes (an expiry or a revoked
 /// device), worded exactly as exec, forward and mount word it. None for every
 /// other refusal. Pure but for this device's display name.
-pub(crate) fn final_refusal_remedy(peer: &str, code: Option<crate::refusal::Code>, reason: &str) -> Option<String> {
+pub(crate) fn final_refusal_remedy(peer: &crate::device_names::DeviceAddr, code: Option<crate::refusal::Code>, reason: &str) -> Option<String> {
     use crate::refusal::Code;
     let code = code?;
     if !matches!(code, Code::Expired | Code::MembershipEnded | Code::CertRevoked) {
         return None;
     }
     let me = crate::refusal::name_from_reason(reason).unwrap_or_else(crate::display_name);
-    Some(match crate::refusal::remedy_from_reason(code, peer, &me, reason) {
+    Some(match crate::refusal::remedy_from_reason(code, &peer, &me, reason) {
         (text, Some(cmd)) => format!("  {text}\n    {cmd}"),
         (text, None) => format!("  {text}"),
     })
@@ -77,12 +79,13 @@ pub(crate) fn final_refusal_remedy(peer: &str, code: Option<crate::refusal::Code
 
 /// The refusal a send reports when the target device no longer recognizes
 /// this one (forgotten there). Pure.
-pub(crate) fn unrecognized_message(peer: &str, reason: Option<&str>) -> String {
+pub(crate) fn unrecognized_message(peer: &crate::device_names::DeviceAddr, reason: Option<&str>) -> String {
     let reason = reason
         .filter(|r| !r.is_empty())
         .unwrap_or(crate::refusal::UNRECOGNIZED_REASON);
     format!(
-        "'{peer}' refused this send: {reason}. Only the owner of '{peer}' can let this device back in, by pairing or enrolling it again. Nothing was sent."
+        "'{peer}' refused this send: {reason}. Only the owner of '{peer}' can let this device back in, by pairing or enrolling it again. Nothing was sent.",
+        peer = peer.shown()
     )
 }
 
@@ -160,7 +163,7 @@ pub(super) fn answer_link_state(
 /// likely true there (the offer may never have arrived), so the receiver's
 /// storage is blamed only when the link stayed up: finding 83e2d5588e had a
 /// send over a lossy link say "a full disk" after 52 s of "the link is down".
-pub(super) fn no_answer_message(peer: &str, names: &str, secs: u64, link: AnswerLink) -> (String, String) {
+pub(super) fn no_answer_message(peer_label: &str, names: &str, secs: u64, link: AnswerLink) -> (String, String) {
     let reason = match link {
         AnswerLink::Up => {
             return (
@@ -171,10 +174,12 @@ pub(super) fn no_answer_message(peer: &str, names: &str, secs: u64, link: Answer
             )
         }
         AnswerLink::DownFor(down) => format!(
-            "no answer from {peer} to the offer of {names} in {secs}s: the link to it has been down for {down}s and is not back, so the offer may never have reached it"
+            "no answer from {peer_label} to the offer of {names} in {secs}s: the link to it has been down for {down}s and is not back, so the offer may never have reached it",
+            peer_label = crate::device_names::shown(&peer_label)
         ),
         AnswerLink::WasDown => format!(
-            "no answer from {peer} to the offer of {names} in {secs}s: the link to it went down during the wait, so the offer may never have reached it"
+            "no answer from {peer_label} to the offer of {names} in {secs}s: the link to it went down during the wait, so the offer may never have reached it",
+            peer_label = crate::device_names::shown(&peer_label)
         ),
     };
     (
@@ -226,9 +231,9 @@ mod unrecognized_tests {
     #[test]
     fn a_forgotten_senders_refusal_is_denied_and_named() {
         for m in [
-            unrecognized_message("a", None),
-            unrecognized_message("a", Some("")),
-            unrecognized_message("a", Some(crate::refusal::UNRECOGNIZED_REASON)),
+            unrecognized_message(&crate::device_names::DeviceAddr::new("a"), None),
+            unrecognized_message(&crate::device_names::DeviceAddr::new("a"), Some("")),
+            unrecognized_message(&crate::device_names::DeviceAddr::new("a"), Some(crate::refusal::UNRECOGNIZED_REASON)),
         ] {
             assert!(m.contains("not recognized"), "{m}");
             assert!(m.contains("'a'"), "{m}");
@@ -240,10 +245,10 @@ mod unrecognized_tests {
     #[test]
     fn an_exec_ended_by_a_forget_is_denied() {
         let v = serde_json::json!({ "type": "link-revoked", "reason": crate::refusal::UNRECOGNIZED_REASON });
-        let m = crate::exec_send::revoked_mid_session("a", &v);
+        let m = crate::exec_send::revoked_mid_session(&crate::device_names::DeviceAddr::new("a"), &v);
         assert!(m.contains("not recognized"), "{m}");
         assert_eq!(classify_text(&m), ExitKind::Denied, "{m}");
-        let m = crate::exec_send::revoked_mid_session("a", &serde_json::json!({ "type": "link-revoked" }));
+        let m = crate::exec_send::revoked_mid_session(&crate::device_names::DeviceAddr::new("a"), &serde_json::json!({ "type": "link-revoked" }));
         assert_eq!(classify_text(&m), ExitKind::Denied, "{m}");
     }
 }
@@ -304,10 +309,10 @@ mod membership_ended_tests {
             "files",
             None,
         );
-        let sent = super::final_refusal_remedy("e6d8ea7639d488fdb004", Some(r.code), &r.reason).expect("a final refusal");
+        let sent = super::final_refusal_remedy(&crate::device_names::DeviceAddr::new("e6d8ea7639d488fdb004"), Some(r.code), &r.reason).expect("a final refusal");
         assert!(sent.contains("has ended"), "{sent}");
         let me = crate::refusal::name_from_reason(&r.reason).unwrap_or_else(crate::display_name);
-        let (text, cmd) = crate::refusal::remedy_for_device(crate::refusal::Code::Expired, "e6d8ea7639d488fdb004", &me, None, false);
+        let (text, cmd) = crate::refusal::remedy_for_device(crate::refusal::Code::Expired, &crate::device_names::DeviceAddr::new("e6d8ea7639d488fdb004"), &me, None, false);
         let exec = match cmd {
             Some(c) => format!("  {text}\n    {c}"),
             None => format!("  {text}"),
