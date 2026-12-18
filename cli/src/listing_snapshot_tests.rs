@@ -152,6 +152,48 @@ fn a_command_that_names_a_device_opens_the_access_store_once() {
     assert!(opened <= 1, "the command opened the access store {opened} times; it reads it once");
 }
 
+/// With the daemon's answers (its `list-warm` reply's `view`), a command that
+/// names a device reads no access store at all: the answers are the ones the
+/// store gives, and this process neither opens nor verifies the log. The
+/// store is taken off the disk after the daemon answered, so only the answers
+/// can be what resolves the device.
+#[test]
+fn a_command_the_daemon_answered_reads_no_access_store() {
+    use filament_peerloop::access_store::opens_in_process;
+    let _cfg = crate::tests::scratch_config_dir("daemon-view");
+    let dir = crate::settings::config_dir();
+    fixture(&dir);
+    let wire = crate::daemon_view::View::compute().expect("the daemon has answers").to_json();
+    let known = crate::device_names::known_devices();
+    let refusal = crate::device_names::named_standing_refusal("dev-03");
+    let own = crate::device_names::own_standing_here();
+    let ceiling = crate::identity_state::principal_ceiling_for("dev-03");
+    let given = crate::device_names::given_names_here();
+    std::fs::remove_dir_all(dir.join("access")).unwrap();
+    std::fs::remove_file(dir.join(filament_peerloop::recv::store::DEVICES_FILE)).unwrap();
+    crate::daemon_view::install_for_test(crate::daemon_view::View::from_json(&wire).expect("the answers read"));
+    let before = opens_in_process();
+    let cmd = crate::cli_def::Cmd::Exec {
+        peer: Some("dev-03".into()),
+        shell: false,
+        tty: false,
+        cwd: None,
+        env: vec![],
+        request: false,
+        for_: None,
+        argv: vec!["true".into()],
+    };
+    let cmd = crate::device_names::canonicalize_cmd_with(cmd, None).unwrap();
+    assert!(matches!(&cmd, crate::cli_def::Cmd::Exec { peer: Some(p), .. } if p == "dev-03"));
+    crate::identity_state::require_known_device("dev-03").unwrap();
+    assert_eq!(crate::device_names::known_devices(), known);
+    assert_eq!(crate::device_names::named_standing_refusal("dev-03"), refusal);
+    assert_eq!(crate::device_names::own_standing_here(), own);
+    assert_eq!(crate::identity_state::principal_ceiling_for("dev-03"), ceiling);
+    assert_eq!(crate::device_names::given_names_here(), given);
+    assert_eq!(opens_in_process() - before, 0, "a command the daemon answered opened the access store");
+}
+
 /// A name a removed device held is free for a new device; a frozen device's is
 /// not. The names the CLI shows and resolves still include the removed one's
 /// (a verb naming it says why it is out).

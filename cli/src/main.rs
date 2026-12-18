@@ -251,6 +251,7 @@ pub(crate) use crypto_atoms::{chrono_now, fresh_secret, head_hash, hmac_sha256, 
 /// What a known device may do here, as the access engine answers it.
 mod device_access;
 mod access_book;
+mod daemon_view;
 mod listing_snapshot;
 mod names_doctor;
 use platform::install_system_service;
