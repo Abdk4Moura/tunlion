@@ -51,6 +51,7 @@ use std::sync::Arc;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod loop_facts;
 mod invitations;
 mod records;
 mod revocations;
@@ -212,7 +213,7 @@ impl OverlayKey {
     /// This device's public key if it has one: a look makes no key.
     pub fn existing_public_key_bytes(&self) -> Option<[u8; 32]> {
         use ring::signature::KeyPair;
-        let pkcs8 = std::fs::read(&self.path).ok()?;
+        let pkcs8 = loop_facts::fs_read(&self.path).ok()?;
         let keypair = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8).ok()?;
         let mut out = [0u8; 32];
         out.copy_from_slice(keypair.public_key().as_ref());
@@ -353,10 +354,12 @@ enum JsonArrayBackup {
 
 fn read_json_array_checked(path: &Path, label: &str) -> Result<Vec<Value>> {
     crate::test_hooks::trace_store_read("read_json_array_checked");
-    // Through the one reader, never a thread's snapshot: a writer calls this
-    // under the file's lock, where the file's identity is exact (every writer
-    // replaces it by a rename under that lock).
-    match read_state_text(path) {
+    // The file as it is on disk now, never a thread's snapshot and never the
+    // loop's facts: a writer calls this under the file's lock, where the file's
+    // identity is exact (every writer replaces it by a rename under that lock),
+    // and a read-modify-write over a stale copy would lose another process's
+    // change.
+    match loop_facts::disk_text(path) {
         Ok(raw) => serde_json::from_str(&raw)
             .map_err(|e| CorruptStore::new(path.to_path_buf(), e.to_string()).into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -596,6 +599,27 @@ pub fn state_reads_in_thread() -> u64 {
 /// second; each used to open and parse the file again (dovm: devices.json
 /// about 110 times a second at rest).
 pub(crate) fn read_state_bytes(path: &Path) -> io::Result<Arc<Vec<u8>>> {
+    // The daemon's loop reads its facts, never the disk (loop_facts.rs).
+    if let Some(held) = loop_facts::serve_bytes(path) {
+        return held;
+    }
+    read_state_disk(path)
+}
+
+/// Write a state file the readers above serve (atomic, owner-only), and tell
+/// the loop's facts when the loop itself wrote it: every writer of such a
+/// file goes through here.
+pub(crate) fn write_state(path: &Path, text: &str) -> io::Result<()> {
+    let written = secret_write::SecretFile::write_str(path, text);
+    if written.is_ok() {
+        loop_facts::note_written(path);
+    }
+    written
+}
+
+/// [`read_state_bytes`] from the disk (the reader's own cache by file
+/// identity), whatever task asks: what builds the loop's facts.
+pub(crate) fn read_state_disk(path: &Path) -> io::Result<Arc<Vec<u8>>> {
     let meta = std::fs::metadata(path)?;
     let print = state_print(&meta);
     {
@@ -873,7 +897,7 @@ pub(super) fn with_json_array_mut_at<T>(
             }
         }
         let text = serde_json::to_string_pretty(&arr)?;
-        secret_write::SecretFile::write_str(path, &text)
+        write_state(path, &text)
             .with_context(|| format!("atomic write {label}"))?;
         // The writer is a reader too: what it wrote is what the next read
         // would find, so the one reader holds it now instead of reading it
@@ -910,7 +934,7 @@ impl DeviceStore {
         }
         if !self.root.join(FORMAT_FILE).exists() {
             create_private_dir_all(&self.root)?;
-            secret_write::SecretFile::write_str(&self.root.join(FORMAT_FILE), FORMAT_CURRENT)
+            write_state(&self.root.join(FORMAT_FILE), FORMAT_CURRENT)
                 .context("write the store format marker")?;
         }
         // The pairings this write newly binds to a key: judged after the file
@@ -980,7 +1004,8 @@ impl DeviceStore {
 
     /// The files a `ReadSnapshot` for a decision on the loop covers: the
     /// device records, the key revocations, this device's
-    /// certificate, the config and the fleet secret.
+    /// certificate, the config, the fleet secret, the device key and the
+    /// format marker.
     pub fn read_snapshot_paths(&self) -> Vec<PathBuf> {
         vec![
             self.devices_path(),
@@ -988,6 +1013,8 @@ impl DeviceStore {
             self.local_device_cert_path(),
             self.config_path(),
             self.root.join("fleet.rv"),
+            self.root.join(OVERLAY_KEY_FILE),
+            self.root.join(FORMAT_FILE),
         ]
     }
 
@@ -1934,7 +1961,7 @@ impl DeviceStore {
             .map(|l| l.to_string())
             .collect();
         lines.push(format!("{key} {value}"));
-        secret_write::SecretFile::write_str(&p, &(lines.join("\n") + "\n"))
+        write_state(&p, &(lines.join("\n") + "\n"))
             .context("atomic write config")
     }
 
@@ -1985,7 +2012,7 @@ impl DeviceStore {
         if hex::decode(hex_secret).map(|b| b.len()).ok() != Some(32) {
             anyhow::bail!("fleet rendezvous secret must be 32 bytes of hex");
         }
-        secret_write::SecretFile::write_str(&self.root.join("fleet.rv"), hex_secret)?;
+        write_state(&self.root.join("fleet.rv"), hex_secret)?;
         Ok(())
     }
 
@@ -2022,7 +2049,7 @@ impl DeviceStore {
     /// Persist the local certificate record atomically, owner-only.
     pub fn write_local_device_cert_record(&self, record: &Value) -> Result<()> {
         let path = self.local_device_cert_path();
-        secret_write::SecretFile::write_str(&path, &serde_json::to_string_pretty(record)?)
+        write_state(&path, &serde_json::to_string_pretty(record)?)
             .with_context(|| format!("write local device certificate to {}", path.display()))
     }
 
@@ -2047,7 +2074,7 @@ impl DeviceStore {
 
     pub fn load_provisional_identity(&self, name: &str) -> Option<DeviceCert> {
         crate::test_hooks::trace_store_read("load_provisional_identity");
-        let raw = std::fs::read_to_string(self.provisional_path(name)).ok()?;
+        let raw = loop_facts::fs_read_to_string(&self.provisional_path(name)).ok()?;
         let v: Value = serde_json::from_str(&raw).ok()?;
         DeviceCert::from_json(&v["deviceCert"])
     }

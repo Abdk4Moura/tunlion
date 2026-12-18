@@ -1,0 +1,261 @@
+//! What the daemon's loop knows of the store, owned off the loop.
+//!
+//! The loop used to read the store itself: `devices.json`, the certificate,
+//! the revocations, the fleet secret, the access store. Each read is a file
+//! (and, for the access store, a lock and a verification) on the one task that
+//! must never wait, and under a loaded disk or a contended lock it parked the
+//! loop for seconds (handler/Control:fleet-hello 2.6 s, signaling-arm-gate
+//! 2.7 s: the daemon panicked on its loop budget and its peers lost it).
+//!
+//! The loop's task now runs inside [`scope`] with one [`LoopFacts`]. While it
+//! does, the process's readers of state files (`read_state_bytes`) and of the
+//! access store (`open_shared`) answer from the facts, never the disk. The
+//! facts are rebuilt by [`LoopFacts::refresh`] on the store lane, through the
+//! same readers (a refresh with nothing changed is a few stats). A path the
+//! facts do not hold is a miss: it is counted, remembered for the next
+//! refresh, and read from disk as before, so nothing is wrong, only reported.
+//!
+//! Only the loop's task sees the facts: a task it spawns (the store lane's
+//! jobs, the CLI's own commands) does not inherit a task-local, and reads the
+//! disk.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use crate::access_store::PersistentAccessStore;
+
+tokio::task_local! {
+    static LOOP_FACTS: Arc<LoopFacts>;
+}
+
+#[derive(Default)]
+struct Facts {
+    files: HashMap<PathBuf, Result<Arc<Vec<u8>>, io::ErrorKind>>,
+    access: HashMap<PathBuf, Option<Arc<PersistentAccessStore>>>,
+}
+
+/// The store facts one daemon loop reads.
+#[derive(Default)]
+pub struct LoopFacts {
+    facts: RwLock<Arc<Facts>>,
+    files: Mutex<BTreeSet<PathBuf>>,
+    stores: Mutex<BTreeSet<PathBuf>>,
+    misses: AtomicU64,
+}
+
+impl LoopFacts {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Hold these state files in the facts from the next refresh.
+    pub fn want_files(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).extend(paths);
+    }
+
+    /// Hold the access store under this config directory from the next refresh.
+    pub fn want_store(&self, dir: &Path) {
+        self.stores.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf());
+    }
+
+    /// Read everything wanted, through the process's readers, and publish it.
+    /// Blocking: call it off the loop. With nothing changed since the last
+    /// refresh it is a few stats.
+    pub fn refresh(&self) {
+        let files: Vec<PathBuf> = self.files.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        let stores: Vec<PathBuf> = self.stores.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        let mut next = Facts::default();
+        for path in files {
+            let read = super::read_state_disk(&path).map_err(|e| e.kind());
+            next.files.insert(path, read);
+        }
+        for dir in stores {
+            let opened = PersistentAccessStore::open_shared(&dir).ok();
+            next.access.insert(dir, opened);
+        }
+        *self.facts.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+    }
+
+    /// A file the loop's own task just wrote: its facts hold what is on disk
+    /// now, so the loop reads what it wrote.
+    fn rewritten(&self, path: &Path) {
+        let mut held = self.facts.write().unwrap_or_else(|e| e.into_inner());
+        if !held.files.contains_key(path) {
+            return;
+        }
+        let read = super::read_state_disk(path).map_err(|e| e.kind());
+        let mut next = Facts { files: held.files.clone(), access: held.access.clone() };
+        next.files.insert(path.to_path_buf(), read);
+        *held = Arc::new(next);
+    }
+
+    /// Reads the loop made that the facts did not hold.
+    pub fn misses(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    fn current(&self) -> Arc<Facts> {
+        self.facts.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn bytes(&self, path: &Path) -> Option<io::Result<Arc<Vec<u8>>>> {
+        match self.current().files.get(path) {
+            Some(held) => Some(held.clone().map_err(io::Error::from)),
+            None => {
+                self.note_miss(path);
+                self.want_files([path.to_path_buf()]);
+                None
+            }
+        }
+    }
+
+    fn store(&self, dir: &Path) -> Option<Arc<PersistentAccessStore>> {
+        match self.current().access.get(dir) {
+            Some(Some(held)) => Some(held.clone()),
+            Some(None) => None,
+            None => {
+                self.note_miss(dir);
+                self.want_store(dir);
+                None
+            }
+        }
+    }
+
+    fn note_miss(&self, what: &Path) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        crate::test_hooks::trace_store_read(&format!("MISS {}", what.display()));
+    }
+}
+
+/// Run `fut` (the loop) with `facts` answering the store reads made on its task.
+pub fn scope<F: std::future::Future>(facts: Arc<LoopFacts>, fut: F) -> impl std::future::Future<Output = F::Output> {
+    LOOP_FACTS.scope(facts, fut)
+}
+
+/// A read of a store file that is not one of the facts' state files (a
+/// per-name record, a log of used invitations): the disk answers, and on the
+/// loop it is reported as a miss. The ONE way store code reads a file
+/// directly (`tests/loop_store_guard.rs`).
+pub(crate) fn fs_read(path: &Path) -> io::Result<Vec<u8>> {
+    note_direct(path);
+    std::fs::read(path)
+}
+
+/// [`fs_read`] as text.
+pub(crate) fn fs_read_to_string(path: &Path) -> io::Result<String> {
+    note_direct(path);
+    std::fs::read_to_string(path)
+}
+
+fn note_direct(path: &Path) {
+    let _ = LOOP_FACTS.try_with(|f| f.note_miss(path));
+}
+
+/// A state file was just written (an atomic rename) by this task: on the
+/// loop, its facts take the new content at once, so a read after the write
+/// sees it. A write by any other task is seen at the next refresh.
+pub(crate) fn note_written(path: &Path) {
+    let _ = LOOP_FACTS.try_with(|f| f.rewritten(path));
+}
+
+/// A state file's text from the disk (the shared reader's cache by file
+/// identity), never the loop's facts: for a writer reading under the file's
+/// lock, which must start from what is on disk. On the loop it is reported as
+/// a miss.
+pub(crate) fn disk_text(path: &Path) -> io::Result<String> {
+    note_direct(path);
+    let bytes = super::read_state_disk(path)?;
+    String::from_utf8(bytes.as_ref().clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Is the caller on the loop's task, reading its facts?
+pub(crate) fn active() -> bool {
+    LOOP_FACTS.try_with(|_| ()).is_ok()
+}
+
+/// A state file's bytes from the loop's facts: `None` off the loop, or for a
+/// path the facts do not hold.
+pub(crate) fn serve_bytes(path: &Path) -> Option<io::Result<Arc<Vec<u8>>>> {
+    LOOP_FACTS.try_with(|f| f.bytes(path)).ok().flatten()
+}
+
+/// The access store under `dir` from the loop's facts: `None` off the loop, or
+/// when the facts hold none for it.
+pub(crate) fn serve_store(dir: &Path) -> Option<Arc<PersistentAccessStore>> {
+    LOOP_FACTS.try_with(|f| f.store(dir)).ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recv::store::DeviceStore;
+
+    /// A writer's way: a new file renamed over the old (a new inode), which
+    /// is what the shared reader's cache keys on.
+    fn put(path: &Path, text: &str) {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    fn rv(c: char) -> String {
+        std::iter::repeat(c).take(64).collect()
+    }
+
+    /// On the loop the store answers from the facts: a file changed on disk
+    /// since the refresh is not seen until the next refresh, a file the facts
+    /// do not hold is a counted miss, and off the loop nothing is held back.
+    #[tokio::test]
+    async fn the_loop_reads_the_facts_not_the_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = DeviceStore::open(dir.path());
+        put(&dir.path().join("fleet.rv"), &rv('a'));
+        let facts = LoopFacts::new();
+        facts.want_files(store.read_snapshot_paths());
+        facts.refresh();
+        put(&dir.path().join("fleet.rv"), &rv('b'));
+
+        let on_loop = scope(facts.clone(), async { store.fleet_rv() }).await;
+        assert_eq!(on_loop, Some(rv('a')), "the loop read the disk, not its facts");
+        assert_eq!(facts.misses(), 0, "a held file was a miss");
+        assert_eq!(store.fleet_rv(), Some(rv('b')), "off the loop the disk answers");
+
+        std::fs::write(dir.path().join("config"), "x").unwrap();
+        let missed = scope(facts.clone(), async { crate::recv::store::read_state_bytes(&dir.path().join("elsewhere")).is_err() }).await;
+        assert!(missed);
+        assert_eq!(facts.misses(), 1, "a read the facts do not hold is counted");
+
+        facts.refresh();
+        let after = scope(facts.clone(), async { store.fleet_rv() }).await;
+        assert_eq!(after, Some(rv('b')), "a refresh brings the facts forward");
+    }
+
+    /// A file the loop's own task writes is read back as written, without
+    /// waiting for a refresh; a write by another task waits for one.
+    #[tokio::test]
+    async fn the_loop_reads_what_it_wrote() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = DeviceStore::open(dir.path());
+        put(&dir.path().join("fleet.rv"), &rv('a'));
+        let facts = LoopFacts::new();
+        facts.want_files(store.read_snapshot_paths());
+        facts.refresh();
+
+        let (wrote, other) = scope(facts.clone(), async {
+            store.store_fleet_rv(&rv('c')).expect("write");
+            let wrote = store.fleet_rv();
+            // Another task's write: the loop does not see it until a refresh.
+            let (path, text) = (dir.path().join("fleet.rv"), rv('d'));
+            tokio::task::spawn_blocking(move || put(&path, &text)).await.unwrap();
+            (wrote, store.fleet_rv())
+        })
+        .await;
+        assert_eq!(wrote, Some(rv('c')), "the loop did not read what it wrote");
+        assert_eq!(other, Some(rv('c')), "another task's write reached the loop before a refresh");
+        facts.refresh();
+        assert_eq!(scope(facts.clone(), async { store.fleet_rv() }).await, Some(rv('d')));
+    }
+}

@@ -244,6 +244,12 @@ mod on {
     }
 
     pub fn trace_store_read(what: &str) {
+        // The loop's store reads are answered from its facts (recv/store/
+        // loop_facts.rs): a method asking is not a read. Only a read the facts
+        // do not hold (`MISS path`, on the loop) is reported.
+        if !what.starts_with("MISS ") {
+            return;
+        }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("TUNLION_TEST_STORE_READ_TRACE").as_deref() == Ok("1")) {
             return;

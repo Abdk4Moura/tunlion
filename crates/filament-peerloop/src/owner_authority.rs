@@ -120,7 +120,7 @@ fn open_rooted(dir: &Path) -> Result<Option<Arc<PersistentAccessStore>>, OwnerSi
 fn owner_device_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
     use ring::signature::KeyPair as _;
     let path = dir.join("access").join("owner-device.pkcs8");
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(bytes) = crate::recv::store::read_state_bytes(&path) else {
         return false;
     };
     let Ok(kp) = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes) else {
@@ -148,7 +148,7 @@ pub fn passkey_files_match(
     if !access.join(sealed_file).is_file() {
         return false;
     }
-    let Ok(raw) = std::fs::read_to_string(access.join(pub_file)) else {
+    let Ok(raw) = crate::recv::store::read_state_text(&access.join(pub_file)) else {
         return false;
     };
     let Ok(bytes) = hex::decode(raw.trim()) else {
@@ -422,7 +422,7 @@ pub fn load_owner_device_signer_in(
     let me = self_device(dir)
         .ok_or_else(|| OwnerSignerError::Identity("this device has no device key".into()))?;
     let path = dir.join("access").join("owner-device.pkcs8");
-    let bytes = std::fs::read(&path).map_err(|_| {
+    let bytes = crate::recv::store::read_state_bytes(&path).map_err(|_| {
         OwnerSignerError::Refused("this device holds no owner-device signing key".into())
     })?;
     let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes)
