@@ -1570,7 +1570,7 @@ async fn recv_run(
     let loop_facts = crate::recv::store::loop_facts::LoopFacts::new();
     loop_facts.want_files(ports.store.read_snapshot_paths());
     if !host.config_dir().as_os_str().is_empty() {
-        loop_facts.want_store(&host.config_dir());
+        loop_facts.serve_decisions(&host.config_dir());
         loop_facts.want_files(crate::owner_authority::AUTHORITY_FILES.iter().map(|f| host.config_dir().join(f)));
     }
     loop_facts.refresh();

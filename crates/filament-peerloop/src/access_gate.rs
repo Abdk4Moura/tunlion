@@ -963,7 +963,7 @@ pub fn shell_cover_for(host: &dyn HostServices, cache: &SharedAccessStore, peer:
     }
     let now = host.now_secs();
     // The same store the admission decided over (see `decide_or_busy`).
-    if let Some(ps) = crate::recv::store::loop_facts::serve_store(&dir) {
+    if let Some(ps) = crate::recv::store::loop_facts::decision_store(&dir) {
         return shell_cover_in_at(ps.store(), ps.local_state(), &self_key, &peer, now);
     }
     match cache.decision_snapshot(&dir) {
@@ -1035,13 +1035,14 @@ fn decide_or_busy(
     // snapshot (or a stale one) means this handle has not published
     // yet: open and reload here, which publishes for the next caller. In
     // the daemon that cold path is unreachable after startup.
-    // On the daemon's loop the decision is made over the loop's facts: the
-    // store as the shared reader holds it, refreshed every pass a write
-    // finished and every `FACTS_EVERY`, and before any access change made by
-    // another process is acknowledged (`access-sync`, which every command
-    // that changed the store sends before it returns). One way to decide,
-    // and it never waits on the store's lock or on a write queued behind it.
-    if let Some(ps) = crate::recv::store::loop_facts::serve_store(&dir) {
+    // On the daemon, on any task, the decision is made over its loop's
+    // facts: the store as the shared reader holds it, refreshed every pass a
+    // write finished and every `FACTS_EVERY`, and before any access change
+    // made by another process is acknowledged (`access-sync`, which every
+    // command that changed the store sends before it returns). One way to
+    // decide, and it never waits on the store's lock or on a write queued
+    // behind it.
+    if let Some(ps) = crate::recv::store::loop_facts::decision_store(&dir) {
         return Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own));
     }
     let snap = if admission && !cache.lock_free(&dir) {
