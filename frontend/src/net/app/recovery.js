@@ -167,11 +167,15 @@ export function decideRoomSwitchLinks({ linkIds, knownIds }) {
 }
 
 // The relay saying "this peer left" describes its signalling socket, not the
-// data path (the same rule as the digest reconcile above). A link that is still
-// a live data channel is kept: the link's own liveness ends it when the peer is
-// really gone. Closing it on the signalling event cut a finished transfer off
+// data path. A link that is still a live data channel AND is carrying a
+// transfer is kept: the link's own liveness ends it when the peer is really
+// gone, and closing it on the signalling event cut a finished transfer off
 // from its delivery-ack (C9: the CLI's signalling left while data flowed).
-// Returns 'keep' or 'close'.
+// Any other link closes at once: a killed page's channel can read open for a
+// moment after its socket is gone, and its row must not outlive it (the
+// polling-liveness gate's killed-reopen case). Returns 'keep' or 'close'.
 export function decideOnPeerLeft(link) {
-  return linkIsLive(link) ? 'keep' : 'close'
+  if (!linkIsLive(link)) return 'close'
+  const moving = link.transfers && [...link.transfers.values()].some((t) => t.status === 'transferring')
+  return moving ? 'keep' : 'close'
 }
