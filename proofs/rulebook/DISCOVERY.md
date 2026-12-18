@@ -19,7 +19,7 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 
 | decision | status | model | code | guard | second makers (OPEN) |
 |---|---|---|---|---|---|
-| membership | mapped | 3 | 2 | yes | 52 |
+| membership | mapped | 4 | 2 | yes | 52 |
 | link_online | mapped | 3 | 3 | yes | 0 |
 | dialable_peer | mapped | 1 | 3 | yes | 0 |
 | exec_send_outcome | mapped | 2 | 2 | yes | 0 |
@@ -29,15 +29,15 @@ Languages scanned: .js (44 files), .jsx (10 files), .kt (33 files), .py (6 files
 | read_path | mapped | 0 | 2 | yes | 0 |
 | row_fields | mapped | 0 | 1 | yes | 0 |
 | dns_register | mapped | 0 | 2 | yes | 0 |
-| rules | mapped | 24 | 2 | yes | 0 |
+| rules | mapped | 25 | 2 | yes | 0 |
 | owner_ceremony | mapped | 0 | 2 | yes | 6 |
 | owner_authority | mapped | 0 | 1 | yes | 25 |
 | link_verdict | mapped | 0 | 1 | yes | 0 |
-| device_ref | mapped | 0 | 1 | yes | 2 |
+| device_ref | mapped | 1 | 1 | yes | 2 |
 | state_store | mapped | 0 | 1 | yes | 0 |
 | access_decision | mapped | 0 | 1 | yes | 0 |
 | async_loop | mapped | 0 | 1 | yes | 0 |
-| link_sync | mapped | 3 | 3 | yes | 0 |
+| link_sync | mapped | 4 | 3 | yes | 0 |
 | cut_notice | mapped | 0 | 2 | yes | 4 |
 | login_account | mapped | 1 | 1 | yes | 0 |
 | target_name | mapped | 0 | 2 | yes | 0 |

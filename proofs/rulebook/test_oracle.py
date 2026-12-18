@@ -80,6 +80,43 @@ class RemovedWhileCutOff(unittest.TestCase):
         self.assertFalse(any(k.startswith("a>") for k in want["dns"] if want["dns"][k]), "a serves no name")
 
 
+class RenamedWhileCutOff(unittest.TestCase):
+    def test_a_name_signed_while_cut_off_reaches_a_viewer_only_over_a_link(self):
+        # mesh-matrix fuzz (user, 1): the only owner-key device renames itself
+        # while it is cut off; c keeps the name it holds until the heal.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "b"}), ("owned_join", {"d": "c"}), ("grant", {"a": "c", "b": "b"}),
+                           ("partition", {"d": "b"}), ("rename", {"d": "b"})]:
+            s = m.apply(s, name, args)
+        self.assertEqual(m.expect(s)["names"]["c"]["b"], "dev-b")
+        self.assertEqual(m.expect(m.apply(s, "heal", {}))["names"]["c"]["b"], "dev-b-r1")
+
+    def test_a_reset_device_leaves_no_fact_about_it(self):
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("code_join", {"d": "b"}), ("code_join", {"d": "c"}),
+                           ("remove", {"d": "c"}), ("reset_device", {"d": "c"}), ("code_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        self.assertTrue(m.expect(s)["listing"]["a>c"], "the new c is listed: the old removal was about the old key")
+
+
+class SeedsOfPr1336(unittest.TestCase):
+    def run_(self, seq):
+        s = m.initial(["a", "b", "c"])
+        for name, args in seq:
+            s = m.apply(s, name, args)
+        return m.expect(s)
+
+    def test_a_removed_group_member_that_has_not_heard_still_has_no_names(self):
+        # fuzz (root, 1) seed 1110: a group member serves no names, removed or not.
+        want = self.run_([("setup", {"d": "b"}), ("group_join", {"d": "a"}), ("partition", {"d": "b"}), ("remove", {"d": "a"})])
+        self.assertFalse(want["dns"]["a>b"])
+
+    def test_a_send_to_a_reset_devices_name_finds_its_earlier_self_offline(self):
+        # fuzz (root, 1) seed 1110: the name still names the earlier member.
+        want = self.run_([("setup", {"d": "c"}), ("code_join", {"d": "b"}), ("reset_device", {"d": "b"})])
+        self.assertEqual(want["send"]["c>b"], "offline")
+
+
 class JoinSettle(unittest.TestCase):
     def test_a_join_listed_later_than_the_bound_is_a_divergence(self):
         s = m.initial(["a", "b", "c"])

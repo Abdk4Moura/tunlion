@@ -56,6 +56,7 @@ class Dev:
     reset_clean: bool = True         # config dir state after the last reset
     ghost: bool = False              # an earlier incarnation, reset and not removed, still holds this name
     inviter: str = ""                # a delegated device: the owner device whose invitation it claimed
+    was: str = ""                    # a removed device: the history it was removed from
 
 
 @dataclass(frozen=True)
@@ -65,10 +66,10 @@ class State:
     partition: frozenset = frozenset()  # labels cut off from the rest
     set_up: bool = False
     # What each device's store has learned, (viewer, fact): a fact is a
-    # device's enrolment (its label) or its removal (("out", label)). Either
-    # reaches a viewer only by gossip over a live link, so a device cut off
-    # while another joins, or is removed, does not hear of it until a link
-    # carries it.
+    # device's enrolment (its label), its removal (("out", label)) or its
+    # n-th signed name (("name", label, n)). Each reaches a viewer only by
+    # gossip over a live link, so a device cut off while another joins, is
+    # removed or renamed does not hear of it until a link carries it.
     knows: frozenset = frozenset()
     # Pairs that have had a live link, {a, b}: the names a responder serves
     # from memory are the names of devices it has had a verified link to
@@ -185,14 +186,23 @@ def r_owner_add(s, d):
     return s.with_dev(d, replace(s.d(d), hist=PRIMARY))
 
 
+def signer(s: State):
+    """The owner-key device an owner action is signed on: the first online one
+    (the real driver acts from it). None when there is none. Pure."""
+    return next((x for x in s.labels if s.d(x).hist == PRIMARY and s.d(x).online), None)
+
+
 def r_rename(s, d):
     # The product's one rule (owner_actions::refusal): a rename signs a name for
     # one of the owner's devices; a member through a group key is not one, so
     # it "cannot be renamed from here".
     _need(s.d(d).hist in OWNER_DEVICE, f"{d} is not one of the owner's devices")
-    _need(primaries_online(s), "no owner-key device is online to sign it")
+    by = signer(s)
+    _need(by, "no owner-key device is online to sign it")
     n = s.d(d).renames + 1
-    return s.with_dev(d, replace(s.d(d), name=f"{host_name(d)}-r{n}", renames=n, ghost=False))
+    # The signed name is the signer's own until a live link carries it (spread).
+    t = s.with_dev(d, replace(s.d(d), name=f"{host_name(d)}-r{n}", renames=n, ghost=False))
+    return replace(t, knows=t.knows | {(by, ("name", d, n))})
 
 
 def remover(s: State, d):
@@ -207,7 +217,8 @@ def r_remove(s, d):
     _need(by, "removing needs another online owner-key device")
     g = frozenset(x for x in s.grants if d not in x)
     # The removal is the remover's own until a live link carries it (spread).
-    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED)), grants=g, knows=s.knows | {(by, ("out", d))})
+    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED, was=s.d(d).hist)), grants=g,
+                   knows=s.knows | {(by, ("out", d))})
 
 
 def r_grant(s, a, b):
@@ -254,7 +265,7 @@ def r_reset_device(s, d):
     sole = s.d(d).hist == PRIMARY and not [x for x in s.labels if x != d and s.d(x).hist == PRIMARY]
     _need(not sole, "resetting the only owner-key device ends the mesh")
     g = frozenset(x for x in s.grants if d not in x)
-    knows = frozenset(k for k in s.knows if d not in k)
+    knows = frozenset((v, f) for v, f in s.knows if v != d and not concerns(f, d))
     met = frozenset(p for p in s.met if d not in p)
     return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0, ghost=True)),
                    grants=g, knows=knows, met=met)
@@ -298,6 +309,28 @@ def apply(s: State, name: str, args: dict) -> State:
 def linked(s: State, a, b) -> bool:
     """Whether a and b hold a live link: both online members, not cut apart."""
     return a != b and online_member(s, a) and online_member(s, b) and not separated(s, a, b)
+
+
+def joined_as(s: State, d) -> str:
+    """How d joined: its history, or for a removed device the one it was
+    removed from (a group member that has not heard of its removal is still
+    one). Pure."""
+    x = s.d(d)
+    return x.was if x.hist == REVOKED and x.was else x.hist
+
+
+def concerns(fact, d) -> bool:
+    """Whether a fact is about device d: its enrolment, removal or a name. Pure."""
+    return fact == d or (isinstance(fact, tuple) and fact[1] == d)
+
+
+def name_seen(s: State, v, b) -> str:
+    """The name of b that v's store holds: the latest signed name that has
+    reached it, else the name b joined under. Pure."""
+    n = max((f[2] for w, f in s.knows if w == v and isinstance(f, tuple) and f[0] == "name" and f[1] == b), default=0)
+    if n == s.d(b).renames:
+        return s.d(b).name
+    return host_name(b) if n == 0 else f"{host_name(b)}-r{n}"
 
 
 def knows_of(s: State, v, fact) -> bool:
@@ -456,7 +489,7 @@ def expect(s: State) -> dict:
             # (names_svc served_entries), and a viewer serves no name for a
             # device it has heard is removed.
             dns[k] = (a in viewers and s.d(b).online and lists(s, a, b)
-                      and GROUP not in (s.d(a).hist, s.d(b).hist)
+                      and GROUP not in (joined_as(s, a), joined_as(s, b))
                       and (not separated(s, a, b) or frozenset((a, b)) in s.met))
             links[k] = "up" if reach else "down"
             execs[k] = _why(s, a, b, need_grant=True)
@@ -465,7 +498,9 @@ def expect(s: State) -> dict:
     # (offline) under the name, so its replacement is listed `name-<key>` by the others.
     # A group-key member's name is whatever it calls itself, no owner signed one.
     named = [b for b in members if s.d(b).hist != GROUP]
-    names = {a: {b: s.d(b).name + (NAME_SUFFIX if s.d(b).ghost and b != a else "") for b in named} for a in on}
+    # Each viewer shows the signed name its own store holds (spread).
+    names = {a: {b: (name_seen(s, a, b) if b != a else s.d(b).name) + (NAME_SUFFIX if s.d(b).ghost and b != a else "")
+                 for b in named} for a in on}
     # ONE membership: every purpose asks the engine and gets the answer the
     # others get. A member is listed by every member's `devices`, is never met
     # with "a device of another owner" and never has its l3-announce ignored as
@@ -508,6 +543,10 @@ def _why(s, a, b, need_grant):
     # A delegated device holds its own grant toward the device that invited it
     # and nothing toward anyone else: to every other device it is no member.
     held = lambda x, other: is_member(s, x) or (s.d(x).hist == DELEGATED and s.d(x).inviter == other)
+    # A reset device's name still names its earlier self, a member that is
+    # gone: an action addressed to it finds no live link.
+    if s.d(b).hist == FRESH and s.d(b).ghost and is_member(s, a):
+        return "offline"
     if not held(a, b) or not held(b, a):
         return "not-member"
     if not s.d(a).online:

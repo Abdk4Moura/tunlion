@@ -226,10 +226,11 @@ class LocalMesh:
 
     # --------------------------------------------------------------------- rules
     def owner_of(self, state):
-        for l in state.labels:
-            if state.d(l).hist == m.PRIMARY and state.d(l).online:
-                return self.devs[l]
-        raise Unsupported("no online owner-key device")
+        """The owner-key device an owner action is taken on: the model's signer."""
+        by = m.signer(state)
+        if by is None:
+            raise Unsupported("no online owner-key device")
+        return self.devs[by]
 
     def apply(self, name, args, before):
         self.last = {}

@@ -14,7 +14,8 @@
       "model": [
         "is_member",
         "believes_member",
-        "lists"
+        "lists",
+        "joined_as"
       ],
       "code": [
         "crates/filament-peerloop/src/access_store.rs::standing_of",
@@ -356,6 +357,7 @@
         "r_rename",
         "r_remove",
         "remover",
+        "signer",
         "r_grant",
         "r_revoke",
         "r_restart",
@@ -453,8 +455,10 @@
     },
     "device_ref": {
       "says": "Device identity and name formatting/matching has one owner.",
-      "model": null,
-      "model_gap": "observed through the `names` field",
+      "model": [
+        "name_seen"
+      ],
+      "model_gap": "observed through the `names` field; name_seen is the name a viewer's store holds (a signed name spreads like any fact)",
       "code": [
         "crates/filament-peerloop/src/device_ref.rs"
       ],
@@ -570,7 +574,8 @@
       "model": [
         "told_of_removal",
         "spread",
-        "knows_of"
+        "knows_of",
+        "concerns"
       ],
       "model_gap": "The model has no per-link sync beyond who hears of a removal as it happens (told_of_removal: online and linked), who is told on return, and which enrolments and removals a device's store holds (spread: pooled over live links, kept while it has none; a removed device is told when a device that knows refuses its link): an owner action reaches every member it has a live link to (names/membership settle within the bound). The sim test checks a restarted device gets an object within 6 s, not on the 10 s gossip tick.",
       "code": [
