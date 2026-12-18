@@ -691,6 +691,37 @@ async fn a_fresh_unproven_daemon_link_is_a_proof_in_flight() {
     assert!(!crate::conn::proof_in_flight(&conn, now), "its key is known: nothing in flight");
 }
 
+/// A live link whose key is proven but whose `caps` (what says it is the
+/// device's daemon) has not arrived yet is also a request in flight: the
+/// verdict is Up before the caps lands, and a request by key in between
+/// found "no link". The client is told to ask again, until the link is old
+/// enough that it is plainly no daemon.
+#[tokio::test]
+async fn a_fresh_proven_link_whose_caps_has_not_arrived_is_in_flight() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "caps-pending";
+    let mut link = direct_link(pid, "test-b", "test-b", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = false;
+    let now = Instant::now();
+    link.established_at = Some(now);
+    conn.links.insert(pid.to_string(), link);
+    conn.note_announced_key(pid, [0x5a; 32]);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(crate::access_gate::peer_device_key(&conn.links[pid]).is_some(), "the key is proven");
+    assert!(crate::conn::proof_in_flight(&conn, now), "proven, caps not yet here: in flight");
+    conn.note_peer_caps(pid, &serde_json::json!({"daemon": true}));
+    assert!(!crate::conn::proof_in_flight(&conn, now), "the caps arrived: nothing in flight");
+    conn.links.get_mut(pid).unwrap().peer_daemon = false;
+    assert!(
+        !crate::conn::proof_in_flight(&conn, now + crate::conn::PROOF_IN_FLIGHT + Duration::from_secs(1)),
+        "no caps for longer than the bound: it is no daemon link"
+    );
+}
+
 /// Re-adopting an EXISTING link over LAN starts its identity over. A link
 /// that had proven a device key, or held sibling or owner standing, keeps
 /// none of it when the LAN binding no longer resolves, and a LAN pair is

@@ -1307,11 +1307,15 @@ pub const WARM_MISS_PROVING: &str = "no warm path: a live link is still proving 
 /// the links.
 pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
     conn.links.values().any(|l| {
-        l.peer_daemon
-            && l.transport.as_ref().is_some_and(|t| t.is_alive())
-            && l.identity_state != filament_cap::capability::IdentityState::Resolved
-            && crate::access_gate::peer_device_key(l).is_none()
-            && l.established_at.is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT)
+        let fresh = l.established_at.is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT);
+        let alive = l.transport.as_ref().is_some_and(|t| t.is_alive());
+        let key_known = crate::access_gate::peer_device_key(l).is_some();
+        // Either its key is still being proven, or its key is proven and the
+        // `caps` that says it is the device's daemon has not arrived (the
+        // verdict is Up before it does).
+        let proving = l.peer_daemon && l.identity_state != filament_cap::capability::IdentityState::Resolved && !key_known;
+        let caps_pending = !l.peer_daemon && key_known;
+        (proving || caps_pending) && alive && fresh
     })
 }
 
