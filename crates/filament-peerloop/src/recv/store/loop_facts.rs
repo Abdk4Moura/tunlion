@@ -115,8 +115,9 @@ impl LoopFacts {
         let mut held = self.facts.write().unwrap_or_else(|e| e.into_inner());
         let changed = !next.holds_the_same_as(&held);
         *held = Arc::new(next);
-        let _ = changed;
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        if changed {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// A file the loop's own task just wrote: its facts hold what is on disk

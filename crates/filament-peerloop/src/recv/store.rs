@@ -1353,16 +1353,6 @@ impl DeviceStore {
             .map(|cert| cert.device_pub)
     }
 
-    /// [`Self::mesh_reader`] over a store the caller already opened.
-    fn standing_over<'a>(
-        &self,
-        ps: &'a crate::access_store::PersistentAccessStore,
-        now: u64,
-    ) -> impl Fn(&[u8; 32]) -> crate::access_store::Standing + 'a {
-        let me = self.local_device_pub();
-        move |key: &[u8; 32]| standing_in(ps, me.as_ref(), key, now)
-    }
-
     /// The records a reader sees: a sibling's record is in the list only while
     /// the access store holds its key in the mesh, the moment the store says
     /// (no sweep). Without a store nothing is hidden: no opinion.
@@ -1381,13 +1371,25 @@ impl DeviceStore {
             return records;
         }
         let Some(ps) = opened.filter(|_| PersistentAccessStore::exists(&self.root)) else { return records };
-        let standing = self.standing_over(ps, now);
+        // Every sibling's standing over one engine (`standings_until`).
+        let siblings: Vec<[u8; 32]> = records
+            .iter()
+            .filter(|r| is_sibling(r))
+            .filter_map(|r| DeviceCert::from_json(&r["deviceCert"]).map(|c| c.device_pub))
+            .collect();
+        let me = self.local_device_pub();
+        let (words, _) = crate::access_store::standings_until(ps.store(), me.as_ref(), ps.local_state(), &siblings, now);
+        let in_mesh: std::collections::HashSet<[u8; 32]> = siblings
+            .into_iter()
+            .zip(words)
+            .filter(|(_, w)| *w == crate::access_store::Standing::InMesh)
+            .map(|(k, _)| k)
+            .collect();
         records
             .into_iter()
             .filter(|r| {
                 !is_sibling(r)
-                    || DeviceCert::from_json(&r["deviceCert"])
-                        .is_none_or(|c| standing(&c.device_pub) == crate::access_store::Standing::InMesh)
+                    || DeviceCert::from_json(&r["deviceCert"]).is_none_or(|c| in_mesh.contains(&c.device_pub))
             })
             .collect()
     }
