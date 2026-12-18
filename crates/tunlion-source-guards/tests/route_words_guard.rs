@@ -46,25 +46,6 @@ fn the_warm_line_shows_the_given_name() {
     assert!(!ping.contains("format!(\"✓ {name}\")"), "the verified name is printed raw");
 }
 
-/// `reach` and `doctor` name a device the way a person knows it. A verb is
-/// handed the device's ADDRESS (the key name a member is addressed by), so
-/// every sentence in them goes through the one shown-name step
-/// (`device_names::shown`, or `ping::shown_text` for a lower layer's
-/// sentence): no format string in either file interpolates the address
-/// variables `peer` or `device`.
-#[test]
-fn reach_and_doctor_never_print_a_device_address() {
-    for rel in ["cli/src/ping.rs", "cli/src/doctor.rs"] {
-        let prod = tunlion_source_scan::production(&tunlion_source_scan::workspace_read(rel));
-        let raw: Vec<&str> = prod
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .filter(|l| ["{peer}", "{device}", "{peer:", "{device:"].iter().any(|n| l.contains(n)))
-            .collect();
-        assert!(raw.is_empty(), "{rel} prints a device's address, not its shown name: {raw:?}");
-    }
-}
-
 /// `doctor <device>` and `reach <device>` decide how the device is reached
 /// with the ONE function (`ping::how_reached`): the daemon's link, else a cold
 /// dial only where a pairing gives one. The doctor's cold probe runs only after

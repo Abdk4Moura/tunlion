@@ -3,192 +3,103 @@
 //! meeting raw keys in output: "transfers to faa5bb4f8746192f8c24 start at
 //! once", "establishment FAILED: 'faa5bb4f8746192f8c24' is a member ...".
 //!
-//! So a format string in the CLI that interpolates a device address variable
-//! (`peer`, `peer_name`, `device`, `device_name`) takes it through one of the
-//! named forms, at the point the sentence is built:
-//!
-//! - `device_names::shown` (or `address_shown`/`shown_in`, and `ping::shown_text`
-//!   or `named_for_display` for a lower layer's whole sentence): the name a
-//!   person knows the device by;
-//! - `device_names::address_form`: the address itself, for what a program
-//!   reads (an argument a command line passes on, an ssh host alias, a file
-//!   name).
-//!
-//! A key that is meant to show has its own explicit forms already
-//! (`device_ref`'s and `owner_words`' "key 3d0d 9df3"), which take key bytes,
-//! not an address variable. `ui::debug`/`ui::trace` lines are diagnostics for
-//! a log and keep the address. Anything else fails here, naming the line.
+//! A device address is a `DeviceAddr` (cli/src/device_names.rs): no `Display`,
+//! no `Debug`, a private field, so it reaches output only through `shown()`
+//! (the name a person knows the device by) or `address_form()` (what a
+//! program reads). The compiler keeps it out of a sentence whatever the
+//! variable is called. This file keeps the type honest (no other way out),
+//! pins the verbs that take it, and pins the machine boundary: the few
+//! functions that still take an address as a plain string, each handing it
+//! to a program.
 
-const ADDR: &[&str] = &["peer", "peer_name", "device", "device_name"];
-const MACROS: &[&str] = &["format!(", "bail!(", "anyhow!(", "println!(", "eprintln!(", "print!(", "eprint!(", "write!(", "writeln!(", "outln!(", "ensure!("];
-const ALLOWED: &[&str] = &["address_form(", "shown(", "address_shown(", "shown_in(", "named_for_display(", "shown_text("];
+/// The machine boundary: the only functions in `cli/src` that may take a
+/// device's address as a plain string. Each hands it to a program, never to
+/// a person: a control-socket request (`ctl`), a cache or store lookup, the
+/// ssh plumbing (host alias, cache key, transport args), the daemon host's
+/// trait. Every other function that takes a device takes a `DeviceAddr`, so
+/// the compiler, not a pattern, keeps the address out of a sentence. A new
+/// string device parameter anywhere else fails here; adding one to this list
+/// is a decision that it reaches no person.
+const ADDRESS_BOUNDARY: &[(&str, &str, &str)] = &[
+    ("cli/src/main.rs", "default_mount_point", "peer"),
+    ("cli/src/main.rs", "request_bar", "peer"),
+    ("cli/src/main.rs", "request_bar_in", "peer"),
+    ("cli/src/main.rs", "withdraw_requests_for", "peer"),
+    ("cli/src/ctl.rs", "forward_probe", "peer"),
+    ("cli/src/ctl.rs", "try_bootstrap", "peer"),
+    ("cli/src/ctl.rs", "try_dial", "peer"),
+    ("cli/src/ctl.rs", "try_dial_reason", "peer"),
+    ("cli/src/ctl.rs", "try_mount", "peer"),
+    ("cli/src/ctl.rs", "try_open", "peer"),
+    ("cli/src/ctl.rs", "try_open_reason", "peer"),
+    ("cli/src/ctl.rs", "try_ping", "peer"),
+    ("cli/src/ctl.rs", "try_ping_verdict", "peer"),
+    ("cli/src/ctl.rs", "try_pty_reason", "peer"),
+    ("cli/src/ctl.rs", "try_remote_lockdown", "peer"),
+    ("cli/src/ctl.rs", "try_stream", "peer"),
+    ("cli/src/daemon_health.rs", "refusal_from", "peer"),
+    ("cli/src/device_names.rs", "mount_peer_in", "peer"),
+    ("cli/src/expose.rs", "is_keyword", "peer"),
+    ("cli/src/expose.rs", "peer_name", "peer"),
+    ("cli/src/first_screen.rs", "remember_shell", "device"),
+    ("cli/src/host_impl.rs", "enqueue_request_if_requestable", "peer"),
+    ("cli/src/host_impl.rs", "prepare_mount_transport", "peer"),
+    ("cli/src/host_impl.rs", "request_bar", "peer"),
+    ("cli/src/l2/proxy.rs", "access_member_for", "peer"),
+    ("cli/src/l2/proxy.rs", "mesh_peer_known", "peer"),
+    ("cli/src/l2/proxy.rs", "serve_mesh_connect", "peer"),
+    ("cli/src/l2.rs", "forward_target_is_self", "peer"),
+    ("cli/src/l2.rs", "note_presence", "peer_name"),
+    ("cli/src/l2.rs", "note_route", "peer"),
+    ("cli/src/l2.rs", "take_route", "peer"),
+    ("cli/src/l2/ssh.rs", "l3_mesh_addr", "peer"),
+    ("cli/src/l2/ssh.rs", "login_cache_key", "peer"),
+    ("cli/src/l2/ssh.rs", "ssh_host_alias", "peer"),
+    ("cli/src/l2/ssh.rs", "ssh_transport_args", "peer"),
+    ("cli/src/lockdown_off.rs", "prompt_name", "device"),
+    ("cli/src/owner_proof.rs", "resolve_expose_peer_device_key", "peer"),
+    ("cli/src/platform/member_stream.rs", "open", "peer"),
+    ("cli/src/refusal.rs", "is_own_device", "peer"),
+    ("cli/src/refusal.rs", "key_member", "peer"),
+    ("cli/src/refusal.rs", "peer_facts", "peer"),
+    ("cli/src/reset_hints.rs", "successor_of", "peer"),
+    ("cli/src/runtime_support.rs", "add_pending_request", "peer"),
+    ("cli/src/send_warm.rs", "handshake", "peer"),
+    ("cli/src/send_warm.rs", "try_send_link_at", "peer"),
+    ("cli/src/send_warm.rs", "try_send_link", "peer"),
+    ("cli/src/settings.rs", "peer_get_at", "device"),
+    ("cli/src/settings.rs", "peer_get", "device"),
+    ("cli/src/sshkeys.rs", "bootstrap_cache_clear", "device"),
+    ("cli/src/sshkeys.rs", "bootstrap_cache_get", "device"),
+    ("cli/src/sshkeys.rs", "bootstrap_cache_put", "device"),
+];
 
-/// The index just past the `)` that closes the call opened before `i`.
-fn close_of(s: &[u8], mut i: usize) -> usize {
-    let (mut depth, mut instr, mut esc) = (1i32, false, false);
-    while i < s.len() && depth > 0 {
-        let c = s[i];
-        if instr {
-            if esc {
-                esc = false;
-            } else if c == b'\\' {
-                esc = true;
-            } else if c == b'"' {
-                instr = false;
-            }
-        } else if c == b'"' {
-            instr = true;
-        } else if b"([{".contains(&c) {
-            depth += 1;
-        } else if b")]}".contains(&c) {
-            depth -= 1;
-        }
-        i += 1;
-    }
-    i - 1
-}
-
-/// Every macro call: (start of the name, start of the arguments, the closing paren).
-fn calls(s: &str) -> Vec<(usize, usize, usize)> {
-    let b = s.as_bytes();
+/// Every function in `cli/src` production code with a `peer`, `peer_name`,
+/// `device` or `device_name` parameter of type `&str`: (file, fn, param).
+fn string_device_params() -> Vec<(String, String, String)> {
     let mut out = Vec::new();
-    for m in MACROS {
-        let mut from = 0;
-        while let Some(at) = s[from..].find(m) {
-            let start = from + at;
-            // A whole macro name: `format!(`, not `my_format!(`.
-            let whole = start == 0 || !(b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_');
-            let open = start + m.len();
-            if whole {
-                out.push((start, open, close_of(b, open)));
-            }
-            from = open;
-        }
-    }
-    out.sort();
-    out
-}
-
-/// The call's own arguments, with nested macro calls blanked (their strings
-/// are theirs).
-fn own_args(s: &str, open: usize, close: usize, all: &[(usize, usize, usize)]) -> String {
-    let mut body: Vec<u8> = s.as_bytes()[open..close].to_vec();
-    for &(a, _, c) in all {
-        if a > open && c < close {
-            for k in (a - open)..=(c - open) {
-                if body[k] != b'\n' {
-                    body[k] = b' ';
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+        let prod = tunlion_source_scan::production(&text);
+        let mut rest = prod.as_str();
+        while let Some(at) = rest.find("fn ") {
+            let after = &rest[at + 3..];
+            let name: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            let Some(open) = after.find('(') else { break };
+            let Some(body) = after.find('{') else { break };
+            if !name.is_empty() && open < body {
+                let params = &after[open..body];
+                for v in ["peer", "peer_name", "device", "device_name"] {
+                    for pat in [format!("{v}: &str"), format!("{v}: &'_ str")] {
+                        let hit = params.match_indices(&pat).any(|(i, _)| {
+                            i == 0 || !params.as_bytes()[i - 1].is_ascii_alphanumeric() && params.as_bytes()[i - 1] != b'_'
+                        });
+                        if hit {
+                            out.push((rel.clone(), name.clone(), v.to_string()));
+                        }
+                    }
                 }
             }
-        }
-    }
-    String::from_utf8_lossy(&body).into_owned()
-}
-
-/// Split at top-level commas, strings respected.
-fn split_args(body: &str) -> Vec<String> {
-    let (mut out, mut cur) = (Vec::new(), String::new());
-    let (mut depth, mut instr, mut esc) = (0i32, false, false);
-    for c in body.chars() {
-        if instr {
-            cur.push(c);
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                instr = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => instr = true,
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(std::mem::take(&mut cur));
-                continue;
-            }
-            _ => {}
-        }
-        cur.push(c);
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-/// The `{name}` / `{name:...}` captures in the string literals of `args`.
-fn captures(args: &[String]) -> Vec<String> {
-    let mut caps = Vec::new();
-    for a in args {
-        let mut rest = a.as_str();
-        while let Some(q) = rest.find('"') {
-            let after = &rest[q + 1..];
-            let mut end = 0;
-            let bytes = after.as_bytes();
-            let mut esc = false;
-            while end < bytes.len() {
-                if esc {
-                    esc = false;
-                } else if bytes[end] == b'\\' {
-                    esc = true;
-                } else if bytes[end] == b'"' {
-                    break;
-                }
-                end += 1;
-            }
-            let lit = &after[..end.min(after.len())];
-            let mut l = lit;
-            while let Some(o) = l.find('{') {
-                let t = &l[o + 1..];
-                let name: String = t.chars().take_while(|c| c.is_ascii_lowercase() || *c == '_').collect();
-                if !name.is_empty() && t[name.len()..].starts_with(['}', ':']) {
-                    caps.push(name);
-                }
-                l = t;
-            }
-            rest = &after[(end + 1).min(after.len())..];
-        }
-    }
-    caps
-}
-
-fn offenders(rel: &str, text: &str) -> Vec<String> {
-    let all = calls(text);
-    let mut out = Vec::new();
-    for &(start, open, close) in &all {
-        let before = &text[start.saturating_sub(40)..start];
-        let before = before.trim_end().trim_end_matches('&').trim_end();
-        if before.ends_with("debug(") || before.ends_with("trace(") {
-            continue;
-        }
-        let args = split_args(&own_args(text, open, close, &all));
-        let named: Vec<(String, String)> = args
-            .iter()
-            .filter_map(|a| {
-                let (k, v) = a.split_once('=')?;
-                let k = k.trim();
-                (!v.starts_with('=') && !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
-                    .then(|| (k.to_string(), v.to_string()))
-            })
-            .collect();
-        let line = text[..start].matches('\n').count() + 1;
-        for cap in captures(&args) {
-            if !ADDR.contains(&cap.as_str()) {
-                continue;
-            }
-            let through = named.iter().find(|(k, _)| *k == cap).is_some_and(|(_, v)| ALLOWED.iter().any(|f| v.contains(f)));
-            if !through {
-                out.push(format!("{rel}:{line}: {{{cap}}} is printed as it is"));
-            }
-        }
-        for a in args.iter().skip(1) {
-            let t = a.trim().trim_start_matches('&');
-            if ADDR.contains(&t) {
-                out.push(format!("{rel}:{line}: argument `{t}` is printed as it is"));
-            }
+            rest = &after[name.len().max(1)..];
         }
     }
     out.sort();
@@ -197,37 +108,24 @@ fn offenders(rel: &str, text: &str) -> Vec<String> {
 }
 
 #[test]
-fn every_device_in_a_cli_sentence_goes_through_a_named_form() {
-    let mut found = Vec::new();
-    for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
-        found.extend(offenders(&rel, &tunlion_source_scan::production_keeping_lines(&text)));
-    }
+fn a_device_address_is_a_plain_string_only_at_the_machine_boundary() {
+    let found = string_device_params();
+    let strays: Vec<String> = found
+        .iter()
+        .filter(|(f, n, v)| !ADDRESS_BOUNDARY.iter().any(|(bf, bn, bv)| bf == f && bn == n && bv == v))
+        .map(|(f, n, v)| format!("{f}: fn {n}({v}: &str)"))
+        .collect();
     assert!(
-        found.is_empty(),
-        "{} sentence(s) print a device address as it is; take it through device_names::shown (a person reads it) \
-         or device_names::address_form (a program reads it):\n{}",
-        found.len(),
-        found.join("\n")
+        strays.is_empty(),
+        "these take a device as a plain string outside the machine boundary; take a DeviceAddr:\n{}",
+        strays.join("\n")
     );
-}
-
-/// The guard's own reading of a format call, on fixed text.
-#[test]
-fn the_guard_reads_captures_named_arguments_and_nesting() {
-    let bad = r#"fn f(peer: &str) { let _ = format!("link to {peer} is back"); }"#;
-    assert_eq!(offenders("x.rs", bad).len(), 1);
-    let positional = r#"fn f(peer: &str) { let _ = format!("link to {} is back", peer); }"#;
-    assert_eq!(offenders("x.rs", positional).len(), 1);
-    let shown = r#"fn f(peer: &str) { let _ = format!("link to {peer} is back", peer = crate::device_names::shown(&peer)); }"#;
-    assert!(offenders("x.rs", shown).is_empty());
-    let machine = r#"fn f(peer: &str) { let _ = format!(" forward {peer}:22", peer = crate::device_names::address_form(&peer)); }"#;
-    assert!(offenders("x.rs", machine).is_empty());
-    let nested = r#"fn f(peer: &str) { let _ = format!("check: {}", paint(&format!("tunlion reach {peer}"))); }"#;
-    assert_eq!(offenders("x.rs", nested).len(), 1, "the inner call is the offender, once");
-    let debug = r#"fn f(peer: &str) { ui::debug(&format!("tunnel up to '{peer}'")); }"#;
-    assert!(offenders("x.rs", debug).is_empty(), "a debug line keeps the address");
-    let other = r#"fn f(port: u16) { let _ = format!("port {port}"); }"#;
-    assert!(offenders("x.rs", other).is_empty());
+    let gone: Vec<String> = ADDRESS_BOUNDARY
+        .iter()
+        .filter(|(f, n, v)| !found.iter().any(|(ff, fnn, fv)| ff == f && fnn == n && fv == v))
+        .map(|(f, n, v)| format!("{f}: fn {n}({v})"))
+        .collect();
+    assert!(gone.is_empty(), "no longer at the boundary (drop them from the list):\n{}", gone.join("\n"));
 }
 
 /// Every verb entry (and the helpers it hands the device to) that takes a
@@ -281,6 +179,9 @@ const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
     ("cli/src/reset_hints.rs", "pub(crate) fn offline_hint("),
     ("cli/src/l2.rs", "pub(crate) fn key_member_unreachable("),
     ("cli/src/l2.rs", "pub async fn dial_cmd("),
+    ("cli/src/l2.rs", "pub(crate) async fn bring_up_to_known("),
+    ("cli/src/l2.rs", "pub async fn establish_probe_within("),
+    ("cli/src/status_cmd.rs", "pub(crate) fn clamped_line("),
 ];
 
 /// `DeviceAddr` carries a device's address and can reach output only through
