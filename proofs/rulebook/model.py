@@ -271,7 +271,7 @@ def r_reset_device(s, d):
     g = frozenset(x for x in s.grants if d not in x)
     knows = frozenset((v, f) for v, f in s.knows if v != d and not concerns(f, d))
     met = frozenset(p for p in s.met if d not in p)
-    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0, ghost=s.d(d).hist != GROUP)),
+    return replace(s.with_dev(d, replace(s.d(d), hist=FRESH, name="", reset_clean=True, renames=0, ghost=s.d(d).hist not in (GROUP, REVOKED))),
                    grants=g, knows=knows, met=met)
 
 

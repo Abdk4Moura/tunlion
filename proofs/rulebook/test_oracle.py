@@ -195,6 +195,16 @@ class FleetHistories(unittest.TestCase):
             s = m.apply(s, name, args)
         self.assertEqual(m.expect(s)["names"]["a"]["c"], "dev-c")
 
+    def test_a_removed_then_reset_member_leaves_no_name_behind(self):
+        # mesh-matrix fuzz (user, 1) on c2d75906: the owner removed b before it
+        # was reset, so its earlier self holds no name (a removed device's name
+        # is released) and the rejoined b is listed by its plain name.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("group_join", {"d": "b"}), ("remove", {"d": "b"}),
+                           ("reset_device", {"d": "b"}), ("code_join", {"d": "b"})]:
+            s = m.apply(s, name, args)
+        self.assertEqual(m.expect(s)["names"]["a"]["b"], "dev-b")
+
     def test_a_reset_named_member_still_leaves_its_name_behind(self):
         s = m.initial(["a", "b", "c"])
         for name, args in [("setup", {"d": "a"}), ("code_join", {"d": "c"}), ("reset_device", {"d": "c"}), ("owned_join", {"d": "c"})]:
